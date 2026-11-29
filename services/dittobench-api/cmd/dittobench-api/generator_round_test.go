@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ditto-assistant/dittobench-api/internal/challengerun"
 	"github.com/ditto-assistant/dittobench-datagen/challenge"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
@@ -154,5 +155,16 @@ func TestPracticeRefusesOracleCaseIDs(t *testing.T) {
 	rr := submitOn(newPracticeTestServer(), `{"bench_version":15,"run_size":"small","harness_url":"http://127.0.0.1:9","oracle_case_ids":["c0/k1"]}`)
 	if rr.Code != 400 || !strings.Contains(rr.Body.String(), "not accepted on practice") {
 		t.Fatalf("practice with oracle_case_ids = %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestOracleChallengeOptionsEnablesSingleDateDirective(t *testing.T) {
+	base := challengerun.Options{Concurrency: 4, BenchVersion: protocol.BenchVersionV18}
+	got := oracleChallengeOptions(base)
+	if !got.OracleSingleDateDirective {
+		t.Fatal("oracleChallengeOptions must enable OracleSingleDateDirective")
+	}
+	if base.OracleSingleDateDirective {
+		t.Fatal("oracleChallengeOptions must not mutate panel options")
 	}
 }
