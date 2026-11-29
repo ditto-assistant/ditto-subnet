@@ -1,5 +1,5 @@
 {
-  "source": "7479e87091304419ffef42cbbf313dc6dd15963c",
+  "source": "c904afec616b2763aa158332e8d37a26dec2eb4b",
   "definitions": {
     "google_storage_bucket.leases": "36b0ab7ef2ed10b9e4b19855e84511bca06c17b4729efba616fcebf30152aad9",
     "google_storage_bucket.snapshots": "552c40fb3c2ca0f337598d210e8ffe6ceaa4231bfd4aa44c6a60e2d6f3ac9653",
@@ -17,5 +17,8 @@
     "google_compute_firewall.web": "caa009a4458822e56762cdb459b3c9e7ebc2c7bd912ad01a0fef2c10ba9d65e4",
     "google_compute_firewall.deny_internal": "f507e5ed0da33e80c7ee96e236911cde90f940c777cfe15679d22b432e4097e2",
     "google_compute_firewall.allow_internet": "737659a324a6afb0ff8240cdee0cc16735ffa22536988e56cdfcbe297d6c0c14"
+  },
+  "definition_overrides": {
+    "google_compute_subnetwork.preview": "Reviewed subnet flow logging in ditto-subnet PR #3644."
   }
 }
