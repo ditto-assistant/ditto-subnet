@@ -226,7 +226,10 @@ class PrivatePlanScope(unittest.TestCase):
         for key, bad in (
             ("topic", "unrelated"),
             ("topic", "projects/other/topics/sn118-manual-requests"),
-            ("topic", "projects/sn118-gamma-custody/subscriptions/sn118-manual-requests"),
+            (
+                "topic",
+                "projects/sn118-gamma-custody/subscriptions/sn118-manual-requests",
+            ),
             ("topic", "projects/sn118-gamma-custody/topics/sn118-manual-reports"),
             ("role", "roles/pubsub.admin"),
             ("member", "allUsers"),
