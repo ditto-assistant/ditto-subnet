@@ -2,6 +2,25 @@
 
 <!-- version list -->
 
+## v0.509.0 (2026-11-29)
+
+### Bug Fixes
+
+- **infra**: Accept Gamma mailbox canonical resource IDs
+  ([#3645](https://github.com/ditto-assistant/ditto-subnet/pull/3645),
+  [`98207ab`](https://github.com/ditto-assistant/ditto-subnet/commit/98207ab54f81e627d246ee59b6643f21060f85fb))
+
+- **infra**: Enable flow logs on existing SN118 subnets
+  ([#3644](https://github.com/ditto-assistant/ditto-subnet/pull/3644),
+  [`213d973`](https://github.com/ditto-assistant/ditto-subnet/commit/213d9732413909753b1b07525d3ad167db1fe8c1))
+
+### Features
+
+- **platform,backroom**: Support replace_settled on frontier oracle rerun (SN-508)
+  ([#3646](https://github.com/ditto-assistant/ditto-subnet/pull/3646),
+  [`72343e2`](https://github.com/ditto-assistant/ditto-subnet/commit/72343e221ea2d53e55af4894aed2f0fc720876a7))
+
+
 ## v0.508.3 (2026-11-29)
 
 ### Bug Fixes
