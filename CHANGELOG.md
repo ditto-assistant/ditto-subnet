@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.508.3 (2026-11-29)
+
+### Bug Fixes
+
+- **release**: Build DittoBench scorer children on standard runners
+  ([#3643](https://github.com/ditto-assistant/ditto-subnet/pull/3643),
+  [`5ef0bd5`](https://github.com/ditto-assistant/ditto-subnet/commit/5ef0bd53aca20dabaa5a53c045236912fdb3ae09))
+
+
 ## v0.508.2 (2026-11-29)
 
 ### Bug Fixes
