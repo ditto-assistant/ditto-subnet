@@ -1190,14 +1190,21 @@ async def rerun_frontier_oracle(
     reason: str,
     actor: str,
     now: datetime,
+    replace_settled: bool = False,
 ) -> dict[str, Any]:
     """Reset a held or zero-credit settled round's frontier lane so the oracle
     runs again under the current oracle settings and proceeds through the full
     audit stage.
 
-    Refuses rounds with a live oracle lease, rounds that already settled with
-    nonzero frontier credit, and healthy open rounds (e.g. ``audit_pending``
-    with attested cases or active ``oracle_pending`` within timeout/attempts).
+    With ``replace_settled=True``, also accepts a settled round with nonzero
+    frontier credit, reverting ``row.score``, ``GeneratorRoundCaseVerdict``,
+    and ``GeneratorSubmission.round_score`` back to the archived pre-frontier
+    ``base_columns`` snapshot before reopening ``oracle_pending``.
+
+    Refuses rounds with a live oracle lease, healthy open rounds (e.g.
+    ``audit_pending`` with attested cases or active ``oracle_pending`` within
+    timeout/attempts), and (unless ``replace_settled=True``) rounds that
+    already settled with nonzero frontier credit.
     Returns a summary of the superseded prior lane state for audit logging."""
     if row.status != "scored" or not row.frontier:
         raise FrontierRejected(f"round {row.round_index} has no frontier lane")
@@ -1216,6 +1223,13 @@ async def rerun_frontier_oracle(
 
     state = frontier.get("state")
     hold: str | None = None
+    prior_applied: dict[str, list[str]] | None = None
+    revert_base_columns: list[dict[str, Any]] | None = None
+    if replace_settled and state != STATE_SETTLED:
+        raise FrontierRejected(
+            f"round {row.round_index} is not settled (state {state!r}); "
+            "omit replace_settled for non-settled rounds"
+        )
     if state == STATE_SETTLED:
         applied = frontier.get("applied") or {}
         has_applied = any(bool(ids) for ids in applied.values())
@@ -1225,9 +1239,28 @@ async def rerun_frontier_oracle(
             for case in (column.get("pack") or {}).get("cases", ())
         )
         if has_applied or has_frontier_verdict:
-            raise FrontierRejected(
-                f"round {row.round_index} already settled with nonzero frontier credit"
-            )
+            if not replace_settled:
+                raise FrontierRejected(
+                    f"round {row.round_index} already settled with nonzero "
+                    "frontier credit"
+                )
+            base_columns = frontier.get("base_columns")
+            if not isinstance(base_columns, list) or not base_columns:
+                raise FrontierRejected(
+                    f"round {row.round_index} has no pre-frontier base_columns "
+                    "snapshot to revert"
+                )
+            if any(
+                case.get("status") == CASE_FRONTIER
+                for column in base_columns
+                for case in (column.get("pack") or {}).get("cases", ())
+            ):
+                raise FrontierRejected(
+                    f"round {row.round_index} base_columns snapshot already "
+                    "contains frontier verdicts"
+                )
+            revert_base_columns = copy.deepcopy(base_columns)
+            prior_applied = copy.deepcopy(applied)
     else:
         hold = frontier.get("held_reason") or frontier_hold_reason(
             row, now=now, oracle_running=False
@@ -1237,6 +1270,53 @@ async def rerun_frontier_oracle(
                 f"round {row.round_index} frontier is neither held nor settled "
                 f"with zero credit (state {state!r})"
             )
+
+    if revert_base_columns is not None:
+        base_cases: dict[tuple[str, str], dict[str, Any]] = {}
+        for column in revert_base_columns:
+            col_id = str(column["column_id"])
+            for case in (column.get("pack") or {}).get("cases", ()):
+                base_cases[(col_id, str(case["case_id"]))] = case
+        verdicts = list(
+            await session.scalars(
+                select(GeneratorRoundCaseVerdict)
+                .where(
+                    GeneratorRoundCaseVerdict.round_index == row.round_index,
+                    GeneratorRoundCaseVerdict.status == CASE_FRONTIER,
+                )
+                .order_by(
+                    GeneratorRoundCaseVerdict.column_id,
+                    GeneratorRoundCaseVerdict.case_id,
+                )
+                .with_for_update()
+            )
+        )
+        for verdict in verdicts:
+            base_case = base_cases.get((verdict.column_id, verdict.case_id))
+            if base_case is None:
+                raise FrontierRejected(
+                    f"round {row.round_index} base_columns missing verdict "
+                    f"{verdict.column_id}/{verdict.case_id}"
+                )
+            verdict.status = str(base_case["status"])
+            verdict.credit = float(base_case["credit"])
+        frozen = {column["column_id"]: column for column in row.columns or ()}
+        for base_col in sorted(
+            revert_base_columns, key=lambda column: str(column["column_id"])
+        ):
+            meta = frozen.get(base_col["column_id"]) or {}
+            if not meta.get("public_default") and meta.get("submission_id"):
+                sub = await session.get(
+                    GeneratorSubmission,
+                    UUID(meta["submission_id"]),
+                    with_for_update=True,
+                )
+                if sub is not None and sub.round_scored_index == row.round_index:
+                    sub.round_score = float(base_col["pack"]["score"])
+                    sub.updated_at = now
+        reverted_score = copy.deepcopy(row.score or {})
+        reverted_score["columns"] = revert_base_columns
+        row.score = reverted_score
 
     from ditto.api_server.generator_rounds import expire_round_tickets
 
@@ -1259,6 +1339,11 @@ async def rerun_frontier_oracle(
         "rerun_at": _iso(now),
         "rerun_actor": actor,
         "rerun_reason": reason,
+        **(
+            {"replace_settled": True, "prior_applied": prior_applied}
+            if replace_settled
+            else {}
+        ),
     }
     prior_runs = [*list(frontier.get("prior_runs") or ()), prior_run]
 

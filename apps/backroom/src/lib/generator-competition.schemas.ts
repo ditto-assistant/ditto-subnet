@@ -52,6 +52,10 @@ export function frontierRerunConfirmation(roundIndex: number) {
   return `RERUN GENERATOR FRONTIER ${roundIndex}`
 }
 
+export function frontierReplaceSettledConfirmation(roundIndex: number) {
+  return `REPLACE SETTLED GENERATOR FRONTIER ${roundIndex}`
+}
+
 export function generatorSettingsConfirmation(mode: string) {
   return `APPLY GENERATOR COMPETITION ${mode.toUpperCase()}`
 }
@@ -1110,9 +1114,12 @@ export const rerunGeneratorFrontierInputSchema = z
     roundIndex: z.number().int().nonnegative(),
     reason: auditReasonSchema(8),
     confirmation: z.string(),
+    replaceSettled: z.boolean().optional().default(false),
   })
   .superRefine((input, context) => {
-    const expected = frontierRerunConfirmation(input.roundIndex)
+    const expected = input.replaceSettled
+      ? frontierReplaceSettledConfirmation(input.roundIndex)
+      : frontierRerunConfirmation(input.roundIndex)
     if (input.confirmation !== expected) {
       context.addIssue({
         code: 'custom',

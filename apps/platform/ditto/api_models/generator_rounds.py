@@ -759,6 +759,12 @@ def frontier_rerun_confirmation(round_index: int) -> str:
     return f"RERUN GENERATOR FRONTIER {round_index}"
 
 
+def frontier_replace_settled_confirmation(round_index: int) -> str:
+    """The exact confirmation an operator types to replace a settled round's
+    frontier oracle."""
+    return f"REPLACE SETTLED GENERATOR FRONTIER {round_index}"
+
+
 class GeneratorFrontierOracleView(RoundModel):
     """The oracle run's outcome on a round's frontier candidates."""
 
@@ -947,11 +953,16 @@ class GeneratorFrontierSettleRequest(BaseModel):
 
 class GeneratorFrontierRerunRequest(BaseModel):
     """Re-run a held or zero-credit settled round's frontier oracle through the
-    normal oracle -> audit -> settle lifecycle."""
+    normal oracle -> audit -> settle lifecycle, or replace a settled
+    nonzero-credit round when ``replace_settled`` is explicitly set."""
 
     model_config = ConfigDict(extra="ignore", strict=True)
 
     reason: Annotated[str, Field(min_length=8)]
     actor: Annotated[str, Field(min_length=1, max_length=120)] = "admin_api"
     confirmation: str
-    """``RERUN GENERATOR FRONTIER {round}``."""
+    """``RERUN GENERATOR FRONTIER {round}``, or
+    ``REPLACE SETTLED GENERATOR FRONTIER {round}`` when ``replace_settled`` is true."""
+    replace_settled: bool = False
+    """Explicit opt-in to revert a settled nonzero-credit round back to its
+    pre-frontier ``base_columns`` snapshot before re-running the oracle."""
