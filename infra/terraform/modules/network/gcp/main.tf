@@ -17,6 +17,15 @@ resource "google_compute_subnetwork" "this" {
   network                  = google_compute_network.this.id
   ip_cidr_range            = var.subnet_cidr
   private_ip_google_access = true
+
+  dynamic "log_config" {
+    for_each = var.enable_flow_logs ? [1] : []
+    content {
+      aggregation_interval = "INTERVAL_5_MIN"
+      flow_sampling        = 0.1
+      metadata             = "EXCLUDE_ALL_METADATA"
+    }
+  }
 }
 
 # Cloud NAT — outbound internet for the private VM (apt, external APIs that are

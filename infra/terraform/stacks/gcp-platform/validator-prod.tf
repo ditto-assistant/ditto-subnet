@@ -59,6 +59,12 @@ resource "google_compute_subnetwork" "validator_prod" {
   network                  = module.network.network_id
   ip_cidr_range            = var.validator_prod_subnet_cidr
   private_ip_google_access = true
+
+  log_config {
+    aggregation_interval = "INTERVAL_5_MIN"
+    flow_sampling        = 0.1
+    metadata             = "EXCLUDE_ALL_METADATA"
+  }
 }
 
 # Hostile benchmark workloads must not have a network path to the Platform
