@@ -586,7 +586,12 @@ export async function rerunGeneratorRoundFrontier(rawInput: unknown, actor: stri
       await platformAdminRequest(`${BASE}/rounds/${input.roundIndex}/frontier/rerun`, {
         method: 'POST',
         actor,
-        body: { reason: input.reason, actor, confirmation: input.confirmation },
+        body: {
+          reason: input.reason,
+          actor,
+          confirmation: input.confirmation,
+          ...(input.replaceSettled ? { replace_settled: true } : {}),
+        },
       }),
     ),
   )

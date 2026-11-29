@@ -383,7 +383,12 @@ opens, once it is scored or void.
     its frontier credit for the round; the round settles once every audit is
     ruled, after `frontier_audit_grace_hours`, or when the oracle times out.
     `settle_generator_round_frontier` (`SETTLE GENERATOR FRONTIER {round}`)
-    settles it now. Until a round settles it pays its unattested score.
+    settles it now. `rerun_generator_round_frontier`
+    (`RERUN GENERATOR FRONTIER {round}`) re-runs a held or zero-credit settled
+    round's oracle through the full oracle -> audit -> settle lifecycle, or
+    with `replaceSettled: true` (`REPLACE SETTLED GENERATOR FRONTIER {round}`)
+    reverts a settled nonzero-credit round to its pre-frontier `base_columns`
+    snapshot and re-runs it. Until a round settles it pays its unattested score.
     With `frontier_escalation_agent_id` set (off by default), the oracle's
     report does not open the audits yet: a stronger escalation agent
     re-checks a capped, secret-seed sample of the cases the oracle failed,

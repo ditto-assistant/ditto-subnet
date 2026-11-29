@@ -1045,6 +1045,21 @@ describe('generator competition MCP tools', () => {
         'POST', '/api/v1/admin/generator-competition/rounds/7/frontier/rerun',
         { reason: 'rerun on glm-5.3-flash oracle', actor: session.email, confirmation: 'RERUN GENERATOR FRONTIER 7' },
       ])
+      calls.length = 0
+      const badReplace = await client.callTool({
+        name: 'rerun_generator_round_frontier',
+        arguments: { roundIndex: 7, reason: 'replace settled round after SN-508 fix', confirmation: 'RERUN GENERATOR FRONTIER 7', replaceSettled: true },
+      })
+      expect(badReplace.isError).toBe(true)
+      expect(calls).toEqual([])
+      expect(json(await client.callTool({
+        name: 'rerun_generator_round_frontier',
+        arguments: { roundIndex: 7, reason: 'replace settled round after SN-508 fix', confirmation: 'REPLACE SETTLED GENERATOR FRONTIER 7', replaceSettled: true },
+      }))).toMatchObject({ state: 'oracle_pending', oracle_model: 'z-ai/glm-5.3-flash' })
+      expect(calls[0]).toEqual([
+        'POST', '/api/v1/admin/generator-competition/rounds/7/frontier/rerun',
+        { reason: 'replace settled round after SN-508 fix', actor: session.email, confirmation: 'REPLACE SETTLED GENERATOR FRONTIER 7', replace_settled: true },
+      ])
     } finally {
       await client.close()
       await server.close()

@@ -2502,8 +2502,9 @@ export interface paths {
         /**
          * Admin Rerun Frontier
          * @description Re-run a held or zero-credit settled round's frontier oracle under the
-         *     current generator-competition oracle settings, routing its results through
-         *     the normal oracle -> audit -> settle lifecycle.
+         *     current generator-competition oracle settings (or replace a settled
+         *     nonzero-credit round when ``replace_settled=True``), routing its results
+         *     through the normal oracle -> audit -> settle lifecycle.
          */
         post: operations["admin_rerun_frontier_api_v1_admin_generator_competition_rounds__round_index__frontier_rerun_post"];
         delete?: never;
@@ -28022,7 +28023,8 @@ export interface components {
         /**
          * GeneratorFrontierRerunRequest
          * @description Re-run a held or zero-credit settled round's frontier oracle through the
-         *     normal oracle -> audit -> settle lifecycle.
+         *     normal oracle -> audit -> settle lifecycle, or replace a settled
+         *     nonzero-credit round when ``replace_settled`` is explicitly set.
          */
         GeneratorFrontierRerunRequest: {
             /**
@@ -28034,6 +28036,11 @@ export interface components {
             confirmation: string;
             /** Reason */
             reason: string;
+            /**
+             * Replace Settled
+             * @default false
+             */
+            replace_settled: boolean;
         };
         /**
          * GeneratorFrontierSettleRequest

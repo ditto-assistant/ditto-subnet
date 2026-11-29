@@ -60,6 +60,7 @@ from ditto.api_models.generator_rounds import (
     GeneratorRoundSkippedAgent,
     GeneratorRoundSkipView,
     frontier_audit_confirmation,
+    frontier_replace_settled_confirmation,
     frontier_rerun_confirmation,
     frontier_settle_confirmation,
     void_round_confirmation,
@@ -687,9 +688,14 @@ async def admin_rerun_frontier(
     session: SessionDep,
 ) -> GeneratorFrontierView:
     """Re-run a held or zero-credit settled round's frontier oracle under the
-    current generator-competition oracle settings, routing its results through
-    the normal oracle -> audit -> settle lifecycle."""
-    expected = frontier_rerun_confirmation(round_index)
+    current generator-competition oracle settings (or replace a settled
+    nonzero-credit round when ``replace_settled=True``), routing its results
+    through the normal oracle -> audit -> settle lifecycle."""
+    expected = (
+        frontier_replace_settled_confirmation(round_index)
+        if payload.replace_settled
+        else frontier_rerun_confirmation(round_index)
+    )
     if payload.confirmation != expected:
         raise HTTPException(
             status_code=409, detail=f"confirmation must be exactly {expected}"
@@ -711,6 +717,7 @@ async def admin_rerun_frontier(
             reason=reason,
             actor=actor,
             now=datetime.now(UTC),
+            replace_settled=payload.replace_settled,
         )
     except FrontierRejected as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -722,6 +729,7 @@ async def admin_rerun_frontier(
         reason=reason,
         detail={
             "prior": prior,
+            "replace_settled": payload.replace_settled,
             "oracle_model": (row.frontier or {}).get("oracle_model"),
             "oracle_agent_id": (row.frontier or {}).get("oracle_agent_id"),
             "audit_cases": (row.frontier or {}).get("audit_cases"),

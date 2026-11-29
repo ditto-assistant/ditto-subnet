@@ -2199,7 +2199,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('rerun_generator_round_frontier', {
     title: 'Rerun generator round frontier',
-    description: 'Re-run the frontier oracle on a held or zero-credit settled round under the current oracle settings (such as after rolling out a new frontier_oracle_model), routing its new attestations through the full oracle -> audit -> settle lifecycle. Refuses healthy open rounds, live oracle leases, and rounds that already settled with nonzero frontier credit. Audited. Confirmation: RERUN GENERATOR FRONTIER {roundIndex}. Requires backroom:write.',
+    description: 'Re-run the frontier oracle on a held or zero-credit settled round under current oracle settings (oracle -> audit -> settle), or pass replaceSettled=true to revert a settled nonzero-credit round to its pre-frontier base_columns and re-run it. Refuses healthy open rounds and live oracle leases. Audited. Confirmation: RERUN GENERATOR FRONTIER {roundIndex} (or REPLACE SETTLED GENERATOR FRONTIER {roundIndex} with replaceSettled=true). Requires backroom:write.',
     inputSchema: rerunGeneratorFrontierInputSchema, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => rerunGeneratorRoundFrontier(input, props.session.email)))
 
