@@ -46,9 +46,6 @@ jobs:
           - infra/terraform/stacks/gcp-preview
           - infra/terraform/stacks/cloudflare-dittobench
           - infra/terraform/stacks/aws-bootstrap
-          - infra/terraform/stacks/aws-vpc-flow-logs
-          - infra/terraform/stacks/gcp-default-vpc-flow-logs
-          - infra/terraform/stacks/gcp-gamma-default-vpc-flow-logs
           - infra/terraform/stacks/aws-generator-scorer
           - infra/terraform/stacks/aws-screener
     steps:
