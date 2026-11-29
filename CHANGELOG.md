@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v0.508.2 (2026-11-29)
+
+### Bug Fixes
+
+- **scorer**: Add single-date reply directive for frontier oracle date cases (SN-508)
+  ([`2a37483`](https://github.com/ditto-assistant/ditto-subnet/commit/2a374836969ae170c479f7db5c8f9d3b5974b7cd))
+
+
 ## v0.508.1 (2026-11-25)
 
 ### Bug Fixes
