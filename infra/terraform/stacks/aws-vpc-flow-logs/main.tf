@@ -83,8 +83,8 @@ resource "aws_iam_role_policy" "delivery" {
   name = "vpc-flow-log-delivery"
   role = aws_iam_role.delivery.name
 
-  # The destination groups already exist. The service can discover groups and
-  # create and write streams only under these destinations.
+  # AWS requires group creation permission for delivery. Scope it to the
+  # same destinations Terraform creates, along with stream writes.
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -103,7 +103,7 @@ resource "aws_iam_role_policy" "delivery" {
       },
       {
         Effect   = "Allow"
-        Action   = "logs:DescribeLogStreams"
+        Action   = ["logs:CreateLogGroup", "logs:DescribeLogStreams"]
         Resource = [for group in aws_cloudwatch_log_group.flow : group.arn]
       },
     ]
