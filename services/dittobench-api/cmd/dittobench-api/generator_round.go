@@ -344,7 +344,7 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 			if len(ids) == 0 {
 				continue
 			}
-			outcomes, execErr = challengerun.ExecuteOracle(ctx, handle.BaseURL, col.Pack, ids, opts)
+			outcomes, execErr = challengerun.ExecuteOracle(ctx, handle.BaseURL, col.Pack, ids, oracleChallengeOptions(opts))
 		} else {
 			outcomes, execErr = challengerun.Execute(ctx, handle.BaseURL, col.Pack, opts)
 		}
@@ -380,6 +380,13 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 	report := generatorRoundReport(runID, seed, req, perCase, tokenUsage)
 	s.store.Finish(runID, report)
 	log.Printf("generator round %s done: oracle=%t columns=%d cases=%d memory_mean=%.3f elapsed=%s", runID, oracle, len(columns), len(perCase), report.MemoryMean, time.Since(started).Round(time.Second))
+}
+
+// oracleChallengeOptions enables frontier-oracle-only prompt discipline while
+// leaving panel execution options untouched (SN-508).
+func oracleChallengeOptions(base challengerun.Options) challengerun.Options {
+	base.OracleSingleDateDirective = true
+	return base
 }
 
 // generatorRoundReport shapes round results as a score report. Composite is
