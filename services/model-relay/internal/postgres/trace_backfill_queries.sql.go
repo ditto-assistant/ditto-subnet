@@ -197,6 +197,7 @@ SELECT r.grant_id, r.nonce, r.generation, r.status, r.model, r.reserved_tokens,
        r.cost_microusd, r.started_at, r.completed_at, r.upstream_provider,
        r.timed_out, r.latency_ms, r.request_kind, r.upstream_attempts,
        r.openrouter_attempts, r.fallback_phase, r.terminal_error_code,
+       r.ledger_cost_microusd,
        g.agent_id, g.bench_version, g.validator_hotkey, g.slot_id,
        g.ticket_deadline, g.status AS grant_status,
        g.generation AS grant_generation, g.allowed_models, g.route_provider,
@@ -238,6 +239,7 @@ type ListInferenceRequestsForBackfillRow struct {
 	OpenrouterAttempts  int32              `json:"openrouterAttempts"`
 	FallbackPhase       int32              `json:"fallbackPhase"`
 	TerminalErrorCode   pgtype.Text        `json:"terminalErrorCode"`
+	LedgerCostMicrousd  int64              `json:"ledgerCostMicrousd"`
 	AgentID             pgtype.UUID        `json:"agentId"`
 	BenchVersion        int32              `json:"benchVersion"`
 	ValidatorHotkey     string             `json:"validatorHotkey"`
@@ -297,6 +299,7 @@ func (q *Queries) ListInferenceRequestsForBackfill(ctx context.Context, arg List
 			&i.OpenrouterAttempts,
 			&i.FallbackPhase,
 			&i.TerminalErrorCode,
+			&i.LedgerCostMicrousd,
 			&i.AgentID,
 			&i.BenchVersion,
 			&i.ValidatorHotkey,
