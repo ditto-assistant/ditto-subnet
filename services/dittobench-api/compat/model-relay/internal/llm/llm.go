@@ -14,10 +14,13 @@ const (
 	// model. Bump it here (a network-wide model change), then redeploy.
 	LockedHarnessModel = "qwen/qwen3-32b"
 
-	// V7HarnessModel is the consensus model for the v7 benchmark contract.
+	// V7HarnessModel is the consensus model for the v7..v18 benchmark contracts.
 	// Historical versions remain pinned to LockedHarnessModel so replaying an
 	// old ticket cannot silently cross the model boundary.
 	V7HarnessModel = "openai/gpt-oss-20b"
+
+	// V19HarnessModel is the consensus model for bench v19 and later.
+	V19HarnessModel = "z-ai/glm-5.3-flash"
 
 	// LockedUpstreamModel is the same locked model in the form the Chutes
 	// gateway serves it (TEE, hardware-attested). cmd/model-relay forces this id
@@ -38,8 +41,12 @@ const (
 func HarnessModel() string { return LockedHarnessModel }
 
 // HarnessModelForVersion returns the immutable model identity for a benchmark
-// contract. The v7 boundary is intentionally explicit and not env-tunable.
+// contract. The v7 and v19 boundaries are intentionally explicit and not
+// env-tunable.
 func HarnessModelForVersion(benchVersion int) string {
+	if benchVersion >= 19 {
+		return V19HarnessModel
+	}
 	if benchVersion >= 7 {
 		return V7HarnessModel
 	}

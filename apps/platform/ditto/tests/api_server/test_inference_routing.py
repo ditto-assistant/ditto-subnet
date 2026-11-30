@@ -100,12 +100,14 @@ def test_benchmark_model_switches_to_glm_5_3_flash_at_v19() -> None:
         V19_MODEL,
         aggregate_route_models,
         benchmark_model,
+        benchmark_reasoning,
     )
 
     assert benchmark_model(6) == "qwen/qwen3-32b"
     assert benchmark_model(7) == V7_MODEL
     assert benchmark_model(18) == V7_MODEL
     assert benchmark_model(19) == V19_MODEL == "z-ai/glm-5.3-flash"
+    assert benchmark_reasoning(V19_MODEL) == {"effort": "medium", "exclude": True}
     assert V19_MODEL in aggregate_route_models()
     assert V7_MODEL in aggregate_route_models()
 

@@ -548,7 +548,9 @@ def format_estimate(estimate_: dict[str, Any] | None, bench_version: int) -> str
     normalized = estimate_["normalized_cost_nano_usd"] / 1e9
     factor = estimate_["factor_bps"] / 10_000
     reference_usd = (
-        REFERENCE_NANO_USD_V2
+        REFERENCE_NANO_USD_V3
+        if bench_version >= PRICED_COST_V3_MIN_BENCH_VERSION
+        else REFERENCE_NANO_USD_V2
         if bench_version >= PRICED_COST_V2_MIN_BENCH_VERSION
         else REFERENCE_NANO_USD
     ) / 1e9
@@ -592,17 +594,29 @@ def format_estimate(estimate_: dict[str, Any] | None, bench_version: int) -> str
             f"warning: {estimate_['usage_missing']} call(s) returned no usage; "
             "the estimate is a lower bound"
         )
+    v3 = bench_version >= PRICED_COST_V3_MIN_BENCH_VERSION
     lines += [
-        "Validators price prompt $0.07/M, completion (reasoning included) $0.15/M,",
+        (
+            "Validators price prompt $0.04/M, completion (reasoning included) $0.12/M,"
+            if v3
+            else "Validators price prompt $0.07/M, completion (reasoning included) $0.15/M,"
+        ),
         "embeddings $0.004/M and decision-lane input $0.042/M at locked rates, and",
         (
-            "multiply the composite by 1.0 up to $0.50 per 350 cases, 0.65 at $0.75"
+            "multiply the composite by 1.0 up to $0.10 per 350 cases, 0.95 at $0.20,"
+            " 0.75 at $0.30, 0.5 at $0.40 and 0.2 from $0.50 (bench 19+)."
+            if v3
+            else "multiply the composite by 1.0 up to $0.50 per 350 cases, 0.65 at $0.75"
             " and 0.3 from $1.00 (bench 17+)."
             if bench_version >= PRICED_COST_V2_MIN_BENCH_VERSION
             else "multiply the composite by 1.0 up to $1.00 per 350 cases, 0.8 at"
             " $1.50 and 0.6 from $2.00 (bench 16)."
         ),
         "Fewer, shorter prompts (for example a pruned tool catalog) raise the",
-        "factor. Local chat may differ from the validators' gpt-oss-20b.",
+        (
+            "factor. Local chat may differ from the validators' z-ai/glm-5.3-flash."
+            if v3
+            else "factor. Local chat may differ from the validators' gpt-oss-20b."
+        ),
     ]
     return "\n".join(lines)

@@ -48,10 +48,11 @@ def benchmark_reasoning(model: str) -> dict[str, Any] | None:
         # latency, or token accounting. The trusted proxy strips reasoning
         # details from its public response, so exclude them upstream as well.
         return {"effort": "medium", "exclude": True}
-    if model == FRONTIER_ORACLE_MODEL:
-        # The frontier oracle's model (SN-496) gets the same pinned contract:
-        # medium effort unless a v9+ caller picks one, and reasoning excluded
-        # from the response, so neither provider defaults nor privacy drift.
+    if model in {V19_MODEL, FRONTIER_ORACLE_MODEL}:
+        # Bench v19+ main model (z-ai/glm-5.3-flash) and frontier oracle (SN-496)
+        # share the same pinned contract: medium effort unless a v9+ caller picks
+        # low/medium/high, and reasoning excluded from the response, so neither
+        # provider defaults nor privacy drift.
         return {"effort": "medium", "exclude": True}
     return None
 
