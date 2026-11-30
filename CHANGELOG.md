@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.517.0 (2026-11-30)
+
+### Features
+
+- **scorer,validator**: Wire wave-scoped POST /seed lane, 30m/45m budgets, and activate default
+  (SN-508) ([#3653](https://github.com/ditto-assistant/ditto-subnet/pull/3653),
+  [`635d300`](https://github.com/ditto-assistant/ditto-subnet/commit/635d300a0f3654aba081b2fb82291400b6654587))
+
+
 ## v0.516.0 (2026-11-30)
 
 ### Features
