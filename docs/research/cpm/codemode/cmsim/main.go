@@ -1,0 +1,724 @@
+// Command cmsim is a research-only Code Mode simulator over public DittoBench
+// tool cases (CPM PoC, docs/research/cpm/codemode/). It is not a score path.
+//
+// It generates the public rehearsal dataset for each seed, runs model-written
+// run_code scripts the way Ditto's backend does (go-toolscript natively, with a
+// synchronous Goja fallback), serves non-memory tools from the validator's own
+// toolexec fixtures, answers memory tools from the seeded haystack with BM25,
+// and grades an episode with the production tool-case grader.
+//
+// It imports dittobench-api internals, so it builds only inside that module:
+// copy it to services/dittobench-api/cmd/cmsim and build with an alternate
+// modfile so the tracked go.mod is untouched (see ../README.md, Reproduce).
+// It lives under docs/ (release-ignored) so it never cuts a component release.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dop251/goja"
+	toolscript "github.com/omniaura/go-toolscript"
+
+	"github.com/ditto-assistant/dittobench-api/internal/scorer"
+	"github.com/ditto-assistant/dittobench-datagen/datagen"
+	"github.com/ditto-assistant/dittobench-datagen/gen"
+	"github.com/ditto-assistant/dittobench-datagen/grade"
+	"github.com/ditto-assistant/dittobench-datagen/protocol"
+	"github.com/ditto-assistant/dittobench-datagen/toolexec"
+)
+
+const benchVersion = 18
+
+type seedEnv struct {
+	seed     int64
+	cases    map[string]protocol.ToolCase
+	order    []string
+	fixtures map[string]toolexec.Fixture
+	catalog  []protocol.ToolDefinition
+	names    map[string]bool
+	mem      *memStore
+}
+
+type episode struct {
+	env   *seedEnv
+	tc    protocol.ToolCase
+	srv   *toolexec.Server
+	calls []protocol.ObservedToolCall
+	mu    sync.Mutex
+}
+
+var (
+	envs     = map[int64]*seedEnv{}
+	episodes = map[string]*episode{}
+	epMu     sync.Mutex
+	epNext   int
+)
+
+func main() {
+	seedsFlag := flag.String("seeds", "42", "comma-separated seeds")
+	port := flag.Int("port", 8765, "listen port (127.0.0.1)")
+	runSize := flag.String("run-size", "full", "profile")
+	dittoSchemas := flag.Bool("ditto-schemas", false, "serve Ditto's production memory tool schemas and result shapes instead of the bench's")
+	flag.Parse()
+	prof, ok := gen.ProfileForVersion(*runSize, benchVersion)
+	if !ok {
+		log.Fatalf("unknown run size %q", *runSize)
+	}
+	for _, s := range strings.Split(*seedsFlag, ",") {
+		seed, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+		if err != nil {
+			log.Fatal(err)
+		}
+		art, err := gen.GenerateDatasetWithSurface(seed, prof, benchVersion, gen.SurfaceOptions{})
+		if err != nil {
+			log.Fatalf("seed %d: %v", seed, err)
+		}
+		env := &seedEnv{seed: seed, cases: map[string]protocol.ToolCase{}, fixtures: map[string]toolexec.Fixture{}, names: map[string]bool{}}
+		for _, c := range art.ToolCases {
+			env.cases[c.ID] = c
+			env.order = append(env.order, c.ID)
+			env.fixtures[c.ID] = toolexec.BuildFixtureForVersion(seed, c, benchVersion)
+		}
+		env.catalog = art.Catalog
+		if *dittoSchemas {
+			env.catalog = withDittoMemorySchemas(env.catalog)
+		}
+		for _, t := range env.catalog {
+			env.names[t.Name] = true
+		}
+		env.mem = newMemStore(art)
+		env.mem.ditto = *dittoSchemas
+		envs[seed] = env
+		log.Printf("seed %d: %d tool cases, %d catalog tools, %d memory pairs, %d subjects", seed, len(env.order), len(env.catalog), len(env.mem.pairs), len(env.mem.subjects))
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /cases", handleCases)
+	mux.HandleFunc("GET /catalog", handleCatalog)
+	mux.HandleFunc("POST /begin", handleBegin)
+	mux.HandleFunc("POST /exec", handleExec)
+	mux.HandleFunc("POST /score", handleScore)
+	addr := fmt.Sprintf("127.0.0.1:%d", *port)
+	log.Printf("cmsim listening on %s", addr)
+	log.Fatal(http.ListenAndServe(addr, mux))
+}
+
+func seedParam(r *http.Request) (*seedEnv, error) {
+	seed, err := strconv.ParseInt(r.URL.Query().Get("seed"), 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	env := envs[seed]
+	if env == nil {
+		return nil, fmt.Errorf("seed %d not loaded", seed)
+	}
+	return env, nil
+}
+
+func handleCases(w http.ResponseWriter, r *http.Request) {
+	env, err := seedParam(r)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	type pub struct {
+		ID           string   `json:"id"`
+		Category     string   `json:"category"`
+		Prompt       string   `json:"prompt"`
+		Expected     []string `json:"expected"`
+		MaxToolCalls int      `json:"max_tool_calls"`
+	}
+	out := []pub{}
+	for _, id := range env.order {
+		c := env.cases[id]
+		p := pub{ID: c.ID, Category: c.Category, Prompt: c.Prompt, MaxToolCalls: c.MaxToolCalls}
+		for _, e := range c.ExpectedTools {
+			p.Expected = append(p.Expected, e.Name)
+		}
+		out = append(out, p)
+	}
+	writeJSON(w, out)
+}
+
+func handleCatalog(w http.ResponseWriter, r *http.Request) {
+	env, err := seedParam(r)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	writeJSON(w, env.catalog)
+}
+
+func handleBegin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Seed   int64  `json:"seed"`
+		CaseID string `json:"case_id"`
+	}
+	if json.NewDecoder(r.Body).Decode(&req) != nil {
+		http.Error(w, "bad body", 400)
+		return
+	}
+	env := envs[req.Seed]
+	if env == nil {
+		http.Error(w, "seed not loaded", 400)
+		return
+	}
+	tc, ok := env.cases[req.CaseID]
+	if !ok {
+		http.Error(w, "unknown case", 400)
+		return
+	}
+	srv := toolexec.NewServer()
+	srv.Register(tc.ID, env.fixtures[tc.ID])
+	epMu.Lock()
+	epNext++
+	id := strconv.Itoa(epNext)
+	episodes[id] = &episode{env: env, tc: tc, srv: srv}
+	epMu.Unlock()
+	writeJSON(w, map[string]string{"episode": id})
+}
+
+func getEpisode(id string) *episode {
+	epMu.Lock()
+	defer epMu.Unlock()
+	return episodes[id]
+}
+
+// resolve maps mcp.<tool> and mcp.<server>.<tool> to a catalog name.
+func (e *episode) resolve(path []string) (string, bool) {
+	if len(path) == 1 && e.env.names[path[0]] {
+		return path[0], true
+	}
+	if len(path) == 2 {
+		n := path[0] + "_" + path[1]
+		if e.env.names[n] {
+			return n, true
+		}
+		if e.env.names[path[1]] {
+			return path[1], true
+		}
+	}
+	return "", false
+}
+
+// dispatch runs one tool call and records it.
+func (e *episode) dispatch(name string, arg any) any {
+	raw, _ := json.Marshal(arg)
+	if arg == nil {
+		raw = []byte("{}")
+	}
+	e.mu.Lock()
+	hop := len(e.calls)
+	e.calls = append(e.calls, protocol.ObservedToolCall{Name: name, Args: raw, Hop: hop})
+	e.mu.Unlock()
+	if !toolexec.Serves(name) {
+		var v any
+		b, _ := json.Marshal(e.env.mem.call(name, raw))
+		_ = json.Unmarshal(b, &v)
+		return v
+	}
+	body, _ := json.Marshal(protocol.ToolExecRequest{CaseID: e.tc.ID, UserID: "miner", Name: name, Args: raw, Hop: hop})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/tool", bytes.NewReader(body))
+	e.srv.ServeHTTP(rec, req)
+	var resp protocol.ToolExecResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		return map[string]any{"error": strings.TrimSpace(rec.Body.String())}
+	}
+	if resp.Error != "" {
+		return map[string]any{"error": resp.Error}
+	}
+	var parsed any
+	if json.Unmarshal([]byte(resp.Result), &parsed) == nil {
+		if _, isStr := parsed.(string); !isStr {
+			return parsed
+		}
+	}
+	return resp.Result
+}
+
+type execResult struct {
+	Engine  string   `json:"engine"` // native | javascript | none
+	Value   any      `json:"value"`
+	Console []string `json:"console"`
+	Error   string   `json:"error,omitempty"`
+	Calls   int      `json:"calls"`
+	Native  bool     `json:"native_compiled"`
+	Millis  int64    `json:"ms"`
+}
+
+func handleExec(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Episode string `json:"episode"`
+		Code    string `json:"code"`
+	}
+	if json.NewDecoder(r.Body).Decode(&req) != nil {
+		http.Error(w, "bad body", 400)
+		return
+	}
+	e := getEpisode(req.Episode)
+	if e == nil {
+		http.Error(w, "unknown episode", 400)
+		return
+	}
+	start := time.Now()
+	res := e.run(req.Code)
+	res.Millis = time.Since(start).Milliseconds()
+	writeJSON(w, res)
+}
+
+const maxCalls = 64
+
+func (e *episode) run(code string) execResult {
+	var console []string
+	before := len(e.calls)
+	prog, err := toolscript.Compile(code, toolscript.CompileOptions{
+		Resolve: e.resolve,
+		ResolveCall: func(raw string) (string, bool) {
+			return raw, e.env.names[raw]
+		},
+		Batches: true,
+	})
+	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		out, xerr := prog.Execute(ctx, toolscript.ExecuteOptions{
+			Dispatch: func(_ context.Context, name string, arg any) (any, error) {
+				return e.dispatch(name, arg), nil
+			},
+			Console:  func(_ string, line string) { console = append(console, line) },
+			MaxCalls: maxCalls,
+		})
+		if errors.Is(xerr, toolscript.ErrRuntimeUnsupported) && out.Calls == 0 {
+			return e.runGoja(code, true)
+		}
+		res := execResult{Engine: "native", Native: true, Console: console, Calls: len(e.calls) - before}
+		if xerr != nil {
+			res.Error = xerr.Error()
+		} else {
+			b, merr := toolscript.MarshalExport(out.Value)
+			if merr == nil {
+				var v any
+				_ = json.Unmarshal(b, &v)
+				res.Value = v
+			}
+		}
+		return res
+	}
+	if !errors.Is(err, toolscript.ErrUnsupported) {
+		return execResult{Engine: "none", Error: err.Error()}
+	}
+	return e.runGoja(code, false)
+}
+
+// runGoja mirrors the backend's synchronous fallback VM: the script is wrapped
+// in a function, tools return directly and there is no Promise global.
+func (e *episode) runGoja(code string, native bool) execResult {
+	vm := goja.New()
+	// A model-written runaway recursion must become a RangeError, not a fatal
+	// Go stack overflow that kills the whole simulator.
+	vm.SetMaxCallStackSize(512)
+	var console []string
+	before := len(e.calls)
+	_ = vm.GlobalObject().Delete("Promise")
+	callTool := func(name string, arg goja.Value) goja.Value {
+		if len(e.calls)-before >= maxCalls {
+			panic(vm.NewGoError(fmt.Errorf("tool call limit reached")))
+		}
+		var a any
+		if arg != nil && !goja.IsUndefined(arg) && !goja.IsNull(arg) {
+			a = arg.Export()
+		}
+		return vm.ToValue(e.dispatch(name, a))
+	}
+	mcp := vm.NewObject()
+	servers := map[string]*goja.Object{}
+	for name := range e.env.names {
+		n := name
+		_ = mcp.Set(n, func(call goja.FunctionCall) goja.Value { return callTool(n, call.Argument(0)) })
+		if i := strings.Index(n, "_"); i > 0 {
+			srv := n[:i]
+			o := servers[srv]
+			if o == nil {
+				o = vm.NewObject()
+				servers[srv] = o
+			}
+			_ = o.Set(n[i+1:], func(call goja.FunctionCall) goja.Value { return callTool(n, call.Argument(0)) })
+		}
+	}
+	for srv, o := range servers {
+		if mcp.Get(srv) == nil {
+			_ = mcp.Set(srv, o)
+		}
+	}
+	_ = mcp.Set("call", func(call goja.FunctionCall) goja.Value {
+		n := call.Argument(0).String()
+		if !e.env.names[n] {
+			panic(vm.NewTypeError("unknown tool: " + n))
+		}
+		return callTool(n, call.Argument(1))
+	})
+	_ = vm.Set("mcp", mcp)
+	_ = vm.Set("tools", mcp)
+	cons := vm.NewObject()
+	logf := func(call goja.FunctionCall) goja.Value {
+		parts := []string{}
+		for _, a := range call.Arguments {
+			if o, ok := a.(*goja.Object); ok {
+				b, _ := json.Marshal(o.Export())
+				parts = append(parts, string(b))
+			} else {
+				parts = append(parts, a.String())
+			}
+		}
+		console = append(console, strings.Join(parts, " "))
+		return goja.Undefined()
+	}
+	for _, k := range []string{"log", "info", "warn", "error", "debug"} {
+		_ = cons.Set(k, logf)
+	}
+	_ = vm.Set("console", cons)
+	timer := time.AfterFunc(20*time.Second, func() { vm.Interrupt("code execution timed out") })
+	defer timer.Stop()
+	v, err := vm.RunString("(function(){\n" + code + "\n})()")
+	res := execResult{Engine: "javascript", Native: native, Console: console, Calls: len(e.calls) - before}
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	if v != nil && !goja.IsUndefined(v) {
+		b, merr := json.Marshal(v.Export())
+		if merr == nil {
+			var x any
+			_ = json.Unmarshal(b, &x)
+			res.Value = x
+		}
+	}
+	return res
+}
+
+func handleScore(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Episode   string `json:"episode"`
+		FinalText string `json:"final_text"`
+		Answer    string `json:"answer"`
+		Abstain   bool   `json:"abstain"`
+	}
+	if json.NewDecoder(r.Body).Decode(&req) != nil {
+		http.Error(w, "bad body", 400)
+		return
+	}
+	e := getEpisode(req.Episode)
+	if e == nil {
+		http.Error(w, "unknown episode", 400)
+		return
+	}
+	e.mu.Lock()
+	calls := append([]protocol.ObservedToolCall(nil), e.calls...)
+	e.mu.Unlock()
+	resp := protocol.RunResponse{FinalText: req.FinalText, ToolCalls: calls, Answer: req.Answer, Abstain: req.Abstain}
+	observed := e.srv.Observed(e.tc.ID)
+	// Mirrors the scored run path (cmd/dittobench-api/main.go) minus the relay-
+	// and catalog-provenance gates, which need a live inference broker.
+	cs := scorer.ScoreToolCaseObservedForVersion(e.tc, resp, true, observed, scorer.ScopePractice, benchVersion)
+	reply := grade.ReplyAsRead(benchVersion, resp).FinalText
+	fixture := e.env.fixtures[e.tc.ID]
+	if datagen.IsResultUsage(e.tc.Category) {
+		cs = scorer.ComposeResultUsageForVersion(benchVersion, cs, reply, fixture.NeedleValue(), fixture.DecoyValue())
+	} else {
+		cs = scorer.FinishTool(cs)
+		cs = scorer.ApplyV18UnlinkedReply(benchVersion, scorer.ParseUnlinkedReplyPosture(""), e.tc, cs, reply)
+	}
+	cs = scorer.ApplyTrajectoryMismatchForCase(benchVersion, e.tc, cs, resp.ToolCalls, observed)
+	if len(observed) == 0 && toolexec.Observable(e.tc) {
+		cs = scorer.CapUnobservedForVersion(cs, scorer.ScopePractice, benchVersion)
+	}
+	writeJSON(w, map[string]any{"score": cs, "calls": calls, "observed": len(observed)})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// ---- memory tools: BM25 over the seeded haystack ----
+
+type memStore struct {
+	pairs    []protocol.MemoryPair
+	byID     map[string]int
+	tf       []map[string]int
+	lens     []int
+	df       map[string]int
+	avg      float64
+	subjects []protocol.Subject
+	subjPair map[string][]string
+	ditto    bool // production result shapes: {memories:[{id,...}]}, fetch by ids
+}
+
+var tokRe = regexp.MustCompile(`[a-z0-9]+`)
+
+func tokens(s string) []string { return tokRe.FindAllString(strings.ToLower(s), -1) }
+
+func newMemStore(art gen.DatasetArtifact) *memStore {
+	m := &memStore{byID: map[string]int{}, df: map[string]int{}, subjPair: map[string][]string{}}
+	add := func(p protocol.MemoryPair) {
+		if _, dup := m.byID[p.PairID]; dup {
+			return
+		}
+		m.byID[p.PairID] = len(m.pairs)
+		m.pairs = append(m.pairs, p)
+	}
+	for _, w := range art.MemoryWaves {
+		if w.UserID != "" && w.UserID != "miner" {
+			continue
+		}
+		for _, p := range w.Pairs {
+			add(p)
+		}
+		m.subjects = append(m.subjects, w.Subjects...)
+		for _, l := range w.Links {
+			m.subjPair[l.SubjectID] = append(m.subjPair[l.SubjectID], l.PairID)
+		}
+	}
+	for _, c := range art.ToolCases {
+		for _, p := range c.PrerequisitePairs {
+			add(p)
+		}
+	}
+	total := 0
+	for _, p := range m.pairs {
+		tf := map[string]int{}
+		toks := tokens(p.Prompt + " " + p.Response)
+		for _, t := range toks {
+			tf[t]++
+		}
+		for t := range tf {
+			m.df[t]++
+		}
+		m.tf = append(m.tf, tf)
+		m.lens = append(m.lens, len(toks))
+		total += len(toks)
+	}
+	if len(m.pairs) > 0 {
+		m.avg = float64(total) / float64(len(m.pairs))
+	}
+	return m
+}
+
+func (m *memStore) rank(q string, allowed map[string]bool) []int {
+	qs := tokens(q)
+	n := float64(len(m.pairs))
+	type sc struct {
+		i int
+		s float64
+	}
+	var out []sc
+	for i := range m.pairs {
+		if allowed != nil && !allowed[m.pairs[i].PairID] {
+			continue
+		}
+		s := 0.0
+		for _, t := range qs {
+			f := float64(m.tf[i][t])
+			if f == 0 {
+				continue
+			}
+			idf := math.Log(1 + (n-float64(m.df[t])+0.5)/(float64(m.df[t])+0.5))
+			s += idf * f * 2.2 / (f + 1.2*(0.25+0.75*float64(m.lens[i])/m.avg))
+		}
+		if s > 0 {
+			out = append(out, sc{i, s})
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].s > out[b].s })
+	idx := []int{}
+	for _, o := range out {
+		idx = append(idx, o.i)
+	}
+	return idx
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+func (m *memStore) search(queries []string, allowed map[string]bool) any {
+	best := map[int]int{}
+	order := []int{}
+	for _, q := range queries {
+		for r, i := range m.rank(q, allowed) {
+			if r >= 8 {
+				break
+			}
+			if _, ok := best[i]; !ok {
+				best[i] = r
+				order = append(order, i)
+			} else if r < best[i] {
+				best[i] = r
+			}
+		}
+	}
+	sort.SliceStable(order, func(a, b int) bool { return best[order[a]] < best[order[b]] })
+	if len(order) > 10 {
+		order = order[:10]
+	}
+	res := []map[string]any{}
+	for _, i := range order {
+		p := m.pairs[i]
+		if m.ditto {
+			res = append(res, map[string]any{"id": p.PairID, "timestamp": p.Timestamp, "user": clip(p.Prompt, 220), "ditto": clip(p.Response, 120)})
+			continue
+		}
+		res = append(res, map[string]any{"pair_id": p.PairID, "timestamp": p.Timestamp, "summary": clip(p.Prompt, 220) + " → " + clip(p.Response, 120)})
+	}
+	if m.ditto {
+		return map[string]any{"memories": res}
+	}
+	return map[string]any{"results": res}
+}
+
+func (m *memStore) call(name string, raw json.RawMessage) any {
+	var a struct {
+		Queries   []string `json:"queries"`
+		Query     string   `json:"query"`
+		PairIDs   []string `json:"pairIds"`
+		IDs       []string `json:"ids"`
+		SubjectID string   `json:"subject_id"`
+	}
+	_ = json.Unmarshal(raw, &a)
+	if a.Query != "" {
+		a.Queries = append(a.Queries, a.Query)
+	}
+	switch name {
+	case "search_memories":
+		if len(a.Queries) == 0 {
+			return map[string]any{"error": "queries is required"}
+		}
+		return m.search(a.Queries, nil)
+	case "fetch_memories":
+		out := []map[string]any{}
+		missing := []string{}
+		if m.ditto {
+			// Production schema: ids is required; the bench's pairIds is unknown.
+			if len(a.IDs) == 0 {
+				return map[string]any{"error": "ids is required"}
+			}
+			for _, id := range a.IDs {
+				if i, ok := m.byID[id]; ok {
+					p := m.pairs[i]
+					out = append(out, map[string]any{"id": p.PairID, "timestamp": p.Timestamp, "user": p.Prompt, "ditto": p.Response})
+				} else {
+					missing = append(missing, id)
+				}
+			}
+			res := map[string]any{"memories": out}
+			if len(missing) > 0 {
+				res["unfetchedIds"] = missing
+			}
+			return res
+		}
+		for _, id := range a.PairIDs {
+			if i, ok := m.byID[id]; ok {
+				p := m.pairs[i]
+				out = append(out, map[string]any{"pair_id": p.PairID, "timestamp": p.Timestamp, "prompt": p.Prompt, "response": p.Response})
+			} else {
+				missing = append(missing, id)
+			}
+		}
+		res := map[string]any{"memories": out}
+		if len(missing) > 0 {
+			res["missing"] = missing
+		}
+		return res
+	case "search_subjects":
+		if len(a.Queries) == 0 {
+			return map[string]any{"error": "queries is required"}
+		}
+		type sc struct {
+			s   protocol.Subject
+			hit int
+		}
+		var hits []sc
+		for _, s := range m.subjects {
+			text := tokens(s.SubjectText + " " + s.DescriptionText)
+			set := map[string]bool{}
+			for _, t := range text {
+				set[t] = true
+			}
+			h := 0
+			for _, q := range a.Queries {
+				for _, t := range tokens(q) {
+					if set[t] {
+						h++
+					}
+				}
+			}
+			if h > 0 {
+				hits = append(hits, sc{s, h})
+			}
+		}
+		sort.SliceStable(hits, func(i, j int) bool { return hits[i].hit > hits[j].hit })
+		out := []map[string]any{}
+		for i, h := range hits {
+			if i >= 8 {
+				break
+			}
+			out = append(out, map[string]any{"id": h.s.ID, "name": h.s.SubjectText, "description": h.s.DescriptionText})
+		}
+		return map[string]any{"subjects": out}
+	case "search_memories_in_subjects":
+		allowed := map[string]bool{}
+		for _, id := range m.subjPair[a.SubjectID] {
+			allowed[id] = true
+		}
+		if len(allowed) == 0 {
+			return map[string]any{"error": "unknown subject_id"}
+		}
+		if len(a.Queries) == 0 {
+			return map[string]any{"error": "queries is required"}
+		}
+		return m.search(a.Queries, allowed)
+	}
+	return map[string]any{"error": "unknown memory tool"}
+}
+
+// withDittoMemorySchemas swaps the bench's memory tool definitions for the
+// production ones (pkg/services/toolengine seed, 2026-11-29).
+func withDittoMemorySchemas(catalog []protocol.ToolDefinition) []protocol.ToolDefinition {
+	prod := map[string]protocol.ToolDefinition{}
+	for _, raw := range []string{
+		`{"name":"search_memories","description":"Semantic search over the user's saved memories. ` + "`queries`" + ` is REQUIRED: pass one or more natural-language queries describing what to find; returns matching memory snippets with ids.","parameters":{"type":"object","required":["queries"],"properties":{"queries":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer"},"since":{"type":"string"},"until":{"type":"string"}}}}`,
+		`{"name":"fetch_memories","description":"Fetch full memory content by id (ids returned from search_memories).","parameters":{"type":"object","required":["ids"],"properties":{"ids":{"type":"array","items":{"type":"string"}}}}}`,
+	} {
+		var t protocol.ToolDefinition
+		if err := json.Unmarshal([]byte(raw), &t); err != nil {
+			panic(err)
+		}
+		prod[t.Name] = t
+	}
+	out := make([]protocol.ToolDefinition, 0, len(catalog))
+	for _, t := range catalog {
+		if p, ok := prod[t.Name]; ok {
+			t = p
+		}
+		out = append(out, t)
+	}
+	return out
+}
