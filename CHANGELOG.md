@@ -2,6 +2,45 @@
 
 <!-- version list -->
 
+## v0.513.0 (2026-11-30)
+
+### Bug Fixes
+
+- Refresh validator Docker CLI images
+  ([#3416](https://github.com/ditto-assistant/ditto-subnet/pull/3416),
+  [`37c3125`](https://github.com/ditto-assistant/ditto-subnet/commit/37c31250d37c476c4e9eeca7d80785ac410687e9))
+
+### Chores
+
+- **deps**: Bump tokio from 1.53.1 to 1.53.2 in /miners/dittobench-coding-starter-kit
+  ([#2814](https://github.com/ditto-assistant/ditto-subnet/pull/2814),
+  [`038b452`](https://github.com/ditto-assistant/ditto-subnet/commit/038b452c7673a9fa54a89fe8d4d501b93bc4e16a))
+
+- **deps-dev**: Bump @faircopy/astro from 1.21.1 to 1.27.3 in /apps/platform
+  ([#3527](https://github.com/ditto-assistant/ditto-subnet/pull/3527),
+  [`1a5da46`](https://github.com/ditto-assistant/ditto-subnet/commit/1a5da4609bfb81f3dbbdc11268fb33143dbb7b4c))
+
+- **deps-dev**: Bump faircopy from 1.15.0 to 1.27.3 in /apps/platform
+  ([#3526](https://github.com/ditto-assistant/ditto-subnet/pull/3526),
+  [`9da9237`](https://github.com/ditto-assistant/ditto-subnet/commit/9da9237370df16c56216e48a3d0e1cc12c41ce09))
+
+- **deps-dev**: Bump prettier from 3.8.0 to 3.8.5 in /apps/platform/dashboard
+  ([#1021](https://github.com/ditto-assistant/ditto-subnet/pull/1021),
+  [`36a5bf5`](https://github.com/ditto-assistant/ditto-subnet/commit/36a5bf59879501b2e5202193b9c36c696e7956f0))
+
+### Documentation
+
+- Update README for developers and agents
+  ([#3650](https://github.com/ditto-assistant/ditto-subnet/pull/3650),
+  [`d747702`](https://github.com/ditto-assistant/ditto-subnet/commit/d74770234e174b976357d14e31724f4857150e80))
+
+### Features
+
+- **screener,platform,backroom**: Allow gpt-6.1-sol review models
+  ([#3368](https://github.com/ditto-assistant/ditto-subnet/pull/3368),
+  [`fa5da40`](https://github.com/ditto-assistant/ditto-subnet/commit/fa5da4029ea52c37d9a7d2300a7737ce00dd8033))
+
+
 ## v0.512.0 (2026-11-30)
 
 ### Bug Fixes
