@@ -1258,6 +1258,10 @@ class DittobenchClient:
         max_output_tokens: int | None = None,
         cost_ceiling_microusd: int | None = None,
         cost_ceiling_mode: str | None = None,
+        seed_model: str | None = None,
+        seed_cost_ceiling_microusd: int | None = None,
+        seed_request_budget: int | None = None,
+        seed_token_budget: int | None = None,
     ) -> None:
         """Deliver the platform capability directly to the trusted broker."""
         try:
@@ -1286,6 +1290,10 @@ class DittobenchClient:
                 ("max_output_tokens", max_output_tokens),
                 ("cost_ceiling_microusd", cost_ceiling_microusd),
                 ("cost_ceiling_mode", cost_ceiling_mode),
+                ("seed_model", seed_model),
+                ("seed_cost_ceiling_microusd", seed_cost_ceiling_microusd),
+                ("seed_request_budget", seed_request_budget),
+                ("seed_token_budget", seed_token_budget),
             ):
                 if value is not None:
                     activation[name] = value

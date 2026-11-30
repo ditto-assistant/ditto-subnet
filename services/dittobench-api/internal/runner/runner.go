@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/ditto-assistant/dittobench-api/internal/netguard"
@@ -211,12 +212,52 @@ func RunHarness(ctx context.Context, harnessURL string, ds protocol.Dataset, too
 	return out, nil
 }
 
-// v7SeedTimeout bounds a /seed call for bench_version >= 7 haystacks, which
-// are ~10x denser than the historical suites and can take a CPU-only embedder
-// well past the 5-minute default. An explicit DITTOBENCH_SEED_TIMEOUT still
-// applies to every version via the max() in seedTimeoutFor. Overridable via
-// DITTOBENCH_V7_SEED_TIMEOUT.
-var v7SeedTimeout = envDuration("DITTOBENCH_V7_SEED_TIMEOUT", 15*time.Minute)
+// v7SeedTimeout bounds a single /seed wave call for bench_version >= 7
+// haystacks. Raised to 30m (1800s) for SN-508 dedicated seeding-phase KG
+// extraction alongside a per-run cumulative seeding budget (45m canonical,
+// 30m generator rounds). Overridable via DITTOBENCH_V7_SEED_TIMEOUT.
+var v7SeedTimeout = envDuration("DITTOBENCH_V7_SEED_TIMEOUT", 30*time.Minute)
+
+// SeedBudget tracks cumulative wall-clock time spent inside POST /seed across
+// all waves of a single run (SN-508: 45m per canonical run, 30m per generator
+// round). A nil SeedBudget imposes no cumulative cap beyond each wave's own
+// per-call timeout.
+type SeedBudget struct {
+	mu      sync.Mutex
+	limit   time.Duration
+	elapsed time.Duration
+}
+
+// NewSeedBudget returns a cumulative /seed wall-clock budget. A non-positive
+// limit returns nil (unbounded cumulative time; per-wave timeout still holds).
+func NewSeedBudget(limit time.Duration) *SeedBudget {
+	if limit <= 0 {
+		return nil
+	}
+	return &SeedBudget{limit: limit}
+}
+
+// Remaining returns the wall-clock duration left in the cumulative /seed budget.
+func (b *SeedBudget) Remaining() time.Duration {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.elapsed >= b.limit {
+		return 0
+	}
+	return b.limit - b.elapsed
+}
+
+func (b *SeedBudget) consume(d time.Duration) {
+	if b == nil || d <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.elapsed += d
+	b.mu.Unlock()
+}
 
 // seedTimeoutFor selects the /seed deadline for a bench version: pre-v7 keeps
 // the historical timeout; v7 gets at least v7SeedTimeout (an operator-raised
@@ -238,7 +279,37 @@ func Seed(ctx context.Context, harnessURL string, req protocol.SeedRequest) (pro
 // bytes are identical to Seed for every version — only the client-side timeout
 // differs (v7 haystacks are much larger).
 func SeedForVersion(parent context.Context, harnessURL string, req protocol.SeedRequest, benchVersion int) (protocol.SeedResponse, error) {
+	return SeedForVersionWithBudget(parent, harnessURL, req, benchVersion, nil)
+}
+
+// SeedForVersionWithBudget runs SeedForVersion while enforcing an optional
+// cumulative /seed wall-clock budget across waves of a run (SN-508). Each wave
+// is bounded by min(seedTimeoutFor(benchVersion), budget.Remaining()), and
+// exhausting the cumulative budget returns ErrSeedDeadlineExceeded.
+func SeedForVersionWithBudget(
+	parent context.Context,
+	harnessURL string,
+	req protocol.SeedRequest,
+	benchVersion int,
+	budget *SeedBudget,
+) (protocol.SeedResponse, error) {
 	timeout := seedTimeoutFor(benchVersion)
+	if budget != nil {
+		remaining := budget.Remaining()
+		if remaining <= 0 {
+			return protocol.SeedResponse{}, fmt.Errorf("%w: cumulative seeding budget (%s) exhausted", ErrSeedDeadlineExceeded, budget.limit)
+		}
+		if remaining < timeout {
+			timeout = remaining
+		}
+	}
+	started := time.Now()
+	defer func() {
+		if budget != nil {
+			budget.consume(time.Since(started))
+		}
+	}()
+
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
@@ -309,10 +380,11 @@ func marshalSeedRequest(req protocol.SeedRequest, benchVersion int) ([]byte, err
 		return json.Marshal(req)
 	}
 	type v9SeedRequest struct {
-		UserID   string                 `json:"user_id"`
-		Pairs    []protocol.MemoryPair  `json:"pairs"`
-		Subjects []protocol.Subject     `json:"subjects"`
-		Links    []protocol.SubjectLink `json:"links"`
+		UserID               string                 `json:"user_id"`
+		Pairs                []protocol.MemoryPair  `json:"pairs"`
+		Subjects             []protocol.Subject     `json:"subjects"`
+		Links                []protocol.SubjectLink `json:"links"`
+		SeedInferenceBaseURL string                 `json:"seed_inference_base_url,omitempty"`
 	}
 	if req.Pairs == nil {
 		req.Pairs = []protocol.MemoryPair{}
@@ -323,7 +395,13 @@ func marshalSeedRequest(req protocol.SeedRequest, benchVersion int) ([]byte, err
 	if req.Links == nil {
 		req.Links = []protocol.SubjectLink{}
 	}
-	return json.Marshal(v9SeedRequest{UserID: req.UserID, Pairs: req.Pairs, Subjects: req.Subjects, Links: req.Links})
+	return json.Marshal(v9SeedRequest{
+		UserID:               req.UserID,
+		Pairs:                req.Pairs,
+		Subjects:             req.Subjects,
+		Links:                req.Links,
+		SeedInferenceBaseURL: req.SeedInferenceBaseURL,
+	})
 }
 
 // CaseOptions carries the optional observed-execution per-case wire fields: a

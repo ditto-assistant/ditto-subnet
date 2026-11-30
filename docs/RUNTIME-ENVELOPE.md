@@ -38,7 +38,8 @@ stamp is absent.
 | Open files | 1024 | `nofile` |
 | Container start | 120 s | Image unpack and `docker run` |
 | Healthy | 180 s | `/health` must answer |
-| `/seed` | 900 s per call | `seed_deadline_exceeded` |
+| `/seed` | **1,800 s per wave** (45 min cumulative per canonical run; 30 min on generator rounds) | `seed_deadline_exceeded` |
+| `/seed` inference lane | **`z-ai/glm-5.3-flash`**, **$0.50/run** hard cap (`500,000` micro-USD), 20M tokens, 4,096 requests, 16 in flight, 960 RPM (live) | Delivered via wave-scoped `seed_inference_base_url` on `POST /seed` (`bench_version >= 18`), revoked immediately on 2xx ack and blocked during `/run`. Strictly exempt from live QA `priced-cost-v2` and `run-budget-v1` |
 | Per case (`/run`) | 300 s | A timeout scores that case 0 and the run continues |
 | Per run | 9,900 s wall clock | Bounded also by the 180-minute lease, less a 120 s report margin |
 | Concurrency | **8** (live) overlapping `/run` calls | The harness must be safe and inside the memory cap with 8 cases in flight |

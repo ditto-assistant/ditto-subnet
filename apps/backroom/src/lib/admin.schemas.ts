@@ -3839,7 +3839,7 @@ export const seedLaneSettingsSchema = z
   })
 
 export const DEFAULT_SEED_LANE_SETTINGS = {
-  enabled: false,
+  enabled: true,
   model: 'z-ai/glm-5.3-flash',
   prompt_microusd_per_mtok: 52_500,
   completion_microusd_per_mtok: 81_500,

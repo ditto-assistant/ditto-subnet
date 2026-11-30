@@ -200,6 +200,17 @@ type brokerSession struct {
 	decisionPendingBytes uint64
 	decisionInputTokens  uint64
 	decisionOutputTokens uint64
+	// Dedicated POST /seed inference lane (SN-508, seed_lane.go): wave-scoped
+	// capability minted only during active /seed calls, strictly isolated from
+	// QA token/cost accounting and QA grant-denial attribution.
+	seedModel               string
+	seedCostCeilingMicrousd uint64
+	seedRequestBudget       uint64
+	seedTokenBudget         uint64
+	seedInFlight            int
+	seedDispatches          uint64
+	seedWaveContexts        map[string]context.Context
+	seedWaveCancels         map[string]context.CancelFunc
 	// chatConcurrency is the per-source in-flight chat admission for this
 	// session. Zero means brokerPerSourceConcurrency; the scorer raises it to
 	// the run's effective case concurrency so overlapping /run calls are not
@@ -2465,25 +2476,29 @@ func (b *inferenceBroker) prepare(w http.ResponseWriter, r *http.Request) {
 }
 
 type brokerActivation struct {
-	ActivationSecret       string    `json:"activation_secret"`
-	GrantID                string    `json:"grant_id"`
-	AgentID                string    `json:"agent_id,omitempty"`
-	SlotID                 string    `json:"slot_id,omitempty"`
-	TicketDeadline         time.Time `json:"ticket_deadline,omitempty"`
-	Bearer                 string    `json:"bearer"`
-	ProxyURL               string    `json:"proxy_url"`
-	Generation             int       `json:"generation"`
-	ExpiresAt              time.Time `json:"expires_at"`
-	Provider               string    `json:"provider"`
-	ProfileRevision        string    `json:"profile_revision"`
-	Model                  string    `json:"model"`
-	RequestBudget          uint64    `json:"request_budget,omitempty"`
-	TokenBudget            uint64    `json:"token_budget,omitempty"`
-	EmbeddingRequestBudget uint64    `json:"embedding_request_budget,omitempty"`
-	EmbeddingTokenBudget   uint64    `json:"embedding_token_budget,omitempty"`
-	MaxOutputTokens        uint64    `json:"max_output_tokens,omitempty"`
-	CostCeilingMicrousd    uint64    `json:"cost_ceiling_microusd,omitempty"`
-	CostCeilingMode        string    `json:"cost_ceiling_mode,omitempty"`
+	ActivationSecret        string    `json:"activation_secret"`
+	GrantID                 string    `json:"grant_id"`
+	AgentID                 string    `json:"agent_id,omitempty"`
+	SlotID                  string    `json:"slot_id,omitempty"`
+	TicketDeadline          time.Time `json:"ticket_deadline,omitempty"`
+	Bearer                  string    `json:"bearer"`
+	ProxyURL                string    `json:"proxy_url"`
+	Generation              int       `json:"generation"`
+	ExpiresAt               time.Time `json:"expires_at"`
+	Provider                string    `json:"provider"`
+	ProfileRevision         string    `json:"profile_revision"`
+	Model                   string    `json:"model"`
+	RequestBudget           uint64    `json:"request_budget,omitempty"`
+	TokenBudget             uint64    `json:"token_budget,omitempty"`
+	EmbeddingRequestBudget  uint64    `json:"embedding_request_budget,omitempty"`
+	EmbeddingTokenBudget    uint64    `json:"embedding_token_budget,omitempty"`
+	MaxOutputTokens         uint64    `json:"max_output_tokens,omitempty"`
+	CostCeilingMicrousd     uint64    `json:"cost_ceiling_microusd,omitempty"`
+	CostCeilingMode         string    `json:"cost_ceiling_mode,omitempty"`
+	SeedModel               string    `json:"seed_model,omitempty"`
+	SeedCostCeilingMicrousd uint64    `json:"seed_cost_ceiling_microusd,omitempty"`
+	SeedRequestBudget       uint64    `json:"seed_request_budget,omitempty"`
+	SeedTokenBudget         uint64    `json:"seed_token_budget,omitempty"`
 }
 
 type brokerConfirmationGrantWire struct {
@@ -2756,6 +2771,10 @@ func (b *inferenceBroker) activate(w http.ResponseWriter, r *http.Request) {
 	session.maxOutputTokens = activation.MaxOutputTokens
 	session.costCeilingMicrousd = activation.CostCeilingMicrousd
 	session.costCeilingMode = activation.CostCeilingMode
+	session.seedModel = strings.TrimSpace(activation.SeedModel)
+	session.seedCostCeilingMicrousd = activation.SeedCostCeilingMicrousd
+	session.seedRequestBudget = activation.SeedRequestBudget
+	session.seedTokenBudget = activation.SeedTokenBudget
 	session.ticketAgentID = activation.AgentID
 	session.ticketSlotID = activation.SlotID
 	session.ticketDeadline = activation.TicketDeadline
@@ -3196,6 +3215,11 @@ func destroyBrokerSession(session *brokerSession) {
 		cancel()
 	}
 	clear(session.cancels)
+	for _, cancel := range session.seedWaveCancels {
+		cancel()
+	}
+	clear(session.seedWaveCancels)
+	clear(session.seedWaveContexts)
 	clear(session.sourceActiveHandlers)
 	for i := range session.privateKey {
 		session.privateKey[i] = 0
@@ -3316,6 +3340,10 @@ func (b *inferenceBroker) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if rest == "/decisions" && r.Method == http.MethodPost {
 		b.handleDecision(w, r, lease)
+		return
+	}
+	if strings.HasPrefix(rest, "/seed/") {
+		b.handleSeedRoute(w, r, lease, strings.TrimPrefix(rest, "/seed/"))
 		return
 	}
 	// The frozen starter-kit Chutes adapter appends /chat/completions to its
