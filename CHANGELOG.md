@@ -2,6 +2,40 @@
 
 <!-- version list -->
 
+## v0.512.0 (2026-11-30)
+
+### Bug Fixes
+
+- **validator**: Keep an accepted score from being revoked or handed back
+  ([#3608](https://github.com/ditto-assistant/ditto-subnet/pull/3608),
+  [`bc01d61`](https://github.com/ditto-assistant/ditto-subnet/commit/bc01d616f7c99f50436e8f5789f7a92ac3907831))
+
+### Chores
+
+- **deps**: Bump golang.org/x/crypto from 0.58.0 to 0.59.0 in /services/dittobench-api
+  ([#3591](https://github.com/ditto-assistant/ditto-subnet/pull/3591),
+  [`0016dd7`](https://github.com/ditto-assistant/ditto-subnet/commit/0016dd710181f5687e8639e6e5ffe5e843e2e691))
+
+- **deps**: Bump huggingface/text-embeddings-inference from cpu-1.9.3 to cpu-1.10.0 in
+  /apps/platform/docker/embedder
+  ([#3639](https://github.com/ditto-assistant/ditto-subnet/pull/3639),
+  [`cfd2677`](https://github.com/ditto-assistant/ditto-subnet/commit/cfd26777b4a44ee4d1569199ed0c609ed7a3a714))
+
+### Features
+
+- **platform,model-relay**: Per-run ledger cost ceiling with 4110 (default off)
+  ([#3636](https://github.com/ditto-assistant/ditto-subnet/pull/3636),
+  [`909628b`](https://github.com/ditto-assistant/ditto-subnet/commit/909628bc77a16c5e2887abdfa63c1867ec827ec6))
+
+- **scorer**: Confirm 4110 cost-ceiling declines from settled ledger evidence
+  ([#3272](https://github.com/ditto-assistant/ditto-subnet/pull/3272),
+  [`93af257`](https://github.com/ditto-assistant/ditto-subnet/commit/93af2571443c3b25907ab4289f4a908488e7a3f3))
+
+- **validator**: Burn the unpaid fraction of an unattested paid slot
+  ([#3640](https://github.com/ditto-assistant/ditto-subnet/pull/3640),
+  [`ea51cce`](https://github.com/ditto-assistant/ditto-subnet/commit/ea51cced0941917dbe53e4d52db239111a4f997a))
+
+
 ## v0.511.0 (2026-11-30)
 
 ### Features
