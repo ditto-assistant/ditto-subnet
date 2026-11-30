@@ -4886,7 +4886,7 @@ sys.stdout.buffer.write(output)
         exec_args = ["exec"]
         if auth_token:
             exec_args += ["-e", f"HARNESS_AUTH_TOKEN={auth_token}"]
-        return await self._run(
+        code, out = await self._run(
             [
                 *exec_args,
                 container,
@@ -4900,6 +4900,9 @@ sys.stdout.buffer.write(output)
             ],
             timeout=timeout,
         )
+        if auth_token and auth_token in out:
+            out = out.replace(auth_token, "<redacted>")
+        return code, out
 
     async def _with_container_logs(
         self,
@@ -4917,10 +4920,12 @@ sys.stdout.buffer.write(output)
             _code, output = await self._run(["logs", container], timeout=15.0)
             if output.strip():
                 sections.append(f"{label} logs:\n{_log_tail(output)}")
+        auth_token = getattr(self, "_sidecar_auth_tokens", {}).get(gateway_container)
+        if auth_token:
+            detail = detail.replace(auth_token, "<redacted>")
         if not sections:
             return detail
         diagnostics = _log_tail("\n".join(sections))
-        auth_token = getattr(self, "_sidecar_auth_tokens", {}).get(gateway_container)
         if auth_token:
             diagnostics = diagnostics.replace(auth_token, "<redacted>")
         logger.warning("screener container diagnostics: %s", diagnostics)

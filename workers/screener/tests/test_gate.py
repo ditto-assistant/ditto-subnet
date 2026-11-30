@@ -4714,12 +4714,37 @@ async def test_gate_injects_sends_redacts_and_clears_per_run_auth_token(
     assert f"HARNESS_AUTH_TOKEN={secret}" in exec_cmd
 
     redacted = await gate._with_container_logs(
-        "probe failed",
+        f"probe failed echoing {secret}",
         harness_container="harness-1",
         gateway_container="gw-1",
     )
     assert secret not in redacted
-    assert "<redacted>" in redacted
+    assert redacted.count("<redacted>") >= 2
+
+    # Also verify detail redaction when Docker logs are empty (early return path).
+    async def empty_logs(args: list[str], **_kwargs: object) -> tuple[int, str]:
+        if args and args[0] == "logs":
+            return 0, ""
+        return 0, f"HTTP 401: {secret}"
+
+    empty_gate = _gate_with(cfg, empty_logs, tarball=_valid_tar())
+    empty_gate._sidecar_auth_tokens["gw-1"] = secret
+    redacted_empty = await empty_gate._with_container_logs(
+        f"detail echoing {secret}",
+        harness_container="harness-1",
+        gateway_container="gw-1",
+    )
+    assert secret not in redacted_empty
+    assert "<redacted>" in redacted_empty
+
+    _code, sidecar_out = await empty_gate._request_from_sidecar(
+        "gw-1",
+        "http://dittobench-harness:8080/run",
+        payload={"case_id": "c1"},
+        timeout=5.0,
+    )
+    assert secret not in sidecar_out
+    assert "<redacted>" in sidecar_out
 
     await gate._teardown(
         "harness-1",

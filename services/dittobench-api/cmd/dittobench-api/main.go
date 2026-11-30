@@ -1881,20 +1881,15 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 		}
 		harnessURL = handle.BaseURL
 		ctx = runner.WithAuthToken(runner.TrustSandbox(ctx), harnessAuthToken)
-	} else {
-		if tok := strings.TrimSpace(os.Getenv("DITTOBENCH_ORACLE_AUTH_TOKEN")); tok != "" {
-			ctx = runner.WithAuthToken(ctx, tok)
-		}
-		if inferenceSessionID != "" {
-			// The local practice path deliberately skips the sandbox, but ticket
-			// inference is still source-bound. Only admit a literal loopback harness:
-			// this preserves the broker's one-source invariant without allowing a
-			// caller-selected remote host to inherit the ticket capability.
-			sourceIP, ok := loopbackHarnessSourceIP(harnessURL)
-			if !ok || !s.broker.bindSource(inferenceSessionID, runID, sourceIP) {
-				s.store.Fail(runID, "local ticket inference requires a loopback harness")
-				return
-			}
+	} else if inferenceSessionID != "" {
+		// This harness URL is caller-supplied; never attach any shared oracle
+		// token to direct non-sandbox requests. Ticket inference is still
+		// source-bound to literal loopback only so a remote host cannot inherit
+		// the ticket capability.
+		sourceIP, ok := loopbackHarnessSourceIP(harnessURL)
+		if !ok || !s.broker.bindSource(inferenceSessionID, runID, sourceIP) {
+			s.store.Fail(runID, "local ticket inference requires a loopback harness")
+			return
 		}
 	}
 

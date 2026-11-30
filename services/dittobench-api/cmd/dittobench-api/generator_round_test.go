@@ -287,3 +287,56 @@ func TestExecuteOracleMemoryOnlySendsZeroToolsAndZeroToolEndpoint(t *testing.T) 
 		}
 	}
 }
+
+func TestDirectHarnessNeverReceivesProcessOracleAuthToken(t *testing.T) {
+	t.Setenv("DITTOBENCH_ORACLE_AUTH_TOKEN", "shared-host-secret-must-not-leak")
+	if !lockedEnvKeys["DITTOBENCH_ORACLE_AUTH_TOKEN"] {
+		t.Fatal("DITTOBENCH_ORACLE_AUTH_TOKEN must be locked against caller req.Env override")
+	}
+	tokA, err := mintHarnessAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokB, err := mintHarnessAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tokA) != 64 || tokA == tokB {
+		t.Fatalf("mintHarnessAuthToken must return unique 64-hex tokens, got %q and %q", tokA, tokB)
+	}
+
+	var seenAuth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = append(seenAuth, r.Header.Get("Authorization"))
+		switch r.URL.Path {
+		case "/seed":
+			_ = json.NewEncoder(w).Encode(protocol.SeedResponse{Pairs: 1})
+		case "/run":
+			_ = json.NewEncoder(w).Encode(protocol.RunResponse{FinalText: "ok"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Direct (non-sandbox) context without WithAuthToken must send no Authorization header.
+	directCtx := runner.TrustSandbox(context.Background())
+	if _, err := runner.SeedForVersion(directCtx, srv.URL, protocol.SeedRequest{UserID: "u1"}, protocol.BenchVersionV18); err != nil {
+		t.Fatalf("direct /seed failed: %v", err)
+	}
+	if _, err := runner.RunCase(directCtx, srv.URL, "c1", "q", nil, runner.CaseOptions{BenchVersion: protocol.BenchVersionV18}); err != nil {
+		t.Fatalf("direct /run failed: %v", err)
+	}
+	if len(seenAuth) != 2 || seenAuth[0] != "" || seenAuth[1] != "" {
+		t.Fatalf("direct harness unexpectedly received Authorization headers: %q", seenAuth)
+	}
+
+	// Sandboxed context with minted per-run token attaches Bearer <tokA>.
+	sandboxCtx := runner.WithAuthToken(directCtx, tokA)
+	if _, err := runner.RunCase(sandboxCtx, srv.URL, "c2", "q", nil, runner.CaseOptions{BenchVersion: protocol.BenchVersionV18}); err != nil {
+		t.Fatalf("sandboxed /run failed: %v", err)
+	}
+	if got := seenAuth[2]; got != "Bearer "+tokA {
+		t.Fatalf("sandboxed /run Authorization=%q, want %q", got, "Bearer "+tokA)
+	}
+}
