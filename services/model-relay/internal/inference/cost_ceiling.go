@@ -61,14 +61,17 @@ func exhaustedOnlyByCostCeiling(g *postgres.InferenceGrant) bool {
 		g.PromptTokens+g.CompletionTokens < g.TokenBudget
 }
 
-// dittoRouterMeterable reports whether a Ditto Router receipt can be booked
-// against the grant's ceiling. The Router's usage.cost is optional, and a
-// chat grant minted with no list price books the provider bill, so a missing
-// bill there would book zero and the ceiling could never bind. Such a grant
-// stays on OpenRouter while its ceiling is live: that path always carries an
-// authoritative bill (the aggregate route requires usage.cost, and a priced
-// route is billed at its stamped prices).
-func dittoRouterMeterable(g *postgres.InferenceGrant) bool {
+// meterableWithoutBill reports whether a call to an upstream that may return
+// no provider bill can still be booked against the grant's ceiling. Two
+// upstreams are like that: the Ditto Router, whose usage.cost is optional,
+// and the DaniLabs trial, which bills nothing. A chat grant minted with no
+// list price books the provider bill, so a missing bill there would book zero
+// and the ceiling could never bind. Such a grant stays on OpenRouter while its
+// ceiling is live: that path always carries an authoritative bill (the
+// aggregate route requires usage.cost, and a priced route is billed at its
+// stamped prices). A priced grant books list price whatever the upstream
+// bills, so it may use either.
+func meterableWithoutBill(g *postgres.InferenceGrant) bool {
 	if !costCeilingActive(g) {
 		return true
 	}

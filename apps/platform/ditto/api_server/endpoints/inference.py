@@ -1934,6 +1934,21 @@ async def _remember_admission_rejection(
         logger.exception("inference admission rejection was not recorded")
 
 
+def _with_ledger_headers(
+    failure: HTTPException, ledger_headers: dict[str, str]
+) -> HTTPException:
+    """Merge the settled ledger evidence into a provider-failure response.
+
+    The relay stamps ``X-Ditto-Ledger-Cost-Microusd`` before it writes a
+    provider failure, so the broker's cost-ceiling evidence (#3271) arrives on
+    every proxied response; this keeps the Python mirror identical. Existing
+    headers such as ``Retry-After`` are kept.
+    """
+    if ledger_headers:
+        failure.headers = {**(failure.headers or {}), **ledger_headers}
+    return failure
+
+
 @router.post("/chat/completions")
 async def proxy_chat_completions(
     request: Request,
@@ -2155,6 +2170,8 @@ async def proxy_chat_completions(
     openrouter_attempts = 0
     fallback_phase = 0
     terminal_error_code: str | None = None
+    # Raised only after settlement, so it carries the ledger evidence too.
+    provider_failure: HTTPException | None = None
     try:
         recovered = await _complete_chat_with_recovery(
             request.app.state.inference_client,
@@ -2185,18 +2202,20 @@ async def proxy_chat_completions(
         if terminal_error_code == _PROVIDER_CONTEXT_LENGTH_EXCEEDED_CODE:
             # Brokers charge a 413 from this route to the harness
             # (inference_request_rejected:request_too_large), as on the relay.
-            raise HTTPException(
+            provider_failure = HTTPException(
                 status_code=413,
                 detail="request exceeds the model's maximum context length",
-            ) from error
-        detail = (
-            "inference provider timed out"
-            if timed_out
-            else "inference provider unavailable"
-        )
-        raise HTTPException(
-            status_code=504 if timed_out else 502, detail=detail
-        ) from error
+            )
+        else:
+            detail = (
+                "inference provider timed out"
+                if timed_out
+                else "inference provider unavailable"
+            )
+            provider_failure = HTTPException(
+                status_code=504 if timed_out else 502, detail=detail
+            )
+        provider_failure.__cause__ = error
     finally:
         finished_at = datetime.now(UTC)
         async with session_maker() as session, session.begin():
@@ -2234,6 +2253,8 @@ async def proxy_chat_completions(
                     timed_out=timed_out,
                     now=finished_at,
                 )
+    if provider_failure is not None:
+        raise _with_ledger_headers(provider_failure, ledger_headers)
     if not deliverable or raw is None:
         raise HTTPException(
             status_code=409,
@@ -2403,6 +2424,8 @@ async def proxy_embeddings(
     timed_out = False
     upstream_attempts = 0
     terminal_error_code: str | None = None
+    # Raised only after settlement, so it carries the ledger evidence too.
+    provider_failure: HTTPException | None = None
     started = time.monotonic()
     try:
         provider_result = await _post_embedding_provider(
@@ -2461,9 +2484,13 @@ async def proxy_embeddings(
             if timed_out
             else "embedding provider unavailable"
         )
-        raise HTTPException(
+        provider_failure = HTTPException(
             status_code=504 if timed_out else 502, detail=detail
-        ) from error
+        )
+        provider_failure.__cause__ = error
+    except HTTPException as error:
+        # The oversize, provider-status and invalid-response failures above.
+        provider_failure = error
     finally:
         finished_at = datetime.now(UTC)
         async with session_maker() as session, session.begin():
@@ -2492,6 +2519,8 @@ async def proxy_embeddings(
             ledger_headers = ledger_cost_headers(
                 await session.get(InferenceGrant, x_ditto_grant)
             )
+    if provider_failure is not None:
+        raise _with_ledger_headers(provider_failure, ledger_headers)
     if not deliverable or raw is None:
         raise HTTPException(
             status_code=409,

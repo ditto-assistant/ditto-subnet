@@ -220,29 +220,30 @@ func TestExhaustedOnlyByCostCeiling(t *testing.T) {
 }
 
 // Under a live ceiling, an unpriced grant books the provider bill, so it
-// stays off the Ditto Router, whose usage.cost is optional.
-func TestDittoRouterMeterable(t *testing.T) {
+// stays off the Ditto Router (optional usage.cost) and the DaniLabs trial (no
+// bill at all).
+func TestMeterableWithoutBill(t *testing.T) {
 	priced := pricedGrant()
 	unpriced := pricedGrant()
 	unpriced.LedgerPromptPricePerToken = pgtype.Float8{}
-	if !dittoRouterMeterable(priced) || !dittoRouterMeterable(unpriced) {
-		t.Fatal("with no live ceiling every grant may take the Router")
+	if !meterableWithoutBill(priced) || !meterableWithoutBill(unpriced) {
+		t.Fatal("with no live ceiling every grant may take a bill-free upstream")
 	}
 	for _, g := range []*postgres.InferenceGrant{priced, unpriced} {
 		g.CostCeilingMicrousd = pgtype.Int8{Int64: 100, Valid: true}
 		g.CostCeilingMode = costCeilingModeShadow
 	}
-	if !dittoRouterMeterable(priced) {
-		t.Fatal("a priced grant books list price, so the Router is meterable")
+	if !meterableWithoutBill(priced) {
+		t.Fatal("a priced grant books list price, so a bill-free upstream is meterable")
 	}
-	if dittoRouterMeterable(unpriced) {
+	if meterableWithoutBill(unpriced) {
 		t.Fatal("an unpriced grant under a live ceiling must stay on OpenRouter")
 	}
 	nonFinite := pricedGrant()
 	nonFinite.CostCeilingMicrousd = pgtype.Int8{Int64: 100, Valid: true}
 	nonFinite.CostCeilingMode = costCeilingModeEnforce
 	nonFinite.LedgerCompletionPricePerToken = pgtype.Float8{Float64: math.Inf(1), Valid: true}
-	if dittoRouterMeterable(nonFinite) {
+	if meterableWithoutBill(nonFinite) {
 		t.Fatal("a non-finite stamp is no list price")
 	}
 }

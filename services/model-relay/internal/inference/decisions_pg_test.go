@@ -312,3 +312,34 @@ func TestDecisionLaneOffCeilingIsUnchanged(t *testing.T) {
 		t.Fatalf("off mode: ledger=%d status=%s", ledger, status)
 	}
 }
+
+// A provider that over-reports input tokens is clamped to max_chargeable_tokens
+// and the call is not delivered. The decision lane's own meter must book the
+// same settled figure as the run ledger, or the two drift (#3271).
+func TestDecisionClampedUsageBooksOneFigureOnBothMeters(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"gen-dec-2","model":"` + decisionPin + `","provider":"TypeSafe",` +
+			`"answers":{"is_bug":{"type":"noul","noul":0.96}},` +
+			`"usage":{"cost":0.5,"input_tokens":1000000,"output_tokens":70}}`))
+	}))
+	t.Cleanup(server.Close)
+	f := decisionFixture(t, server.URL, true)
+	w := postDecision(f, uuid.New())
+	if w.Code == http.StatusOK {
+		t.Fatalf("clamped usage must not be delivered: %s", w.Body.String())
+	}
+	var tokens, decisionCost, ledger, chargeable int64
+	if err := f.pool.QueryRow(t.Context(),
+		`SELECT g.decision_tokens, g.decision_cost_microusd, g.ledger_cost_microusd, r.max_chargeable_tokens
+		 FROM inference_grants g JOIN inference_requests r USING (grant_id) WHERE g.grant_id = $1`,
+		f.grantID).Scan(&tokens, &decisionCost, &ledger, &chargeable); err != nil {
+		t.Fatalf("read grant: %v", err)
+	}
+	if tokens != chargeable || tokens >= 1_000_000 {
+		t.Fatalf("decision tokens must be clamped to %d, got %d", chargeable, tokens)
+	}
+	want := decisionLedgerCost(chargeable, 42000)
+	if decisionCost != want || ledger != want {
+		t.Fatalf("both meters must book the clamped figure %d: decision=%d ledger=%d", want, decisionCost, ledger)
+	}
+}

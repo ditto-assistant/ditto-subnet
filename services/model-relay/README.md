@@ -186,7 +186,7 @@ embedding **and** decision call is 4110, not 4102/4104.
   request's settlement, or the current settled total on a decline. The
   anonymous 4100 never carries it.
 
-**Rollout order.** (1) Ship the scorer first: `declineFaultFor[4110] = agent`
+**Rollout order.** (1) Ship the scorer first (#3272): `declineFaultFor[4110] = agent`
 only when its own header evidence shows spent ≥ ceiling. (2) Run `shadow`
 until Backroom shows the validator fleet runs a 4110-aware scorer, and size
 the ceiling from the ledger-cost distribution and `would_decline` counts.

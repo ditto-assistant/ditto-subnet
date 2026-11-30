@@ -512,9 +512,9 @@ class InferenceConcurrencySettings(BaseModel):
     ``enforce``: the first admission after settled ledger cost reaches the
     ceiling is declined with 4110 and the grant is exhausted on both lanes.
 
-    Rollout order: ship the 4110-aware scorer first, run ``shadow`` until the
-    validator fleet runs it, then ``enforce``. An old broker treats an unknown
-    4110 as platform fault and re-leases the run indefinitely.
+    Rollout order: ship the 4110-aware scorer first (#3272), run ``shadow``
+    until the validator fleet runs it, then ``enforce``. An old broker treats
+    an unknown 4110 as platform fault and re-leases the run indefinitely.
     """
 
     case_cost_report_microusd: (

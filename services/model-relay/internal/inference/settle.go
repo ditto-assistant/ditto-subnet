@@ -179,10 +179,13 @@ func finishInferenceRequest(ctx context.Context, q *postgres.Queries, p finishPa
 		if wasStarted {
 			active = max32(0, active-1)
 		}
+		// The lane's own meter books the settled figure the run ledger books:
+		// both price the clamped tokens, so untrusted provider accounting
+		// cannot make decision_cost_microusd outrun ledger_cost_microusd.
 		updated, err = q.ApplyGrantDecisionSettlement(ctx, postgres.ApplyGrantDecisionSettlementParams{
 			DecisionActiveRequests: active,
 			DecisionTokens:         promptTokens,
-			DecisionCostMicrousd:   costMicrousd,
+			DecisionCostMicrousd:   ledgerCost,
 			LedgerCostMicrousd:     ledgerCost,
 			Now:                    pgTime(p.now),
 			GrantID:                pgUUID(p.grantID),

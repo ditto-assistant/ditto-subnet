@@ -385,7 +385,10 @@ func (d *Deps) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// Ditto Router dogfood: only when the competition lane is explicitly on
 	// and this agent's miner linked a consenting Ditto account. Everyone else
 	// keeps the centralized OpenRouter path below, byte for byte.
+	// The DaniLabs trial bills nothing, so it is skipped for a grant whose
+	// live ceiling would book that missing bill (meterableWithoutBill).
 	daniSelected := !d.Cfg.DittoRouter.RoutesLane(config.DittoRouterLaneCompetition) &&
+		meterableWithoutBill(&reservedGrant) &&
 		selectDaniLabsForPayload(admissionCfg, model, result.ticketPurpose, upstreamPayload, maxTokens, d.now())
 	// offOpenRouter is true when this call went to an upstream other than
 	// OpenRouter. Its outcome says nothing about the grant's OpenRouter route
@@ -397,7 +400,7 @@ func (d *Deps) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		outcome.recordObservation = false
 		recovered, exhausted = completeChatViaDaniLabs(ctx, d.Upstream, cfg, upstreamPayload, model, d.sleep())
 	} else if d.Cfg != nil && d.Cfg.DittoRouter.RoutesLane(config.DittoRouterLaneCompetition) &&
-		dittoRouterMeterable(&reservedGrant) {
+		meterableWithoutBill(&reservedGrant) {
 		if onBehalfOf, linked := d.dittoRouterOnBehalfOf(ctx, reservedGrant.AgentID); linked {
 			// The Router is Ditto's own upstream: one user's 402 or a Router
 			// outage must not cool the shared route, and a Router success must
