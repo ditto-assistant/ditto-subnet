@@ -31,6 +31,8 @@ from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
     StringConstraints,
+    TypeAdapter,
+    ValidationError,
     field_validator,
     model_serializer,
     model_validator,
@@ -2128,6 +2130,10 @@ class CrownGateMarker(BaseModel):
     ] = None
 
 
+# The parser ``LedgerResponse.unpaid_fractions`` applies to its keys.
+_UUID_KEY: TypeAdapter[UUID] = TypeAdapter(UUID)
+
+
 class LedgerResponse(BaseModel):
     """Returned by ``GET /scoring/scores``.
 
@@ -2458,6 +2464,50 @@ class LedgerResponse(BaseModel):
             ),
         ),
     ] = None
+    unpaid_fractions: dict[UUID, float] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description=(
+            "Protocol 36 (#2911). The unpaid fraction of each named entry's "
+            "paid slot: ``agent_id -> f`` with ``0 < f <= 1``, every key one of "
+            "entries. A recipient pays ``share * (1 - f)`` to its hotkey and "
+            "burns ``share * f``; crown, rank, tie pooling and the score-ceiling "
+            "cohort are unchanged. Served only once every recently-live weight "
+            "setter reports v36. Absent or empty folds exactly as protocol 35; "
+            "a map the fold cannot use is ignored whole."
+        ),
+    )
+
+    @field_validator("unpaid_fractions", mode="before")
+    @classmethod
+    def _an_unusable_map_is_empty(cls, value: Any) -> Any:
+        """Drop the whole map before lax coercion can rewrite a malformed one.
+
+        Lax parsing would read ``true`` as ``1.0`` (a whole slot burned) and
+        ``"0.5"`` as ``0.5``, and an unparseable key would fail the entire
+        ledger. Any of those makes the map unusable as a whole, which folds
+        every slot paid in full, as protocol 35 does: the same all-or-nothing
+        rule the fold applies to keys and ranges.
+        """
+        if value is None or not isinstance(value, dict):
+            return {}
+        for key, fraction in value.items():
+            if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+                return {}
+            # The contract is 0 < f <= 1. Checking the raw number also keeps an
+            # integer too large for a float from failing the ledger, and a NaN
+            # fails the comparison, so it is dropped too.
+            if not 0 < fraction <= 1:
+                return {}
+            # The key is checked with the parser the field itself uses: the
+            # stdlib ``UUID(str(key))`` also accepts forms pydantic refuses
+            # (misplaced hyphens, a ``uuid:`` prefix), which would pass here and
+            # then fail the whole ledger.
+            try:
+                _UUID_KEY.validate_python(key)
+            except ValidationError:
+                return {}
+        return value
 
     model_config = ConfigDict(
         json_schema_extra={
