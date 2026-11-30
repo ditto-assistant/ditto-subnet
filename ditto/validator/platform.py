@@ -2637,13 +2637,19 @@ class PlatformClient:
         that outlasts the retries parks the attempt for Backroom.
         """
         url = f"{self._base}{_PREFIX}/agent/{agent_id}/score"
-        payload = SubmitScoreRequest(
-            validator_hotkey=self._config.validator_hotkey,
-            ticket_deadline=ticket_deadline,
-            signature=signature,
-            report=report,
-            harness_memory=harness_memory,
-        )
+        try:
+            payload = SubmitScoreRequest(
+                validator_hotkey=self._config.validator_hotkey,
+                ticket_deadline=ticket_deadline,
+                signature=signature,
+                report=report,
+                harness_memory=harness_memory,
+            )
+        except ValueError as error:
+            # Nothing was sent: the request itself is invalid, and resending it
+            # can never succeed. A scoring failure, which resolves the ticket,
+            # never ``infrastructure``, which would re-lease it forever.
+            raise PlatformError(f"score request did not validate: {error}") from error
         body = payload.model_dump(mode="json")
         if harness_memory is None:
             # SN-500 telemetry is optional and unsigned: without it the body
@@ -2660,7 +2666,16 @@ class PlatformClient:
                 failure.__cause__ = error
             else:
                 if resp.status_code == 200:
-                    return SubmitScoreResponse.model_validate(resp.json())
+                    try:
+                        return SubmitScoreResponse.model_validate(resp.json())
+                    except ValueError as error:
+                        # A 200 whose body did not parse or validate. Platform
+                        # may still have committed the score, so this is never
+                        # read as a refusal (or, by the worker, a revocation):
+                        # it is handed back as infrastructure.
+                        raise PlatformInfrastructureError(
+                            f"score submission returned an invalid response: {error}"
+                        ) from error
                 message = f"score rejected ({resp.status_code}): {resp.text[:200]}"
                 if resp.status_code not in {408, 429} and resp.status_code < 500:
                     raise PlatformError(message)

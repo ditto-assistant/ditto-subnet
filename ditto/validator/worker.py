@@ -494,6 +494,14 @@ _FAIL_REPORT_TIMEOUT_SECONDS = 30.0
 # upload from holding it. The score already stands; a lost upload only costs
 # the public artifact.
 _POST_SCORE_TIMEOUT_SECONDS = 300.0
+# Bound on everything the slot still does for a lease once its score is
+# accepted: the transcript upload above, stopping the run's heartbeat, the
+# final ``polling`` heartbeat and closing the inference session. Acceptance
+# moves the lease bound here instead of lifting it, so no await after an
+# accepted score can hold the slot -- and, through the sweep's
+# ``asyncio.gather``, every sibling -- indefinitely. If it fires, the accepted
+# score is still returned: nothing is handed back for a scored ticket.
+_POST_SCORE_LEASE_SECONDS = _POST_SCORE_TIMEOUT_SECONDS + 60.0
 # Hard bound on an in-flight score submission, past the ticket deadline. The
 # lease budget ends a reporting margin before the deadline, too early for a
 # request Platform may already have committed (#2966), and the per-request HTTP
@@ -936,8 +944,11 @@ class _SlotState:
     # From then Platform's own answer decides the lease, not the roster: a
     # submission that committed before its response (or retry) arrived has
     # already left the roster, and cancelling it would lose an accepted score
-    # (#2966). A lease Platform really took back is refused with a 409, which
-    # ``_submit_report`` relabels as the revocation it was.
+    # (#2966). A lease Platform really took back is refused with a 409. When
+    # the roster already dropped the lease (``revoked`` is set),
+    # ``_submit_report`` relabels that refusal as the revocation it was;
+    # without that roster evidence the refusal keeps its ordinary
+    # ``scoring_error`` hand-back.
     submitting_score: bool = False
     # Set once Platform accepts that score. The ticket is ``SCORED`` and leaves
     # the roster at once, while the slot is still publishing the transcript
@@ -950,6 +961,11 @@ class _SlotState:
     # Set when that timeout cut the score submission itself, whose outcome is
     # then unknown (ScoreSubmissionUnresolvedError).
     submission_unresolved: bool = False
+    # The score Platform accepted for the running canonical lease. Unlike
+    # ``score_accepted`` it outlives the revocation watchdog, so a lease bound
+    # that cuts the post-score cleanup still returns the accepted score instead
+    # of handing the scored ticket back.
+    accepted_report: ScoreReport | None = None
 
 
 _CURRENT_SLOT: contextvars.ContextVar[str] = contextvars.ContextVar(
@@ -4147,6 +4163,7 @@ class ValidatorWorker:
                 ),
                 agent_id=job.agent_id,
                 deadline=job.deadline,
+                slot=slot,
             )
             self._resolve_ticket_deadline(job.agent_id, job.deadline)
         except ScoreSubmissionUnresolvedError as exc:
@@ -4363,6 +4380,7 @@ class ValidatorWorker:
                 ),
                 agent_id=job.agent_id,
                 deadline=job.deadline,
+                slot=slot,
             )
             logger.info(
                 "generator round %s agent %s submitted (%d cases, accepted=%s)",
@@ -5250,9 +5268,29 @@ class ValidatorWorker:
         # one this slot picks up. If the new lease is also gone the very next
         # heartbeat says so again.
         slot.revoked.clear()
-        return await self._run_within_lease(
-            lambda: self._score_job(job), job=job, slot=slot
-        )
+        slot.accepted_report = None
+        try:
+            return await self._run_within_lease(
+                lambda: self._score_job(job), job=job, slot=slot
+            )
+        except LeaseDeadlineError:
+            accepted = slot.accepted_report
+            if accepted is None:
+                raise
+            # The bound fired in the cleanup behind an accepted score (see
+            # ``_POST_SCORE_LEASE_SECONDS``). The ticket is scored, so this is
+            # the score's outcome, not a lease deadline to hand back.
+            logger.warning(
+                "cleanup after the accepted score for agent %s on %s did not "
+                "finish within %.0fs; the score stands",
+                job.agent_id,
+                job.slot_id,
+                _POST_SCORE_LEASE_SECONDS,
+            )
+            self._clear_active_ticket()
+            return accepted
+        finally:
+            slot.accepted_report = None
 
     async def _run_within_lease[T](
         self,
@@ -5718,14 +5756,6 @@ class ValidatorWorker:
             ):
                 lease_slot.submission_unresolved = True
             raise
-        except ValueError as error:
-            # A 200 whose body did not parse or validate. Platform may still have
-            # committed the score, so this is never relabelled as a revocation.
-            # Classify it as an infrastructure failure so the slot hands it back
-            # instead of letting the bare error escape the sweep.
-            raise PlatformInfrastructureError(
-                f"score submission returned an invalid response: {error}"
-            ) from error
         except PlatformError as error:
             if (
                 lease_slot is not None
@@ -5750,7 +5780,7 @@ class ValidatorWorker:
         if ticket_deadline is not None:
             self._resolve_ticket_deadline(agent_id, ticket_deadline)
         if lease_slot is not None:
-            self._mark_score_accepted(lease_slot)
+            self._mark_score_accepted(lease_slot, report)
         logger.info(
             "scored agent %s (miner=%s composite=%.3f seed=%d)",
             agent_id,
@@ -5758,17 +5788,27 @@ class ValidatorWorker:
             report.composite,
             report.seed,
         )
+        upload_bound = asyncio.timeout(_POST_SCORE_TIMEOUT_SECONDS)
         try:
-            async with asyncio.timeout(_POST_SCORE_TIMEOUT_SECONDS):
+            async with upload_bound:
                 await self._publish_transcript(agent_id, report, transcript_sha256)
         except TimeoutError:
-            logger.warning(
-                "transcript publication for agent %s (run=%s) did not finish "
-                "within %.0fs; the accepted score stands without it",
-                agent_id,
-                report.run_id,
-                _POST_SCORE_TIMEOUT_SECONDS,
-            )
+            if not upload_bound.expired():
+                # Raised inside the upload, not this bound: an ordinary failure.
+                logger.warning(
+                    "transcript publication failed for agent %s (run=%s)",
+                    agent_id,
+                    report.run_id,
+                    exc_info=True,
+                )
+            else:
+                logger.warning(
+                    "transcript publication for agent %s (run=%s) did not "
+                    "finish within %.0fs; the accepted score stands without it",
+                    agent_id,
+                    report.run_id,
+                    _POST_SCORE_TIMEOUT_SECONDS,
+                )
         except Exception:
             # Nothing after acceptance may reach a lane's hand-back handler.
             logger.warning(
@@ -5819,7 +5859,7 @@ class ValidatorWorker:
         so the slot keeps a hard bound ``_SCORE_SUBMIT_GRACE_SECONDS`` past the
         deadline. If that fires mid-request the outcome is unknown and nothing
         is handed back (:class:`ScoreSubmissionUnresolvedError`). Acceptance
-        lifts the bound entirely (:meth:`_mark_score_accepted`).
+        moves the bound to the post-score cleanup (:meth:`_mark_score_accepted`).
         """
         lease_timeout = slot.lease_timeout
         if lease_timeout is None or lease_timeout.expired():
@@ -5843,6 +5883,7 @@ class ValidatorWorker:
         *,
         agent_id: UUID,
         deadline: datetime,
+        slot: _SlotState | None = None,
     ) -> T:
         """Bound a submission made after its lease work, like the canonical one.
 
@@ -5853,12 +5894,29 @@ class ValidatorWorker:
         ticket deadline plus ``_SCORE_SUBMIT_GRACE_SECONDS``. Cut there, the
         outcome is unknown, so it raises
         :class:`ScoreSubmissionUnresolvedError` and nothing is handed back.
+
+        A bound already spent before the request leaves is not an unresolved
+        submission: nothing was sent, so it is refused as the expired ticket it
+        is, exactly like the canonical lane's pre-submission check.
+
+        ``slot`` is marked as submitting while the request is in flight, so a
+        roster drop then (Platform committed the score) is recorded rather than
+        logged as a run being cancelled: these lanes have no run left to cancel.
         """
         aware = (
             deadline if deadline.tzinfo is not None else deadline.replace(tzinfo=UTC)
         )
-        remaining = (aware - datetime.now(UTC)).total_seconds()
-        bound = asyncio.timeout(max(remaining + _SCORE_SUBMIT_GRACE_SECONDS, 0.0))
+        budget = (
+            aware - datetime.now(UTC)
+        ).total_seconds() + _SCORE_SUBMIT_GRACE_SECONDS
+        if budget <= 0:
+            raise PlatformError(
+                f"ticket for agent {agent_id} expired before score submission "
+                f"({aware.isoformat()}); leaving it to reopen"
+            )
+        bound = asyncio.timeout(budget)
+        if slot is not None:
+            slot.submitting_score = True
         try:
             async with bound:
                 return await submit()
@@ -5871,20 +5929,29 @@ class ValidatorWorker:
                 f"{_SCORE_SUBMIT_GRACE_SECONDS:.0f}s past its ticket deadline "
                 f"{aware.isoformat()}; Platform settles it"
             ) from error
+        finally:
+            if slot is not None:
+                slot.submitting_score = False
 
     @staticmethod
-    def _mark_score_accepted(slot: _SlotState) -> None:
+    def _mark_score_accepted(slot: _SlotState, report: ScoreReport) -> None:
         """Mark the slot's running lease as spent by its own accepted score.
 
         Platform has made the ticket ``SCORED`` and stops listing it in the
         roster at once, so from here a heartbeat would read as a revocation and
         the lease budget would turn a slow transcript upload into a
         ``scoring_error`` hand-back for a ticket that is already scored (#2966).
+        The lease bound moves to ``_POST_SCORE_LEASE_SECONDS`` from now rather
+        than lifting, so the cleanup behind the score stays bounded; if it
+        fires, ``_score_job_within_lease`` returns ``report`` regardless.
         """
         slot.score_accepted = True
+        slot.accepted_report = report
         lease_timeout = slot.lease_timeout
         if lease_timeout is not None and not lease_timeout.expired():
-            lease_timeout.reschedule(None)
+            lease_timeout.reschedule(
+                asyncio.get_running_loop().time() + _POST_SCORE_LEASE_SECONDS
+            )
 
     async def _publish_transcript(
         self, agent_id: UUID, report: ScoreReport, transcript_sha256: str | None

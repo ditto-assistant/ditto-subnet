@@ -579,13 +579,14 @@ class TestTheRetestLaneActsOnTheRoster:
         assert not worker._slots[job.slot_id].revoked.is_set()
 
     async def test_a_roster_drop_during_the_retest_submission_cancels_nothing(
-        self,
+        self, caplog: pytest.LogCaptureFixture
     ) -> None:
         """The lane submits after ``_run_within_lease`` returns.
 
         Its watchdog is already cancelled and the lease timeout has exited, so
         a roster that omits the lease while ``submit_top5_confirmation_score``
-        is in flight sets ``revoked`` and nothing acts on it.
+        is in flight sets ``revoked`` and nothing acts on it. The log says the
+        submission decides, not that a run is being cancelled.
         """
         from ditto.tests.validator.test_worker import _report  # noqa: PLC0415
 
@@ -611,9 +612,13 @@ class TestTheRetestLaneActsOnTheRoster:
             side_effect=dropped_mid_submission
         )
 
-        assert await asyncio.wait_for(worker._run_top5_confirmation_lane(), 20)
+        with caplog.at_level("INFO"):
+            assert await asyncio.wait_for(worker._run_top5_confirmation_lane(), 20)
 
         assert worker._slots[job.slot_id].revoked.is_set()
+        assert not worker._slots[job.slot_id].submitting_score
+        assert "the submission's answer decides" in caplog.text
+        assert "cancelling the run" not in caplog.text
         assert accepted == [job.agent_id]
         platform.report_ticket_failed.assert_not_awaited()
         assert all(slot.active_agent_id is None for slot in worker._slots.values())
@@ -668,6 +673,21 @@ class TestTheRetestLaneActsOnTheRoster:
                 agent_id=uuid4(),
                 deadline=datetime.now(UTC) + timedelta(seconds=60),
             )
+
+    async def test_a_spent_bound_is_an_expired_ticket_not_an_unresolved_one(
+        self,
+    ) -> None:
+        """Past deadline plus grace nothing is sent, so nothing is unresolved."""
+        submit = AsyncMock()
+
+        with pytest.raises(PlatformError, match="expired before score submission"):
+            await worker_module.ValidatorWorker._submit_within_deadline_grace(
+                submit,
+                agent_id=uuid4(),
+                deadline=datetime.now(UTC)
+                - timedelta(seconds=worker_module._SCORE_SUBMIT_GRACE_SECONDS + 1),
+            )
+        submit.assert_not_awaited()
 
     async def test_a_stale_revocation_does_not_cancel_the_next_retest(self) -> None:
         """A revocation left over from a previous lease is not inherited."""
@@ -975,6 +995,112 @@ class TestAnAcceptedScoreIsNotRevoked:
         after_score.assert_called_once_with(job.agent_id, 8)
         assert all(slot.active_agent_id is None for slot in worker._slots.values())
 
+    async def test_hung_cleanup_after_an_accepted_score_is_bounded(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Acceptance moves the lease bound to the cleanup; it does not lift it.
+
+        Closing the inference session behind an accepted score hangs on a peer
+        that never finishes. The slot is still freed within the post-score
+        bound, and the score stands: it is reported scored and nothing is
+        handed back.
+        """
+        from ditto.tests.validator.test_worker import _job  # noqa: PLC0415
+
+        monkeypatch.setattr(worker_module, "_POST_SCORE_LEASE_SECONDS", 0.3)
+        job = _job("5MinerA" + "x" * 41)
+        uploaded: list[str] = []
+
+        async def upload(*_args: object, run_id: str, **_kw: object) -> None:
+            uploaded.append(run_id)
+
+        worker, platform, _ = _accepting_worker(upload=upload, job=job)
+        dittobench = worker._dittobench
+        broker = MagicMock(session_id="session-1")
+        worker._activate_ticket_inference = AsyncMock(return_value=broker)
+
+        async def hang(*_args: object, **_kwargs: object) -> None:
+            await asyncio.sleep(3600)
+
+        dittobench.cancel_inference_session = AsyncMock(side_effect=hang)
+
+        with caplog.at_level("WARNING"):
+            report = await asyncio.wait_for(
+                worker._score_job_within_lease(job), timeout=5
+            )
+
+        assert report.run_id == "run-accepted"
+        platform.submit_score.assert_awaited_once()
+        dittobench.cancel_inference_session.assert_awaited_once_with("session-1")
+        assert uploaded == ["run-accepted"]
+        assert "the score stands" in caplog.text
+        slot = worker._slots[job.slot_id]
+        assert slot.active_agent_id is None
+        assert slot.accepted_report is None
+        assert slot.lease_timeout is None
+
+    async def test_acceptance_moves_the_bound_to_the_post_score_cleanup(
+        self,
+    ) -> None:
+        from ditto.tests.validator.test_worker import _report  # noqa: PLC0415
+
+        worker, _, _ = _worker_with_scorer(
+            AsyncMock(), heartbeat=_RosterHeartbeat().mock
+        )
+        slot = worker._slots["slot-0"]
+        loop = asyncio.get_running_loop()
+        bound = worker_module._POST_SCORE_LEASE_SECONDS
+        async with asyncio.timeout(0.1) as run_budget:
+            slot.lease_timeout = run_budget
+            worker._mark_score_accepted(slot, _report("run-accepted", 0.8))
+            when = run_budget.when()
+            assert when is not None
+            assert bound - 0.5 < when - loop.time() <= bound
+        slot.lease_timeout = None
+        assert slot.score_accepted
+
+    async def test_a_lease_deadline_before_acceptance_is_still_handed_back(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The control: only an accepted score turns the cut into its outcome."""
+        from ditto.tests.validator.test_worker import _job  # noqa: PLC0415
+
+        monkeypatch.setattr(worker_module, "lease_budget_seconds", lambda *_a: 0.2)
+        job = _job("5MinerA" + "x" * 41)
+
+        async def slow_score(*_args: object, **_kwargs: object) -> Any:
+            await asyncio.sleep(3600)
+
+        heartbeat = _RosterHeartbeat()
+        worker, platform, _ = _worker_with_scorer(
+            slow_score, heartbeat=heartbeat.mock, jobs=[job]
+        )
+
+        with pytest.raises(worker_module.LeaseDeadlineError):
+            await asyncio.wait_for(worker._score_job_within_lease(job), timeout=5)
+        platform.submit_score.assert_not_awaited()
+        assert worker._slots[job.slot_id].accepted_report is None
+
+    async def test_a_transcript_upload_error_is_not_logged_as_the_bound(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Only the upload bound's own expiry is reported as running out of time."""
+        from ditto.tests.validator.test_worker import _job  # noqa: PLC0415
+
+        job = _job("5MinerA" + "x" * 41)
+
+        async def upload(*_args: object, **_kwargs: object) -> None:
+            raise TimeoutError("socket timed out")
+
+        worker, platform, _ = _accepting_worker(upload=upload, job=job)
+
+        with caplog.at_level("WARNING"):
+            await asyncio.wait_for(worker.run_once(set_weights=False), timeout=20)
+
+        platform.report_ticket_failed.assert_not_awaited()
+        assert "transcript publication failed" in caplog.text
+        assert "did not finish within" not in caplog.text
+
     async def test_the_run_budget_cannot_cancel_an_in_flight_submission(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1190,7 +1316,8 @@ class TestAnAcceptedScoreIsNotRevoked:
     ) -> None:
         """A 200 that does not parse more likely carried an accepted score.
 
-        It is never relabelled as a silent revocation. It is contained as an
+        ``submit_score`` raises it as infrastructure (see ``test_platform``), so
+        it is never relabelled as a silent revocation. It is contained as an
         ``infrastructure`` hand-back, as on a held lease, rather than escaping
         the sweep.
         """
@@ -1207,7 +1334,9 @@ class TestAnAcceptedScoreIsNotRevoked:
         async def dropped_then_unparseable(agent_id: UUID, **_kwargs: object) -> None:
             heartbeat._evict.add(agent_id)
             await worker._report_heartbeat("running_benchmark")
-            raise ValueError("score response did not validate")
+            raise PlatformInfrastructureError(
+                "score submission returned an invalid response: did not validate"
+            )
 
         platform.submit_score = AsyncMock(side_effect=dropped_then_unparseable)
 
@@ -1228,7 +1357,10 @@ class TestAnAcceptedScoreIsNotRevoked:
         before the watchdog task ran. Its cancel would land on the final
         heartbeat and turn the accepted score into ``LeaseRevokedError``.
         """
-        from ditto.tests.validator.test_worker import _job  # noqa: PLC0415
+        from ditto.tests.validator.test_worker import (  # noqa: PLC0415
+            _job,
+            _report,
+        )
 
         job = _job("5MinerA" + "x" * 41)
         worker, _, _ = _worker_with_scorer(
@@ -1241,7 +1373,7 @@ class TestAnAcceptedScoreIsNotRevoked:
             slot.submitting_score = True
             # Recorded, not acted on: the watchdog is woken but has not run.
             slot.revoked.set()
-            worker._mark_score_accepted(slot)
+            worker._mark_score_accepted(slot, _report("run-accepted", 0.8))
             worker._clear_active_ticket()
             # The final ``polling`` heartbeat, where a late cancel would land.
             await asyncio.sleep(0.05)
