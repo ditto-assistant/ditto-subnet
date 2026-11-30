@@ -101,6 +101,7 @@ class CleanBoardSettingsResolver:
     def __init__(self, *, ttl_seconds: float = DEFAULT_SETTINGS_TTL_SECONDS) -> None:
         self._ttl = max(0.0, ttl_seconds)
         self._cache: _CacheEntry | None = None
+        self._generation = 0
         self._lock = asyncio.Lock()
 
     @property
@@ -108,6 +109,7 @@ class CleanBoardSettingsResolver:
         return self._ttl
 
     def invalidate(self) -> None:
+        self._generation += 1
         self._cache = None
 
     async def resolve(
@@ -122,6 +124,7 @@ class CleanBoardSettingsResolver:
             now = time.monotonic()
             if self._cache is not None and now - self._cache.loaded_at < self._ttl:
                 return self._cache.settings
+            generation = self._generation
             from ditto.db.queries.clean_board import (
                 latest_clean_board_settings_revision,
             )
@@ -129,5 +132,6 @@ class CleanBoardSettingsResolver:
             async with session_maker() as session:
                 row = await latest_clean_board_settings_revision(session)
             settings = settings_from_row(row)
-            self._cache = _CacheEntry(settings=settings, loaded_at=time.monotonic())
+            if self._generation == generation:
+                self._cache = _CacheEntry(settings=settings, loaded_at=time.monotonic())
             return settings

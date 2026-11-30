@@ -681,7 +681,7 @@ def pin_expected_burn(
     ``0.0`` is the memory-only fold, which is also what validators fold when no
     generator is eligible.
     """
-    paid = sum(expected.values()) if expected else 1.0
+    paid = sum(expected.values()) if expected is not None else 1.0
     paid = (1.0 - generator_fraction) * paid + generator_fraction
     return 1.0 - (1.0 - burn_share) * paid
 

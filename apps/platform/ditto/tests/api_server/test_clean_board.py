@@ -7,6 +7,7 @@ asserted against the same facts here.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -20,7 +21,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models import LedgerResponse
 from ditto.api_models.clean_board import CleanBoardSettings
-from ditto.api_server.clean_board import unpaid_fraction, unpaid_fractions
+from ditto.api_server.clean_board import (
+    CleanBoardSettingsResolver,
+    unpaid_fraction,
+    unpaid_fractions,
+)
 from ditto.api_server.endpoints.admin_clean_board_settings import checksum
 from ditto.api_server.endpoints.scoring import _require_statistical_cap_requester
 from ditto.api_server.ledger_pin import (
@@ -414,6 +419,82 @@ class TestPin:
         assert pin_expected_burn(0.1, partial) == pytest.approx(
             1.0 - 0.9 * (1.0 - unpaid)
         )
+
+    def test_all_fully_unpaid_pool_burns_in_full(self) -> None:
+        entries = self._entries()
+        all_unpaid = pin_expected_shares(
+            _pin(
+                self._draft(
+                    entries,
+                    unpaid_fractions={entry.agent_id: 1.0 for entry in entries},
+                )
+            )
+        )
+        assert all_unpaid == {}
+        assert pin_expected_burn(0.1, all_unpaid) == pytest.approx(1.0)
+        assert pin_expected_burn(
+            0.1, all_unpaid, generator_fraction=0.2
+        ) == pytest.approx(1.0 - 0.9 * 0.2)
+        assert pin_expected_burn(0.1, None) == pytest.approx(0.1)
+
+    async def test_invalidation_fences_an_in_flight_resolve(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import ditto.db.queries.clean_board as clean_board_queries
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+        reads = 0
+        pre_write = CleanBoardSettingsRevision(
+            revision=1,
+            parent_revision=0,
+            scope="*",
+            settings=CleanBoardSettings(enabled=True).model_dump(mode="json"),
+            checksum=checksum(CleanBoardSettings(enabled=True)),
+            reason="before",
+            actor="operator@example.com",
+        )
+        post_write = CleanBoardSettingsRevision(
+            revision=2,
+            parent_revision=1,
+            scope="*",
+            settings=CleanBoardSettings(enabled=False).model_dump(mode="json"),
+            checksum=checksum(CleanBoardSettings(enabled=False)),
+            reason="after",
+            actor="operator@example.com",
+        )
+
+        class _DummySession:
+            async def __aenter__(self) -> object:
+                return object()
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+        async def _fake_latest(_session: object) -> CleanBoardSettingsRevision:
+            nonlocal reads
+            reads += 1
+            if reads == 1:
+                started.set()
+                await release.wait()
+                return pre_write
+            return post_write
+
+        monkeypatch.setattr(
+            clean_board_queries,
+            "latest_clean_board_settings_revision",
+            _fake_latest,
+        )
+        resolver = CleanBoardSettingsResolver(ttl_seconds=60.0)
+        in_flight = asyncio.create_task(resolver.resolve(_DummySession))  # type: ignore[arg-type]
+        await started.wait()
+        resolver.invalidate()
+        release.set()
+        assert (await in_flight).enabled is True
+        # Stale pre-write settings must not have repopulated the cache.
+        assert (await resolver.resolve(_DummySession)).enabled is False  # type: ignore[arg-type]
+        assert reads == 2
 
     def test_a_malformed_served_map_reads_as_absent_whole(self) -> None:
         good = str(uuid4())

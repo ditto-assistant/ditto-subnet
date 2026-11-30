@@ -37,7 +37,10 @@ export function paidShareRange(
   mode: string | null | undefined,
 ): [number, number] | undefined {
   const shares = recipients
-    .map((recipient) => paidShare(recipient, mode))
+    .map((recipient) => {
+      const share = paidShare(recipient, mode);
+      return recipient.paid === false && share !== undefined ? 0 : share;
+    })
     .filter((share): share is number => share !== undefined);
   if (shares.length === 0) return undefined;
   return [Math.min(...shares), Math.max(...shares)];

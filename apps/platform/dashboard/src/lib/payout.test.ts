@@ -34,4 +34,14 @@ describe("clean-board payout", () => {
     expect(shareRangeText([0.07, 0.14], pct)).toBe("7.0%–14.0%");
     expect(shareRangeText([0.14, 0.14], pct)).toBe("14.0%");
   });
+
+  it("counts an unpaid provisional member as zero in a joint-crown range", () => {
+    const paid = { share_of_miner_pool: 0.25 };
+    const provisional = { share_of_miner_pool: 0.25, paid: false };
+    const missingShare = { paid: false };
+    expect(paidShareRange([paid, provisional], "enforce")).toEqual([0, 0.25]);
+    expect(paidShareRange([paid, provisional], "shadow")).toEqual([0, 0.25]);
+    expect(paidShareRange([provisional], "enforce")).toEqual([0, 0]);
+    expect(paidShareRange([missingShare], "enforce")).toBeUndefined();
+  });
 });
