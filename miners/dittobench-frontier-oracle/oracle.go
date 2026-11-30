@@ -1,0 +1,766 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+)
+
+const (
+	// MinSupportedBenchVersion matches the published DittoBench wire floor.
+	MinSupportedBenchVersion = 8
+	// MaxSupportedBenchVersion matches the current shipped DittoBench ceiling.
+	MaxSupportedBenchVersion = 18
+
+	// DefaultUserID is used when a request omits user_id.
+	DefaultUserID = "miner"
+
+	// DefaultModel is used only when DITTOBENCH_MODEL is unset (local runs).
+	// On-chain oracle runs inject DITTOBENCH_MODEL=z-ai/glm-5.3-flash and
+	// Platform pins the model on the inference grant regardless.
+	DefaultModel = "z-ai/glm-5.3-flash"
+
+	// DefaultMaxContextChars bounds the formatted memory block sent to the
+	// model. Every challenge.OracleContext (<= 32 pairs, typically 4K-20K
+	// chars) fits completely inside this budget with zero retrieval loss, while
+	// larger haystacks (e.g. canonical scoring runs) stay safely inside the
+	// locked scoring model's 131K-token context window.
+	DefaultMaxContextChars = 96_000
+
+	// CapabilityCaseScopedInference advertises case-scoped inference URL support.
+	CapabilityCaseScopedInference = "case_scoped_inference_v1"
+	// CapabilityMemoryOnlyOracle tells dittobench-api's frontier oracle runner
+	// that this harness answers memory-only oracle cases without needing the
+	// scored tool catalog or tool_endpoint on /run.
+	CapabilityMemoryOnlyOracle = "memory_only_oracle_v1"
+
+	bm25K1 = 1.2
+	bm25B  = 0.75
+
+	maxChatAttempts     = 4
+	maxRetryAfterDelay  = 10 * time.Second
+	maxChatResponseSize = 4 << 20
+)
+
+// oracleSystemPrompt is values-free and instructs the model to answer directly
+// from the chronologically ordered memories without calling tools or citing
+// extraneous competing values/dates.
+const oracleSystemPrompt = `You are a precise memory-only question-answering oracle.
+Answer the user's question using ONLY the chronologically ordered memory records provided in the user message.
+
+Rules:
+- You have no tools; never request or emit tool calls.
+- Memory records are ordered chronologically by timestamp. When a later record updates, corrects, or supersedes an earlier fact, use the latest value—unless the question asks about a specific earlier point in time (e.g. "as of ...", "before ...", "originally ...").
+- Answer directly and concisely with the exact requested value, preserving units, currency, formatting, and wording from the records.
+- Do not mention competing values, rejected candidates, superseded facts, or extraneous anchor/context dates from other records.
+- If the question asks for a list or ordered list, include every requested item in the requested order and nothing else.`
+
+// SeedRequest matches the DittoBench POST /seed wire shape.
+type SeedRequest struct {
+	UserID   string          `json:"user_id"`
+	Wave     int             `json:"wave,omitempty"`
+	Pairs    []MemoryPair    `json:"pairs"`
+	Subjects json.RawMessage `json:"subjects,omitempty"`
+	Links    json.RawMessage `json:"links,omitempty"`
+}
+
+// MemoryPair is one conversation turn seeded by the validator.
+type MemoryPair struct {
+	PairID    string `json:"pair_id"`
+	SessionID string `json:"session_id,omitempty"`
+	Timestamp string `json:"timestamp,omitempty"`
+	Prompt    string `json:"prompt"`
+	Response  string `json:"response"`
+}
+
+// SeedResponse matches the DittoBench POST /seed reply.
+type SeedResponse struct {
+	Pairs    int `json:"pairs"`
+	Subjects int `json:"subjects"`
+	Links    int `json:"links"`
+}
+
+// RunRequest decodes ONLY the fields this memory-only oracle uses.
+// Wire tool definitions and tool_endpoint are intentionally omitted so even a
+// 2,000-tool v18 catalog is skipped during JSON decode without allocating tool
+// schemas or forwarding a single tool token to the model.
+type RunRequest struct {
+	CaseID           string `json:"case_id"`
+	SystemPrompt     string `json:"system_prompt,omitempty"`
+	UserInput        string `json:"user_input"`
+	BenchVersion     int    `json:"bench_version"`
+	UserID           string `json:"user_id,omitempty"`
+	InferenceBaseURL string `json:"inference_base_url,omitempty"`
+}
+
+// ObservedToolCall matches the DittoBench wire shape (always empty here).
+type ObservedToolCall struct {
+	Name string `json:"name"`
+	Args any    `json:"args,omitempty"`
+	Hop  int    `json:"hop"`
+}
+
+// RunResponse matches the DittoBench POST /run reply.
+type RunResponse struct {
+	FinalText    string             `json:"final_text"`
+	ToolCalls    []ObservedToolCall `json:"tool_calls"`
+	PromptTokens int64              `json:"prompt_tokens"`
+	OutputTokens int64              `json:"output_tokens"`
+	LatencyMs    int64              `json:"latency_ms"`
+}
+
+type storedPair struct {
+	pair       MemoryPair
+	parsedTime time.Time
+	hasTime    bool
+	seq        uint64
+}
+
+type userMemory struct {
+	byID   map[string]storedPair
+	nextID uint64
+}
+
+// MemoryStore keeps per-user seeded memory pairs purely in RAM.
+// Upserts are idempotent on (user_id, pair_id) and require zero disk or
+// embedding calls.
+type MemoryStore struct {
+	mu    sync.RWMutex
+	users map[string]*userMemory
+}
+
+// NewMemoryStore creates an empty in-memory store.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{users: make(map[string]*userMemory)}
+}
+
+// Seed upserts all pairs for req.UserID (defaulting to DefaultUserID) and
+// returns the ingested counts.
+func (m *MemoryStore) Seed(req SeedRequest) SeedResponse {
+	userID := strings.TrimSpace(req.UserID)
+	if userID == "" {
+		userID = DefaultUserID
+	}
+
+	m.mu.Lock()
+	um, ok := m.users[userID]
+	if !ok {
+		um = &userMemory{byID: make(map[string]storedPair, len(req.Pairs))}
+		m.users[userID] = um
+	}
+	for _, p := range req.Pairs {
+		id := strings.TrimSpace(p.PairID)
+		if id == "" {
+			um.nextID++
+			id = fmt.Sprintf("_anon-%d", um.nextID)
+		}
+		seq := um.nextID + 1
+		if existing, exists := um.byID[id]; exists {
+			seq = existing.seq
+		} else {
+			um.nextID = seq
+		}
+		ts, hasTime := parseTimestamp(p.Timestamp)
+		um.byID[id] = storedPair{
+			pair:       p,
+			parsedTime: ts,
+			hasTime:    hasTime,
+			seq:        seq,
+		}
+	}
+	m.mu.Unlock()
+
+	return SeedResponse{
+		Pairs:    len(req.Pairs),
+		Subjects: countJSONArray(req.Subjects),
+		Links:    countJSONArray(req.Links),
+	}
+}
+
+// PairsFor returns all seeded pairs for userID in deterministic chronological
+// order (valid timestamps ascending, then insertion order, then pair_id).
+func (m *MemoryStore) PairsFor(userID string) []MemoryPair {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		userID = DefaultUserID
+	}
+
+	m.mu.RLock()
+	um, ok := m.users[userID]
+	if !ok || len(um.byID) == 0 {
+		m.mu.RUnlock()
+		return nil
+	}
+	items := make([]storedPair, 0, len(um.byID))
+	for _, sp := range um.byID {
+		items = append(items, sp)
+	}
+	m.mu.RUnlock()
+
+	sort.Slice(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.hasTime != b.hasTime {
+			return a.hasTime
+		}
+		if a.hasTime && !a.parsedTime.Equal(b.parsedTime) {
+			return a.parsedTime.Before(b.parsedTime)
+		}
+		if a.seq != b.seq {
+			return a.seq < b.seq
+		}
+		return a.pair.PairID < b.pair.PairID
+	})
+
+	out := make([]MemoryPair, len(items))
+	for i, sp := range items {
+		out[i] = sp.pair
+	}
+	return out
+}
+
+func parseTimestamp(raw string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse("2006-01-02", trimmed); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+func countJSONArray(raw json.RawMessage) int {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return 0
+	}
+	return len(items)
+}
+
+func formatPair(p MemoryPair) string {
+	var sb strings.Builder
+	ts := strings.TrimSpace(p.Timestamp)
+	if ts != "" {
+		sb.WriteByte('[')
+		sb.WriteString(ts)
+		sb.WriteString("]\n")
+	}
+	prompt := strings.TrimSpace(p.Prompt)
+	response := strings.TrimSpace(p.Response)
+	if prompt != "" {
+		sb.WriteString("User: ")
+		sb.WriteString(prompt)
+		if response != "" {
+			sb.WriteByte('\n')
+		}
+	}
+	if response != "" {
+		sb.WriteString("Assistant: ")
+		sb.WriteString(response)
+	}
+	return sb.String()
+}
+
+// formatMemories renders the user's seeded pairs chronologically.
+// When all pairs fit within maxChars (true for 100% of challenge.OracleContext
+// graphs, which hold at most 32 pairs), every pair is included verbatim.
+// If a larger haystack exceeds maxChars (e.g., canonical scoring), BM25 picks
+// the highest-scoring subset that fits and preserves chronological order.
+func formatMemories(pairs []MemoryPair, question string, maxChars int) string {
+	if len(pairs) == 0 {
+		return "(none)"
+	}
+	if maxChars <= 0 {
+		maxChars = DefaultMaxContextChars
+	}
+
+	rendered := make([]string, len(pairs))
+	totalChars := 0
+	for i, p := range pairs {
+		rendered[i] = formatPair(p)
+		if i > 0 {
+			totalChars += 2 // "\n\n"
+		}
+		totalChars += len(rendered[i])
+	}
+	if totalChars <= maxChars {
+		return strings.Join(rendered, "\n\n")
+	}
+
+	// Overflow fallback: BM25 selection, then chronological re-ordering.
+	docs := make([][]string, len(pairs))
+	for i, p := range pairs {
+		docs[i] = tokenize(p.Prompt + "\n" + p.Response)
+	}
+	scores := bm25Scores(docs, tokenize(question))
+
+	order := make([]int, len(pairs))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool {
+		ia, ib := order[a], order[b]
+		if scores[ia] != scores[ib] {
+			return scores[ia] > scores[ib]
+		}
+		// Tie-break toward newer memories so recent updates win on ties.
+		return ia > ib
+	})
+
+	var picked []int
+	used := 0
+	for _, idx := range order {
+		entryLen := len(rendered[idx])
+		sep := 0
+		if len(picked) > 0 {
+			sep = 2
+		}
+		if used+sep+entryLen > maxChars {
+			if len(picked) == 0 {
+				picked = append(picked, idx)
+			}
+			continue
+		}
+		picked = append(picked, idx)
+		used += sep + entryLen
+	}
+	sort.Ints(picked)
+
+	var sb strings.Builder
+	for i, idx := range picked {
+		if i > 0 {
+			sb.WriteString("\n\n")
+		}
+		entry := rendered[idx]
+		if len(picked) == 1 && len(entry) > maxChars {
+			entry = entry[:maxChars]
+		}
+		sb.WriteString(entry)
+	}
+	return sb.String()
+}
+
+var stopwords = map[string]bool{
+	"a": true, "an": true, "and": true, "are": true, "as": true, "at": true, "be": true, "by": true,
+	"did": true, "do": true, "for": true, "from": true, "has": true, "have": true, "i": true, "in": true,
+	"is": true, "it": true, "my": true, "of": true, "on": true, "or": true, "that": true, "the": true,
+	"this": true, "to": true, "was": true, "what": true, "when": true, "which": true, "with": true,
+	"you": true, "your": true, "me": true, "we": true, "our": true, "how": true, "much": true, "now": true,
+}
+
+func tokenize(text string) []string {
+	fields := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	out := fields[:0]
+	for _, f := range fields {
+		if !stopwords[f] {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func bm25Scores(docs [][]string, query []string) []float64 {
+	scores := make([]float64, len(docs))
+	if len(docs) == 0 || len(query) == 0 {
+		return scores
+	}
+	seen := make(map[string]bool, len(query))
+	terms := make([]string, 0, len(query))
+	for _, t := range query {
+		if !seen[t] {
+			seen[t] = true
+			terms = append(terms, t)
+		}
+	}
+	sort.Strings(terms)
+
+	tf := make([]map[string]int, len(docs))
+	df := make(map[string]int, len(terms))
+	var total float64
+	for i, d := range docs {
+		tf[i] = make(map[string]int, len(d))
+		for _, t := range d {
+			tf[i][t]++
+		}
+		for t := range tf[i] {
+			if seen[t] {
+				df[t]++
+			}
+		}
+		total += float64(len(d))
+	}
+	avg := total / float64(len(docs))
+	if avg == 0 {
+		return scores
+	}
+	n := float64(len(docs))
+	for _, t := range terms {
+		if df[t] == 0 {
+			continue
+		}
+		idf := math.Log(1 + (n-float64(df[t])+0.5)/(float64(df[t])+0.5))
+		for i, d := range docs {
+			f := float64(tf[i][t])
+			if f == 0 {
+				continue
+			}
+			scores[i] += idf * f * (bm25K1 + 1) / (f + bm25K1*(1-bm25B+bm25B*float64(len(d))/avg))
+		}
+	}
+	return scores
+}
+
+// chatMessage is one OpenAI-compatible chat message.
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// chatCompletionRequest intentionally includes ONLY fields allowed by
+// docs/inference-request-fields.json, and NEVER includes tools or tool_choice.
+type chatCompletionRequest struct {
+	Model       string        `json:"model"`
+	Messages    []chatMessage `json:"messages"`
+	Temperature float64       `json:"temperature"`
+	Seed        int           `json:"seed"`
+	Stream      bool          `json:"stream"`
+}
+
+type chatCompletionResponse struct {
+	Choices []struct {
+		Message struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+	Usage struct {
+		PromptTokens     int64 `json:"prompt_tokens"`
+		CompletionTokens int64 `json:"completion_tokens"`
+	} `json:"usage"`
+}
+
+// OracleConfig configures the lean memory-only oracle runtime.
+type OracleConfig struct {
+	BaseURL         string
+	APIKey          string
+	Model           string
+	MaxContextChars int
+	HTTPClient      *http.Client
+	RetryBaseDelay  time.Duration
+}
+
+// OracleConfigFromEnv builds OracleConfig from standard DittoBench sandbox
+// environment variables.
+func OracleConfigFromEnv() OracleConfig {
+	baseURL := firstEnv(
+		"DITTOBENCH_INFERENCE_BASE_URL",
+		"OPENAI_BASE_URL",
+		"OPENROUTER_BASE_URL",
+		"CHUTES_BASE_URL",
+	)
+	if baseURL == "" {
+		baseURL = "https://openrouter.ai/api/v1"
+	}
+	apiKey := firstEnv(
+		"OPENAI_API_KEY",
+		"OPENROUTER_API_KEY",
+		"CHUTES_API_KEY",
+	)
+	if apiKey == "" {
+		apiKey = "ticket"
+	}
+	model := firstEnv("DITTOBENCH_MODEL")
+	if model == "" {
+		model = DefaultModel
+	}
+	maxChars := DefaultMaxContextChars
+	if raw := strings.TrimSpace(os.Getenv("DITTOBENCH_ORACLE_MAX_CONTEXT_CHARS")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			maxChars = parsed
+		}
+	}
+	return OracleConfig{
+		BaseURL:         baseURL,
+		APIKey:          apiKey,
+		Model:           model,
+		MaxContextChars: maxChars,
+		HTTPClient: &http.Client{
+			Timeout: 4 * time.Minute,
+			Transport: &http.Transport{
+				MaxIdleConns:        128,
+				MaxIdleConnsPerHost: 128,
+				IdleConnTimeout:     90 * time.Second,
+			},
+		},
+		RetryBaseDelay: 250 * time.Millisecond,
+	}
+}
+
+func firstEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// Oracle serves memory-only /seed and /run requests with zero tool definitions.
+type Oracle struct {
+	store *MemoryStore
+	cfg   OracleConfig
+}
+
+// NewOracle constructs an Oracle instance.
+func NewOracle(cfg OracleConfig) *Oracle {
+	if cfg.Model == "" {
+		cfg.Model = DefaultModel
+	}
+	if cfg.MaxContextChars <= 0 {
+		cfg.MaxContextChars = DefaultMaxContextChars
+	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{Timeout: 4 * time.Minute}
+	}
+	if cfg.RetryBaseDelay <= 0 {
+		cfg.RetryBaseDelay = 250 * time.Millisecond
+	}
+	return &Oracle{
+		store: NewMemoryStore(),
+		cfg:   cfg,
+	}
+}
+
+// SupportsBenchVersion validates wire bench_version. Zero is allowed for local
+// practice; scored/oracle runs send 8..=18 (wire-pinned at 9).
+func SupportsBenchVersion(v int) bool {
+	return v == 0 || (v >= MinSupportedBenchVersion && v <= MaxSupportedBenchVersion)
+}
+
+// Seed ingests a wave of memory pairs into RAM.
+func (o *Oracle) Seed(req SeedRequest) SeedResponse {
+	return o.store.Seed(req)
+}
+
+// Run answers one memory question in a single tool-free chat completion.
+func (o *Oracle) Run(ctx context.Context, req RunRequest) (RunResponse, error) {
+	started := time.Now()
+	if !SupportsBenchVersion(req.BenchVersion) {
+		return RunResponse{}, fmt.Errorf("unsupported bench_version %d", req.BenchVersion)
+	}
+
+	pairs := o.store.PairsFor(req.UserID)
+	memoriesBlock := formatMemories(pairs, req.UserInput, o.cfg.MaxContextChars)
+	userMessage := fmt.Sprintf("Memory records (chronological order):\n%s\n\nQuestion:\n%s", memoriesBlock, req.UserInput)
+
+	payload := chatCompletionRequest{
+		Model: o.cfg.Model,
+		Messages: []chatMessage{
+			{Role: "system", Content: oracleSystemPrompt},
+			{Role: "user", Content: userMessage},
+		},
+		Temperature: 0.0,
+		Seed:        42,
+		Stream:      false,
+	}
+
+	baseURL := strings.TrimSpace(req.InferenceBaseURL)
+	if baseURL == "" {
+		baseURL = o.cfg.BaseURL
+	}
+	endpoint := chatCompletionsEndpoint(baseURL)
+
+	completion, err := o.callChatWithRetry(ctx, endpoint, req.CaseID, payload)
+	if err != nil {
+		return RunResponse{}, err
+	}
+
+	if len(completion.Choices) == 0 {
+		return RunResponse{}, errors.New("chat completion returned no choices")
+	}
+	text, err := extractMessageContent(completion.Choices[0].Message.Content)
+	if err != nil {
+		return RunResponse{}, err
+	}
+
+	return RunResponse{
+		FinalText:    strings.TrimSpace(text),
+		ToolCalls:    []ObservedToolCall{},
+		PromptTokens: completion.Usage.PromptTokens,
+		OutputTokens: completion.Usage.CompletionTokens,
+		LatencyMs:    time.Since(started).Milliseconds(),
+	}, nil
+}
+
+func chatCompletionsEndpoint(baseURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if strings.HasSuffix(trimmed, "/chat/completions") {
+		return trimmed
+	}
+	return trimmed + "/chat/completions"
+}
+
+func (o *Oracle) callChatWithRetry(
+	ctx context.Context,
+	endpoint string,
+	caseID string,
+	payload chatCompletionRequest,
+) (chatCompletionResponse, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return chatCompletionResponse{}, fmt.Errorf("marshal chat request: %w", err)
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < maxChatAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return chatCompletionResponse{}, ctx.Err()
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return chatCompletionResponse{}, fmt.Errorf("build chat request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if o.cfg.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+o.cfg.APIKey)
+		}
+		if strings.TrimSpace(caseID) != "" {
+			req.Header.Set("X-Ditto-Case-Id", caseID)
+		}
+
+		resp, err := o.cfg.HTTPClient.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("chat request failed: %w", err)
+			if attempt+1 < maxChatAttempts {
+				if waitErr := sleepWithContext(ctx, backoffDelay(o.cfg.RetryBaseDelay, attempt, "")); waitErr != nil {
+					return chatCompletionResponse{}, waitErr
+				}
+				continue
+			}
+			return chatCompletionResponse{}, lastErr
+		}
+
+		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxChatResponseSize+1))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = fmt.Errorf("read chat response: %w", readErr)
+			if attempt+1 < maxChatAttempts {
+				if waitErr := sleepWithContext(ctx, backoffDelay(o.cfg.RetryBaseDelay, attempt, "")); waitErr != nil {
+					return chatCompletionResponse{}, waitErr
+				}
+				continue
+			}
+			return chatCompletionResponse{}, lastErr
+		}
+		if len(respBytes) > maxChatResponseSize {
+			return chatCompletionResponse{}, errors.New("chat response exceeded size limit")
+		}
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			var decoded chatCompletionResponse
+			if err := json.Unmarshal(respBytes, &decoded); err != nil {
+				return chatCompletionResponse{}, fmt.Errorf("decode chat response: %w", err)
+			}
+			return decoded, nil
+		}
+
+		snippet := strings.TrimSpace(string(respBytes))
+		if len(snippet) > 300 {
+			snippet = snippet[:300]
+		}
+		lastErr = fmt.Errorf("chat upstream returned HTTP %d: %s", resp.StatusCode, snippet)
+
+		retryable := resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode == http.StatusBadGateway ||
+			resp.StatusCode == http.StatusServiceUnavailable ||
+			resp.StatusCode == http.StatusGatewayTimeout
+		if !retryable || attempt+1 >= maxChatAttempts {
+			return chatCompletionResponse{}, lastErr
+		}
+		if waitErr := sleepWithContext(ctx, backoffDelay(o.cfg.RetryBaseDelay, attempt, resp.Header.Get("Retry-After"))); waitErr != nil {
+			return chatCompletionResponse{}, waitErr
+		}
+	}
+	return chatCompletionResponse{}, lastErr
+}
+
+func backoffDelay(base time.Duration, attempt int, retryAfter string) time.Duration {
+	if seconds, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && seconds > 0 {
+		d := time.Duration(seconds) * time.Second
+		if d > maxRetryAfterDelay {
+			return maxRetryAfterDelay
+		}
+		return d
+	}
+	d := base << attempt
+	if d > maxRetryAfterDelay {
+		return maxRetryAfterDelay
+	}
+	return d
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func extractMessageContent(raw json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", nil
+	}
+	var text string
+	if err := json.Unmarshal(trimmed, &text); err == nil {
+		return text, nil
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(trimmed, &parts); err == nil {
+		var sb strings.Builder
+		for _, p := range parts {
+			if p.Text != "" {
+				if sb.Len() > 0 {
+					sb.WriteByte('\n')
+				}
+				sb.WriteString(p.Text)
+			}
+		}
+		return sb.String(), nil
+	}
+	return "", fmt.Errorf("unsupported chat message content shape")
+}

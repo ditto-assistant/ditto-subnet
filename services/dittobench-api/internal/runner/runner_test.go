@@ -60,6 +60,51 @@ func TestHealthBad(t *testing.T) {
 	}
 }
 
+func TestHealthCapabilities(t *testing.T) {
+	t.Run("json capabilities", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/health" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok","capabilities":["case_scoped_inference_v1","memory_only_oracle_v1"]}`))
+		}))
+		defer srv.Close()
+
+		caps, err := HealthCapabilities(sandboxContext(), srv.URL)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(caps) != 2 || caps[0] != "case_scoped_inference_v1" || caps[1] != MemoryOnlyOracleCapability {
+			t.Fatalf("capabilities=%v", caps)
+		}
+	})
+
+	t.Run("legacy plain text 200", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer srv.Close()
+
+		caps, err := HealthCapabilities(sandboxContext(), srv.URL)
+		if err != nil || len(caps) != 0 {
+			t.Fatalf("caps=%v err=%v, want empty,nil", caps, err)
+		}
+	})
+
+	t.Run("non-2xx fails", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		if _, err := HealthCapabilities(sandboxContext(), srv.URL); err == nil {
+			t.Fatal("expected error for 503 health")
+		}
+	})
+}
+
 func TestRunHarnessEchoesTool(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/run" {

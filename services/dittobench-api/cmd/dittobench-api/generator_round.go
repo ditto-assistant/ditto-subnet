@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -272,6 +273,12 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 		s.store.Fail(runID, "harness never became healthy: "+err.Error())
 		return
 	}
+	memoryOnlyOracle := false
+	if oracle {
+		if caps, capErr := runner.HealthCapabilities(ctx, handle.BaseURL); capErr == nil {
+			memoryOnlyOracle = slices.Contains(caps, runner.MemoryOnlyOracleCapability)
+		}
+	}
 
 	endMemoryPhase, admitted := s.beginMemoryPhase(ctx, sessionID, runID, false)
 	if !admitted {
@@ -291,34 +298,41 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 		return
 	}
 
-	// A pack case is a memory question, but it reaches the harness exactly as
-	// a scored memory case does: with the run's seeded tool catalog and an
-	// observed tool_endpoint. A harness built for the scored path rejects a
-	// /run without them. Each case's fixture is registered just before its
-	// /run, under the opaque ID the harness sees.
-	tools, err := catalog.CatalogForSeedChecked(req.BenchVersion, seed)
-	if err != nil {
-		// The catalog is scorer-owned: a retryable infrastructure failure,
-		// never the miner's.
-		s.store.FailWith(runID, "tool catalog unavailable: "+err.Error(), toolEndpointInfrastructureFailure())
-		return
-	}
-	toolSrv := toolexec.NewServer()
-	toolEndpoint, stopToolSrv, err := s.startToolServerForSession(
-		toolSrv, handle.SourceIP, req.BenchVersion, sessionID, concurrency,
-	)
-	if err != nil {
-		s.store.FailWith(runID, "tool endpoint start failed: "+err.Error(), toolEndpointInfrastructureFailure())
-		return
-	}
-	defer stopToolSrv()
-	if !toolEndpoint.available() {
-		s.store.FailWith(runID, "generator round cannot observe tool execution: tool_endpoint unreachable from the harness", toolEndpointInfrastructureFailure())
-		return
-	}
-	prepareCase := func(packCaseID, opaqueCaseID, opaqueUserID string) string {
-		toolSrv.Register(opaqueCaseID, toolexec.BuildFixtureForVersion(seed, protocol.ToolCase{ID: packCaseID}, req.BenchVersion))
-		return toolEndpoint.forCase(opaqueCaseID, opaqueUserID)
+	var tools []protocol.ToolDefinition
+	var prepareCase func(packCaseID, opaqueCaseID, opaqueUserID string) string
+	var observedCalls func(opaqueCaseID string) []protocol.ObservedToolCall
+	if !memoryOnlyOracle {
+		// A pack case is a memory question, but it reaches the harness exactly as
+		// a scored memory case does: with the run's seeded tool catalog and an
+		// observed tool_endpoint. A harness built for the scored path rejects a
+		// /run without them. Each case's fixture is registered just before its
+		// /run, under the opaque ID the harness sees.
+		var catalogErr error
+		tools, catalogErr = catalog.CatalogForSeedChecked(req.BenchVersion, seed)
+		if catalogErr != nil {
+			// The catalog is scorer-owned: a retryable infrastructure failure,
+			// never the miner's.
+			s.store.FailWith(runID, "tool catalog unavailable: "+catalogErr.Error(), toolEndpointInfrastructureFailure())
+			return
+		}
+		toolSrv := toolexec.NewServer()
+		toolEndpoint, stopToolSrv, toolErr := s.startToolServerForSession(
+			toolSrv, handle.SourceIP, req.BenchVersion, sessionID, concurrency,
+		)
+		if toolErr != nil {
+			s.store.FailWith(runID, "tool endpoint start failed: "+toolErr.Error(), toolEndpointInfrastructureFailure())
+			return
+		}
+		defer stopToolSrv()
+		if !toolEndpoint.available() {
+			s.store.FailWith(runID, "generator round cannot observe tool execution: tool_endpoint unreachable from the harness", toolEndpointInfrastructureFailure())
+			return
+		}
+		prepareCase = func(packCaseID, opaqueCaseID, opaqueUserID string) string {
+			toolSrv.Register(opaqueCaseID, toolexec.BuildFixtureForVersion(seed, protocol.ToolCase{ID: packCaseID}, req.BenchVersion))
+			return toolEndpoint.forCase(opaqueCaseID, opaqueUserID)
+		}
+		observedCalls = toolSrv.Observed
 	}
 
 	s.store.SetStage(runID, store.StatusRunning, 0, total)
@@ -335,7 +349,7 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 			BenchVersion:  req.BenchVersion,
 			Tools:         tools,
 			ToolEndpoint:  prepareCase,
-			ObservedCalls: toolSrv.Observed,
+			ObservedCalls: observedCalls,
 		}
 		var outcomes []challengerun.CaseOutcome
 		var execErr error
@@ -344,7 +358,11 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 			if len(ids) == 0 {
 				continue
 			}
-			outcomes, execErr = challengerun.ExecuteOracle(ctx, handle.BaseURL, col.Pack, ids, oracleChallengeOptions(opts))
+			oracleOpts := oracleChallengeOptions(opts)
+			if memoryOnlyOracle {
+				oracleOpts = oracleMemoryOnlyChallengeOptions(oracleOpts)
+			}
+			outcomes, execErr = challengerun.ExecuteOracle(ctx, handle.BaseURL, col.Pack, ids, oracleOpts)
 		} else {
 			outcomes, execErr = challengerun.Execute(ctx, handle.BaseURL, col.Pack, opts)
 		}
@@ -379,13 +397,24 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 	s.store.SetStage(runID, store.StatusScoring, len(perCase), total)
 	report := generatorRoundReport(runID, seed, req, perCase, tokenUsage)
 	s.store.Finish(runID, report)
-	log.Printf("generator round %s done: oracle=%t columns=%d cases=%d memory_mean=%.3f elapsed=%s", runID, oracle, len(columns), len(perCase), report.MemoryMean, time.Since(started).Round(time.Second))
+	log.Printf("generator round %s done: oracle=%t memory_only=%t columns=%d cases=%d memory_mean=%.3f elapsed=%s", runID, oracle, memoryOnlyOracle, len(columns), len(perCase), report.MemoryMean, time.Since(started).Round(time.Second))
 }
 
 // oracleChallengeOptions enables frontier-oracle-only prompt discipline while
 // leaving panel execution options untouched (SN-508).
 func oracleChallengeOptions(base challengerun.Options) challengerun.Options {
 	base.OracleSingleDateDirective = true
+	return base
+}
+
+// oracleMemoryOnlyChallengeOptions drops the scored tool catalog and observed
+// tool endpoint for frontier oracle harnesses that explicitly advertise
+// runner.MemoryOnlyOracleCapability. Panel, scored, dueling, and general
+// oracle harnesses never take this path.
+func oracleMemoryOnlyChallengeOptions(base challengerun.Options) challengerun.Options {
+	base.Tools = nil
+	base.ToolEndpoint = nil
+	base.ObservedCalls = nil
 	return base
 }
 

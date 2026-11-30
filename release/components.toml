@@ -215,6 +215,12 @@ paths = [
   "miners/dittobench-generator-starter-kit/**",
 ]
 
+[components.dittobench_frontier_oracle]
+description = "Lean memory-only frontier oracle reference harness for generator rounds"
+paths = [
+  "miners/dittobench-frontier-oracle/**",
+]
+
 [components.dittobench_router_starter_kit]
 description = "Shadow-only router reference harness and local practice client"
 paths = [

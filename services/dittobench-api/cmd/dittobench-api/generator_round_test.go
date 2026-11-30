@@ -1,10 +1,16 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ditto-assistant/dittobench-api/internal/challengerun"
+	"github.com/ditto-assistant/dittobench-api/internal/runner"
 	"github.com/ditto-assistant/dittobench-datagen/challenge"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
@@ -159,12 +165,109 @@ func TestPracticeRefusesOracleCaseIDs(t *testing.T) {
 }
 
 func TestOracleChallengeOptionsEnablesSingleDateDirective(t *testing.T) {
-	base := challengerun.Options{Concurrency: 4, BenchVersion: protocol.BenchVersionV18}
+	base := challengerun.Options{
+		Concurrency:  4,
+		BenchVersion: protocol.BenchVersionV18,
+		Tools:        []protocol.ToolDefinition{{Name: "send_email"}},
+		ToolEndpoint: func(_, _, _ string) string { return "http://tools.invalid" },
+		ObservedCalls: func(string) []protocol.ObservedToolCall {
+			return nil
+		},
+	}
 	got := oracleChallengeOptions(base)
 	if !got.OracleSingleDateDirective {
 		t.Fatal("oracleChallengeOptions must enable OracleSingleDateDirective")
 	}
+	if len(got.Tools) != 1 || got.ToolEndpoint == nil || got.ObservedCalls == nil {
+		t.Fatal("oracleChallengeOptions must retain tools for legacy/general oracle harnesses")
+	}
 	if base.OracleSingleDateDirective {
 		t.Fatal("oracleChallengeOptions must not mutate panel options")
+	}
+
+	memOnly := oracleMemoryOnlyChallengeOptions(got)
+	if !memOnly.OracleSingleDateDirective {
+		t.Fatal("oracleMemoryOnlyChallengeOptions must preserve OracleSingleDateDirective")
+	}
+	if len(memOnly.Tools) != 0 || memOnly.ToolEndpoint != nil || memOnly.ObservedCalls != nil {
+		t.Fatalf("oracleMemoryOnlyChallengeOptions must strip tool fields: %+v", memOnly)
+	}
+	if len(base.Tools) != 1 || base.ToolEndpoint == nil || base.ObservedCalls == nil {
+		t.Fatal("oracleMemoryOnlyChallengeOptions must not mutate panel options")
+	}
+}
+
+func TestExecuteOracleMemoryOnlySendsZeroToolsAndZeroToolEndpoint(t *testing.T) {
+	const hotkey = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+	pack := challenge.ReferencePack(4, hotkey)
+	answers := map[string]string{}
+	for _, c := range pack.Cases {
+		if len(c.AnswerItems) > 0 {
+			answers[c.Question] = strings.Join(c.AnswerItems, " and ")
+		} else {
+			answers[c.Question] = c.ExpectedAnswer
+		}
+	}
+	var mu sync.Mutex
+	var runs []protocol.RunRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":       "ok",
+				"capabilities": []string{"case_scoped_inference_v1", runner.MemoryOnlyOracleCapability},
+			})
+		case "/seed":
+			var req protocol.SeedRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(protocol.SeedResponse{Pairs: len(req.Pairs)})
+		case "/run":
+			var req protocol.RunRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			runs = append(runs, req)
+			mu.Unlock()
+			q := strings.Split(req.UserInput, "\n\nState only the requested date")[0]
+			ans := answers[q]
+			_ = json.NewEncoder(w).Encode(protocol.RunResponse{FinalText: ans, Answer: ans})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := runner.TrustSandbox(context.Background())
+	caps, err := runner.HealthCapabilities(ctx, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(caps) != 2 || caps[1] != runner.MemoryOnlyOracleCapability {
+		t.Fatalf("caps=%v", caps)
+	}
+
+	panelOpts := challengerun.Options{
+		Concurrency:  2,
+		BenchVersion: protocol.BenchVersionV18,
+		Tools:        []protocol.ToolDefinition{{Name: "send_email"}, {Name: "search_web"}},
+		ToolEndpoint: func(_, _, _ string) string { return "http://tools.invalid" },
+	}
+	oracleOpts := oracleMemoryOnlyChallengeOptions(oracleChallengeOptions(panelOpts))
+	ids := []string{pack.Cases[0].ID, pack.Cases[1].ID}
+	outcomes, err := challengerun.ExecuteOracle(ctx, srv.URL, pack, ids, oracleOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outcomes) != 2 {
+		t.Fatalf("got %d outcomes, want 2", len(outcomes))
+	}
+	for _, o := range outcomes {
+		if o.Fault || o.Score != 1 {
+			t.Fatalf("memory-only oracle outcome failed: %+v", o)
+		}
+	}
+	for _, r := range runs {
+		if len(r.Tools) != 0 || r.ToolEndpoint != "" {
+			t.Fatalf("memory-only oracle /run carried tools=%d endpoint=%q, want 0 and empty", len(r.Tools), r.ToolEndpoint)
+		}
 	}
 }
