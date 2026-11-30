@@ -1,0 +1,223 @@
+#!/bin/bash
+# First boot only (rendered by Terraform; cloud-init runs user data once per
+# instance). Installs everything the fast executor needs and enables three
+# units that run on every boot:
+#   ditto-fast-executor-prepare  secrets -> /run, model pull (once), networks
+#   ditto-fast-executor-vllm     vLLM OpenAI server, internal network only
+#   ditto-fast-executor-caddy    TLS + bearer on :443 -> vLLM
+# No secret is known to this script; prepare.py reads both at runtime through
+# the instance role. SSM (the AMI's agent) is the only operator access.
+# Progress: /var/log/ditto-fast-executor-bootstrap.log, journalctl -u 'ditto-fast-executor-*'.
+set -Eeuo pipefail
+
+log=/var/log/ditto-fast-executor-bootstrap.log
+touch "$log"
+chmod 0600 "$log"
+exec > >(tee -a "$log") 2>&1
+trap 'echo "ditto-fast-executor-bootstrap: FAILED (exit $?) near line $LINENO" >&2' ERR
+echo "ditto-fast-executor-bootstrap: start $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+export DEBIAN_FRONTEND=noninteractive
+export HOME=/root
+
+nvidia_repo='${nvidia_repo}'
+config_dir=/etc/ditto-fast-executor
+lib_dir=/usr/local/lib/ditto-fast-executor
+state_dir=/var/lib/ditto-fast-executor
+venv=/opt/ditto-fast-executor/venv
+
+workdir="$(mktemp -d)"
+trap 'rm -rf "$workdir"' EXIT
+
+# --- 1. signed repositories, keys pinned by SHA-256 ---------------------------
+apt-get update
+apt-get install -y --no-install-recommends ca-certificates curl python3-venv
+
+fetch() {
+  curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 5 -o "$2" "$1"
+}
+fetch "$${nvidia_repo}3bf863cc.pub" "$workdir/nvidia.asc"
+echo '${nvidia_apt_key_sha256}  '"$workdir/nvidia.asc" | sha256sum --check --strict
+install -m 0644 "$workdir/nvidia.asc" /usr/share/keyrings/nvidia-cuda.asc
+fetch https://download.docker.com/linux/ubuntu/gpg "$workdir/docker.asc"
+echo '${docker_apt_key_sha256}  '"$workdir/docker.asc" | sha256sum --check --strict
+install -m 0644 "$workdir/docker.asc" /usr/share/keyrings/docker.asc
+
+# shellcheck source=/dev/null
+. /etc/os-release
+cat >/etc/apt/sources.list.d/nvidia-cuda.sources <<EOF
+Types: deb
+URIs: $nvidia_repo
+Suites: /
+Signed-By: /usr/share/keyrings/nvidia-cuda.asc
+EOF
+cat >/etc/apt/sources.list.d/docker.sources <<EOF
+Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: $VERSION_CODENAME
+Components: stable
+Architectures: amd64
+Signed-By: /usr/share/keyrings/docker.asc
+EOF
+apt-get update
+
+# --- 2. NVIDIA driver and container toolkit at exact versions ----------------
+# The pinning package first, so apt resolves every driver package at this one
+# version now and on later upgrades. DKMS builds the open module for the
+# running kernel; the flavour metapackage keeps headers following it.
+apt-get install -y 'nvidia-driver-pinning-${nvidia_driver_version}=${nvidia_driver_package_version}'
+headers=("linux-headers-$(uname -r)")
+case "$(uname -r)" in *-aws) headers+=(linux-headers-aws) ;; esac
+apt-get install -y --no-install-recommends "$${headers[@]}"
+apt-get install -y \
+  'nvidia-headless-open=${nvidia_driver_package_version}' \
+  'nvidia-container-toolkit=${nvidia_container_toolkit_version}' \
+  'nvidia-container-toolkit-base=${nvidia_container_toolkit_version}' \
+  'libnvidia-container-tools=${nvidia_container_toolkit_version}' \
+  'libnvidia-container1=${nvidia_container_toolkit_version}'
+apt-mark hold nvidia-container-toolkit nvidia-container-toolkit-base libnvidia-container-tools libnvidia-container1
+systemctl enable nvidia-persistenced
+
+# --- 3. Docker with the NVIDIA runtime -----------------------------------------
+apt-get install -y --no-install-recommends docker-ce docker-ce-cli containerd.io
+install -d -m 0755 /etc/docker
+cat >/etc/docker/daemon.json <<'EOF'
+{
+  "log-driver": "local",
+  "runtimes": {
+    "nvidia": {
+      "args": [],
+      "path": "nvidia-container-runtime"
+    }
+  }
+}
+EOF
+systemctl enable docker
+systemctl restart docker
+
+# --- 4. hash-locked hippius-hub + boto3 venv ---------------------------------
+install -d -m 0755 /opt/ditto-fast-executor
+python3 -m venv "$venv"
+cat >"$workdir/requirements.txt" <<'DITTO_REQUIREMENTS_EOF'
+${model_pull_requirements}
+DITTO_REQUIREMENTS_EOF
+"$venv/bin/pip" install --disable-pip-version-check --no-cache-dir \
+  --require-hashes --no-deps --only-binary=:all: -r "$workdir/requirements.txt"
+"$venv/bin/hippius-hub" --version
+
+# --- 5. runtime files --------------------------------------------------------
+install -d -m 0755 "$config_dir" "$lib_dir"
+install -d -m 0700 "$state_dir" "$state_dir/caddy"
+printf '%s' '${config_json_b64}' | base64 -d >"$workdir/config.json"
+install -m 0644 "$workdir/config.json" "$config_dir/config.json"
+
+cat >"$lib_dir/prepare.py" <<'DITTO_PREPARE_EOF'
+${prepare_py}
+DITTO_PREPARE_EOF
+chmod 0644 "$lib_dir/prepare.py"
+
+# vLLM: no published port. It joins only the internal (no egress) network,
+# where Caddy reaches it as vllm:8000. The key is read inside the container
+# from a read-only bind mount, so it is in no Docker metadata (inspect, env).
+cat >"$lib_dir/run-vllm.sh" <<'DITTO_VLLM_EOF'
+#!/bin/bash
+set -euo pipefail
+test -f /run/ditto-fast-executor/ready
+exec /usr/bin/docker run --rm --name ditto-fast-executor-vllm \
+  --network ditto-fast-executor-internal --network-alias vllm \
+  --runtime=nvidia --gpus all --shm-size 2g \
+  --security-opt no-new-privileges \
+  -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 -e DO_NOT_TRACK=1 \
+  -v /var/lib/ditto-fast-executor/model:/model:ro \
+  -v /run/ditto-fast-executor/api-key:/run/secrets/executor-api-key:ro \
+  --entrypoint /bin/bash \
+  '${vllm_image}' \
+  -c 'exec vllm serve /model --host 0.0.0.0 --port 8000 \
+    --served-model-name "$1" --max-model-len "$2" \
+    --enable-auto-tool-choice --tool-call-parser qwen3_coder \
+    --api-key "$(cat /run/secrets/executor-api-key)"' \
+  vllm '${served_model_name}' '${max_model_len}'
+DITTO_VLLM_EOF
+
+# Caddy: the only published port (443). Certificates persist on the root
+# volume so a restart does not re-issue.
+cat >"$lib_dir/run-caddy.sh" <<'DITTO_CADDY_EOF'
+#!/bin/bash
+set -euo pipefail
+test -f /run/ditto-fast-executor/ready
+exec /usr/bin/docker run --rm --name ditto-fast-executor-caddy \
+  --network ditto-fast-executor-edge --network ditto-fast-executor-internal \
+  -p 443:443/tcp \
+  --read-only --tmpfs /tmp --tmpfs /config \
+  --cap-drop ALL --cap-add NET_BIND_SERVICE \
+  --security-opt no-new-privileges \
+  -v /var/lib/ditto-fast-executor/caddy:/data \
+  -v /run/ditto-fast-executor/Caddyfile:/etc/caddy/Caddyfile:ro \
+  '${caddy_image}' \
+  caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+DITTO_CADDY_EOF
+chmod 0755 "$lib_dir/run-vllm.sh" "$lib_dir/run-caddy.sh"
+
+# prepare retries until both secret values are set and the pull succeeds; the
+# two servers retry until prepare has marked /run/ditto-fast-executor/ready.
+cat >/etc/systemd/system/ditto-fast-executor-prepare.service <<EOF
+[Unit]
+Description=Fast executor secrets, model pull and networks
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+ExecStart=$venv/bin/python -I $lib_dir/prepare.py
+Restart=on-failure
+RestartSec=60
+TimeoutStartSec=2h
+
+[Install]
+WantedBy=multi-user.target
+EOF
+for unit in vllm caddy; do
+  cat >"/etc/systemd/system/ditto-fast-executor-$unit.service" <<EOF
+[Unit]
+Description=Fast executor $unit container
+Wants=ditto-fast-executor-prepare.service
+After=ditto-fast-executor-prepare.service docker.service
+Requires=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=-/usr/bin/docker rm -f ditto-fast-executor-$unit
+ExecStart=$lib_dir/run-$unit.sh
+ExecStop=/usr/bin/docker stop -t 30 ditto-fast-executor-$unit
+Restart=always
+RestartSec=30
+TimeoutStartSec=1h
+
+[Install]
+WantedBy=multi-user.target
+EOF
+done
+systemctl daemon-reload
+systemctl enable ditto-fast-executor-prepare.service ditto-fast-executor-vllm.service ditto-fast-executor-caddy.service
+
+# --- 6. GPU check, then start ------------------------------------------------
+# A fresh AMI can need a reboot before the DKMS module loads (pending kernel or
+# a loaded nouveau). The units are enabled, so they start after it.
+if ! modprobe nvidia; then
+  echo "ditto-fast-executor-bootstrap: nvidia module did not load; rebooting once"
+  systemctl reboot
+  exit 0
+fi
+systemctl start nvidia-persistenced
+gpu="$(docker run --rm --network none --runtime=nvidia --gpus all --entrypoint nvidia-smi \
+  '${gpu_probe_image}' --query-gpu=name --format=csv,noheader)"
+if [ "$gpu" != '${expected_gpu}' ]; then
+  echo "ditto-fast-executor-bootstrap: expected one ${expected_gpu}, nvidia-smi reports: $gpu" >&2
+  exit 1
+fi
+systemctl start --no-block ditto-fast-executor-prepare.service ditto-fast-executor-vllm.service ditto-fast-executor-caddy.service
+echo "ditto-fast-executor-bootstrap: installed; units starting at $(date -u +%Y-%m-%dT%H:%M:%SZ)"

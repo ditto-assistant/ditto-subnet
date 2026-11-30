@@ -69,7 +69,7 @@ the same change plan.
 
 ## AWS roots
 
-AWS roots (`aws-generator-scorer` and `aws-screener`) use the same `infra-plan` and
+AWS roots (`aws-generator-scorer`, `aws-screener` and `aws-fast-executor`) use the same `infra-plan` and
 `infra-apply` environments. GCP auth still seals and fetches the saved plan in
 `gs://ditto-app-dev-tfstate/ci-plans/`; the plan and apply jobs then assume
 `ditto-subnet-infra-plan` or `ditto-subnet-infra-apply` in account
@@ -95,11 +95,14 @@ The plan should import the five bucket resources and create the bucket
 lifecycle and TLS-only policy, the OIDC provider, and the two roles with their
 inline policies. The plan role reads each AWS root's state, takes its lock and
 reads its resources. The apply role can also write those state objects, make
-region-scoped EC2 network/instance changes on resources carrying an
-`aws-generator-scorer` or `aws-screener` `stack` tag, read the
-`ditto-generator-scorer` and `ditto-screener-node` roles and instance profiles,
-pass those two roles to EC2 only, and manage only the scorer's SSM transfer
-bucket. It can write no IAM role or instance profile. Widen it in this root,
+region-scoped EC2 network/instance changes on resources carrying one of those
+roots' `stack` tags, read the `ditto-generator-scorer`, `ditto-screener-node`
+and `ditto-fast-executor` roles and instance profiles, pass those three roles
+to EC2 only, manage only the scorer's SSM transfer bucket, and create, tag and
+delete only the fast executor's two secret containers. It can write no IAM role
+or instance profile, and neither role can read, write or restage any Secrets
+Manager value. The only ingress grant is HTTPS for `aws-fast-executor`'s own
+security group, keyed on that root's tag alone. Widen it in this root,
 reviewed, when a new AWS root is added.
 
 ### Generator scorer identity
@@ -128,6 +131,32 @@ Expect only the role, its SSM policy attachment and the instance profile. Keep
 the value in every later bootstrap plan (or the identity is destroyed). The
 scorer root reads the profile by name and fails its plan unless the profile
 wraps `ditto-generator-scorer`.
+
+### Fast executor identity
+
+`aws-bootstrap` (`fast-executor-identity.tf`), not the CI-applied
+`aws-fast-executor` root, owns the `ditto-fast-executor` instance role (EC2
+trust, `AmazonSSMManagedInstanceCore`, and `secretsmanager:GetSecretValue` on
+exactly `ditto-fast-executor/hippius-registry-read-??????` and
+`ditto-fast-executor/api-key-??????`) and its instance profile. Whoever can
+retrust that role can read both secrets, so the CI apply role is denied every
+IAM write on it (`NeverWriteFastExecutorIdentity`), like the generator scorer's.
+
+This root also carries the CI grants `aws-fast-executor` needs, so the owner
+applies it, root-applied as an SSO administrator, **before** the first
+`aws-fast-executor` plan. Add the identity in the same apply:
+
+```bash
+terraform -chdir=infra/terraform/stacks/aws-bootstrap plan -out=bootstrap.tfplan \
+  <-var flags of the last bootstrap apply> -var enable_fast_executor_identity=true
+terraform -chdir=infra/terraform/stacks/aws-bootstrap apply bootstrap.tfplan
+```
+
+Expect in-place updates of the two CI role policies plus the role, its SSM
+attachment, its inline secret-read policy and the instance profile. Keep the
+value in every later bootstrap plan. The executor root reads the profile by
+name and fails its plan unless the profile wraps `ditto-fast-executor`. The
+runbook is `infra/terraform/stacks/aws-fast-executor/README.md`.
 
 ### On-demand screener identities
 

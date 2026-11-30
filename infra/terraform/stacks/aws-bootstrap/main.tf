@@ -4,11 +4,13 @@
 # Owns the Terraform state bucket (imported after create-state-bucket.sh), the
 # GitHub Actions OIDC provider, and two roles that infra-plan-apply.yml
 # assumes: a plan role (read state, refresh managed resources, take the lock)
-# and an apply role (scoped mutation of the aws-generator-scorer and
-# aws-screener roots). It also owns the generator scorer's instance identity
-# (generator-scorer-identity.tf) and the on-demand screener's two identities
-# (screener.tf), so no CI root can change which roles GCP trusts or who may
-# start the screener. There are no long-lived AWS keys. Apply locally as an SSO
+# and an apply role (scoped mutation of the aws-generator-scorer,
+# aws-screener and aws-fast-executor roots). It also owns the generator
+# scorer's instance identity (generator-scorer-identity.tf), the on-demand
+# screener's two identities (screener.tf) and the fast executor's instance
+# identity (fast-executor-identity.tf), so no CI root can change which roles
+# GCP trusts, who may start the screener, or who may read the executor's
+# secrets. There are no long-lived AWS keys. Apply locally as an SSO
 # administrator; this root is deliberately not selectable in the workflow,
 # since it creates the identity that authorizes the workflow itself.
 ###############################################################################
@@ -38,7 +40,7 @@ locals {
   # directory, its state prefix, and the `stack` default tag its provider puts
   # on every resource it creates; the CI roles' state and EC2 grants are keyed
   # on these names and nothing else.
-  ci_roots = ["aws-generator-scorer", "aws-screener"]
+  ci_roots = ["aws-generator-scorer", "aws-screener", "aws-fast-executor"]
 
   scorer_role_name  = "ditto-generator-scorer"
   scorer_ssm_bucket = "ditto-generator-scorer-ssm-${local.account_id}"
@@ -47,6 +49,16 @@ locals {
   screener_node_role_name = "ditto-screener-node"
   screener_wake_role_name = "ditto-screener-capacity-wake"
   screener_stack_tag      = "aws-screener"
+
+  # Created by this root (fast-executor-identity.tf), only referenced by
+  # aws-fast-executor. That root creates the two secret containers under these
+  # exact names; "-??????" matches only Secrets Manager's 6-character suffix.
+  fast_executor_role_name = "ditto-fast-executor"
+  fast_executor_stack_tag = "aws-fast-executor"
+  fast_executor_secret_arns = [
+    for name in ["ditto-fast-executor/hippius-registry-read", "ditto-fast-executor/api-key"] :
+    "arn:aws:secretsmanager:${local.region}:${local.account_id}:secret:${name}-??????"
+  ]
 }
 
 provider "aws" {
@@ -234,6 +246,11 @@ locals {
     "arn:aws:iam::${local.account_id}:role/${local.screener_node_role_name}",
     "arn:aws:iam::${local.account_id}:instance-profile/${local.screener_node_role_name}",
   ]
+  # The fast executor identity: read and pass only, never written by CI.
+  fast_executor_iam = [
+    "arn:aws:iam::${local.account_id}:role/${local.fast_executor_role_name}",
+    "arn:aws:iam::${local.account_id}:instance-profile/${local.fast_executor_role_name}",
+  ]
   public_amis = [
     "arn:aws:ssm:${local.region}::parameter/aws/service/debian/*",
     "arn:aws:ssm:${local.region}::parameter/aws/service/canonical/*",
@@ -296,7 +313,7 @@ data "aws_iam_policy_document" "plan" {
       "iam:ListAttachedRolePolicies",
       "iam:ListInstanceProfilesForRole",
     ]
-    resources = concat(local.scorer_iam, local.screener_node_iam)
+    resources = concat(local.scorer_iam, local.screener_node_iam, local.fast_executor_iam)
   }
   statement {
     sid       = "ReadScorerTransferBucket"
@@ -307,6 +324,26 @@ data "aws_iam_policy_document" "plan" {
     sid       = "ResolvePublicAmis"
     actions   = ["ssm:GetParameter", "ssm:GetParameters"]
     resources = local.public_amis
+  }
+  # Refresh of aws-fast-executor's two secret containers: metadata only.
+  statement {
+    sid       = "ReadFastExecutorSecretMetadata"
+    actions   = ["secretsmanager:DescribeSecret", "secretsmanager:GetResourcePolicy"]
+    resources = local.fast_executor_secret_arns
+  }
+  # Terraform never needs a secret value: aws-fast-executor manages empty
+  # containers and an operator sets the values out of band. Neither CI role
+  # (apply inherits this document) may read, write or restage any value in the
+  # account, so a later widening cannot hand a workflow run a secret.
+  statement {
+    sid    = "NeverHandleSecretValues"
+    effect = "Deny"
+    actions = [
+      "secretsmanager:GetSecretValue", "secretsmanager:BatchGetSecretValue",
+      "secretsmanager:PutSecretValue", "secretsmanager:UpdateSecret",
+      "secretsmanager:UpdateSecretVersionStage", "secretsmanager:RotateSecret",
+    ]
+    resources = ["*"]
   }
 }
 
@@ -325,7 +362,8 @@ data "aws_iam_policy_document" "apply" {
   # only when the request carries one of those tags, and an existing resource
   # is changed only when it already carries one, so the role cannot terminate,
   # modify, open or delete unrelated instances, VPCs or security groups in
-  # us-east-1. No statement grants ingress: neither design has any.
+  # us-east-1. Only AuthorizeFastExecutorIngress* below grants ingress, and
+  # only on aws-fast-executor's own groups.
   dynamic "statement" {
     for_each = local.tag_on_create
     content {
@@ -348,7 +386,38 @@ data "aws_iam_policy_document" "apply" {
     condition {
       test     = "StringEquals"
       variable = "ec2:CreateAction"
-      values   = keys(local.tag_on_create)
+      values   = concat(keys(local.tag_on_create), ["AuthorizeSecurityGroupIngress"])
+    }
+  }
+
+  # The one ingress grant (aws-fast-executor's HTTPS 443 to Caddy). It is keyed
+  # on the aws-fast-executor tag alone, not every CI root's: the new rule must
+  # be created with that tag, and the group it opens must already carry it.
+  # The role can tag a group only while creating it (TagOnCreate), so this
+  # cannot open the scorer's or screener's groups.
+  statement {
+    sid       = "AuthorizeFastExecutorIngressRule"
+    actions   = ["ec2:AuthorizeSecurityGroupIngress"]
+    resources = ["${local.ec2_arn}:security-group-rule/*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/stack"
+      values   = [local.fast_executor_stack_tag]
+    }
+  }
+  statement {
+    sid       = "AuthorizeFastExecutorIngressGroup"
+    actions   = ["ec2:AuthorizeSecurityGroupIngress"]
+    resources = ["${local.ec2_arn}:security-group/*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/stack"
+      values   = [local.fast_executor_stack_tag]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/stack"
+      values   = [local.fast_executor_stack_tag]
     }
   }
 
@@ -463,13 +532,15 @@ data "aws_iam_policy_document" "apply" {
     ])
   }
 
-  # Each host role may be passed to EC2 only. The wake role is never passable.
+  # Each host role (generator scorer, screener node, fast executor) may be
+  # passed to EC2 only. The wake role is never passable.
   statement {
     sid     = "PassHostRolesToEc2"
     actions = ["iam:PassRole"]
     resources = [
       "arn:aws:iam::${local.account_id}:role/${local.scorer_role_name}",
       "arn:aws:iam::${local.account_id}:role/${local.screener_node_role_name}",
+      "arn:aws:iam::${local.account_id}:role/${local.fast_executor_role_name}",
     ]
     condition {
       test     = "StringEquals"
@@ -493,6 +564,50 @@ data "aws_iam_policy_document" "apply" {
       "iam:TagInstanceProfile", "iam:UntagInstanceProfile",
     ]
     resources = local.scorer_iam
+  }
+
+  # The fast executor identity (fast-executor-identity.tf) decides who reads
+  # its two secrets: the same denies as the generator scorer's, so CI can
+  # neither retrust it nor delete and recreate it with a trust of its choosing.
+  statement {
+    sid    = "NeverWriteFastExecutorIdentity"
+    effect = "Deny"
+    actions = [
+      "iam:CreateRole", "iam:DeleteRole", "iam:UpdateRole", "iam:UpdateRoleDescription",
+      "iam:UpdateAssumeRolePolicy", "iam:TagRole", "iam:UntagRole",
+      "iam:PutRolePolicy", "iam:DeleteRolePolicy", "iam:AttachRolePolicy", "iam:DetachRolePolicy",
+      "iam:PutRolePermissionsBoundary", "iam:DeleteRolePermissionsBoundary",
+      "iam:CreateInstanceProfile", "iam:DeleteInstanceProfile",
+      "iam:AddRoleToInstanceProfile", "iam:RemoveRoleFromInstanceProfile",
+      "iam:TagInstanceProfile", "iam:UntagInstanceProfile",
+    ]
+    resources = local.fast_executor_iam
+  }
+
+  # aws-fast-executor's two secret containers, by exact name, and nothing
+  # else in Secrets Manager. Creation must carry that root's stack tag. No
+  # value API is allowed (NeverHandleSecretValues in the plan document).
+  # Residual: CreateSecret itself can carry a SecretString; this root never
+  # sends one (no aws_secretsmanager_secret_version), and a plan that did is
+  # visible in the reviewed binary plan.
+  statement {
+    sid       = "CreateFastExecutorSecretContainers"
+    actions   = ["secretsmanager:CreateSecret"]
+    resources = local.fast_executor_secret_arns
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/stack"
+      values   = [local.fast_executor_stack_tag]
+    }
+  }
+  statement {
+    sid = "ManageFastExecutorSecretContainers"
+    actions = [
+      "secretsmanager:DeleteSecret",
+      "secretsmanager:TagResource",
+      "secretsmanager:UntagResource",
+    ]
+    resources = local.fast_executor_secret_arns
   }
 
   statement {
