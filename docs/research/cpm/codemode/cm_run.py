@@ -357,7 +357,12 @@ def chat(
     return r
 
 
+THINK = "auto"
+
+
 def think_for(model: str):
+    if THINK != "auto":
+        return False if THINK == "off" else THINK
     return "low" if "gpt-oss" in model else False
 
 
@@ -535,7 +540,7 @@ def episode(args, seed: int, case: dict, short: Shortlist) -> dict:
 
 
 def main() -> None:
-    global MLX_BACKEND, SIM
+    global MLX_BACKEND, SIM, THINK
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--advisor", default="")
@@ -567,7 +572,14 @@ def main() -> None:
         type=Path,
         help="use these per-case shortlists ({seed: {case_id: [names]}}) instead of IDF",
     )
+    ap.add_argument(
+        "--think",
+        default="auto",
+        choices=["auto", "off", "low", "medium", "high"],
+        help="OpenRouter reasoning effort (auto: low for gpt-oss, else off)",
+    )
     args = ap.parse_args()
+    THINK = args.think
     args.shortlists = (
         json.loads(args.shortlist_file.read_text()) if args.shortlist_file else None
     )
