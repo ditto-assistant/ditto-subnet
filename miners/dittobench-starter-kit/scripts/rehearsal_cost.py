@@ -34,16 +34,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 PRICED_COST_MIN_BENCH_VERSION = 16
-# Bench v17+ uses the priced-cost-v2 contract ($0.50 reference, 0.3 floor, steeper curve).
+# Bench v17..v18 use priced-cost-v2 ($0.50 reference, 0.3 floor, steeper curve).
 PRICED_COST_V2_MIN_BENCH_VERSION = 17
+# Bench v19+ uses priced-cost-v3 for z-ai/glm-5.3-flash ($0.04/M prompt,
+# $0.12/M completion, $0.20 ref, 0.20 floor, full credit down to $0.10/run).
+PRICED_COST_V3_MIN_BENCH_VERSION = 19
 PROMPT_NANO_USD = 70
 COMPLETION_NANO_USD = 150
+PROMPT_NANO_USD_V3 = 40
+COMPLETION_NANO_USD_V3 = 120
 EMBEDDING_NANO_USD = 4
 DECISION_INPUT_NANO_USD = 42
 DECISION_OUTPUT_NANO_USD = 0
 NORMALIZATION_CASES = 350
 REFERENCE_NANO_USD = 1_000_000_000
 REFERENCE_NANO_USD_V2 = 500_000_000
+REFERENCE_NANO_USD_V3 = 200_000_000
 MAX_RATIO_BPS = 100_000
 CURVE: tuple[tuple[int, int], ...] = (
     (10_000, 10_000),
@@ -55,12 +61,19 @@ CURVE_V2: tuple[tuple[int, int], ...] = (
     (15_000, 6_500),
     (20_000, 3_000),
 )
+CURVE_V3: tuple[tuple[int, int], ...] = (
+    (5_000, 10_000),
+    (10_000, 9_500),
+    (15_000, 7_500),
+    (20_000, 5_000),
+    (25_000, 2_000),
+)
 _UINT64_MAX = (1 << 64) - 1
 _MAX_TOKENS = 9_007_199_254_740_991
 
 # Bench 18+ per-run cost budget: a scored run stops admitting cases once its
-# priced cost reaches the cost at which the factor hits its floor (2.0 x the
-# $0.50 reference = $1.00 per 350 cases), and every unrun case scores 0.
+# priced cost reaches the cost at which the factor hits its floor ($1.00 per
+# 350 cases on v18; $0.50 per 350 cases on v19+), and every unrun case scores 0.
 RUN_BUDGET_MIN_BENCH_VERSION = 18
 
 
@@ -68,7 +81,10 @@ def run_budget_nano_usd(bench_version: int, cases: int) -> int | None:
     """The scorer's budget for a run of ``cases`` cases, or None below v18."""
     if bench_version < RUN_BUDGET_MIN_BENCH_VERSION or cases <= 0:
         return None
-    per_run = REFERENCE_NANO_USD_V2 * CURVE_V2[-1][0] // 10_000
+    if bench_version >= PRICED_COST_V3_MIN_BENCH_VERSION:
+        per_run = REFERENCE_NANO_USD_V3 * CURVE_V3[-1][0] // 10_000
+    else:
+        per_run = REFERENCE_NANO_USD_V2 * CURVE_V2[-1][0] // 10_000
     # Rounded up, as the scorer does: the first whole cost whose 350-case
     # normalization reaches the floor threshold.
     return -(-per_run * cases // NORMALIZATION_CASES)
@@ -119,10 +135,13 @@ def priced_cost(
     def sat(v: int) -> int:
         return min(v, _UINT64_MAX)
 
+    v3 = bench_version >= PRICED_COST_V3_MIN_BENCH_VERSION
+    prompt_price = PROMPT_NANO_USD_V3 if v3 else PROMPT_NANO_USD
+    completion_price = COMPLETION_NANO_USD_V3 if v3 else COMPLETION_NANO_USD
     cost = sat(
         sat(
-            sat(clamp(prompt_tokens) * PROMPT_NANO_USD)
-            + sat(clamp(completion_tokens) * COMPLETION_NANO_USD)
+            sat(clamp(prompt_tokens) * prompt_price)
+            + sat(clamp(completion_tokens) * completion_price)
         )
         + sat(
             sat(clamp(embedding_tokens) * EMBEDDING_NANO_USD)
@@ -139,9 +158,15 @@ def priced_cost(
             "ratio_bps": 0,
             "factor_bps": 10_000,
         }
-    v2 = bench_version >= PRICED_COST_V2_MIN_BENCH_VERSION
-    reference = REFERENCE_NANO_USD_V2 if v2 else REFERENCE_NANO_USD
-    curve = CURVE_V2 if v2 else CURVE
+    if v3:
+        reference = REFERENCE_NANO_USD_V3
+        curve = CURVE_V3
+    elif bench_version >= PRICED_COST_V2_MIN_BENCH_VERSION:
+        reference = REFERENCE_NANO_USD_V2
+        curve = CURVE_V2
+    else:
+        reference = REFERENCE_NANO_USD
+        curve = CURVE
     normalized = sat(cost * NORMALIZATION_CASES) // cases
     ratio = min(sat(normalized * 10_000) // reference, MAX_RATIO_BPS)
     return {

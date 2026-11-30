@@ -536,6 +536,27 @@ func TestBF16PriceOrderPinsBF16ProvidersWithPrivacyAndFallbacks(t *testing.T) {
 	}
 }
 
+func TestGLM53FlashAggregateUsesPriceOrderedZDRAndIgnoresBF16Order(t *testing.T) {
+	for _, routing := range []string{"", config.ScoredProviderRoutingThroughput, config.ScoredProviderRoutingBF16PriceOrder, config.ScoredProviderRoutingBF16Canary} {
+		prefs := providerPreferencesForModel("z-ai/glm-5.3-flash", config.RoutingModeAggregateThroughput, "openrouter", "", routing)
+		if prefs["sort"] != "price" || prefs["allow_fallbacks"] != true ||
+			prefs["data_collection"] != "deny" || prefs["zdr"] != true {
+			t.Fatalf("glm-5.3-flash routing %q preferences = %v", routing, prefs)
+		}
+		if _, hasOnly := prefs["only"]; hasOnly {
+			t.Fatalf("glm-5.3-flash must not inherit gpt-oss-20b bf16 only list: %v", prefs)
+		}
+		ignored, ok := prefs["ignore"].([]string)
+		if !ok || len(ignored) != 1 || ignored[0] != "coreweave" {
+			t.Fatalf("glm-5.3-flash ignored = %v", prefs["ignore"])
+		}
+	}
+	// GPT-OSS-20B keeps its existing throughput / bf16_price_order behavior.
+	if got := providerPreferencesForModel("openai/gpt-oss-20b", config.RoutingModeAggregateThroughput, "openrouter", "", config.ScoredProviderRoutingBF16PriceOrder); got["sort"] != nil {
+		t.Fatalf("gpt-oss-20b bf16 price order unexpectedly gained sort: %v", got)
+	}
+}
+
 func TestProviderErrorEnvelopePrecedesIdentityValidation(t *testing.T) {
 	var calls int
 	var slept time.Duration

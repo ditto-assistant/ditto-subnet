@@ -796,6 +796,23 @@ def test_bf16_price_order_pins_bf16_providers_and_keeps_privacy() -> None:
     )
 
 
+def test_glm_5_3_flash_uses_price_ordered_zdr_and_ignores_bf16_order() -> None:
+    for scored_routing in ("throughput", "bf16_price_order"):
+        assert _provider_preferences(
+            routing_mode="aggregate_throughput",
+            provider="openrouter",
+            quantization=None,
+            scored_routing=scored_routing,
+            model="z-ai/glm-5.3-flash",
+        ) == {
+            "sort": "price",
+            "ignore": ["coreweave"],
+            "allow_fallbacks": True,
+            "data_collection": "deny",
+            "zdr": True,
+        }
+
+
 def _recovery_config() -> InferenceProxyConfig:
     return cast(
         InferenceProxyConfig,

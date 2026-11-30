@@ -255,8 +255,14 @@ go run ./cmd/challenge rehearse -dir ../../miners/dittobench-generator-starter-k
 ```
 
 To migrate a fork, rebuild against the current `research/dittobench-datagen`
-(it knows `challenge.GradingBenchVersionV18`), add it to the policies you pass
-to `req.NewestAccepted`, and rehearse at `-round-bench 18`.
+(it knows `challenge.GradingBenchVersionV18` and `challenge.GradingBenchVersionV19`),
+add the target policy to the policies you pass to `req.NewestAccepted`, and
+rehearse at `-round-bench 19`:
+
+```bash
+go run ./cmd/challenge rehearse -dir ../../miners/dittobench-generator-starter-kit \
+  -hotkey "$MY_HOTKEY" -seeds 3 -cases 35 -round-bench 19
+```
 
 ### How this kit improves
 

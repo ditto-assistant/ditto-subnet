@@ -1000,6 +1000,30 @@ async def rollout_for_desired_version(
     )
 
 
+async def latest_rollouts_by_desired_version(
+    session: AsyncSession, *, desired_versions: Collection[int]
+) -> dict[int, BenchmarkRollout | None]:
+    """Batch-fetch the latest durable rollout row for each target version."""
+    versions = sorted(set(desired_versions))
+    result: dict[int, BenchmarkRollout | None] = dict.fromkeys(versions)
+    if not versions:
+        return result
+    rows = (
+        await session.scalars(
+            select(BenchmarkRollout)
+            .where(BenchmarkRollout.desired_version.in_(versions))
+            .order_by(
+                BenchmarkRollout.desired_version.asc(),
+                BenchmarkRollout.created_at.desc(),
+            )
+        )
+    ).all()
+    for row in rows:
+        if result[row.desired_version] is None:
+            result[row.desired_version] = row
+    return result
+
+
 async def append_rollout_audit(
     session: AsyncSession,
     rollout: BenchmarkRollout,
@@ -1080,10 +1104,18 @@ async def supersede_open_rollout(
 
 
 async def authority_selection_state(
-    session: AsyncSession, *, bench_version: int
+    session: AsyncSession,
+    *,
+    bench_version: int,
+    rollout_by_version: dict[int, BenchmarkRollout | None] | None = None,
 ) -> dict[str, Any]:
     """Describe whether a historical contract can safely own weight authority."""
-    rollout = await rollout_for_desired_version(session, desired_version=bench_version)
+    if rollout_by_version is not None and bench_version in rollout_by_version:
+        rollout = rollout_by_version[bench_version]
+    else:
+        rollout = await rollout_for_desired_version(
+            session, desired_version=bench_version
+        )
     if rollout is None:
         return {
             "version": bench_version,

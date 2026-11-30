@@ -88,8 +88,26 @@ def test_route_calibration_contract_is_explicit_and_future_safe() -> None:
     assert benchmark_contract(15).requires_inference_route_calibration is False
     assert benchmark_contract(16).requires_inference_route_calibration is False
     assert benchmark_contract(17).requires_inference_route_calibration is False
-    with pytest.raises(ValueError, match="unsupported benchmark version: 19"):
-        benchmark_contract(19)
+    assert benchmark_contract(18).requires_inference_route_calibration is False
+    assert benchmark_contract(19).requires_inference_route_calibration is False
+    with pytest.raises(ValueError, match="unsupported benchmark version: 20"):
+        benchmark_contract(20)
+
+
+def test_benchmark_model_switches_to_glm_5_3_flash_at_v19() -> None:
+    from ditto.api_server.inference_routing import (
+        V7_MODEL,
+        V19_MODEL,
+        aggregate_route_models,
+        benchmark_model,
+    )
+
+    assert benchmark_model(6) == "qwen/qwen3-32b"
+    assert benchmark_model(7) == V7_MODEL
+    assert benchmark_model(18) == V7_MODEL
+    assert benchmark_model(19) == V19_MODEL == "z-ai/glm-5.3-flash"
+    assert V19_MODEL in aggregate_route_models()
+    assert V7_MODEL in aggregate_route_models()
 
 
 def test_route_ranking_explores_an_eligible_unmeasured_provider() -> None:

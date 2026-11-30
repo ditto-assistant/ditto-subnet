@@ -1713,7 +1713,7 @@ For seed `123456789`, full profile, public surface salt 0,
 epoch `2027-10-01T00:00:00Z`. Contract tests: `gen/v18_contract_test.go`,
 `datagen/v18_test.go`, `services/dittobench-api/internal/scorer/v18_unlinked_reply_test.go`.
 
-## Bench v19 generalization contract (staged)
+## Bench v19 generalization contract (pre-activation)
 
 Epic DITTO-2736. On v18 the public datagen memory half no longer ranks the top
 of the board: the top four agents score .955-.969 on it, a spread of .014. They
@@ -1745,9 +1745,12 @@ re-score byte-identically:
    including the tool-share tradeoff (about 12.5% of the composite) that must
    be accepted before activation.
 
-V19 keeps v18's run size (`ProfileForVersion`). It is staged in
-`protocol/staged.go`, epoch `2027-11-01T00:00:00Z`, until the cross-layer PR
-supports it. Its known vector is pinned once the datagen half is final.
+V19 keeps v18's run size (`ProfileForVersion`), with epoch
+`2027-11-01T00:00:00Z`. `TestV19KnownVector` pins
+`371a570ab815f738bbae89b17165fc543b9e0e67454deaf994b836fabb9a63fb`.
+Main chat model switches to `z-ai/glm-5.3-flash` on OpenRouter price-ordered
+ZDR routing with `priced-cost-v3` (`$0.20` reference, `0.20` floor, `$0.10`
+full-credit threshold, `$0.50` derived run-budget cutoff).
 
 ### Shortcut-breaker families (DITTO-2737)
 
