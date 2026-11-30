@@ -1,40 +1,31 @@
-// Deterministic Paper personas for the pipeline theater.
+// Deterministic personas for the pipeline theater.
 //
-// Every submitted agent becomes a Paper Ditto and every data generator a
+// Every submitted agent becomes a Ditto Pixel and every data generator a
 // Paper person. The look is picked from a fixed catalogue by a seed derived
-// from the submission's id, so the same agent wears the same body, tint and
-// accessories on every visit, on every device, with nothing stored. The
-// catalogue mirrors the Paper family from ditto-app (DITTO-1527; design
-// draft ditto-assistant/ditto-app#3482,
-// src/mockups/sets/agent-avatars/PaperCharacter.tsx): seven paper bodies,
-// the brand-kit tints, and independent eyewear, headwear and extras.
+// from the submission's id, so the same agent wears the same colour, shape
+// and prop on every visit, on every device, with nothing stored. The agent
+// catalogue is ditto-app's Pixel family (see pixel.ts); the people keep the
+// Paper style of ditto-app's design draft ditto-assistant/ditto-app#3482.
 
-/** Brand-kit tints the Paper family paints with (ditto-app `tones`). */
+import {
+  PIXEL_COLORS,
+  PIXEL_PROP_LABELS,
+  PIXEL_SHAPES,
+  WEIGHTED_PROPS,
+  type PixelColor,
+  type PixelProp,
+  type PixelShape,
+} from "./pixel";
+
+/** Brand-kit tints the Paper people's shirts paint with (ditto-app `tones`). */
 export const TONES = ["tide", "signal", "vermilion", "parchment", "carbon"] as const;
 export type Tone = (typeof TONES)[number];
 
-/** Paper bodies, index-aligned with ditto-app `bodyOptions`. */
-export const BODIES = [
-  "Paper",
-  "Turned corner",
-  "Bookmark",
-  "Concertina",
-  "Scroll",
-  "Ticket",
-  "Paper stack",
-] as const;
-export const EYEWEAR = ["None", "Studio frames", "Round frames", "Sunshades"] as const;
-export const HEADWEAR = ["None", "Sprout", "Cap", "Beanie", "Bow", "Halo", "Crown"] as const;
-export const EXTRAS = ["None", "Headphones", "Freckles", "Star pin"] as const;
-
 export interface DittoPersona {
   seed: number;
-  /** Index into BODIES; 0 is the classic chat-bubble Ditto. */
-  body: number;
-  tone: Tone;
-  eyewear: number;
-  headwear: number;
-  extra: number;
+  color: PixelColor;
+  shape: PixelShape;
+  prop: PixelProp;
 }
 
 /** Skin, hair and shirt for a Paper person: generators write humanlike
@@ -93,11 +84,6 @@ function pick(random: () => number, count: number): number {
   return Math.min(count - 1, Math.floor(random() * count));
 }
 
-/** Half the time nothing: accessories must stay quiet at small sizes. */
-function sometimes(random: () => number, count: number, chance: number): number {
-  return random() < chance ? 1 + pick(random, count - 1) : 0;
-}
-
 /** The persona key for a submission: its id when known (unique per
  * submission and stable across renames), else its name. */
 export function personaKey(id: string | null | undefined, name?: string | null): string {
@@ -109,11 +95,9 @@ export function agentPersona(key: string): DittoPersona {
   const random = seededRandom(seed);
   return {
     seed,
-    body: pick(random, BODIES.length),
-    tone: TONES[pick(random, TONES.length)]!,
-    eyewear: sometimes(random, EYEWEAR.length, 0.5),
-    headwear: sometimes(random, HEADWEAR.length, 0.55),
-    extra: sometimes(random, EXTRAS.length, 0.35),
+    color: PIXEL_COLORS[pick(random, PIXEL_COLORS.length)]!,
+    shape: PIXEL_SHAPES[pick(random, PIXEL_SHAPES.length)]!,
+    prop: WEIGHTED_PROPS[pick(random, WEIGHTED_PROPS.length)]!,
   };
 }
 
@@ -132,9 +116,7 @@ export function humanPersona(key: string): HumanPersona {
 
 /** One sentence describing a persona, for titles and text alternatives. */
 export function describeDitto(persona: DittoPersona): string {
-  const parts = [persona.tone + " " + BODIES[persona.body]!.toLowerCase() + " Ditto"];
-  if (persona.headwear) parts.push(HEADWEAR[persona.headwear]!.toLowerCase());
-  if (persona.eyewear) parts.push(EYEWEAR[persona.eyewear]!.toLowerCase());
-  if (persona.extra) parts.push(EXTRAS[persona.extra]!.toLowerCase());
+  const parts = [persona.color + " " + persona.shape + " Pixel"];
+  if (persona.prop !== "none") parts.push(PIXEL_PROP_LABELS[persona.prop]);
   return parts.join(", ");
 }

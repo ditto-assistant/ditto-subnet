@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import {
+  archiveChunkRangeInputSchema,
   auditReasonSchema,
   sourceExcerptInputSchema,
   sourceExcerptSchema,
@@ -50,6 +51,10 @@ export function frontierSettleConfirmation(roundIndex: number) {
 
 export function frontierRerunConfirmation(roundIndex: number) {
   return `RERUN GENERATOR FRONTIER ${roundIndex}`
+}
+
+export function frontierReplaceSettledConfirmation(roundIndex: number) {
+  return `REPLACE SETTLED GENERATOR FRONTIER ${roundIndex}`
 }
 
 export function generatorSettingsConfirmation(mode: string) {
@@ -451,6 +456,10 @@ export const generatorSourceExcerptSchema = sourceExcerptSchema
 export const generatorSourceSearchResultSchema = sourceSearchResultSchema
   .omit({ agent_id: true, artifact_sha256: true })
   .extend(generatorSourceIdentity)
+export const generatorSourceArchiveInputSchema = z.object({
+  submissionId: uuid,
+  ...archiveChunkRangeInputSchema,
+})
 export const generatorPromotionInputSchema = z.object({
   limit: z.number().int().min(1).max(500).default(100),
   offset: z.number().int().min(0).default(0),
@@ -1110,9 +1119,12 @@ export const rerunGeneratorFrontierInputSchema = z
     roundIndex: z.number().int().nonnegative(),
     reason: auditReasonSchema(8),
     confirmation: z.string(),
+    replaceSettled: z.boolean().optional().default(false),
   })
   .superRefine((input, context) => {
-    const expected = frontierRerunConfirmation(input.roundIndex)
+    const expected = input.replaceSettled
+      ? frontierReplaceSettledConfirmation(input.roundIndex)
+      : frontierRerunConfirmation(input.roundIndex)
     if (input.confirmation !== expected) {
       context.addIssue({
         code: 'custom',

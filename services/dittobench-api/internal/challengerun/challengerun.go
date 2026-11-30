@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/ditto-assistant/dittobench-api/internal/runner"
@@ -83,7 +84,21 @@ type Options struct {
 	// wave is then not seeded (it would only spend embeddings), and its cases
 	// still dispatch so they come back BudgetExhausted.
 	Exhausted func() bool
+	// OracleSingleDateDirective appends a brief single-date output directive to
+	// single-claim AnswerDate prompts during ExecuteOracle runs (SN-508).
+	// Frontier oracle models such as z-ai/glm-5.3-flash accurately identify the
+	// gold date on temporal-anchor ("first after") questions but cite the anchor
+	// event date inline in the same sentence, which the frozen v13+ AnswerDate
+	// grader rejects as inconsistent assertions. Only ExecuteOracle admits this
+	// option; Execute refuses it so panel and scored runs never receive it.
+	OracleSingleDateDirective bool
 }
+
+// oracleSingleDateDirectiveSuffix instructs a frontier oracle harness running
+// a single-date case not to include extraneous anchor or context dates in its
+// reply. It is appended only to the wire prompt sent to the oracle harness;
+// OracleContext hashing and MemoryCase grading keep the unmodified question.
+const oracleSingleDateDirectiveSuffix = "\n\nState only the requested date in your reply; do not mention any other dates."
 
 // CaseOutcome is one graded case: the panel result the scorer submits plus the
 // grader's notes for the audit trail.
@@ -109,6 +124,9 @@ var ErrHarnessUnavailable = errors.New("challenge harness unavailable")
 func Execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Options) ([]CaseOutcome, error) {
 	if r := challenge.Validate(p); !r.Valid {
 		return nil, fmt.Errorf("challenge pack is invalid (%d issues)", len(r.Issues))
+	}
+	if opts.OracleSingleDateDirective {
+		return nil, errors.New("oracle single-date directive is only valid in ExecuteOracle")
 	}
 	return execute(ctx, harnessURL, p, opts)
 }
@@ -222,7 +240,8 @@ func runCase(ctx context.Context, harnessURL string, c challenge.Case, graded pr
 		caseOpts.ToolEndpoint = opts.ToolEndpoint(c.ID, opaqueID, opaqueUser)
 	}
 	out := CaseOutcome{PanelCaseResult: challenge.PanelCaseResult{CaseID: c.ID}}
-	resp, _, err := runner.RunCaseWithTelemetry(ctx, harnessURL, opaqueID, c.Question, opts.Tools, caseOpts)
+	prompt := wirePrompt(c, opts.OracleSingleDateDirective)
+	resp, _, err := runner.RunCaseWithTelemetry(ctx, harnessURL, opaqueID, prompt, opts.Tools, caseOpts)
 	if err != nil {
 		out.Fault = true
 		out.Notes = []string{"no response from harness (error or timeout); excluded as a fault"}
@@ -235,6 +254,20 @@ func runCase(ctx context.Context, harnessURL string, c challenge.Case, graded pr
 	out.Score = cs.Score
 	out.Notes = cs.Notes
 	return out
+}
+
+func isSingleDateCase(c challenge.Case) bool {
+	if len(c.Claims) > 0 {
+		return len(c.Claims) == 1 && strings.EqualFold(strings.TrimSpace(c.Claims[0].Kind), protocol.ClaimKindDate)
+	}
+	return len(c.AnswerItems) == 0 && strings.EqualFold(strings.TrimSpace(c.AnswerKind), protocol.AnswerDate)
+}
+
+func wirePrompt(c challenge.Case, oracleSingleDateDirective bool) string {
+	if oracleSingleDateDirective && isSingleDateCase(c) {
+		return c.Question + oracleSingleDateDirectiveSuffix
+	}
+	return c.Question
 }
 
 // withObservedCalls grades on the validator-observed trajectory whenever any

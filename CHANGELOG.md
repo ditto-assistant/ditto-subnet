@@ -2,6 +2,60 @@
 
 <!-- version list -->
 
+## v0.511.0 (2026-11-30)
+
+### Features
+
+- **platform,backroom**: Audited whole-archive downloads for agent and generator source
+  ([#3649](https://github.com/ditto-assistant/ditto-subnet/pull/3649),
+  [`e2222cd`](https://github.com/ditto-assistant/ditto-subnet/commit/e2222cddd1a36c94acd6bf62def560e4aab26069))
+
+
+## v0.510.0 (2026-11-30)
+
+### Features
+
+- **dashboard**: Draw pipeline theater agents as Ditto Pixels
+  ([#3648](https://github.com/ditto-assistant/ditto-subnet/pull/3648),
+  [`90c3b5f`](https://github.com/ditto-assistant/ditto-subnet/commit/90c3b5fef3d6b890f42b123646e6f51057f532af))
+
+
+## v0.509.0 (2026-11-29)
+
+### Bug Fixes
+
+- **infra**: Accept Gamma mailbox canonical resource IDs
+  ([#3645](https://github.com/ditto-assistant/ditto-subnet/pull/3645),
+  [`98207ab`](https://github.com/ditto-assistant/ditto-subnet/commit/98207ab54f81e627d246ee59b6643f21060f85fb))
+
+- **infra**: Enable flow logs on existing SN118 subnets
+  ([#3644](https://github.com/ditto-assistant/ditto-subnet/pull/3644),
+  [`213d973`](https://github.com/ditto-assistant/ditto-subnet/commit/213d9732413909753b1b07525d3ad167db1fe8c1))
+
+### Features
+
+- **platform,backroom**: Support replace_settled on frontier oracle rerun (SN-508)
+  ([#3646](https://github.com/ditto-assistant/ditto-subnet/pull/3646),
+  [`72343e2`](https://github.com/ditto-assistant/ditto-subnet/commit/72343e221ea2d53e55af4894aed2f0fc720876a7))
+
+
+## v0.508.3 (2026-11-29)
+
+### Bug Fixes
+
+- **release**: Build DittoBench scorer children on standard runners
+  ([#3643](https://github.com/ditto-assistant/ditto-subnet/pull/3643),
+  [`5ef0bd5`](https://github.com/ditto-assistant/ditto-subnet/commit/5ef0bd53aca20dabaa5a53c045236912fdb3ae09))
+
+
+## v0.508.2 (2026-11-29)
+
+### Bug Fixes
+
+- **scorer**: Add single-date reply directive for frontier oracle date cases (SN-508)
+  ([`2a37483`](https://github.com/ditto-assistant/ditto-subnet/commit/2a374836969ae170c479f7db5c8f9d3b5974b7cd))
+
+
 ## v0.508.1 (2026-11-25)
 
 ### Bug Fixes

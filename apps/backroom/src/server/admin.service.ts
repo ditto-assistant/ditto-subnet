@@ -362,8 +362,11 @@ import {
   screeningQuarantineContextSchema,
   screeningQuarantineListSchema,
   screeningReviewEventListSchema,
+  screeningArtifactDownloadInputSchema,
   screeningArtifactInputSchema,
   screeningArtifactSchema,
+  archiveChunkSchema,
+  ARCHIVE_CHUNK_TIMEOUT_MS,
   screeningFailureDiagnosticInputSchema,
   v13GenerationGroupInputSchema,
   v13GenerationGroupSchema,
@@ -3552,6 +3555,22 @@ export async function fetchScreeningArtifact(rawInput: unknown, actor: string) {
     { actor },
   )
   return screeningArtifactSchema.parse(payload)
+}
+
+// The exact stored agent tarball (any status), as one digest-verified base64
+// chunk. Platform audits every chunk under the operator actor.
+export async function downloadScreeningArtifact(rawInput: unknown, actor: string) {
+  const input = screeningArtifactDownloadInputSchema.parse(rawInput)
+  const query = new URLSearchParams({
+    offset: String(input.offset),
+    max_bytes: String(input.maxBytes),
+  })
+  return archiveChunkSchema.parse(
+    await platformAdminRequest(
+      `/api/v1/admin/screening-submissions/${encodeURIComponent(input.agentId)}/artifact-bytes?${query}`,
+      { actor, timeoutMs: ARCHIVE_CHUNK_TIMEOUT_MS },
+    ),
+  )
 }
 
 export async function fetchValidatorAssignments(rawInput: unknown = {}) {

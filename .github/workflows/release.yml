@@ -1538,9 +1538,9 @@ jobs:
       needs.release.outputs.released == 'true' &&
       needs.plan.outputs.validator_stack == 'true' &&
       needs.prepare-dittobench.result == 'success'
-    runs-on:
-      group: release-larger-runners
-      labels: ubuntu-24.04-release-8core
+    # Standard runner while the billed release-larger-runners pool is not
+    # serving jobs (v0.508.2 queued indefinitely); see MONOREPO-RELEASES.md.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
@@ -1707,9 +1707,9 @@ jobs:
       needs.release.outputs.released == 'true' &&
       needs.plan.outputs.validator_stack == 'true' &&
       needs.prepare-dittobench.result == 'success'
-    runs-on:
-      group: release-larger-runners
-      labels: ubuntu-24.04-release-arm64-8core
+    # Standard runner while the billed release-larger-runners pool is not
+    # serving jobs (v0.508.2 queued indefinitely); see MONOREPO-RELEASES.md.
+    runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
       packages: write

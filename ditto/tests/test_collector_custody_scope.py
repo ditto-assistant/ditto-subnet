@@ -221,8 +221,16 @@ class PrivatePlanScope(unittest.TestCase):
             {"address": address} for address in sorted(scope.MAILBOX)
         ]
         self.assertEqual(scope.validate(plan, project="sn118-gamma-custody"), 1)
+        after["topic"] = "projects/sn118-gamma-custody/topics/sn118-manual-requests"
+        self.assertEqual(scope.validate(plan, project="sn118-gamma-custody"), 1)
         for key, bad in (
             ("topic", "unrelated"),
+            ("topic", "projects/other/topics/sn118-manual-requests"),
+            (
+                "topic",
+                "projects/sn118-gamma-custody/subscriptions/sn118-manual-requests",
+            ),
+            ("topic", "projects/sn118-gamma-custody/topics/sn118-manual-reports"),
             ("role", "roles/pubsub.admin"),
             ("member", "allUsers"),
         ):

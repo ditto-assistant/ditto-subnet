@@ -2353,6 +2353,192 @@ class TestFrontierOracleRerun:
         assert rerun.json()["state"] == STATE_ORACLE_PENDING
         assert rerun.json()["frontier_weight"] == 0.0
 
+    async def test_rerun_replace_settled_reverts_nonzero_credit_and_resettles(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ditto.api_models.generator_rounds import (
+            frontier_replace_settled_confirmation,
+        )
+        from ditto.api_server.generator_frontier import CASE_FRONTIER
+        from ditto.db.models import GeneratorRoundCaseVerdict, GeneratorSubmission
+
+        lane = _Lane(client, session_maker)
+        await lane.setup(app, monkeypatch, frontier_audit_cases=2)
+        round_index = await lane.score_round()
+        assert len(lane.candidates) >= 2
+        first_pass = [lane.candidates[0]]
+
+        # Initial oracle run attests only 1 case, then audits valid and settles.
+        job1 = await lane.lease_oracle()
+        await lane.report_oracle(job1, set(first_pass))
+        rule1 = await client.post(
+            f"{_ROUNDS_URL}/{round_index}/frontier/audits/{lane.miner_column}",
+            headers=_ADMIN,
+            json={
+                "valid": True,
+                "invalid_case_ids": [],
+                "reason": "initial sampled cases verified valid",
+                "actor": "backroom:test",
+                "confirmation": frontier_audit_confirmation(
+                    round_index, lane.miner_column, True
+                ),
+            },
+        )
+        assert rule1.status_code == 200, rule1.text
+        await lane.tick()
+        settled1 = await lane.frontier(round_index)
+        assert settled1["state"] == STATE_SETTLED
+        assert settled1["applied"] == {lane.miner_column: first_pass}
+        base_score = settled1["base_column_scores"][lane.miner_column]
+        settled1_score = settled1["column_scores"][lane.miner_column]
+        assert settled1_score > base_score
+
+        # Default replace_settled=False still refuses nonzero settled rounds.
+        refused_default = await client.post(
+            f"{_ROUNDS_URL}/{round_index}/frontier/rerun",
+            headers=_ADMIN,
+            json={
+                "reason": "default rerun must still refuse nonzero settled round",
+                "actor": "backroom:test",
+                "confirmation": frontier_rerun_confirmation(round_index),
+            },
+        )
+        assert refused_default.status_code == 409
+
+        # replace_settled=True requires the distinct REPLACE SETTLED confirmation.
+        wrong_confirm = await client.post(
+            f"{_ROUNDS_URL}/{round_index}/frontier/rerun",
+            headers=_ADMIN,
+            json={
+                "reason": "wrong confirmation phrase for replace_settled",
+                "actor": "backroom:test",
+                "confirmation": frontier_rerun_confirmation(round_index),
+                "replace_settled": True,
+            },
+        )
+        assert wrong_confirm.status_code == 409
+
+        # Audited replace_settled=True reverts verdicts, round.score, and
+        # submission score.
+        replaced = await client.post(
+            f"{_ROUNDS_URL}/{round_index}/frontier/rerun",
+            headers=_ADMIN,
+            json={
+                "reason": "SN-508 rescore after frontier oracle single-date fix",
+                "actor": "backroom:test",
+                "confirmation": frontier_replace_settled_confirmation(round_index),
+                "replace_settled": True,
+            },
+        )
+        assert replaced.status_code == 200, replaced.text
+        view = replaced.json()
+        assert view["state"] == STATE_ORACLE_PENDING
+        assert view["applied"] is None
+        assert view["settled_at"] is None
+        assert view["column_scores"][lane.miner_column] == pytest.approx(base_score)
+        assert view["base_column_scores"][lane.miner_column] == pytest.approx(
+            base_score
+        )
+
+        async with session_maker() as session:
+            row = await get_round(session, round_index)
+            assert row is not None and row.frontier is not None
+            prior_runs = row.frontier.get("prior_runs") or []
+            assert len(prior_runs) == 1
+            assert prior_runs[0]["replace_settled"] is True
+            assert prior_runs[0]["prior_applied"] == {lane.miner_column: first_pass}
+            verdicts = list(
+                await session.scalars(
+                    select(GeneratorRoundCaseVerdict).where(
+                        GeneratorRoundCaseVerdict.round_index == round_index,
+                        GeneratorRoundCaseVerdict.column_id == lane.miner_column,
+                    )
+                )
+            )
+            assert all(v.status != CASE_FRONTIER for v in verdicts)
+            sub = await session.get(GeneratorSubmission, lane.submission)
+            assert sub is not None
+            assert sub.round_score == pytest.approx(base_score)
+
+        # replace_settled=True is refused on a non-settled round.
+        non_settled = await client.post(
+            f"{_ROUNDS_URL}/{round_index}/frontier/rerun",
+            headers=_ADMIN,
+            json={
+                "reason": "replace_settled must refuse open oracle_pending round",
+                "actor": "backroom:test",
+                "confirmation": frontier_replace_settled_confirmation(round_index),
+                "replace_settled": True,
+            },
+        )
+        assert non_settled.status_code == 409
+
+        # Second oracle run attests all candidates, audits valid, and settles higher.
+        job2 = await lane.lease_oracle()
+        await lane.report_oracle(job2, set(lane.candidates))
+        rule2 = await client.post(
+            f"{_ROUNDS_URL}/{round_index}/frontier/audits/{lane.miner_column}",
+            headers=_ADMIN,
+            json={
+                "valid": True,
+                "invalid_case_ids": [],
+                "reason": "rescored sampled cases verified valid",
+                "actor": "backroom:test",
+                "confirmation": frontier_audit_confirmation(
+                    round_index, lane.miner_column, True
+                ),
+            },
+        )
+        assert rule2.status_code == 200, rule2.text
+        await lane.tick()
+        settled2 = await lane.frontier(round_index)
+        assert settled2["state"] == STATE_SETTLED
+        assert settled2["applied"] == {lane.miner_column: lane.candidates}
+        assert settled2["column_scores"][lane.miner_column] > settled1_score
+
+        async with session_maker() as session:
+            frontier_verdicts = list(
+                await session.scalars(
+                    select(GeneratorRoundCaseVerdict).where(
+                        GeneratorRoundCaseVerdict.round_index == round_index,
+                        GeneratorRoundCaseVerdict.column_id == lane.miner_column,
+                        GeneratorRoundCaseVerdict.status == CASE_FRONTIER,
+                    )
+                )
+            )
+            assert len(frontier_verdicts) == len(lane.candidates)
+            sub = await session.get(GeneratorSubmission, lane.submission)
+            assert sub is not None
+            assert sub.round_score == pytest.approx(
+                settled2["column_scores"][lane.miner_column]
+            )
+            # Simulate the submission having moved on to a newer round before a
+            # later replace_settled rerun: its newer round_score must stay intact.
+            sub.round_scored_index = round_index + 1
+            sub.round_score = 0.912345
+            await session.commit()
+
+        replaced_later = await client.post(
+            f"{_ROUNDS_URL}/{round_index}/frontier/rerun",
+            headers=_ADMIN,
+            json={
+                "reason": "verify newer submission round_score is not clobbered",
+                "actor": "backroom:test",
+                "confirmation": frontier_replace_settled_confirmation(round_index),
+                "replace_settled": True,
+            },
+        )
+        assert replaced_later.status_code == 200, replaced_later.text
+        async with session_maker() as session:
+            sub = await session.get(GeneratorSubmission, lane.submission)
+            assert sub is not None
+            assert sub.round_scored_index == round_index + 1
+            assert sub.round_score == pytest.approx(0.912345)
+
 
 def test_oracle_inference_config_scales_token_budget_for_large_candidate_rounds(
     app: FastAPI,

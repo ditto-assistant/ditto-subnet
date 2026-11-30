@@ -1,7 +1,7 @@
 """add append-only clean-board settings (#2911)
 
 Revision ID: 7c3e1b9d4a52
-Revises: 4f8d2b6c1e37
+Revises: 4ff0f63c897e
 Create Date: 2026-11-27
 """
 
@@ -13,7 +13,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision: str = "7c3e1b9d4a52"
-down_revision: str | Sequence[str] | None = "4f8d2b6c1e37"
+down_revision: str | Sequence[str] | None = "4ff0f63c897e"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

@@ -2520,8 +2520,9 @@ export interface paths {
         /**
          * Admin Rerun Frontier
          * @description Re-run a held or zero-credit settled round's frontier oracle under the
-         *     current generator-competition oracle settings, routing its results through
-         *     the normal oracle -> audit -> settle lifecycle.
+         *     current generator-competition oracle settings (or replace a settled
+         *     nonzero-credit round when ``replace_settled=True``), routing its results
+         *     through the normal oracle -> audit -> settle lifecycle.
          */
         post: operations["admin_rerun_frontier_api_v1_admin_generator_competition_rounds__round_index__frontier_rerun_post"];
         delete?: never;
@@ -2787,6 +2788,32 @@ export interface paths {
          *     again; an in-flight qualification run is left to finish.
          */
         post: operations["rescore_submission_api_v1_admin_generator_competition_submissions__submission_id__rescore_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/submissions/{submission_id}/source-archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Generator Source Archive
+         * @description Audited, digest-verified bytes of one generator's stored archive.
+         *
+         *     Any status and any version: the exact upload the miner signed, so an
+         *     operator can audit the whole tree offline instead of through 400-line
+         *     windows or the public release endpoint (which serves only released
+         *     sources). Every chunk re-hashes the whole archive against
+         *     ``source_sha256`` and re-derives ``tree_sha256``, and leaves one audit row.
+         */
+        get: operations["admin_generator_source_archive_api_v1_admin_generator_competition_submissions__submission_id__source_archive_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4799,6 +4826,33 @@ export interface paths {
          * @description Issue an audited five-minute artifact URL to an authenticated operator.
          */
         get: operations["get_screening_artifact_api_v1_admin_screening_submissions__agent_id__artifact_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/screening-submissions/{agent_id}/artifact-bytes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download Screening Artifact
+         * @description Audited, digest-verified bytes of one agent's stored tarball.
+         *
+         *     Any status. Unlike the presigned URL, the bytes come back through the
+         *     operator connection itself, so a client without object-store egress can
+         *     still save and audit the exact artifact. Every chunk is cut from the whole
+         *     stored tarball after it matched ``Agent.sha256`` (verified on first read
+         *     and held briefly in a bounded cache keyed on that digest), and every chunk
+         *     leaves one audit row.
+         */
+        get: operations["download_screening_artifact_api_v1_admin_screening_submissions__agent_id__artifact_bytes_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -11661,6 +11715,56 @@ export interface components {
             shadow_records: components["schemas"]["AdminEmissionEligibilityShadowRecord"][];
         };
         /**
+         * AdminArchiveChunk
+         * @description One byte range of a stored submission archive.
+         *
+         *     Reassemble by decoding ``data_base64`` from ``offset`` 0 and following
+         *     ``next_offset`` until it is ``None``; the concatenation hashes to
+         *     ``sha256``.
+         */
+        AdminArchiveChunk: {
+            /** Chunk Bytes */
+            chunk_bytes: number;
+            /** Chunk Sha256 */
+            chunk_sha256: string;
+            /** Data Base64 */
+            data_base64: string;
+            /**
+             * Digest Verified
+             * @default true
+             * @constant
+             */
+            digest_verified: true;
+            /** Filename */
+            filename: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "agent_tarball" | "generator_source";
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Next Offset */
+            next_offset: number | null;
+            /** Offset */
+            offset: number;
+            /** Sha256 */
+            sha256: string;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Status */
+            status: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /** Tree Sha256 */
+            tree_sha256?: string | null;
+            /** Tree Sha256 Verified */
+            tree_sha256_verified?: boolean | null;
+        };
+        /**
          * AdminArtifactDuplicate
          * @description Another submission whose artifact matches this one.
          */
@@ -14483,7 +14587,7 @@ export interface components {
              * @default *
              */
             scope: string;
-            settings: components["schemas"]["InferenceConcurrencySettings"];
+            settings: components["schemas"]["InferenceConcurrencySettingsWrite"];
         };
         /** AdminInferenceConcurrencySettingsResponse */
         AdminInferenceConcurrencySettingsResponse: {
@@ -28135,7 +28239,8 @@ export interface components {
         /**
          * GeneratorFrontierRerunRequest
          * @description Re-run a held or zero-credit settled round's frontier oracle through the
-         *     normal oracle -> audit -> settle lifecycle.
+         *     normal oracle -> audit -> settle lifecycle, or replace a settled
+         *     nonzero-credit round when ``replace_settled`` is explicitly set.
          */
         GeneratorFrontierRerunRequest: {
             /**
@@ -28147,6 +28252,11 @@ export interface components {
             confirmation: string;
             /** Reason */
             reason: string;
+            /**
+             * Replace Settled
+             * @default false
+             */
+            replace_settled: boolean;
         };
         /**
          * GeneratorFrontierSettleRequest
@@ -30286,6 +30396,8 @@ export interface components {
          */
         InferenceConcurrencySettings: {
             benchmark_runtime?: components["schemas"]["BenchmarkRuntimeSettings"];
+            /** Case Cost Report Microusd */
+            case_cost_report_microusd?: number | null;
             /**
              * Chat Global Concurrency
              * @default 96
@@ -30327,6 +30439,12 @@ export interface components {
              */
             chat_token_budget: number;
             /**
+             * Cost Ceiling Mode
+             * @default off
+             * @enum {string}
+             */
+            cost_ceiling_mode: "off" | "shadow" | "enforce";
+            /**
              * Danilabs Percent
              * @default 0
              */
@@ -30362,6 +30480,8 @@ export interface components {
              * @default 40000
              */
             embedding_per_validator_requests_per_minute: number;
+            /** Run Cost Ceiling Microusd */
+            run_cost_ceiling_microusd?: number | null;
             /**
              * Scored Provider Routing
              * @default throughput
@@ -30389,6 +30509,111 @@ export interface components {
             /** Scope */
             scope: string;
             settings: components["schemas"]["InferenceConcurrencySettings"];
+        };
+        /**
+         * InferenceConcurrencySettingsWrite
+         * @description The settings body of a write, which may omit ``ADDITIVE_SETTINGS_FIELDS``.
+         *
+         *     The cost-ceiling rules read additive fields. When a write omits one, the
+         *     endpoint overlays its current value and re-validates the merged policy as
+         *     a plain :class:`InferenceConcurrencySettings`, so the rule is judged there
+         *     rather than against a default the caller never sent. Every other rule, and
+         *     every rule over fields the write did send, still runs here.
+         */
+        InferenceConcurrencySettingsWrite: {
+            benchmark_runtime?: components["schemas"]["BenchmarkRuntimeSettings"];
+            /** Case Cost Report Microusd */
+            case_cost_report_microusd?: number | null;
+            /**
+             * Chat Global Concurrency
+             * @default 96
+             */
+            chat_global_concurrency: number;
+            /**
+             * Chat Global Requests Per Minute
+             * @default 23040
+             */
+            chat_global_requests_per_minute: number;
+            /**
+             * Chat Per Ticket Concurrency
+             * @default 16
+             */
+            chat_per_ticket_concurrency: number;
+            /**
+             * Chat Per Ticket Requests Per Minute
+             * @default 1920
+             */
+            chat_per_ticket_requests_per_minute: number;
+            /**
+             * Chat Per Validator Concurrency
+             * @default 48
+             */
+            chat_per_validator_concurrency: number;
+            /**
+             * Chat Per Validator Requests Per Minute
+             * @default 7680
+             */
+            chat_per_validator_requests_per_minute: number;
+            /**
+             * Chat Request Budget
+             * @default 16384
+             */
+            chat_request_budget: number;
+            /**
+             * Chat Token Budget
+             * @default 25000000
+             */
+            chat_token_budget: number;
+            /**
+             * Cost Ceiling Mode
+             * @default off
+             * @enum {string}
+             */
+            cost_ceiling_mode: "off" | "shadow" | "enforce";
+            /**
+             * Danilabs Percent
+             * @default 0
+             */
+            danilabs_percent: number;
+            decision_lane?: components["schemas"]["DecisionLaneSettings"];
+            /**
+             * Embedding Global Concurrency
+             * @default 96
+             */
+            embedding_global_concurrency: number;
+            /**
+             * Embedding Global Requests Per Minute
+             * @default 100000
+             */
+            embedding_global_requests_per_minute: number;
+            /**
+             * Embedding Per Ticket Concurrency
+             * @default 12
+             */
+            embedding_per_ticket_concurrency: number;
+            /**
+             * Embedding Per Ticket Requests Per Minute
+             * @default 10000
+             */
+            embedding_per_ticket_requests_per_minute: number;
+            /**
+             * Embedding Per Validator Concurrency
+             * @default 48
+             */
+            embedding_per_validator_concurrency: number;
+            /**
+             * Embedding Per Validator Requests Per Minute
+             * @default 40000
+             */
+            embedding_per_validator_requests_per_minute: number;
+            /** Run Cost Ceiling Microusd */
+            run_cost_ceiling_microusd?: number | null;
+            /**
+             * Scored Provider Routing
+             * @default throughput
+             * @enum {string}
+             */
+            scored_provider_routing: "throughput" | "bf16_price_order_canary" | "bf16_price_order";
         };
         /**
          * InferenceCostEvidence
@@ -30520,6 +30745,10 @@ export interface components {
         InferenceExchangeResponse: {
             /** Bearer */
             bearer: string;
+            /** Cost Ceiling Microusd */
+            cost_ceiling_microusd?: number | null;
+            /** Cost Ceiling Mode */
+            cost_ceiling_mode?: ("off" | "shadow" | "enforce") | null;
             /** Decision Model */
             decision_model?: string | null;
             /** Decision Request Budget */
@@ -57928,6 +58157,43 @@ export interface operations {
             };
         };
     };
+    admin_generator_source_archive_api_v1_admin_generator_competition_submissions__submission_id__source_archive_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+                max_bytes?: number;
+            };
+            header?: {
+                "x-admin-actor"?: string | null;
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminArchiveChunk"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     admin_generator_source_file_api_v1_admin_generator_competition_submissions__submission_id__source_file_get: {
         parameters: {
             query: {
@@ -61498,6 +61764,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ArtifactResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_screening_artifact_api_v1_admin_screening_submissions__agent_id__artifact_bytes_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+                max_bytes?: number;
+            };
+            header?: {
+                "x-admin-actor"?: string | null;
+                authorization?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminArchiveChunk"];
                 };
             };
             /** @description Validation Error */
