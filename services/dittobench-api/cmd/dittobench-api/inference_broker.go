@@ -1153,6 +1153,14 @@ func attributePlatformDeclineLocked(session *brokerSession, code int, embedding 
 	}
 	if declineMatchesBudgetEvidenceLocked(session, code, embedding, currentUpperBound) {
 		session.grantAgentDeclines++
+		if embedding && !embeddingWallSpentLocked(session, code) && !chatWallSpentLocked(session) {
+			// Only the spent cost ceiling confirms this shared-grant refusal,
+			// so it is that wall, named and counted the same way on every
+			// path that reports the run (#3271).
+			session.costCeilingAgentDeclines++
+			noteAgentDeclineWallLocked(session, platformDeclineCostCeilingExhausted)
+			return true, "AGENT fault: the harness spent its own cost ceiling"
+		}
 		noteAgentDeclineWallLocked(session, code)
 		return true, "AGENT fault: the harness spent its own allowance"
 	}
@@ -1191,18 +1199,8 @@ func declineMatchesBudgetEvidenceLocked(session *brokerSession, code int, embedd
 		// confirms the decline; without it a chat-heavy harness whose later
 		// calls are embeddings was booked as relay infrastructure and re-leased.
 		switch code {
-		case platformDeclineBudgetExhausted:
-			// embeddingRequests increments once per handle, including this call,
-			// before the platform is contacted. It is the reservation lower
-			// bound we have: the 1B-token / 100k-request embedding grant is
-			// not crossed by a body-byte sum the way chat is.
-			return session.embeddingRequests >= session.embeddingRequestBudget ||
-				chatAllowanceSpentLocked(session)
-		case platformDeclineTokenBudgetExhausted:
-			return session.embeddingTokens >= session.embeddingTokenBudget ||
-				chatAllowanceSpentLocked(session)
-		case platformDeclineReservationTooLarge:
-			return false
+		case platformDeclineBudgetExhausted, platformDeclineTokenBudgetExhausted:
+			return embeddingWallSpentLocked(session, code) || chatAllowanceSpentLocked(session)
 		default:
 			return false
 		}
@@ -1231,16 +1229,35 @@ func declineMatchesBudgetEvidenceLocked(session *brokerSession, code int, embedd
 // It uses the same settled-only bounds as the chat branch above, never a
 // body-byte ceiling, and requires authenticated chat budgets.
 func chatAllowanceSpentLocked(session *brokerSession) bool {
-	if costCeilingSpentLocked(session) {
-		// A spent cost ceiling exhausts the shared grant the same way, on
-		// whichever lane spent it.
-		return true
-	}
+	// A spent cost ceiling exhausts the shared grant the same way, on
+	// whichever lane spent it.
+	return costCeilingSpentLocked(session) || chatWallSpentLocked(session)
+}
+
+// chatWallSpentLocked is chatAllowanceSpentLocked without the cost ceiling:
+// the chat token or request wall alone.
+func chatWallSpentLocked(session *brokerSession) bool {
 	if !sessionHasBudgetEvidenceLocked(session, false) {
 		return false
 	}
 	return session.promptTokens+session.completionTokens >= session.tokenBudget ||
 		session.successes >= session.requestBudget
+}
+
+// embeddingWallSpentLocked reports whether the embedding lane's own wall for
+// this code is spent. embeddingRequests increments once per handle, including
+// this call, before the platform is contacted: it is the reservation lower
+// bound we have, since the 1B-token / 100k-request embedding grant is not
+// crossed by a body-byte sum the way chat is.
+func embeddingWallSpentLocked(session *brokerSession, code int) bool {
+	switch code {
+	case platformDeclineBudgetExhausted:
+		return session.embeddingRequests >= session.embeddingRequestBudget
+	case platformDeclineTokenBudgetExhausted:
+		return session.embeddingTokens >= session.embeddingTokenBudget
+	default:
+		return false
+	}
 }
 
 // platformChatChargeUpperBound mirrors the Platform's tokenizer-independent
@@ -3800,7 +3817,7 @@ func (b *inferenceBroker) handleEmbeddingWithLease(w http.ResponseWriter, r *htt
 				var attribution string
 				agentDecline, attribution = attributePlatformDeclineLocked(session, denied.code, true, denied.reservationUpperBound)
 				log.Printf(
-					"run %s: platform declined the embedding grant (429: %s -- %s); ticket deadline held locally is %s (in %s) -- this is a lease denial, not a provider fault (denial #%d, agent-attributable #%d, evidence-mismatch #%d, evidence-absent #%d, signed dispatches=%d/%d, dispatched charge upper bound=%d/%d)",
+					"run %s: platform declined the embedding grant (429: %s -- %s); ticket deadline held locally is %s (in %s) -- this is a lease denial, not a provider fault (denial #%d, agent-attributable #%d, evidence-mismatch #%d, evidence-absent #%d, signed dispatches=%d/%d, dispatched charge upper bound=%d/%d, cost-ceiling agent #%d pending #%d evidence-absent #%d, settled ledger=%d/%d microusd)",
 					session.boundRunID, platformDeclineReason(denied.code), attribution,
 					session.ticketDeadline.UTC().Format(time.RFC3339),
 					time.Until(session.ticketDeadline).Truncate(time.Second),
@@ -3808,6 +3825,8 @@ func (b *inferenceBroker) handleEmbeddingWithLease(w http.ResponseWriter, r *htt
 					session.budgetEvidenceAbsences,
 					session.embeddingDispatches, session.embeddingRequestBudget,
 					session.embeddingChargeUpperBound, session.embeddingTokenBudget,
+					session.costCeilingAgentDeclines, session.costCeilingPendingDeclines, session.costCeilingAbsences,
+					session.ledgerCostMicrousd, session.costCeilingMicrousd,
 				)
 			} else if errors.As(err, &saturated) {
 				// The whole bounded wait budget went by and the lane was still
@@ -4641,6 +4660,9 @@ func (b *inferenceBroker) proxy(
 		settledTokens := session.promptTokens + session.completionTokens
 		successes, inFlight := session.successes, session.inFlight
 		runID, deadline := session.boundRunID, session.ticketDeadline
+		costAgent, costPending := session.costCeilingAgentDeclines, session.costCeilingPendingDeclines
+		costAbsences := session.costCeilingAbsences
+		ledger, ceiling := session.ledgerCostMicrousd, session.costCeilingMicrousd
 		session.mu.Unlock()
 		if agentDecline {
 			b.notifyTerminalAgentFailure(session)
@@ -4651,11 +4673,12 @@ func (b *inferenceBroker) proxy(
 		// not merely the same log line but the same CLASSIFICATION. Older
 		// platforms send no code, get the old wording, and stay no-fault.
 		log.Printf(
-			"run %s: platform declined the inference grant (429: %s -- %s); ticket deadline held locally is %s (in %s) -- this is a lease denial, not a provider fault (denial #%d, agent-attributable #%d, evidence-mismatch #%d, evidence-absent #%d, signed dispatches=%d/%d, successes=%d in_flight=%d, settled_tokens=%d, this_request_upper_bound=%d, dispatched charge upper bound=%d/%d)",
+			"run %s: platform declined the inference grant (429: %s -- %s); ticket deadline held locally is %s (in %s) -- this is a lease denial, not a provider fault (denial #%d, agent-attributable #%d, evidence-mismatch #%d, evidence-absent #%d, signed dispatches=%d/%d, successes=%d in_flight=%d, settled_tokens=%d, this_request_upper_bound=%d, dispatched charge upper bound=%d/%d, cost-ceiling agent #%d pending #%d evidence-absent #%d, settled ledger=%d/%d microusd)",
 			runID, platformDeclineReason(declineCode), attribution,
 			deadline.UTC().Format(time.RFC3339), time.Until(deadline).Truncate(time.Second),
 			denials, agentDenials, mismatches, absences, dispatches, requestBudget, successes, inFlight,
 			settledTokens, currentChargeUpperBound, chargeUpperBound, tokenBudget,
+			costAgent, costPending, costAbsences, ledger, ceiling,
 		)
 		writeError(w, http.StatusBadGateway, "inference provider unavailable")
 		return

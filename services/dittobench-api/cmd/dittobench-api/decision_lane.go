@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"time"
@@ -32,8 +33,10 @@ import (
 // harness uses the lane is unrestricted. The broker adds no policy of its own:
 // it authenticates the call with the run's grant exactly as it does chat,
 // bounds the in-flight count, and passes the relay's answer (including its
-// 4xx/5xx shapes) back verbatim. Below v15, and on confirmation or ablation
-// sessions, the route does not exist.
+// 4xx/5xx shapes) back verbatim. The one exception is a 4110: the run's cost
+// ceiling spans this lane too, so that refusal is judged exactly as on chat
+// and embeddings. Below v15, and on confirmation or ablation sessions, the
+// route does not exist.
 
 const (
 	platformDecisionAPIPath = "/api/v1/inference/decisions"
@@ -184,15 +187,51 @@ func (b *inferenceBroker) handleDecision(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	recordDecisionUsage(session, response.StatusCode, responseBody, pending)
+	// The cost ceiling spans every lane, this one included, so a 4110 here is
+	// judged exactly as on chat and embeddings: counted as a grant denial,
+	// confirmed only against the settled ledger total, and answered with the
+	// same 502 a spent allowance produces. Every other relay answer, the
+	// decision walls' own 429s included, still passes through verbatim.
+	if platformDeniesGrant("", response.StatusCode) &&
+		platformDeclineCode(responseBody) == platformDeclineCostCeilingExhausted {
+		b.declineDecisionCostCeiling(session)
+		writeError(w, http.StatusBadGateway, "inference provider unavailable")
+		return
+	}
 	if retryAfter := response.Header.Get("Retry-After"); retryAfter != "" {
 		w.Header().Set("Retry-After", retryAfter)
 	}
-	session.mu.Lock()
-	setHarnessCostHeadersLocked(session, w.Header())
-	session.mu.Unlock()
+	if response.StatusCode >= 200 && response.StatusCode < 300 {
+		// Pacing headers ride successful responses only, as on the other lanes.
+		session.mu.Lock()
+		setHarnessCostHeadersLocked(session, w.Header())
+		session.mu.Unlock()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(response.StatusCode)
 	_, _ = w.Write(responseBody)
+}
+
+// declineDecisionCostCeiling books a 4110 the relay sent on the decision lane.
+// The call's own ledger header was already observed when its dispatch ended,
+// so the attribution sees every settled total this call could prove.
+func (b *inferenceBroker) declineDecisionCostCeiling(session *brokerSession) {
+	session.mu.Lock()
+	session.grantDenials++
+	agentDecline, attribution := attributeCostCeilingDeclineLocked(session)
+	runID := session.boundRunID
+	denials, agentDenials := session.grantDenials, session.grantAgentDeclines
+	ledger, ceiling := session.ledgerCostMicrousd, session.costCeilingMicrousd
+	pendingDeclines, costAbsences := session.costCeilingPendingDeclines, session.costCeilingAbsences
+	session.mu.Unlock()
+	if agentDecline {
+		b.notifyTerminalAgentFailure(session)
+	}
+	log.Printf(
+		"run %s: platform declined a decision call (429: %s -- %s) (denial #%d, agent-attributable #%d, cost-ceiling pending #%d, cost-ceiling evidence-absent #%d, settled ledger=%d/%d microusd)",
+		runID, platformDeclineReason(platformDeclineCostCeilingExhausted), attribution,
+		denials, agentDenials, pendingDeclines, costAbsences, ledger, ceiling,
+	)
 }
 
 // recordDecisionUsage settles one dispatched decision call (pending is its

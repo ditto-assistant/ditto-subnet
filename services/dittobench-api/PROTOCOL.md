@@ -198,7 +198,8 @@ body (`{state, questions, assets?}`) there. The broker signs it with the run's
 grant (the same `X-Ditto-*` proof as chat) and forwards it to Platform's
 `/api/v1/inference/decisions`; the relay forces the operator-pinned decision
 model, meters it, and answers `{model, answers, usage}`. Relay status codes
-and `Retry-After` pass through. The broker allows 16 decision calls in flight
+and `Retry-After` pass through, except a `4110` cost-ceiling refusal, which is
+judged as on the other lanes (see **Run cost ceiling**). The broker allows 16 decision calls in flight
 per run; the relay's per-ticket rail is authoritative. Below v15, and on
 confirmation or ablation sessions, the route answers 404.
 
@@ -622,10 +623,11 @@ on `ditto-harness`'s `ChatModelConfig::OpenAiCompat` can set headers fixed at mo
 cannot dynamically re-stamp them. Prefer the per-case `inference_base_url`.
 
 **Run cost ceiling.** The platform may stamp one dollar-denominated ceiling on
-a run's inference grant that spans every lane (chat and embeddings), counted in
+a run's inference grant that spans every lane (chat, embeddings and, from v15,
+decisions), counted in
 ledger micro-USD: receipted units at the grant's stamped list prices, never
 the provider's own bill. While it is armed (mode `shadow` or `enforce`) every
-successful chat and embedding response the broker returns carries
+successful chat, embedding and decision response the broker returns carries
 `X-Ditto-Cost-Spent-Microusd` (settled ledger cost so far) and
 `X-Ditto-Cost-Ceiling-Microusd`, so a harness can pace itself. Both are
 informational and absent when no ceiling is armed. Under `enforce`, the first

@@ -349,10 +349,11 @@ def _cost_ceiling_evidence(response: httpx.Response) -> dict[str, object]:
     mode = response.headers.get(_COST_CEILING_MODE_HEADER)
     if raw_ceiling is None or mode not in _COST_CEILING_MODES:
         return {}
-    try:
-        ceiling = int(raw_ceiling)
-    except ValueError:
+    # Plain ASCII digits only, as strict as a JSON integer in the body: int()
+    # alone would also take " +1000 ", "1_000" and non-ASCII digits.
+    if not (raw_ceiling.isascii() and raw_ceiling.isdigit()):
         return {}
+    ceiling = int(raw_ceiling)
     if not _usable_cost_ceiling(ceiling):
         return {}
     return {"cost_ceiling_microusd": ceiling, "cost_ceiling_mode": mode}

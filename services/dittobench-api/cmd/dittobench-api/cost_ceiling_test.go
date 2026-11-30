@@ -291,6 +291,165 @@ func TestCostCeilingConfirmsOnTheEmbeddingLane(t *testing.T) {
 	if session.agentDeclineWall != allowanceWallCost {
 		t.Fatalf("first wall overwritten: %q", session.agentDeclineWall)
 	}
+	// Only the ceiling confirmed that 4102, so it is counted as the cost
+	// wall: finalize then names the same wall the early failure did.
+	if session.costCeilingAgentDeclines != 2 || session.grantAgentDeclines != 2 {
+		t.Fatalf("ceiling-confirmed 4102 not booked as a cost decline: %+v", session)
+	}
+}
+
+func TestEmbeddingDeclineConfirmedOnlyByTheCeilingNamesTheCostWall(t *testing.T) {
+	newSession := func() *brokerSession {
+		session := &brokerSession{
+			requestBudget: 8192, tokenBudget: 75_000_000, maxOutputTokens: 8192,
+			embeddingRequestBudget: 100_000, embeddingTokenBudget: 1_000_000_000,
+			costCeilingMicrousd: 1000, costCeilingMode: costCeilingModeEnforce,
+		}
+		header := http.Header{}
+		header.Set(ledgerCostHeader, "1000")
+		observeLedgerCostLocked(session, header)
+		return session
+	}
+	// First decline of the run, confirmed by the spent ceiling alone.
+	session := newSession()
+	if agent, _ := attributePlatformDeclineLocked(session, platformDeclineBudgetExhausted, true, 0); !agent {
+		t.Fatal("ceiling-confirmed embedding 4102 not charged")
+	}
+	if session.agentDeclineWall != allowanceWallCost || session.costCeilingAgentDeclines != 1 {
+		t.Fatalf("wall=%q cost declines=%d, want the cost wall", session.agentDeclineWall, session.costCeilingAgentDeclines)
+	}
+	end := relayHealthSnapshot{GrantDenials: 1, GrantAgentDeclines: 1, CostCeilingAgentDeclines: 1}
+	var wall allowanceWall
+	if err := relayDegradedSince(relayHealthSnapshot{}, end); !errors.As(err, &wall) || wall != allowanceWallCost {
+		t.Fatalf("finalize named %q: %v", wall, err)
+	}
+	// The embedding lane's own request wall keeps its own name, even with
+	// the ceiling spent too.
+	session = newSession()
+	session.embeddingRequests = 100_000
+	if agent, _ := attributePlatformDeclineLocked(session, platformDeclineBudgetExhausted, true, 0); !agent {
+		t.Fatal("embedding request wall not charged")
+	}
+	if session.agentDeclineWall != allowanceWallRequest || session.costCeilingAgentDeclines != 0 {
+		t.Fatalf("wall=%q cost declines=%d, want the request wall", session.agentDeclineWall, session.costCeilingAgentDeclines)
+	}
+}
+
+// decisionCeilingUpstream answers the first decision call 200 with the given
+// ledger total and every later call with the given status and body.
+func decisionCeilingUpstream(t *testing.T, ledgerCost string, laterStatus int, laterBody string) *httptest.Server {
+	t.Helper()
+	var calls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(ledgerCostHeader, ledgerCost)
+		if calls.Add(1) == 1 {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"model":   "typesafe/jev-1.14",
+				"answers": map[string]any{},
+				"usage":   map[string]int{"input_tokens": 120, "output_tokens": 0},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(laterStatus)
+		_, _ = w.Write([]byte(laterBody))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestDecisionLaneCostCeilingDecline(t *testing.T) {
+	const decisionBody = `{"state":"s","questions":{"q":{"type":"choice"}}}`
+	const ceilingBody = `{"error_code":4110,"message":"cost ceiling exhausted"}`
+	for _, testCase := range []struct {
+		name       string
+		ledgerCost string
+		wantAgent  bool
+	}{
+		{name: "confirmed by the settled ledger", ledgerCost: "1000", wantAgent: true},
+		{name: "contradicted by the settled ledger", ledgerCost: "400", wantAgent: false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			upstream := decisionCeilingUpstream(t, testCase.ledgerCost, http.StatusTooManyRequests, ceilingBody)
+			broker := newInferenceBroker(1)
+			var walls []allowanceWall
+			broker.terminalAgentFailure = func(_ string, wall allowanceWall) { walls = append(walls, wall) }
+			proxyURL := configureBrokerUpstream(broker, upstream)
+			prepared := prepareBrokerSession(t, broker)
+			activateBrokerSessionFor(t, broker, prepared, proxyURL, "openrouter", llm.V9AggregateProfileRevision,
+				llm.HarnessModelForVersion(protocol.BenchVersionV15), costCeilingBudgets(1000, costCeilingModeEnforce))
+			claimAndBindBrokerSession(t, broker, prepared["session_id"], "192.0.2.73", protocol.BenchVersionV15)
+			start, err := broker.snapshot(prepared["session_id"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first := callDecision(broker, "192.0.2.73", decisionBody); first.Code != http.StatusOK {
+				t.Fatalf("first decision status=%d", first.Code)
+			}
+			declined := callDecision(broker, "192.0.2.73", decisionBody)
+			// The harness sees the same 502 a spent chat allowance produces,
+			// with no pacing headers on the refusal.
+			if declined.Code != http.StatusBadGateway {
+				t.Fatalf("4110 decision status=%d, want 502", declined.Code)
+			}
+			if got := declined.Header().Get(harnessCostSpentHeader); got != "" {
+				t.Fatalf("refusal carried %s=%q", harnessCostSpentHeader, got)
+			}
+			end, err := broker.snapshot(prepared["session_id"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if end.GrantDenials != 1 {
+				t.Fatalf("decision 4110 not counted as a grant denial: %+v", end)
+			}
+			degraded := relayDegradedSince(start, end)
+			if testCase.wantAgent {
+				if len(walls) != 1 || walls[0] != allowanceWallCost || end.CostCeilingAgentDeclines != 1 {
+					t.Fatalf("walls=%v snapshot=%+v, want one confirmed cost wall", walls, end)
+				}
+				var wall allowanceWall
+				if !errors.Is(degraded, errAgentInferenceDeclined) || !errors.As(degraded, &wall) || wall != allowanceWallCost {
+					t.Fatalf("degraded=%v, want the cost wall", degraded)
+				}
+				return
+			}
+			if len(walls) != 0 || end.GrantAgentDeclines != 0 {
+				t.Fatalf("unconfirmed 4110 charged the agent: walls=%v snapshot=%+v", walls, end)
+			}
+			if !errors.Is(degraded, errGrantDeclineEvidenceMismatch) || relayFinalizeFailure(degraded).Kind == "sandbox_failure" {
+				t.Fatalf("degraded=%v, want a no-fault evidence mismatch", degraded)
+			}
+		})
+	}
+}
+
+func TestDecisionLaneOtherRefusalsPassThroughWithoutCostHeaders(t *testing.T) {
+	const decisionBody = `{"state":"s","questions":{"q":{"type":"choice"}}}`
+	upstream := decisionCeilingUpstream(t, "400", http.StatusTooManyRequests, `{"error_code":4102,"message":"decision budget exhausted"}`)
+	broker := newInferenceBroker(1)
+	proxyURL := configureBrokerUpstream(broker, upstream)
+	prepared := prepareBrokerSession(t, broker)
+	activateBrokerSessionFor(t, broker, prepared, proxyURL, "openrouter", llm.V9AggregateProfileRevision,
+		llm.HarnessModelForVersion(protocol.BenchVersionV15), costCeilingBudgets(1000, costCeilingModeEnforce))
+	claimAndBindBrokerSession(t, broker, prepared["session_id"], "192.0.2.74", protocol.BenchVersionV15)
+	if first := callDecision(broker, "192.0.2.74", decisionBody); first.Code != http.StatusOK ||
+		first.Header().Get(harnessCostSpentHeader) != "400" {
+		t.Fatalf("first decision status=%d spent=%q", first.Code, first.Header().Get(harnessCostSpentHeader))
+	}
+	refused := callDecision(broker, "192.0.2.74", decisionBody)
+	if refused.Code != http.StatusTooManyRequests || !strings.Contains(refused.Body.String(), "4102") {
+		t.Fatalf("decision wall status=%d body=%s, want the relay's 429 verbatim", refused.Code, refused.Body.String())
+	}
+	if got := refused.Header().Get(harnessCostSpentHeader); got != "" {
+		t.Fatalf("non-2xx decision carried %s=%q", harnessCostSpentHeader, got)
+	}
+	end, err := broker.snapshot(prepared["session_id"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end.GrantDenials != 0 {
+		t.Fatalf("a decision-wall 429 was counted as a grant denial: %+v", end)
+	}
 }
 
 func TestAllowanceWallDiagnostics(t *testing.T) {

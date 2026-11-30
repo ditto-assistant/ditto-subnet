@@ -1452,6 +1452,19 @@ async def test_exchange_inference_grant_heals_half_a_cost_ceiling(
             "X-Ditto-Cost-Ceiling-Microusd": str(1 << 64),
             "X-Ditto-Cost-Ceiling-Mode": "enforce",
         },
+        # int() would take each of these; a body integer could not be any.
+        {
+            "X-Ditto-Cost-Ceiling-Microusd": "+1000",
+            "X-Ditto-Cost-Ceiling-Mode": "enforce",
+        },
+        {
+            "X-Ditto-Cost-Ceiling-Microusd": "1_000",
+            "X-Ditto-Cost-Ceiling-Mode": "enforce",
+        },
+        {
+            "X-Ditto-Cost-Ceiling-Microusd": "1000 ",
+            "X-Ditto-Cost-Ceiling-Mode": "enforce",
+        },
     ],
 )
 async def test_exchange_inference_grant_drops_an_unusable_cost_ceiling(
