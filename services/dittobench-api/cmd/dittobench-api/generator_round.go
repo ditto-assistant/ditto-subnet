@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -239,6 +241,16 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 		}
 		s.broker.setHarnessBase(sessionID, env["DITTOBENCH_INFERENCE_BASE_URL"])
 	}
+	oracleAuthToken := ""
+	if oracle {
+		var tokBytes [32]byte
+		if _, randErr := rand.Read(tokBytes[:]); randErr != nil {
+			s.store.Fail(runID, "oracle auth token generation failed")
+			return
+		}
+		oracleAuthToken = hex.EncodeToString(tokBytes[:])
+		env["DITTOBENCH_ORACLE_AUTH_TOKEN"] = oracleAuthToken
+	}
 	if oracle && sessionID != "" {
 		if snapshot, snapErr := s.broker.snapshot(sessionID); snapErr == nil && snapshot.FrontierOracleRun {
 			// Platform serves the grant's pinned model whatever the harness
@@ -269,6 +281,9 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 		return
 	}
 	ctx = runner.TrustSandbox(ctx)
+	if oracleAuthToken != "" {
+		ctx = runner.WithAuthToken(ctx, oracleAuthToken)
+	}
 	if err := s.waitSandboxHealthy(ctx, handle, sandboxHealthTimeout); err != nil {
 		s.store.Fail(runID, "harness never became healthy: "+err.Error())
 		return

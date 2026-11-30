@@ -185,8 +185,9 @@ type storedPair struct {
 }
 
 type userMemory struct {
-	byID   map[string]storedPair
-	nextID uint64
+	byID     map[string]storedPair
+	nextSeq  uint64
+	nextAnon uint64
 }
 
 // MemoryStore keeps per-user seeded memory pairs purely in RAM with strict
@@ -249,16 +250,29 @@ func (m *MemoryStore) Seed(req SeedRequest) (SeedResponse, error) {
 	batchSizes := make(map[string]int64, len(req.Pairs))
 	batchSeq := make(map[string]uint64, len(req.Pairs))
 
-	var simNextID uint64
+	var simNextSeq, simNextAnon uint64
 	simUserPairs := 0
 	if userExists {
-		simNextID = existingUser.nextID
+		simNextSeq = existingUser.nextSeq
+		simNextAnon = existingUser.nextAnon
 		simUserPairs = len(existingUser.byID)
 	}
 	simTotalPairs := m.totalPairs
 	simTotalBytes := m.totalBytes
 
+	// Pre-collect caller-supplied IDs in this batch so generated anonymous IDs
+	// never collide with either stored entries or later pairs in the same wave.
+	explicitIDs := make(map[string]bool, len(req.Pairs))
+	for _, p := range req.Pairs {
+		if id := strings.TrimSpace(p.PairID); id != "" {
+			explicitIDs[id] = true
+		}
+	}
+
 	keyExists := func(id string) bool {
+		if explicitIDs[id] {
+			return true
+		}
 		if _, inBatch := batchSizes[id]; inBatch {
 			return true
 		}
@@ -273,8 +287,8 @@ func (m *MemoryStore) Seed(req SeedRequest) (SeedResponse, error) {
 		id := strings.TrimSpace(p.PairID)
 		if id == "" {
 			for {
-				simNextID++
-				id = fmt.Sprintf("_anon-%d", simNextID)
+				simNextAnon++
+				id = fmt.Sprintf("_anon-%d", simNextAnon)
 				if !keyExists(id) {
 					break
 				}
@@ -296,8 +310,8 @@ func (m *MemoryStore) Seed(req SeedRequest) (SeedResponse, error) {
 			}
 		}
 		if !alreadyStored {
-			simNextID++
-			seq = simNextID
+			simNextSeq++
+			seq = simNextSeq
 			simUserPairs++
 			simTotalPairs++
 		}
@@ -343,7 +357,8 @@ func (m *MemoryStore) Seed(req SeedRequest) (SeedResponse, error) {
 			sizeBytes:  entry.sizeBytes,
 		}
 	}
-	um.nextID = simNextID
+	um.nextSeq = simNextSeq
+	um.nextAnon = simNextAnon
 	m.totalPairs = simTotalPairs
 	m.totalBytes = simTotalBytes
 
@@ -654,6 +669,32 @@ func newRunLimiter(limits RunLimits, nowFunc func() time.Time) *runLimiter {
 	}
 }
 
+// CheckAdmissible performs a non-consuming preflight check against the rate
+// and lifetime ceilings so the HTTP boundary can reject exhausted callers
+// immediately before assembling a prompt.
+func (r *runLimiter) CheckAdmissible() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.totalRuns+1 > r.limits.MaxTotalRuns {
+		return fmt.Errorf("%w: total run budget (%d) exhausted", ErrRunLimitExceeded, r.limits.MaxTotalRuns)
+	}
+	if r.spentTokens+1 > r.limits.MaxTotalTokens {
+		return fmt.Errorf("%w: total token budget (%d) exhausted", ErrRunLimitExceeded, r.limits.MaxTotalTokens)
+	}
+	now := r.nowFunc()
+	elapsed := now.Sub(r.lastRefill)
+	avail := r.tokens
+	if elapsed > 0 {
+		ratePerSec := float64(r.limits.MaxRunsPerMinute) / 60.0
+		avail = math.Min(float64(r.limits.Burst), avail+elapsed.Seconds()*ratePerSec)
+	}
+	if avail < 1.0 {
+		return fmt.Errorf("%w: per-minute rate limit (%d/min) exceeded", ErrRunLimitExceeded, r.limits.MaxRunsPerMinute)
+	}
+	return nil
+}
+
 // Admit checks the rate bucket, total run ceiling, and total token budget,
 // reserving estimatedPromptTokens up front so concurrent bursts cannot slip
 // past the spend ceiling.
@@ -685,6 +726,25 @@ func (r *runLimiter) Admit(estimatedPromptTokens int64) error {
 	r.totalRuns++
 	r.spentTokens += estimatedPromptTokens
 	return nil
+}
+
+// RefundPreDispatch rolls back a reservation ONLY when the caller confirmed no
+// upstream HTTP request was ever dispatched (e.g. context canceled before Do).
+// Ambiguous network or upstream errors are never refunded.
+func (r *runLimiter) RefundPreDispatch(reserved int64) {
+	if reserved < 1 {
+		reserved = 1
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.totalRuns > 0 {
+		r.totalRuns--
+	}
+	if r.spentTokens >= reserved {
+		r.spentTokens -= reserved
+	} else {
+		r.spentTokens = 0
+	}
 }
 
 // Reconcile adjusts the lifetime token meter after a completion returns actual
@@ -749,7 +809,7 @@ func OracleConfigFromEnv() OracleConfig {
 		"OPENROUTER_BASE_URL",
 		"CHUTES_BASE_URL",
 	)
-	if baseURL == "" {
+	if baseURL == "" && !isSandboxProvider(os.Getenv("DITTOBENCH_PROVIDER")) {
 		baseURL = "https://openrouter.ai/api/v1"
 	}
 	apiKey := firstEnv(
@@ -864,6 +924,19 @@ func SupportsBenchVersion(v int) bool {
 	return v == 0 || (v >= MinSupportedBenchVersion && v <= MaxSupportedBenchVersion)
 }
 
+// ValidateInferenceURL verifies a request-supplied inference_base_url against
+// the configured trusted gateway origin and base path prefix.
+func (o *Oracle) ValidateInferenceURL(reqBaseURL string) error {
+	_, err := resolveInferenceEndpoint(o.cfg.BaseURL, reqBaseURL)
+	return err
+}
+
+// CheckRunAdmission checks whether the rate and lifetime spend ceilings permit
+// starting a /run request.
+func (o *Oracle) CheckRunAdmission() error {
+	return o.limiter.CheckAdmissible()
+}
+
 // Seed ingests a wave of memory pairs into RAM subject to MemoryLimits.
 func (o *Oracle) Seed(req SeedRequest) (SeedResponse, error) {
 	return o.store.Seed(req)
@@ -881,6 +954,10 @@ func (o *Oracle) Run(ctx context.Context, req RunRequest) (RunResponse, error) {
 	// fail-closed and never receive o.cfg.APIKey or memory context.
 	endpoint, err := resolveInferenceEndpoint(o.cfg.BaseURL, req.InferenceBaseURL)
 	if err != nil {
+		return RunResponse{}, err
+	}
+
+	if err := ctx.Err(); err != nil {
 		return RunResponse{}, err
 	}
 
@@ -904,8 +981,11 @@ func (o *Oracle) Run(ctx context.Context, req RunRequest) (RunResponse, error) {
 		Stream:      false,
 	}
 
-	completion, err := o.callChatWithRetry(ctx, endpoint, req.CaseID, payload)
+	completion, dispatched, err := o.callChatWithRetry(ctx, endpoint, req.CaseID, payload)
 	if err != nil {
+		if !dispatched {
+			o.limiter.RefundPreDispatch(estimatedPromptTokens)
+		}
 		return RunResponse{}, err
 	}
 	o.limiter.Reconcile(estimatedPromptTokens, completion.Usage.PromptTokens+completion.Usage.CompletionTokens)
@@ -933,7 +1013,7 @@ func (o *Oracle) Run(ctx context.Context, req RunRequest) (RunResponse, error) {
 func resolveInferenceEndpoint(cfgBaseURL, reqBaseURL string) (string, error) {
 	cfgURL, err := parseStrictHTTPURL(cfgBaseURL)
 	if err != nil {
-		return "", fmt.Errorf("%w: configured inference base URL is invalid", ErrUntrustedInferenceURL)
+		return "", fmt.Errorf("configured inference base URL is invalid: %w", err)
 	}
 	if strings.TrimSpace(reqBaseURL) == "" {
 		return chatCompletionsEndpoint(cfgURL.String()), nil
@@ -1044,23 +1124,24 @@ func (o *Oracle) callChatWithRetry(
 	endpoint string,
 	caseID string,
 	payload chatCompletionRequest,
-) (chatCompletionResponse, error) {
+) (chatCompletionResponse, bool, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return chatCompletionResponse{}, fmt.Errorf("marshal chat request: %w", err)
+		return chatCompletionResponse{}, false, fmt.Errorf("marshal chat request: %w", err)
 	}
 
 	attachAPIKey := o.cfg.APIKey != "" && isTrustedCredentialTarget(o.cfg.BaseURL, endpoint)
 
 	var lastErr error
+	dispatched := false
 	for attempt := 0; attempt < maxChatAttempts; attempt++ {
 		if ctx.Err() != nil {
-			return chatCompletionResponse{}, ctx.Err()
+			return chatCompletionResponse{}, dispatched, ctx.Err()
 		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 		if err != nil {
-			return chatCompletionResponse{}, fmt.Errorf("build chat request: %w", err)
+			return chatCompletionResponse{}, dispatched, fmt.Errorf("build chat request: %w", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if attachAPIKey {
@@ -1070,16 +1151,17 @@ func (o *Oracle) callChatWithRetry(
 			req.Header.Set("X-Ditto-Case-Id", caseID)
 		}
 
+		dispatched = true
 		resp, err := o.cfg.HTTPClient.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("chat request failed: %w", err)
 			if attempt+1 < maxChatAttempts {
 				if waitErr := sleepWithContext(ctx, backoffDelay(o.cfg.RetryBaseDelay, attempt, "")); waitErr != nil {
-					return chatCompletionResponse{}, waitErr
+					return chatCompletionResponse{}, dispatched, waitErr
 				}
 				continue
 			}
-			return chatCompletionResponse{}, lastErr
+			return chatCompletionResponse{}, dispatched, lastErr
 		}
 
 		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxChatResponseSize+1))
@@ -1088,22 +1170,22 @@ func (o *Oracle) callChatWithRetry(
 			lastErr = fmt.Errorf("read chat response: %w", readErr)
 			if attempt+1 < maxChatAttempts {
 				if waitErr := sleepWithContext(ctx, backoffDelay(o.cfg.RetryBaseDelay, attempt, "")); waitErr != nil {
-					return chatCompletionResponse{}, waitErr
+					return chatCompletionResponse{}, dispatched, waitErr
 				}
 				continue
 			}
-			return chatCompletionResponse{}, lastErr
+			return chatCompletionResponse{}, dispatched, lastErr
 		}
 		if len(respBytes) > maxChatResponseSize {
-			return chatCompletionResponse{}, errors.New("chat response exceeded size limit")
+			return chatCompletionResponse{}, dispatched, errors.New("chat response exceeded size limit")
 		}
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			var decoded chatCompletionResponse
 			if err := json.Unmarshal(respBytes, &decoded); err != nil {
-				return chatCompletionResponse{}, fmt.Errorf("decode chat response: %w", err)
+				return chatCompletionResponse{}, dispatched, fmt.Errorf("decode chat response: %w", err)
 			}
-			return decoded, nil
+			return decoded, dispatched, nil
 		}
 
 		snippet := strings.TrimSpace(string(respBytes))
@@ -1117,13 +1199,13 @@ func (o *Oracle) callChatWithRetry(
 			resp.StatusCode == http.StatusServiceUnavailable ||
 			resp.StatusCode == http.StatusGatewayTimeout
 		if !retryable || attempt+1 >= maxChatAttempts {
-			return chatCompletionResponse{}, lastErr
+			return chatCompletionResponse{}, dispatched, lastErr
 		}
 		if waitErr := sleepWithContext(ctx, backoffDelay(o.cfg.RetryBaseDelay, attempt, resp.Header.Get("Retry-After"))); waitErr != nil {
-			return chatCompletionResponse{}, waitErr
+			return chatCompletionResponse{}, dispatched, waitErr
 		}
 	}
-	return chatCompletionResponse{}, lastErr
+	return chatCompletionResponse{}, dispatched, lastErr
 }
 
 func backoffDelay(base time.Duration, attempt int, retryAfter string) time.Duration {

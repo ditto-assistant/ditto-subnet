@@ -581,6 +581,21 @@ func TestAnonymousSeedIDsNeverOverwriteCallerSuppliedPairs(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Same-batch collision check: an anonymous pair before an explicit _anon-N
+	// in the same SeedRequest must never claim that caller-supplied ID.
+	if _, err := store.Seed(SeedRequest{
+		UserID: "u2",
+		Pairs: []MemoryPair{
+			{Prompt: "same-batch anon", Response: "a"},
+			{PairID: "_anon-1", Prompt: "same-batch caller", Response: "b"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	u2Pairs := store.PairsFor("u2")
+	if len(u2Pairs) != 2 {
+		t.Fatalf("same-batch collision dropped pair: %+v", u2Pairs)
+	}
 
 	pairs := store.PairsFor("u1")
 	if len(pairs) != 4 {
@@ -828,6 +843,137 @@ func TestRunRetriesTransient429And503(t *testing.T) {
 	}
 	if attempts.Load() != 3 || resp.FinalText != "Lisbon" {
 		t.Fatalf("attempts=%d final_text=%q", attempts.Load(), resp.FinalText)
+	}
+}
+
+func TestMalformedConfiguredBaseURLReturns500(t *testing.T) {
+	harness := httptest.NewServer(newHandler(NewOracle(OracleConfig{
+		BaseURL: "://not-a-valid-url",
+		APIKey:  "k",
+	})))
+	defer harness.Close()
+
+	resp, err := http.Post(harness.URL+"/run", "application/json", strings.NewReader(`{"case_id":"c-cfg","bench_version":9,"user_input":"hi"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status=%d, want 500 for invalid server config", resp.StatusCode)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body["error"] != "oracle run failed" {
+		t.Fatalf("error=%q, want generic server error", body["error"])
+	}
+}
+
+func TestPreDispatchCancelDoesNotConsumeLifetimeBudget(t *testing.T) {
+	var upstreamHits atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "ok"}},
+			},
+			"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 2},
+		})
+	}))
+	defer mockLLM.Close()
+
+	oracle := NewOracle(OracleConfig{
+		BaseURL: mockLLM.URL,
+		APIKey:  "k",
+		RunLimits: RunLimits{
+			MaxRunsPerMinute: 10,
+			Burst:            10,
+			MaxTotalRuns:     1,
+			MaxTotalTokens:   1_000,
+		},
+	})
+
+	// Cancel context before dispatch: must fail with context.Canceled, send 0
+	// HTTP requests, and NOT consume the 1-run lifetime budget.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := oracle.Run(canceledCtx, RunRequest{CaseID: "c-canceled", BenchVersion: 9, UserInput: "hi"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("canceled run dispatched %d upstream calls", upstreamHits.Load())
+	}
+
+	// Verify RefundPreDispatch directly when Admit succeeded before cancellation.
+	if err := oracle.limiter.Admit(50); err != nil {
+		t.Fatalf("admit: %v", err)
+	}
+	_, dispatched, err := oracle.callChatWithRetry(canceledCtx, chatCompletionsEndpoint(mockLLM.URL), "c-canceled-2", chatCompletionRequest{Model: "m"})
+	if !errors.Is(err, context.Canceled) || dispatched {
+		t.Fatalf("callChatWithRetry got dispatched=%t err=%v, want false, context.Canceled", dispatched, err)
+	}
+	oracle.limiter.RefundPreDispatch(50)
+
+	// A real live request must still be admitted within the 1-run lifetime cap.
+	resp, err := oracle.Run(t.Context(), RunRequest{CaseID: "c-live", BenchVersion: 9, UserInput: "hi"})
+	if err != nil {
+		t.Fatalf("live run failed after pre-dispatch cancellations: %v", err)
+	}
+	if resp.FinalText != "ok" || upstreamHits.Load() != 1 {
+		t.Fatalf("resp=%+v hits=%d", resp, upstreamHits.Load())
+	}
+}
+
+func TestRunServerJoinsShutdownGoroutineOnServeError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close the listener immediately so srv.Serve returns a non-ErrServerClosed
+	// error while parent ctx remains active.
+	ln.Close()
+
+	srv := &http.Server{Handler: newHandler(NewOracle(OracleConfig{BaseURL: "http://127.0.0.1:1"}))}
+	done := make(chan error, 1)
+	go func() {
+		done <- runServer(context.Background(), srv, ln, time.Second)
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil || errors.Is(err, http.ErrServerClosed) {
+			t.Fatalf("expected non-ErrServerClosed serve error, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runServer blocked instead of cancelling/joining shutdown goroutine")
+	}
+}
+
+func TestSandboxProviderRequiresConfiguredBaseURL(t *testing.T) {
+	t.Setenv("DITTOBENCH_PROVIDER", "platform")
+	t.Setenv("DITTOBENCH_INFERENCE_BASE_URL", "")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("OPENROUTER_BASE_URL", "")
+	t.Setenv("CHUTES_BASE_URL", "")
+
+	cfg := OracleConfigFromEnv()
+	if err := validateRuntimeConfig("0.0.0.0", "platform", cfg); err == nil {
+		t.Fatal("expected sandbox startup without DITTOBENCH_INFERENCE_BASE_URL to fail closed")
+	}
+
+	t.Setenv("DITTOBENCH_INFERENCE_BASE_URL", "http://cap.host.docker.internal:11436/v1/inference")
+	cfg = OracleConfigFromEnv()
+	if err := validateRuntimeConfig("0.0.0.0", "platform", cfg); err != nil {
+		t.Fatalf("expected sandbox startup with configured broker URL to pass: %v", err)
+	}
+	oracle := NewOracle(cfg)
+	if err := oracle.ValidateInferenceURL("http://cap.host.docker.internal:11436/v1/inference/run/c-123"); err != nil {
+		t.Fatalf("expected v13 case-scoped broker URL to pass: %v", err)
+	}
+	if err := oracle.ValidateInferenceURL("http://other.host.docker.internal:11436/v1/inference/run/c-123"); !errors.Is(err, ErrUntrustedInferenceURL) {
+		t.Fatalf("expected different broker origin to be rejected, got %v", err)
 	}
 }
 

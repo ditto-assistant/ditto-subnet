@@ -208,6 +208,7 @@ func TestExecuteOracleMemoryOnlySendsZeroToolsAndZeroToolEndpoint(t *testing.T) 
 			answers[c.Question] = c.ExpectedAnswer
 		}
 	}
+	const expectedToken = "test-oracle-auth-token"
 	var mu sync.Mutex
 	var runs []protocol.RunRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -218,10 +219,18 @@ func TestExecuteOracleMemoryOnlySendsZeroToolsAndZeroToolEndpoint(t *testing.T) 
 				"capabilities": []string{"case_scoped_inference_v1", runner.MemoryOnlyOracleCapability},
 			})
 		case "/seed":
+			if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			var req protocol.SeedRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			_ = json.NewEncoder(w).Encode(protocol.SeedResponse{Pairs: len(req.Pairs)})
 		case "/run":
+			if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			var req protocol.RunRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
@@ -236,7 +245,7 @@ func TestExecuteOracleMemoryOnlySendsZeroToolsAndZeroToolEndpoint(t *testing.T) 
 	}))
 	defer srv.Close()
 
-	ctx := runner.TrustSandbox(context.Background())
+	ctx := runner.WithAuthToken(runner.TrustSandbox(context.Background()), expectedToken)
 	caps, err := runner.HealthCapabilities(ctx, srv.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -245,9 +254,13 @@ func TestExecuteOracleMemoryOnlySendsZeroToolsAndZeroToolEndpoint(t *testing.T) 
 		t.Fatalf("caps=%v", caps)
 	}
 
+	const gateway = "http://cap.host.docker.internal:11436/v1/inference"
 	panelOpts := challengerun.Options{
 		Concurrency:  2,
 		BenchVersion: protocol.BenchVersionV18,
+		InferenceBaseURL: func(opaqueCaseID string) string {
+			return v13CaseInferenceBaseURL(protocol.BenchVersionV18, gateway, opaqueCaseID)
+		},
 		Tools:        []protocol.ToolDefinition{{Name: "send_email"}, {Name: "search_web"}},
 		ToolEndpoint: func(_, _, _ string) string { return "http://tools.invalid" },
 	}
@@ -268,6 +281,9 @@ func TestExecuteOracleMemoryOnlySendsZeroToolsAndZeroToolEndpoint(t *testing.T) 
 	for _, r := range runs {
 		if len(r.Tools) != 0 || r.ToolEndpoint != "" {
 			t.Fatalf("memory-only oracle /run carried tools=%d endpoint=%q, want 0 and empty", len(r.Tools), r.ToolEndpoint)
+		}
+		if !strings.HasPrefix(r.InferenceBaseURL, gateway+"/run/") {
+			t.Fatalf("expected v13 case-scoped inference_base_url under %s/run/, got %q", gateway, r.InferenceBaseURL)
 		}
 	}
 }

@@ -82,6 +82,7 @@ var client = netguard.Client(false)
 var sandboxClient = netguard.Client(true)
 
 type sandboxContextKey struct{}
+type authTokenContextKey struct{}
 
 // Configure sets the caller-supplied harness URL policy. allowPrivate=true is
 // for explicit local development; hosted deployments leave it false. Validator-
@@ -94,6 +95,22 @@ func Configure(allowPrivate bool) { client = netguard.Client(allowPrivate) }
 // never receive this context and remain protected by the SSRF guard.
 func TrustSandbox(ctx context.Context) context.Context {
 	return context.WithValue(ctx, sandboxContextKey{}, struct{}{})
+}
+
+// WithAuthToken attaches an optional per-run bearer token to /seed and /run
+// requests sent to a harness that enables caller authentication (such as the
+// frontier oracle harness). When unset or empty, no Authorization header is
+// added.
+func WithAuthToken(ctx context.Context, token string) context.Context {
+	if token == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, authTokenContextKey{}, token)
+}
+
+func authTokenFrom(ctx context.Context) string {
+	token, _ := ctx.Value(authTokenContextKey{}).(string)
+	return token
 }
 
 func clientFor(ctx context.Context) *http.Client {
@@ -232,6 +249,9 @@ func SeedForVersion(parent context.Context, harnessURL string, req protocol.Seed
 		return protocol.SeedResponse{}, fmt.Errorf("build seed request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if token := authTokenFrom(ctx); token != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	httpResp, err := clientFor(ctx).Do(httpReq)
 	if err != nil {
@@ -553,6 +573,9 @@ func runAttempt(ctx context.Context, harnessURL string, buf []byte) (protocol.Ru
 		return protocol.RunResponse{}, finish("request_build_error", 0), false, fmt.Errorf("build run request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if token := authTokenFrom(ctx); token != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	httpResp, err := clientFor(ctx).Do(httpReq)
 	if err != nil {

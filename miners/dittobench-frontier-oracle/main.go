@@ -106,6 +106,19 @@ func newHandler(oracle *Oracle) http.Handler {
 			})
 			return
 		}
+		if err := oracle.ValidateInferenceURL(req.InferenceBaseURL); err != nil {
+			if errors.Is(err, ErrUntrustedInferenceURL) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "untrusted inference_base_url"})
+				return
+			}
+			log.Printf("/run configuration error (case_id=%q): %v", req.CaseID, err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "oracle run failed"})
+			return
+		}
+		if err := oracle.CheckRunAdmission(); err != nil {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "run admission limit exceeded"})
+			return
+		}
 		resp, err := oracle.Run(r.Context(), req)
 		if err != nil {
 			switch {
@@ -183,19 +196,36 @@ func validateBindPosture(host, provider, authToken string) error {
 	)
 }
 
+func validateRuntimeConfig(host, provider string, cfg OracleConfig) error {
+	if err := validateBindPosture(host, provider, cfg.AuthToken); err != nil {
+		return err
+	}
+	if _, err := parseStrictHTTPURL(cfg.BaseURL); err != nil {
+		return fmt.Errorf("invalid configured inference base URL (set DITTOBENCH_INFERENCE_BASE_URL): %w", err)
+	}
+	return nil
+}
+
 // runServer serves until ctx is cancelled, then waits for srv.Shutdown to drain
-// active requests (up to shutdownTimeout) before returning.
+// active requests (up to shutdownTimeout) before returning. If Serve returns
+// unexpectedly while ctx is still active, the shutdown goroutine is cancelled
+// and joined so no goroutine is leaked.
 func runServer(ctx context.Context, srv *http.Server, ln net.Listener, shutdownTimeout time.Duration) error {
+	shutdownTrigger, cancelShutdown := context.WithCancel(ctx)
+	defer cancelShutdown()
+
 	shutdownErrCh := make(chan error, 1)
 	go func() {
-		<-ctx.Done()
+		<-shutdownTrigger.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		shutdownErrCh <- srv.Shutdown(shutdownCtx)
 	}()
 
 	err := srv.Serve(ln)
+	cancelShutdown()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		<-shutdownErrCh
 		return err
 	}
 	return <-shutdownErrCh
@@ -208,7 +238,7 @@ func main() {
 	flag.Parse()
 
 	cfg := OracleConfigFromEnv()
-	if err := validateBindPosture(*host, provider, cfg.AuthToken); err != nil {
+	if err := validateRuntimeConfig(*host, provider, cfg); err != nil {
 		log.Fatal(err)
 	}
 	oracle := NewOracle(cfg)

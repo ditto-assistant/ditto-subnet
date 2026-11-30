@@ -105,6 +105,52 @@ func TestHealthCapabilities(t *testing.T) {
 	})
 }
 
+func TestWithAuthTokenSendsBearerOnSeedAndRun(t *testing.T) {
+	const token = "oracle-per-run-token-xyz"
+	var seedAuth, runAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/seed":
+			seedAuth = r.Header.Get("Authorization")
+			if seedAuth != "Bearer "+token {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.SeedResponse{Pairs: 1})
+		case "/run":
+			runAuth = r.Header.Get("Authorization")
+			if runAuth != "Bearer "+token {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.RunResponse{FinalText: "ok"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Without token, authenticated harness rejects with 401.
+	if _, err := SeedForVersion(sandboxContext(), srv.URL, protocol.SeedRequest{UserID: "u1"}, protocol.BenchVersionV18); err == nil {
+		t.Fatal("expected unauthenticated /seed to fail")
+	}
+	if _, err := RunCase(sandboxContext(), srv.URL, "c1", "q", nil, CaseOptions{BenchVersion: protocol.BenchVersionV18}); err == nil {
+		t.Fatal("expected unauthenticated /run to fail")
+	}
+
+	// With token, both /seed and /run send Bearer <token> and succeed.
+	authedCtx := WithAuthToken(sandboxContext(), token)
+	if _, err := SeedForVersion(authedCtx, srv.URL, protocol.SeedRequest{UserID: "u1"}, protocol.BenchVersionV18); err != nil {
+		t.Fatalf("authenticated /seed failed: %v", err)
+	}
+	if resp, err := RunCase(authedCtx, srv.URL, "c1", "q", nil, CaseOptions{BenchVersion: protocol.BenchVersionV18}); err != nil || resp.FinalText != "ok" {
+		t.Fatalf("authenticated /run resp=%+v err=%v", resp, err)
+	}
+	if seedAuth != "Bearer "+token || runAuth != "Bearer "+token {
+		t.Fatalf("auth headers: seed=%q run=%q", seedAuth, runAuth)
+	}
+}
+
 func TestRunHarnessEchoesTool(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/run" {
