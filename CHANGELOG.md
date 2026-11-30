@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.510.0 (2026-11-30)
+
+### Features
+
+- **dashboard**: Draw pipeline theater agents as Ditto Pixels
+  ([#3648](https://github.com/ditto-assistant/ditto-subnet/pull/3648),
+  [`90c3b5f`](https://github.com/ditto-assistant/ditto-subnet/commit/90c3b5fef3d6b890f42b123646e6f51057f532af))
+
+
 ## v0.509.0 (2026-11-29)
 
 ### Bug Fixes
