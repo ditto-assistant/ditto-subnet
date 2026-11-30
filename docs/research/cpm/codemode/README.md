@@ -10,6 +10,19 @@ and OpenRouter has already removed it. If a small model can do the job, a
 "fast executor" model track is worth designing. If it cannot, the headroom
 belongs to large labs.
 
+## Update (2026-11-30): tool discovery solved on v18, executor v3 at 0.852
+
+Two results (§9):
+- **Tools head.** A learned tool selector puts every gold tool in the
+  16-tool shortlist on all 186 held-out cases, including 28 cases on six apps
+  held out of training. IDF keyword search manages 0.371.
+- **Executor v3.** It was retrained on those shortlists with filtered
+  GLM-5.3-Flash episodes and scores **0.852 [0.80, 0.89]** gold-free. That
+  compares with v1 at 0.651 on the same shortlists, v1 at 0.330 with IDF, and
+  GLM-5.3-Flash itself at 0.675.
+
+The total GPU cost was under $2 on Lium RTX 5090s.
+
 ## TL;DR (2026-11-29)
 
 **Main finding.** A Qwen3.5-2B LoRA trained on the Mac mini, on 1,243
@@ -258,6 +271,78 @@ still adds about 0.2 on the multi-hop chains.
   allowlist. It goes through protected Terraform plan/apply.
 - **Activation order.** Nothing is enabled. Activation is merge, protected
   apply, secrets, a canary, then explicit `chat_trajectory` user overrides.
+
+## 9. A learned tool selector and executor v3 (2026-11-30, Lium GPUs)
+
+§4 showed that tool discovery is the bottleneck: with the keyword (IDF)
+shortlist, every gold tool is in the 16-tool shortlist in only 37% of cases.
+`../tools_head/` trains a selector for it.
+
+**Tools head.** Qwen3.5-0.8B with a LoRA, used as a contrastive bi-encoder.
+- **Encoding.** Each tool is encoded on its own, so a user's connected apps
+  change only the candidate set, never a tool's vector. Vectors can be
+  cached by a hash of the tool definition.
+- **Training.** 2,676 cases from seeds 1000–1063, 2 epochs, about 70 minutes
+  on one RTX 5090. Negatives are same-app look-alikes, IDF confusions and
+  random tools.
+- **Held out of training entirely.** Six recurring apps: confluence,
+  googledrive, jira, pipedrive, slack and teams. Their tools are absent from
+  the training catalogs, and their cases are dropped.
+
+| Selector (executor's held-out seeds, n = 186 cases with a gold tool) | All gold in 16-tool shortlist | Held-out apps (28) | Novel apps (7) |
+| --- | --- | --- | --- |
+| IDF keywords (today) | 0.371 | 0.357 | 1.000 |
+| Untrained encoder | 0.231 | 0.143 | 0.286 |
+| **Tools head** | **1.000** | **1.000** | **1.000** |
+
+- **Leak check.** No held-out app's tool names appear in the training data.
+  10 of the 200 eval prompts repeat a training prompt verbatim.
+- **Why this is a ceiling for v18, not proof for production.** v18 prompts
+  name the app ("in Jira", "to Slack"), and each app has only a few tools. A
+  tool-discovery benchmark needs harder cases: requests that don't name the
+  app, and more look-alike tools.
+
+**End to end.** The executor (MLX, bf16) is driven with
+`cm_run.py --shortlist-file`, the selector's shortlists, gold-free.
+
+| Executor | Shortlist | Score [95% CI] | Pass |
+| --- | --- | --- | --- |
+| v1 | IDF (§4) | 0.330 [0.27, 0.40] | 0.32 |
+| v1 | tools head, 16 / 12 / 8 tools | 0.651 / 0.655 / 0.676 | 0.60–0.62 |
+| GLM-5.3-Flash (low reasoning) | tools head, 16 | 0.675 [0.61, 0.74] | 0.65 |
+| v1 | gold forced in | 0.752 [0.69, 0.81] | 0.72 |
+| **v3** | **tools head, 16** | **0.852 [0.80, 0.89]** | **0.82** |
+| v3 | gold forced in | 0.829 [0.78, 0.88] | 0.80 |
+
+- **Why v1 fell short with the tools head.** Even with every gold tool
+  present, v1 lost 0.10 against gold-forced. The selector's shortlist holds
+  plausible look-alikes (`search_web` or `calendar_search_events` next to
+  `search_memories`). v1 was trained on IDF fills, which are mostly
+  irrelevant, so it routed wrongly. Shrinking the shortlist did not fix it
+  (paired +0.025 [−0.01, +0.06] at 8 tools).
+- **v3 recipe.**
+  - Teacher: GLM-5.3-Flash, MIT open weights, low reasoning; it rejects
+    reasoning disabled.
+  - Teacher data: 1,600 episodes on seeds 1000–1031 with the selector's
+    shortlists, $0.65 on OpenRouter, 977 passing at ≥0.99.
+  - Mixed with v1's teacher data: 3,933 per-turn examples, 2 epochs, the
+    same LoRA recipe.
+  - Training: about 90 minutes on one RTX 5090 (fp32, gradient
+    checkpointing).
+- **Result.** Paired against v1 with the same shortlists, v3 gains +0.201
+  [+0.14, +0.26]. It beats its teacher because the teacher's episodes are
+  filtered to passes and mixed with v1's: GLM is weak on decoy, connector
+  and world cases, where v1's data covers it. v3 also improves with gold
+  forced in (+0.077 over v1), so it lost nothing.
+- **Weak spots.** `stale` (0.36, n = 4) and `schedules` (0.75, n = 4). Both
+  are small families.
+- **Artifacts (private Hippius Hub).**
+  - `ditto/qwen35-tools-head:t08`: the adapter, its evals and shortlists.
+  - `ditto/qwen35-2b-codemode-executor:v3`: merged weights.
+  - `:v3-adapter`: the LoRA alone.
+- **Product consequence.** The live test should use v3 plus the tools head.
+  The backend draft does not run the tools head yet; that is the next
+  integration step.
 
 ## Reproduce
 

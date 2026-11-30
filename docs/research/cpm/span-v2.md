@@ -1051,3 +1051,45 @@ Open questions:
   weights at submit);
 - how to keep generators from tuning cases to the reference models' known
   quirks.
+
+## 13. Rebuilt on rented GPUs (2026-11-30)
+
+**Why it was rebuilt.** The §10–11 checkpoints lived in `/tmp` on the Mac
+mini, and a reboot wiped them.
+
+**Data.** The data was rebuilt from the generator, and the held-out wide set
+is byte-identical (sha256 `605ee3b0…`).
+
+**Training.** The §10 recipe (history width, set matching, count head, K =
+12) was retrained on Lium RTX 5090s.
+- Setup: fp32 and the reference gated-delta kernels; `flash-linear-attention`
+  was not installed.
+- Speed: about 4× the Mac per job.
+
+**Checkpoints.** Each run is in the private Hippius Hub repo
+`ditto/qwen35-cpm-span` under its own tag, with its eval files and a source
+snapshot.
+
+| Run | Wide set: answer contained [95% CI] | All needles | Null correct | Tokens | 4–8k docs: answer contained | 4–8k null correct |
+| --- | --- | --- | --- | --- | --- | --- |
+| `r24`: 0.8B, 24 seeds, seed 0 | **0.816** [0.78, 0.85] | 0.739 | 0.977 | 66 | 0.755 | 0.945 |
+| `r24-s1`: 0.8B, 24 seeds, seed 1 | 0.803 [0.77, 0.84] | 0.704 | 0.971 | 63 | 0.747 | 0.880 |
+| `r48`: 0.8B, 48 seeds | 0.808 [0.78, 0.84] | 0.737 | 1.000 | 61 | 0.757 | 0.973 |
+| `r24-2b`: 2B, 24 seeds | 0.799 [0.77, 0.83] | 0.717 | 0.988 | 61 | 0.740 | 0.934 |
+
+**Reader accuracy.** Using the 2B reader as in §9:
+
+| Packet | Reader accuracy |
+| --- | --- |
+| `r24-s1` | 0.543 |
+| `r24-2b` | 0.543 |
+| Oracle history | 0.677 |
+
+**Findings.** These confirm §10–11:
+- **Reproducible.** The rebuilt 24-seed model matches the Mac's 0.798, and
+  two training seeds land 0.013 apart. At 12 seeds they were 0.085 apart.
+- **No gain from more data or a bigger model.** 48 seeds and the 2B base do
+  not raise containment. 48 seeds does make "no answer" more reliable: null
+  correct 1.000 on the wide set and 0.973 at 4–8k.
+- **Next lever.** Graded relevance labels (struck or superseded lines, older
+  owners), as §11 concluded.
