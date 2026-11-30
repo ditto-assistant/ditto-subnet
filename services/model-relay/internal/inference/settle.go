@@ -193,6 +193,25 @@ func finishInferenceRequest(ctx context.Context, q *postgres.Queries, p finishPa
 		if err != nil {
 			return false, nil, err
 		}
+	} else if request.RequestKind == kindSeedChat {
+		active := grant.SeedActiveRequests
+		if wasStarted {
+			active = max32(0, active-1)
+		}
+		// Strictly isolated from QA ledger_cost_microusd and grant exhaustion
+		// so seeding spend is exempt from QA priced-cost-v2 / run-budget-v1
+		// and exhausting the $0.50 seed cap never kills live QA (SN-508).
+		updated, err = q.ApplyGrantSeedSettlement(ctx, postgres.ApplyGrantSeedSettlementParams{
+			SeedActiveRequests:   active,
+			SeedPromptTokens:     promptTokens,
+			SeedCompletionTokens: completionTokens,
+			SeedCostMicrousd:     ledgerCost,
+			Now:                  pgTime(p.now),
+			GrantID:              pgUUID(p.grantID),
+		})
+		if err != nil {
+			return false, nil, err
+		}
 	} else {
 		active := grant.EmbeddingActiveRequests
 		if wasStarted {
@@ -214,7 +233,7 @@ func finishInferenceRequest(ctx context.Context, q *postgres.Queries, p finishPa
 	// an ENFORCED ceiling the grant is exhausted, on whichever lane crossed
 	// it, and admission refuses both lanes with 4110 from then on. Only an
 	// active grant moves (a revoked lease stays revoked).
-	if updated.Status == "active" && costCeilingEnforcedAndReached(&updated) {
+	if request.RequestKind != kindSeedChat && updated.Status == "active" && costCeilingEnforcedAndReached(&updated) {
 		if err := q.MarkInferenceGrantExhausted(ctx, postgres.MarkInferenceGrantExhaustedParams{
 			Now:     pgTime(p.now),
 			GrantID: pgUUID(p.grantID),

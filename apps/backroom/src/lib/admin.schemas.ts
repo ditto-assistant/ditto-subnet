@@ -3768,6 +3768,82 @@ export const DEFAULT_DECISION_LANE_SETTINGS = {
   global_requests_per_minute: 6_000,
 }
 
+// Dedicated POST /seed inference lane (SN-508): wave-scoped capability backed
+// by z-ai/glm-5.3-flash with an isolated $0.50/run hard cap, exempt from live
+// QA priced-cost-v2 and run-budget-v1.
+export const seedLaneSettingsSchema = z
+  .object({
+    enabled: z.boolean(),
+    model: z
+      .string()
+      .regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/)
+      .refine((value) => !value.endsWith('latest'), 'Pin an exact model version, not -latest')
+      .nullable(),
+    prompt_microusd_per_mtok: z.number().int().min(0).max(100_000_000),
+    completion_microusd_per_mtok: z.number().int().min(0).max(100_000_000),
+    cost_ceiling_microusd: z.number().int().min(1).max(10_000_000),
+    request_budget: z.number().int().min(1).max(32_768),
+    token_budget: z.number().int().min(1).max(200_000_000),
+    per_ticket_concurrency: z.number().int().min(1).max(512),
+    per_validator_concurrency: z.number().int().min(1).max(512),
+    global_concurrency: z.number().int().min(1).max(512),
+    per_ticket_requests_per_minute: z.number().int().min(1).max(MAX_REQUESTS_PER_MINUTE),
+    per_validator_requests_per_minute: z.number().int().min(1).max(MAX_REQUESTS_PER_MINUTE),
+    global_requests_per_minute: z.number().int().min(1).max(MAX_REQUESTS_PER_MINUTE),
+  })
+  .refine((value) => !value.enabled || value.model !== null, {
+    message: 'An enabled seed lane must pin a model',
+    path: ['model'],
+  })
+  .superRefine((value, context) => {
+    if (value.per_ticket_concurrency > value.per_validator_concurrency) {
+      context.addIssue({
+        code: 'custom',
+        message: 'seed_lane.per_ticket_concurrency may not exceed per_validator_concurrency',
+        path: ['per_ticket_concurrency'],
+      })
+    }
+    if (value.per_validator_concurrency > value.global_concurrency) {
+      context.addIssue({
+        code: 'custom',
+        message: 'seed_lane.per_validator_concurrency may not exceed global_concurrency',
+        path: ['per_validator_concurrency'],
+      })
+    }
+    if (value.per_ticket_requests_per_minute > value.per_validator_requests_per_minute) {
+      context.addIssue({
+        code: 'custom',
+        message:
+          'seed_lane.per_ticket_requests_per_minute may not exceed per_validator_requests_per_minute',
+        path: ['per_ticket_requests_per_minute'],
+      })
+    }
+    if (value.per_validator_requests_per_minute > value.global_requests_per_minute) {
+      context.addIssue({
+        code: 'custom',
+        message:
+          'seed_lane.per_validator_requests_per_minute may not exceed global_requests_per_minute',
+        path: ['per_validator_requests_per_minute'],
+      })
+    }
+  })
+
+export const DEFAULT_SEED_LANE_SETTINGS = {
+  enabled: true,
+  model: 'z-ai/glm-5.3-flash',
+  prompt_microusd_per_mtok: 52_500,
+  completion_microusd_per_mtok: 81_500,
+  cost_ceiling_microusd: 500_000,
+  request_budget: 4_096,
+  token_budget: 20_000_000,
+  per_ticket_concurrency: 16,
+  per_validator_concurrency: 64,
+  global_concurrency: 256,
+  per_ticket_requests_per_minute: 960,
+  per_validator_requests_per_minute: 3_840,
+  global_requests_per_minute: 15_360,
+}
+
 // OpenRouter provider preference for the aggregate scored chat route.
 // throughput: OpenRouter sorts eligible ZDR providers by throughput (mostly
 // Bedrock). bf16_price_order: DeepInfra bf16 first, then Bedrock, Groq and
@@ -3816,6 +3892,11 @@ const inferenceConcurrencySettingsBaseSchema = z.object({
   decision_lane: decisionLaneSettingsSchema
     .nullish()
     .transform((value) => value ?? DEFAULT_DECISION_LANE_SETTINGS),
+  // Additive rolling-upgrade field: a Platform predating the seed lane
+  // omits it, which reads as the shipped SN-508 seed lane default.
+  seed_lane: seedLaneSettingsSchema
+    .nullish()
+    .transform((value) => value ?? DEFAULT_SEED_LANE_SETTINGS),
   // Additive rolling-upgrade field: a Platform predating it omits it, which
   // reads as the historical throughput route.
   scored_provider_routing: scoredProviderRoutingSchema
@@ -3831,7 +3912,7 @@ const inferenceConcurrencySettingsBaseSchema = z.object({
 const refineInferenceConcurrencyHierarchy = (
   value: Omit<
     z.infer<typeof inferenceConcurrencySettingsBaseSchema>,
-    'decision_lane' | 'scored_provider_routing' | 'danilabs_percent'
+    'decision_lane' | 'seed_lane' | 'scored_provider_routing' | 'danilabs_percent'
   >,
   context: z.RefinementCtx,
 ) => {
@@ -3916,6 +3997,7 @@ const inferenceConcurrencySettingsWriteSchema = inferenceConcurrencySettingsBase
   .extend({
     benchmark_runtime: benchmarkRuntimeSettingsWriteSchema,
     decision_lane: decisionLaneSettingsSchema.optional(),
+    seed_lane: seedLaneSettingsSchema.optional(),
     // Optional on writes for the same reason: an omitted value keeps the
     // effective route, so a concurrency change never flips provider routing.
     scored_provider_routing: scoredProviderRoutingSchema.optional(),

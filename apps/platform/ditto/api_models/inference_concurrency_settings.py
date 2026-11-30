@@ -171,6 +171,7 @@ ADDITIVE_SETTINGS_FIELDS = frozenset(
     (
         "benchmark_runtime",
         "decision_lane",
+        "seed_lane",
         "scored_provider_routing",
         "danilabs_percent",
         "run_cost_ceiling_microusd",
@@ -356,6 +357,107 @@ class DecisionLaneSettings(BaseModel):
         return self
 
 
+# Dedicated seeding-phase chat lane (SN-508). Gives harnesses a stronger pinned
+# model (z-ai/glm-5.3-flash) exclusively during POST /seed waves under its own
+# hard dollar cap ($0.50/run), token wall (20M), request wall (4,096), and
+# concurrency rails (16/ticket), while keeping live QA locked to gpt-oss-20b
+# with untouched priced-cost-v2 and run-budget-v1 limits.
+DEFAULT_SEED_MODEL = "z-ai/glm-5.3-flash"
+DEFAULT_SEED_PROMPT_MICROUSD_PER_MTOK = 52_500
+DEFAULT_SEED_COMPLETION_MICROUSD_PER_MTOK = 81_500
+MAX_SEED_PRICE_MICROUSD_PER_MTOK = 100_000_000
+DEFAULT_SEED_COST_CEILING_MICROUSD = 500_000
+MAX_SEED_COST_CEILING_MICROUSD = 10_000_000
+DEFAULT_SEED_REQUEST_BUDGET = 4_096
+MAX_SEED_REQUEST_BUDGET = 32_768
+DEFAULT_SEED_TOKEN_BUDGET = 20_000_000
+MAX_SEED_TOKEN_BUDGET = 200_000_000
+DEFAULT_SEED_PER_TICKET_CONCURRENCY = 16
+DEFAULT_SEED_PER_VALIDATOR_CONCURRENCY = 64
+DEFAULT_SEED_GLOBAL_CONCURRENCY = 256
+MAX_SEED_CONCURRENCY = 512
+DEFAULT_SEED_PER_TICKET_REQUESTS_PER_MINUTE = 960
+DEFAULT_SEED_PER_VALIDATOR_REQUESTS_PER_MINUTE = 3_840
+DEFAULT_SEED_GLOBAL_REQUESTS_PER_MINUTE = 15_360
+
+
+class SeedLaneSettings(BaseModel):
+    """Operator policy for the dedicated ``POST /seed`` inference lane (SN-508).
+
+    ``enabled``, ``model``, prices, cost ceiling, and token/request walls are
+    stamped onto each new ``bench_version >= 18`` grant at mint. Concurrency,
+    RPM, and the ``enabled`` kill-switch are live admission rails at the relay.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
+
+    enabled: bool = True
+    model: Annotated[str, Field(pattern=DECISION_MODEL_PATTERN)] | None = (
+        DEFAULT_SEED_MODEL
+    )
+    prompt_microusd_per_mtok: Annotated[
+        int, Field(ge=0, le=MAX_SEED_PRICE_MICROUSD_PER_MTOK)
+    ] = DEFAULT_SEED_PROMPT_MICROUSD_PER_MTOK
+    completion_microusd_per_mtok: Annotated[
+        int, Field(ge=0, le=MAX_SEED_PRICE_MICROUSD_PER_MTOK)
+    ] = DEFAULT_SEED_COMPLETION_MICROUSD_PER_MTOK
+    cost_ceiling_microusd: Annotated[
+        int, Field(ge=1, le=MAX_SEED_COST_CEILING_MICROUSD)
+    ] = DEFAULT_SEED_COST_CEILING_MICROUSD
+    request_budget: Annotated[int, Field(ge=1, le=MAX_SEED_REQUEST_BUDGET)] = (
+        DEFAULT_SEED_REQUEST_BUDGET
+    )
+    token_budget: Annotated[int, Field(ge=1, le=MAX_SEED_TOKEN_BUDGET)] = (
+        DEFAULT_SEED_TOKEN_BUDGET
+    )
+    per_ticket_concurrency: Annotated[int, Field(ge=1, le=MAX_SEED_CONCURRENCY)] = (
+        DEFAULT_SEED_PER_TICKET_CONCURRENCY
+    )
+    per_validator_concurrency: Annotated[int, Field(ge=1, le=MAX_SEED_CONCURRENCY)] = (
+        DEFAULT_SEED_PER_VALIDATOR_CONCURRENCY
+    )
+    global_concurrency: Annotated[int, Field(ge=1, le=MAX_SEED_CONCURRENCY)] = (
+        DEFAULT_SEED_GLOBAL_CONCURRENCY
+    )
+    per_ticket_requests_per_minute: Annotated[
+        int, Field(ge=1, le=MAX_REQUESTS_PER_MINUTE)
+    ] = DEFAULT_SEED_PER_TICKET_REQUESTS_PER_MINUTE
+    per_validator_requests_per_minute: Annotated[
+        int, Field(ge=1, le=MAX_REQUESTS_PER_MINUTE)
+    ] = DEFAULT_SEED_PER_VALIDATOR_REQUESTS_PER_MINUTE
+    global_requests_per_minute: Annotated[
+        int, Field(ge=1, le=MAX_REQUESTS_PER_MINUTE)
+    ] = DEFAULT_SEED_GLOBAL_REQUESTS_PER_MINUTE
+
+    @model_validator(mode="after")
+    def _coherent(self) -> SeedLaneSettings:
+        if self.enabled and self.model is None:
+            raise ValueError("an enabled seed lane must pin a model version")
+        if self.model is not None and self.model.endswith("latest"):
+            raise ValueError(
+                "pin an exact seed model version (e.g. z-ai/glm-5.3-flash), "
+                "never a floating -latest alias"
+            )
+        if not (
+            self.per_ticket_concurrency
+            <= self.per_validator_concurrency
+            <= self.global_concurrency
+        ):
+            raise ValueError(
+                "seed concurrency must satisfy per_ticket <= per_validator <= global"
+            )
+        if not (
+            self.per_ticket_requests_per_minute
+            <= self.per_validator_requests_per_minute
+            <= self.global_requests_per_minute
+        ):
+            raise ValueError(
+                "seed requests-per-minute must satisfy per_ticket <= "
+                "per_validator <= global"
+            )
+        return self
+
+
 ScoredProviderRouting = Literal[
     "throughput", "bf16_price_order_canary", "bf16_price_order"
 ]
@@ -494,6 +596,8 @@ class InferenceConcurrencySettings(BaseModel):
 
     decision_lane: DecisionLaneSettings = Field(default_factory=DecisionLaneSettings)
     """The dark decision-model lane: pin, price, walls and rails. Off by default."""
+    seed_lane: SeedLaneSettings = Field(default_factory=SeedLaneSettings)
+    """Dedicated POST /seed chat lane: pin, price, $0.50 cap, walls and rails (SN-508)."""
     run_cost_ceiling_microusd: (
         Annotated[int, Field(ge=1, le=MAX_RUN_COST_CEILING_MICROUSD)] | None
     ) = None

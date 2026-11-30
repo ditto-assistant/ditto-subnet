@@ -192,6 +192,14 @@ class InferenceProxyConfig:
     decision_input_microusd_per_mtok: int = 0
     decision_request_budget: int = 0
     decision_token_budget: int = 0
+    # Dedicated POST /seed lane grant stamps (SN-508). Overlaid from the
+    # operator's ``seed_lane`` board (``apply_settings``).
+    seed_model: str | None = None
+    seed_prompt_microusd_per_mtok: int = 0
+    seed_completion_microusd_per_mtok: int = 0
+    seed_cost_ceiling_microusd: int = 0
+    seed_request_budget: int = 0
+    seed_token_budget: int = 0
     # The board's ``scored_provider_routing``; never read from env. The chat
     # endpoint resolves the canary mode per ticket before the provider call.
     scored_provider_routing: str = "throughput"

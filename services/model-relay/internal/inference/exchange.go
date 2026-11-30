@@ -124,6 +124,12 @@ type exchangeResponse struct {
 	DecisionModel         *string `json:"decision_model,omitempty"`
 	DecisionRequestBudget *int32  `json:"decision_request_budget,omitempty"`
 	DecisionTokenBudget   *int64  `json:"decision_token_budget,omitempty"`
+	// Dedicated POST /seed lane evidence (SN-508). Present only when the grant
+	// was minted with the seed lane active.
+	SeedModel               *string `json:"seed_model,omitempty"`
+	SeedCostCeilingMicrousd *int64  `json:"seed_cost_ceiling_microusd,omitempty"`
+	SeedRequestBudget       *int32  `json:"seed_request_budget,omitempty"`
+	SeedTokenBudget         *int64  `json:"seed_token_budget,omitempty"`
 	// The run's ledger-cost ceiling (#3271). Present only when the grant has
 	// a stamped ceiling in shadow or enforce mode, so an off-mode exchange is
 	// byte-identical to one from before the ceiling existed.
@@ -290,6 +296,12 @@ func (d *Deps) handleExchange(w http.ResponseWriter, r *http.Request) {
 		resp.DecisionModel = &activated.DecisionModel.String
 		resp.DecisionRequestBudget = &activated.DecisionRequestBudget
 		resp.DecisionTokenBudget = &activated.DecisionTokenBudget
+	}
+	if activated.SeedModel.Valid {
+		resp.SeedModel = &activated.SeedModel.String
+		resp.SeedCostCeilingMicrousd = &activated.SeedCostCeilingMicrousd
+		resp.SeedRequestBudget = &activated.SeedRequestBudget
+		resp.SeedTokenBudget = &activated.SeedTokenBudget
 	}
 	out, err := compactJSON(resp)
 	if err != nil {

@@ -27,6 +27,11 @@ const (
 	headerCostCeilingMode     = "X-Ditto-Cost-Ceiling-Mode"
 	headerLedgerCostMicrousd  = "X-Ditto-Ledger-Cost-Microusd"
 
+	// Dedicated seeding-lane pacing headers (SN-508). Separate from the QA
+	// cost ceiling headers so QA and seeding meters never cross.
+	headerSeedCostSpentMicrousd   = "X-Ditto-Seed-Cost-Spent-Microusd"
+	headerSeedCostCeilingMicrousd = "X-Ditto-Seed-Cost-Ceiling-Microusd"
+
 	// maxLedgerCostMicrousd clamps one request's ledger cost to the largest
 	// integer a float64 carries exactly.
 	maxLedgerCostMicrousd = int64(1) << 53
@@ -89,6 +94,30 @@ func setLedgerCostHeader(w http.ResponseWriter, g *postgres.InferenceGrant) {
 	w.Header().Set(headerLedgerCostMicrousd, strconv.FormatInt(g.LedgerCostMicrousd, 10))
 }
 
+// seedCostCeilingReached reports whether the grant's dedicated POST /seed lane
+// has reached its hard dollar cap (SN-508).
+func seedCostCeilingReached(g *postgres.InferenceGrant) bool {
+	return g != nil && g.SeedCostCeilingMicrousd > 0 && g.SeedCostMicrousd >= g.SeedCostCeilingMicrousd
+}
+
+// setSeedCostHeaders attaches the seeding lane's settled ledger cost and hard
+// cap so harnesses can pace KG extraction during POST /seed without guessing.
+func setSeedCostHeaders(w http.ResponseWriter, g *postgres.InferenceGrant) {
+	if g == nil || !g.SeedModel.Valid || g.SeedCostCeilingMicrousd <= 0 {
+		return
+	}
+	w.Header().Set(headerSeedCostSpentMicrousd, strconv.FormatInt(g.SeedCostMicrousd, 10))
+	w.Header().Set(headerSeedCostCeilingMicrousd, strconv.FormatInt(g.SeedCostCeilingMicrousd, 10))
+}
+
+// seedLedgerCostMicrousd prices one seeding-lane call at the grant-stamped
+// integer micro-USD per million token rates, banker's rounded.
+func seedLedgerCostMicrousd(g *postgres.InferenceGrant, promptTokens, completionTokens int64) int64 {
+	inCost := float64(max64(0, promptTokens)) * float64(max64(0, g.SeedPromptMicrousdPerMtok)) / 1_000_000
+	outCost := float64(max64(0, completionTokens)) * float64(max64(0, g.SeedCompletionMicrousdPerMtok)) / 1_000_000
+	return clampLedger(inCost + outCost)
+}
+
 func finitePrice(v float64, valid bool) (float64, bool) {
 	if !valid || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 		return 0, false
@@ -115,6 +144,9 @@ func clampLedger(v float64) int64 {
 // the shipped 0.004 reproduces the catalog figure the relay always booked.
 // Half-to-even rounding matches the embedding settle and Python's round().
 func ledgerCostMicrousd(g *postgres.InferenceGrant, kind string, promptTokens, completionTokens, trustedProviderCost int64) int64 {
+	if kind == kindSeedChat {
+		return seedLedgerCostMicrousd(g, promptTokens, completionTokens)
+	}
 	if kind == kindDecision {
 		// The decision lane's own meter (decision_cost_microusd) is already
 		// ledger cost: receipted input tokens at the stamped price per million,

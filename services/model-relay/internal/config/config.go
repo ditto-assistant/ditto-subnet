@@ -344,6 +344,16 @@ type InferenceProxyConfig struct {
 	DecisionValidatorRPM         int    // DB-policy fallback default 2400
 	DecisionGlobalRPM            int    // DB-policy fallback default 6000
 
+	// Dedicated POST /seed chat lane (SN-508). Live rails overlaid from the
+	// operator's seed_lane board (applySettings); defaults match SeedLaneSettings.
+	SeedEnabled              bool // DB-policy only, default true
+	SeedTicketConcurrency    int  // DB-policy fallback default 16
+	SeedValidatorConcurrency int  // DB-policy fallback default 64
+	SeedGlobalConcurrency    int  // DB-policy fallback default 256
+	SeedTicketRPM            int  // DB-policy fallback default 960
+	SeedValidatorRPM         int  // DB-policy fallback default 3840
+	SeedGlobalRPM            int  // DB-policy fallback default 15360
+
 	// ScoredProviderRouting is the board's scored_provider_routing value
 	// (applySettings). The chat handler resolves the canary mode against the
 	// ticket purpose before the provider call, so completeChatWithRecovery
@@ -659,6 +669,14 @@ func loadInferenceProxy(r *envReader) InferenceProxyConfig {
 		DecisionTicketRPM:            600,
 		DecisionValidatorRPM:         2400,
 		DecisionGlobalRPM:            6000,
+
+		SeedEnabled:              true,
+		SeedTicketConcurrency:    16,
+		SeedValidatorConcurrency: 64,
+		SeedGlobalConcurrency:    256,
+		SeedTicketRPM:            960,
+		SeedValidatorRPM:         3840,
+		SeedGlobalRPM:            15360,
 	}
 
 	models := strings.Split(r.str("DITTO_INFERENCE_ALLOWED_MODELS", "qwen/qwen3-32b,openai/gpt-oss-20b,z-ai/glm-5.3-flash"), ",")

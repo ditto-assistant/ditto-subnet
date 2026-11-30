@@ -101,6 +101,7 @@ _SETTINGS: dict[str, tuple[type[BaseModel], frozenset[str]]] = {
                 "chat_token_budget",
                 "cost_ceiling_mode",
                 "decision_lane",
+                "seed_lane",
                 "danilabs_percent",
                 "embedding_global_concurrency",
                 "embedding_global_requests_per_minute",

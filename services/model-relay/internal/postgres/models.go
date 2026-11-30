@@ -309,6 +309,17 @@ type InferenceGrant struct {
 	LedgerPromptPricePerToken      pgtype.Float8      `json:"ledgerPromptPricePerToken"`
 	LedgerCompletionPricePerToken  pgtype.Float8      `json:"ledgerCompletionPricePerToken"`
 	EmbeddingPriceMicrousdPerToken float64            `json:"embeddingPriceMicrousdPerToken"`
+	SeedModel                      pgtype.Text        `json:"seedModel"`
+	SeedPromptMicrousdPerMtok      int64              `json:"seedPromptMicrousdPerMtok"`
+	SeedCompletionMicrousdPerMtok  int64              `json:"seedCompletionMicrousdPerMtok"`
+	SeedCostCeilingMicrousd        int64              `json:"seedCostCeilingMicrousd"`
+	SeedRequestBudget              int32              `json:"seedRequestBudget"`
+	SeedTokenBudget                int64              `json:"seedTokenBudget"`
+	SeedRequestCount               int32              `json:"seedRequestCount"`
+	SeedPromptTokens               int64              `json:"seedPromptTokens"`
+	SeedCompletionTokens           int64              `json:"seedCompletionTokens"`
+	SeedCostMicrousd               int64              `json:"seedCostMicrousd"`
+	SeedActiveRequests             int32              `json:"seedActiveRequests"`
 }
 
 type InferenceProviderRoute struct {

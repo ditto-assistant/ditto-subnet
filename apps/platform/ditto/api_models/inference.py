@@ -97,6 +97,20 @@ class InferenceExchangeResponse(BaseModel):
     decision_token_budget: Annotated[int, Field(ge=1)] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # Dedicated POST /seed lane evidence (SN-508). Present only when the grant
+    # was minted with the seed lane active, so pre-lane grants stay byte-identical.
+    seed_model: Annotated[str, Field(min_length=1, max_length=128)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    seed_cost_ceiling_microusd: Annotated[int, Field(ge=1)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    seed_request_budget: Annotated[int, Field(ge=1)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    seed_token_budget: Annotated[int, Field(ge=1)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # The run's ledger-cost ceiling (#3271). Present only when the grant has a
     # stamped ceiling in shadow or enforce mode; omitted means no ceiling, so
     # an off-mode exchange is byte-identical to one from before the ceiling.

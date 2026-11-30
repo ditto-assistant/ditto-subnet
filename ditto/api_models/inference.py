@@ -73,6 +73,14 @@ class InferenceExchangeResponse(BaseModel):
     # 4110 as the agent's.
     cost_ceiling_microusd: Annotated[int, Field(ge=1, le=(1 << 64) - 1)] | None = None
     cost_ceiling_mode: Literal["off", "shadow", "enforce"] | None = None
+    # Dedicated POST /seed lane evidence (SN-508). Absent from an older Platform
+    # or on pre-v18 grants.
+    seed_model: Annotated[str, Field(min_length=1, max_length=128)] | None = None
+    seed_cost_ceiling_microusd: Annotated[int, Field(ge=1, le=(1 << 64) - 1)] | None = (
+        None
+    )
+    seed_request_budget: Annotated[int, Field(ge=1)] | None = None
+    seed_token_budget: Annotated[int, Field(ge=1)] | None = None
 
     @field_validator("expires_at")
     @classmethod

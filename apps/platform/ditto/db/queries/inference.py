@@ -81,6 +81,30 @@ def _decision_grant_stamps(
     }
 
 
+def _seed_grant_stamps(
+    ticket: ValidatorTicket,
+    config: InferenceProxyConfig,
+    *,
+    is_model_override: bool,
+) -> dict[str, object]:
+    """Dedicated POST /seed lane columns for a new grant (SN-508).
+
+    Only bench v18+ harness leases get the seeding lane (never frontier oracle
+    leases that already override the primary model), and only while the
+    operator's ``seed_lane`` board pins a model.
+    """
+    if ticket.bench_version < 18 or not config.seed_model or is_model_override:
+        return {}
+    return {
+        "seed_model": config.seed_model,
+        "seed_prompt_microusd_per_mtok": config.seed_prompt_microusd_per_mtok,
+        "seed_completion_microusd_per_mtok": config.seed_completion_microusd_per_mtok,
+        "seed_cost_ceiling_microusd": config.seed_cost_ceiling_microusd,
+        "seed_request_budget": config.seed_request_budget,
+        "seed_token_budget": config.seed_token_budget,
+    }
+
+
 CHAT_MODE = "chat"
 NO_CHAT_MODE = "no_chat"
 """``InferenceGrant.inference_mode`` values. A ``no_chat`` grant refuses every
@@ -173,6 +197,18 @@ def ledger_cost_microusd(
     figure the proxy has always booked. Rounds half-to-even like the
     embedding settle always has.
     """
+    if request_kind == "seed_chat":
+        in_price = max(0, int(grant.seed_prompt_microusd_per_mtok or 0))
+        out_price = max(0, int(grant.seed_completion_microusd_per_mtok or 0))
+        numerator = (
+            max(0, prompt_tokens) * in_price + max(0, completion_tokens) * out_price
+        )
+        quotient, remainder = divmod(numerator, 1_000_000)
+        if remainder * 2 > 1_000_000 or (
+            remainder * 2 == 1_000_000 and quotient % 2 == 1
+        ):
+            quotient += 1
+        return min(_MAX_LEDGER_COST_MICROUSD, quotient)
     if request_kind == "decision":
         # Decision lane (#3273): integer micro-USD per million input tokens,
         # output unbilled. Exact integer arithmetic, half-to-even. The decision
@@ -378,6 +414,7 @@ async def ensure_inference_grant(
             ticket=ticket,
             now=datetime.now(UTC),
         )
+        is_model_override = model is not None
         model = model or benchmark_model(ticket.bench_version)
         if model not in config.allowed_models:
             return None
@@ -449,6 +486,9 @@ async def ensure_inference_grant(
                     embedding_cost_microusd=0,
                     embedding_active_requests=0,
                     **_decision_grant_stamps(ticket, config),
+                    **_seed_grant_stamps(
+                        ticket, config, is_model_override=is_model_override
+                    ),
                     request_count=0,
                     usage_accounting_version=USAGE_ACCOUNTING_VERSION,
                     prompt_tokens=0,
@@ -548,6 +588,7 @@ async def activate_inference_grant(
     grant.active_requests = 0
     grant.embedding_active_requests = 0
     grant.decision_active_requests = 0
+    grant.seed_active_requests = 0
     grant.updated_at = now
     await session.flush()
     return grant, bearer
