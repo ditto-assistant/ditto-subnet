@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.514.0 (2026-11-30)
+
+### Features
+
+- **platform,backroom**: Serve the clean-board unpaid fraction (default off)
+  ([#3641](https://github.com/ditto-assistant/ditto-subnet/pull/3641),
+  [`747d7b9`](https://github.com/ditto-assistant/ditto-subnet/commit/747d7b988c74904b0191f461dce0ef4fbe243be4))
+
+
 ## v0.513.0 (2026-11-30)
 
 ### Bug Fixes
