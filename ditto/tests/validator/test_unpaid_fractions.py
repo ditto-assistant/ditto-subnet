@@ -10,6 +10,7 @@ incumbent's whole slot. An empty map must fold byte-identically to protocol 35.
 
 from __future__ import annotations
 
+import json
 import math
 from datetime import timedelta
 from typing import Any
@@ -256,6 +257,10 @@ class TestLedgerResolver:
             {"VALID": float("nan")},
             {"VALID": float("inf")},
             {"not-a-uuid": 0.5},
+            # The stdlib ``UUID()`` accepts these; pydantic's key parser does
+            # not, so they must drop the map rather than fail the ledger.
+            {"1234-5678123456781234567812345678": 0.5},
+            {"uuid:12345678123456781234567812345678": 0.5},
             [0.5],
         ],
     )
@@ -270,6 +275,14 @@ class TestLedgerResolver:
         assert ledger.unpaid_fractions == {}
         assert _ledger_unpaid_fractions(ledger) == {}
         # The rest of the ledger still parses and folds in full.
+        assert len(ledger.entries) == len(entries)
+
+    def test_a_stdlib_only_key_drops_the_map_from_json(self) -> None:
+        entries = _five()
+        raw = LedgerResponse(entries=entries, count=6).model_dump(mode="json")
+        raw["unpaid_fractions"] = {"1234-5678123456781234567812345678": 0.5}
+        ledger = LedgerResponse.model_validate_json(json.dumps(raw))
+        assert ledger.unpaid_fractions == {}
         assert len(ledger.entries) == len(entries)
 
     def test_a_well_formed_wire_map_still_parses(self) -> None:

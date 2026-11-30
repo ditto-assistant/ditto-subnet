@@ -31,6 +31,8 @@ from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
     StringConstraints,
+    TypeAdapter,
+    ValidationError,
     field_validator,
     model_serializer,
     model_validator,
@@ -2298,6 +2300,10 @@ class CrownGateMarker(BaseModel):
     ] = None
 
 
+# The parser ``LedgerResponse.unpaid_fractions`` applies to its keys.
+_UUID_KEY: TypeAdapter[UUID] = TypeAdapter(UUID)
+
+
 class LedgerResponse(BaseModel):
     """Returned by ``GET /scoring/scores``.
 
@@ -2673,11 +2679,14 @@ class LedgerResponse(BaseModel):
             # fails the comparison, so it is dropped too.
             if not 0 < fraction <= 1:
                 return {}
-            if not isinstance(key, UUID):
-                try:
-                    UUID(str(key))
-                except ValueError:
-                    return {}
+            # The key is checked with the parser the field itself uses: the
+            # stdlib ``UUID(str(key))`` also accepts forms pydantic refuses
+            # (misplaced hyphens, a ``uuid:`` prefix), which would pass here and
+            # then fail the whole ledger.
+            try:
+                _UUID_KEY.validate_python(key)
+            except ValidationError:
+                return {}
         return value
 
     model_config = ConfigDict(

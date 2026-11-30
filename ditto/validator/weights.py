@@ -1046,6 +1046,11 @@ def compute_weights(
             statistical_band_cap=statistical_band_cap,
         )
     fractions = unpaid_fractions or {}
+    # A hotkey's paid share is assigned, not summed, exactly as the protocol-35
+    # comprehension did: Platform's ledger is owner-deduplicated, so a repeated
+    # destination is an invariant breach, and summing here would make an empty
+    # map fold differently from protocol 35 on it. Burned parts always add up,
+    # as the provisional incumbent's did.
     weights: dict[str, float] = {}
     for index, entry in enumerate(recipients):
         share = recipient_shares[index]
