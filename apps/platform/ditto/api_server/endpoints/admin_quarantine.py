@@ -162,7 +162,11 @@ from ditto.api_server.starter_kit import (
     strip_wrapping_root,
     wrapping_root,
 )
-from ditto.api_server.storage import ObjectDownloadFailedError, S3StorageClient
+from ditto.api_server.storage import (
+    ObjectDownloadFailedError,
+    ObjectNotFoundError,
+    S3StorageClient,
+)
 from ditto.api_server.submission_status import public_statuses
 from ditto.db.models import (
     Agent,
@@ -5679,6 +5683,12 @@ async def download_screening_artifact(
             fetched = await storage.get_object(
                 key=f"{agent_id}/agent.tar.gz", max_bytes=MAX_TARBALL_BYTES
             )
+        except ObjectNotFoundError as error:
+            # Not a subclass of ObjectDownloadFailedError: a bounded read of a
+            # missing key raises it directly.
+            raise HTTPException(
+                status_code=404, detail="artifact is missing from storage"
+            ) from error
         except ObjectDownloadFailedError as error:
             raise HTTPException(
                 status_code=502, detail="artifact is unavailable in storage"

@@ -73,6 +73,7 @@ from ditto.api_server.middleware.error_envelope import (
     ERROR_CODE_SCREENER_AUTH,
 )
 from ditto.api_server.storage import (
+    ObjectDownloadFailedError,
     ObjectMetadata,
     ObjectNotFoundError,
     VerifiedObject,
@@ -14642,6 +14643,13 @@ class TestQuarantineSourceInspection:
         assert len(after) == len(rows)  # a refused download leaves no row
         # A tampered object is never admitted to the cache either.
         assert VERIFIED_TARBALLS.get(str(agent_id), payload["sha256"]) is None
+
+        storage.get_object.side_effect = ObjectNotFoundError("gone")
+        missing = await client.get(url, headers=_ADMIN_HEADERS)
+        assert missing.status_code == 404
+        storage.get_object.side_effect = ObjectDownloadFailedError("flaky")
+        unavailable = await client.get(url, headers=_ADMIN_HEADERS)
+        assert unavailable.status_code == 502
 
     async def test_excerpt_reads_bounded_flagged_lines(
         self,
