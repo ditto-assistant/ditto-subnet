@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.516.0 (2026-11-30)
+
+### Features
+
+- **platform,model-relay**: Add dedicated POST /seed inference lane (SN-508)
+  ([#3652](https://github.com/ditto-assistant/ditto-subnet/pull/3652),
+  [`65b3b34`](https://github.com/ditto-assistant/ditto-subnet/commit/65b3b34100c333f9fb3ba943ad219922a09a43f0))
+
+
 ## v0.515.0 (2026-11-30)
 
 ### Features
