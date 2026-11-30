@@ -772,6 +772,7 @@ describe('Backroom MCP tools', () => {
         'get_stranded_admissions',
         'list_readmissions',
         'get_burn_settings',
+        'get_clean_board_policy',
         'get_edge_lane_settings',
         'get_edge_lane_overview',
         'list_edge_lane_nodes',
@@ -841,6 +842,7 @@ describe('Backroom MCP tools', () => {
         'get_agent_harness_memory',
         'list_confirmation_bundles',
         'set_burn_settings',
+        'set_clean_board_policy',
         'set_track_share_settings',
         'set_emission_allocation',
         'set_continual_retest_settings',
@@ -1233,7 +1235,9 @@ describe('Backroom MCP tools', () => {
     // The two audited whole-archive downloads (download_generator_source_archive
     // and download_screening_artifact; one-line summaries, detail in tool help)
     // add 1,393 bytes: measured 257,596 bytes; keep about 0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(258_100)
+    // The clean-board policy read and write (#2911; one-line summaries,
+    // detail in tool help) add 1,579 bytes; keep about 0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(259_700)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
@@ -1305,7 +1309,9 @@ describe('Backroom MCP tools', () => {
       // measured 31,153; keep about 200 chars.
       // The two one-line whole-archive download summaries (generator source
       // and agent tarball) measure 31,550; keep about 200 chars.
-      31_750,
+      // The two one-line clean-board policy summaries (#2911) bring it to ~31,725;
+      // keep about 200 chars.
+      31_950,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
     expect(
