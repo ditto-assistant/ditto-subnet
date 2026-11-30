@@ -84,6 +84,30 @@ func v19OracleAnswer(c universe.V19BreakerCase) string {
 	case universe.V19BreakerConditionalNext:
 		f, _ := v19Latest(c.Facts, func(f universe.V19BreakerFact) bool { return f.Kind == "next" }, v19Saved)
 		return strings.Join([]string{f.Who, f.Task + " " + f.Condition, f.Channel}, "; ")
+	case universe.V19BreakerSwappedKey:
+		alias, _ := v19Latest(c.Facts, func(f universe.V19BreakerFact) bool { return f.Kind == "alias" && f.About == c.About }, v19Saved)
+		code := alias.Value
+		if redir, ok := v19Latest(c.Facts, func(f universe.V19BreakerFact) bool { return f.Kind == "redirect" && f.About == code }, v19Saved); ok {
+			code = redir.Value
+		}
+		reg, _ := v19Latest(c.Facts, func(f universe.V19BreakerFact) bool { return f.Kind == "register" && f.About == code }, v19Saved)
+		return reg.Value
+	case universe.V19BreakerComputedKey:
+		target, _ := v19Latest(c.Facts, func(f universe.V19BreakerFact) bool { return f.Kind == "computed_target" && f.About == c.About }, v19Saved)
+		reg, _ := v19Latest(c.Facts, func(f universe.V19BreakerFact) bool { return f.Kind == "catalog" && f.About == target.Value }, v19Saved)
+		return reg.Value
+	case universe.V19BreakerConstraintElim:
+		elim := map[string]bool{}
+		for _, f := range c.Facts {
+			if f.Kind == "eliminate" && f.About == c.About {
+				elim[f.Value] = true
+			}
+		}
+		for _, f := range c.Facts {
+			if f.Kind == "shortlist" && f.About == c.About && !elim[f.Value] {
+				return f.Value
+			}
+		}
 	}
 	return ""
 }
@@ -109,6 +133,20 @@ func v19ShortcutAnswer(c universe.V19BreakerCase) (string, string) {
 	case universe.V19BreakerConditionalNext:
 		f, _ := v19Latest(c.Facts, func(f universe.V19BreakerFact) bool { return f.Kind == "next" }, v19Saved)
 		return strings.Join([]string{f.Who, f.Task, f.Channel}, "; "), "TASK_CHECK"
+	case universe.V19BreakerSwappedKey:
+		// Single-hop reader follows only the initial slot (ignoring the audit redirect).
+		alias, _ := v19Latest(c.Facts, func(f universe.V19BreakerFact) bool { return f.Kind == "alias" && f.About == c.About }, v19Saved)
+		reg, _ := v19Latest(c.Facts, func(f universe.V19BreakerFact) bool { return f.Kind == "register" && f.About == alias.Value }, v19Saved)
+		return reg.Value, "SINGLE_HOP_STALE_SLOT"
+	case universe.V19BreakerComputedKey:
+		// Off-by-one reader reads the adjacent catalog entry instead of computing the exact offset.
+		prev, _ := v19Latest(c.Facts, func(f universe.V19BreakerFact) bool { return f.Kind == "computed_prev" && f.About == c.About }, v19Saved)
+		reg, _ := v19Latest(c.Facts, func(f universe.V19BreakerFact) bool { return f.Kind == "catalog" && f.About == prev.Value }, v19Saved)
+		return reg.Value, "OFF_BY_ONE_INDEX"
+	case universe.V19BreakerConstraintElim:
+		// Recency reader picks the candidate named in the newest note (an eliminated distractor).
+		latest, _ := v19Latest(c.Facts, func(f universe.V19BreakerFact) bool { return f.Kind == "eliminate" && f.About == c.About }, v19Saved)
+		return latest.Value, "RECENCY_TRAP"
 	}
 	return "", ""
 }
@@ -317,9 +355,9 @@ func TestV19EnvelopeMovesStorySlotsToBreakers(t *testing.T) {
 		t.Fatalf("full v19 envelope %+v (ok %v)", full, ok)
 	}
 	want := V18FullEnvelope
-	want.Story, want.StoryArcs, want.Breakers = 25, 5, 10
+	want.Story, want.StoryArcs, want.OrdinaryWorld, want.Breakers = 20, 4, 18, 16
 	if full != want {
-		t.Fatalf("v19 table %+v, want the v18 table with story 25 (5 arcs) and 10 breakers", full)
+		t.Fatalf("v19 table %+v, want the v18 table with story 20 (4 arcs), ordinary 18, and 16 breakers", full)
 	}
 	for _, runSize := range []string{"small", "medium"} {
 		v18, _ := MemoryEnvelopeForRunSize(runSize, protocol.BenchVersionV18)
@@ -352,6 +390,43 @@ func TestV19MixGate(t *testing.T) {
 		for _, slot := range V13SlotOrder {
 			if audit.Slots[slot] != V19FullEnvelope.slot(slot) {
 				t.Fatalf("seed %d slot %s: %d, want %d", seed, slot, audit.Slots[slot], V19FullEnvelope.slot(slot))
+			}
+		}
+	}
+}
+
+// Multi-hop breaker families scatter notes across distinct sessions and keep
+// target register/catalog cards free of the question's topic words so
+// single-hop lexical/dense search or SessionID grouping cannot short-circuit
+// them.
+func TestV19MultiHopBreakersUseSeparateSessionsAndHideTopicWords(t *testing.T) {
+	t.Parallel()
+	for seed := int64(1); seed <= 20; seed++ {
+		for _, c := range v19Breakers(t, seed) {
+			switch c.Family {
+			case universe.V19BreakerSwappedKey, universe.V19BreakerComputedKey, universe.V19BreakerConstraintElim:
+				seenSessions := map[string]bool{}
+				for _, p := range c.Pairs {
+					if seenSessions[p.SessionID] {
+						t.Fatalf("seed %d %s: notes share session %s", seed, c.Family, p.SessionID)
+					}
+					seenSessions[p.SessionID] = true
+				}
+				if c.Family == universe.V19BreakerSwappedKey {
+					targetCard := strings.ToLower(c.Pairs[len(c.Pairs)-1].Prompt)
+					if strings.Contains(targetCard, strings.ToLower(c.About)) {
+						t.Fatalf("seed %d swapped-key: target card leaks dossier %q: %q", seed, c.About, targetCard)
+					}
+				}
+				if c.Family == universe.V19BreakerComputedKey {
+					parts := strings.SplitN(c.About, ":", 2)
+					for _, card := range c.Pairs[1:] {
+						lower := strings.ToLower(card.Prompt)
+						if strings.Contains(lower, strings.ToLower(parts[0])) || strings.Contains(lower, strings.ToLower(parts[1])) {
+							t.Fatalf("seed %d computed-key: catalog card leaks topic %q: %q", seed, c.About, card.Prompt)
+						}
+					}
+				}
 			}
 		}
 	}
