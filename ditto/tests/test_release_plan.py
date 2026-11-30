@@ -174,6 +174,19 @@ def test_generator_starter_kit_change_is_shadow_only(components, ignored_paths) 
         ignored_paths,
         "miners/dittobench-generator-starter-kit/families/families.go",
     ) == {"dittobench_generator_starter_kit"}
+    assert selected(
+        components,
+        ignored_paths,
+        "miners/dittobench-frontier-oracle/oracle.go",
+    ) == {"dittobench_frontier_oracle"}
+    assert (
+        root_verification(
+            components,
+            ignored_paths,
+            "miners/dittobench-frontier-oracle/oracle.go",
+        )
+        == "none"
+    )
 
 
 @pytest.mark.parametrize(

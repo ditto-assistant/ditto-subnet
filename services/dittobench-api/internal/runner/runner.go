@@ -82,6 +82,7 @@ var client = netguard.Client(false)
 var sandboxClient = netguard.Client(true)
 
 type sandboxContextKey struct{}
+type authTokenContextKey struct{}
 
 // Configure sets the caller-supplied harness URL policy. allowPrivate=true is
 // for explicit local development; hosted deployments leave it false. Validator-
@@ -96,6 +97,24 @@ func TrustSandbox(ctx context.Context) context.Context {
 	return context.WithValue(ctx, sandboxContextKey{}, struct{}{})
 }
 
+// WithAuthToken attaches an optional per-run bearer token to /seed and /run
+// requests sent to a harness that enables caller authentication (such as the
+// frontier oracle harness). When unset or empty, no Authorization header is
+// added.
+func WithAuthToken(ctx context.Context, token string) context.Context {
+	if token == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, authTokenContextKey{}, token)
+}
+
+// AuthTokenFrom returns the per-run bearer token attached to ctx via
+// WithAuthToken, or an empty string if none is set.
+func AuthTokenFrom(ctx context.Context) string {
+	token, _ := ctx.Value(authTokenContextKey{}).(string)
+	return token
+}
+
 func clientFor(ctx context.Context) *http.Client {
 	if _, ok := ctx.Value(sandboxContextKey{}).(struct{}); ok {
 		return sandboxClient
@@ -103,26 +122,49 @@ func clientFor(ctx context.Context) *http.Client {
 	return client
 }
 
+// MemoryOnlyOracleCapability is advertised on GET /health by lean memory-only
+// frontier oracle harnesses. Only generator-frontier-oracle-v1 consults it to
+// skip building and sending the scored tool catalog and tool_endpoint; panel,
+// scored, and dueling runs always ignore it.
+const MemoryOnlyOracleCapability = "memory_only_oracle_v1"
+
 // Health probes <harnessURL>/health and returns nil on a 2xx response.
 func Health(ctx context.Context, harnessURL string) error {
+	_, err := HealthCapabilities(ctx, harnessURL)
+	return err
+}
+
+// HealthCapabilities probes <harnessURL>/health and returns any advertised
+// capability tokens on a 2xx JSON response. Legacy harnesses returning an empty
+// or non-JSON 2xx body succeed with a nil slice.
+func HealthCapabilities(ctx context.Context, harnessURL string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, healthTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, harnessURL+"/health", nil)
 	if err != nil {
-		return fmt.Errorf("build health request: %w", err)
+		return nil, fmt.Errorf("build health request: %w", err)
 	}
 	resp, err := clientFor(ctx).Do(req)
 	if err != nil {
-		return fmt.Errorf("harness unreachable: %w", err)
+		return nil, fmt.Errorf("harness unreachable: %w", err)
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if err != nil {
+		return nil, fmt.Errorf("read health response: %w", err)
+	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("harness health returned %d", resp.StatusCode)
+		return nil, fmt.Errorf("harness health returned %d", resp.StatusCode)
 	}
-	return nil
+	var payload struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	if len(bytes.TrimSpace(body)) > 0 && json.Unmarshal(body, &payload) == nil {
+		return payload.Capabilities, nil
+	}
+	return nil, nil
 }
 
 // WaitHealthy polls <harnessURL>/health until it returns 2xx or the deadline
@@ -209,6 +251,9 @@ func SeedForVersion(parent context.Context, harnessURL string, req protocol.Seed
 		return protocol.SeedResponse{}, fmt.Errorf("build seed request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if token := AuthTokenFrom(ctx); token != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	httpResp, err := clientFor(ctx).Do(httpReq)
 	if err != nil {
@@ -530,6 +575,9 @@ func runAttempt(ctx context.Context, harnessURL string, buf []byte) (protocol.Ru
 		return protocol.RunResponse{}, finish("request_build_error", 0), false, fmt.Errorf("build run request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if token := AuthTokenFrom(ctx); token != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	httpResp, err := clientFor(ctx).Do(httpReq)
 	if err != nil {
