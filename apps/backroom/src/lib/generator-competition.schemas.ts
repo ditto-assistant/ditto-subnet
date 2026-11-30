@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import {
+  archiveChunkRangeInputSchema,
   auditReasonSchema,
   sourceExcerptInputSchema,
   sourceExcerptSchema,
@@ -455,6 +456,10 @@ export const generatorSourceExcerptSchema = sourceExcerptSchema
 export const generatorSourceSearchResultSchema = sourceSearchResultSchema
   .omit({ agent_id: true, artifact_sha256: true })
   .extend(generatorSourceIdentity)
+export const generatorSourceArchiveInputSchema = z.object({
+  submissionId: uuid,
+  ...archiveChunkRangeInputSchema,
+})
 export const generatorPromotionInputSchema = z.object({
   limit: z.number().int().min(1).max(500).default(100),
   offset: z.number().int().min(0).default(0),

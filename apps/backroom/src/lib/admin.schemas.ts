@@ -7123,6 +7123,46 @@ export const screeningArtifactSchema = z.object({
   expires_at: z.string(),
 })
 
+// Whole-archive downloads for an operator agent (agent tarball or generator
+// source). Platform re-hashes the WHOLE stored archive against its recorded
+// digest before cutting each chunk, and audits every chunk it serves.
+export const ARCHIVE_CHUNK_MAX_BYTES = 4 * 1024 * 1024
+export const ARCHIVE_CHUNK_DEFAULT_BYTES = 1024 * 1024
+// Platform reads and re-hashes the whole stored archive (agent tarballs reach
+// 64 MiB) before cutting a chunk, which can outlast the 20 s request default.
+export const ARCHIVE_CHUNK_TIMEOUT_MS = 120_000
+export const archiveChunkRangeInputSchema = {
+  offset: z.number().int().min(0).default(0),
+  maxBytes: z
+    .number()
+    .int()
+    .min(1)
+    .max(ARCHIVE_CHUNK_MAX_BYTES)
+    .default(ARCHIVE_CHUNK_DEFAULT_BYTES),
+}
+export const screeningArtifactDownloadInputSchema = z.object({
+  agentId: z.string().uuid(),
+  ...archiveChunkRangeInputSchema,
+})
+const hex64 = z.string().regex(/^[0-9a-f]{64}$/)
+export const archiveChunkSchema = z.object({
+  kind: z.enum(['agent_tarball', 'generator_source']),
+  submission_id: z.string().uuid(),
+  miner_hotkey: z.string(),
+  status: z.string(),
+  filename: z.string(),
+  sha256: hex64,
+  digest_verified: z.literal(true),
+  tree_sha256: hex64.nullable().optional(),
+  tree_sha256_verified: z.boolean().nullable().optional(),
+  size_bytes: z.number().int().nonnegative(),
+  offset: z.number().int().nonnegative(),
+  chunk_bytes: z.number().int().nonnegative(),
+  chunk_sha256: hex64,
+  data_base64: z.string(),
+  next_offset: z.number().int().nonnegative().nullable(),
+})
+
 export const validatorAssignmentSchema = z.object({
   agent_id: z.string().uuid(),
   agent_name: z.string(),

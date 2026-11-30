@@ -219,6 +219,102 @@ describe('generator competition MCP tools', () => {
     }
   })
 
+  it('downloads whole archives of both submission kinds only with the artifact scope', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const AGENT = '90cb5697-cbc1-40f4-a27e-439a7986a054'
+    const bytes = new TextEncoder().encode('synthetic archive bytes')
+    const digest = Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex')
+    const chunk = {
+      miner_hotkey: submission.miner_hotkey, sha256: digest, digest_verified: true,
+      size_bytes: bytes.length, offset: 0, chunk_bytes: bytes.length, chunk_sha256: digest,
+      data_base64: Buffer.from(bytes).toString('base64'), next_offset: null,
+    }
+    const routes: Record<string, unknown> = {
+      [`/api/v1/admin/generator-competition/submissions/${SUBMISSION}/source-archive?offset=0&max_bytes=4194304`]: {
+        ...chunk, kind: 'generator_source', submission_id: SUBMISSION, status: 'superseded',
+        filename: `ditto-generator-${SUBMISSION}.tar.gz`, tree_sha256: 'ef'.repeat(32), tree_sha256_verified: true,
+      },
+      [`/api/v1/admin/screening-submissions/${AGENT}/artifact-bytes?offset=0&max_bytes=1048576`]: {
+        ...chunk, kind: 'agent_tarball', submission_id: AGENT, status: 'scored',
+        filename: `ditto-agent-${AGENT}.tar.gz`,
+      },
+    }
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      const path = url.replace('https://platform-api.heyditto.ai', '')
+      if (!(path in routes)) return new Response('not found', { status: 404 })
+      return Response.json(routes[path])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const readOnly = await connect([BACKROOM_READ_SCOPE])
+    try {
+      for (const [name, args] of [
+        ['download_generator_source_archive', { submissionId: SUBMISSION }],
+        ['download_screening_artifact', { agentId: AGENT }],
+      ] as const) {
+        const refused = await readOnly.client.callTool({ name, arguments: args })
+        expect(refused.isError).toBe(true)
+        expect(JSON.stringify(refused.content)).toContain('Reauthorize with backroom:artifact:read')
+      }
+      expect(fetchMock).not.toHaveBeenCalled()
+    } finally {
+      await readOnly.client.close()
+      await readOnly.server.close()
+    }
+
+    // A read-level account can never be granted the artifact scope, with or
+    // without it on the token, so the refusal says reauthorizing will not help.
+    for (const scopes of [[BACKROOM_READ_SCOPE], [BACKROOM_READ_SCOPE, BACKROOM_ARTIFACT_SCOPE]]) {
+      const readLevel = createBackroomMcpServer({
+        session: { ...session, accessLevel: 'read' }, scopes, clientName: 'Test client',
+      })
+      const readLevelClient = new Client({ name: 'generator-test', version: '1.0.0' })
+      const [left, right] = InMemoryTransport.createLinkedPair()
+      await Promise.all([readLevel.connect(right), readLevelClient.connect(left)])
+      try {
+        const refused = await readLevelClient.callTool({
+          name: 'download_generator_source_archive', arguments: { submissionId: SUBMISSION },
+        })
+        expect(refused.isError).toBe(true)
+        expect(JSON.stringify(refused.content)).toContain('Reauthorizing will not help')
+        expect(fetchMock).not.toHaveBeenCalled()
+      } finally {
+        await readLevelClient.close()
+        await readLevel.close()
+      }
+    }
+
+    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_ARTIFACT_SCOPE])
+    try {
+      const generator = json(await client.callTool({
+        name: 'download_generator_source_archive',
+        arguments: { submissionId: SUBMISSION, maxBytes: 4 * 1024 * 1024 },
+      })) as Record<string, unknown>
+      expect(generator).toMatchObject({
+        kind: 'generator_source', status: 'superseded', sha256: digest,
+        tree_sha256_verified: true, next_offset: null,
+      })
+      expect(Buffer.from(String(generator.data_base64), 'base64')).toEqual(Buffer.from(bytes))
+      expect(json(await client.callTool({
+        name: 'download_screening_artifact', arguments: { agentId: AGENT },
+      }))).toMatchObject({ kind: 'agent_tarball', status: 'scored', sha256: digest })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      // Platform audits every chunk under this operator actor.
+      for (const [, init] of fetchMock.mock.calls) {
+        expect(new Headers(init?.headers).get('X-Admin-Actor')).toBe(session.email)
+      }
+      const oversized = await client.callTool({
+        name: 'download_generator_source_archive',
+        arguments: { submissionId: SUBMISSION, maxBytes: 4 * 1024 * 1024 + 1 },
+      })
+      expect(oversized.isError).toBe(true)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
   it('lists pre-screen batches from Platform', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
     const batch = {

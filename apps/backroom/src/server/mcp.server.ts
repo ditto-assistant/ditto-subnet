@@ -76,6 +76,7 @@ import {
   fetchGeneratorPromotionCandidates,
   fetchGeneratorRun,
   fetchGeneratorSettings,
+  downloadGeneratorSourceArchive,
   fetchGeneratorSourceExcerpt,
   fetchGeneratorSourceFiles,
   fetchGeneratorSubmission,
@@ -314,6 +315,8 @@ import {
   retryTrustedImageBuildInputSchema,
   hasScreeningSubmissionFilters,
   screeningSubmissionFiltersSchema,
+  ARCHIVE_CHUNK_DEFAULT_BYTES,
+  ARCHIVE_CHUNK_MAX_BYTES,
 } from '../lib/admin.schemas'
 import { competitionImprovementMetricsInputSchema } from '../lib/competition-improvement.schemas'
 import {
@@ -340,6 +343,7 @@ import {
   fetchQuarantineSourceExcerpt,
   fetchQuarantineSourceFiles,
   searchQuarantineSource,
+  downloadScreeningArtifact,
   fetchScreeningArtifact,
   fetchScreeningQuarantineContext,
   fetchScreeningQuarantineContexts,
@@ -898,6 +902,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   list_generator_source_files: 'Generator archive manifest; has_more/truncated means incomplete. Artifact scope.',
   search_generator_source: 'Search generator source: regex/literal, pathGlob, context, has_more paging. Artifact scope.',
   read_generator_source_file: 'Read generator source range (max 400 lines); locate via search_generator_source. Artifact scope.',
+  download_generator_source_archive: 'Whole stored generator .tar.gz, any status/version: base64 chunks, digest-verified, audited. Artifact scope.',
+  download_screening_artifact: 'Whole stored agent tarball, any status: base64 chunks, digest-verified, audited. Artifact scope.',
   get_generator_probe: 'Read probe epochs and probed counts; the probe seed is never served.',
   rotate_generator_probe_seed: 'Retire the probe seed; every active generator re-qualifies.',
   list_generator_promotion_candidates: 'Discriminating round cases, highest credit first.',
@@ -1233,8 +1239,15 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   }
   const artifact = async (operation: () => Promise<unknown>) => {
     if (!hasArtifactAccess(props)) {
+      // The live account level decides the advice: a read-level account can
+      // never be granted the artifact scope (consent caps every grant to the
+      // live level), so telling it to reauthorize would loop. A write-level
+      // account without the scope (normally stopped earlier by the HTTP 403
+      // insufficient_scope step-up challenge) can fix it by reauthorizing.
       return errorResult(
-        'This connection cannot download private artifacts. Reauthorize with backroom:artifact:read; production write access is not required.',
+        props.session.accessLevel !== 'write'
+          ? `${props.session.email} is not a write-level Backroom administrator (BACKROOM_ADMIN_EMAILS), so private artifacts stay closed. Reauthorizing will not help; ask a Backroom administrator to add the account.`
+          : 'This connection cannot download private artifacts. Reauthorize with backroom:artifact:read; production write access is not required.',
       )
     }
     return result(await operation())
@@ -1951,6 +1964,18 @@ export function createBackroomMcpServer(props: McpGrantProps) {
         { matches: { pin: ['path', 'line'] } },
       ),
     ))
+
+  registerTool('download_generator_source_archive', {
+    title: 'Download generator source archive',
+    description: 'Download the EXACT stored source archive (.tar.gz) of one generator submission — any status (active, superseded, rejected, abandoned) and any version, released or not — to audit it end to end offline. Returns one byte range as data_base64 with kind, status, miner_hotkey, filename, sha256 (the source_sha256 the miner signed), tree_sha256, size_bytes, offset, chunk_bytes, chunk_sha256 and next_offset. Platform re-hashes the WHOLE stored archive against source_sha256 before cutting every chunk (digest_verified is always true; a mismatch is a 502 and nothing is served) and re-derives the tree digest (tree_sha256_verified true/false, or null when today\'s upload inspector no longer accepts the archive). maxBytes defaults to 1 MiB and may be raised to 4 MiB, the generator upload cap, so a single call usually returns the whole archive. To reassemble: decode each data_base64 in order starting at offset 0, follow next_offset until it is null, write the bytes to filename, and check `sha256sum` equals sha256. Every chunk leaves an artifact_fetch_audit row (endpoint admin.download_generator_source_archive) under your operator identity; read them back with get_artifact_fetch_audit. Prefer list_generator_source_files / search_generator_source for a quick look. Requires the dedicated backroom:artifact:read scope because miner source is sensitive.',
+    inputSchema: {
+      submissionId: sourceAgentId(),
+      offset: z.number().int().min(0).default(0),
+      maxBytes: z.number().int().min(1).max(ARCHIVE_CHUNK_MAX_BYTES).default(ARCHIVE_CHUNK_DEFAULT_BYTES),
+    },
+    annotations: toolAnnotations('read'),
+  }, async (input) =>
+    artifact(() => downloadGeneratorSourceArchive(input, props.session.email)))
 
   registerTool('get_generator_probe', {
     title: 'Get generator probe epochs',
@@ -5034,6 +5059,23 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     },
     async (input) =>
       artifact(() => fetchScreeningArtifact(input, props.session.email)),
+  )
+
+  registerTool(
+    'download_screening_artifact',
+    {
+      title: 'Download screening artifact bytes',
+      description:
+        'Download the EXACT stored source tarball of one agent submission — any status (screening, quarantined, rejected, scored, superseded) — through this MCP connection, for clients that cannot reach the object store or want the bytes inline. Returns one byte range as data_base64 with kind, status, miner_hotkey, filename, sha256 (the recorded agent sha256), size_bytes, offset, chunk_bytes, chunk_sha256 and next_offset. Every chunk is cut from the WHOLE stored tarball after it matched sha256 (verified on first read, then held briefly in a bounded cache keyed on that digest; digest_verified is always true; a mismatch is a 502 and nothing is served). maxBytes defaults to 1 MiB and may be raised to 4 MiB; tarballs can reach 64 MiB, so for a large tarball with network egress prefer get_screening_artifact (a five-minute signed URL; verify its sha256 yourself). To reassemble: decode each data_base64 in order starting at offset 0, follow next_offset until it is null, write the bytes to filename, and check `sha256sum` equals sha256. Every chunk leaves an artifact_fetch_audit row (endpoint admin.download_screening_artifact) under your operator identity; read them back with get_artifact_fetch_audit. Requires the dedicated backroom:artifact:read scope because miner source is sensitive.',
+      inputSchema: {
+        agentId: sourceAgentId(),
+        offset: z.number().int().min(0).default(0),
+        maxBytes: z.number().int().min(1).max(ARCHIVE_CHUNK_MAX_BYTES).default(ARCHIVE_CHUNK_DEFAULT_BYTES),
+      },
+      annotations: toolAnnotations('read'),
+    },
+    async (input) =>
+      artifact(() => downloadScreeningArtifact(input, props.session.email)),
   )
 
   registerTool(

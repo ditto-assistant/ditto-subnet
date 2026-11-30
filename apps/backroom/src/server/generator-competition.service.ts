@@ -1,3 +1,4 @@
+import { ARCHIVE_CHUNK_TIMEOUT_MS, archiveChunkSchema } from '../lib/admin.schemas'
 import {
   closeGeneratorRoundInputSchema,
   defaultGeneratorResponseSchema,
@@ -25,6 +26,7 @@ import {
   generatorRunIdInputSchema,
   generatorSettingsControlSchema,
   generatorSettingsRevisionSchema,
+  generatorSourceArchiveInputSchema,
   generatorSourceExcerptInputSchema,
   generatorSourceExcerptSchema,
   generatorSourceListingSchema,
@@ -164,6 +166,22 @@ export async function fetchGeneratorSourceFiles(rawInput: unknown, actor: string
     await platformAdminRequest(
       `${BASE}/submissions/${encodeURIComponent(submissionId)}/source-files`,
       { actor },
+    ),
+  )
+}
+
+// The exact stored archive (any status, any version), as one digest-verified
+// base64 chunk. Platform audits every chunk under the operator actor.
+export async function downloadGeneratorSourceArchive(rawInput: unknown, actor: string) {
+  const input = generatorSourceArchiveInputSchema.parse(rawInput)
+  const query = new URLSearchParams({
+    offset: String(input.offset),
+    max_bytes: String(input.maxBytes),
+  })
+  return archiveChunkSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/submissions/${encodeURIComponent(input.submissionId)}/source-archive?${query}`,
+      { actor, timeoutMs: ARCHIVE_CHUNK_TIMEOUT_MS },
     ),
   )
 }
