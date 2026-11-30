@@ -4829,8 +4829,10 @@ export interface paths {
          *
          *     Any status. Unlike the presigned URL, the bytes come back through the
          *     operator connection itself, so a client without object-store egress can
-         *     still save and audit the exact artifact. Every chunk re-hashes the whole
-         *     stored tarball against ``Agent.sha256`` and leaves one audit row.
+         *     still save and audit the exact artifact. Every chunk is cut from the whole
+         *     stored tarball after it matched ``Agent.sha256`` (verified on first read
+         *     and held briefly in a bounded cache keyed on that digest), and every chunk
+         *     leaves one audit row.
          */
         get: operations["download_screening_artifact_api_v1_admin_screening_submissions__agent_id__artifact_bytes_get"];
         put?: never;
