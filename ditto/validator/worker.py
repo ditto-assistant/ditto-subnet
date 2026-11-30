@@ -3257,12 +3257,15 @@ class ValidatorWorker:
             blend_track_weights(eligible_vectors, paying_shares_bps)
         )
         if paid_fraction < 1.0:
+            # The map names every unattested ledger entry past grace, paid or
+            # not; only those among the fold's recipients burn anything.
             logger.info(
-                "provisional incumbent %s and %d unattested slot(s) leave part of "
-                "the miner vector unpaid; %.2f%% burns instead of being reassigned",
-                provisional.agent_id if provisional is not None else None,
-                len(unpaid_fractions),
+                "%.2f%% of the miner vector burns instead of being reassigned "
+                "(provisional incumbent: %s; unattested ledger entries on the "
+                "unpaid-fraction map: %d)",
                 (1.0 - paid_fraction) * 100.0,
+                provisional.agent_id if provisional is not None else "none",
+                len(unpaid_fractions),
             )
         self._log_shadow_tracks(registry, track_vectors, router_ledger)
         # The burn is operator policy served on the ledger, not a compiled-in
