@@ -362,7 +362,13 @@ def think_for(model: str):
 
 
 def episode(args, seed: int, case: dict, short: Shortlist) -> dict:
-    tools = short.pick(case["prompt"], case["expected"], args.k, gold=not args.no_gold)
+    if args.shortlists is not None:
+        # a learned selector's shortlist (tools_head/tools_eval.py), gold-free
+        tools = [short.by_name[n] for n in args.shortlists[str(seed)][case["id"]]]
+    else:
+        tools = short.pick(
+            case["prompt"], case["expected"], args.k, gold=not args.no_gold
+        )
     system = SYSTEM.replace("{tools}", "\n".join(signature(t) for t in tools))
     messages = [
         {"role": "system", "content": system},
@@ -556,7 +562,17 @@ def main() -> None:
         action="store_true",
         help="keep full transcripts (for SFT data)",
     )
+    ap.add_argument(
+        "--shortlist-file",
+        type=Path,
+        help="use these per-case shortlists ({seed: {case_id: [names]}}) instead of IDF",
+    )
     args = ap.parse_args()
+    args.shortlists = (
+        json.loads(args.shortlist_file.read_text()) if args.shortlist_file else None
+    )
+    if args.shortlists is not None:
+        args.no_gold = True
     SIM = args.sim
     if args.mlx_path:
         args.model = "mlx"
