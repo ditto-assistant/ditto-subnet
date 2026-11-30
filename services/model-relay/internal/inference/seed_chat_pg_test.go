@@ -2,15 +2,22 @@
 package inference
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	schnorrkel "github.com/ChainSafe/go-schnorrkel"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/ditto-assistant/model-relay/internal/postgres"
 	"github.com/ditto-assistant/model-relay/internal/relayhttp"
 	"github.com/ditto-assistant/model-relay/internal/testutil"
 )
@@ -234,5 +241,86 @@ func TestSeedLaneSettingsDefaultsAndValidation(t *testing.T) {
 	}
 	if _, err := parseConcurrencySettings([]byte(`{"seed_lane":{"enabled":true,"per_ticket_concurrency":100,"per_validator_concurrency":64,"global_concurrency":256}}`)); err == nil {
 		t.Fatalf("expected hierarchy error")
+	}
+}
+
+func TestExchangeSeedFieldsPositiveAndNonpositiveOmission(t *testing.T) {
+	// Unit parity check: nonpositive seed limits are omitted independently even
+	// if an in-memory/legacy grant row has seed_model set with 0 limits.
+	var partial exchangeResponse
+	populateSeedExchangeFields(&partial, &postgres.InferenceGrant{
+		SeedModel:               pgtype.Text{String: seedModelPin, Valid: true},
+		SeedCostCeilingMicrousd: 0,
+		SeedRequestBudget:       0,
+		SeedTokenBudget:         20_000_000,
+	})
+	partialBytes, err := compactJSON(partial)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var partialRaw map[string]json.RawMessage
+	if err := json.Unmarshal(partialBytes, &partialRaw); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if string(partialRaw["seed_model"]) != `"`+seedModelPin+`"` {
+		t.Fatalf("expected seed_model %q, got %s", seedModelPin, string(partialBytes))
+	}
+	if _, exists := partialRaw["seed_cost_ceiling_microusd"]; exists {
+		t.Fatalf("zero seed_cost_ceiling_microusd must be omitted: %s", string(partialBytes))
+	}
+	if _, exists := partialRaw["seed_request_budget"]; exists {
+		t.Fatalf("zero seed_request_budget must be omitted: %s", string(partialBytes))
+	}
+	if string(partialRaw["seed_token_budget"]) != "20000000" {
+		t.Fatalf("positive seed_token_budget must be preserved: %s", string(partialBytes))
+	}
+
+	// Real-Postgres exchange check for a stamped seed grant.
+	secret, pub, err := schnorrkel.GenerateKeypair()
+	if err != nil {
+		t.Fatalf("keypair: %v", err)
+	}
+	hotkey := ss58Encode(pub.Encode())
+	upstream := fakeChatUpstream(t, nil)
+	t.Cleanup(upstream.Close)
+	f := newPGFixtureWithHotkey(t, chatTestConfig(t, upstream.URL), hotkey)
+	testutil.SeedSQL(t, f.pool,
+		`UPDATE inference_grants
+		    SET status = 'pending', bearer_digest = NULL, broker_public_key = NULL, generation = 0,
+		        seed_model = $2, seed_cost_ceiling_microusd = 500000, seed_request_budget = 4096, seed_token_budget = 20000000
+		  WHERE grant_id = $1`,
+		f.grantID, seedModelPin)
+
+	brokerPub, _, _ := ed25519.GenerateKey(nil)
+	brokerKey := base64.URLEncoding.EncodeToString(brokerPub)
+	nonce := uuid.New()
+	requestedAt := time.Now().UTC().Truncate(time.Microsecond)
+	sig, err := secret.Sign(schnorrkel.NewSigningContext([]byte("substrate"),
+		exchangeMessage(hotkey, f.grantID, brokerKey, nonce, requestedAt)))
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	encoded := sig.Encode()
+	body, _ := json.Marshal(map[string]any{
+		"validator_hotkey":  hotkey,
+		"grant_id":          f.grantID.String(),
+		"broker_public_key": brokerKey,
+		"nonce":             nonce.String(),
+		"requested_at":      isoformatMicro(requestedAt),
+		"signature":         hex.EncodeToString(encoded[:]),
+	})
+	w := postExchange(f.deps, string(body), hotkey)
+	if w.Code != http.StatusOK {
+		t.Fatalf("exchange: %d %s", w.Code, w.Body.String())
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if string(raw["seed_model"]) != `"`+seedModelPin+`"` ||
+		string(raw["seed_cost_ceiling_microusd"]) != "500000" ||
+		string(raw["seed_request_budget"]) != "4096" ||
+		string(raw["seed_token_budget"]) != "20000000" {
+		t.Fatalf("unexpected exchange seed fields: %s", w.Body.String())
 	}
 }

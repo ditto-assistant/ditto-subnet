@@ -297,12 +297,7 @@ func (d *Deps) handleExchange(w http.ResponseWriter, r *http.Request) {
 		resp.DecisionRequestBudget = &activated.DecisionRequestBudget
 		resp.DecisionTokenBudget = &activated.DecisionTokenBudget
 	}
-	if activated.SeedModel.Valid {
-		resp.SeedModel = &activated.SeedModel.String
-		resp.SeedCostCeilingMicrousd = &activated.SeedCostCeilingMicrousd
-		resp.SeedRequestBudget = &activated.SeedRequestBudget
-		resp.SeedTokenBudget = &activated.SeedTokenBudget
-	}
+	populateSeedExchangeFields(&resp, activated)
 	out, err := compactJSON(resp)
 	if err != nil {
 		relayhttp.WriteInternalError(w, r)
@@ -323,6 +318,22 @@ func (d *Deps) handleExchange(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(out)
+}
+
+func populateSeedExchangeFields(resp *exchangeResponse, activated *postgres.InferenceGrant) {
+	if !activated.SeedModel.Valid || activated.SeedModel.String == "" {
+		return
+	}
+	resp.SeedModel = &activated.SeedModel.String
+	if activated.SeedCostCeilingMicrousd > 0 {
+		resp.SeedCostCeilingMicrousd = &activated.SeedCostCeilingMicrousd
+	}
+	if activated.SeedRequestBudget > 0 {
+		resp.SeedRequestBudget = &activated.SeedRequestBudget
+	}
+	if activated.SeedTokenBudget > 0 {
+		resp.SeedTokenBudget = &activated.SeedTokenBudget
+	}
 }
 
 // activateInferenceGrant reproduces ditto/db/queries/inference.py::

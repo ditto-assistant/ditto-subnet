@@ -1230,7 +1230,11 @@ async def finish_inference_request(
     deliverable = (
         status == "completed"
         and usage_available
-        and (grant.status == "active" or _exhausted_only_by_cost_ceiling(grant))
+        and (
+            grant.status == "active"
+            or _exhausted_only_by_cost_ceiling(grant)
+            or (request.request_kind == "seed_chat" and grant.status == "exhausted")
+        )
         and grant.generation == generation
         and was_started
         and _aware(grant.expires_at) > now
@@ -1294,6 +1298,16 @@ async def finish_inference_request(
         grant.prompt_tokens += prompt_tokens
         grant.completion_tokens += completion_tokens
         grant.cost_microusd += cost_microusd
+        grant.ledger_cost_microusd = int(grant.ledger_cost_microusd or 0) + ledger_cost
+    elif request.request_kind == "seed_chat":
+        # Dedicated POST /seed lane (SN-508): meter strictly into seed_*
+        # counters, never QA ledger_cost_microusd, prompt/completion, or
+        # embeddings, and never exhaust the grant for live QA.
+        if was_started:
+            grant.seed_active_requests = max(0, grant.seed_active_requests - 1)
+        grant.seed_prompt_tokens += prompt_tokens
+        grant.seed_completion_tokens += completion_tokens
+        grant.seed_cost_microusd += ledger_cost
     else:
         if was_started:
             grant.embedding_active_requests = max(
@@ -1301,14 +1315,18 @@ async def finish_inference_request(
             )
         grant.embedding_tokens += prompt_tokens
         grant.embedding_cost_microusd += cost_microusd
-    grant.ledger_cost_microusd = int(grant.ledger_cost_microusd or 0) + ledger_cost
+        grant.ledger_cost_microusd = int(grant.ledger_cost_microusd or 0) + ledger_cost
     grant.updated_at = now
     if (
         request.request_kind == "chat"
         and grant.prompt_tokens + grant.completion_tokens >= grant.token_budget
     ):
         grant.status = "exhausted"
-    if grant.status == "active" and cost_ceiling_enforced_and_reached(grant):
+    if (
+        request.request_kind != "seed_chat"
+        and grant.status == "active"
+        and cost_ceiling_enforced_and_reached(grant)
+    ):
         # The committed writer for the cost wall (admission declines roll
         # back). Unlike the embedding token wall this ends BOTH lanes: the
         # dollar allowance is the run's, not one lane's.
