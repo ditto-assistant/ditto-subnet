@@ -20,7 +20,7 @@ const (
 	seedChatBody = `{"model":"openai/gpt-oss-20b","messages":[{"role":"user","content":"extract entities"}],"max_tokens":512}`
 )
 
-func seedChatUpstream(t *testing.T, promptTokens, completionTokens int, calls *atomic.Int32, capturedModel *string) *httptest.Server {
+func seedChatUpstream(t *testing.T, promptTokens, completionTokens int, providerCostUSD float64, calls *atomic.Int32, capturedModel *string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -44,7 +44,7 @@ func seedChatUpstream(t *testing.T, promptTokens, completionTokens int, calls *a
 				"prompt_tokens":     promptTokens,
 				"completion_tokens": completionTokens,
 				"total_tokens":      promptTokens + completionTokens,
-				"cost":              0.001,
+				"cost":              providerCostUSD,
 			},
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -54,7 +54,7 @@ func seedChatUpstream(t *testing.T, promptTokens, completionTokens int, calls *a
 	return srv
 }
 
-func seedFixture(t *testing.T, upstreamURL string, ceilingMicrousd int64, benchVersion int) *pgFixture {
+func seedFixture(t *testing.T, upstreamURL string, ceilingMicrousd int64, benchVersion int, enableLane bool) *pgFixture {
 	t.Helper()
 	cfg := testConfig(t, map[string]string{
 		"DITTO_INFERENCE_TIMEOUT_SECONDS": "5",
@@ -80,6 +80,14 @@ func seedFixture(t *testing.T, upstreamURL string, ceilingMicrousd int64, benchV
 		        seed_token_budget = 20000000
 		  WHERE grant_id = $1`,
 		f.grantID, benchVersion, seedModelPin, ceilingMicrousd)
+	if enableLane {
+		testutil.SeedSQL(t, f.pool,
+			`INSERT INTO inference_concurrency_settings_revisions
+			    (parent_revision, scope, settings, checksum, reason, actor)
+			 VALUES (0, '*', '{"seed_lane":{"enabled":true,"model":"z-ai/glm-5.3-flash"}}'::jsonb,
+			         $1, 'enable seed lane for test', 'test-operator')`,
+			strings.Repeat("cd", 32))
+	}
 	if err := f.deps.Settings.Refresh(t.Context()); err != nil {
 		t.Fatalf("refresh settings: %v", err)
 	}
@@ -94,10 +102,11 @@ func postSeedChat(f *pgFixture, nonce uuid.UUID) *httptest.ResponseRecorder {
 func TestSeedChatLanePinsModelMetersSeparatelyAndEnforcesCapWithoutKillingQA(t *testing.T) {
 	var calls atomic.Int32
 	var capturedModel string
-	// Each call: 50 prompt @ 52500 + 200 completion @ 81500 = 18,925,000 / 1e6 -> ceil = 19 microusd.
+	// Each call: 50 prompt @ 52500 + 200 completion @ 81500 = 18.925 -> 19 microusd stamped.
+	// Provider bill is $0.000010 = 10 microusd (< 19 stamped), so stamped 19 wins.
 	// With ceiling = 15 microusd: 1st call crosses ceiling and completes; 2nd call declines 4110.
-	upstream := seedChatUpstream(t, 50, 200, &calls, &capturedModel)
-	f := seedFixture(t, upstream.URL, 15, 18)
+	upstream := seedChatUpstream(t, 50, 200, 0.000010, &calls, &capturedModel)
+	f := seedFixture(t, upstream.URL, 15, 18, true)
 
 	w := postSeedChat(f, uuid.New())
 	if w.Code != http.StatusOK {
@@ -153,19 +162,61 @@ func TestSeedChatLanePinsModelMetersSeparatelyAndEnforcesCapWithoutKillingQA(t *
 	}
 }
 
-func TestSeedChatLaneKillSwitchReturns404(t *testing.T) {
+func TestSeedChatLaneProviderCostProtectsCapAndZeroRatesFailClosed(t *testing.T) {
 	var calls atomic.Int32
-	upstream := seedChatUpstream(t, 100, 50, &calls, nil)
-	f := seedFixture(t, upstream.URL, 500_000, 18)
-	testutil.SeedSQL(t, f.pool,
-		`INSERT INTO inference_concurrency_settings_revisions
-		    (parent_revision, scope, settings, checksum, reason, actor)
-		 VALUES (0, '*', '{"seed_lane":{"enabled":false,"model":"z-ai/glm-5.3-flash"}}'::jsonb,
-		         $1, 'disable seed lane', 'test-operator')`,
-		strings.Repeat("ab", 32))
-	if err := f.deps.Settings.Refresh(t.Context()); err != nil {
-		t.Fatalf("refresh settings: %v", err)
+	// Provider bill is $0.000050 = 50 microusd (> 19 stamped), so 50 microusd must be booked.
+	upstream := seedChatUpstream(t, 50, 200, 0.000050, &calls, nil)
+	f := seedFixture(t, upstream.URL, 40, 18, true)
+
+	w := postSeedChat(f, uuid.New())
+	if w.Code != http.StatusOK {
+		t.Fatalf("seed call status = %d, body = %s", w.Code, w.Body.String())
 	}
+	if got := w.Header().Get(headerSeedCostSpentMicrousd); got != "50" {
+		t.Fatalf("expected higher provider bill (50) to govern cap, got %q", got)
+	}
+	// Next call declines 4110 because 50 >= 40.
+	w2 := postSeedChat(f, uuid.New())
+	if w2.Code != http.StatusTooManyRequests || !strings.Contains(w2.Body.String(), "4110") {
+		t.Fatalf("expected 4110 after provider cost exceeded cap, got %d %s", w2.Code, w2.Body.String())
+	}
+
+	// A capped grant with both stamped prices zero must fail closed at admission.
+	fZero := seedFixture(t, upstream.URL, 500_000, 18, true)
+	testutil.SeedSQL(t, fZero.pool,
+		`UPDATE inference_grants
+		    SET seed_prompt_microusd_per_mtok = 0, seed_completion_microusd_per_mtok = 0
+		  WHERE grant_id = $1`, fZero.grantID)
+	wZero := postSeedChat(fZero, uuid.New())
+	if wZero.Code != http.StatusTooManyRequests || !strings.Contains(wZero.Body.String(), "4107") {
+		t.Fatalf("zero-priced capped seed grant must decline 4107, got %d %s", wZero.Code, wZero.Body.String())
+	}
+}
+
+func TestSeedChatLaneProceedsWhenQAGrantIsExhausted(t *testing.T) {
+	var calls atomic.Int32
+	upstream := seedChatUpstream(t, 50, 200, 0.000010, &calls, nil)
+	f := seedFixture(t, upstream.URL, 15, 18, true)
+	// Exhaust the grant on the QA lane while seed allowance is still unspent.
+	testutil.SeedSQL(t, f.pool,
+		`UPDATE inference_grants SET status = 'exhausted' WHERE grant_id = $1`, f.grantID)
+
+	w := postSeedChat(f, uuid.New())
+	if w.Code != http.StatusOK {
+		t.Fatalf("seed call with unspent seed budget must succeed even when QA exhausted grant; got %d %s", w.Code, w.Body.String())
+	}
+	// Once seed's own ceiling is crossed (19 >= 15), the next seed call still declines 4110.
+	w2 := postSeedChat(f, uuid.New())
+	if w2.Code != http.StatusTooManyRequests || !strings.Contains(w2.Body.String(), "4110") {
+		t.Fatalf("expected 4110 once seed ceiling reached, got %d %s", w2.Code, w2.Body.String())
+	}
+}
+
+func TestSeedChatLaneShipsDisabledByDefaultAndKillSwitchReturns404(t *testing.T) {
+	var calls atomic.Int32
+	upstream := seedChatUpstream(t, 100, 50, 0.000010, &calls, nil)
+	// Shipped default (no revision) keeps the lane dark until Part 2 lands.
+	f := seedFixture(t, upstream.URL, 500_000, 18, false)
 	w := postSeedChat(f, uuid.New())
 	expectEnvelope(t, w, http.StatusNotFound, relayhttp.CodeHTTPException, "Not Found")
 	if calls.Load() != 0 {
@@ -178,7 +229,7 @@ func TestSeedLaneSettingsDefaultsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("empty settings: %v", err)
 	}
-	if !s.Seed.Enabled || s.Seed.PerTicketConcurrency != 16 || s.Seed.PerValidatorConcurrency != 64 || s.Seed.GlobalConcurrency != 256 {
+	if s.Seed.Enabled || s.Seed.PerTicketConcurrency != 16 || s.Seed.PerValidatorConcurrency != 64 || s.Seed.GlobalConcurrency != 256 {
 		t.Fatalf("unexpected default seed lane settings: %+v", s.Seed)
 	}
 	if _, err := parseConcurrencySettings([]byte(`{"seed_lane":{"enabled":true,"per_ticket_concurrency":100,"per_validator_concurrency":64,"global_concurrency":256}}`)); err == nil {

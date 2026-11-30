@@ -122,7 +122,8 @@ func (d *Deps) handleSeedChatCompletions(w http.ResponseWriter, r *http.Request)
 		relayhttp.WriteHTTPError(w, r, http.StatusUnauthorized, "invalid inference proof", nil)
 		return
 	}
-	if grantSnapshot.BenchVersion < 18 || !grantSnapshot.SeedModel.Valid || grantSnapshot.SeedModel.String == "" {
+	if grantSnapshot.BenchVersion < 18 || !grantSnapshot.SeedModel.Valid || grantSnapshot.SeedModel.String == "" ||
+		(grantSnapshot.SeedCostCeilingMicrousd > 0 && grantSnapshot.SeedPromptMicrousdPerMtok <= 0 && grantSnapshot.SeedCompletionMicrousdPerMtok <= 0) {
 		metrics.SeedRequests.WithLabelValues("declined_model_not_permitted").Inc()
 		relayhttp.WriteDecline(w, r, relayhttp.DeclineModelNotPermitted, relayhttp.LaneInference)
 		return
@@ -166,6 +167,7 @@ func (d *Deps) handleSeedChatCompletions(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	admissionOpen = false
+	result.recordAdmissionCommitted()
 
 	reservedGrant := result.grant
 	// Keep aggregate ZDR throughput routing for the seed model (never apply

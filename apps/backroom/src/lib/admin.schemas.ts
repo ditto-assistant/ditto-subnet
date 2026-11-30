@@ -3795,6 +3795,16 @@ export const seedLaneSettingsSchema = z
     message: 'An enabled seed lane must pin a model',
     path: ['model'],
   })
+  .refine(
+    (value) =>
+      !value.enabled ||
+      value.prompt_microusd_per_mtok > 0 ||
+      value.completion_microusd_per_mtok > 0,
+    {
+      message: 'An enabled seed lane must stamp a positive prompt or completion price',
+      path: ['prompt_microusd_per_mtok'],
+    },
+  )
   .superRefine((value, context) => {
     if (value.per_ticket_concurrency > value.per_validator_concurrency) {
       context.addIssue({
@@ -3829,7 +3839,7 @@ export const seedLaneSettingsSchema = z
   })
 
 export const DEFAULT_SEED_LANE_SETTINGS = {
-  enabled: true,
+  enabled: false,
   model: 'z-ai/glm-5.3-flash',
   prompt_microusd_per_mtok: 52_500,
   completion_microusd_per_mtok: 81_500,

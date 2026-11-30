@@ -208,7 +208,11 @@ def ledger_cost_microusd(
             remainder * 2 == 1_000_000 and quotient % 2 == 1
         ):
             quotient += 1
-        return min(_MAX_LEDGER_COST_MICROUSD, quotient)
+        # Book the higher of stamped list cost and trusted provider bill so
+        # upstream ZDR price drift or zero-stamped rates never bypass the cap.
+        return min(
+            _MAX_LEDGER_COST_MICROUSD, max(quotient, max(0, provider_cost_microusd))
+        )
     if request_kind == "decision":
         # Decision lane (#3273): integer micro-USD per million input tokens,
         # output unbilled. Exact integer arithmetic, half-to-even. The decision

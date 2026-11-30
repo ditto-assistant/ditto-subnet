@@ -86,7 +86,7 @@ func finishInferenceRequest(ctx context.Context, q *postgres.Queries, p finishPa
 	}
 	deliverable := p.status == "completed" &&
 		p.usageAvailable &&
-		(grant.Status == "active" || exhaustedOnlyByCostCeiling(&grant)) &&
+		(grant.Status == "active" || exhaustedOnlyByCostCeiling(&grant) || (request.RequestKind == kindSeedChat && grant.Status == "exhausted")) &&
 		int64(grant.Generation) == p.generation &&
 		wasStarted &&
 		grant.ExpiresAt.Time.After(p.now) &&

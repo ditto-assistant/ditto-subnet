@@ -346,7 +346,7 @@ type InferenceProxyConfig struct {
 
 	// Dedicated POST /seed chat lane (SN-508). Live rails overlaid from the
 	// operator's seed_lane board (applySettings); defaults match SeedLaneSettings.
-	SeedEnabled              bool // DB-policy only, default true
+	SeedEnabled              bool // DB-policy only, default false (enabled once Part 2 ships)
 	SeedTicketConcurrency    int  // DB-policy fallback default 16
 	SeedValidatorConcurrency int  // DB-policy fallback default 64
 	SeedGlobalConcurrency    int  // DB-policy fallback default 256
@@ -670,7 +670,7 @@ func loadInferenceProxy(r *envReader) InferenceProxyConfig {
 		DecisionValidatorRPM:         2400,
 		DecisionGlobalRPM:            6000,
 
-		SeedEnabled:              true,
+		SeedEnabled:              false,
 		SeedTicketConcurrency:    16,
 		SeedValidatorConcurrency: 64,
 		SeedGlobalConcurrency:    256,

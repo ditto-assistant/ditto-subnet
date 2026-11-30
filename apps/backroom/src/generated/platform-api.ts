@@ -46404,7 +46404,7 @@ export interface components {
             cost_ceiling_microusd: number;
             /**
              * Enabled
-             * @default true
+             * @default false
              */
             enabled: boolean;
             /**

@@ -245,7 +245,10 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 	} else if p.kind == kindSeedChat {
 		// Dedicated POST /seed chat pin (SN-508): stamped at mint on bench
 		// v18+ harness leases, strictly separate from the locked QA model.
-		if grant.BenchVersion < 18 || !grant.SeedModel.Valid || p.model != grant.SeedModel.String {
+		// Fail closed if a capped grant was stamped with zero rates on both
+		// sides so a paid model can never run with a permanently zero meter.
+		if grant.BenchVersion < 18 || !grant.SeedModel.Valid || p.model != grant.SeedModel.String ||
+			(grant.SeedCostCeilingMicrousd > 0 && grant.SeedPromptMicrousdPerMtok <= 0 && grant.SeedCompletionMicrousdPerMtok <= 0) {
 			return decline(relayhttp.DeclineModelNotPermitted)
 		}
 	} else if grant.BenchVersion < 7 || p.model != grant.EmbeddingModel {
@@ -253,7 +256,9 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 	}
 	// Step 8: status gate (persistent terminals). "exhausted" re-derives
 	// which allowance is spent from settled usage, not a reservation estimate.
-	if grant.Status != "active" {
+	// Dedicated seed_chat has strictly separate budgets and dollar ceiling, so
+	// QA exhaustion must not block seed waves whose own allowance remains.
+	if grant.Status != "active" && !(grant.Status == "exhausted" && p.kind == kindSeedChat) {
 		switch grant.Status {
 		case "exhausted":
 			// The run's enforced cost ceiling is checked FIRST and answers

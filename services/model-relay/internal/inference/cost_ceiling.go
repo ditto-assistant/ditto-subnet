@@ -110,12 +110,22 @@ func setSeedCostHeaders(w http.ResponseWriter, g *postgres.InferenceGrant) {
 	w.Header().Set(headerSeedCostCeilingMicrousd, strconv.FormatInt(g.SeedCostCeilingMicrousd, 10))
 }
 
-// seedLedgerCostMicrousd prices one seeding-lane call at the grant-stamped
-// integer micro-USD per million token rates, banker's rounded.
-func seedLedgerCostMicrousd(g *postgres.InferenceGrant, promptTokens, completionTokens int64) int64 {
+// seedLedgerCostMicrousd prices one seeding-lane call at the higher of the
+// grant-stamped micro-USD per million token rates (banker's rounded) and the
+// trusted provider-reported bill, so ZDR price drift or zero-stamped rates can
+// never silently overrun the per-run dollar cap.
+func seedLedgerCostMicrousd(g *postgres.InferenceGrant, promptTokens, completionTokens, trustedProviderCost int64) int64 {
 	inCost := float64(max64(0, promptTokens)) * float64(max64(0, g.SeedPromptMicrousdPerMtok)) / 1_000_000
 	outCost := float64(max64(0, completionTokens)) * float64(max64(0, g.SeedCompletionMicrousdPerMtok)) / 1_000_000
-	return clampLedger(inCost + outCost)
+	stamped := clampLedger(inCost + outCost)
+	provider := max64(0, trustedProviderCost)
+	if provider > maxLedgerCostMicrousd {
+		provider = maxLedgerCostMicrousd
+	}
+	if provider > stamped {
+		return provider
+	}
+	return stamped
 }
 
 func finitePrice(v float64, valid bool) (float64, bool) {
@@ -145,7 +155,7 @@ func clampLedger(v float64) int64 {
 // Half-to-even rounding matches the embedding settle and Python's round().
 func ledgerCostMicrousd(g *postgres.InferenceGrant, kind string, promptTokens, completionTokens, trustedProviderCost int64) int64 {
 	if kind == kindSeedChat {
-		return seedLedgerCostMicrousd(g, promptTokens, completionTokens)
+		return seedLedgerCostMicrousd(g, promptTokens, completionTokens, trustedProviderCost)
 	}
 	if kind == kindDecision {
 		// The decision lane's own meter (decision_cost_microusd) is already

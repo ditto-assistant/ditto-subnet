@@ -391,7 +391,7 @@ class SeedLaneSettings(BaseModel):
 
     model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
 
-    enabled: bool = True
+    enabled: bool = False
     model: Annotated[str, Field(pattern=DECISION_MODEL_PATTERN)] | None = (
         DEFAULT_SEED_MODEL
     )
@@ -433,6 +433,14 @@ class SeedLaneSettings(BaseModel):
     def _coherent(self) -> SeedLaneSettings:
         if self.enabled and self.model is None:
             raise ValueError("an enabled seed lane must pin a model version")
+        if (
+            self.enabled
+            and self.prompt_microusd_per_mtok == 0
+            and self.completion_microusd_per_mtok == 0
+        ):
+            raise ValueError(
+                "an enabled seed lane must stamp a positive prompt or completion price"
+            )
         if self.model is not None and self.model.endswith("latest"):
             raise ValueError(
                 "pin an exact seed model version (e.g. z-ai/glm-5.3-flash), "
