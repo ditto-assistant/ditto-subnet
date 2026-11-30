@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
+from ditto.api_models.admin_artifact_download import AdminArchiveChunk
 from ditto.api_models.admin_quarantine import (
     MANDATORY_V13_VERIFICATION_CHECKS,
     AdminAdjudicationAttemptTelemetry,
@@ -115,6 +116,11 @@ from ditto.api_models.screener import (
 from ditto.api_models.screener_review_settings import ScreenerReviewSettings
 from ditto.api_models.ticket_status import TicketStatus
 from ditto.api_models.validator import ArtifactResponse
+from ditto.api_server.admin_artifact_download import (
+    DEFAULT_ARCHIVE_CHUNK_BYTES,
+    MAX_ARCHIVE_CHUNK_BYTES,
+    verified_chunk,
+)
 from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.benchmark_rollout import (
     PendingQualification,
@@ -182,6 +188,7 @@ from ditto.db.models import (
 )
 from ditto.db.queries.artifact_fetch_audit import (
     ENDPOINT_ADMIN_SCREENING_ARTIFACT,
+    ENDPOINT_ADMIN_SCREENING_ARTIFACT_DOWNLOAD,
     ENDPOINT_ADMIN_SOURCE_FILE,
     ENDPOINT_ADMIN_SOURCE_FILES,
     ENDPOINT_ADMIN_SOURCE_SEARCH,
@@ -5629,6 +5636,80 @@ async def get_screening_artifact(
         sha256=agent.sha256,
         download_url=url,
         expires_at=datetime.now(UTC) + timedelta(seconds=expires_in),
+    )
+
+
+@router.get(
+    "/screening-submissions/{agent_id}/artifact-bytes",
+    response_model=AdminArchiveChunk,
+)
+async def download_screening_artifact(
+    agent_id: UUID,
+    request: Request,
+    _admin: AdminDep,
+    session: SessionDep,
+    storage: StorageDep,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    max_bytes: Annotated[
+        int, Query(ge=1, le=MAX_ARCHIVE_CHUNK_BYTES)
+    ] = DEFAULT_ARCHIVE_CHUNK_BYTES,
+    x_admin_actor: Annotated[str | None, Header()] = None,
+) -> AdminArchiveChunk:
+    """Audited, digest-verified bytes of one agent's stored tarball.
+
+    Any status. Unlike the presigned URL, the bytes come back through the
+    operator connection itself, so a client without object-store egress can
+    still save and audit the exact artifact. Every chunk re-hashes the whole
+    stored tarball against ``Agent.sha256`` and leaves one audit row.
+    """
+    if x_admin_actor is None or not 1 <= len(x_admin_actor) <= 120:
+        raise HTTPException(status_code=422, detail="X-Admin-Actor is required")
+    agent = await session.get(Agent, agent_id)
+    if agent is None:
+        raise HTTPException(status_code=404, detail="agent not found")
+    try:
+        tar_bytes = await storage.get_object(
+            key=f"{agent_id}/agent.tar.gz", max_bytes=MAX_TARBALL_BYTES
+        )
+    except ObjectDownloadFailedError as error:
+        raise HTTPException(
+            status_code=502, detail="artifact is unavailable in storage"
+        ) from error
+    chunk = await asyncio.to_thread(
+        verified_chunk,
+        tar_bytes,
+        expected_sha256=agent.sha256,
+        offset=offset,
+        max_bytes=max_bytes,
+    )
+    await record_artifact_fetch(
+        session,
+        agent_id=agent_id,
+        endpoint=ENDPOINT_ADMIN_SCREENING_ARTIFACT_DOWNLOAD,
+        requester_kind="admin",
+        requester_id=x_admin_actor,
+        artifact_sha256=agent.sha256,
+        source_ip=client_ip(request),
+        detail=request_detail(
+            request,
+            offset=chunk.offset,
+            chunk_bytes=chunk.chunk_bytes,
+            size_bytes=chunk.size_bytes,
+        ),
+    )
+    return AdminArchiveChunk(
+        kind="agent_tarball",
+        submission_id=agent_id,
+        miner_hotkey=agent.miner_hotkey,
+        status=agent.status.value,
+        filename=f"ditto-agent-{agent_id}.tar.gz",
+        sha256=agent.sha256,
+        size_bytes=chunk.size_bytes,
+        offset=chunk.offset,
+        chunk_bytes=chunk.chunk_bytes,
+        chunk_sha256=chunk.chunk_sha256,
+        data_base64=chunk.data_base64,
+        next_offset=chunk.next_offset,
     )
 
 

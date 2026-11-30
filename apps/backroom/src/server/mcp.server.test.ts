@@ -801,6 +801,8 @@ describe('Backroom MCP tools', () => {
         'download_inference_trace',
         'peek_inference_trace',
         'download_runtime_profile',
+        'download_generator_source_archive',
+        'download_screening_artifact',
         'get_queue_policy_settings',
         'get_screener_capacity',
         'get_database_backup_status',
@@ -1228,7 +1230,10 @@ describe('Backroom MCP tools', () => {
     // The audited frontier oracle rerun write (rerun_generator_round_frontier;
     // one-line summary, detail in tool help) adds 707 bytes: measured 256,203
     // bytes; keep about 0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(256_800)
+    // The two audited whole-archive downloads (download_generator_source_archive
+    // and download_screening_artifact; one-line summaries, detail in tool help)
+    // add 1,393 bytes: measured 257,596 bytes; keep about 0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(258_100)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
@@ -1298,7 +1303,9 @@ describe('Backroom MCP tools', () => {
       // keep about 200 chars.
       // The ten one-line model_context (CPM) summaries add 665 chars:
       // measured 31,153; keep about 200 chars.
-      31_350,
+      // The two one-line whole-archive download summaries (generator source
+      // and agent tarball) measure 31,550; keep about 200 chars.
+      31_750,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
     expect(

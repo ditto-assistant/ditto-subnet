@@ -65,6 +65,9 @@ ENDPOINT_SCREENER_SOURCE_REVIEW = "screener.submission_source_review_source"
 ENDPOINT_SCREENER_FANOUT_SHADOW = "screener.fanout_shadow_source"
 ENDPOINT_SCREENER_REVIEW_LINEAGE = "screener.review_lineage"
 ENDPOINT_ADMIN_SCREENING_ARTIFACT = "admin.get_screening_artifact"
+# Whole-archive bytes, chunked as base64 for an operator agent (one row per
+# chunk served; ``detail`` carries the byte range).
+ENDPOINT_ADMIN_SCREENING_ARTIFACT_DOWNLOAD = "admin.download_screening_artifact"
 ENDPOINT_ADMIN_SOURCE_FILES = "admin.list_screening_source_files"
 ENDPOINT_ADMIN_SOURCE_FILE = "admin.read_screening_source_file"
 ENDPOINT_ADMIN_SOURCE_SEARCH = "admin.search_screening_source"
@@ -79,6 +82,7 @@ ENDPOINT_ADMIN_REVIEW_LINEAGE = "admin.get_screening_review_lineage"
 ENDPOINT_ADMIN_GENERATOR_SOURCE_FILES = "admin.list_generator_source_files"
 ENDPOINT_ADMIN_GENERATOR_SOURCE_FILE = "admin.read_generator_source_file"
 ENDPOINT_ADMIN_GENERATOR_SOURCE_SEARCH = "admin.search_generator_source"
+ENDPOINT_ADMIN_GENERATOR_SOURCE_ARCHIVE = "admin.download_generator_source_archive"
 
 
 async def record_artifact_fetch(

@@ -676,6 +676,8 @@ describe('MCP scope challenges', () => {
       ['list_generator_source_files', {}],
       ['read_generator_source_file', { path: 'data/world1.json' }],
       ['search_generator_source', { pattern: 'v3h1-q' }],
+      ['download_generator_source_archive', {}],
+      ['download_screening_artifact', { agentId: '90cb5697-cbc1-40f4-a27e-439a7986a054' }],
     ]
     for (const [name, args] of reads) {
       const request = new Request('https://backroom.dittobench.ai/mcp', {
