@@ -1885,12 +1885,8 @@ async def exchange_inference_grant(
         seed_cost_ceiling_microusd=(
             grant.seed_cost_ceiling_microusd if grant.seed_model else None
         ),
-        seed_request_budget=(
-            grant.seed_request_budget if grant.seed_model else None
-        ),
-        seed_token_budget=(
-            grant.seed_token_budget if grant.seed_model else None
-        ),
+        seed_request_budget=(grant.seed_request_budget if grant.seed_model else None),
+        seed_token_budget=(grant.seed_token_budget if grant.seed_model else None),
         cost_ceiling_microusd=grant.cost_ceiling_microusd if ceiling_live else None,
         cost_ceiling_mode=(
             cast("CostCeilingMode", grant.cost_ceiling_mode) if ceiling_live else None

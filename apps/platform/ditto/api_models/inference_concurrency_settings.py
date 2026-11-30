@@ -597,7 +597,7 @@ class InferenceConcurrencySettings(BaseModel):
     decision_lane: DecisionLaneSettings = Field(default_factory=DecisionLaneSettings)
     """The dark decision-model lane: pin, price, walls and rails. Off by default."""
     seed_lane: SeedLaneSettings = Field(default_factory=SeedLaneSettings)
-    """Dedicated POST /seed chat lane: pin, price, $0.50 cap, walls and rails (SN-508)."""
+    """Dedicated POST /seed chat lane: pin, price, $0.50 cap and rails (SN-508)."""
     run_cost_ceiling_microusd: (
         Annotated[int, Field(ge=1, le=MAX_RUN_COST_CEILING_MICROUSD)] | None
     ) = None

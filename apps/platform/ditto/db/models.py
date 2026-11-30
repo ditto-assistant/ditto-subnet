@@ -8564,7 +8564,7 @@ class InferenceGrant(Base):
     seed_cost_microusd: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, server_default=text("0")
     )
-    """Settled seeding-lane ledger cost; strictly separate from QA ledger_cost_microusd."""
+    """Settled seeding-lane ledger cost; separate from QA ledger_cost_microusd."""
     seed_active_requests: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
@@ -8711,7 +8711,8 @@ class InferenceGrant(Base):
             name="inference_grants_decision_accounting",
         ),
         CheckConstraint(
-            "seed_prompt_microusd_per_mtok >= 0 AND seed_completion_microusd_per_mtok >= 0 "
+            "seed_prompt_microusd_per_mtok >= 0 "
+            "AND seed_completion_microusd_per_mtok >= 0 "
             "AND seed_cost_ceiling_microusd >= 0 AND seed_request_budget >= 0 "
             "AND seed_token_budget >= 0 AND seed_request_count >= 0 "
             "AND seed_prompt_tokens >= 0 AND seed_completion_tokens >= 0 "

@@ -89,8 +89,9 @@ def upgrade() -> None:
             [
                 "ALTER TABLE inference_requests "
                 f"DROP CONSTRAINT IF EXISTS {_KIND_CHECK}, "
-                f"ADD CONSTRAINT {_KIND_CHECK} CHECK "
-                "(request_kind IN ('chat', 'embedding', 'decision', 'seed_chat')) NOT VALID"
+                f"ADD CONSTRAINT {_KIND_CHECK} CHECK ("
+                "request_kind IN ('chat', 'embedding', 'decision', 'seed_chat')"
+                ") NOT VALID"
             ],
             "widen inference_requests.request_kind for seed_chat",
         )

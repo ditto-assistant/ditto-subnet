@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import cast
+from uuid import UUID
 
 import pytest
 from pydantic import ValidationError
@@ -21,7 +24,9 @@ from ditto.api_models.inference_concurrency_settings import (
     SeedLaneSettings,
 )
 from ditto.api_server.inference_concurrency_settings import _seed_stamps
+from ditto.db.models import InferenceGrant, ValidatorTicket
 from ditto.db.queries.inference import _seed_grant_stamps, ledger_cost_microusd
+from ditto.tests.api_server.conftest import make_api_server_config
 
 
 def test_seed_lane_defaults_match_sn508_proposal() -> None:
@@ -33,7 +38,9 @@ def test_seed_lane_defaults_match_sn508_proposal() -> None:
     assert lane.token_budget == DEFAULT_SEED_TOKEN_BUDGET == 20_000_000
     assert lane.request_budget == DEFAULT_SEED_REQUEST_BUDGET == 4_096
     assert lane.per_ticket_concurrency == DEFAULT_SEED_PER_TICKET_CONCURRENCY == 16
-    assert lane.prompt_microusd_per_mtok == DEFAULT_SEED_PROMPT_MICROUSD_PER_MTOK == 52_500
+    assert (
+        lane.prompt_microusd_per_mtok == DEFAULT_SEED_PROMPT_MICROUSD_PER_MTOK == 52_500
+    )
     assert (
         lane.completion_microusd_per_mtok
         == DEFAULT_SEED_COMPLETION_MICROUSD_PER_MTOK
@@ -65,21 +72,33 @@ def test_seed_stamps_and_grant_gating() -> None:
     assert on_stamps["seed_model"] == "z-ai/glm-5.3-flash"
     assert on_stamps["seed_cost_ceiling_microusd"] == 500_000
 
-    cfg = SimpleNamespace(**on_stamps)
+    cfg = replace(
+        make_api_server_config().inference_proxy,
+        seed_model=cast(str | None, on_stamps["seed_model"]),
+        seed_prompt_microusd_per_mtok=cast(
+            int, on_stamps["seed_prompt_microusd_per_mtok"]
+        ),
+        seed_completion_microusd_per_mtok=cast(
+            int, on_stamps["seed_completion_microusd_per_mtok"]
+        ),
+        seed_cost_ceiling_microusd=cast(int, on_stamps["seed_cost_ceiling_microusd"]),
+        seed_request_budget=cast(int, on_stamps["seed_request_budget"]),
+        seed_token_budget=cast(int, on_stamps["seed_token_budget"]),
+    )
     assert (
         _seed_grant_stamps(
-            SimpleNamespace(bench_version=17), cfg, is_model_override=False
+            ValidatorTicket(bench_version=17), cfg, is_model_override=False
         )
         == {}
     )
     assert (
         _seed_grant_stamps(
-            SimpleNamespace(bench_version=18), cfg, is_model_override=True
+            ValidatorTicket(bench_version=18), cfg, is_model_override=True
         )
         == {}
     )
     stamped = _seed_grant_stamps(
-        SimpleNamespace(bench_version=18), cfg, is_model_override=False
+        ValidatorTicket(bench_version=18), cfg, is_model_override=False
     )
     assert stamped["seed_model"] == "z-ai/glm-5.3-flash"
     assert stamped["seed_cost_ceiling_microusd"] == 500_000
@@ -88,7 +107,7 @@ def test_seed_stamps_and_grant_gating() -> None:
 
 
 def test_seed_chat_ledger_cost_exact_half_to_even() -> None:
-    grant = SimpleNamespace(
+    grant = InferenceGrant(
         seed_prompt_microusd_per_mtok=52_500,
         seed_completion_microusd_per_mtok=81_500,
     )
@@ -104,10 +123,10 @@ def test_seed_chat_ledger_cost_exact_half_to_even() -> None:
 
 def test_exchange_response_omits_seed_fields_when_none() -> None:
     resp = InferenceExchangeResponse(
-        grant_id="11111111-1111-1111-1111-111111111111",
+        grant_id=UUID("11111111-1111-1111-1111-111111111111"),
         bearer="x" * 40,
         proxy_url="https://platform.example/api/v1/inference/chat/completions",
-        expires_at="2026-12-01T00:00:00Z",
+        expires_at=datetime(2026, 12, 1, tzinfo=UTC),
         generation=1,
     )
     dumped = resp.model_dump(mode="json")
