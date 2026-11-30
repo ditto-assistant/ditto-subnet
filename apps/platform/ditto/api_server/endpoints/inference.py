@@ -55,7 +55,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, cast
 from uuid import UUID
 
 import httpx
@@ -67,6 +67,7 @@ from ditto.api_models.inference import (
     InferenceExchangeRequest,
     InferenceExchangeResponse,
 )
+from ditto.api_models.inference_concurrency_settings import CostCeilingMode
 from ditto.api_server.endpoints.validator import (
     ChainDep,
     SessionDep,
@@ -92,7 +93,9 @@ from ditto.db.queries.inference import (
     InferenceDecline,
     activate_inference_grant,
     begin_inference_request,
+    cost_ceiling_active,
     finish_inference_request,
+    ledger_cost_headers,
 )
 from ditto.db.queries.inference_admission import (
     record_inference_admission_rejection,
@@ -194,10 +197,19 @@ class InferenceDeclinedError(Exception):
     importing it back into an endpoint would close an import cycle.
     """
 
-    def __init__(self, decline: InferenceDecline, *, lane: str) -> None:
+    def __init__(
+        self,
+        decline: InferenceDecline,
+        *,
+        lane: str,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(f"{lane} inference declined: {decline}")
         self.decline = decline
         self.lane = lane
+        # Authenticated terminal declines on a grant with a live cost ceiling
+        # carry ``X-Ditto-Ledger-Cost-Microusd`` (#3271); empty otherwise.
+        self.headers = headers or {}
 
 
 @dataclass(frozen=True)
@@ -1840,6 +1852,14 @@ async def exchange_inference_grant(
         grant.embedding_token_budget
     )
     response.headers["X-Ditto-Max-Output-Tokens"] = str(config.max_output_tokens)
+    # The run's cost ceiling (#3271), only when one is stamped and live, so an
+    # off-mode exchange is byte-identical to today's.
+    ceiling_live = cost_ceiling_active(grant)
+    if ceiling_live:
+        response.headers["X-Ditto-Cost-Ceiling-Microusd"] = str(
+            grant.cost_ceiling_microusd
+        )
+        response.headers["X-Ditto-Cost-Ceiling-Mode"] = grant.cost_ceiling_mode
     return InferenceExchangeResponse(
         grant_id=grant.grant_id,
         bearer=bearer,
@@ -1861,7 +1881,24 @@ async def exchange_inference_grant(
         decision_token_budget=(
             grant.decision_token_budget if grant.decision_model else None
         ),
+        cost_ceiling_microusd=grant.cost_ceiling_microusd if ceiling_live else None,
+        cost_ceiling_mode=(
+            cast("CostCeilingMode", grant.cost_ceiling_mode) if ceiling_live else None
+        ),
     )
+
+
+def _decline_headers(decline: InferenceDecline, grant: Any) -> dict[str, str]:
+    """Ledger evidence for an authenticated decline (#3271).
+
+    ``UNATTRIBUTED`` is the pre-authentication refusal and must reveal nothing
+    about the grant. Every other decline was reached by a caller holding the
+    bearer, and ``grant`` is the identity-mapped row the admission lock
+    refreshed, so its ledger total is the current settled figure.
+    """
+    if decline is InferenceDecline.UNATTRIBUTED:
+        return {}
+    return ledger_cost_headers(grant)
 
 
 async def _remember_admission_rejection(
@@ -1895,6 +1932,21 @@ async def _remember_admission_rejection(
             )
     except Exception:
         logger.exception("inference admission rejection was not recorded")
+
+
+def _with_ledger_headers(
+    failure: HTTPException, ledger_headers: dict[str, str]
+) -> HTTPException:
+    """Merge the settled ledger evidence into a provider-failure response.
+
+    The relay stamps ``X-Ditto-Ledger-Cost-Microusd`` before it writes a
+    provider failure, so the broker's cost-ceiling evidence (#3271) arrives on
+    every proxied response; this keeps the Python mirror identical. Existing
+    headers such as ``Retry-After`` are kept.
+    """
+    if ledger_headers:
+        failure.headers = {**(failure.headers or {}), **ledger_headers}
+    return failure
 
 
 @router.post("/chat/completions")
@@ -2074,7 +2126,9 @@ async def proxy_chat_completions(
         # here was a spent token budget, which reached the broker as 4100 and
         # was retried until the run died with hours left on the lease.
         if isinstance(reserved, InferenceDecline):
-            raise InferenceDeclinedError(reserved, lane="inference")
+            raise InferenceDeclinedError(
+                reserved, lane="inference", headers=_decline_headers(reserved, grant)
+            )
         from sqlalchemy import select
 
         from ditto.db.models import ValidatorTicket
@@ -2116,6 +2170,8 @@ async def proxy_chat_completions(
     openrouter_attempts = 0
     fallback_phase = 0
     terminal_error_code: str | None = None
+    # Raised only after settlement, so it carries the ledger evidence too.
+    provider_failure: HTTPException | None = None
     try:
         recovered = await _complete_chat_with_recovery(
             request.app.state.inference_client,
@@ -2146,18 +2202,20 @@ async def proxy_chat_completions(
         if terminal_error_code == _PROVIDER_CONTEXT_LENGTH_EXCEEDED_CODE:
             # Brokers charge a 413 from this route to the harness
             # (inference_request_rejected:request_too_large), as on the relay.
-            raise HTTPException(
+            provider_failure = HTTPException(
                 status_code=413,
                 detail="request exceeds the model's maximum context length",
-            ) from error
-        detail = (
-            "inference provider timed out"
-            if timed_out
-            else "inference provider unavailable"
-        )
-        raise HTTPException(
-            status_code=504 if timed_out else 502, detail=detail
-        ) from error
+            )
+        else:
+            detail = (
+                "inference provider timed out"
+                if timed_out
+                else "inference provider unavailable"
+            )
+            provider_failure = HTTPException(
+                status_code=504 if timed_out else 502, detail=detail
+            )
+        provider_failure.__cause__ = error
     finally:
         finished_at = datetime.now(UTC)
         async with session_maker() as session, session.begin():
@@ -2183,6 +2241,7 @@ async def proxy_chat_completions(
             from ditto.db.models import InferenceGrant
 
             observed_grant = await session.get(InferenceGrant, x_ditto_grant)
+            ledger_headers = ledger_cost_headers(observed_grant)
             if observed_grant is not None and route_observable:
                 await record_route_observation(
                     session,
@@ -2194,13 +2253,19 @@ async def proxy_chat_completions(
                     timed_out=timed_out,
                     now=finished_at,
                 )
+    if provider_failure is not None:
+        raise _with_ledger_headers(provider_failure, ledger_headers)
     if not deliverable or raw is None:
-        raise HTTPException(status_code=409, detail="inference grant is no longer live")
+        raise HTTPException(
+            status_code=409,
+            detail="inference grant is no longer live",
+            headers=ledger_headers or None,
+        )
     return Response(
         content=raw,
         status_code=200,
         media_type="application/json",
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store", **ledger_headers},
     )
 
 
@@ -2349,7 +2414,9 @@ async def proxy_embeddings(
         # a fleet that has not learned about backpressure still backs off and
         # survives. Every other refusal now carries its own code as well.
         if isinstance(reserved, InferenceDecline):
-            raise InferenceDeclinedError(reserved, lane="embedding")
+            raise InferenceDeclinedError(
+                reserved, lane="embedding", headers=_decline_headers(reserved, grant)
+            )
 
     status = "failed"
     prompt_tokens = 0
@@ -2357,6 +2424,8 @@ async def proxy_embeddings(
     timed_out = False
     upstream_attempts = 0
     terminal_error_code: str | None = None
+    # Raised only after settlement, so it carries the ledger evidence too.
+    provider_failure: HTTPException | None = None
     started = time.monotonic()
     try:
         provider_result = await _post_embedding_provider(
@@ -2415,9 +2484,13 @@ async def proxy_embeddings(
             if timed_out
             else "embedding provider unavailable"
         )
-        raise HTTPException(
+        provider_failure = HTTPException(
             status_code=504 if timed_out else 502, detail=detail
-        ) from error
+        )
+        provider_failure.__cause__ = error
+    except HTTPException as error:
+        # The oversize, provider-status and invalid-response failures above.
+        provider_failure = error
     finally:
         finished_at = datetime.now(UTC)
         async with session_maker() as session, session.begin():
@@ -2429,9 +2502,12 @@ async def proxy_embeddings(
                 status=status,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=0,
-                # Catalog price is $0.004 / 1M input tokens. Provider-reported
+                # The grant-stamped catalog price ($0.004 / 1M input tokens
+                # unless an operator stamped otherwise). Provider-reported
                 # direct cost is intentionally not trusted.
-                cost_microusd=round(prompt_tokens * 0.004),
+                cost_microusd=round(
+                    prompt_tokens * reserved[0].embedding_price_microusd_per_token
+                ),
                 usage_available=status == "completed",
                 now=finished_at,
                 upstream_provider=config.embedding_provider,
@@ -2440,13 +2516,22 @@ async def proxy_embeddings(
                 upstream_attempts=upstream_attempts,
                 terminal_error_code=terminal_error_code,
             )
+            ledger_headers = ledger_cost_headers(
+                await session.get(InferenceGrant, x_ditto_grant)
+            )
+    if provider_failure is not None:
+        raise _with_ledger_headers(provider_failure, ledger_headers)
     if not deliverable or raw is None:
-        raise HTTPException(status_code=409, detail="embedding grant is no longer live")
+        raise HTTPException(
+            status_code=409,
+            detail="embedding grant is no longer live",
+            headers=ledger_headers or None,
+        )
     return Response(
         content=raw,
         status_code=200,
         media_type="application/json",
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store", **ledger_headers},
     )
 
 
