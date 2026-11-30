@@ -17,4 +17,13 @@ func TestDeadlinesMatchPublishedEnvelope(t *testing.T) {
 	if got, want := v7SeedTimeout, time.Duration(timing.SeedCallSeconds)*time.Second; got != want {
 		t.Errorf("/seed deadline %s, envelope publishes %s", got, want)
 	}
+	if timing.SeedCallSeconds != 1800 {
+		t.Errorf("envelope seed_call_seconds = %d, want 1800", timing.SeedCallSeconds)
+	}
+	if timing.SeedCumulativeSeconds != 2700 {
+		t.Errorf("envelope seed_cumulative_seconds = %d, want 2700", timing.SeedCumulativeSeconds)
+	}
+	if timing.GeneratorRoundSeedCumulativeSeconds != 1800 {
+		t.Errorf("envelope generator_round_seed_cumulative_seconds = %d, want 1800", timing.GeneratorRoundSeedCumulativeSeconds)
+	}
 }

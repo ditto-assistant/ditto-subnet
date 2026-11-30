@@ -219,11 +219,19 @@ func TestSeedChatLaneProceedsWhenQAGrantIsExhausted(t *testing.T) {
 	}
 }
 
-func TestSeedChatLaneShipsDisabledByDefaultAndKillSwitchReturns404(t *testing.T) {
+func TestSeedChatLaneKillSwitchReturns404(t *testing.T) {
 	var calls atomic.Int32
 	upstream := seedChatUpstream(t, 100, 50, 0.000010, &calls, nil)
-	// Shipped default (no revision) keeps the lane dark until Part 2 lands.
 	f := seedFixture(t, upstream.URL, 500_000, 18, false)
+	testutil.SeedSQL(t, f.pool,
+		`INSERT INTO inference_concurrency_settings_revisions
+		    (parent_revision, scope, settings, checksum, reason, actor)
+		 VALUES (0, '*', '{"seed_lane":{"enabled":false,"model":"z-ai/glm-5.3-flash"}}'::jsonb,
+		         $1, 'disable seed lane via kill switch', 'test-operator')`,
+		strings.Repeat("ef", 32))
+	if err := f.deps.Settings.Refresh(t.Context()); err != nil {
+		t.Fatalf("refresh settings: %v", err)
+	}
 	w := postSeedChat(f, uuid.New())
 	expectEnvelope(t, w, http.StatusNotFound, relayhttp.CodeHTTPException, "Not Found")
 	if calls.Load() != 0 {
@@ -236,7 +244,7 @@ func TestSeedLaneSettingsDefaultsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("empty settings: %v", err)
 	}
-	if s.Seed.Enabled || s.Seed.PerTicketConcurrency != 16 || s.Seed.PerValidatorConcurrency != 64 || s.Seed.GlobalConcurrency != 256 {
+	if !s.Seed.Enabled || s.Seed.PerTicketConcurrency != 16 || s.Seed.PerValidatorConcurrency != 64 || s.Seed.GlobalConcurrency != 256 {
 		t.Fatalf("unexpected default seed lane settings: %+v", s.Seed)
 	}
 	if _, err := parseConcurrencySettings([]byte(`{"seed_lane":{"enabled":true,"per_ticket_concurrency":100,"per_validator_concurrency":64,"global_concurrency":256}}`)); err == nil {

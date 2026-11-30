@@ -471,6 +471,15 @@ type SeedRequest struct {
 	Pairs    []MemoryPair  `json:"pairs,omitempty"`
 	Subjects []Subject     `json:"subjects,omitempty"`
 	Links    []SubjectLink `json:"links,omitempty"`
+	// SeedInferenceBaseURL (bench_version 18+, SN-508) is a validator-minted,
+	// wave-scoped OpenAI-compatible inference base URL backed by the dedicated
+	// seeding model (z-ai/glm-5.3-flash) with its own $0.50/run dollar cap,
+	// strictly exempt from live QA priced-cost-v2 and run-budget-v1. It is
+	// valid only while this POST /seed call is in flight and is revoked
+	// immediately upon 2xx acknowledgement (or error); requests during /run
+	// receive 403 Forbidden. Additive-optional: harnesses that omit or ignore
+	// it keep their existing seeding behavior.
+	SeedInferenceBaseURL string `json:"seed_inference_base_url,omitempty"`
 }
 
 // SeedResponse is what <harness>/seed returns: counts actually loaded.

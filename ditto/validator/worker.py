@@ -5278,6 +5278,10 @@ class ValidatorWorker:
                 max_output_tokens=exchange.max_output_tokens,
                 cost_ceiling_microusd=exchange.cost_ceiling_microusd,
                 cost_ceiling_mode=exchange.cost_ceiling_mode,
+                seed_model=exchange.seed_model,
+                seed_cost_ceiling_microusd=exchange.seed_cost_ceiling_microusd,
+                seed_request_budget=exchange.seed_request_budget,
+                seed_token_budget=exchange.seed_token_budget,
             )
         except BaseException:
             await self._dittobench.cancel_inference_session(broker.session_id)

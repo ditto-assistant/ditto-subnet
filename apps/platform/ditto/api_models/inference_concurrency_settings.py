@@ -391,7 +391,7 @@ class SeedLaneSettings(BaseModel):
 
     model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
 
-    enabled: bool = False
+    enabled: bool = True
     model: Annotated[str, Field(pattern=DECISION_MODEL_PATTERN)] | None = (
         DEFAULT_SEED_MODEL
     )

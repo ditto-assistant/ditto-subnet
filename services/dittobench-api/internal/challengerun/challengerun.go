@@ -84,6 +84,15 @@ type Options struct {
 	// wave is then not seeded (it would only spend embeddings), and its cases
 	// still dispatch so they come back BudgetExhausted.
 	Exhausted func() bool
+	// SeedBudget, when set, enforces a cumulative /seed wall-clock budget
+	// across all waves of this execution (SN-508: 45m canonical, 30m generator
+	// rounds).
+	SeedBudget *runner.SeedBudget
+	// BeginSeedWave, when set, opens a wave-scoped POST /seed inference
+	// capability (SN-508) immediately before each /seed wave and returns its
+	// base URL plus a revoke function called immediately on return (2xx or
+	// error). Only Execute admits this; ExecuteOracle refuses it.
+	BeginSeedWave func() (seedBaseURL string, revoke func())
 	// OracleSingleDateDirective appends a brief single-date output directive to
 	// single-claim AnswerDate prompts during ExecuteOracle runs (SN-508).
 	// Frontier oracle models such as z-ai/glm-5.3-flash accurately identify the
@@ -145,6 +154,9 @@ func ExecuteOracle(ctx context.Context, harnessURL string, source challenge.Pack
 	if opts.Include != nil {
 		return nil, errors.New("oracle execution selects cases by caseIDs, not Include")
 	}
+	if opts.BeginSeedWave != nil {
+		return nil, errors.New("seed inference lane is not valid in ExecuteOracle")
+	}
 	oracle, _, err := challenge.OraclePack(source, caseIDs)
 	if err != nil {
 		return nil, fmt.Errorf("oracle pack: %w", err)
@@ -181,7 +193,14 @@ func execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Opti
 			if opts.Exhausted != nil && opts.Exhausted() {
 				return nil
 			}
-			_, err := runner.SeedForVersion(ctx, harnessURL, wave, opts.BenchVersion)
+			var revokeSeed func()
+			if opts.BeginSeedWave != nil {
+				wave.SeedInferenceBaseURL, revokeSeed = opts.BeginSeedWave()
+			}
+			if revokeSeed != nil {
+				defer revokeSeed()
+			}
+			_, err := runner.SeedForVersionWithBudget(ctx, harnessURL, wave, opts.BenchVersion, opts.SeedBudget)
 			return err
 		},
 		func(ctx context.Context, _ int, bucket []int) error {

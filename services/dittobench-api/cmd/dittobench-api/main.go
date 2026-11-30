@@ -2135,6 +2135,24 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 		log.Printf("run %s: tool_endpoint not advertised (remote harness unreachable); observable tool cases scored capped (practice)", runID)
 	}
 
+	// Cumulative /seed wall-clock budget for this canonical run (SN-508: 45m
+	// across all waves including tool prereq, secondary isolation, staged
+	// memory waves, and dueling slice columns). Each wave also has a 30m cap.
+	var seedBudget *runner.SeedBudget
+	if req.BenchVersion >= protocol.BenchVersionV18 {
+		seedBudget = runner.NewSeedBudget(time.Duration(sandbox.PublishedEnvelope.Timing.SeedCumulativeSeconds) * time.Second)
+	}
+	beginSeedWave := func() (string, func()) {
+		return s.broker.beginSeedWave(inferenceSessionID)
+	}
+	seedWave := func(ctx context.Context, wave protocol.SeedRequest) error {
+		seedURL, revoke := beginSeedWave()
+		defer revoke()
+		wave.SeedInferenceBaseURL = seedURL
+		_, err := runner.SeedForVersionWithBudget(ctx, harnessURL, wave, req.BenchVersion, seedBudget)
+		return err
+	}
+
 	// V8 tool routing is intentionally derived from fresh, seed-bound state.
 	// Load only the validator-internal prerequisite facts before tool execution;
 	// they are absent from v7 artifacts, so the frozen v7 ordering and bytes are
@@ -2150,7 +2168,7 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 				prerequisites.UserID = harnessProjection.WireUserID(gen.PrimaryUser)
 			}
 			s.store.SetStage(runID, store.StatusSeeding, 0, total)
-			if _, err := runner.SeedForVersion(ctx, harnessURL, prerequisites, req.BenchVersion); err != nil {
+			if err := seedWave(ctx, prerequisites); err != nil {
 				s.failV7Seeding(runID, "seeding v8 tool routing state failed: ", err)
 				return
 			}
@@ -2356,7 +2374,7 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 	// user isolation cases can run in any wave.
 	if len(iso.SecondaryWave.Pairs) > 0 {
 		s.store.SetStage(runID, store.StatusSeeding, len(perCase), total)
-		if _, err := runner.SeedForVersion(ctx, harnessURL, iso.SecondaryWave, req.BenchVersion); err != nil {
+		if err := seedWave(ctx, iso.SecondaryWave); err != nil {
 			if req.BenchVersion >= protocol.BenchVersionV7 {
 				s.failV7Seeding(runID, "seeding secondary isolation graph failed: ", err)
 			} else {
@@ -2381,8 +2399,7 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 			return nil
 		}
 		s.store.SetStage(runID, store.StatusSeeding, len(perCase), total)
-		_, err := runner.SeedForVersion(ctx, harnessURL, wave, req.BenchVersion)
-		return err
+		return seedWave(ctx, wave)
 	}, func(ctx context.Context, w int, bucket []int) error {
 		wave := memSuite.Waves[w]
 		s.store.SetStage(runID, store.StatusRunning, len(perCase), total)
@@ -2558,8 +2575,10 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 			harnessURL: harnessURL, benchVersion: req.BenchVersion, seed: seed,
 			tools: tools, toolSrv: toolSrv, toolEndpoint: toolEndpoint,
 			gateway: harnessInferenceGateway, concurrency: effectiveCaseConcurrency,
-			progress: func(done int) { s.store.SetStage(runID, store.StatusRunning, datagenCases+done, total) },
-			budget:   budget,
+			progress:      func(done int) { s.store.SetStage(runID, store.StatusRunning, datagenCases+done, total) },
+			budget:        budget,
+			seedBudget:    seedBudget,
+			beginSeedWave: beginSeedWave,
 		})
 		if sliceErr != nil {
 			switch {

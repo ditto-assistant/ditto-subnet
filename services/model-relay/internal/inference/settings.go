@@ -187,7 +187,7 @@ type seedLaneSettings struct {
 
 func defaultSeedLaneSettings() seedLaneSettings {
 	return seedLaneSettings{
-		Enabled:                 false,
+		Enabled:                 true,
 		PerTicketConcurrency:    defaultSeedPerTicketConcurrency,
 		PerValidatorConcurrency: defaultSeedPerValidatorConcurrency,
 		GlobalConcurrency:       defaultSeedGlobalConcurrency,

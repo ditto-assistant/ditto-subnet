@@ -346,6 +346,13 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 	s.store.SetStage(runID, store.StatusRunning, 0, total)
 	started := time.Now()
 	perCase := make([]protocol.CaseScore, 0, total)
+	// SN-508: panel runs on bench_version >= 18 get a 30m cumulative seeding
+	// cap across columns and wave-scoped seed inference; frontier oracle runs
+	// never receive the seed lane.
+	var roundSeedBudget *runner.SeedBudget
+	if !oracle && req.BenchVersion >= protocol.BenchVersionV18 {
+		roundSeedBudget = runner.NewSeedBudget(time.Duration(sandbox.PublishedEnvelope.Timing.GeneratorRoundSeedCumulativeSeconds) * time.Second)
+	}
 	for _, col := range columns {
 		opts := challengerun.Options{
 			Concurrency: concurrency,
@@ -372,6 +379,10 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 			}
 			outcomes, execErr = challengerun.ExecuteOracle(ctx, handle.BaseURL, col.Pack, ids, oracleOpts)
 		} else {
+			opts.SeedBudget = roundSeedBudget
+			opts.BeginSeedWave = func() (string, func()) {
+				return s.broker.beginSeedWave(sessionID)
+			}
 			outcomes, execErr = challengerun.Execute(ctx, handle.BaseURL, col.Pack, opts)
 		}
 		if execErr != nil {

@@ -32,8 +32,7 @@ from ditto.tests.api_server.conftest import make_api_server_config
 def test_seed_lane_defaults_match_sn508_proposal() -> None:
     settings = InferenceConcurrencySettings()
     lane = settings.seed_lane
-    # Ships dark in Part 1 until Part 2's broker wave capability lands.
-    assert lane.enabled is False
+    assert lane.enabled is True
     assert lane.model == DEFAULT_SEED_MODEL == "z-ai/glm-5.3-flash"
     assert lane.cost_ceiling_microusd == DEFAULT_SEED_COST_CEILING_MICROUSD == 500_000
     assert lane.token_budget == DEFAULT_SEED_TOKEN_BUDGET == 20_000_000
