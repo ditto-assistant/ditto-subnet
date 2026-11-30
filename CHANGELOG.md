@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.515.0 (2026-11-30)
+
+### Features
+
+- **oracle,scorer**: Add lean memory-only frontier oracle harness and opt-in no-tool oracle path
+  ([#3651](https://github.com/ditto-assistant/ditto-subnet/pull/3651),
+  [`a081599`](https://github.com/ditto-assistant/ditto-subnet/commit/a081599842bf673e71b7ce1626908c305ca68c4d))
+
+
 ## v0.514.0 (2026-11-30)
 
 ### Features
