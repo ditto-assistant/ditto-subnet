@@ -1698,6 +1698,59 @@ async def test_submit_score_4xx_stays_a_scoring_error() -> None:
     assert type(caught.value) is PlatformError
 
 
+@pytest.mark.parametrize(
+    "body",
+    [b"not json", b'{"unexpected": true}'],
+    ids=["unparseable", "invalid"],
+)
+async def test_submit_score_unreadable_200_is_infrastructure(body: bytes) -> None:
+    """A 200 may carry a committed score, so its bad body is never a refusal."""
+    keypair = bittensor.Keypair.create_from_uri("//Alice")
+    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    config = SimpleNamespace(
+        platform_api_url="https://platform.test",
+        validator_hotkey=keypair.ss58_address,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        with pytest.raises(
+            PlatformInfrastructureError, match="returned an invalid response"
+        ):
+            await PlatformClient(cast(Any, config), http, keypair).submit_score(
+                agent_id,
+                signature="ab" * 64,
+                report=_score_report(),
+            )
+
+
+async def test_submit_score_invalid_request_is_a_scoring_error() -> None:
+    """A request that fails local validation is never sent or re-leased."""
+    keypair = bittensor.Keypair.create_from_uri("//Alice")
+    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={})
+
+    config = SimpleNamespace(
+        platform_api_url="https://platform.test",
+        validator_hotkey=keypair.ss58_address,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        with pytest.raises(PlatformError, match="did not validate") as caught:
+            await PlatformClient(cast(Any, config), http, keypair).submit_score(
+                agent_id,
+                signature="not-a-signature",
+                report=_score_report(),
+            )
+    assert type(caught.value) is PlatformError
+    assert sent == []
+
+
 async def test_submit_transcript_puts_raw_bytes_with_signed_proof() -> None:
     keypair = bittensor.Keypair.create_from_uri("//Alice")
     agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
