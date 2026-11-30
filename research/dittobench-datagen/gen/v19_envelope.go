@@ -26,11 +26,14 @@ import (
 // and ask no breakers.
 
 // V19FullEnvelope is the published 125-case v19 full-profile memory table.
+// Sixteen breaker slots (two per family across the five shortcut-breaker
+// families and the three multi-hop retrieval/reasoning-breaker families) draw
+// from Story (35 -> 20, four arcs of five) and OrdinaryWorld (19 -> 18).
 var V19FullEnvelope = V13MemoryEnvelope{
-	Story: 25, OrdinaryWorld: 19, BusinessPrograms: 16, PersonalPrograms: 8, Abstention: 12,
+	Story: 20, OrdinaryWorld: 18, BusinessPrograms: 16, PersonalPrograms: 8, Abstention: 12,
 	RecordQuantity: 4, Divergence: 4, PointInTime: 8, Integrity: 14, Isolation: 5,
-	StoryArcs: 5, StoryPerArc: 5, EnterprisePrograms: 4, DropSaturatedStoryOracles: true,
-	Breakers: 10,
+	StoryArcs: 4, StoryPerArc: 5, EnterprisePrograms: 4, DropSaturatedStoryOracles: true,
+	Breakers: 16,
 }
 
 // v19EnvelopeFor maps a v19 Profile.Mem key to its slot table.
@@ -69,4 +72,7 @@ var v19BreakerMix = map[string]mixFamily{
 	universe.V19BreakerCompanyHolder:   {V19SlotBreakers, MixDomainBusiness, "custody", "holder", false, false},
 	universe.V19BreakerNearTwin:        {V19SlotBreakers, MixDomainPersonal, "people", "name-select", false, false},
 	universe.V19BreakerConditionalNext: {V19SlotBreakers, MixDomainBusiness, "next-steps", "next-action-condition", false, false},
+	universe.V19BreakerSwappedKey:      {V19SlotBreakers, MixDomainBusiness, "register-indirection", "swapped-key", false, false},
+	universe.V19BreakerComputedKey:     {V19SlotBreakers, MixDomainBusiness, "indexed-register", "computed-key", true, false},
+	universe.V19BreakerConstraintElim:  {V19SlotBreakers, MixDomainPersonal, "shortlist", "constraint-elimination", false, false},
 }
