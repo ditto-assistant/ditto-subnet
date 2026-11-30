@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.511.0 (2026-11-30)
+
+### Features
+
+- **platform,backroom**: Audited whole-archive downloads for agent and generator source
+  ([#3649](https://github.com/ditto-assistant/ditto-subnet/pull/3649),
+  [`e2222cd`](https://github.com/ditto-assistant/ditto-subnet/commit/e2222cddd1a36c94acd6bf62def560e4aab26069))
+
+
 ## v0.510.0 (2026-11-30)
 
 ### Features
