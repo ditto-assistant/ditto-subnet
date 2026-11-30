@@ -809,9 +809,6 @@ func OracleConfigFromEnv() OracleConfig {
 		"OPENROUTER_BASE_URL",
 		"CHUTES_BASE_URL",
 	)
-	if baseURL == "" && !isSandboxProvider(os.Getenv("DITTOBENCH_PROVIDER")) {
-		baseURL = "https://openrouter.ai/api/v1"
-	}
 	apiKey := firstEnv(
 		"OPENAI_API_KEY",
 		"OPENROUTER_API_KEY",
@@ -1151,6 +1148,9 @@ func (o *Oracle) callChatWithRetry(
 			req.Header.Set("X-Ditto-Case-Id", caseID)
 		}
 
+		if ctx.Err() != nil {
+			return chatCompletionResponse{}, dispatched, ctx.Err()
+		}
 		dispatched = true
 		resp, err := o.cfg.HTTPClient.Do(req)
 		if err != nil {

@@ -19,6 +19,25 @@ import (
 	"unicode/utf8"
 )
 
+const testAuthToken = "test-oracle-auth-token-0123456789abcdef"
+
+func postAuthed(t *testing.T, url, token string, body []byte) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
 func TestHealthAdvertisesCapabilities(t *testing.T) {
 	srv := httptest.NewServer(newHandler(NewOracle(OracleConfig{})))
 	defer srv.Close()
@@ -111,9 +130,10 @@ func TestRunStripsFullV18ToolCatalogAndSendsOnlyAllowlistedFields(t *testing.T) 
 	// Configured gateway shares the same origin and base path prefix as the
 	// validator's case-scoped inference_base_url.
 	oracle := NewOracle(OracleConfig{
-		BaseURL: mockLLM.URL + "/v1/inference",
-		APIKey:  "cap-token-xyz",
-		Model:   "z-ai/glm-5.3-flash",
+		BaseURL:   mockLLM.URL + "/v1/inference",
+		APIKey:    "cap-token-xyz",
+		Model:     "z-ai/glm-5.3-flash",
+		AuthToken: testAuthToken,
 	})
 	harness := httptest.NewServer(newHandler(oracle))
 	defer harness.Close()
@@ -122,10 +142,7 @@ func TestRunStripsFullV18ToolCatalogAndSendsOnlyAllowlistedFields(t *testing.T) 
 	// ordering, idempotent upsert, and strict multi-user isolation.
 	seedUser := func(req SeedRequest) {
 		b, _ := json.Marshal(req)
-		resp, err := http.Post(harness.URL+"/seed", "application/json", bytes.NewReader(b))
-		if err != nil {
-			t.Fatal(err)
-		}
+		resp := postAuthed(t, harness.URL+"/seed", testAuthToken, b)
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("seed status=%d", resp.StatusCode)
@@ -196,10 +213,7 @@ func TestRunStripsFullV18ToolCatalogAndSendsOnlyAllowlistedFields(t *testing.T) 
 		t.Fatalf("expected realistic v18-sized /run payload, got %d bytes", len(runBytes))
 	}
 
-	resp, err := http.Post(harness.URL+"/run", "application/json", bytes.NewReader(runBytes))
-	if err != nil {
-		t.Fatal(err)
-	}
+	resp := postAuthed(t, harness.URL+"/run", testAuthToken, runBytes)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("run status=%d", resp.StatusCode)
@@ -295,9 +309,10 @@ func TestUntrustedInferenceBaseURLRejectedWithoutLeakingCredentials(t *testing.T
 	defer trusted.Close()
 
 	oracle := NewOracle(OracleConfig{
-		BaseURL: trusted.URL + "/v1/inference",
-		APIKey:  "super-secret-provider-key",
-		Model:   "z-ai/glm-5.3-flash",
+		BaseURL:   trusted.URL + "/v1/inference",
+		APIKey:    "super-secret-provider-key",
+		Model:     "z-ai/glm-5.3-flash",
+		AuthToken: testAuthToken,
 	})
 	harness := httptest.NewServer(newHandler(oracle))
 	defer harness.Close()
@@ -320,10 +335,7 @@ func TestUntrustedInferenceBaseURLRejectedWithoutLeakingCredentials(t *testing.T
 			"user_input":         "hi",
 			"inference_base_url": bad,
 		})
-		resp, err := http.Post(harness.URL+"/run", "application/json", bytes.NewReader(body))
-		if err != nil {
-			t.Fatalf("post bad url %q: %v", bad, err)
-		}
+		resp := postAuthed(t, harness.URL+"/run", testAuthToken, body)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("bad url %q: status=%d, want 400", bad, resp.StatusCode)
@@ -349,10 +361,7 @@ func TestUntrustedInferenceBaseURLRejectedWithoutLeakingCredentials(t *testing.T
 		"user_input":         "hi",
 		"inference_base_url": trusted.URL + "/v1/inference/run/c-good",
 	})
-	resp, err := http.Post(harness.URL+"/run", "application/json", bytes.NewReader(goodBody))
-	if err != nil {
-		t.Fatal(err)
-	}
+	resp := postAuthed(t, harness.URL+"/run", testAuthToken, goodBody)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("valid case-scoped url: status=%d, want 200", resp.StatusCode)
@@ -391,6 +400,24 @@ func TestAuthAndRunAdmissionLimits(t *testing.T) {
 	})
 	harness := httptest.NewServer(newHandler(oracle))
 	defer harness.Close()
+
+	// Even if an Oracle is constructed without AuthToken, the HTTP handler
+	// fails closed on /seed and /run and never dispatches upstream inference.
+	unconfigured := httptest.NewServer(newHandler(NewOracle(OracleConfig{
+		BaseURL: mockLLM.URL,
+		APIKey:  "k",
+	})))
+	defer unconfigured.Close()
+	for _, path := range []string{"/seed", "/run"} {
+		resp := postAuthed(t, unconfigured.URL+path, "", []byte(`{"bench_version":9,"user_input":"hi"}`))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unconfigured-token POST %s status=%d, want 401", path, resp.StatusCode)
+		}
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("fail-closed handler dispatched %d upstream calls", upstreamCalls.Load())
+	}
 
 	// Unauthenticated /seed and /run are refused with 401 and never reach LLM.
 	for _, path := range []string{"/seed", "/run"} {
@@ -474,21 +501,28 @@ func TestAuthAndRunAdmissionLimits(t *testing.T) {
 
 func TestValidateBindPosture(t *testing.T) {
 	if err := validateBindPosture("0.0.0.0", "", ""); err == nil {
-		t.Fatal("expected non-loopback bind without auth outside sandbox to fail")
+		t.Fatal("expected non-loopback bind without auth to fail")
 	}
-	if err := validateBindPosture("127.0.0.1", "", ""); err != nil {
-		t.Fatalf("loopback bind should pass: %v", err)
+	if err := validateBindPosture("127.0.0.1", "", ""); err == nil {
+		t.Fatal("expected loopback bind without auth to fail closed")
 	}
-	if err := validateBindPosture("0.0.0.0", "platform", ""); err != nil {
-		t.Fatalf("sandbox platform bind should pass: %v", err)
+	if err := validateBindPosture("0.0.0.0", "platform", ""); err == nil {
+		t.Fatal("expected sandbox bind without auth to fail closed")
 	}
-	if err := validateBindPosture("0.0.0.0", "", "secret"); err != nil {
-		t.Fatalf("authenticated non-loopback bind should pass: %v", err)
+	if err := validateBindPosture("", "platform", "secret"); err == nil {
+		t.Fatal("expected empty host to fail")
+	}
+	if err := validateBindPosture("0.0.0.0", "platform", "secret"); err != nil {
+		t.Fatalf("authenticated sandbox bind should pass: %v", err)
+	}
+	if err := validateBindPosture("127.0.0.1", "", "secret"); err != nil {
+		t.Fatalf("authenticated loopback bind should pass: %v", err)
 	}
 }
 
 func TestSeedMemoryBoundsAreAtomicAndEnforced(t *testing.T) {
 	oracle := NewOracle(OracleConfig{
+		AuthToken: testAuthToken,
 		MemoryLimits: MemoryLimits{
 			MaxUsers:        2,
 			MaxPairsPerUser: 2,
@@ -501,10 +535,7 @@ func TestSeedMemoryBoundsAreAtomicAndEnforced(t *testing.T) {
 
 	postSeed := func(req SeedRequest) int {
 		b, _ := json.Marshal(req)
-		resp, err := http.Post(harness.URL+"/seed", "application/json", bytes.NewReader(b))
-		if err != nil {
-			t.Fatal(err)
-		}
+		resp := postAuthed(t, harness.URL+"/seed", testAuthToken, b)
 		defer resp.Body.Close()
 		return resp.StatusCode
 	}
@@ -568,7 +599,8 @@ func TestAnonymousSeedIDsNeverOverwriteCallerSuppliedPairs(t *testing.T) {
 	if _, err := store.Seed(SeedRequest{
 		UserID: "u1",
 		Pairs: []MemoryPair{
-			{PairID: "_anon-6", Prompt: "caller supplied", Response: "keep me"},
+			{PairID: "_anon-3", Prompt: "caller supplied 3", Response: "keep 3"},
+			{PairID: "_anon-6", Prompt: "caller supplied 6", Response: "keep 6"},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -577,6 +609,9 @@ func TestAnonymousSeedIDsNeverOverwriteCallerSuppliedPairs(t *testing.T) {
 		UserID: "u1",
 		Pairs: []MemoryPair{
 			{Prompt: "anon three", Response: "r3"},
+			{Prompt: "anon four", Response: "r4"},
+			{Prompt: "anon five", Response: "r5"},
+			{Prompt: "anon six", Response: "r6"},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -593,22 +628,34 @@ func TestAnonymousSeedIDsNeverOverwriteCallerSuppliedPairs(t *testing.T) {
 		t.Fatal(err)
 	}
 	u2Pairs := store.PairsFor("u2")
-	if len(u2Pairs) != 2 {
-		t.Fatalf("same-batch collision dropped pair: %+v", u2Pairs)
-	}
-
-	pairs := store.PairsFor("u1")
-	if len(pairs) != 4 {
-		t.Fatalf("got %d pairs, want 4: %+v", len(pairs), pairs)
-	}
-	foundCaller := false
-	for _, p := range pairs {
-		if p.PairID == "_anon-6" && p.Prompt == "caller supplied" {
+	foundAnon, foundCaller := false, false
+	for _, p := range u2Pairs {
+		if p.Prompt == "same-batch anon" && p.Response == "a" {
+			foundAnon = true
+		}
+		if p.PairID == "_anon-1" && p.Prompt == "same-batch caller" && p.Response == "b" {
 			foundCaller = true
 		}
 	}
-	if !foundCaller {
-		t.Fatalf("caller-supplied _anon-6 pair was overwritten: %+v", pairs)
+	if len(u2Pairs) != 2 || !foundAnon || !foundCaller {
+		t.Fatalf("same-batch collision dropped or overwrote a pair: %+v", u2Pairs)
+	}
+
+	pairs := store.PairsFor("u1")
+	if len(pairs) != 8 {
+		t.Fatalf("got %d pairs, want 8: %+v", len(pairs), pairs)
+	}
+	foundCaller3, foundCaller6 := false, false
+	for _, p := range pairs {
+		if p.PairID == "_anon-3" && p.Prompt == "caller supplied 3" && p.Response == "keep 3" {
+			foundCaller3 = true
+		}
+		if p.PairID == "_anon-6" && p.Prompt == "caller supplied 6" && p.Response == "keep 6" {
+			foundCaller6 = true
+		}
+	}
+	if !foundCaller3 || !foundCaller6 {
+		t.Fatalf("caller-supplied _anon pairs were overwritten: %+v", pairs)
 	}
 }
 
@@ -706,15 +753,13 @@ func TestRunErrorHidesUpstreamDetailsFromCaller(t *testing.T) {
 	defer mockLLM.Close()
 
 	harness := httptest.NewServer(newHandler(NewOracle(OracleConfig{
-		BaseURL: mockLLM.URL,
-		APIKey:  "k",
+		BaseURL:   mockLLM.URL,
+		APIKey:    "k",
+		AuthToken: testAuthToken,
 	})))
 	defer harness.Close()
 
-	resp, err := http.Post(harness.URL+"/run", "application/json", strings.NewReader(`{"case_id":"c-err","bench_version":9,"user_input":"hi"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	resp := postAuthed(t, harness.URL+"/run", testAuthToken, []byte(`{"case_id":"c-err","bench_version":9,"user_input":"hi"}`))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("status=%d, want 500", resp.StatusCode)
@@ -751,7 +796,7 @@ func TestGracefulShutdownWaitsForInFlightRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: newHandler(NewOracle(OracleConfig{BaseURL: mockLLM.URL, APIKey: "k"}))}
+	srv := &http.Server{Handler: newHandler(NewOracle(OracleConfig{BaseURL: mockLLM.URL, APIKey: "k", AuthToken: testAuthToken}))}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	serverDone := make(chan error, 1)
@@ -762,7 +807,14 @@ func TestGracefulShutdownWaitsForInFlightRun(t *testing.T) {
 	respCh := make(chan string, 1)
 	errCh := make(chan error, 1)
 	go func() {
-		resp, err := http.Post("http://"+ln.Addr().String()+"/run", "application/json", strings.NewReader(`{"case_id":"c-drain","bench_version":9,"user_input":"hi"}`))
+		req, err := http.NewRequest(http.MethodPost, "http://"+ln.Addr().String()+"/run", strings.NewReader(`{"case_id":"c-drain","bench_version":9,"user_input":"hi"}`))
+		if err != nil {
+			errCh <- err
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+testAuthToken)
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			errCh <- err
 			return
@@ -848,15 +900,13 @@ func TestRunRetriesTransient429And503(t *testing.T) {
 
 func TestMalformedConfiguredBaseURLReturns500(t *testing.T) {
 	harness := httptest.NewServer(newHandler(NewOracle(OracleConfig{
-		BaseURL: "://not-a-valid-url",
-		APIKey:  "k",
+		BaseURL:   "://not-a-valid-url",
+		APIKey:    "k",
+		AuthToken: testAuthToken,
 	})))
 	defer harness.Close()
 
-	resp, err := http.Post(harness.URL+"/run", "application/json", strings.NewReader(`{"case_id":"c-cfg","bench_version":9,"user_input":"hi"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	resp := postAuthed(t, harness.URL+"/run", testAuthToken, []byte(`{"case_id":"c-cfg","bench_version":9,"user_input":"hi"}`))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("status=%d, want 500 for invalid server config", resp.StatusCode)
@@ -884,45 +934,69 @@ func TestPreDispatchCancelDoesNotConsumeLifetimeBudget(t *testing.T) {
 	}))
 	defer mockLLM.Close()
 
+	// Cancel ctx INSIDE Admit (via NowFunc on the second clock read: first read
+	// initializes the limiter, second read happens inside Admit) so oracle.Run
+	// itself passes Admit, sees ctx canceled before HTTP dispatch, and refunds
+	// the pre-dispatch reservation.
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	var nowCalls atomic.Int32
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
 	oracle := NewOracle(OracleConfig{
-		BaseURL: mockLLM.URL,
-		APIKey:  "k",
+		BaseURL:   mockLLM.URL,
+		APIKey:    "k",
+		AuthToken: testAuthToken,
 		RunLimits: RunLimits{
 			MaxRunsPerMinute: 10,
 			Burst:            10,
 			MaxTotalRuns:     1,
 			MaxTotalTokens:   1_000,
 		},
+		NowFunc: func() time.Time {
+			if nowCalls.Add(1) == 2 {
+				cancelRun()
+			}
+			return now
+		},
 	})
 
-	// Cancel context before dispatch: must fail with context.Canceled, send 0
-	// HTTP requests, and NOT consume the 1-run lifetime budget.
-	canceledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := oracle.Run(canceledCtx, RunRequest{CaseID: "c-canceled", BenchVersion: 9, UserInput: "hi"}); !errors.Is(err, context.Canceled) {
+	if _, err := oracle.Run(runCtx, RunRequest{CaseID: "c-cancel-after-admit", BenchVersion: 9, UserInput: "hi"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 	if upstreamHits.Load() != 0 {
-		t.Fatalf("canceled run dispatched %d upstream calls", upstreamHits.Load())
+		t.Fatalf("pre-dispatch canceled run dispatched %d upstream calls", upstreamHits.Load())
 	}
 
-	// Verify RefundPreDispatch directly when Admit succeeded before cancellation.
-	if err := oracle.limiter.Admit(50); err != nil {
-		t.Fatalf("admit: %v", err)
-	}
-	_, dispatched, err := oracle.callChatWithRetry(canceledCtx, chatCompletionsEndpoint(mockLLM.URL), "c-canceled-2", chatCompletionRequest{Model: "m"})
-	if !errors.Is(err, context.Canceled) || dispatched {
-		t.Fatalf("callChatWithRetry got dispatched=%t err=%v, want false, context.Canceled", dispatched, err)
-	}
-	oracle.limiter.RefundPreDispatch(50)
-
-	// A real live request must still be admitted within the 1-run lifetime cap.
+	// Because the reservation was refunded, a live request must still be
+	// admitted within the 1-run lifetime cap and consume it.
 	resp, err := oracle.Run(t.Context(), RunRequest{CaseID: "c-live", BenchVersion: 9, UserInput: "hi"})
 	if err != nil {
-		t.Fatalf("live run failed after pre-dispatch cancellations: %v", err)
+		t.Fatalf("live run failed after pre-dispatch cancellation: %v", err)
 	}
 	if resp.FinalText != "ok" || upstreamHits.Load() != 1 {
 		t.Fatalf("resp=%+v hits=%d", resp, upstreamHits.Load())
+	}
+
+	// Post-dispatch upstream error must NOT refund the lifetime cap.
+	failingLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "upstream failure after receipt", http.StatusBadRequest)
+	}))
+	defer failingLLM.Close()
+	postDispatchOracle := NewOracle(OracleConfig{
+		BaseURL: failingLLM.URL,
+		APIKey:  "k",
+		RunLimits: RunLimits{
+			MaxRunsPerMinute: 10,
+			Burst:            10,
+			MaxTotalRuns:     1,
+			MaxTotalTokens:   10_000,
+		},
+	})
+	if _, err := postDispatchOracle.Run(t.Context(), RunRequest{CaseID: "c-err-1", BenchVersion: 9, UserInput: "hi"}); err == nil {
+		t.Fatal("expected upstream 400 error")
+	}
+	if _, err := postDispatchOracle.Run(t.Context(), RunRequest{CaseID: "c-err-2", BenchVersion: 9, UserInput: "hi"}); !errors.Is(err, ErrRunLimitExceeded) {
+		t.Fatalf("expected post-dispatch failure to keep lifetime budget consumed, got %v", err)
 	}
 }
 
@@ -935,7 +1009,7 @@ func TestRunServerJoinsShutdownGoroutineOnServeError(t *testing.T) {
 	// error while parent ctx remains active.
 	ln.Close()
 
-	srv := &http.Server{Handler: newHandler(NewOracle(OracleConfig{BaseURL: "http://127.0.0.1:1"}))}
+	srv := &http.Server{Handler: newHandler(NewOracle(OracleConfig{BaseURL: "http://127.0.0.1:1", AuthToken: testAuthToken}))}
 	done := make(chan error, 1)
 	go func() {
 		done <- runServer(context.Background(), srv, ln, time.Second)
@@ -951,42 +1025,95 @@ func TestRunServerJoinsShutdownGoroutineOnServeError(t *testing.T) {
 	}
 }
 
-func TestSandboxProviderRequiresConfiguredBaseURL(t *testing.T) {
+func TestEnvConfiguredBrokerAcceptsV13CaseScopedURLAndRejectsForeignOrigin(t *testing.T) {
+	var brokerHits atomic.Int32
+	var gotPath atomic.Value
+	mockBroker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		brokerHits.Add(1)
+		gotPath.Store(r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "broker-ok"}},
+			},
+			"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 2},
+		})
+	}))
+	defer mockBroker.Close()
+
+	// Missing base URL or auth token must fail closed both inside and outside sandbox.
 	t.Setenv("DITTOBENCH_PROVIDER", "platform")
 	t.Setenv("DITTOBENCH_INFERENCE_BASE_URL", "")
 	t.Setenv("OPENAI_BASE_URL", "")
 	t.Setenv("OPENROUTER_BASE_URL", "")
 	t.Setenv("CHUTES_BASE_URL", "")
+	t.Setenv("DITTOBENCH_ORACLE_AUTH_TOKEN", "")
 
 	cfg := OracleConfigFromEnv()
 	if err := validateRuntimeConfig("0.0.0.0", "platform", cfg); err == nil {
-		t.Fatal("expected sandbox startup without DITTOBENCH_INFERENCE_BASE_URL to fail closed")
+		t.Fatal("expected startup without base URL and auth token to fail closed")
+	}
+	t.Setenv("DITTOBENCH_PROVIDER", "")
+	cfg = OracleConfigFromEnv()
+	if err := validateRuntimeConfig("127.0.0.1", "", cfg); err == nil {
+		t.Fatal("expected local startup without base URL and auth token to fail closed")
 	}
 
-	t.Setenv("DITTOBENCH_INFERENCE_BASE_URL", "http://cap.host.docker.internal:11436/v1/inference")
+	// Configured deployment wires DITTOBENCH_INFERENCE_BASE_URL and
+	// DITTOBENCH_ORACLE_AUTH_TOKEN; v13 case-scoped broker requests succeed and
+	// unrelated origins are rejected.
+	t.Setenv("DITTOBENCH_PROVIDER", "platform")
+	t.Setenv("DITTOBENCH_INFERENCE_BASE_URL", mockBroker.URL+"/v1/inference")
+	t.Setenv("DITTOBENCH_ORACLE_AUTH_TOKEN", testAuthToken)
 	cfg = OracleConfigFromEnv()
 	if err := validateRuntimeConfig("0.0.0.0", "platform", cfg); err != nil {
-		t.Fatalf("expected sandbox startup with configured broker URL to pass: %v", err)
+		t.Fatalf("expected configured broker startup to pass: %v", err)
 	}
-	oracle := NewOracle(cfg)
-	if err := oracle.ValidateInferenceURL("http://cap.host.docker.internal:11436/v1/inference/run/c-123"); err != nil {
-		t.Fatalf("expected v13 case-scoped broker URL to pass: %v", err)
+
+	harness := httptest.NewServer(newHandler(NewOracle(cfg)))
+	defer harness.Close()
+
+	v13Body, _ := json.Marshal(map[string]any{
+		"case_id":            "case-42",
+		"bench_version":      18,
+		"user_input":         "ping",
+		"inference_base_url": mockBroker.URL + "/v1/inference/run/case-42",
+	})
+	resp := postAuthed(t, harness.URL+"/run", testAuthToken, v13Body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("v13 case-scoped broker run status=%d, want 200", resp.StatusCode)
 	}
-	if err := oracle.ValidateInferenceURL("http://other.host.docker.internal:11436/v1/inference/run/c-123"); !errors.Is(err, ErrUntrustedInferenceURL) {
-		t.Fatalf("expected different broker origin to be rejected, got %v", err)
+	if brokerHits.Load() != 1 || gotPath.Load() != "/v1/inference/run/case-42/chat/completions" {
+		t.Fatalf("broker hits=%d path=%v", brokerHits.Load(), gotPath.Load())
+	}
+
+	foreignBody, _ := json.Marshal(map[string]any{
+		"case_id":            "case-43",
+		"bench_version":      18,
+		"user_input":         "ping",
+		"inference_base_url": "https://unrelated.example/v1/inference/run/case-43",
+	})
+	badResp := postAuthed(t, harness.URL+"/run", testAuthToken, foreignBody)
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unrelated origin status=%d, want 400", badResp.StatusCode)
+	}
+	if brokerHits.Load() != 1 {
+		t.Fatalf("unrelated origin unexpectedly hit broker: hits=%d", brokerHits.Load())
 	}
 }
 
 func TestBenchVersionValidation(t *testing.T) {
-	srv := httptest.NewServer(newHandler(NewOracle(OracleConfig{})))
+	srv := httptest.NewServer(newHandler(NewOracle(OracleConfig{
+		BaseURL:   "http://127.0.0.1:1/v1",
+		AuthToken: testAuthToken,
+	})))
 	defer srv.Close()
 
 	for _, bad := range []int{7, 19, -1} {
 		body := fmt.Sprintf(`{"case_id":"c1","bench_version":%d,"user_input":"hi"}`, bad)
-		resp, err := http.Post(srv.URL+"/run", "application/json", strings.NewReader(body))
-		if err != nil {
-			t.Fatal(err)
-		}
+		resp := postAuthed(t, srv.URL+"/run", testAuthToken, []byte(body))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("bench_version=%d got status %d, want 400", bad, resp.StatusCode)

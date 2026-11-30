@@ -108,7 +108,9 @@ func WithAuthToken(ctx context.Context, token string) context.Context {
 	return context.WithValue(ctx, authTokenContextKey{}, token)
 }
 
-func authTokenFrom(ctx context.Context) string {
+// AuthTokenFrom returns the per-run bearer token attached to ctx via
+// WithAuthToken, or an empty string if none is set.
+func AuthTokenFrom(ctx context.Context) string {
 	token, _ := ctx.Value(authTokenContextKey{}).(string)
 	return token
 }
@@ -249,7 +251,7 @@ func SeedForVersion(parent context.Context, harnessURL string, req protocol.Seed
 		return protocol.SeedResponse{}, fmt.Errorf("build seed request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if token := authTokenFrom(ctx); token != "" {
+	if token := AuthTokenFrom(ctx); token != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+token)
 	}
 
@@ -573,7 +575,7 @@ func runAttempt(ctx context.Context, harnessURL string, buf []byte) (protocol.Ru
 		return protocol.RunResponse{}, finish("request_build_error", 0), false, fmt.Errorf("build run request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if token := authTokenFrom(ctx); token != "" {
+	if token := AuthTokenFrom(ctx); token != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+token)
 	}
 

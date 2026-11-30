@@ -4674,3 +4674,57 @@ def test_static_reject_detail_omits_paths_with_list_delimiters() -> None:
     detail = static_malicious_source_detail(observation)
     assert "locations=[ok.py:3]" in detail
     assert "a,b.py" not in detail
+
+
+@pytest.mark.asyncio
+async def test_gate_injects_sends_redacts_and_clears_per_run_auth_token(
+    make_config,  # type: ignore[no-untyped-def]
+) -> None:
+    calls: list[list[str]] = []
+    secret = "screener-per-run-token-abcdef0123456789"
+
+    async def fake_run(args: list[str], **_kwargs: object) -> tuple[int, str]:
+        calls.append(list(args))
+        if args and args[0] == "logs":
+            return 0, f"leaked DITTOBENCH_ORACLE_AUTH_TOKEN={secret}"
+        return 0, '{"status":"ok"}'
+
+    cfg = make_config(
+        smoke_env=(("DITTOBENCH_ORACLE_AUTH_TOKEN", "caller-override"),),
+    )
+    gate = _gate_with(cfg, fake_run, tarball=_valid_tar())
+    gate._sidecar_auth_tokens["gw-1"] = secret
+
+    result = await gate._start_harness(
+        "img:test",
+        "harness-1",
+        gateway_container="gw-1",
+        network="net-1",
+        gateway_state_dir="/tmp/state",
+        provider="platform",
+        timeout=5.0,
+    )
+    assert result.passed
+
+    run_cmd = next(c for c in calls if c and c[0] == "run")
+    assert f"DITTOBENCH_ORACLE_AUTH_TOKEN={secret}" in run_cmd
+    assert "DITTOBENCH_ORACLE_AUTH_TOKEN=caller-override" not in run_cmd
+
+    exec_cmd = next(c for c in calls if c and c[0] == "exec")
+    assert f"HARNESS_AUTH_TOKEN={secret}" in exec_cmd
+
+    redacted = await gate._with_container_logs(
+        "probe failed",
+        harness_container="harness-1",
+        gateway_container="gw-1",
+    )
+    assert secret not in redacted
+    assert "<redacted>" in redacted
+
+    await gate._teardown(
+        "harness-1",
+        "img:test",
+        gateway_container="gw-1",
+        network="net-1",
+    )
+    assert "gw-1" not in gate._sidecar_auth_tokens

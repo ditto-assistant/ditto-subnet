@@ -29,8 +29,8 @@ const (
 )
 
 func authorizeRequest(r *http.Request, expectedToken string) bool {
-	if expectedToken == "" {
-		return true
+	if strings.TrimSpace(expectedToken) == "" {
+		return false
 	}
 	authHeader := r.Header.Get("Authorization")
 	const prefix = "Bearer "
@@ -162,15 +162,6 @@ func isSandboxProvider(provider string) bool {
 	}
 }
 
-func isLoopbackHost(host string) bool {
-	trimmed := strings.TrimSpace(host)
-	if strings.EqualFold(trimmed, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(trimmed)
-	return ip != nil && ip.IsLoopback()
-}
-
 func defaultHost(provider string) string {
 	if raw := strings.TrimSpace(os.Getenv("DITTOBENCH_BIND_HOST")); raw != "" {
 		return raw
@@ -187,13 +178,14 @@ func defaultHost(provider string) string {
 }
 
 func validateBindPosture(host, provider, authToken string) error {
-	if isLoopbackHost(host) || isSandboxProvider(provider) || strings.TrimSpace(authToken) != "" {
-		return nil
+	if strings.TrimSpace(authToken) == "" {
+		return errors.New("DITTOBENCH_ORACLE_AUTH_TOKEN must be set (fail-closed caller authentication)")
 	}
-	return fmt.Errorf(
-		"refusing to bind non-loopback host %q without DITTOBENCH_ORACLE_AUTH_TOKEN outside validator sandbox (DITTOBENCH_PROVIDER=platform)",
-		host,
-	)
+	if strings.TrimSpace(host) == "" {
+		return errors.New("listen host must not be empty")
+	}
+	_ = provider
+	return nil
 }
 
 func validateRuntimeConfig(host, provider string, cfg OracleConfig) error {

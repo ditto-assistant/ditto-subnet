@@ -1845,6 +1845,16 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 			}
 			s.broker.setHarnessBase(inferenceSessionID, env["DITTOBENCH_INFERENCE_BASE_URL"])
 		}
+		harnessAuthToken, tokErr := mintHarnessAuthToken()
+		if tokErr != nil {
+			if sourceCapability != "" {
+				_ = s.broker.revokeSourceCapability(inferenceSessionID, runID, sourceCapability)
+				sourceCapability = ""
+			}
+			s.store.Fail(runID, "harness auth token generation failed")
+			return
+		}
+		env["DITTOBENCH_ORACLE_AUTH_TOKEN"] = harnessAuthToken
 		harnessInferenceGateway = env["DITTOBENCH_INFERENCE_BASE_URL"]
 		handle, runErr = s.sandbox.Run(req.BenchmarkRuntime.sandboxContext(ctx), image, env)
 		if runErr != nil {
@@ -1870,16 +1880,21 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 			}
 		}
 		harnessURL = handle.BaseURL
-		ctx = runner.TrustSandbox(ctx)
-	} else if inferenceSessionID != "" {
-		// The local practice path deliberately skips the sandbox, but ticket
-		// inference is still source-bound. Only admit a literal loopback harness:
-		// this preserves the broker's one-source invariant without allowing a
-		// caller-selected remote host to inherit the ticket capability.
-		sourceIP, ok := loopbackHarnessSourceIP(harnessURL)
-		if !ok || !s.broker.bindSource(inferenceSessionID, runID, sourceIP) {
-			s.store.Fail(runID, "local ticket inference requires a loopback harness")
-			return
+		ctx = runner.WithAuthToken(runner.TrustSandbox(ctx), harnessAuthToken)
+	} else {
+		if tok := strings.TrimSpace(os.Getenv("DITTOBENCH_ORACLE_AUTH_TOKEN")); tok != "" {
+			ctx = runner.WithAuthToken(ctx, tok)
+		}
+		if inferenceSessionID != "" {
+			// The local practice path deliberately skips the sandbox, but ticket
+			// inference is still source-bound. Only admit a literal loopback harness:
+			// this preserves the broker's one-source invariant without allowing a
+			// caller-selected remote host to inherit the ticket capability.
+			sourceIP, ok := loopbackHarnessSourceIP(harnessURL)
+			if !ok || !s.broker.bindSource(inferenceSessionID, runID, sourceIP) {
+				s.store.Fail(runID, "local ticket inference requires a loopback harness")
+				return
+			}
 		}
 	}
 
@@ -1987,6 +2002,9 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 				req.Env, req.BenchVersion, v8CompatLockedProvider, inferenceSessionID, sourceCapability,
 			)
 			if capabilityErr == nil {
+				if tok := runner.AuthTokenFrom(ctx); tok != "" {
+					compatEnv["DITTOBENCH_ORACLE_AUTH_TOKEN"] = tok
+				}
 				s.broker.setHarnessBase(inferenceSessionID, compatEnv["DITTOBENCH_INFERENCE_BASE_URL"])
 			}
 			if capabilityErr != nil {
@@ -3503,6 +3521,7 @@ var lockedEnvKeys = map[string]bool{
 	"DITTOBENCH_DECISIONS_URL":      true,
 	"DITTOBENCH_DB":                 true,
 	"DITTOBENCH_MEMORY_PATH":        true,
+	"DITTOBENCH_ORACLE_AUTH_TOKEN":  true,
 }
 
 // sandboxPersistencePaths are the known harness persistence variables and the

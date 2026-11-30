@@ -241,16 +241,12 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 		}
 		s.broker.setHarnessBase(sessionID, env["DITTOBENCH_INFERENCE_BASE_URL"])
 	}
-	oracleAuthToken := ""
-	if oracle {
-		var tokBytes [32]byte
-		if _, randErr := rand.Read(tokBytes[:]); randErr != nil {
-			s.store.Fail(runID, "oracle auth token generation failed")
-			return
-		}
-		oracleAuthToken = hex.EncodeToString(tokBytes[:])
-		env["DITTOBENCH_ORACLE_AUTH_TOKEN"] = oracleAuthToken
+	harnessAuthToken, tokErr := mintHarnessAuthToken()
+	if tokErr != nil {
+		s.store.Fail(runID, "harness auth token generation failed")
+		return
 	}
+	env["DITTOBENCH_ORACLE_AUTH_TOKEN"] = harnessAuthToken
 	if oracle && sessionID != "" {
 		if snapshot, snapErr := s.broker.snapshot(sessionID); snapErr == nil && snapshot.FrontierOracleRun {
 			// Platform serves the grant's pinned model whatever the harness
@@ -280,10 +276,7 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 		s.store.Fail(runID, "inference session is unavailable")
 		return
 	}
-	ctx = runner.TrustSandbox(ctx)
-	if oracleAuthToken != "" {
-		ctx = runner.WithAuthToken(ctx, oracleAuthToken)
-	}
+	ctx = runner.WithAuthToken(runner.TrustSandbox(ctx), harnessAuthToken)
 	if err := s.waitSandboxHealthy(ctx, handle, sandboxHealthTimeout); err != nil {
 		s.store.Fail(runID, "harness never became healthy: "+err.Error())
 		return
@@ -413,6 +406,18 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 	report := generatorRoundReport(runID, seed, req, perCase, tokenUsage)
 	s.store.Finish(runID, report)
 	log.Printf("generator round %s done: oracle=%t memory_only=%t columns=%d cases=%d memory_mean=%.3f elapsed=%s", runID, oracle, memoryOnlyOracle, len(columns), len(perCase), report.MemoryMean, time.Since(started).Round(time.Second))
+}
+
+// mintHarnessAuthToken generates a random per-run bearer token injected into
+// sandboxed harness containers as DITTOBENCH_ORACLE_AUTH_TOKEN and sent by
+// runner on /seed and /run. Harnesses that do not require caller auth ignore
+// both the environment variable and Authorization header.
+func mintHarnessAuthToken() (string, error) {
+	var tokBytes [32]byte
+	if _, err := rand.Read(tokBytes[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(tokBytes[:]), nil
 }
 
 // oracleChallengeOptions enables frontier-oracle-only prompt discipline while

@@ -1285,6 +1285,7 @@ class BuildGate:
         self._probe_battery_reports: dict[UUID, dict[str, Any]] = {}
         self._executor_verified = False
         self._capture_enforce_result = capture_enforce_result
+        self._sidecar_auth_tokens: dict[str, str] = {}
         self._configure_source_reviewer(config)
 
     def _configure_source_reviewer(self, config: ScreenerConfig) -> None:
@@ -3565,6 +3566,7 @@ class BuildGate:
         if not started:
             return _StageResult(False, detail, retryable=True), None
 
+        self._sidecar_auth_tokens[gateway_container] = secrets.token_hex(32)
         serve_result = await self._start_harness(
             tag,
             container,
@@ -3721,8 +3723,11 @@ class BuildGate:
             "--log-opt",
             "compress=false",
         ]
+        auth_token = getattr(self, "_sidecar_auth_tokens", {}).get(gateway_container)
         for key, value in self._config.smoke_env:
-            if key in gateway_env:
+            if key in gateway_env or (
+                auth_token and key == "DITTOBENCH_ORACLE_AUTH_TOKEN"
+            ):
                 continue
             run_args += ["-e", f"{key}={value}"]
         # Apply the lock last so operator smoke settings cannot route around
@@ -3736,6 +3741,8 @@ class BuildGate:
         ]
         for key, value in gateway_env.items():
             run_args += ["-e", f"{key}={value}"]
+        if auth_token:
+            run_args += ["-e", f"DITTOBENCH_ORACLE_AUTH_TOKEN={auth_token}"]
         run_args.append(tag)
         code, out = await self._run(run_args, timeout=stage_timeout)
         if code != 0:
@@ -4838,6 +4845,7 @@ with socket.create_connection(('127.0.0.1', 443), 2) as raw:
             method = "POST"
         script = f"""\
 import base64
+import os
 import sys
 import urllib.error
 import urllib.request
@@ -4848,8 +4856,12 @@ if data.startswith("@"):
         body = staged.read()
 else:
     body = base64.b64decode(data) if data else None
+headers = {{"Content-Type": "application/json"}}
+auth_token = os.environ.get("HARNESS_AUTH_TOKEN", "")
+if auth_token:
+    headers["Authorization"] = f"Bearer {{auth_token}}"
 request = urllib.request.Request(
-    url, data=body, method=method, headers={{"Content-Type": "application/json"}}
+    url, data=body, method=method, headers=headers
 )
 try:
     response = urllib.request.urlopen(request, timeout=float(timeout_raw))
@@ -4870,9 +4882,13 @@ if not 200 <= response.status < 300:
     raise SystemExit({_SIDECAR_HTTP_STATUS_EXIT})
 sys.stdout.buffer.write(output)
 """
+        auth_token = getattr(self, "_sidecar_auth_tokens", {}).get(container)
+        exec_args = ["exec"]
+        if auth_token:
+            exec_args += ["-e", f"HARNESS_AUTH_TOKEN={auth_token}"]
         return await self._run(
             [
-                "exec",
+                *exec_args,
                 container,
                 "python",
                 "-c",
@@ -4904,6 +4920,9 @@ sys.stdout.buffer.write(output)
         if not sections:
             return detail
         diagnostics = _log_tail("\n".join(sections))
+        auth_token = getattr(self, "_sidecar_auth_tokens", {}).get(gateway_container)
+        if auth_token:
+            diagnostics = diagnostics.replace(auth_token, "<redacted>")
         logger.warning("screener container diagnostics: %s", diagnostics)
         return _detail_tail(f"{detail}\n{diagnostics}")
 
@@ -4930,6 +4949,8 @@ sys.stdout.buffer.write(output)
             )
         except Exception:  # noqa: BLE001 - teardown must never mask a result
             logger.warning("teardown issue for %s / %s", container, tag, exc_info=True)
+        finally:
+            getattr(self, "_sidecar_auth_tokens", {}).pop(gateway_container, None)
 
     # --- subprocess -------------------------------------------------------
 
