@@ -211,8 +211,17 @@ still adds about 0.2 on the multi-hop chains.
   0.762 and never asks for it; the base 2B asks in 21 of 200 episodes and
   scores 0.162. The teacher data had no advisor turns, so this does not test
   the Fast tools advisor shape.
-- **Running.** A v2 LoRA trained on bench plus production-schema teacher
-  data.
+- **v2: more data at equal compute did not help.** A v2 LoRA trained for 1
+  epoch on bench plus production-schema teacher turns (2,342 examples, 585
+  steps; v1 was 2 epochs on 1,188 examples, 594 steps):
+
+  | arm | bench schemas | production schemas |
+  | --- | --- | --- |
+  | v1 | 0.752 | 0.783 |
+  | v2 | 0.711 | 0.707 |
+
+  Paired against v1 on production schemas, v2 is −0.075 [−0.128, −0.026].
+  v1 already reads production signatures, so v1 is the model to test.
 
 ## 7. Caveats
 

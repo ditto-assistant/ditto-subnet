@@ -42,6 +42,12 @@ def main() -> None:
     ap.add_argument("--max-tokens", type=int, default=6144)
     ap.add_argument("--save-every", type=int, default=25)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument(
+        "--val-limit",
+        type=int,
+        default=48,
+        help="validation examples per evaluation (bounds time and MPS memory)",
+    )
     args = ap.parse_args()
 
     import torch
@@ -66,6 +72,7 @@ def main() -> None:
     ]
     data = [e for e in map(encode, rows) if len(e[0]) <= args.max_tokens]
     val = [e for e in map(encode, val_rows) if len(e[0]) <= args.max_tokens]
+    val = val[: args.val_limit]
     log(
         f"{len(data)} train / {len(val)} val examples "
         f"(dropped {len(rows) - len(data)} over {args.max_tokens} tokens)"
@@ -130,6 +137,10 @@ def main() -> None:
         with torch.no_grad():
             for ids, off in val:
                 tot += loss_of(ids, off).item()
+                # Without this the MPS cache grows across a long eval until
+                # the Mac swaps (seen at 70 GB on a 64 GB mini).
+                if args.device == "mps":
+                    torch.mps.empty_cache()
         net.train()
         return tot / max(1, len(val))
 
