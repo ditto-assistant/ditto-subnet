@@ -58,6 +58,7 @@ SET bearer_digest = sqlc.arg(bearer_digest)::text,
     active_requests = 0,
     embedding_active_requests = 0,
     decision_active_requests = 0,
+    seed_active_requests = 0,
     updated_at = sqlc.arg(now)::timestamptz
 WHERE grant_id = sqlc.arg(grant_id)::uuid;
 
@@ -99,6 +100,13 @@ SET decision_active_requests = sqlc.arg(decision_active_requests)::integer,
     updated_at = sqlc.arg(now)::timestamptz
 WHERE grant_id = sqlc.arg(grant_id)::uuid;
 
+-- name: SetGrantSeedActiveRequests :exec
+-- Seed-lane twin of SetGrantChatActiveRequests (SN-508).
+UPDATE inference_grants
+SET seed_active_requests = sqlc.arg(seed_active_requests)::integer,
+    updated_at = sqlc.arg(now)::timestamptz
+WHERE grant_id = sqlc.arg(grant_id)::uuid;
+
 -- name: IncrementGrantChatAdmission :exec
 -- Admission bookkeeping after the request row INSERT: one more chat request
 -- admitted and in flight. Grant row is locked by the caller.
@@ -121,6 +129,14 @@ WHERE grant_id = sqlc.arg(grant_id)::uuid;
 UPDATE inference_grants
 SET decision_request_count = decision_request_count + 1,
     decision_active_requests = decision_active_requests + 1,
+    updated_at = sqlc.arg(now)::timestamptz
+WHERE grant_id = sqlc.arg(grant_id)::uuid;
+
+-- name: IncrementGrantSeedAdmission :exec
+-- Seed-lane twin of IncrementGrantChatAdmission (SN-508).
+UPDATE inference_grants
+SET seed_request_count = seed_request_count + 1,
+    seed_active_requests = seed_active_requests + 1,
     updated_at = sqlc.arg(now)::timestamptz
 WHERE grant_id = sqlc.arg(grant_id)::uuid;
 
@@ -169,6 +185,20 @@ SET decision_active_requests = sqlc.arg(decision_active_requests)::integer,
     decision_tokens = decision_tokens + sqlc.arg(decision_tokens)::bigint,
     decision_cost_microusd = decision_cost_microusd + sqlc.arg(decision_cost_microusd)::bigint,
     ledger_cost_microusd = ledger_cost_microusd + sqlc.arg(ledger_cost_microusd)::bigint,
+    updated_at = sqlc.arg(now)::timestamptz
+WHERE grant_id = sqlc.arg(grant_id)::uuid
+RETURNING *;
+
+-- name: ApplyGrantSeedSettlement :one
+-- Seed-lane settle accounting (SN-508). Strictly isolated from QA
+-- ledger_cost_microusd, prompt_tokens, completion_tokens, and cost_microusd so
+-- seeding spend is exempt from QA priced-cost-v2, run-budget-v1, and QA cost
+-- ceilings, and hitting the seed cap never exhausts the grant for live QA.
+UPDATE inference_grants
+SET seed_active_requests = sqlc.arg(seed_active_requests)::integer,
+    seed_prompt_tokens = seed_prompt_tokens + sqlc.arg(seed_prompt_tokens)::bigint,
+    seed_completion_tokens = seed_completion_tokens + sqlc.arg(seed_completion_tokens)::bigint,
+    seed_cost_microusd = seed_cost_microusd + sqlc.arg(seed_cost_microusd)::bigint,
     updated_at = sqlc.arg(now)::timestamptz
 WHERE grant_id = sqlc.arg(grant_id)::uuid
 RETURNING *;

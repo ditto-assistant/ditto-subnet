@@ -1717,3 +1717,113 @@ async def test_an_oracle_lease_grant_pins_its_own_model_on_the_aggregate_route(
         "effort": "medium",
         "exclude": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_finish_seed_chat_isolated_and_deliverable_on_qa_exhaustion(
+    session_maker,
+) -> None:
+    """Python settlement mirrors Go for seed_chat on QA-exhausted grants."""
+    from ditto.db.models import InferenceRequest
+
+    now = datetime.now(UTC)
+    deadline = now + timedelta(minutes=30)
+    agent_id = uuid4()
+    grant_id = uuid4()
+    nonce = uuid4()
+
+    async with session_maker() as session, session.begin():
+        session.add(
+            Agent(
+                agent_id=agent_id,
+                miner_hotkey="miner-seed-settle",
+                name="seed-settle-agent",
+                sha256="a" * 64,
+                status=AgentStatus.EVALUATING,
+            )
+        )
+        await session.flush()
+        session.add(
+            ValidatorTicket(
+                agent_id=agent_id,
+                bench_version=18,
+                validator_hotkey="val-seed-settle",
+                slot_id="slot-0",
+                status=TicketStatus.ISSUED,
+                deadline=deadline,
+                attempt_count=1,
+            )
+        )
+        await session.flush()
+        session.add(
+            InferenceGrant(
+                grant_id=grant_id,
+                agent_id=agent_id,
+                bench_version=18,
+                validator_hotkey="val-seed-settle",
+                slot_id="slot-0",
+                ticket_deadline=deadline,
+                status="exhausted",
+                generation=1,
+                allowed_models=["openai/gpt-oss-20b"],
+                route_provider="openrouter",
+                route_profile="openrouter-route-test",
+                request_budget=8192,
+                token_budget=25_000_000,
+                embedding_model="thenlper/gte-base",
+                embedding_profile="embedding-test-v1",
+                embedding_provider="openrouter",
+                embedding_dimensions=768,
+                embedding_request_budget=100_000,
+                embedding_token_budget=100_000_000,
+                expires_at=deadline,
+                usage_accounting_version=USAGE_ACCOUNTING_VERSION,
+                seed_model="z-ai/glm-5.3-flash",
+                seed_prompt_microusd_per_mtok=52_500,
+                seed_completion_microusd_per_mtok=81_500,
+                seed_cost_ceiling_microusd=500_000,
+                seed_request_budget=4_096,
+                seed_token_budget=20_000_000,
+                seed_active_requests=1,
+            )
+        )
+        await session.flush()
+        session.add(
+            InferenceRequest(
+                grant_id=grant_id,
+                nonce=nonce,
+                generation=1,
+                request_kind="seed_chat",
+                model="z-ai/glm-5.3-flash",
+                status="started",
+                reserved_tokens=512,
+                max_chargeable_tokens=2_000_000,
+                started_at=now,
+            )
+        )
+
+    async with session_maker() as session, session.begin():
+        deliverable = await finish_inference_request(
+            session,
+            grant_id=grant_id,
+            nonce=nonce,
+            generation=1,
+            status="completed",
+            prompt_tokens=1_000_000,
+            completion_tokens=1_000_000,
+            cost_microusd=100_000,
+            usage_available=True,
+            now=now + timedelta(seconds=1),
+        )
+        assert deliverable is True
+        grant = await session.get(InferenceGrant, grant_id)
+        assert grant is not None
+        assert grant.seed_active_requests == 0
+        assert grant.seed_prompt_tokens == 1_000_000
+        assert grant.seed_completion_tokens == 1_000_000
+        assert grant.seed_cost_microusd == 52_500 + 81_500
+        assert grant.prompt_tokens == 0
+        assert grant.completion_tokens == 0
+        assert grant.embedding_tokens == 0
+        assert grant.embedding_active_requests == 0
+        assert grant.ledger_cost_microusd == 0

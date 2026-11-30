@@ -124,6 +124,12 @@ type exchangeResponse struct {
 	DecisionModel         *string `json:"decision_model,omitempty"`
 	DecisionRequestBudget *int32  `json:"decision_request_budget,omitempty"`
 	DecisionTokenBudget   *int64  `json:"decision_token_budget,omitempty"`
+	// Dedicated POST /seed lane evidence (SN-508). Present only when the grant
+	// was minted with the seed lane active.
+	SeedModel               *string `json:"seed_model,omitempty"`
+	SeedCostCeilingMicrousd *int64  `json:"seed_cost_ceiling_microusd,omitempty"`
+	SeedRequestBudget       *int32  `json:"seed_request_budget,omitempty"`
+	SeedTokenBudget         *int64  `json:"seed_token_budget,omitempty"`
 	// The run's ledger-cost ceiling (#3271). Present only when the grant has
 	// a stamped ceiling in shadow or enforce mode, so an off-mode exchange is
 	// byte-identical to one from before the ceiling existed.
@@ -291,6 +297,7 @@ func (d *Deps) handleExchange(w http.ResponseWriter, r *http.Request) {
 		resp.DecisionRequestBudget = &activated.DecisionRequestBudget
 		resp.DecisionTokenBudget = &activated.DecisionTokenBudget
 	}
+	populateSeedExchangeFields(&resp, activated)
 	out, err := compactJSON(resp)
 	if err != nil {
 		relayhttp.WriteInternalError(w, r)
@@ -311,6 +318,22 @@ func (d *Deps) handleExchange(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(out)
+}
+
+func populateSeedExchangeFields(resp *exchangeResponse, activated *postgres.InferenceGrant) {
+	if !activated.SeedModel.Valid || activated.SeedModel.String == "" {
+		return
+	}
+	resp.SeedModel = &activated.SeedModel.String
+	if activated.SeedCostCeilingMicrousd > 0 {
+		resp.SeedCostCeilingMicrousd = &activated.SeedCostCeilingMicrousd
+	}
+	if activated.SeedRequestBudget > 0 {
+		resp.SeedRequestBudget = &activated.SeedRequestBudget
+	}
+	if activated.SeedTokenBudget > 0 {
+		resp.SeedTokenBudget = &activated.SeedTokenBudget
+	}
 }
 
 // activateInferenceGrant reproduces ditto/db/queries/inference.py::

@@ -8534,6 +8534,40 @@ class InferenceGrant(Base):
     decision_active_requests: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
+    seed_model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """Pinned POST /seed chat model, or NULL when the seeding lane was not granted."""
+    seed_prompt_microusd_per_mtok: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    seed_completion_microusd_per_mtok: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    seed_cost_ceiling_microusd: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    """Hard per-run seeding-lane dollar cap in micro-USD ($0.50 = 500_000)."""
+    seed_request_budget: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    seed_token_budget: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    seed_request_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    seed_prompt_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    seed_completion_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    seed_cost_microusd: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    """Settled seeding-lane ledger cost; separate from QA ledger_cost_microusd."""
+    seed_active_requests: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
     inference_mode: Mapped[str] = mapped_column(
         Text, nullable=False, default="chat", server_default=text("'chat'")
     )
@@ -8675,6 +8709,18 @@ class InferenceGrant(Base):
             "AND (decision_model IS NULL OR "
             "(decision_request_budget > 0 AND decision_token_budget > 0))",
             name="inference_grants_decision_accounting",
+        ),
+        CheckConstraint(
+            "seed_prompt_microusd_per_mtok >= 0 "
+            "AND seed_completion_microusd_per_mtok >= 0 "
+            "AND seed_cost_ceiling_microusd >= 0 AND seed_request_budget >= 0 "
+            "AND seed_token_budget >= 0 AND seed_request_count >= 0 "
+            "AND seed_prompt_tokens >= 0 AND seed_completion_tokens >= 0 "
+            "AND seed_cost_microusd >= 0 AND seed_active_requests >= 0 "
+            "AND (seed_model IS NULL OR "
+            "(seed_cost_ceiling_microusd > 0 AND seed_request_budget > 0 "
+            "AND seed_token_budget > 0))",
+            name="inference_grants_seed_accounting",
         ),
         CheckConstraint(
             "inference_mode IN ('chat', 'no_chat') "
@@ -9057,7 +9103,7 @@ class InferenceRequest(Base):
             name="inference_requests_status",
         ),
         CheckConstraint(
-            "request_kind IN ('chat', 'embedding', 'decision')",
+            "request_kind IN ('chat', 'embedding', 'decision', 'seed_chat')",
             name="inference_requests_kind",
         ),
         CheckConstraint(

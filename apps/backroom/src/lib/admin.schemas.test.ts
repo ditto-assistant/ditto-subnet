@@ -69,6 +69,7 @@ import {
   inferencePolicyConfirmation,
   inferenceConcurrencySettingsSchema,
   DEFAULT_DECISION_LANE_SETTINGS,
+  DEFAULT_SEED_LANE_SETTINGS,
   INFERENCE_CONCURRENCY_CONFIRMATION,
   MAX_CHAT_CONCURRENCY,
   MAX_CHAT_REQUEST_BUDGET,
@@ -182,6 +183,7 @@ describe('admin API schemas', () => {
     expect(inferenceConcurrencySettingsSchema.parse(settings)).toEqual({
       ...settings,
       decision_lane: DEFAULT_DECISION_LANE_SETTINGS,
+      seed_lane: DEFAULT_SEED_LANE_SETTINGS,
       scored_provider_routing: 'throughput',
       danilabs_percent: 0,
     })
@@ -217,6 +219,7 @@ describe('admin API schemas', () => {
     expect(inferenceConcurrencySettingsSchema.parse(settings)).toEqual({
       ...settings,
       decision_lane: DEFAULT_DECISION_LANE_SETTINGS,
+      seed_lane: DEFAULT_SEED_LANE_SETTINGS,
       scored_provider_routing: 'throughput',
       danilabs_percent: 0,
     })
@@ -254,6 +257,7 @@ describe('admin API schemas', () => {
     expect(inferenceConcurrencySettingsSchema.parse(settings)).toEqual({
       ...settings,
       decision_lane: DEFAULT_DECISION_LANE_SETTINGS,
+      seed_lane: DEFAULT_SEED_LANE_SETTINGS,
       scored_provider_routing: 'throughput',
       danilabs_percent: 0,
     })

@@ -112,6 +112,7 @@ def apply_settings(
             settings.embedding_global_requests_per_minute
         ),
         **_decision_stamps(settings),
+        **_seed_stamps(settings),
         scored_provider_routing=settings.scored_provider_routing,
         run_cost_ceiling_microusd=settings.run_cost_ceiling_microusd,
         cost_ceiling_mode=settings.cost_ceiling_mode,
@@ -133,6 +134,28 @@ def _decision_stamps(settings: InferenceConcurrencySettings) -> dict[str, Any]:
         "decision_input_microusd_per_mtok": lane.input_microusd_per_mtok,
         "decision_request_budget": lane.request_budget,
         "decision_token_budget": lane.token_budget,
+    }
+
+
+def _seed_stamps(settings: InferenceConcurrencySettings) -> dict[str, Any]:
+    """The grant-mint stamps for the POST /seed lane (SN-508); empty when off."""
+    lane = settings.seed_lane
+    if not lane.enabled or lane.model is None:
+        return {
+            "seed_model": None,
+            "seed_prompt_microusd_per_mtok": 0,
+            "seed_completion_microusd_per_mtok": 0,
+            "seed_cost_ceiling_microusd": 0,
+            "seed_request_budget": 0,
+            "seed_token_budget": 0,
+        }
+    return {
+        "seed_model": lane.model,
+        "seed_prompt_microusd_per_mtok": lane.prompt_microusd_per_mtok,
+        "seed_completion_microusd_per_mtok": lane.completion_microusd_per_mtok,
+        "seed_cost_ceiling_microusd": lane.cost_ceiling_microusd,
+        "seed_request_budget": lane.request_budget,
+        "seed_token_budget": lane.token_budget,
     }
 
 

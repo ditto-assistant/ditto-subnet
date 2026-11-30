@@ -1237,7 +1237,9 @@ describe('Backroom MCP tools', () => {
     // add 1,393 bytes: measured 257,596 bytes; keep about 0.5 KB.
     // The clean-board policy read and write (#2911; one-line summaries,
     // detail in tool help) add 1,579 bytes; keep about 0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(259_700)
+    // The SN-508 seed_lane schema on set_inference_concurrency_settings adds
+    // 1,383 bytes: measured 260,558 bytes; keep about 0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(261_100)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener

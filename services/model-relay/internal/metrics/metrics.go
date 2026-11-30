@@ -51,6 +51,13 @@ var DecisionRequests = promauto.NewCounterVec(prometheus.CounterOpts{
 	Help: "Decision-lane calls by outcome.",
 }, []string{"outcome"})
 
+// SeedRequests is ditto_inference_seed_requests_total{outcome}: one increment
+// per dedicated POST /seed chat call (SN-508).
+var SeedRequests = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "ditto_inference_seed_requests_total",
+	Help: "Dedicated seeding-lane chat calls by outcome.",
+}, []string{"outcome"})
+
 // CostCeilingWouldDecline is ditto_inference_cost_ceiling_would_decline_total{lane}:
 // shadow-mode admissions the enforce mode would have declined with 4110
 // because settled ledger cost already met the grant's stamped ceiling (#3271).

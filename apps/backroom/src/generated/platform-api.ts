@@ -30488,6 +30488,7 @@ export interface components {
              * @enum {string}
              */
             scored_provider_routing: "throughput" | "bf16_price_order_canary" | "bf16_price_order";
+            seed_lane?: components["schemas"]["SeedLaneSettings"];
         };
         /** InferenceConcurrencySettingsRevision */
         InferenceConcurrencySettingsRevision: {
@@ -30614,6 +30615,7 @@ export interface components {
              * @enum {string}
              */
             scored_provider_routing: "throughput" | "bf16_price_order_canary" | "bf16_price_order";
+            seed_lane?: components["schemas"]["SeedLaneSettings"];
         };
         /**
          * InferenceCostEvidence
@@ -30783,6 +30785,14 @@ export interface components {
             proxy_url: string;
             /** Request Budget */
             request_budget?: number | null;
+            /** Seed Cost Ceiling Microusd */
+            seed_cost_ceiling_microusd?: number | null;
+            /** Seed Model */
+            seed_model?: string | null;
+            /** Seed Request Budget */
+            seed_request_budget?: number | null;
+            /** Seed Token Budget */
+            seed_token_budget?: number | null;
             /** Token Budget */
             token_budget?: number | null;
         };
@@ -46372,6 +46382,81 @@ export interface components {
              * @constant
              */
             policy_version: 13;
+        };
+        /**
+         * SeedLaneSettings
+         * @description Operator policy for the dedicated ``POST /seed`` inference lane (SN-508).
+         *
+         *     ``enabled``, ``model``, prices, cost ceiling, and token/request walls are
+         *     stamped onto each new ``bench_version >= 18`` grant at mint. Concurrency,
+         *     RPM, and the ``enabled`` kill-switch are live admission rails at the relay.
+         */
+        SeedLaneSettings: {
+            /**
+             * Completion Microusd Per Mtok
+             * @default 81500
+             */
+            completion_microusd_per_mtok: number;
+            /**
+             * Cost Ceiling Microusd
+             * @default 500000
+             */
+            cost_ceiling_microusd: number;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Global Concurrency
+             * @default 256
+             */
+            global_concurrency: number;
+            /**
+             * Global Requests Per Minute
+             * @default 15360
+             */
+            global_requests_per_minute: number;
+            /**
+             * Model
+             * @default z-ai/glm-5.3-flash
+             */
+            model: string | null;
+            /**
+             * Per Ticket Concurrency
+             * @default 16
+             */
+            per_ticket_concurrency: number;
+            /**
+             * Per Ticket Requests Per Minute
+             * @default 960
+             */
+            per_ticket_requests_per_minute: number;
+            /**
+             * Per Validator Concurrency
+             * @default 64
+             */
+            per_validator_concurrency: number;
+            /**
+             * Per Validator Requests Per Minute
+             * @default 3840
+             */
+            per_validator_requests_per_minute: number;
+            /**
+             * Prompt Microusd Per Mtok
+             * @default 52500
+             */
+            prompt_microusd_per_mtok: number;
+            /**
+             * Request Budget
+             * @default 4096
+             */
+            request_budget: number;
+            /**
+             * Token Budget
+             * @default 20000000
+             */
+            token_budget: number;
         };
         /** SeedResult */
         SeedResult: {
