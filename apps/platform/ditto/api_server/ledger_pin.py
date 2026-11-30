@@ -25,7 +25,7 @@ import hashlib
 import json
 import logging
 import math
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,7 +33,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from ditto.api_models import LedgerEntry, LedgerResponse
@@ -302,13 +302,21 @@ def pin_generator_fraction(served: dict[str, Any]) -> float:
     return generator / (generator + memory)
 
 
-def served_unpaid_fractions(served: dict[str, Any]) -> dict[UUID, float]:
+# The parser ``LedgerResponse.unpaid_fractions`` applies to its keys.
+_UUID_KEY: TypeAdapter[UUID] = TypeAdapter(UUID)
+
+
+def served_unpaid_fractions(
+    served: dict[str, Any], *, entry_ids: Collection[UUID] | None = None
+) -> dict[UUID, float]:
     """The protocol-36 clean-board fractions frozen with a pin, or ``{}``.
 
     Keyed into ``served`` only when non-empty, so it is part of the digest and
     every pin without one keeps its digest. A malformed map reads as absent
     whole, the way validators refuse it, so the board never projects a burn
-    the fleet would not fold.
+    the fleet would not fold. With ``entry_ids`` (the pin's payable entries) a
+    key outside them also voids the map, as ``_ledger_unpaid_fractions`` does
+    on every validator.
     """
     raw = served.get("unpaid_fractions")
     if not isinstance(raw, dict) or not raw:
@@ -316,8 +324,10 @@ def served_unpaid_fractions(served: dict[str, Any]) -> dict[UUID, float]:
     fractions: dict[UUID, float] = {}
     for key, value in raw.items():
         try:
-            agent_id = UUID(str(key))
-        except ValueError:
+            agent_id = _UUID_KEY.validate_python(key)
+        except ValidationError:
+            return {}
+        if entry_ids is not None and agent_id not in entry_ids:
             return {}
         if (
             isinstance(value, bool)
@@ -333,8 +343,10 @@ def served_unpaid_fractions(served: dict[str, Any]) -> dict[UUID, float]:
 def clean_board_shadow_fractions(context: dict[str, Any]) -> dict[UUID, float]:
     """What the clean-board policy computed at pin time, served or not.
 
-    Frozen in the pin's context (outside the digest) so a public read can show
-    the shadow rehearsal for exactly the pool the fleet folded.
+    Frozen in the pin's context (outside the digest) as the audit record of the
+    rehearsal for exactly the pool the fleet folded that epoch. The public
+    board does not read it: like every other emission field there, its
+    clean-board numbers are the live projection of the next pin.
     """
     raw = context.get("clean_board_fractions")
     if not isinstance(raw, dict):
@@ -634,7 +646,9 @@ def _pin_competitive_shares(pin: Any) -> dict[str, float] | None:
     total = sum(allocation.shares)
     if total <= 0.0:
         return None
-    unpaid = served_unpaid_fractions(served)
+    unpaid = served_unpaid_fractions(
+        served, entry_ids={entry.agent_id for entry in entries}
+    )
     shares: dict[str, float] = {}
     for member, share in zip(allocation.members, allocation.shares, strict=True):
         if provisional is not None and member.agent_id == provisional.agent_id:

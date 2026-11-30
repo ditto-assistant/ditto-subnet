@@ -426,9 +426,31 @@ class TestPin:
             {good: True},
             {good: float("nan")},
             {"not-a-uuid": 0.5},
+            # Accepted by the stdlib ``UUID()``, refused by the wire's parser.
+            {"1234-5678123456781234567812345678": 0.5},
             [good],
         ):
             assert served_unpaid_fractions({"unpaid_fractions": bad}) == {}
+
+    def test_a_key_outside_the_pin_voids_the_map_as_validators_do(self) -> None:
+        entries = self._entries()
+        tail = entries[1]
+        full = pin_expected_shares(_pin(self._draft(entries)))
+        stray = pin_expected_shares(
+            _pin(
+                self._draft(
+                    entries, unpaid_fractions={tail.agent_id: 0.5, uuid4(): 0.5}
+                )
+            )
+        )
+        # ``_ledger_unpaid_fractions`` ignores the whole map, so every validator
+        # pays in full; the pin's expected vector has to say the same.
+        assert full is not None and stray == full
+        served = {"unpaid_fractions": {str(tail.agent_id): 0.5}}
+        assert served_unpaid_fractions(served, entry_ids={tail.agent_id}) == {
+            tail.agent_id: 0.5
+        }
+        assert served_unpaid_fractions(served, entry_ids={uuid4()}) == {}
 
 
 class TestAdminPolicy:
@@ -470,6 +492,54 @@ class TestAdminPolicy:
         assert len(after["history"]) == 1
         # Enabled, but no weight setter reports v36: not served yet.
         assert after["effective"]["served"] is False
+
+    async def test_an_unreadable_revision_reads_as_defaults_not_a_500(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install(app, session_maker)
+        async with session_maker() as session:
+            session.add(
+                CleanBoardSettingsRevision(
+                    parent_revision=0,
+                    scope="*",
+                    # Out of bounds for today's model, as after a tightening.
+                    settings={"enabled": True, "unattested_slot_burn_share": 9.0},
+                    checksum="0" * 64,
+                    reason="written under an older schema",
+                    actor="operator@example.com",
+                )
+            )
+            await session.commit()
+        read = await client.get(_URL, headers=_HEADERS)
+        assert read.status_code == 200, read.text
+        body = read.json()
+        assert body["current"] == []
+        assert body["history"] == []
+        # The resolver serves the defaults for this row, and the read says so,
+        # while keeping the row's number as the next write's expected revision.
+        assert body["effective"]["source"] == "default"
+        assert body["effective"]["settings"]["enabled"] is False
+        assert body["effective"]["checksum"] == ""
+        assert body["effective"]["revision"] >= 1
+        # The operator can still write a fix over it.
+        fixed = await client.post(
+            _URL,
+            json={
+                "expected_revision": body["effective"]["revision"],
+                "settings": {"enabled": False},
+                "reason": "replace a revision the model no longer reads",
+                "actor": "operator@example.com",
+                "confirmation": "APPLY CLEAN BOARD POLICY",
+            },
+            headers=_HEADERS,
+        )
+        assert fixed.status_code == 200, fixed.text
+        repaired = (await client.get(_URL, headers=_HEADERS)).json()
+        assert repaired["effective"]["source"] == "revision"
+        assert len(repaired["history"]) == 1
 
     async def test_writes_are_confirmed_and_optimistic(
         self,

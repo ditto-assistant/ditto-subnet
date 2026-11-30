@@ -1,8 +1,10 @@
 """The clean-board unpaid fraction: one pure rule, one resolver (#2911).
 
 :func:`unpaid_fraction` is the single rule. The validator ledger, the epoch
-pin and the public board all reach the same verdict from the same facts, so
-the board can publish exactly what the fleet folds.
+pin and the public board all reach the same verdict from the same facts. The
+board, like the rest of its emissions projection, applies it to live facts:
+it shows what the next pin will fold, while validators fold the map frozen in
+the current pin until then.
 """
 
 from __future__ import annotations
@@ -89,7 +91,7 @@ def settings_from_row(row: CleanBoardSettingsRevision | None) -> CleanBoardSetti
         return DEFAULT_SETTINGS
 
 
-@dataclass
+@dataclass(frozen=True)
 class _CacheEntry:
     settings: CleanBoardSettings
     loaded_at: float

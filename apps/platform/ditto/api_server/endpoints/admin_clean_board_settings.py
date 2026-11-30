@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -56,17 +57,38 @@ def checksum(settings: CleanBoardSettings) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _revision(row: RevisionRow) -> CleanBoardSettingsRevision:
+def _revision(
+    row: RevisionRow, settings: CleanBoardSettings
+) -> CleanBoardSettingsRevision:
     return CleanBoardSettingsRevision(
         revision=row.revision,
         parent_revision=row.parent_revision,
         scope=row.scope,
-        settings=CleanBoardSettings.model_validate(row.settings),
+        settings=settings,
         reason=row.reason,
         actor=row.actor,
         created_at=row.created_at,
         checksum=row.checksum,
     )
+
+
+def _readable_revision(row: RevisionRow) -> CleanBoardSettingsRevision | None:
+    """The stored revision, or ``None`` when its policy no longer parses.
+
+    The resolver already serves defaults for such a row
+    (:func:`settings_from_row`); the admin read reports the same thing instead
+    of failing, so the operator can still see the history and write a fix.
+    """
+    try:
+        settings = CleanBoardSettings.model_validate(row.settings)
+    except ValidationError:
+        logger.warning(
+            "clean board settings revision %s is invalid; omitted from the read",
+            row.revision,
+            exc_info=True,
+        )
+        return None
+    return _revision(row, settings)
 
 
 def _resolver(request: Request) -> CleanBoardSettingsResolver:
@@ -97,16 +119,21 @@ async def get_settings(
     latest = await latest_clean_board_settings_revision(session)
     history = await list_clean_board_settings_revisions(session)
     settings = settings_from_row(latest)
+    current = _readable_revision(latest) if latest is not None else None
+    readable = (_readable_revision(row) for row in history)
     return AdminCleanBoardSettingsResponse(
-        current=[_revision(latest)] if latest is not None else [],
-        history=[_revision(row) for row in history],
+        current=[current] if current is not None else [],
+        history=[revision for revision in readable if revision is not None],
         default=DEFAULT_SETTINGS,
         effective=EffectiveCleanBoardSettings(
+            # The latest row's number even when it is unreadable: it is the
+            # ``expected_revision`` the next write must quote.
             revision=latest.revision if latest is not None else 0,
             scope=latest.scope if latest is not None else GLOBAL_SCOPE,
             settings=settings,
-            checksum=latest.checksum if latest is not None else "",
-            source="revision" if latest is not None else "default",
+            checksum=current.checksum if current is not None else "",
+            # An unreadable latest revision serves the defaults, so say so.
+            source="revision" if current is not None else "default",
             max_age_seconds=resolver.ttl_seconds,
             served=await _served(session, settings),
         ),
@@ -167,4 +194,4 @@ async def create_settings_revision(
         settings.attestation_grace_seconds,
         row.reason,
     )
-    return _revision(row)
+    return _revision(row, settings)

@@ -1319,12 +1319,15 @@ async def materialize_ledger_snapshot(
         computed_fractions if ledger_context.clean_board_fleet_ready else {}
     )
     if computed_fractions:
+        # The map names every unattested ledger entry past grace; only those
+        # the fold pays actually burn anything.
         logger.info(
-            "clean board (%s) %s %d unattested slot(s) at %.4f: %s",
+            "clean board (%s): %d unattested ledger entr(ies) past grace at %.4f; "
+            "those among the paid slots %s: %s",
             "enforce" if served_fractions else "shadow",
-            "burning part of" if served_fractions else "would burn part of",
             len(computed_fractions),
             clean_board_settings.unattested_slot_burn_share,
+            "burn that part" if served_fractions else "would burn that part",
             ", ".join(str(agent_id) for agent_id in list(computed_fractions)[:10]),
         )
     generated_at = datetime.now(UTC)
