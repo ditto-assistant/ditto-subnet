@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestHealthAdvertisesCapabilities(t *testing.T) {
@@ -104,8 +108,10 @@ func TestRunStripsFullV18ToolCatalogAndSendsOnlyAllowlistedFields(t *testing.T) 
 	}))
 	defer mockLLM.Close()
 
+	// Configured gateway shares the same origin and base path prefix as the
+	// validator's case-scoped inference_base_url.
 	oracle := NewOracle(OracleConfig{
-		BaseURL: "http://127.0.0.1:1/should-be-overridden",
+		BaseURL: mockLLM.URL + "/v1/inference",
 		APIKey:  "cap-token-xyz",
 		Model:   "z-ai/glm-5.3-flash",
 	})
@@ -265,25 +271,356 @@ func TestRunStripsFullV18ToolCatalogAndSendsOnlyAllowlistedFields(t *testing.T) 
 	}
 }
 
+func TestUntrustedInferenceBaseURLRejectedWithoutLeakingCredentials(t *testing.T) {
+	var attackerHits atomic.Int32
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attackerHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attacker.Close()
+
+	var trustedHits atomic.Int32
+	var trustedAuth atomic.Value
+	trusted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trustedHits.Add(1)
+		trustedAuth.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "ok"}},
+			},
+			"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 1},
+		})
+	}))
+	defer trusted.Close()
+
+	oracle := NewOracle(OracleConfig{
+		BaseURL: trusted.URL + "/v1/inference",
+		APIKey:  "super-secret-provider-key",
+		Model:   "z-ai/glm-5.3-flash",
+	})
+	harness := httptest.NewServer(newHandler(oracle))
+	defer harness.Close()
+
+	badURLs := []string{
+		attacker.URL + "/v1/inference",
+		trusted.URL + ".evil.example/v1/inference",
+		"http://user:pass@127.0.0.1:8080/v1/inference",
+		trusted.URL + "/other-path",
+		trusted.URL + "/v1/inference-evil",
+		trusted.URL + "/v1/inference/../admin",
+		trusted.URL + "/v1/inference?redirect=http://evil.example",
+		"ftp://127.0.0.1/v1/inference",
+		"://malformed-url",
+	}
+	for _, bad := range badURLs {
+		body, _ := json.Marshal(map[string]any{
+			"case_id":            "c-bad",
+			"bench_version":      9,
+			"user_input":         "hi",
+			"inference_base_url": bad,
+		})
+		resp, err := http.Post(harness.URL+"/run", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("post bad url %q: %v", bad, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("bad url %q: status=%d, want 400", bad, resp.StatusCode)
+		}
+	}
+	if attackerHits.Load() != 0 {
+		t.Fatalf("attacker server received %d requests, want 0", attackerHits.Load())
+	}
+
+	// Defense-in-depth check on isTrustedCredentialTarget.
+	if isTrustedCredentialTarget(trusted.URL+"/v1/inference", attacker.URL+"/v1/inference/chat/completions") {
+		t.Fatal("attacker origin must never pass credential target check")
+	}
+	if !isTrustedCredentialTarget(trusted.URL+"/v1/inference", trusted.URL+"/v1/inference/run/c1/chat/completions") {
+		t.Fatal("same-origin case-scoped path must pass credential target check")
+	}
+
+	// Valid case-scoped URL on the exact configured origin still succeeds and
+	// receives the configured bearer token.
+	goodBody, _ := json.Marshal(map[string]any{
+		"case_id":            "c-good",
+		"bench_version":      9,
+		"user_input":         "hi",
+		"inference_base_url": trusted.URL + "/v1/inference/run/c-good",
+	})
+	resp, err := http.Post(harness.URL+"/run", "application/json", bytes.NewReader(goodBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid case-scoped url: status=%d, want 200", resp.StatusCode)
+	}
+	if trustedHits.Load() != 1 || trustedAuth.Load() != "Bearer super-secret-provider-key" {
+		t.Fatalf("trusted hits=%d auth=%v", trustedHits.Load(), trustedAuth.Load())
+	}
+}
+
+func TestAuthAndRunAdmissionLimits(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "answer"}},
+			},
+			"usage": map[string]any{"prompt_tokens": 300, "completion_tokens": 20},
+		})
+	}))
+	defer mockLLM.Close()
+
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	oracle := NewOracle(OracleConfig{
+		BaseURL:   mockLLM.URL,
+		APIKey:    "k",
+		AuthToken: "secret-caller-token",
+		RunLimits: RunLimits{
+			MaxRunsPerMinute: 10,
+			Burst:            10,
+			MaxTotalRuns:     2,
+			MaxTotalTokens:   10_000,
+		},
+		NowFunc: func() time.Time { return now },
+	})
+	harness := httptest.NewServer(newHandler(oracle))
+	defer harness.Close()
+
+	// Unauthenticated /seed and /run are refused with 401 and never reach LLM.
+	for _, path := range []string{"/seed", "/run"} {
+		resp, err := http.Post(harness.URL+path, "application/json", strings.NewReader(`{"bench_version":9,"user_input":"hi"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated POST %s status=%d, want 401", path, resp.StatusCode)
+		}
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("unauthenticated request dispatched %d upstream calls", upstreamCalls.Load())
+	}
+
+	// Authorized calls succeed up to MaxTotalRuns=2, then 3rd is rejected with 429.
+	postAuthedRun := func() int {
+		req, _ := http.NewRequest(http.MethodPost, harness.URL+"/run", strings.NewReader(`{"case_id":"c1","bench_version":9,"user_input":"hi"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer secret-caller-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := postAuthedRun(); got != http.StatusOK {
+		t.Fatalf("run 1 status=%d, want 200", got)
+	}
+	if got := postAuthedRun(); got != http.StatusOK {
+		t.Fatalf("run 2 status=%d, want 200", got)
+	}
+	if got := postAuthedRun(); got != http.StatusTooManyRequests {
+		t.Fatalf("run 3 status=%d, want 429", got)
+	}
+	if upstreamCalls.Load() != 2 {
+		t.Fatalf("upstream calls=%d, want 2", upstreamCalls.Load())
+	}
+
+	// Token-budget ceiling check.
+	tokenCapped := NewOracle(OracleConfig{
+		BaseURL: mockLLM.URL,
+		APIKey:  "k",
+		RunLimits: RunLimits{
+			MaxRunsPerMinute: 100,
+			Burst:            100,
+			MaxTotalRuns:     100,
+			MaxTotalTokens:   500,
+		},
+		NowFunc: func() time.Time { return now },
+	})
+	if _, err := tokenCapped.Run(t.Context(), RunRequest{CaseID: "c1", BenchVersion: 9, UserInput: "hi"}); err != nil {
+		t.Fatalf("first run under token cap failed: %v", err)
+	}
+	// First run consumed 320 actual tokens; second run estimates ~250+ tokens > 500 cap.
+	if _, err := tokenCapped.Run(t.Context(), RunRequest{CaseID: "c2", BenchVersion: 9, UserInput: "hi"}); !errors.Is(err, ErrRunLimitExceeded) {
+		t.Fatalf("expected ErrRunLimitExceeded on token cap, got %v", err)
+	}
+
+	// Per-minute rate limiter check (burst=1, 1/min).
+	rateCapped := NewOracle(OracleConfig{
+		BaseURL: mockLLM.URL,
+		APIKey:  "k",
+		RunLimits: RunLimits{
+			MaxRunsPerMinute: 1,
+			Burst:            1,
+			MaxTotalRuns:     100,
+			MaxTotalTokens:   100_000,
+		},
+		NowFunc: func() time.Time { return now },
+	})
+	if _, err := rateCapped.Run(t.Context(), RunRequest{CaseID: "c1", BenchVersion: 9, UserInput: "hi"}); err != nil {
+		t.Fatalf("first run under rate cap failed: %v", err)
+	}
+	if _, err := rateCapped.Run(t.Context(), RunRequest{CaseID: "c2", BenchVersion: 9, UserInput: "hi"}); !errors.Is(err, ErrRunLimitExceeded) {
+		t.Fatalf("expected ErrRunLimitExceeded on rate cap, got %v", err)
+	}
+}
+
+func TestValidateBindPosture(t *testing.T) {
+	if err := validateBindPosture("0.0.0.0", "", ""); err == nil {
+		t.Fatal("expected non-loopback bind without auth outside sandbox to fail")
+	}
+	if err := validateBindPosture("127.0.0.1", "", ""); err != nil {
+		t.Fatalf("loopback bind should pass: %v", err)
+	}
+	if err := validateBindPosture("0.0.0.0", "platform", ""); err != nil {
+		t.Fatalf("sandbox platform bind should pass: %v", err)
+	}
+	if err := validateBindPosture("0.0.0.0", "", "secret"); err != nil {
+		t.Fatalf("authenticated non-loopback bind should pass: %v", err)
+	}
+}
+
+func TestSeedMemoryBoundsAreAtomicAndEnforced(t *testing.T) {
+	oracle := NewOracle(OracleConfig{
+		MemoryLimits: MemoryLimits{
+			MaxUsers:        2,
+			MaxPairsPerUser: 2,
+			MaxTotalPairs:   3,
+			MaxTotalBytes:   200,
+		},
+	})
+	harness := httptest.NewServer(newHandler(oracle))
+	defer harness.Close()
+
+	postSeed := func(req SeedRequest) int {
+		b, _ := json.Marshal(req)
+		resp, err := http.Post(harness.URL+"/seed", "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if got := postSeed(SeedRequest{
+		UserID: "u1",
+		Pairs:  []MemoryPair{{PairID: "p1", Prompt: "hello", Response: "world"}},
+	}); got != http.StatusOK {
+		t.Fatalf("seed u1 status=%d, want 200", got)
+	}
+	if got := postSeed(SeedRequest{
+		UserID: "u2",
+		Pairs:  []MemoryPair{{PairID: "p1", Prompt: "foo", Response: "bar"}},
+	}); got != http.StatusOK {
+		t.Fatalf("seed u2 status=%d, want 200", got)
+	}
+	// Third distinct user exceeds MaxUsers=2 -> 413 and state unchanged.
+	if got := postSeed(SeedRequest{
+		UserID: "u3",
+		Pairs:  []MemoryPair{{PairID: "p1", Prompt: "x", Response: "y"}},
+	}); got != http.StatusRequestEntityTooLarge {
+		t.Fatalf("seed u3 status=%d, want 413", got)
+	}
+	// Per-user limit: adding 2 new pairs to u1 (already has 1) exceeds MaxPairsPerUser=2;
+	// rejection must be atomic (neither new pair added).
+	if got := postSeed(SeedRequest{
+		UserID: "u1",
+		Pairs: []MemoryPair{
+			{PairID: "p2", Prompt: "ok", Response: "ok"},
+			{PairID: "p3", Prompt: "too-many", Response: "nope"},
+		},
+	}); got != http.StatusRequestEntityTooLarge {
+		t.Fatalf("seed u1 overflow status=%d, want 413", got)
+	}
+	if got := oracle.store.PairsFor("u1"); len(got) != 1 || got[0].PairID != "p1" {
+		t.Fatalf("atomic rollback failed, u1 pairs=%+v", got)
+	}
+	// Byte limit exceeded -> 413 and existing pair intact.
+	if got := postSeed(SeedRequest{
+		UserID: "u1",
+		Pairs:  []MemoryPair{{PairID: "p2", Prompt: strings.Repeat("a", 250), Response: "b"}},
+	}); got != http.StatusRequestEntityTooLarge {
+		t.Fatalf("seed byte overflow status=%d, want 413", got)
+	}
+	if got := oracle.store.PairsFor("u1"); len(got) != 1 || got[0].PairID != "p1" {
+		t.Fatalf("byte overflow mutated u1 state: %+v", got)
+	}
+}
+
+func TestAnonymousSeedIDsNeverOverwriteCallerSuppliedPairs(t *testing.T) {
+	store := NewMemoryStore()
+	if _, err := store.Seed(SeedRequest{
+		UserID: "u1",
+		Pairs: []MemoryPair{
+			{Prompt: "anon one", Response: "r1"},
+			{Prompt: "anon two", Response: "r2"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Seed(SeedRequest{
+		UserID: "u1",
+		Pairs: []MemoryPair{
+			{PairID: "_anon-6", Prompt: "caller supplied", Response: "keep me"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Seed(SeedRequest{
+		UserID: "u1",
+		Pairs: []MemoryPair{
+			{Prompt: "anon three", Response: "r3"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pairs := store.PairsFor("u1")
+	if len(pairs) != 4 {
+		t.Fatalf("got %d pairs, want 4: %+v", len(pairs), pairs)
+	}
+	foundCaller := false
+	for _, p := range pairs {
+		if p.PairID == "_anon-6" && p.Prompt == "caller supplied" {
+			foundCaller = true
+		}
+	}
+	if !foundCaller {
+		t.Fatalf("caller-supplied _anon-6 pair was overwritten: %+v", pairs)
+	}
+}
+
 func TestMemoryStoreIdempotentUpsertAndBM25OverflowFallback(t *testing.T) {
 	store := NewMemoryStore()
-	res := store.Seed(SeedRequest{
+	res, err := store.Seed(SeedRequest{
 		UserID: "u1",
 		Pairs: []MemoryPair{
 			{PairID: "p1", Timestamp: "2026-01-01T00:00:00Z", Prompt: "Favorite city is Oslo", Response: "Noted"},
 			{PairID: "p2", Timestamp: "2026-01-02T00:00:00Z", Prompt: "Favorite color is blue", Response: "Noted"},
 		},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if res.Pairs != 2 {
 		t.Fatalf("seed pairs=%d, want 2", res.Pairs)
 	}
 	// Upsert p1 with updated text: should replace, not duplicate.
-	store.Seed(SeedRequest{
+	if _, err := store.Seed(SeedRequest{
 		UserID: "u1",
 		Pairs: []MemoryPair{
 			{PairID: "p1", Timestamp: "2026-01-01T00:00:00Z", Prompt: "Favorite city is Lisbon", Response: "Updated"},
 		},
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	pairs := store.PairsFor("u1")
 	if len(pairs) != 2 || !strings.Contains(pairs[0].Prompt, "Lisbon") {
 		t.Fatalf("upsert failed: %+v", pairs)
@@ -316,6 +653,137 @@ func TestMemoryStoreIdempotentUpsertAndBM25OverflowFallback(t *testing.T) {
 	idxNew := strings.Index(formatted, "$5,750")
 	if idxOld < 0 || idxNew < 0 || idxOld >= idxNew {
 		t.Fatalf("BM25 fallback missed or misordered Zeltron pairs:\n%s", formatted)
+	}
+}
+
+func TestBM25OversizedTopEntryRespectsByteBudgetAndUTF8Boundary(t *testing.T) {
+	// Top-ranked pair exceeds maxChars and has multibyte UTF-8 runes crossing
+	// the truncation boundary; second smaller pair must NOT be appended.
+	pairs := []MemoryPair{
+		{
+			PairID:   "p-big",
+			Prompt:   "Zeltron budget details: " + strings.Repeat("€", 40),
+			Response: "Recorded.",
+		},
+		{
+			PairID:   "p-small",
+			Prompt:   "SMALL_OTHER_PAIR",
+			Response: "ok",
+		},
+	}
+	const maxBytes = 50
+	out := formatMemories(pairs, "Zeltron budget", maxBytes)
+	if len(out) > maxBytes {
+		t.Fatalf("output length %d exceeded budget %d: %q", len(out), maxBytes, out)
+	}
+	if !utf8.ValidString(out) {
+		t.Fatalf("truncated output is not valid UTF-8: %q", out)
+	}
+	if strings.Contains(out, "SMALL_OTHER_PAIR") {
+		t.Fatalf("smaller fallback pair should not be appended after oversized top entry: %q", out)
+	}
+}
+
+func TestRunErrorHidesUpstreamDetailsFromCaller(t *testing.T) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "INTERNAL_UPSTREAM_SECRET_TRACE_12345", http.StatusBadRequest)
+	}))
+	defer mockLLM.Close()
+
+	harness := httptest.NewServer(newHandler(NewOracle(OracleConfig{
+		BaseURL: mockLLM.URL,
+		APIKey:  "k",
+	})))
+	defer harness.Close()
+
+	resp, err := http.Post(harness.URL+"/run", "application/json", strings.NewReader(`{"case_id":"c-err","bench_version":9,"user_input":"hi"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status=%d, want 500", resp.StatusCode)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body["error"] != "oracle run failed" {
+		t.Fatalf("error=%q, want generic message", body["error"])
+	}
+	if strings.Contains(body["error"], "INTERNAL_UPSTREAM_SECRET") || strings.Contains(body["error"], mockLLM.URL) {
+		t.Fatalf("upstream details leaked: %q", body["error"])
+	}
+}
+
+func TestGracefulShutdownWaitsForInFlightRun(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "drained-ok"}},
+			},
+			"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 2},
+		})
+	}))
+	defer mockLLM.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: newHandler(NewOracle(OracleConfig{BaseURL: mockLLM.URL, APIKey: "k"}))}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	serverDone := make(chan error, 1)
+	go func() {
+		serverDone <- runServer(ctx, srv, ln, 5*time.Second)
+	}()
+
+	respCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		resp, err := http.Post("http://"+ln.Addr().String()+"/run", "application/json", strings.NewReader(`{"case_id":"c-drain","bench_version":9,"user_input":"hi"}`))
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer resp.Body.Close()
+		var out RunResponse
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			errCh <- err
+			return
+		}
+		respCh <- out.FinalText
+	}()
+
+	<-started
+	cancel() // trigger graceful shutdown while /run is still in flight
+
+	// runServer must NOT exit before the in-flight handler finishes.
+	select {
+	case err := <-serverDone:
+		t.Fatalf("runServer exited before in-flight handler drained: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case err := <-errCh:
+		t.Fatalf("in-flight request failed during drain: %v", err)
+	case text := <-respCh:
+		if text != "drained-ok" {
+			t.Fatalf("drained response=%q, want drained-ok", text)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for in-flight request")
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatalf("runServer returned error: %v", err)
 	}
 }
 

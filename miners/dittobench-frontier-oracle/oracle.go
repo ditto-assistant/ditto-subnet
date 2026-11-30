@@ -9,7 +9,9 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +41,22 @@ const (
 	// locked scoring model's 131K-token context window.
 	DefaultMaxContextChars = 96_000
 
+	// Retained-memory admission bounds for MemoryStore. A maximal 8x80 oracle
+	// round seeds at most 640 users x 32 pairs = 20,480 pairs; a single
+	// generator pack has at most 2,000 pairs per user.
+	DefaultMaxSeedUsers        = 1_024
+	DefaultMaxSeedPairsPerUser = 4_096
+	DefaultMaxSeedTotalPairs   = 32_768
+	DefaultMaxSeedTotalBytes   = 64 << 20 // 64 MiB retained text cap
+
+	// Paid-inference admission bounds enforced on every /run call.
+	// A maximal 8x80 oracle round has 640 cases (case_concurrency <= 64) and
+	// uses ~2-3M total tokens; a canonical v18 run has ~350-500 cases.
+	DefaultMaxRunsPerMinute = 120
+	DefaultRunBurst         = 64
+	DefaultMaxTotalRuns     = 2_000
+	DefaultMaxTotalTokens   = 20_000_000
+
 	// CapabilityCaseScopedInference advertises case-scoped inference URL support.
 	CapabilityCaseScopedInference = "case_scoped_inference_v1"
 	// CapabilityMemoryOnlyOracle tells dittobench-api's frontier oracle runner
@@ -52,6 +70,19 @@ const (
 	maxChatAttempts     = 4
 	maxRetryAfterDelay  = 10 * time.Second
 	maxChatResponseSize = 4 << 20
+)
+
+var (
+	// ErrUntrustedInferenceURL is returned when a request's inference_base_url
+	// is malformed or does not match the configured trusted gateway origin and
+	// base path prefix.
+	ErrUntrustedInferenceURL = errors.New("untrusted inference_base_url")
+	// ErrSeedLimitExceeded is returned when a /seed wave would exceed retained
+	// memory limits on users, pairs, or total bytes.
+	ErrSeedLimitExceeded = errors.New("seed memory limit exceeded")
+	// ErrRunLimitExceeded is returned when a /run request exceeds the configured
+	// rate limit, lifetime run cap, or lifetime token budget.
+	ErrRunLimitExceeded = errors.New("run admission limit exceeded")
 )
 
 // oracleSystemPrompt is values-free and instructs the model to answer directly
@@ -121,11 +152,36 @@ type RunResponse struct {
 	LatencyMs    int64              `json:"latency_ms"`
 }
 
+// MemoryLimits bounds retained heap usage in MemoryStore.
+type MemoryLimits struct {
+	MaxUsers        int
+	MaxPairsPerUser int
+	MaxTotalPairs   int
+	MaxTotalBytes   int64
+}
+
+func (l MemoryLimits) withDefaults() MemoryLimits {
+	if l.MaxUsers <= 0 {
+		l.MaxUsers = DefaultMaxSeedUsers
+	}
+	if l.MaxPairsPerUser <= 0 {
+		l.MaxPairsPerUser = DefaultMaxSeedPairsPerUser
+	}
+	if l.MaxTotalPairs <= 0 {
+		l.MaxTotalPairs = DefaultMaxSeedTotalPairs
+	}
+	if l.MaxTotalBytes <= 0 {
+		l.MaxTotalBytes = DefaultMaxSeedTotalBytes
+	}
+	return l
+}
+
 type storedPair struct {
 	pair       MemoryPair
 	parsedTime time.Time
 	hasTime    bool
 	seq        uint64
+	sizeBytes  int64
 }
 
 type userMemory struct {
@@ -133,60 +189,169 @@ type userMemory struct {
 	nextID uint64
 }
 
-// MemoryStore keeps per-user seeded memory pairs purely in RAM.
+// MemoryStore keeps per-user seeded memory pairs purely in RAM with strict
+// admission bounds so repeated or oversized /seed requests cannot exhaust heap.
 // Upserts are idempotent on (user_id, pair_id) and require zero disk or
 // embedding calls.
 type MemoryStore struct {
-	mu    sync.RWMutex
-	users map[string]*userMemory
+	mu         sync.RWMutex
+	limits     MemoryLimits
+	users      map[string]*userMemory
+	totalPairs int
+	totalBytes int64
 }
 
-// NewMemoryStore creates an empty in-memory store.
-func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{users: make(map[string]*userMemory)}
+// NewMemoryStore creates an empty in-memory store with the given limits
+// (falling back to safe defaults for any non-positive field).
+func NewMemoryStore(limits ...MemoryLimits) *MemoryStore {
+	var cfg MemoryLimits
+	if len(limits) > 0 {
+		cfg = limits[0]
+	}
+	return &MemoryStore{
+		limits: cfg.withDefaults(),
+		users:  make(map[string]*userMemory),
+	}
 }
 
-// Seed upserts all pairs for req.UserID (defaulting to DefaultUserID) and
-// returns the ingested counts.
-func (m *MemoryStore) Seed(req SeedRequest) SeedResponse {
+func pairByteSize(id string, p MemoryPair) int64 {
+	return int64(len(id) + len(p.PairID) + len(p.SessionID) + len(p.Timestamp) + len(p.Prompt) + len(p.Response))
+}
+
+// Seed atomically validates retention limits and upserts all pairs for
+// req.UserID (defaulting to DefaultUserID). If the wave would exceed any limit,
+// ErrSeedLimitExceeded is returned and stored state is left completely intact.
+func (m *MemoryStore) Seed(req SeedRequest) (SeedResponse, error) {
 	userID := strings.TrimSpace(req.UserID)
 	if userID == "" {
 		userID = DefaultUserID
 	}
 
 	m.mu.Lock()
-	um, ok := m.users[userID]
-	if !ok {
-		um = &userMemory{byID: make(map[string]storedPair, len(req.Pairs))}
-		m.users[userID] = um
+	defer m.mu.Unlock()
+
+	existingUser, userExists := m.users[userID]
+	if !userExists && len(m.users)+1 > m.limits.MaxUsers {
+		return SeedResponse{}, fmt.Errorf("%w: user limit (%d) reached", ErrSeedLimitExceeded, m.limits.MaxUsers)
 	}
+
+	// Stage resolved entries against a dry-run snapshot of counts/bytes before
+	// mutating m.users so an over-budget wave never partially commits.
+	type stagedEntry struct {
+		id         string
+		pair       MemoryPair
+		parsedTime time.Time
+		hasTime    bool
+		seq        uint64
+		sizeBytes  int64
+	}
+	staged := make([]stagedEntry, 0, len(req.Pairs))
+	batchSizes := make(map[string]int64, len(req.Pairs))
+	batchSeq := make(map[string]uint64, len(req.Pairs))
+
+	var simNextID uint64
+	simUserPairs := 0
+	if userExists {
+		simNextID = existingUser.nextID
+		simUserPairs = len(existingUser.byID)
+	}
+	simTotalPairs := m.totalPairs
+	simTotalBytes := m.totalBytes
+
+	keyExists := func(id string) bool {
+		if _, inBatch := batchSizes[id]; inBatch {
+			return true
+		}
+		if userExists {
+			_, inUser := existingUser.byID[id]
+			return inUser
+		}
+		return false
+	}
+
 	for _, p := range req.Pairs {
 		id := strings.TrimSpace(p.PairID)
 		if id == "" {
-			um.nextID++
-			id = fmt.Sprintf("_anon-%d", um.nextID)
+			for {
+				simNextID++
+				id = fmt.Sprintf("_anon-%d", simNextID)
+				if !keyExists(id) {
+					break
+				}
+			}
 		}
-		seq := um.nextID + 1
-		if existing, exists := um.byID[id]; exists {
-			seq = existing.seq
-		} else {
-			um.nextID = seq
+
+		var seq uint64
+		var prevSize int64
+		var alreadyStored bool
+		if prevBatchSize, inBatch := batchSizes[id]; inBatch {
+			alreadyStored = true
+			prevSize = prevBatchSize
+			seq = batchSeq[id]
+		} else if userExists {
+			if prev, inUser := existingUser.byID[id]; inUser {
+				alreadyStored = true
+				prevSize = prev.sizeBytes
+				seq = prev.seq
+			}
 		}
+		if !alreadyStored {
+			simNextID++
+			seq = simNextID
+			simUserPairs++
+			simTotalPairs++
+		}
+
+		newSize := pairByteSize(id, p)
+		simTotalBytes = simTotalBytes - prevSize + newSize
+
+		if simUserPairs > m.limits.MaxPairsPerUser {
+			return SeedResponse{}, fmt.Errorf("%w: per-user pair limit (%d) exceeded", ErrSeedLimitExceeded, m.limits.MaxPairsPerUser)
+		}
+		if simTotalPairs > m.limits.MaxTotalPairs {
+			return SeedResponse{}, fmt.Errorf("%w: total pair limit (%d) exceeded", ErrSeedLimitExceeded, m.limits.MaxTotalPairs)
+		}
+		if simTotalBytes > m.limits.MaxTotalBytes {
+			return SeedResponse{}, fmt.Errorf("%w: retained byte limit (%d) exceeded", ErrSeedLimitExceeded, m.limits.MaxTotalBytes)
+		}
+
+		batchSizes[id] = newSize
+		batchSeq[id] = seq
 		ts, hasTime := parseTimestamp(p.Timestamp)
-		um.byID[id] = storedPair{
+		staged = append(staged, stagedEntry{
+			id:         id,
 			pair:       p,
 			parsedTime: ts,
 			hasTime:    hasTime,
 			seq:        seq,
+			sizeBytes:  newSize,
+		})
+	}
+
+	// Commit staged mutations.
+	um := existingUser
+	if !userExists {
+		um = &userMemory{byID: make(map[string]storedPair, len(staged))}
+		m.users[userID] = um
+	}
+	for _, entry := range staged {
+		um.byID[entry.id] = storedPair{
+			pair:       entry.pair,
+			parsedTime: entry.parsedTime,
+			hasTime:    entry.hasTime,
+			seq:        entry.seq,
+			sizeBytes:  entry.sizeBytes,
 		}
 	}
-	m.mu.Unlock()
+	um.nextID = simNextID
+	m.totalPairs = simTotalPairs
+	m.totalBytes = simTotalBytes
 
 	return SeedResponse{
 		Pairs:    len(req.Pairs),
 		Subjects: countJSONArray(req.Subjects),
 		Links:    countJSONArray(req.Links),
-	}
+	}, nil
 }
 
 // PairsFor returns all seeded pairs for userID in deterministic chronological
@@ -340,6 +505,7 @@ func formatMemories(pairs []MemoryPair, question string, maxChars int) string {
 		if used+sep+entryLen > maxChars {
 			if len(picked) == 0 {
 				picked = append(picked, idx)
+				used = maxChars
 			}
 			continue
 		}
@@ -355,7 +521,11 @@ func formatMemories(pairs []MemoryPair, question string, maxChars int) string {
 		}
 		entry := rendered[idx]
 		if len(picked) == 1 && len(entry) > maxChars {
-			entry = entry[:maxChars]
+			cut := maxChars
+			for cut > 0 && entry[cut]&0xC0 == 0x80 {
+				cut--
+			}
+			entry = entry[:cut]
 		}
 		sb.WriteString(entry)
 	}
@@ -434,6 +604,100 @@ func bm25Scores(docs [][]string, query []string) []float64 {
 	return scores
 }
 
+// RunLimits enforces rate and lifetime spend caps on paid inference dispatches.
+type RunLimits struct {
+	MaxRunsPerMinute int
+	Burst            int
+	MaxTotalRuns     int64
+	MaxTotalTokens   int64
+}
+
+func (l RunLimits) withDefaults() RunLimits {
+	if l.MaxRunsPerMinute <= 0 {
+		l.MaxRunsPerMinute = DefaultMaxRunsPerMinute
+	}
+	if l.Burst <= 0 {
+		l.Burst = DefaultRunBurst
+	}
+	if l.Burst > l.MaxRunsPerMinute {
+		l.Burst = l.MaxRunsPerMinute
+	}
+	if l.MaxTotalRuns <= 0 {
+		l.MaxTotalRuns = DefaultMaxTotalRuns
+	}
+	if l.MaxTotalTokens <= 0 {
+		l.MaxTotalTokens = DefaultMaxTotalTokens
+	}
+	return l
+}
+
+type runLimiter struct {
+	mu          sync.Mutex
+	limits      RunLimits
+	tokens      float64
+	lastRefill  time.Time
+	totalRuns   int64
+	spentTokens int64
+	nowFunc     func() time.Time
+}
+
+func newRunLimiter(limits RunLimits, nowFunc func() time.Time) *runLimiter {
+	cfg := limits.withDefaults()
+	if nowFunc == nil {
+		nowFunc = time.Now
+	}
+	return &runLimiter{
+		limits:     cfg,
+		tokens:     float64(cfg.Burst),
+		lastRefill: nowFunc(),
+		nowFunc:    nowFunc,
+	}
+}
+
+// Admit checks the rate bucket, total run ceiling, and total token budget,
+// reserving estimatedPromptTokens up front so concurrent bursts cannot slip
+// past the spend ceiling.
+func (r *runLimiter) Admit(estimatedPromptTokens int64) error {
+	if estimatedPromptTokens < 1 {
+		estimatedPromptTokens = 1
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.totalRuns+1 > r.limits.MaxTotalRuns {
+		return fmt.Errorf("%w: total run budget (%d) exhausted", ErrRunLimitExceeded, r.limits.MaxTotalRuns)
+	}
+	if r.spentTokens+estimatedPromptTokens > r.limits.MaxTotalTokens {
+		return fmt.Errorf("%w: total token budget (%d) exhausted", ErrRunLimitExceeded, r.limits.MaxTotalTokens)
+	}
+
+	now := r.nowFunc()
+	elapsed := now.Sub(r.lastRefill)
+	if elapsed > 0 {
+		ratePerSec := float64(r.limits.MaxRunsPerMinute) / 60.0
+		r.tokens = math.Min(float64(r.limits.Burst), r.tokens+elapsed.Seconds()*ratePerSec)
+		r.lastRefill = now
+	}
+	if r.tokens < 1.0 {
+		return fmt.Errorf("%w: per-minute rate limit (%d/min) exceeded", ErrRunLimitExceeded, r.limits.MaxRunsPerMinute)
+	}
+	r.tokens -= 1.0
+	r.totalRuns++
+	r.spentTokens += estimatedPromptTokens
+	return nil
+}
+
+// Reconcile adjusts the lifetime token meter after a completion returns actual
+// provider usage (replacing the pre-flight estimate when actual > estimate).
+func (r *runLimiter) Reconcile(reserved, actual int64) {
+	if actual <= reserved {
+		return
+	}
+	r.mu.Lock()
+	r.spentTokens += actual - reserved
+	r.mu.Unlock()
+}
+
 // chatMessage is one OpenAI-compatible chat message.
 type chatMessage struct {
 	Role    string `json:"role"`
@@ -467,9 +731,13 @@ type OracleConfig struct {
 	BaseURL         string
 	APIKey          string
 	Model           string
+	AuthToken       string
 	MaxContextChars int
+	MemoryLimits    MemoryLimits
+	RunLimits       RunLimits
 	HTTPClient      *http.Client
 	RetryBaseDelay  time.Duration
+	NowFunc         func() time.Time
 }
 
 // OracleConfigFromEnv builds OracleConfig from standard DittoBench sandbox
@@ -496,26 +764,42 @@ func OracleConfigFromEnv() OracleConfig {
 	if model == "" {
 		model = DefaultModel
 	}
-	maxChars := DefaultMaxContextChars
-	if raw := strings.TrimSpace(os.Getenv("DITTOBENCH_ORACLE_MAX_CONTEXT_CHARS")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-			maxChars = parsed
-		}
-	}
 	return OracleConfig{
 		BaseURL:         baseURL,
 		APIKey:          apiKey,
 		Model:           model,
-		MaxContextChars: maxChars,
-		HTTPClient: &http.Client{
-			Timeout: 4 * time.Minute,
-			Transport: &http.Transport{
-				MaxIdleConns:        128,
-				MaxIdleConnsPerHost: 128,
-				IdleConnTimeout:     90 * time.Second,
-			},
+		AuthToken:       strings.TrimSpace(os.Getenv("DITTOBENCH_ORACLE_AUTH_TOKEN")),
+		MaxContextChars: envIntOr("DITTOBENCH_ORACLE_MAX_CONTEXT_CHARS", DefaultMaxContextChars),
+		MemoryLimits: MemoryLimits{
+			MaxUsers:        envIntOr("DITTOBENCH_ORACLE_MAX_SEED_USERS", DefaultMaxSeedUsers),
+			MaxPairsPerUser: envIntOr("DITTOBENCH_ORACLE_MAX_SEED_PAIRS_PER_USER", DefaultMaxSeedPairsPerUser),
+			MaxTotalPairs:   envIntOr("DITTOBENCH_ORACLE_MAX_SEED_TOTAL_PAIRS", DefaultMaxSeedTotalPairs),
+			MaxTotalBytes:   envInt64Or("DITTOBENCH_ORACLE_MAX_SEED_TOTAL_BYTES", DefaultMaxSeedTotalBytes),
 		},
+		RunLimits: RunLimits{
+			MaxRunsPerMinute: envIntOr("DITTOBENCH_ORACLE_MAX_RUNS_PER_MIN", DefaultMaxRunsPerMinute),
+			Burst:            envIntOr("DITTOBENCH_ORACLE_RUN_BURST", DefaultRunBurst),
+			MaxTotalRuns:     envInt64Or("DITTOBENCH_ORACLE_MAX_TOTAL_RUNS", DefaultMaxTotalRuns),
+			MaxTotalTokens:   envInt64Or("DITTOBENCH_ORACLE_MAX_TOTAL_TOKENS", DefaultMaxTotalTokens),
+		},
+		HTTPClient:     newDefaultHTTPClient(),
 		RetryBaseDelay: 250 * time.Millisecond,
+	}
+}
+
+func newDefaultHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 4 * time.Minute,
+		// Refuse redirects so an upstream 3xx can never redirect the
+		// Authorization header to another origin.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: &http.Transport{
+			MaxIdleConns:        128,
+			MaxIdleConnsPerHost: 128,
+			IdleConnTimeout:     90 * time.Second,
+		},
 	}
 }
 
@@ -528,10 +812,29 @@ func firstEnv(keys ...string) string {
 	return ""
 }
 
+func envIntOr(key string, fallback int) int {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+func envInt64Or(key string, fallback int64) int64 {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return fallback
+}
+
 // Oracle serves memory-only /seed and /run requests with zero tool definitions.
 type Oracle struct {
-	store *MemoryStore
-	cfg   OracleConfig
+	store   *MemoryStore
+	limiter *runLimiter
+	cfg     OracleConfig
 }
 
 // NewOracle constructs an Oracle instance.
@@ -543,14 +846,15 @@ func NewOracle(cfg OracleConfig) *Oracle {
 		cfg.MaxContextChars = DefaultMaxContextChars
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 4 * time.Minute}
+		cfg.HTTPClient = newDefaultHTTPClient()
 	}
 	if cfg.RetryBaseDelay <= 0 {
 		cfg.RetryBaseDelay = 250 * time.Millisecond
 	}
 	return &Oracle{
-		store: NewMemoryStore(),
-		cfg:   cfg,
+		store:   NewMemoryStore(cfg.MemoryLimits),
+		limiter: newRunLimiter(cfg.RunLimits, cfg.NowFunc),
+		cfg:     cfg,
 	}
 }
 
@@ -560,8 +864,8 @@ func SupportsBenchVersion(v int) bool {
 	return v == 0 || (v >= MinSupportedBenchVersion && v <= MaxSupportedBenchVersion)
 }
 
-// Seed ingests a wave of memory pairs into RAM.
-func (o *Oracle) Seed(req SeedRequest) SeedResponse {
+// Seed ingests a wave of memory pairs into RAM subject to MemoryLimits.
+func (o *Oracle) Seed(req SeedRequest) (SeedResponse, error) {
 	return o.store.Seed(req)
 }
 
@@ -572,9 +876,22 @@ func (o *Oracle) Run(ctx context.Context, req RunRequest) (RunResponse, error) {
 		return RunResponse{}, fmt.Errorf("unsupported bench_version %d", req.BenchVersion)
 	}
 
+	// Validate destination before charging admission or building an outbound
+	// request: untrusted/malformed inference_base_url values are rejected
+	// fail-closed and never receive o.cfg.APIKey or memory context.
+	endpoint, err := resolveInferenceEndpoint(o.cfg.BaseURL, req.InferenceBaseURL)
+	if err != nil {
+		return RunResponse{}, err
+	}
+
 	pairs := o.store.PairsFor(req.UserID)
 	memoriesBlock := formatMemories(pairs, req.UserInput, o.cfg.MaxContextChars)
 	userMessage := fmt.Sprintf("Memory records (chronological order):\n%s\n\nQuestion:\n%s", memoriesBlock, req.UserInput)
+
+	estimatedPromptTokens := int64((len(oracleSystemPrompt)+len(userMessage))/4 + 16)
+	if err := o.limiter.Admit(estimatedPromptTokens); err != nil {
+		return RunResponse{}, err
+	}
 
 	payload := chatCompletionRequest{
 		Model: o.cfg.Model,
@@ -587,16 +904,11 @@ func (o *Oracle) Run(ctx context.Context, req RunRequest) (RunResponse, error) {
 		Stream:      false,
 	}
 
-	baseURL := strings.TrimSpace(req.InferenceBaseURL)
-	if baseURL == "" {
-		baseURL = o.cfg.BaseURL
-	}
-	endpoint := chatCompletionsEndpoint(baseURL)
-
 	completion, err := o.callChatWithRetry(ctx, endpoint, req.CaseID, payload)
 	if err != nil {
 		return RunResponse{}, err
 	}
+	o.limiter.Reconcile(estimatedPromptTokens, completion.Usage.PromptTokens+completion.Usage.CompletionTokens)
 
 	if len(completion.Choices) == 0 {
 		return RunResponse{}, errors.New("chat completion returned no choices")
@@ -613,6 +925,110 @@ func (o *Oracle) Run(ctx context.Context, req RunRequest) (RunResponse, error) {
 		OutputTokens: completion.Usage.CompletionTokens,
 		LatencyMs:    time.Since(started).Milliseconds(),
 	}, nil
+}
+
+// resolveInferenceEndpoint resolves the chat completions endpoint and verifies
+// that any caller-supplied reqBaseURL shares the exact parsed origin (scheme
+// and normalized host:port) and clean base path prefix of cfgBaseURL.
+func resolveInferenceEndpoint(cfgBaseURL, reqBaseURL string) (string, error) {
+	cfgURL, err := parseStrictHTTPURL(cfgBaseURL)
+	if err != nil {
+		return "", fmt.Errorf("%w: configured inference base URL is invalid", ErrUntrustedInferenceURL)
+	}
+	if strings.TrimSpace(reqBaseURL) == "" {
+		return chatCompletionsEndpoint(cfgURL.String()), nil
+	}
+	reqURL, err := parseStrictHTTPURL(reqBaseURL)
+	if err != nil {
+		return "", fmt.Errorf("%w: malformed request URL", ErrUntrustedInferenceURL)
+	}
+	if !sameTrustedOriginAndPrefix(cfgURL, reqURL) {
+		return "", fmt.Errorf("%w: origin or path does not match configured gateway", ErrUntrustedInferenceURL)
+	}
+	return chatCompletionsEndpoint(reqURL.String()), nil
+}
+
+func parseStrictHTTPURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("empty URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, errors.New("unsupported scheme")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return nil, errors.New("missing host")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("userinfo, query, and fragment are forbidden")
+	}
+	// Reject path traversal segments or backslashes before normalization.
+	if strings.Contains(u.Path, "\\") || strings.Contains(u.RawPath, "\\") {
+		return nil, errors.New("backslash in path")
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == ".." || seg == "." {
+			return nil, errors.New("dot segment in path")
+		}
+	}
+	u.Scheme = scheme
+	return u, nil
+}
+
+func canonicalHostPort(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]:" + port
+	}
+	return host + ":" + port
+}
+
+func cleanBasePath(rawPath string) string {
+	if rawPath == "" {
+		return "/"
+	}
+	cleaned := path.Clean("/" + rawPath)
+	return cleaned
+}
+
+func sameTrustedOriginAndPrefix(cfgURL, candidateURL *url.URL) bool {
+	if cfgURL.Scheme != candidateURL.Scheme {
+		return false
+	}
+	if canonicalHostPort(cfgURL) != canonicalHostPort(candidateURL) {
+		return false
+	}
+	cfgPath := cleanBasePath(cfgURL.Path)
+	candPath := cleanBasePath(candidateURL.Path)
+	if cfgPath == "/" {
+		return true
+	}
+	return candPath == cfgPath || strings.HasPrefix(candPath, cfgPath+"/")
+}
+
+func isTrustedCredentialTarget(cfgBaseURL, endpoint string) bool {
+	cfgURL, err := parseStrictHTTPURL(cfgBaseURL)
+	if err != nil {
+		return false
+	}
+	targetURL, err := parseStrictHTTPURL(endpoint)
+	if err != nil {
+		return false
+	}
+	return sameTrustedOriginAndPrefix(cfgURL, targetURL)
 }
 
 func chatCompletionsEndpoint(baseURL string) string {
@@ -634,6 +1050,8 @@ func (o *Oracle) callChatWithRetry(
 		return chatCompletionResponse{}, fmt.Errorf("marshal chat request: %w", err)
 	}
 
+	attachAPIKey := o.cfg.APIKey != "" && isTrustedCredentialTarget(o.cfg.BaseURL, endpoint)
+
 	var lastErr error
 	for attempt := 0; attempt < maxChatAttempts; attempt++ {
 		if ctx.Err() != nil {
@@ -645,7 +1063,7 @@ func (o *Oracle) callChatWithRetry(
 			return chatCompletionResponse{}, fmt.Errorf("build chat request: %w", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if o.cfg.APIKey != "" {
+		if attachAPIKey {
 			req.Header.Set("Authorization", "Bearer "+o.cfg.APIKey)
 		}
 		if strings.TrimSpace(caseID) != "" {

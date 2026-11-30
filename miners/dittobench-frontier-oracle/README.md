@@ -34,6 +34,16 @@ already chronologically ordered). This harness:
   completely untouched). Even on older scorers that still post the v18 tool
   catalog to `/run`, this harness skips `tools` during JSON decode and sends
   zero tool definitions to the model.
+- **Hardened admission & credential safety**:
+  - Validates caller-supplied `inference_base_url` against the configured
+    gateway's exact parsed origin and base path prefix before forwarding any
+    request or bearer credential, and disables HTTP redirects.
+  - Enforces bounded `/seed` heap limits (32 MiB request cap, 1,024 users,
+    4,096 pairs/user, 32,768 total pairs, 64 MiB retained text) atomically.
+  - Enforces `/run` rate and lifetime spend budgets (120 runs/min, 2,000 total
+    runs, 20M total tokens per container), supports bearer caller auth via
+    `DITTOBENCH_ORACLE_AUTH_TOKEN`, and defaults to `127.0.0.1` outside the
+    validator/screener sandbox (`DITTOBENCH_PROVIDER=platform|chutes`).
 
 ## Local testing
 
