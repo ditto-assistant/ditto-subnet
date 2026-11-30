@@ -262,26 +262,26 @@ describe('generator competition MCP tools', () => {
       await readOnly.server.close()
     }
 
-    // A read-level account holding the scope cannot fix it by reauthorizing,
-    // so the refusal says so instead of sending the operator round in circles.
-    const readLevel = createBackroomMcpServer({
-      session: { ...session, accessLevel: 'read' },
-      scopes: [BACKROOM_READ_SCOPE, BACKROOM_ARTIFACT_SCOPE],
-      clientName: 'Test client',
-    })
-    const readLevelClient = new Client({ name: 'generator-test', version: '1.0.0' })
-    const [left, right] = InMemoryTransport.createLinkedPair()
-    await Promise.all([readLevel.connect(right), readLevelClient.connect(left)])
-    try {
-      const refused = await readLevelClient.callTool({
-        name: 'download_generator_source_archive', arguments: { submissionId: SUBMISSION },
+    // A read-level account can never be granted the artifact scope, with or
+    // without it on the token, so the refusal says reauthorizing will not help.
+    for (const scopes of [[BACKROOM_READ_SCOPE], [BACKROOM_READ_SCOPE, BACKROOM_ARTIFACT_SCOPE]]) {
+      const readLevel = createBackroomMcpServer({
+        session: { ...session, accessLevel: 'read' }, scopes, clientName: 'Test client',
       })
-      expect(refused.isError).toBe(true)
-      expect(JSON.stringify(refused.content)).toContain('Reauthorizing will not help')
-      expect(fetchMock).not.toHaveBeenCalled()
-    } finally {
-      await readLevelClient.close()
-      await readLevel.close()
+      const readLevelClient = new Client({ name: 'generator-test', version: '1.0.0' })
+      const [left, right] = InMemoryTransport.createLinkedPair()
+      await Promise.all([readLevel.connect(right), readLevelClient.connect(left)])
+      try {
+        const refused = await readLevelClient.callTool({
+          name: 'download_generator_source_archive', arguments: { submissionId: SUBMISSION },
+        })
+        expect(refused.isError).toBe(true)
+        expect(JSON.stringify(refused.content)).toContain('Reauthorizing will not help')
+        expect(fetchMock).not.toHaveBeenCalled()
+      } finally {
+        await readLevelClient.close()
+        await readLevel.close()
+      }
     }
 
     const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_ARTIFACT_SCOPE])

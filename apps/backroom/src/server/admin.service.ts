@@ -366,6 +366,7 @@ import {
   screeningArtifactInputSchema,
   screeningArtifactSchema,
   archiveChunkSchema,
+  ARCHIVE_CHUNK_TIMEOUT_MS,
   screeningFailureDiagnosticInputSchema,
   v13GenerationGroupInputSchema,
   v13GenerationGroupSchema,
@@ -3529,7 +3530,7 @@ export async function downloadScreeningArtifact(rawInput: unknown, actor: string
   return archiveChunkSchema.parse(
     await platformAdminRequest(
       `/api/v1/admin/screening-submissions/${encodeURIComponent(input.agentId)}/artifact-bytes?${query}`,
-      { actor },
+      { actor, timeoutMs: ARCHIVE_CHUNK_TIMEOUT_MS },
     ),
   )
 }

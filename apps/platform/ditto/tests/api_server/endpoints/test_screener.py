@@ -51,6 +51,7 @@ from ditto.api_models.system_health import (
     system_metrics_signing_token,
 )
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_server.admin_artifact_download import VERIFIED_TARBALLS
 from ditto.api_server.datapipeline import DataPipelineError, NullGenerator
 from ditto.api_server.dependencies import (
     get_chain_client,
@@ -14629,12 +14630,18 @@ class TestQuarantineSourceInspection:
         ]
         assert {row.artifact_sha256 for row in rows} == {payload["sha256"]}
 
+        # Paging read the object from storage once, not once per chunk.
+        storage.get_object.assert_awaited_once()
+
+        VERIFIED_TARBALLS.clear()
         storage.get_object.return_value = body[:-1] + bytes([body[-1] ^ 0xFF])
         tampered = await client.get(url, headers=_ADMIN_HEADERS)
         assert tampered.status_code == 502
         async with session_maker() as s:
             after = (await s.scalars(select(ArtifactFetchAudit))).all()
         assert len(after) == len(rows)  # a refused download leaves no row
+        # A tampered object is never admitted to the cache either.
+        assert VERIFIED_TARBALLS.get(str(agent_id), payload["sha256"]) is None
 
     async def test_excerpt_reads_bounded_flagged_lines(
         self,

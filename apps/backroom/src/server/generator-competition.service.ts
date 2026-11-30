@@ -1,4 +1,4 @@
-import { archiveChunkSchema } from '../lib/admin.schemas'
+import { ARCHIVE_CHUNK_TIMEOUT_MS, archiveChunkSchema } from '../lib/admin.schemas'
 import {
   closeGeneratorRoundInputSchema,
   defaultGeneratorResponseSchema,
@@ -181,7 +181,7 @@ export async function downloadGeneratorSourceArchive(rawInput: unknown, actor: s
   return archiveChunkSchema.parse(
     await platformAdminRequest(
       `${BASE}/submissions/${encodeURIComponent(input.submissionId)}/source-archive?${query}`,
-      { actor },
+      { actor, timeoutMs: ARCHIVE_CHUNK_TIMEOUT_MS },
     ),
   )
 }

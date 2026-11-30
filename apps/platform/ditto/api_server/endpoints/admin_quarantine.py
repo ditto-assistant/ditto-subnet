@@ -119,7 +119,9 @@ from ditto.api_models.validator import ArtifactResponse
 from ditto.api_server.admin_artifact_download import (
     DEFAULT_ARCHIVE_CHUNK_BYTES,
     MAX_ARCHIVE_CHUNK_BYTES,
-    verified_chunk,
+    VERIFIED_TARBALLS,
+    cut_chunk,
+    verify_archive,
 )
 from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.benchmark_rollout import (
@@ -5659,28 +5661,33 @@ async def download_screening_artifact(
 
     Any status. Unlike the presigned URL, the bytes come back through the
     operator connection itself, so a client without object-store egress can
-    still save and audit the exact artifact. Every chunk re-hashes the whole
-    stored tarball against ``Agent.sha256`` and leaves one audit row.
+    still save and audit the exact artifact. Every chunk is cut from the whole
+    stored tarball after it matched ``Agent.sha256`` (verified on first read
+    and held briefly in a bounded cache keyed on that digest), and every chunk
+    leaves one audit row.
     """
     if x_admin_actor is None or not 1 <= len(x_admin_actor) <= 120:
         raise HTTPException(status_code=422, detail="X-Admin-Actor is required")
     agent = await session.get(Agent, agent_id)
     if agent is None:
         raise HTTPException(status_code=404, detail="agent not found")
-    try:
-        tar_bytes = await storage.get_object(
-            key=f"{agent_id}/agent.tar.gz", max_bytes=MAX_TARBALL_BYTES
-        )
-    except ObjectDownloadFailedError as error:
-        raise HTTPException(
-            status_code=502, detail="artifact is unavailable in storage"
-        ) from error
+    # Paging reuses the bytes verified on the first chunk instead of
+    # re-reading the whole object from storage for every range.
+    tar_bytes = VERIFIED_TARBALLS.get(str(agent_id), agent.sha256)
+    if tar_bytes is None:
+        try:
+            fetched = await storage.get_object(
+                key=f"{agent_id}/agent.tar.gz", max_bytes=MAX_TARBALL_BYTES
+            )
+        except ObjectDownloadFailedError as error:
+            raise HTTPException(
+                status_code=502, detail="artifact is unavailable in storage"
+            ) from error
+        await asyncio.to_thread(verify_archive, fetched, expected_sha256=agent.sha256)
+        VERIFIED_TARBALLS.put(str(agent_id), agent.sha256, fetched)
+        tar_bytes = fetched
     chunk = await asyncio.to_thread(
-        verified_chunk,
-        tar_bytes,
-        expected_sha256=agent.sha256,
-        offset=offset,
-        max_bytes=max_bytes,
+        cut_chunk, tar_bytes, offset=offset, max_bytes=max_bytes
     )
     await record_artifact_fetch(
         session,

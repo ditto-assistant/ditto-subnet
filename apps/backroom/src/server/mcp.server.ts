@@ -1239,14 +1239,14 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   }
   const artifact = async (operation: () => Promise<unknown>) => {
     if (!hasArtifactAccess(props)) {
-      // A token without the scope is normally stopped earlier by the HTTP
-      // 403 insufficient_scope step-up challenge, which compliant clients
-      // turn into a reauthorization. Reaching here without the scope means
-      // the client ignored that; with the scope it means the account itself
-      // is read-level, which no reauthorization can fix.
+      // The live account level decides the advice: a read-level account can
+      // never be granted the artifact scope (consent caps every grant to the
+      // live level), so telling it to reauthorize would loop. A write-level
+      // account without the scope (normally stopped earlier by the HTTP 403
+      // insufficient_scope step-up challenge) can fix it by reauthorizing.
       return errorResult(
-        props.scopes.includes(BACKROOM_ARTIFACT_SCOPE)
-          ? `This connection holds backroom:artifact:read, but ${props.session.email} is not a write-level Backroom administrator (BACKROOM_ADMIN_EMAILS), so private artifacts stay closed. Reauthorizing will not help; ask a Backroom administrator to add the account.`
+        props.session.accessLevel !== 'write'
+          ? `${props.session.email} is not a write-level Backroom administrator (BACKROOM_ADMIN_EMAILS), so private artifacts stay closed. Reauthorizing will not help; ask a Backroom administrator to add the account.`
           : 'This connection cannot download private artifacts. Reauthorize with backroom:artifact:read; production write access is not required.',
       )
     }
@@ -5066,7 +5066,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Download screening artifact bytes',
       description:
-        'Download the EXACT stored source tarball of one agent submission — any status (screening, quarantined, rejected, scored, superseded) — through this MCP connection, for clients that cannot reach the object store or want the bytes inline. Returns one byte range as data_base64 with kind, status, miner_hotkey, filename, sha256 (the recorded agent sha256), size_bytes, offset, chunk_bytes, chunk_sha256 and next_offset. Platform re-hashes the WHOLE stored tarball against sha256 before cutting every chunk (digest_verified is always true; a mismatch is a 502 and nothing is served). maxBytes defaults to 1 MiB and may be raised to 4 MiB; tarballs can reach 64 MiB, and each chunk call re-reads and re-verifies the whole object, so for a large tarball with network egress prefer get_screening_artifact (a five-minute signed URL; verify its sha256 yourself). To reassemble: decode each data_base64 in order starting at offset 0, follow next_offset until it is null, write the bytes to filename, and check `sha256sum` equals sha256. Every chunk leaves an artifact_fetch_audit row (endpoint admin.download_screening_artifact) under your operator identity; read them back with get_artifact_fetch_audit. Requires the dedicated backroom:artifact:read scope because miner source is sensitive.',
+        'Download the EXACT stored source tarball of one agent submission — any status (screening, quarantined, rejected, scored, superseded) — through this MCP connection, for clients that cannot reach the object store or want the bytes inline. Returns one byte range as data_base64 with kind, status, miner_hotkey, filename, sha256 (the recorded agent sha256), size_bytes, offset, chunk_bytes, chunk_sha256 and next_offset. Every chunk is cut from the WHOLE stored tarball after it matched sha256 (verified on first read, then held briefly in a bounded cache keyed on that digest; digest_verified is always true; a mismatch is a 502 and nothing is served). maxBytes defaults to 1 MiB and may be raised to 4 MiB; tarballs can reach 64 MiB, so for a large tarball with network egress prefer get_screening_artifact (a five-minute signed URL; verify its sha256 yourself). To reassemble: decode each data_base64 in order starting at offset 0, follow next_offset until it is null, write the bytes to filename, and check `sha256sum` equals sha256. Every chunk leaves an artifact_fetch_audit row (endpoint admin.download_screening_artifact) under your operator identity; read them back with get_artifact_fetch_audit. Requires the dedicated backroom:artifact:read scope because miner source is sensitive.',
       inputSchema: {
         agentId: sourceAgentId(),
         offset: z.number().int().min(0).default(0),

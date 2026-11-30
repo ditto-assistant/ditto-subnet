@@ -7128,6 +7128,9 @@ export const screeningArtifactSchema = z.object({
 // digest before cutting each chunk, and audits every chunk it serves.
 export const ARCHIVE_CHUNK_MAX_BYTES = 4 * 1024 * 1024
 export const ARCHIVE_CHUNK_DEFAULT_BYTES = 1024 * 1024
+// Platform reads and re-hashes the whole stored archive (agent tarballs reach
+// 64 MiB) before cutting a chunk, which can outlast the 20 s request default.
+export const ARCHIVE_CHUNK_TIMEOUT_MS = 120_000
 export const archiveChunkRangeInputSchema = {
   offset: z.number().int().min(0).default(0),
   maxBytes: z

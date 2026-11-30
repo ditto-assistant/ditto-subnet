@@ -1098,9 +1098,12 @@ whole of it. To reassemble, decode each chunk in order from offset 0, follow
 `next_offset` until it is null, write the result to `filename`, and check that
 `sha256sum` equals `sha256`.
 
-Before cutting every chunk, Platform re-hashes the whole stored archive
-against its recorded digest. A mismatch is a 502 and nothing is served, so
-`digest_verified` is always true on a response. For generators it also
+Every chunk is cut from the whole stored archive after it matched its
+recorded digest. A mismatch is a 502 and nothing is served, so
+`digest_verified` is always true on a response. A generator archive is
+re-hashed on every call. An agent tarball is verified on its first read and
+then held for up to ten minutes in a bounded in-process cache keyed on that
+digest, so paging does not re-download the object for each chunk. For generators it also
 re-derives the tree digest. `tree_sha256_verified` is null only when today's
 upload inspector no longer accepts the archive; the bytes are still
 digest-verified. Every chunk served writes one `artifact_fetch_audit` row under
@@ -1111,8 +1114,8 @@ no one needs production database access to obtain source.
 
 `get_screening_artifact` remains as an alternative for agent tarballs. It
 issues a five-minute signed object-store URL (also audited) and suits large
-tarballs, up to 64 MiB, when the client has network egress. The inline
-download re-reads and re-verifies the whole object on every chunk.
+tarballs, up to 64 MiB, when the client has network egress. Each inline
+chunk is one tool result, so a large tarball takes many calls.
 
 The public `/api/v1/public/dueling/generator-sources/{id}/archive` route is not
 an operator path. It serves only sources that a revealed dueling season
