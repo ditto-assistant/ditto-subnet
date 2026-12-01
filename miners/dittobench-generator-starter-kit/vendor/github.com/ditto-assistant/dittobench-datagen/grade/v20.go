@@ -154,16 +154,26 @@ func deadlineAfterBeforeV20(rest string) bool {
 		}
 		return ""
 	}
+	// pastVerbAt reports whether the verb at i, after one optional adverb
+	// ("even", "just"), is past: such a clause is history, not a deadline.
+	pastVerbAt := func(i int) bool {
+		verb := at(i)
+		if deadlineAdverbsV20[verb] {
+			verb = at(i + 1)
+		}
+		return verb != "" && pastFormV20(verb)
+	}
 	switch {
 	case at(0) == "tomorrow" || at(0) == "tonight":
 		return true
 	case at(0) == "next":
-		// "before next week" is a deadline; "before next week began" is history.
-		return at(2) == "" || !pastFormV20(at(2))
+		// "before next week" is a deadline; "before next week (even) began"
+		// is history.
+		return !pastVerbAt(2)
 	case at(0) == "the" && at(1) == "next" && at(2) == "week":
 		// Only "the next week": "before the next owner took over" is history,
 		// and so is a following past verb ("before the next week began").
-		return at(3) == "" || !pastFormV20(at(3))
+		return !pastVerbAt(3)
 	case at(0) == "the" && (at(1) == "deadline" || (at(1) == "due" && at(2) == "date")):
 		return true
 	case at(0) == "the" && at(1) == "end" && at(2) == "of":
