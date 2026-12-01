@@ -319,6 +319,9 @@ func TestMaskDeadlineBeforeV20(t *testing.T) {
 		"before we proceed":                     true,
 		"before you needed it":                  false,
 		"before they agreed":                    false,
+		"before i put the order in":             false,
+		"before we set it up":                   false,
+		"before the next week":                  true,
 		"owned it before we switched":           false,
 		"had it before you moved":               false,
 		"before they even left":                 false,
@@ -384,6 +387,27 @@ func TestV20ReviewRows(t *testing.T) {
 			if d := MemoryDeclines(PolicyFloorV20, tt.mc, resp); d != abstained {
 				t.Errorf("%q: MemoryDeclines=%v, grader abstained=%v", tt.text, d, abstained)
 			}
+		}
+	}
+}
+
+// TestAllOrderCaseClaimsV20 pins that the decline scope drops past markers
+// only when the claim matcher drops them for every claim of the case.
+func TestAllOrderCaseClaimsV20(t *testing.T) {
+	order := protocol.Claim{Kind: protocol.ClaimKindOrder}
+	entity := protocol.Claim{Kind: protocol.ClaimKindEntity}
+	status := protocol.Claim{Kind: protocol.ClaimKindStatus}
+	for name, tc := range map[string]struct {
+		claims []protocol.Claim
+		want   bool
+	}{
+		"order with entity sub-claims": {[]protocol.Claim{order, entity, entity}, true},
+		"mixed with a status claim":    {[]protocol.Claim{order, entity, status}, false},
+		"entity without an order":      {[]protocol.Claim{entity}, false},
+		"no claims":                    {nil, false},
+	} {
+		if got := allOrderCaseClaimsV20(protocol.MemoryCase{Claims: tc.claims}); got != tc.want {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
 		}
 	}
 }

@@ -157,6 +157,9 @@ func deadlineAfterBeforeV20(rest string) bool {
 	switch {
 	case at(0) == "tomorrow" || at(0) == "tonight" || at(0) == "next":
 		return true
+	case at(0) == "the" && at(1) == "next" && at(2) == "week":
+		// Only "the next week": "before the next owner took over" is history.
+		return true
 	case at(0) == "the" && (at(1) == "deadline" || (at(1) == "due" && at(2) == "date")):
 		return true
 	case at(0) == "the" && at(1) == "end" && at(2) == "of":
@@ -198,7 +201,16 @@ func pastFormV20(verb string) bool {
 	if strings.HasSuffix(verb, "ed") || strings.HasSuffix(verb, "'d") {
 		return true
 	}
-	return irregularPastV20[verb]
+	return irregularPastV20[verb] || zeroPastV20[verb]
+}
+
+// zeroPastV20 are verbs whose past tense is spelled like the present ("before
+// I put the order in"). After a pronoun they may be either, so they keep the
+// past marker: only a clearly present verb turns "before" into a deadline,
+// and an ambiguous one reads as v13..v19 read it.
+var zeroPastV20 = map[string]bool{
+	"put": true, "cut": true, "set": true, "let": true, "cost": true, "hit": true,
+	"shut": true, "read": true, "hurt": true, "spread": true, "quit": true, "split": true,
 }
 
 // presentEdV20 lists present-tense verbs spelled with a final "ed". An "-eed"
@@ -426,15 +438,27 @@ func declineScopeLexV20(mc protocol.MemoryCase, kind string, lex claimLexicon, p
 		lex = withAtomicCaseValuesV15(lex, mc, kind)
 	}
 	lex = withScopeRulesV20(lex, mc, kind, policy)
-	if policy.orderKeepsPastMarkers {
-		for _, claim := range mc.Claims {
-			if claim.Kind == protocol.ClaimKindOrder {
-				lex.pastStrong = nil
-				break
-			}
-		}
+	if policy.orderKeepsPastMarkers && allOrderCaseClaimsV20(mc) {
+		lex.pastStrong = nil
 	}
 	return lex
+}
+
+// allOrderCaseClaimsV20 reports whether every claim of mc falls under the
+// order-case past-marker exemption (orderCaseClaimV20). The decline scope
+// reads the reply once for the whole case, so it drops past markers only when
+// the claim matcher drops them for every claim; a mixed case keeps them, as
+// its non-order claims do.
+func allOrderCaseClaimsV20(mc protocol.MemoryCase) bool {
+	if len(mc.Claims) == 0 {
+		return false
+	}
+	for _, claim := range mc.Claims {
+		if !orderCaseClaimV20(mc, claim) {
+			return false
+		}
+	}
+	return true
 }
 
 // offeredGuessV20 mark a value offered as a guess, as assertedKnownValues
