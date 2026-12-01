@@ -188,12 +188,25 @@ var deadlineAdverbsV20 = map[string]bool{"even": true, "just": true, "finally": 
 var pastPeriodV20 = map[string]bool{"last": true, "that": true, "previous": true}
 
 // pastFormV20 reports whether a verb is in the past tense or a past
-// auxiliary: a regular "-ed" form or a common irregular past.
+// auxiliary: a regular "-ed" form or a common irregular past. A few common
+// present-tense verbs end in "ed" themselves ("before you need to") and are
+// not past; their past forms ("needed", "proceeded") still end in "-ed".
 func pastFormV20(verb string) bool {
+	if presentEdV20[verb] {
+		return false
+	}
 	if strings.HasSuffix(verb, "ed") || strings.HasSuffix(verb, "'d") {
 		return true
 	}
 	return irregularPastV20[verb]
+}
+
+// presentEdV20 lists present-tense verbs spelled with a final "ed". An "-eed"
+// rule would be wrong: "agreed", "freed" and "guaranteed" are past.
+var presentEdV20 = map[string]bool{
+	"need": true, "proceed": true, "exceed": true, "succeed": true, "feed": true,
+	"heed": true, "speed": true, "bleed": true, "breed": true, "seed": true,
+	"weed": true, "embed": true,
 }
 
 var irregularPastV20 = map[string]bool{
