@@ -10113,9 +10113,19 @@ async def bench_config(
     rollout = await open_rollout(session)
     desired_version = rollout.desired_version if rollout is not None else None
     v7_or_newer = active_version >= 7
-    default_model = "openai/gpt-oss-20b" if v7_or_newer else "qwen/qwen3-32b"
+    default_model = (
+        "z-ai/glm-5.3-flash"
+        if active_version >= 19
+        else "openai/gpt-oss-20b"
+        if v7_or_newer
+        else "qwen/qwen3-32b"
+    )
     default_serving = (
-        "OpenRouter dynamic provider route" if v7_or_newer else "Qwen/Qwen3-32B-TEE"
+        "OpenRouter price-ordered ZDR route"
+        if active_version >= 19
+        else "OpenRouter dynamic provider route"
+        if v7_or_newer
+        else "Qwen/Qwen3-32B-TEE"
     )
     public_bucket = os.environ.get("STORAGE_PUBLIC_BUCKET", "")
     mirror = (

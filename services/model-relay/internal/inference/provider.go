@@ -840,6 +840,24 @@ func openrouterHeaders(apiKey string, includeMetadata bool) map[string]string {
 // Parasail, SiliconFlow, CoreWeave) the way the throughput sort can.
 var bf16PriceOrderProviders = []string{"deepinfra", "amazon-bedrock", "groq", "dekallm"}
 
+// providerPreferencesForModel resolves the OpenRouter provider preference
+// object for a specific model. For z-ai/glm-5.3-flash in aggregate mode, it
+// uses price-ordered ZDR routing (Relace -> OpenInference -> Wafer -> Fireworks
+// Flex -> DeepInfra, 32 ZDR endpoints) and never applies GPT-OSS-20B's bf16
+// allowlist.
+func providerPreferencesForModel(model, routingMode, provider, quantization, scoredRouting string) map[string]any {
+	if routingMode == config.RoutingModeAggregateThroughput && model == frontierOracleModel {
+		return map[string]any{
+			"sort":            "price",
+			"ignore":          []string{"coreweave"},
+			"allow_fallbacks": true,
+			"data_collection": "deny",
+			"zdr":             true,
+		}
+	}
+	return providerPreferences(routingMode, provider, quantization, scoredRouting)
+}
+
 // providerPreferences mirrors _provider_preferences. scoredRouting is the
 // resolved scored_provider_routing (throughput or bf16_price_order) and only
 // affects the aggregate route.
@@ -1528,7 +1546,7 @@ func completeChatWithRecovery(ctx context.Context, client *http.Client, cfg conf
 	for k, v := range payload {
 		primary[k] = v
 	}
-	preferences := providerPreferences(cfg.RoutingMode, expectedProvider, expectedQuantization,
+	preferences := providerPreferencesForModel(model, cfg.RoutingMode, expectedProvider, expectedQuantization,
 		cfg.ScoredProviderRouting)
 	adaptProviderRequestCompatibility(primary, preferences)
 	primary["provider"] = preferences

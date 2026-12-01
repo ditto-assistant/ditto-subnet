@@ -12,6 +12,7 @@
 //	go run ./cmd/challenge rehearse -dir "$OLDPWD" -hotkey <ss58> -round-bench 16
 //	go run ./cmd/challenge rehearse -dir "$OLDPWD" -hotkey <ss58> -round-bench 17
 //	go run ./cmd/challenge rehearse -dir "$OLDPWD" -hotkey <ss58> -round-bench 18
+//	go run ./cmd/challenge rehearse -dir "$OLDPWD" -hotkey <ss58> -round-bench 19
 //
 // and submit the source with `uv run ditto generator upload --dir .`.
 //
@@ -33,11 +34,12 @@ import (
 // Name and Version identify this generator in the pack's provenance.
 // Version 4 declares the newest grading policy the request accepts; version 5
 // adds policy 16; version 6 adds policy 17; version 7 adds policy 18 and, in a
-// round that accepts it, the hardened families (families.Hardened). Below
-// policy 18 the pack is the version 6 pack apart from the version string.
+// round that accepts it, the hardened families (families.Hardened); version 8
+// adds policy 19 on the same hardened families. Below policy 19 the pack is
+// byte-identical to version 7 apart from the version string.
 const (
 	Name    = "starter-kit"
-	Version = "7"
+	Version = "8"
 )
 
 // GradingBenchVersions are the pack grading policies the default families are
@@ -55,7 +57,7 @@ const (
 // Policy 18 also switches the case mix: the four default families were
 // trivial in every generator round, so a column the public default fills
 // scored nobody apart. A round that accepts 18 gets families.Hardened.
-var GradingBenchVersions = []int{challenge.GradingBenchVersion, challenge.GradingBenchVersionV14, challenge.GradingBenchVersionV16, challenge.GradingBenchVersionV17, challenge.GradingBenchVersionV18}
+var GradingBenchVersions = []int{challenge.GradingBenchVersion, challenge.GradingBenchVersionV14, challenge.GradingBenchVersionV16, challenge.GradingBenchVersionV17, challenge.GradingBenchVersionV18, challenge.GradingBenchVersionV19}
 
 // MaxCases is the most cases the starter pools can fill without reusing a
 // value (twenty rounds of the four default families). It matches the pack

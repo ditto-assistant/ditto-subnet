@@ -637,7 +637,20 @@ def _provider_preferences(
     provider: str,
     quantization: str | None,
     scored_routing: str = "throughput",
+    model: str | None = None,
 ) -> dict[str, Any]:
+    if routing_mode == "aggregate_throughput" and model == "z-ai/glm-5.3-flash":
+        return {
+            # Bench v19+ main model (and frontier oracle): price-ordered across
+            # all healthy ZDR endpoints (Relace -> OpenInference -> Wafer ->
+            # Fireworks Flex -> DeepInfra, 32 ZDR endpoints) without applying
+            # GPT-OSS-20B's bf16 allowlist. Mirrored by the Go relay.
+            "sort": "price",
+            "ignore": ["coreweave"],
+            "allow_fallbacks": True,
+            "data_collection": "deny",
+            "zdr": True,
+        }
     if routing_mode == "aggregate_throughput" and scored_routing == "bf16_price_order":
         return {
             "order": list(_BF16_PRICE_ORDER_PROVIDERS),
@@ -817,6 +830,7 @@ async def _complete_chat_with_recovery(
         provider=expected_provider,
         quantization=expected_quantization,
         scored_routing=config.scored_provider_routing,
+        model=model,
     )
     phases.append(
         (

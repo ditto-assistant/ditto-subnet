@@ -317,6 +317,9 @@ func sessionRouteAllowed(benchVersion int, model, profile string, oracle bool) b
 }
 
 func validBenchmarkRouteProfile(benchVersion int, profile string) bool {
+	if benchVersion >= protocol.BenchVersionV19 {
+		return profile == llm.V19AggregateProfileRevision
+	}
 	if benchVersion >= protocol.BenchVersionV9 {
 		return profile == llm.V9AggregateProfileRevision
 	}
@@ -349,8 +352,8 @@ func requireTokenAccounting(snapshot relayHealthSnapshot, benchVersion int, runS
 		return nil
 	}
 	if benchVersion >= protocol.BenchVersionV7 {
-		if snapshot.Model != llm.V7HarnessModel {
-			return fmt.Errorf("relay model does not match benchmark v7")
+		if snapshot.Model != llm.HarnessModelForVersion(benchVersion) {
+			return fmt.Errorf("relay model does not match benchmark v%d", benchVersion)
 		}
 		if !validBenchmarkRouteProfile(benchVersion, snapshot.ProfileRevision) {
 			return fmt.Errorf("relay profile does not match benchmark v%d", benchVersion)

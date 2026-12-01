@@ -116,3 +116,36 @@ func TestScorerAdvertisesTheFrontierOracleModel(t *testing.T) {
 		t.Fatal("a scorer without generator rounds advertised the oracle model")
 	}
 }
+
+func TestV19ScoredRunBindsGLM53FlashAndRejectsV7Model(t *testing.T) {
+	v := protocol.BenchVersionV19
+
+	// A scored v19 run binds z-ai/glm-5.3-flash on its pinned price-ZDR route.
+	broker, id, identity := oracleRouteSession(t, llm.V19HarnessModel, llm.V19AggregateProfileRevision)
+	if !broker.claimRunForMode(id, uuid.NewString(), identity, v, false) {
+		t.Fatal("v19 scored run refused the pinned glm-5.3-flash route")
+	}
+	snapshot, err := broker.snapshot(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.FrontierOracleRun || snapshot.Model != llm.V19HarnessModel {
+		t.Fatalf("v19 scored snapshot = %+v", snapshot)
+	}
+	if err := requireTokenAccounting(snapshot, v, "full"); err != nil {
+		t.Fatalf("v19 scored preflight: %v", err)
+	}
+
+	// A v19 scored run refuses the legacy v7..v18 gpt-oss-20b route and model.
+	broker, id, identity = oracleRouteSession(t, llm.V7HarnessModel, llm.V9AggregateProfileRevision)
+	if broker.claimRunForMode(id, uuid.NewString(), identity, v, false) {
+		t.Fatal("v19 scored run accepted the v7..v18 gpt-oss-20b route")
+	}
+	badSnapshot := relayHealthSnapshot{
+		AccountingVersion: 2, Provider: "openrouter",
+		ProfileRevision: llm.V9AggregateProfileRevision, Model: llm.V7HarnessModel,
+	}
+	if err := requireTokenAccounting(badSnapshot, v, "full"); err == nil {
+		t.Fatal("v19 token accounting accepted gpt-oss-20b")
+	}
+}

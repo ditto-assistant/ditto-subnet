@@ -22,8 +22,16 @@ func TestHarnessModelIsVersionBound(t *testing.T) {
 			t.Fatalf("v%d model = %q, want %q", version, got, LockedHarnessModel)
 		}
 	}
-	if got := HarnessModelForVersion(7); got != V7HarnessModel {
-		t.Fatalf("v7 model = %q, want %q", got, V7HarnessModel)
+	for _, version := range []int{7, 9, 18} {
+		if got := HarnessModelForVersion(version); got != V7HarnessModel {
+			t.Fatalf("v%d model = %q, want %q", version, got, V7HarnessModel)
+		}
+	}
+	if got := HarnessModelForVersion(19); got != V19HarnessModel {
+		t.Fatalf("v19 model = %q, want %q", got, V19HarnessModel)
+	}
+	if V19AggregateProfileRevision != FrontierOracleProfileRevision {
+		t.Fatalf("V19AggregateProfileRevision = %q, want %q", V19AggregateProfileRevision, FrontierOracleProfileRevision)
 	}
 }
 
