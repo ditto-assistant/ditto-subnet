@@ -1,74 +1,277 @@
-// Paper figures for the pipeline theater: the Paper Ditto (submitted agents)
-// and the Paper person (data generators).
+// Figures for the pipeline theater: the Ditto Pixel (submitted agents) and
+// the Paper person (data generators).
 //
-// Ported from ditto-app's Paper family design draft (ditto-assistant/
-// ditto-app#3482; DITTO-1527): body contours and accessories from
-// src/mockups/sets/agent-avatars/PaperCharacter.tsx, the floating mitten hand
-// from PaperWorkScene.tsx, and the face rig geometry from
-// src/assets/paperditto-live.svg. Same organisation; the shapes are copied,
-// the 39 KB live rig is not — the theater draws the static features and
-// poses them with CSS, so a stage of a dozen characters stays cheap.
+// The Pixel is ditto-app's agent avatar (src/components/shell/PixelAvatar.tsx):
+// a holographic head in one of eight colours and seven shapes, a white
+// hollow-eyed face, and an optional role prop. Its shapes, palettes, face
+// and props are copied from there; the theater poses the face with CSS so a
+// stage of a dozen characters stays cheap. The Paper person keeps the Paper
+// family from ditto-app's design draft (ditto-assistant/ditto-app#3482;
+// DITTO-1527): the floating mitten hand from PaperWorkScene.tsx and the face
+// rig from src/assets/paperditto-live.svg.
 //
 // Every figure draws in its own 100-unit box (the person is 100 × 140) and
-// is placed by the caller's transform. Colour comes from the brand-kit tint
-// scoped on the figure (`data-ditto-theme` + light mode, as ditto-app does),
-// so a figure keeps its paper colours on a dark dashboard.
+// is placed by the caller's transform. A Pixel paints with its own palette;
+// a person scopes a brand-kit tint (`data-ditto-theme` + light mode, as
+// ditto-app does), so both keep their colours on a dark dashboard.
 import { For, Match, Show, Switch } from "solid-js";
 import type { JSX } from "solid-js";
 
-import { BUBBLE_PATH } from "./bubble-path";
 import type { DittoPersona, HumanPersona } from "./persona";
-import { HAIR_INKS, SKINS } from "./persona";
+import { HAIR_INKS, SKINS, describeDitto } from "./persona";
+import {
+  PIXEL_COLORS,
+  PIXEL_PALETTES,
+  PIXEL_SHAPES,
+  PIXEL_SHAPE_PATHS,
+  pixelClipId,
+  pixelFillId,
+  type PixelPalette,
+  type PixelProp,
+} from "./pixel";
 
 export type Mood = "idle" | "focus" | "cheer" | "bonk" | "worried" | "sleepy";
 
-const BUBBLE_ID = "theater-bubble";
-
-/** Shared definitions; render once per theater. */
+/** Shared definitions (one holographic fill per colour, one clip per
+ * shape); render once per page that shows a Pixel. */
 export function PaperDefs(): JSX.Element {
   return (
     <svg class="theater-defs" width="0" height="0" aria-hidden="true">
       <defs>
-        <path id={BUBBLE_ID} d={BUBBLE_PATH} />
+        <For each={PIXEL_COLORS}>
+          {(color) => {
+            const palette = PIXEL_PALETTES[color];
+            return (
+              <radialGradient id={pixelFillId(color)} cx="36%" cy="30%" r="72%" fx="34%" fy="28%">
+                <stop offset="0%" stop-color={palette.mid} stop-opacity="0.92" />
+                <stop offset="68%" stop-color={palette.core} stop-opacity="0.96" />
+                <stop offset="100%" stop-color={palette.mid} stop-opacity="0.72" />
+              </radialGradient>
+            );
+          }}
+        </For>
+        <For each={PIXEL_SHAPES}>
+          {(shape) => (
+            <clipPath id={pixelClipId(shape)}>
+              <path d={PIXEL_SHAPE_PATHS[shape]} />
+            </clipPath>
+          )}
+        </For>
       </defs>
     </svg>
   );
 }
 
-function BodyContour(props: { body: number }): JSX.Element {
+/** The Pixel face (ditto-app `PixelFaceDetailed`, calm pose). Moods pose
+ * these features with CSS, the same classes the Paper face uses. */
+function PixelFace(): JSX.Element {
   return (
-    <Switch>
-      <Match when={props.body === 1}>
-        <path d="M11 7h58l20 20v64H11Z" />
-        <path d="M69 7v20h20" fill="var(--ditto-paper-raised)" />
-      </Match>
-      <Match when={props.body === 2}>
-        <path d="M16 6h68v88L50 79 16 94Z" />
-        <path d="M76 15v63" fill="none" opacity=".22" />
-      </Match>
-      <Match when={props.body === 3}>
-        <path d="m10 12 18-5 17 6 18-6 26 8v73l-20 5-19-6-18 6-22-7Z" />
-        <path d="M28 8v83m35-82v80" fill="none" opacity=".18" />
-      </Match>
-      <Match when={props.body === 4}>
-        <path d="M17 16h66v68H17Z" />
-        <rect x="8" y="6" width="84" height="19" rx="9.5" fill="var(--ditto-paper-raised)" />
-        <rect x="8" y="75" width="84" height="19" rx="9.5" fill="var(--ditto-paper-raised)" />
-        <path d="M20 10q-9 0-7 9m67 60q9 0 7 9" fill="none" />
-      </Match>
-      <Match when={props.body === 5}>
-        <path d="M10 9h80v28c-10 0-10 22 0 22v32H10V59c10 0 10-22 0-22Z" />
-        <path d="M23 16h54M23 83h54" stroke-dasharray="2 3" opacity=".4" />
-      </Match>
-      <Match when={props.body === 6}>
-        <path d="m24 4 69 15-16 76L7 79Z" fill="var(--ditto-paper-raised)" />
-        <path d="m11 15 67-7 11 77-70 9Z" />
-      </Match>
-    </Switch>
+    <g class="pf-face px-face">
+      <path class="pf-brow pf-brow-l" d="M 29 36 Q 36 32 43 35" />
+      <path class="pf-brow pf-brow-r" d="M 57 35 Q 64 32 71 36" />
+      <g class="pf-eyes">
+        <g class="pf-eye">
+          <circle cx="36" cy="51" r="7.2" />
+          <circle class="pf-glint" cx="37.8" cy="49.5" r="2.2" />
+        </g>
+        <g class="pf-eye">
+          <circle cx="64" cy="51" r="7.2" />
+          <circle class="pf-glint" cx="65.8" cy="49.5" r="2.2" />
+        </g>
+      </g>
+      <ellipse class="px-cheek" cx="25" cy="61" rx="4.2" ry="2.4" />
+      <ellipse class="px-cheek" cx="75" cy="61" rx="4.2" ry="2.4" />
+      <g class="pf-mouth">
+        <path class="pf-smile" d="M 39 66 Q 50 75 61 66" />
+        <path class="pf-grin" d="M 37 64 Q 50 78 63 64" />
+        <circle class="pf-gasp" cx="50" cy="69" r="5" />
+      </g>
+    </g>
   );
 }
 
-/** The Paper Ditto face features in their native 96-unit rig. */
+/** Props drawn behind the head (ditto-app `PixelPropBehind`). */
+function PixelPropBehind(props: { prop: PixelProp; palette: PixelPalette }): JSX.Element {
+  return (
+    <Show when={props.prop === "hoodie"}>
+      <path
+        class="px-prop"
+        d="M 10 64 C 6 36 16 1 50 1 C 84 1 94 36 90 64 C 87 82 76 96 50 97 C 24 96 13 82 10 64 Z"
+        fill={props.palette.core}
+        fill-opacity="0.72"
+        stroke={props.palette.rim}
+        stroke-width="2.2"
+        stroke-opacity="0.7"
+      />
+    </Show>
+  );
+}
+
+/** Role props drawn over the head (ditto-app `PixelPropFront`). */
+function PixelPropFront(props: { prop: PixelProp; palette: PixelPalette }): JSX.Element {
+  return (
+    <g class="px-prop">
+      <Switch>
+        <Match when={props.prop === "headset"}>
+          <path
+            d="M 11 50 C 11 10 89 10 89 50"
+            fill="none"
+            stroke="#F5C451"
+            stroke-width="4.2"
+            stroke-linecap="round"
+          />
+          <rect x="4" y="42" width="11" height="22" rx="5.5" fill="#F5C451" />
+          <rect x="85" y="42" width="11" height="22" rx="5.5" fill="#F5C451" />
+          <path
+            d="M 10 61 Q 18 76 34 75"
+            fill="none"
+            stroke="#F5C451"
+            stroke-width="3"
+            stroke-linecap="round"
+          />
+          <circle cx="35" cy="75" r="3.4" fill="#FFF3C4" />
+        </Match>
+        <Match when={props.prop === "readers"}>
+          <g fill="none" stroke="#F5C451">
+            <circle cx="36" cy="52" r="11.5" stroke-width="2.8" />
+            <circle cx="64" cy="52" r="11.5" stroke-width="2.8" />
+            <path d="M 47.5 52 Q 50 49.5 52.5 52" stroke-width="2.6" stroke-linecap="round" />
+          </g>
+          <g transform="translate(81 12) rotate(34)">
+            <rect x="-3" y="-12" width="6" height="19" rx="1.5" fill="#F5C451" />
+            <polygon points="-3,7 3,7 0,13" fill="#FFF3C4" />
+            <rect x="-3" y="-15" width="6" height="4" rx="1.5" fill="#F489B8" />
+          </g>
+        </Match>
+        <Match when={props.prop === "beret"}>
+          <path
+            d="M 17 20 C 16 4 46 -4 76 4 C 89 8 92 17 82 21 C 62 18 35 18 17 20 Z"
+            fill="#6D4EC9"
+            stroke="#C4ABFF"
+            stroke-width="2"
+          />
+          <path d="M 49 2 L 52 -5" stroke="#C4ABFF" stroke-width="3" stroke-linecap="round" />
+        </Match>
+        <Match when={props.prop === "cansmax"}>
+          <path
+            d="M 10 50 C 10 6 90 6 90 50"
+            fill="none"
+            stroke="#F1F5F9"
+            stroke-width="5"
+            stroke-linecap="round"
+          />
+          <rect
+            x="2"
+            y="38"
+            width="13"
+            height="27"
+            rx="6.5"
+            fill="#F8FAFC"
+            stroke="#CBD5E1"
+            stroke-width="1.5"
+          />
+          <rect
+            x="85"
+            y="38"
+            width="13"
+            height="27"
+            rx="6.5"
+            fill="#F8FAFC"
+            stroke="#CBD5E1"
+            stroke-width="1.5"
+          />
+        </Match>
+        <Match when={props.prop === "bowtie"}>
+          <path
+            d="M 35 89 L 48 95 L 35 101 Z M 65 89 L 52 95 L 65 101 Z"
+            fill="#F489B8"
+            stroke="#FFE4F1"
+            stroke-width="1.5"
+            stroke-linejoin="round"
+          />
+          <circle cx="50" cy="95" r="4" fill="#FFE4F1" />
+        </Match>
+        <Match when={props.prop === "scholar"}>
+          <polygon
+            points="50,-8 87,7 50,20 13,7"
+            fill="#283552"
+            stroke="#FAD270"
+            stroke-width="2.2"
+            stroke-linejoin="round"
+          />
+          <path d="M 79 11 L 79 25" stroke="#FAD270" stroke-width="2.4" stroke-linecap="round" />
+          <circle cx="79" cy="26" r="3" fill="#FAD270" />
+          <g fill="none" stroke="#FAD270">
+            <circle cx="36" cy="52" r="11" stroke-width="2.6" />
+            <circle cx="64" cy="52" r="11" stroke-width="2.6" />
+            <path d="M 47 52 L 53 52" stroke-width="2.4" stroke-linecap="round" />
+          </g>
+        </Match>
+        <Match when={props.prop === "tie"}>
+          <path
+            d="M 35 88 L 46 95 L 50 90 L 54 95 L 65 88"
+            fill="none"
+            stroke="#FFFFFF"
+            stroke-width="3"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+          <polygon
+            points="46,93 54,93 57,108 50,113 43,108"
+            fill="#6D5CE7"
+            stroke="#E2E8F0"
+            stroke-width="1.6"
+            stroke-linejoin="round"
+          />
+        </Match>
+        <Match when={props.prop === "hoodie"}>
+          <path
+            d="M 37 91 L 34 108 M 63 91 L 66 108"
+            stroke={props.palette.rim}
+            stroke-width="2.8"
+            stroke-linecap="round"
+          />
+          <circle cx="34" cy="109" r="2.2" fill="#FFFFFF" />
+          <circle cx="66" cy="109" r="2.2" fill="#FFFFFF" />
+        </Match>
+        <Match when={props.prop === "toque"}>
+          <path
+            d="M 27 14 C 19 8 23 -6 36 -5 C 40 -14 60 -14 64 -5 C 77 -6 81 8 73 14 L 71 22 L 29 22 Z"
+            fill="#F8FAFC"
+            stroke="#CBD5E1"
+            stroke-width="1.8"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M 34 89 Q 50 100 66 89 L 50 104 Z"
+            fill="#F26B5B"
+            stroke="#FFD6D0"
+            stroke-width="1.4"
+            stroke-linejoin="round"
+          />
+        </Match>
+        <Match when={props.prop === "hardhat"}>
+          <path
+            d="M 18 22 C 20 -2 80 -2 82 22 Z"
+            fill="#F5C451"
+            stroke="#FFE89E"
+            stroke-width="2"
+            stroke-linejoin="round"
+          />
+          <path d="M 11 22 L 89 22" stroke="#F5C451" stroke-width="5" stroke-linecap="round" />
+          <path
+            d="M 45 2 L 45 19 M 55 2 L 55 19"
+            stroke="#C4841B"
+            stroke-width="2"
+            stroke-linecap="round"
+          />
+        </Match>
+      </Switch>
+    </g>
+  );
+}
+
+/** The Paper face features (worn by Paper people) in their native 96-unit rig. */
 function DittoFace(props: { eyewear: number }): JSX.Element {
   return (
     <g class="pf-face" transform="scale(1.0417)">
@@ -92,97 +295,6 @@ function DittoFace(props: { eyewear: number }): JSX.Element {
         />
         <ellipse class="pf-gasp" cx="48" cy="69" rx="5.5" ry="6.5" />
       </g>
-    </g>
-  );
-}
-
-function Accessories(props: { persona: DittoPersona }): JSX.Element {
-  const look = (): DittoPersona => props.persona;
-  return (
-    <g class="pf-accessories">
-      <Switch>
-        <Match when={look().headwear === 1}>
-          <path d="M50 24V13m0 5C38 18 37 9 37 7c9 0 13 3 13 11Zm0-2C50 8 56 5 63 5c0 9-7 11-13 11Z" />
-        </Match>
-        <Match when={look().headwear === 2}>
-          <path d="M18 24C23 5 42 5 54 9c15 1 22 8 23 17Z" />
-          <path d="M15 24c22-4 45-3 70 3-17 5-41 2-70-3Z" fill="var(--ditto-paper-raised)" />
-          <path d="M53 10q-5 4-5 11" fill="none" />
-        </Match>
-        <Match when={look().headwear === 3}>
-          <path d="M20 23C20 6 36 3 50 6c18-4 30 4 30 17Z" />
-          <rect x="17" y="19" width="66" height="12" rx="5" fill="var(--ditto-paper-raised)" />
-          <path d="M27 23v4m9-4v4m9-4v4m9-4v4m9-4v4m9-4v4" />
-          <circle cx="50" cy="5" r="6" />
-        </Match>
-        <Match when={look().headwear === 4}>
-          <path d="M68 18 55 8q-9 17 9 20l4-10 12-10q9 17-9 20Z" />
-          <circle cx="68" cy="20" r="4" fill="var(--ditto-paper-raised)" />
-        </Match>
-        <Match when={look().headwear === 5}>
-          <ellipse cx="50" cy="6" rx="23" ry="5" fill="none" stroke-width="2.5" />
-        </Match>
-        <Match when={look().headwear === 6}>
-          <path d="m28 22-3-17 15 9L50 2l10 12 15-9-3 17Z" />
-          <path d="M30 25h40" />
-        </Match>
-      </Switch>
-      <Show when={look().eyewear > 0}>
-        <g fill={look().eyewear === 3 ? "var(--ditto-paper-ink)" : "none"}>
-          <For each={[34.469, 65.531]}>
-            {(center) => (
-              <Show
-                when={look().eyewear === 2}
-                fallback={
-                  <rect
-                    x={center - 14.03}
-                    y="33.35"
-                    width="28.06"
-                    height="29"
-                    rx={look().eyewear === 3 ? 5 : 10}
-                  />
-                }
-              >
-                <circle cx={center} cy="47.85" r="14.3" />
-              </Show>
-            )}
-          </For>
-          <path d="M48.5 44.85q1.5-2 3 0M16.44 42.85l4 2m59.12 0 4-2" fill="none" />
-          <Show when={look().eyewear === 3}>
-            <path d="m27 39-3 7m34-7-3 7" stroke="var(--ditto-paper)" opacity=".7" />
-          </Show>
-        </g>
-      </Show>
-      <Switch>
-        <Match when={look().extra === 1}>
-          <path d="M11 49C7 8 91 8 89 49" fill="none" stroke-width="4" />
-          <rect x="6" y="40" width="10" height="24" rx="5" fill="var(--ditto-paper-ink)" />
-          <rect x="84" y="40" width="10" height="24" rx="5" fill="var(--ditto-paper-ink)" />
-        </Match>
-        <Match when={look().extra === 2}>
-          <g fill="var(--ditto-paper-ink)" stroke="none" opacity=".55">
-            <For
-              each={[
-                [20, 61],
-                [25, 58],
-                [29, 62],
-                [71, 62],
-                [75, 58],
-                [80, 61],
-              ]}
-            >
-              {(point) => <circle cx={point[0]} cy={point[1]} r="1.1" />}
-            </For>
-          </g>
-        </Match>
-        <Match when={look().extra === 3}>
-          <path
-            d="m80 66 3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1Z"
-            fill="var(--ditto-paper-raised)"
-            stroke-width="1.4"
-          />
-        </Match>
-      </Switch>
     </g>
   );
 }
@@ -219,49 +331,81 @@ export interface FigureProps {
   children?: JSX.Element;
 }
 
-/** A Paper Ditto. `children` render inside the figure's 100-unit box, above
- * the body, for props and hands that should move with it. */
-export function PaperDitto(
+/** A Ditto Pixel. `children` render inside the figure's 100-unit box,
+ * above the head, for props and hands that should move with it. */
+export function PixelDitto(
   props: FigureProps & {
     persona: DittoPersona;
-    /** Assembly progress on the factory line: a blank sheet, a painted body
-     * with its face, or the finished Ditto with accessories (the default). */
+    /** Assembly progress on the factory line: a blank hologram, a coloured
+     * Pixel with its face, or the finished Pixel with its prop (default). */
     build?: "blank" | "painted" | "done";
+    /** Small inline use: drop the grid, gloss and prop, as ditto-app does
+     * for Pixels of 44 px and under. */
+    compact?: boolean;
   },
 ): JSX.Element {
   const scale = (): number => props.size / 100;
+  const palette = (): PixelPalette => PIXEL_PALETTES[props.persona.color];
+  const shape = (): string => PIXEL_SHAPE_PATHS[props.persona.shape];
+  const build = (): "blank" | "painted" | "done" => props.build ?? "done";
+  const showProp = (): boolean => !props.compact && build() === "done";
   return (
     <g
-      class={"pf pf-ditto " + (props.class ?? "")}
+      class={"pf pf-ditto pf-pixel " + (props.class ?? "")}
       transform={`translate(${props.x} ${props.y}) scale(${scale()})`}
-      data-ditto-theme={props.persona.tone}
+      data-ditto-theme="tide"
       data-ditto-mode="light"
+      data-pixel-color={props.persona.color}
+      data-pixel-shape={props.persona.shape}
+      data-pixel-prop={props.persona.prop}
       data-mood={props.mood ?? "idle"}
-      data-build={props.build ?? "done"}
+      data-build={build()}
       data-alive={props.alive ? "true" : undefined}
-      style={{ "--seed-delay": `${-(props.persona.seed % 2400)}ms` }}
+      style={{
+        "--seed-delay": `${-(props.persona.seed % 2400)}ms`,
+        "--px-rim": palette().rim,
+        "--px-mid": palette().mid,
+        "--px-core": palette().core,
+        "--px-accent": palette().accent,
+      }}
     >
+      <title>{describeDitto(props.persona)}</title>
       <g class="pf-bob">
         <g transform={props.flip ? "translate(100 0) scale(-1 1)" : undefined}>
-          <Show
-            when={props.persona.body > 0}
-            fallback={
-              <use
-                href={"#" + BUBBLE_ID}
-                class="pf-bubble"
-                transform="scale(1.0417) translate(48 48) scale(4.2) translate(-12 -11.69)"
+          <Show when={showProp()}>
+            <PixelPropBehind prop={props.persona.prop} palette={palette()} />
+          </Show>
+          <path
+            class="px-head"
+            d={shape()}
+            fill={build() === "blank" ? undefined : `url(#${pixelFillId(props.persona.color)})`}
+          />
+          <Show when={!props.compact && build() !== "blank"}>
+            <g class="px-holo" clip-path={`url(#${pixelClipId(props.persona.shape)})`}>
+              <path
+                d="M 24 0 V 100 M 41 0 V 100 M 59 0 V 100 M 76 0 V 100 M 0 26 H 100 M 0 43 H 100 M 0 60 H 100 M 0 77 H 100"
+                stroke={palette().grid}
+                stroke-width="1.35"
+                fill="none"
               />
-            }
-          >
-            <g class="pf-body pf-body-depth" transform="translate(3 3)">
-              <BodyContour body={props.persona.body} />
-            </g>
-            <g class="pf-body">
-              <BodyContour body={props.persona.body} />
+              <ellipse
+                cx="36"
+                cy="25"
+                rx="22"
+                ry="10"
+                transform="rotate(-18 36 25)"
+                fill="#FFFFFF"
+                opacity="0.14"
+              />
             </g>
           </Show>
-          <DittoFace eyewear={props.persona.eyewear} />
-          <Accessories persona={props.persona} />
+          <path class="px-rim" d={shape()} stroke-width={props.compact ? 3 : 3.6} />
+          <Show when={build() !== "blank"}>
+            <PixelFace />
+          </Show>
+          <Show when={showProp()}>
+            <PixelPropFront prop={props.persona.prop} palette={palette()} />
+          </Show>
         </g>
         <Show when={props.mood === "bonk"}>
           <g transform="translate(50 -4)">
@@ -418,12 +562,12 @@ export function MiniDitto(props: { persona: DittoPersona; size?: number }): JSX.
   return (
     <svg
       class="theater-mini"
-      viewBox="-6 -10 112 116"
+      viewBox="-4 -4 108 108"
       width={props.size ?? 22}
       height={props.size ?? 22}
       aria-hidden="true"
     >
-      <PaperDitto persona={props.persona} x={0} y={0} size={100} />
+      <PixelDitto persona={props.persona} x={0} y={0} size={100} compact />
     </svg>
   );
 }

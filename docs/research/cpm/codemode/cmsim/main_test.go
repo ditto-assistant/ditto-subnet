@@ -1,0 +1,147 @@
+package main
+
+import (
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+)
+
+// testEpisode serves one memory tool that answers without touching the
+// haystack, so no seed has to be generated.
+func testEpisode() *episode {
+	env := &seedEnv{names: map[string]bool{"search_memories": true}, mem: &memStore{}}
+	return &episode{env: env}
+}
+
+func resetEpisodes(t *testing.T) {
+	t.Helper()
+	epMu.Lock()
+	episodes = map[string]*episode{}
+	epNext = 0
+	epMu.Unlock()
+}
+
+func TestConcurrentRunsCountOnlyTheirOwnCalls(t *testing.T) {
+	e := testEpisode()
+	scripts := map[string]int{
+		"mcp.search_memories({}); return 1;":                                                    1,
+		"for (let i = 0; i < 3; i++) { mcp.search_memories({}); } return 3;":                    3,
+		"let n = 0; for (let i = 0; i < 5; i++) { mcp.search_memories({}); n++; } return n;":    5,
+		"function f() { mcp.search_memories({}); mcp.search_memories({}); } f(); return 2;":     2,
+		"const r = mcp.call('search_memories', {}); mcp.call('search_memories', {}); return 2;": 2,
+		"for (let i = 0; i < 70; i++) { mcp.search_memories({}); } return 70;":                  maxCalls,
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	got := map[string]execResult{}
+	for round := 0; round < 4; round++ {
+		for code := range scripts {
+			wg.Add(1)
+			go func(code string) {
+				defer wg.Done()
+				res := e.run(code)
+				mu.Lock()
+				got[code] = res
+				mu.Unlock()
+			}(code)
+		}
+	}
+	// /score snapshots while runs are in flight.
+	for i := 0; i < 50; i++ {
+		_ = e.snapshot()
+	}
+	wg.Wait()
+	for code, want := range scripts {
+		if res := got[code]; res.Calls != want {
+			t.Errorf("%q: calls = %d (engine %s, error %q), want %d", code, res.Calls, res.Engine, res.Error, want)
+		}
+	}
+	total := 0
+	for _, want := range scripts {
+		total += want
+	}
+	calls := e.snapshot()
+	if len(calls) != 4*total {
+		t.Fatalf("recorded %d calls, want %d", len(calls), 4*total)
+	}
+	for i, c := range calls {
+		if c.Hop != i {
+			t.Fatalf("call %d has hop %d", i, c.Hop)
+		}
+	}
+}
+
+func TestEpisodeCallBudget(t *testing.T) {
+	e := testEpisode()
+	for i := 0; i < maxEpisodeCalls/maxCalls+2; i++ {
+		e.run("for (let i = 0; i < 64; i++) { mcp.search_memories({}); }")
+	}
+	if n := len(e.snapshot()); n != maxEpisodeCalls {
+		t.Fatalf("recorded %d calls, want the cap %d", n, maxEpisodeCalls)
+	}
+	res := e.run("mcp.search_memories({}); return 1;")
+	if res.Error == "" || res.Calls != 0 {
+		t.Fatalf("run past the budget: calls %d, error %q", res.Calls, res.Error)
+	}
+}
+
+func TestScoredEpisodeIsRemoved(t *testing.T) {
+	resetEpisodes(t)
+	id := addEpisode(testEpisode(), time.Now())
+	if getEpisode(id) == nil {
+		t.Fatal("new episode not found")
+	}
+	if takeEpisode(id) == nil {
+		t.Fatal("takeEpisode missed a live episode")
+	}
+	if getEpisode(id) != nil || takeEpisode(id) != nil {
+		t.Fatal("scored episode is still retrievable")
+	}
+}
+
+func TestUnscoredEpisodesAreBounded(t *testing.T) {
+	resetEpisodes(t)
+	now := time.Now()
+	first := addEpisode(testEpisode(), now)
+	for i := 1; i < maxEpisodes+100; i++ {
+		addEpisode(testEpisode(), now.Add(time.Duration(i)*time.Millisecond))
+	}
+	epMu.Lock()
+	n := len(episodes)
+	_, firstLive := episodes[first]
+	epMu.Unlock()
+	if n != maxEpisodes {
+		t.Fatalf("%d live episodes, want the cap %d", n, maxEpisodes)
+	}
+	if firstLive {
+		t.Fatal("least recently used episode was not evicted")
+	}
+
+	later := now.Add(episodeTTL + time.Hour)
+	id := addEpisode(testEpisode(), later)
+	epMu.Lock()
+	n = len(episodes)
+	_, live := episodes[id]
+	epMu.Unlock()
+	if n != 1 || !live {
+		t.Fatalf("%d live episodes after the TTL, want only the new one", n)
+	}
+}
+
+func TestClipKeepsUTF8(t *testing.T) {
+	s := strings.Repeat("a", 9) + "é€😀"
+	for n := 0; n <= len(s)+1; n++ {
+		got := clip(s, n)
+		if !utf8.ValidString(got) {
+			t.Fatalf("clip(%q, %d) = %q is not valid UTF-8", s, n, got)
+		}
+		if body := strings.TrimSuffix(got, "…"); len(body) > n || !strings.HasPrefix(s, body) {
+			t.Fatalf("clip(%q, %d) = %q", s, n, got)
+		}
+	}
+	if got := clip("abc", 3); got != "abc" {
+		t.Fatalf("clip kept-whole = %q", got)
+	}
+}

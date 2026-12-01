@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import {
+  archiveChunkRangeInputSchema,
   auditReasonSchema,
   sourceExcerptInputSchema,
   sourceExcerptSchema,
@@ -46,6 +47,14 @@ export function frontierAuditConfirmation(roundIndex: number, columnId: string, 
 
 export function frontierSettleConfirmation(roundIndex: number) {
   return `SETTLE GENERATOR FRONTIER ${roundIndex}`
+}
+
+export function frontierRerunConfirmation(roundIndex: number) {
+  return `RERUN GENERATOR FRONTIER ${roundIndex}`
+}
+
+export function frontierReplaceSettledConfirmation(roundIndex: number) {
+  return `REPLACE SETTLED GENERATOR FRONTIER ${roundIndex}`
 }
 
 export function generatorSettingsConfirmation(mode: string) {
@@ -138,6 +147,12 @@ export const generatorCompetitionSettingsSchema = z.object({
   frontier_audit_cases: z.number().int().min(0).max(16).default(3),
   frontier_audit_grace_hours: z.number().int().min(1).max(336).default(24),
   frontier_oracle_timeout_hours: z.number().int().min(1).max(168).default(12),
+  // The model the frontier oracle (and the escalation agent) answers on
+  // instead of the bench contract's harness model: exactly the route the
+  // scorer pins. Null (the default, and the reading of a revision that
+  // predates it) keeps the contract model. Set, an oracle job leases only to
+  // validators whose scorer advertises the model (SN-496).
+  frontier_oracle_model: z.enum(['z-ai/glm-5.3-flash']).nullable().default(null),
   // Frontier escalation (ships off: inference spend): a stronger reference
   // agent re-checks a capped, secret-seed sample of the cases the oracle
   // failed (at most frontier_escalation_max_cases per round and
@@ -441,6 +456,10 @@ export const generatorSourceExcerptSchema = sourceExcerptSchema
 export const generatorSourceSearchResultSchema = sourceSearchResultSchema
   .omit({ agent_id: true, artifact_sha256: true })
   .extend(generatorSourceIdentity)
+export const generatorSourceArchiveInputSchema = z.object({
+  submissionId: uuid,
+  ...archiveChunkRangeInputSchema,
+})
 export const generatorPromotionInputSchema = z.object({
   limit: z.number().int().min(1).max(500).default(100),
   offset: z.number().int().min(0).default(0),
@@ -933,6 +952,9 @@ export const generatorFrontierSchema = z.object({
   round_index: z.number().int(),
   state: frontierState,
   oracle_agent_id: uuid,
+  // The model the oracle and escalation runs answer on (SN-496); null is the
+  // bench contract's harness model, as is a Platform that predates the field.
+  oracle_model: z.string().nullable().default(null),
   frontier_weight: z.number(),
   audit_cases: z.number().int(),
   candidates: z.array(z.string()),
@@ -982,6 +1004,7 @@ export const generatorFrontierSchema = z.object({
   created_at: z.string(),
   settled_at: z.string().nullable().optional(),
   settle_reason: z.string().nullable().optional(),
+  hold_reason: z.string().nullable().optional().default(null),
 })
 
 // The MCP paging contract (docs/mcp.md, Paging): count is the queue total,
@@ -1082,6 +1105,26 @@ export const settleGeneratorFrontierInputSchema = z
   })
   .superRefine((input, context) => {
     const expected = frontierSettleConfirmation(input.roundIndex)
+    if (input.confirmation !== expected) {
+      context.addIssue({
+        code: 'custom',
+        message: `confirmation must be exactly ${expected}`,
+        path: ['confirmation'],
+      })
+    }
+  })
+
+export const rerunGeneratorFrontierInputSchema = z
+  .object({
+    roundIndex: z.number().int().nonnegative(),
+    reason: auditReasonSchema(8),
+    confirmation: z.string(),
+    replaceSettled: z.boolean().optional().default(false),
+  })
+  .superRefine((input, context) => {
+    const expected = input.replaceSettled
+      ? frontierReplaceSettledConfirmation(input.roundIndex)
+      : frontierRerunConfirmation(input.roundIndex)
     if (input.confirmation !== expected) {
       context.addIssue({
         code: 'custom',

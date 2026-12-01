@@ -23,6 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ditto.api_models.admin_artifact_download import AdminArchiveChunk
 from ditto.api_models.benchmark_contract import benchmark_contract
 from ditto.api_models.generator import (
     PROBE_ROTATION_CONFIRMATION,
@@ -49,6 +50,12 @@ from ditto.api_models.generator import (
     GeneratorScorerHeartbeatView,
     GeneratorSettingsRevision,
     generator_settings_confirmation,
+)
+from ditto.api_server.admin_artifact_download import (
+    DEFAULT_ARCHIVE_CHUNK_BYTES,
+    MAX_ARCHIVE_CHUNK_BYTES,
+    ArchiveChunk,
+    verified_chunk,
 )
 from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.dependencies import get_session
@@ -90,6 +97,7 @@ from ditto.db.models import (
     GeneratorSubmission,
 )
 from ditto.db.queries.artifact_fetch_audit import (
+    ENDPOINT_ADMIN_GENERATOR_SOURCE_ARCHIVE,
     ENDPOINT_ADMIN_GENERATOR_SOURCE_FILE,
     ENDPOINT_ADMIN_GENERATOR_SOURCE_FILES,
     ENDPOINT_ADMIN_GENERATOR_SOURCE_SEARCH,
@@ -115,6 +123,7 @@ from ditto.db.queries.generator import (
     submission_counts_by_status,
     supersede_active,
 )
+from ditto.generator_archive import ArchiveRejected, inspect_archive
 
 router = APIRouter(prefix="/admin/generator-competition", tags=["admin"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
@@ -532,6 +541,88 @@ async def admin_generator_source_file(
         submission_id=submission_id,
         source_sha256=source_sha256,
         **excerpt,  # type: ignore[arg-type]
+    )
+
+
+@router.get(
+    "/submissions/{submission_id}/source-archive",
+    response_model=AdminArchiveChunk,
+)
+async def admin_generator_source_archive(
+    submission_id: UUID,
+    request: Request,
+    _admin: AdminDep,
+    session: SessionDep,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    max_bytes: Annotated[
+        int, Query(ge=1, le=MAX_ARCHIVE_CHUNK_BYTES)
+    ] = DEFAULT_ARCHIVE_CHUNK_BYTES,
+    x_admin_actor: Annotated[str | None, Header()] = None,
+) -> AdminArchiveChunk:
+    """Audited, digest-verified bytes of one generator's stored archive.
+
+    Any status and any version: the exact upload the miner signed, so an
+    operator can audit the whole tree offline instead of through 400-line
+    windows or the public release endpoint (which serves only released
+    sources). Every chunk re-hashes the whole archive against
+    ``source_sha256`` and re-derives ``tree_sha256``, and leaves one audit row.
+    """
+    actor = _require_actor(x_admin_actor)
+    row = await get_submission(session, submission_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="unknown submission")
+    source = bytes(row.source_bytes)
+
+    def _verify() -> tuple[ArchiveChunk, bool | None]:
+        # Hashing and decompression are CPU-bound over miner-supplied bytes.
+        chunk = verified_chunk(
+            source,
+            expected_sha256=row.source_sha256,
+            offset=offset,
+            max_bytes=max_bytes,
+        )
+        try:
+            tree_ok: bool | None = inspect_archive(source).tree_sha256 == (
+                row.tree_sha256
+            )
+        except ArchiveRejected:
+            # Upload rules tightened since this archive was accepted; its
+            # bytes are still digest-verified, the tree just cannot be
+            # re-derived by today's inspector.
+            tree_ok = None
+        return chunk, tree_ok
+
+    chunk, tree_ok = await asyncio.to_thread(_verify)
+    await record_artifact_fetch(
+        session,
+        agent_id=submission_id,
+        endpoint=ENDPOINT_ADMIN_GENERATOR_SOURCE_ARCHIVE,
+        requester_kind="admin",
+        requester_id=actor,
+        artifact_sha256=row.source_sha256,
+        source_ip=client_ip(request),
+        detail=request_detail(
+            request,
+            offset=chunk.offset,
+            chunk_bytes=chunk.chunk_bytes,
+            size_bytes=chunk.size_bytes,
+        ),
+    )
+    return AdminArchiveChunk(
+        kind="generator_source",
+        submission_id=submission_id,
+        miner_hotkey=row.miner_hotkey,
+        status=row.status,
+        filename=f"ditto-generator-{submission_id}.tar.gz",
+        sha256=row.source_sha256,
+        tree_sha256=row.tree_sha256,
+        tree_sha256_verified=tree_ok,
+        size_bytes=chunk.size_bytes,
+        offset=chunk.offset,
+        chunk_bytes=chunk.chunk_bytes,
+        chunk_sha256=chunk.chunk_sha256,
+        data_base64=chunk.data_base64,
+        next_offset=chunk.next_offset,
     )
 
 

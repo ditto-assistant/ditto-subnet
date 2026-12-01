@@ -1,5 +1,6 @@
-"""Tool selection with hosted decision models (Jev, Mercury Decide), scored
-like tools_eval.py so the numbers compare with the tools head.
+"""Tool selection with hosted decision models (Jev, Mercury Decide) and with
+Mercury 3 reading the whole catalog, scored like tools_eval.py so the numbers
+compare with the tools head.
 
 Each case is two decision requests:
 1. Screen: the seed's catalog (memory tools excluded) is split into chunks of
@@ -9,6 +10,11 @@ Each case is two decision requests:
 The shortlist is the memory tools plus the top (k - 4) tools by final
 probability, then by screen probability, sorted by name like cm_run.py.
 Latency is the wall time of both requests; cost is what the API reports.
+
+mercury3 (Vercel AI Gateway, inception/mercury-3; Mercury Decide is not on the
+gateway) instead gets every tool's signature in one system message (73-104k
+tokens, so the prefix is cached per seed) and returns its --k - 4 best
+non-memory tools as JSON, best first.
 
     python3 -I decide_bench.py --provider jev --data data --out eval/jev.json
 """
@@ -42,7 +48,22 @@ PROVIDERS = {
         "mercury-decide",
         "INCEPTION_API_KEY",
     ),
+    "mercury3": (
+        "https://ai-gateway.vercel.sh/v1/chat/completions",
+        "inception/mercury-3",
+        "AI_GATEWAY_API_KEY",
+    ),
 }
+PICK = (
+    "You choose tools for an assistant. Below is every tool the user has "
+    "connected, one per line. Given the user's request, list the {n} tools the "
+    "assistant is most likely to need, best first. Use exact tool names from "
+    "the list. Do not list memory tools.\n\nTools:\n{tools}"
+)
+# Strict json_schema output made Mercury 3 sometimes answer with an error
+# object instead of a list; a plain instruction parses reliably.
+ANSWER = '\n\nAnswer with JSON only: {"tools": [tool names, best first]}'
+
 SCREEN = (
     "Which of these tools should an assistant call to carry out the user's "
     "request? Pick the most useful one."
@@ -57,9 +78,9 @@ def criterion(t: dict) -> str:
     return cm.signature(t)[:300]
 
 
-def decide(provider: str, state: dict, questions: dict) -> tuple[dict, dict, float]:
+def post(provider: str, payload: dict) -> tuple[dict, float]:
     url, model, env = PROVIDERS[provider]
-    body = json.dumps({"model": model, "state": state, "questions": questions}).encode()
+    body = json.dumps({"model": model, **payload}).encode()
     req = urllib.request.Request(
         url,
         data=body,
@@ -72,8 +93,7 @@ def decide(provider: str, state: dict, questions: dict) -> tuple[dict, dict, flo
     for attempt in range(5):
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
-                out = json.load(r)
-            return out.get("answers", {}), out.get("usage", {}), time.time() - t0
+                return json.load(r), time.time() - t0
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 504) and attempt < 4:
                 time.sleep(2 * (attempt + 1))
@@ -85,6 +105,45 @@ def decide(provider: str, state: dict, questions: dict) -> tuple[dict, dict, flo
                 continue
             raise
     raise RuntimeError("unreachable")
+
+
+def decide(provider: str, state: dict, questions: dict) -> tuple[dict, dict, float]:
+    out, wall = post(provider, {"state": state, "questions": questions})
+    return out.get("answers", {}), out.get("usage", {}), wall
+
+
+def run_case_chat(provider: str, row: dict, catalog: list[dict], args) -> dict:
+    tools = [t for t in catalog if t["name"] not in cm.MEMORY_TOOLS]
+    by = {t["name"]: t for t in tools}
+    n = args.k - 4
+    system = PICK.format(n=n, tools="\n".join(cm.signature(t) for t in tools))
+    out, wall = post(
+        provider,
+        {
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": row["query"] + ANSWER},
+            ],
+            "temperature": 0.5,
+            "max_tokens": 512,
+            "reasoning": {"effort": "none"},
+        },
+    )
+    try:
+        text = out["choices"][0]["message"]["content"] or "{}"
+        names = json.loads(text[text.index("{") : text.rindex("}") + 1])["tools"]
+    except (KeyError, IndexError, TypeError, ValueError):
+        names = []
+    picked = [x.removeprefix("mcp.").split("(")[0] for x in names if isinstance(x, str)]
+    picked = [x for x in dict.fromkeys(picked) if x in by]
+    u = out.get("usage") or {}
+    return {
+        "ranked": picked[: max(TOPS)],
+        "wall": wall,
+        "cost": float(u.get("cost") or 0),
+        "input_tokens": int(u.get("prompt_tokens") or 0),
+        "invalid": len(names) - len(picked),
+    }
 
 
 def run_case(provider: str, row: dict, catalog: list[dict], args) -> dict:
@@ -167,7 +226,8 @@ def main() -> None:
         key = f"{r['seed']}:{r['case_id']}"
         if key in done:
             return done[key]
-        out = run_case(args.provider, r, cats[r["seed"]], args)
+        fn = run_case_chat if args.provider == "mercury3" else run_case
+        out = fn(args.provider, r, cats[r["seed"]], args)
         out["key"] = key
         with lock, cache.open("a") as f:
             f.write(json.dumps(out) + "\n")

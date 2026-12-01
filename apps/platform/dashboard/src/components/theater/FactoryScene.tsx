@@ -7,7 +7,7 @@
 import { For, Show } from "solid-js";
 import type { JSX } from "solid-js";
 
-import { PaperDitto } from "./PaperFigures";
+import { PixelDitto } from "./PaperFigures";
 import { Conveyor, NameTag } from "./SceneBits";
 import type { CastMember, FactoryAct, Station } from "./theater-model";
 
@@ -142,7 +142,7 @@ export function FactoryScene(props: {
       <For each={placed()}>
         {(p) => (
           <>
-            <PaperDitto
+            <PixelDitto
               persona={p.member.persona}
               x={p.x}
               y={BELT_Y - FIG + 4}
@@ -160,7 +160,7 @@ export function FactoryScene(props: {
           <g class="factory-replay" data-motion={props.motion ? "on" : "off"}>
             <g class="replay-walk">
               <g class="replay-layer replay-blank">
-                <PaperDitto
+                <PixelDitto
                   persona={member().persona}
                   x={355}
                   y={BELT_Y - FIG + 4}
@@ -169,7 +169,7 @@ export function FactoryScene(props: {
                 />
               </g>
               <g class="replay-layer replay-painted">
-                <PaperDitto
+                <PixelDitto
                   persona={member().persona}
                   x={355}
                   y={BELT_Y - FIG + 4}
@@ -179,7 +179,7 @@ export function FactoryScene(props: {
                 />
               </g>
               <g class="replay-layer replay-done">
-                <PaperDitto
+                <PixelDitto
                   persona={member().persona}
                   x={355}
                   y={BELT_Y - FIG + 4}

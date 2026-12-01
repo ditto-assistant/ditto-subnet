@@ -47,8 +47,8 @@ from ditto.api_models.confirmation_progress import (
     ConfirmationProgress,
     confirmation_progress_signing_token,
 )
+from ditto.api_models.public import public_validation_failure_code
 from ditto.api_models.queue_policy_settings import (
-    DeferredSourceReviewSettings,
     PrevGenCarryoverSettings,
     QueuePolicySettings,
 )
@@ -85,7 +85,7 @@ from ditto.api_models.validator_weights_fold import (
     WeightsFold,
     weights_fold_signing_token,
 )
-from ditto.api_server import validator_request_outcomes
+from ditto.api_server import harness_oom_policy, validator_request_outcomes
 from ditto.api_server.config import ValidatorCompatibilityConfig
 from ditto.api_server.dependencies import (
     get_chain_client,
@@ -123,6 +123,7 @@ from ditto.db.models import (
     ConfirmationBundleTicket,
     ConfirmationScore,
     ContinualRetestSettingsRevision,
+    HarnessMemoryObservation,
     InferenceGrant,
     InferenceProviderRoute,
     InferenceRoutingPolicy,
@@ -157,17 +158,22 @@ from ditto.db.queries.king_reign import (
 )
 from ditto.db.queries.queue_policy_settings import (
     insert_queue_policy_settings_revision,
+    latest_queue_policy_settings_revision,
 )
 from ditto.db.queries.retry_budget import (
     INFRA_RETRY_BACKOFF_CAP,
     MAX_AGENT_INFRA_RETRY_GRANTS,
 )
+from ditto.db.queries.retry_state import is_agent_attributable_failure_detail
 from ditto.db.queries.rollout_dispatch import ROLLOUT_DISPATCH_LOCK_KEY
 from ditto.db.queries.scoring_lease_settings import (
     insert_scoring_lease_settings_revision,
     latest_scoring_lease_settings_revision,
 )
-from ditto.db.queries.tickets import issue_confirmation_ticket
+from ditto.db.queries.tickets import (
+    issue_confirmation_ticket,
+    ticket_retry_budget_spent,
+)
 from ditto.tests.legacy_era import retired_era_writes_allowed
 
 # Real dev keypairs: sign for real so _verify_signature runs end to end. The k=3
@@ -368,6 +374,16 @@ def test_scorer_benchmark_capability_is_conservative_unless_fresh_verified() -> 
 
 def _sign(message: str) -> str:
     return _KEYPAIR.sign(message.encode()).hex()
+
+
+_HARNESS_MEMORY = {
+    "peak_bytes": 1900 << 20,
+    "p50_bytes": 600 << 20,
+    "p95_bytes": 1700 << 20,
+    "samples": 812,
+    "sampled_seconds": 1624.0,
+    "limit_bytes": 2048 << 20,
+}
 
 
 def _score_payload(
@@ -859,14 +875,24 @@ async def _widest_carryover_policy(
     app.state.queue_policy_settings.invalidate()
 
 
-async def _install_deferred_review_mode(
-    app: FastAPI, maker: async_sessionmaker[AsyncSession], mode: str
+async def _install_retired_bypass_revision(
+    app: FastAPI, maker: async_sessionmaker[AsyncSession]
 ) -> None:
-    """Write a queue policy that only changes the source-review mode."""
-    settings = QueuePolicySettings(
-        deferred_source_review=DeferredSourceReviewSettings(mode=mode)  # type: ignore[arg-type]
-    )
-    payload = settings.model_dump(mode="json")
+    """Store a pre-retirement revision that set ``deferred_source_review`` to bypass.
+
+    The block is no longer a queue-policy field, so it is written as raw JSON,
+    exactly as revisions from before 2026-11-07 hold it.
+    """
+    payload = QueuePolicySettings().model_dump(mode="json")
+    payload["deferred_source_review"] = {
+        "mode": "bypass",
+        "integrity_double_check_mode": "off",
+        "min_cohort_size": 8,
+        "composite_mad_multiplier": 6.0,
+        "axis_mad_multiplier": 6.0,
+        "min_composite_delta": 0.10,
+        "min_axis_delta": 0.15,
+    }
     async with maker() as session, session.begin():
         await insert_queue_policy_settings_revision(
             session,
@@ -876,15 +902,20 @@ async def _install_deferred_review_mode(
             checksum=hashlib.sha256(
                 json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
             ).hexdigest(),
-            reason=f"test: deferred source review mode {mode}",
+            reason="test: deferred source review mode bypass",
             actor="test",
         )
     app.state.session_maker = maker
     app.state.queue_policy_settings.invalidate()
-    # Self-verifying: a helper that silently failed to install the policy would
-    # make every test using it pass for the wrong reason.
+    # Self-verifying: the legacy revision is the one in force, and it resolves
+    # (the retired block is dropped, not a validation error that would fall
+    # back to the default).
+    async with maker() as session:
+        latest = await latest_queue_policy_settings_revision(session)
+    assert latest is not None
+    assert latest.settings["deferred_source_review"]["mode"] == "bypass"
     resolved = await app.state.queue_policy_settings.resolve(maker)
-    assert resolved.deferred_source_review.mode == mode
+    assert not hasattr(resolved, "deferred_source_review")
 
 
 async def _seed_activated_era(
@@ -5927,7 +5958,14 @@ class TestFailJob:
         app: FastAPI,
         client: httpx.AsyncClient,
         session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        # The charge is live for this lease (SN-488 effective time passed).
+        monkeypatch.setattr(
+            harness_oom_policy,
+            "HARNESS_OOM_CHARGE_EFFECTIVE_AT",
+            datetime.now(UTC) - timedelta(days=1),
+        )
         agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
         await _seed_ticket(session_maker, agent_id)
         _install_db(app, session_maker)
@@ -5964,6 +6002,231 @@ class TestFailJob:
             "/api/v1/validator/job", headers=_AUTH_HEADER, json=_job_payload()
         )
         assert reissued.status_code == 204, reissued.text
+
+    @pytest.mark.parametrize(
+        ("reason", "detail", "agent_fault"),
+        [
+            # SN-488: an OOM at the harness's own cap is a failed agent run.
+            ("sandbox_oom", "harness_oom", True),
+            # A kill the scorer could not pin on the harness stays infra.
+            ("infrastructure", "host_memory_pressure", False),
+        ],
+    )
+    async def test_harness_oom_is_an_agent_failure_and_host_pressure_is_infra(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+        reason: str,
+        detail: str,
+        agent_fault: bool,
+    ) -> None:
+        """The OOM charge is explicit: attempt spent, never an infra retry.
+
+        Both spend this validator's one attempt (no failure auto-retries). What
+        differs is whose it is. ``harness_oom`` is agent-attributable, so the
+        stuck list never recommends an operator retry grant for it and the
+        6 h agent cooldown applies. ``host_memory_pressure`` stays
+        ``infrastructure``: parked, not the agent's, and on the retry-grant
+        path an operator uses for genuine infra.
+        """
+        monkeypatch.setattr(
+            harness_oom_policy,
+            "HARNESS_OOM_CHARGE_EFFECTIVE_AT",
+            datetime.now(UTC) - timedelta(days=1),
+        )
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        failed = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(agent_id, reason=reason, failure_detail=detail),
+        )
+        assert failed.status_code == 200, failed.text
+
+        async with session_maker() as s:
+            ticket = await s.get(
+                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+            assert ticket is not None
+            assert ticket.failure_reason == reason
+            assert ticket.failure_detail == detail
+            assert ticket.infra_retry_grants == 0
+            assert ticket_retry_budget_spent(ticket)
+            assert is_agent_attributable_failure_detail(ticket.failure_detail) is (
+                agent_fault
+            )
+
+    async def test_harness_oom_before_the_effective_time_is_no_fault(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """SN-488 notice period: a proven OOM is parked, never charged, early.
+
+        It is stored as ``infrastructure`` under ``harness_oom_grace``, a
+        detail outside every agent-attributable set, so terminal withdrawal,
+        the stuck list and the public failure code all read it as no-fault.
+        """
+        monkeypatch.setattr(
+            harness_oom_policy,
+            "HARNESS_OOM_CHARGE_EFFECTIVE_AT",
+            datetime.now(UTC) + timedelta(days=1),
+        )
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        failed = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(
+                agent_id, reason="sandbox_oom", failure_detail="harness_oom"
+            ),
+        )
+        assert failed.status_code == 200, failed.text
+
+        async with session_maker() as s:
+            ticket = await s.get(
+                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+            assert ticket is not None
+            assert ticket.failure_reason == "infrastructure"
+            assert ticket.failure_detail == "harness_oom_grace"
+            assert not is_agent_attributable_failure_detail(ticket.failure_detail)
+            assert public_validation_failure_code(ticket.failure_detail) is None
+            agent = await s.get(Agent, agent_id)
+            assert agent is not None
+            # Not withdrawn as the agent's terminal failure.
+            assert agent.status == AgentStatus.EVALUATING
+
+    async def test_harness_oom_charge_starts_with_a_lease_issued_at_the_effective_time(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        issued_at = datetime.now(UTC) - timedelta(minutes=5)
+        monkeypatch.setattr(
+            harness_oom_policy, "HARNESS_OOM_CHARGE_EFFECTIVE_AT", issued_at
+        )
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await _seed_ticket(session_maker, agent_id, issued_at=issued_at)
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        failed = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(
+                agent_id, reason="sandbox_oom", failure_detail="harness_oom"
+            ),
+        )
+        assert failed.status_code == 200, failed.text
+        async with session_maker() as s:
+            ticket = await s.get(
+                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+            assert ticket is not None
+            assert ticket.failure_reason == "sandbox_oom"
+            assert ticket.failure_detail == "harness_oom"
+
+    async def test_failed_run_records_its_harness_memory_with_the_stored_reason(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """SN-500: a failed hand-back's memory is kept with the stored verdict."""
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        payload = _job_fail_payload(
+            agent_id, reason="infrastructure", failure_detail="host_memory_pressure"
+        )
+        payload["harness_memory"] = _HARNESS_MEMORY
+
+        failed = await client.post(
+            "/api/v1/validator/job/fail", headers=_AUTH_HEADER, json=payload
+        )
+        assert failed.status_code == 200, failed.text
+
+        async with session_maker() as s:
+            rows = (await s.scalars(select(HarnessMemoryObservation))).all()
+            assert len(rows) == 1
+            row = rows[0]
+            assert row.agent_id == agent_id
+            assert row.outcome == "failed"
+            assert row.failure_reason == "infrastructure"
+            assert row.failure_detail == "host_memory_pressure"
+            assert (row.peak_bytes, row.p50_bytes, row.p95_bytes) == (
+                1900 << 20,
+                600 << 20,
+                1700 << 20,
+            )
+            assert row.limit_bytes == 2048 << 20
+
+    async def test_scored_run_records_its_harness_memory_for_the_pipeline_only(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        body = _score_payload(agent_id)
+        # Unsigned telemetry beside the signed report.
+        body["harness_memory"] = _HARNESS_MEMORY
+
+        scored = await client.post(
+            f"/api/v1/validator/agent/{agent_id}/score", json=body
+        )
+        assert scored.status_code == 200, scored.text
+
+        async with session_maker() as s:
+            row = (await s.scalars(select(HarnessMemoryObservation))).one()
+            assert row.outcome == "scored"
+            assert row.failure_reason is None
+            assert row.p95_bytes == 1700 << 20
+        # SN-500: the agent's own pipeline publishes it (decision 1); the
+        # scores read, which carries only the signed score, does not.
+        pipeline = await client.get(f"/api/v1/public/agent/{agent_id}/pipeline")
+        memory = pipeline.json()["harness_memory"]
+        assert memory["p95_bytes_max"] == 1700 << 20
+        assert memory["recent_runs"][0]["outcome"] == "scored"
+        scores = await client.get(f"/api/v1/public/agent/{agent_id}/scores")
+        assert "harness_memory" not in scores.text
+        assert "p95_bytes" not in scores.text
+
+    async def test_a_report_without_harness_memory_records_nothing(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        failed = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(agent_id, reason="scoring_error"),
+        )
+        assert failed.status_code == 200, failed.text
+        async with session_maker() as s:
+            assert (await s.scalars(select(HarnessMemoryObservation))).all() == []
 
     async def test_infrastructure_failure_does_not_earn_an_automatic_grant(
         self,
@@ -6279,6 +6542,60 @@ class TestFailJob:
             assert ticket is not None
             assert ticket.failure_reason == "infrastructure"
             assert ticket.failure_detail == "sandbox_network_unavailable"
+
+    @pytest.mark.parametrize("stale_first", [True, False])
+    async def test_fail_job_resolves_its_own_lease_beside_an_unswept_one(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        stale_first: bool,
+    ) -> None:
+        # #2962: fail_job names its lease only by (agent, deadline). An overdue
+        # lease at another version that the sweep has not flipped yet is still
+        # `issued` on another slot, and must not shadow the caller's live one:
+        # that left the failed lease ISSUED until its own deadline spent an
+        # attempt in the overdue sweep.
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        now = datetime.now(UTC)
+        rows = [
+            (_BENCH_VERSION, "slot-0", now - timedelta(minutes=5)),
+            (_BENCH_VERSION + 1, "slot-1", _TICKET_DEADLINE),
+        ]
+        for version, slot, deadline in rows if stale_first else rows[::-1]:
+            await _seed_ticket(
+                session_maker,
+                agent_id,
+                bench_version=version,
+                slot_id=slot,
+                deadline=deadline,
+                issued_at=now - timedelta(hours=2),
+            )
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        failed = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(
+                agent_id,
+                reason="infrastructure",
+                failure_detail="sandbox_network_unavailable",
+            ),
+        )
+        assert failed.status_code == 200, failed.text
+        async with session_maker() as s:
+            resolved = await s.get(
+                ValidatorTicket, (agent_id, _BENCH_VERSION + 1, _VALIDATOR_HOTKEY)
+            )
+            untouched = await s.get(
+                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+            assert resolved is not None and untouched is not None
+            assert resolved.status != TicketStatus.ISSUED
+            assert resolved.failure_detail == "sandbox_network_unavailable"
+            assert untouched.status == TicketStatus.ISSUED
+            assert untouched.failure_detail is None
 
     async def test_overlong_failure_detail_is_rejected(
         self,
@@ -7918,6 +8235,11 @@ class TestAntiCopyGate:
                 ),
                 "backfilled": False,
                 "opened_at_source": "agent_finalized_audit",
+                "reference_public_release": {
+                    "reference_agent_id": str(incumbent),
+                    "published_at": None,
+                    "public_before_upload": False,
+                },
             }
 
     async def test_resubmission_of_a_rejected_artifact_is_held(
@@ -8073,16 +8395,17 @@ class TestAntiCopyGate:
         client: httpx.AsyncClient,
         session_maker: async_sessionmaker[AsyncSession],
     ) -> None:
-        """``deferred_source_review.mode="bypass"`` is not "no plagiarism check".
+        """A stored ``deferred_source_review.mode="bypass"`` keeps copy holds armed.
 
-        The mode names the SOURCE-INTEGRITY branch and nothing else. Copy holds
-        come from the duplicate-signal decision at score finalization, which
-        never reads that policy, so the whole anti-copy gate must survive the
-        one setting an operator is most likely to read as "screening off".
+        The retired block named the SOURCE-INTEGRITY branch and nothing else.
+        Copy holds come from the duplicate-signal decision at score
+        finalization, which never read that policy, so a revision that still
+        carries the setting an operator was most likely to read as "screening
+        off" must leave the anti-copy gate armed.
         """
         _install_db(app, session_maker)
         _install_chain(app)
-        await _install_deferred_review_mode(app, session_maker, "bypass")
+        await _install_retired_bypass_revision(app, session_maker)
         incumbent = await _seed_agent(
             session_maker, status=AgentStatus.EVALUATING, sha256="cd" * 32
         )
@@ -8114,6 +8437,14 @@ class TestAntiCopyGate:
                 review.algorithm_provenance["opened_at_source"]
                 == "agent_finalized_audit"
             )
+            # SN-499: the hold records whether its reference was public at
+            # upload, so the operator queue can rank forks of a release first.
+            release = review.algorithm_provenance["reference_public_release"]
+            assert release == {
+                "reference_agent_id": str(incumbent),
+                "published_at": None,
+                "public_before_upload": False,
+            }
 
     async def test_near_dup_dethroner_is_held(
         self,

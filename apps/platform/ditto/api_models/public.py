@@ -559,6 +559,35 @@ class PublicDuelingBreakdown(BaseModel):
     priced_cost_posture: str | None = None
     priced_cost_result: str | None = None
     priced_cost_window: Annotated[str | None, Field(default=None, max_length=32)] = None
+    memory_factor_applied_factor_bps: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            le=10_000,
+            description=(
+                "The P95 harness-memory factor inside ``datagen_gate`` when it "
+                "is applied. Null when no memory factor changed this score."
+            ),
+        ),
+    ] = None
+    memory_factor: Annotated[
+        float | None,
+        Field(
+            default=None,
+            ge=0.0,
+            le=1.0,
+            description="``memory_factor_applied_factor_bps / 10000``, when applied.",
+        ),
+    ] = None
+    memory_factor_p95_bytes: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            description="The run's time-weighted P95 harness memory, when applied.",
+        ),
+    ] = None
     other_gate_factor: Annotated[
         float | None,
         Field(
@@ -566,9 +595,9 @@ class PublicDuelingBreakdown(BaseModel):
             ge=0.0,
             le=1.0,
             description=(
-                "``datagen_gate / priced_cost_factor``: every other gate "
-                "combined. Null when the run recorded no priced cost or its "
-                "factor is 0."
+                "``datagen_gate / (priced_cost_factor x memory_factor)``: every "
+                "other gate combined (``memory_factor`` is 1 when not applied). "
+                "Null when the run recorded no priced cost or a factor is 0."
             ),
         ),
     ] = None
@@ -1912,6 +1941,50 @@ class PublicEmissionRecipient(BaseModel):
             ),
         ),
     ] = True
+    attested: Annotated[
+        bool | None,
+        Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Whether this exact artifact passed operator board review (a "
+                "resolved clear in the ATH court; #2911). ``None`` when the "
+                "clean-board policy was not evaluated for this projection."
+            ),
+        ),
+    ] = None
+    unpaid_fraction: Annotated[
+        float,
+        Field(
+            default=0.0,
+            ge=0.0,
+            le=1.0,
+            exclude_if=lambda value: value == 0.0,
+            description=(
+                "Absent means 0. The clean-board fraction of this slot the "
+                "policy leaves unpaid: "
+                "an unattested agent past its grace window (#2911). Reported in "
+                "shadow too; ``clean_board_mode`` says whether validators apply "
+                "it."
+            ),
+        ),
+    ] = 0.0
+    paid_fraction: Annotated[
+        float,
+        Field(
+            default=1.0,
+            ge=0.0,
+            le=1.0,
+            exclude_if=lambda value: value == 1.0,
+            description=(
+                "Absent means 1. The fraction of ``share_of_miner_pool`` "
+                "validators actually pay "
+                "this hotkey: ``0`` for an unpaid provisional incumbent, "
+                "``1 - unpaid_fraction`` while the clean-board burn is enforced, "
+                "and ``1`` otherwise. The rest is burned."
+            ),
+        ),
+    ] = 1.0
     shared_seed_confirmations: Annotated[
         int,
         Field(
@@ -2276,6 +2349,32 @@ class PublicKothEmissions(BaseModel):
         ),
     ] = None
     recipients: list[PublicEmissionRecipient] = Field(default_factory=list)
+    clean_board_mode: Annotated[
+        Literal["enforce", "shadow"] | None,
+        Field(
+            default=None,
+            description=(
+                "The clean-board partial burn (#2911): ``enforce`` when the "
+                "policy is enabled and the weight-setting fleet folds it, "
+                "``shadow`` when the fractions are only computed and published. "
+                "``None`` when the policy was not evaluated."
+            ),
+        ),
+    ] = None
+    clean_board_required_protocol: int = 36
+    unattested_burn_share: Annotated[
+        float,
+        Field(
+            default=0.0,
+            ge=0.0,
+            le=1.0,
+            description=(
+                "The share of the miner pool the clean-board policy leaves "
+                "unpaid across all recipients: burned under ``enforce``, what "
+                "would be burned under ``shadow``."
+            ),
+        ),
+    ] = 0.0
     crown_rules: Annotated[
         PublicCrownRules | None,
         Field(
@@ -4617,8 +4716,9 @@ _PUBLIC_AGENT_FAILURE_CODES: frozenset[str] = frozenset(
         "inference_allowance_exhausted",
         "inference_request_rejected",
         "model_inference_required",
-        # OOM kill at the harness's own published memory cap while the host
-        # kept headroom (docs/RUNTIME-ENVELOPE.md).
+        # OOM kill at the harness's own memory cap, proven by its cgroup's
+        # memory.events or inferred from its peak while the host kept headroom
+        # (docs/RUNTIME-ENVELOPE.md). A failed agent run.
         "harness_oom",
     }
 )
@@ -4754,6 +4854,62 @@ class PublicInferenceRun(BaseModel):
     accounting_version: Annotated[int, Field(ge=1)]
     created_at: datetime
     updated_at: datetime
+
+
+class PublicHarnessMemoryRun(BaseModel):
+    """Harness memory the scorer measured for one validator run (SN-500).
+
+    ``peak_bytes`` is the harness cgroup's ``memory.peak``; ``p50_bytes`` and
+    ``p95_bytes`` are time-weighted percentiles of ``memory.current`` at 1 MiB
+    resolution. Reported by the validator alongside the run's score or
+    failure; no failure detail beyond the outcome is published here.
+    """
+
+    validator_hotkey: Annotated[str, Field(pattern=_SS58_PATTERN)]
+    bench_version: Annotated[int, Field(ge=1)]
+    lease_issued_at: datetime
+    outcome: Literal["scored", "failed"]
+    peak_bytes: Annotated[int, Field(ge=0)]
+    p50_bytes: Annotated[int, Field(ge=0)]
+    p95_bytes: Annotated[int, Field(ge=0)]
+    samples: Annotated[int, Field(ge=0)]
+    sampled_seconds: Annotated[float, Field(ge=0)]
+    limit_bytes: Annotated[
+        int | None,
+        Field(ge=0, description="The harness memory cap the run ran under."),
+    ] = None
+
+
+class PublicHarnessMemory(BaseModel):
+    """This agent's harness memory across its measured runs (SN-500).
+
+    Measured only since the release that added the telemetry: earlier runs
+    and runs on validators that have not updated carry none, so a short or
+    absent list means unmeasured, not light.
+    """
+
+    runs: Annotated[int, Field(ge=0)]
+    peak_bytes_max: Annotated[
+        int, Field(ge=0, description="Highest per-run `memory.peak`.")
+    ]
+    p50_bytes_median: Annotated[
+        int, Field(ge=0, description="Median of the per-run time-weighted P50s.")
+    ]
+    p95_bytes_median: Annotated[
+        int, Field(ge=0, description="Median of the per-run time-weighted P95s.")
+    ]
+    p95_bytes_max: Annotated[
+        int, Field(ge=0, description="Highest per-run time-weighted P95.")
+    ]
+    limit_bytes_max: Annotated[
+        int | None,
+        Field(ge=0, description="Largest harness cap any measured run ran under."),
+    ] = None
+    last_recorded_at: datetime
+    recent_runs: Annotated[
+        list[PublicHarnessMemoryRun],
+        Field(description="Most recently leased runs first, at most 20."),
+    ] = Field(default_factory=list)
 
 
 class PublicConfirmationScore(BaseModel):
@@ -5267,6 +5423,13 @@ class PublicSubmissionPipeline(BaseModel):
     screening_attempts: list[PublicScreeningAttempt] = Field(default_factory=list)
     validation_attempts: list[PublicValidationAttempt] = Field(default_factory=list)
     inference_runs: list[PublicInferenceRun] = Field(default_factory=list)
+    harness_memory: PublicHarnessMemory | None = Field(
+        default=None,
+        description=(
+            "The harness's measured memory (peak and time-weighted P50/P95) "
+            "across its validator runs; null when no run has been measured."
+        ),
+    )
     dispute: PublicScreeningDispute | None = None
 
 

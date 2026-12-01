@@ -49,7 +49,7 @@ MIN_BENCH_VERSION = 8
 # harness wire stays 9.
 # Inclusive ceiling; tracks the shared MAX_SUPPORTED_BENCH_VERSION that
 # ditto/tests/test_bench_version_pins.py diffs across every layer.
-MAX_BENCH_VERSION = 18
+MAX_BENCH_VERSION = 19
 # Bench 16+ canonical runs are a datagen half plus a five-column generator
 # slice (research/dittobench-datagen/docs/dueling-bench.md). A local rehearsal
 # at 16+ builds its own slice from the PUBLIC default generator only: miner
@@ -89,7 +89,7 @@ RUNTIME_ENVELOPE_PATH = (
     / "data"
     / "runtime_envelope.json"
 )
-_ENVELOPE_FALLBACK = {"memory_limit_mib": 8192, "cpus": 2, "case_concurrency": 8}
+_ENVELOPE_FALLBACK = {"memory_limit_mib": 2048, "cpus": 2, "case_concurrency": 8}
 MEMORY_WARN_FRACTION = 0.85
 SECRET_PATTERNS = (
     re.compile(r"sk-or-v1-[A-Za-z0-9_-]+"),

@@ -8,6 +8,7 @@ sr25519 dev keypair so the verification path runs for real.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import io
@@ -50,6 +51,7 @@ from ditto.api_models.system_health import (
     system_metrics_signing_token,
 )
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_server.admin_artifact_download import VERIFIED_TARBALLS
 from ditto.api_server.datapipeline import DataPipelineError, NullGenerator
 from ditto.api_server.dependencies import (
     get_chain_client,
@@ -71,6 +73,7 @@ from ditto.api_server.middleware.error_envelope import (
     ERROR_CODE_SCREENER_AUTH,
 )
 from ditto.api_server.storage import (
+    ObjectDownloadFailedError,
     ObjectMetadata,
     ObjectNotFoundError,
     VerifiedObject,
@@ -14569,6 +14572,84 @@ class TestQuarantineSourceInspection:
         assert all(row.agent_id == agent_id for row in rows)
         assert all(row.requester_kind == "admin" for row in rows)
         assert (rows[1].detail or {}).get("path") == "src/main.rs"
+
+    async def test_whole_tarball_downloads_in_audited_verified_chunks(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """An operator agent can save the exact stored tarball, any status.
+
+        Each chunk re-verifies the whole archive digest and leaves its own
+        audit row with the byte range, and a tampered blob is never served.
+        """
+        agent_id, storage = await self._seed_with_tarball(app, session_maker)
+        body = storage.get_object.return_value
+        url = f"/api/v1/admin/screening-submissions/{agent_id}/artifact-bytes"
+
+        pieces: list[bytes] = []
+        offset: int | None = 0
+        while offset is not None:
+            chunk = await client.get(
+                url, params={"offset": offset, "max_bytes": 64}, headers=_ADMIN_HEADERS
+            )
+            assert chunk.status_code == 200, chunk.text
+            payload = chunk.json()
+            data = base64.b64decode(payload["data_base64"])
+            assert hashlib.sha256(data).hexdigest() == payload["chunk_sha256"]
+            assert payload["offset"] == offset
+            assert payload["kind"] == "agent_tarball"
+            assert payload["status"] == "quarantined"
+            assert payload["digest_verified"] is True
+            assert payload["size_bytes"] == len(body)
+            pieces.append(data)
+            offset = payload["next_offset"]
+        assert b"".join(pieces) == body
+        assert hashlib.sha256(body).hexdigest() == payload["sha256"]
+
+        past_end = await client.get(
+            url, params={"offset": len(body)}, headers=_ADMIN_HEADERS
+        )
+        assert past_end.status_code == 416
+        unattributed = await client.get(
+            url,
+            headers={"Authorization": _ADMIN_HEADERS["Authorization"]},
+        )
+        assert unattributed.status_code == 422
+
+        async with session_maker() as s:
+            rows = (
+                await s.scalars(
+                    select(ArtifactFetchAudit).order_by(ArtifactFetchAudit.seq)
+                )
+            ).all()
+        assert len(rows) == len(pieces)
+        assert {row.endpoint for row in rows} == {"admin.download_screening_artifact"}
+        assert [(row.detail or {}).get("offset") for row in rows] == [
+            64 * index for index in range(len(pieces))
+        ]
+        assert {row.artifact_sha256 for row in rows} == {payload["sha256"]}
+
+        # Paging read the object from storage once, not once per chunk.
+        storage.get_object.assert_awaited_once()
+
+        VERIFIED_TARBALLS.clear()
+        storage.get_object.return_value = body[:-1] + bytes([body[-1] ^ 0xFF])
+        tampered = await client.get(url, headers=_ADMIN_HEADERS)
+        assert tampered.status_code == 502
+        async with session_maker() as s:
+            after = (await s.scalars(select(ArtifactFetchAudit))).all()
+        assert len(after) == len(rows)  # a refused download leaves no row
+        # A tampered object is never admitted to the cache either.
+        assert VERIFIED_TARBALLS.get(str(agent_id), payload["sha256"]) is None
+
+        storage.get_object.side_effect = ObjectNotFoundError("gone")
+        missing = await client.get(url, headers=_ADMIN_HEADERS)
+        assert missing.status_code == 404
+        storage.get_object.side_effect = ObjectDownloadFailedError("flaky")
+        unavailable = await client.get(url, headers=_ADMIN_HEADERS)
+        assert unavailable.status_code == 502
 
     async def test_excerpt_reads_bounded_flagged_lines(
         self,

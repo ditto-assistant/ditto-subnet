@@ -27,10 +27,10 @@ import (
 
 // stagedBenchVersions are the generatable-but-unsupported contracts, in order.
 // Each is exactly one past the previous entry (or past the supported ceiling).
-// Empty while every generatable contract is supported: v16 (the dueling
-// contract) and v18 (the accuracy contract) were staged here and promoted into
-// epoch.go by the cross-layer PRs that raised the shared ceiling.
-var stagedBenchVersions []int
+// v16 (the dueling contract), v18 (the accuracy contract), and v19 (the
+// generalization contract) were staged here and promoted into epoch.go by the
+// cross-layer PRs that raised the shared ceiling.
+var stagedBenchVersions = []int{}
 
 // StagedBenchVersions returns a copy of the staged versions.
 func StagedBenchVersions() []int {
@@ -68,10 +68,7 @@ func NewestGeneratableBenchVersion() int {
 // stagedDatasetEpoch returns a staged contract's epoch. Add a case per staged
 // version; promotion moves the case into DatasetEpochForVersion.
 func stagedDatasetEpoch(version int) (time.Time, bool) {
-	switch version {
-	default:
-		return time.Time{}, false
-	}
+	return time.Time{}, false
 }
 
 // versionListForErrors renders the supported list, plus the staged list when

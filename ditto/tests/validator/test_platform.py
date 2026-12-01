@@ -25,6 +25,7 @@ from ditto.api_models.validator import (
     FAILURE_DETAIL_MAX_LENGTH,
     LEGACY_FAILURE_DETAIL_MAX_LENGTH,
     FailJobRequest,
+    HarnessMemoryTelemetry,
     JobRequest,
     JobResponse,
     LedgerEntry,
@@ -1348,6 +1349,168 @@ async def test_exchange_inference_grant_prefers_json_budget_evidence() -> None:
     assert response.max_output_tokens == 8192
 
 
+async def _exchange_with(headers: dict[str, str], extra_json: dict[str, object]) -> Any:
+    keypair = bittensor.Keypair.create_from_uri("//Alice")
+    grant_id = UUID("00000000-0000-0000-0000-000000000001")
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers=headers,
+            json={
+                "grant_id": str(grant_id),
+                "bearer": "b" * 32,
+                "proxy_url": "https://platform.test/api/v1/inference/chat/completions",
+                "expires_at": datetime.now(UTC).isoformat(),
+                "generation": 1,
+                "request_budget": 8192,
+                "token_budget": 75_000_000,
+                "embedding_request_budget": 100_000,
+                "embedding_token_budget": 1_000_000_000,
+                "max_output_tokens": 8192,
+                **extra_json,
+            },
+        )
+
+    config = SimpleNamespace(
+        platform_api_url="https://platform.test",
+        validator_hotkey=keypair.ss58_address,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        return await PlatformClient(
+            cast(Any, config), http, keypair
+        ).exchange_inference_grant(
+            grant_id,
+            "A" * 43,
+            "https://platform.test/api/v1/inference/exchange",
+        )
+
+
+async def test_exchange_inference_grant_reads_the_cost_ceiling() -> None:
+    from_json = await _exchange_with(
+        {},
+        {"cost_ceiling_microusd": 2_500_000, "cost_ceiling_mode": "enforce"},
+    )
+    assert from_json.cost_ceiling_microusd == 2_500_000
+    assert from_json.cost_ceiling_mode == "enforce"
+
+    # Body fields win; headers are only the fallback for a body without them.
+    from_headers = await _exchange_with(
+        {
+            "X-Ditto-Cost-Ceiling-Microusd": "1000",
+            "X-Ditto-Cost-Ceiling-Mode": "shadow",
+        },
+        {},
+    )
+    assert from_headers.cost_ceiling_microusd == 1000
+    assert from_headers.cost_ceiling_mode == "shadow"
+
+
+@pytest.mark.parametrize(
+    "half",
+    [{"cost_ceiling_mode": "enforce"}, {"cost_ceiling_microusd": 2_500_000}],
+)
+async def test_exchange_inference_grant_heals_half_a_cost_ceiling(
+    half: dict[str, object],
+) -> None:
+    """Half a ceiling in the body comes from the headers, or not at all."""
+    healed = await _exchange_with(
+        {
+            "X-Ditto-Cost-Ceiling-Microusd": "1000",
+            "X-Ditto-Cost-Ceiling-Mode": "enforce",
+        },
+        half,
+    )
+    assert healed.cost_ceiling_microusd == 1000
+    assert healed.cost_ceiling_mode == "enforce"
+
+    dropped = await _exchange_with({}, half)
+    assert dropped.cost_ceiling_microusd is None
+    assert dropped.cost_ceiling_mode is None
+    assert dropped.request_budget == 8192
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"X-Ditto-Cost-Ceiling-Microusd": "1000"},
+        {"X-Ditto-Cost-Ceiling-Mode": "enforce"},
+        {
+            "X-Ditto-Cost-Ceiling-Microusd": "lots",
+            "X-Ditto-Cost-Ceiling-Mode": "enforce",
+        },
+        {
+            "X-Ditto-Cost-Ceiling-Microusd": "1000",
+            "X-Ditto-Cost-Ceiling-Mode": "enforced",
+        },
+        {
+            "X-Ditto-Cost-Ceiling-Microusd": "0",
+            "X-Ditto-Cost-Ceiling-Mode": "enforce",
+        },
+        {
+            "X-Ditto-Cost-Ceiling-Microusd": str(1 << 64),
+            "X-Ditto-Cost-Ceiling-Mode": "enforce",
+        },
+        # int() would take each of these; a body integer could not be any.
+        {
+            "X-Ditto-Cost-Ceiling-Microusd": "+1000",
+            "X-Ditto-Cost-Ceiling-Mode": "enforce",
+        },
+        {
+            "X-Ditto-Cost-Ceiling-Microusd": "1_000",
+            "X-Ditto-Cost-Ceiling-Mode": "enforce",
+        },
+        {
+            "X-Ditto-Cost-Ceiling-Microusd": "1000 ",
+            "X-Ditto-Cost-Ceiling-Mode": "enforce",
+        },
+    ],
+)
+async def test_exchange_inference_grant_drops_an_unusable_cost_ceiling(
+    headers: dict[str, str],
+) -> None:
+    """A missing or malformed ceiling leaves the broker unarmed, never broken."""
+    response = await _exchange_with(headers, {})
+    assert response.cost_ceiling_microusd is None
+    assert response.cost_ceiling_mode is None
+    assert response.request_budget == 8192
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        {"cost_ceiling_microusd": 0, "cost_ceiling_mode": "enforce"},
+        {"cost_ceiling_microusd": 1 << 64, "cost_ceiling_mode": "enforce"},
+        {"cost_ceiling_microusd": True, "cost_ceiling_mode": "enforce"},
+        {"cost_ceiling_microusd": "1000", "cost_ceiling_mode": "enforce"},
+        {"cost_ceiling_microusd": 1000, "cost_ceiling_mode": "enforced"},
+        {"cost_ceiling_microusd": 1000, "cost_ceiling_mode": 3},
+        {"cost_ceiling_microusd": 1000, "cost_ceiling_mode": []},
+        {"cost_ceiling_microusd": 1000, "cost_ceiling_mode": {"mode": "enforce"}},
+        {"cost_ceiling_microusd": [1000], "cost_ceiling_mode": "enforce"},
+    ],
+)
+async def test_exchange_inference_grant_survives_a_malformed_body_ceiling(
+    malformed: dict[str, object],
+) -> None:
+    """A bad body ceiling is healed from the headers or dropped, never fatal."""
+    healed = await _exchange_with(
+        {
+            "X-Ditto-Cost-Ceiling-Microusd": "1000",
+            "X-Ditto-Cost-Ceiling-Mode": "shadow",
+        },
+        malformed,
+    )
+    assert healed.cost_ceiling_microusd == 1000
+    assert healed.cost_ceiling_mode == "shadow"
+
+    dropped = await _exchange_with({}, malformed)
+    assert dropped.cost_ceiling_microusd is None
+    assert dropped.cost_ceiling_mode is None
+    assert dropped.request_budget == 8192
+
+
 async def test_exchange_inference_grant_json_survives_partial_headers() -> None:
     """A Cloudflare hop that drops some X-Ditto-* headers must not disarm JSON."""
     keypair = bittensor.Keypair.create_from_uri("//Alice")
@@ -1697,6 +1860,59 @@ async def test_submit_score_4xx_stays_a_scoring_error() -> None:
     assert type(caught.value) is PlatformError
 
 
+@pytest.mark.parametrize(
+    "body",
+    [b"not json", b'{"unexpected": true}'],
+    ids=["unparseable", "invalid"],
+)
+async def test_submit_score_unreadable_200_is_infrastructure(body: bytes) -> None:
+    """A 200 may carry a committed score, so its bad body is never a refusal."""
+    keypair = bittensor.Keypair.create_from_uri("//Alice")
+    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    config = SimpleNamespace(
+        platform_api_url="https://platform.test",
+        validator_hotkey=keypair.ss58_address,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        with pytest.raises(
+            PlatformInfrastructureError, match="returned an invalid response"
+        ):
+            await PlatformClient(cast(Any, config), http, keypair).submit_score(
+                agent_id,
+                signature="ab" * 64,
+                report=_score_report(),
+            )
+
+
+async def test_submit_score_invalid_request_is_a_scoring_error() -> None:
+    """A request that fails local validation is never sent or re-leased."""
+    keypair = bittensor.Keypair.create_from_uri("//Alice")
+    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={})
+
+    config = SimpleNamespace(
+        platform_api_url="https://platform.test",
+        validator_hotkey=keypair.ss58_address,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        with pytest.raises(PlatformError, match="did not validate") as caught:
+            await PlatformClient(cast(Any, config), http, keypair).submit_score(
+                agent_id,
+                signature="not-a-signature",
+                report=_score_report(),
+            )
+    assert type(caught.value) is PlatformError
+    assert sent == []
+
+
 async def test_submit_transcript_puts_raw_bytes_with_signed_proof() -> None:
     keypair = bittensor.Keypair.create_from_uri("//Alice")
     agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
@@ -1933,3 +2149,82 @@ async def test_get_artifact_refusal_is_not_retried_or_infrastructure(
 
     assert not isinstance(raised.value, PlatformInfrastructureError)
     assert attempts == 1
+
+
+_TELEMETRY = HarnessMemoryTelemetry(
+    peak_bytes=1900 << 20,
+    p50_bytes=600 << 20,
+    p95_bytes=1700 << 20,
+    samples=812,
+    sampled_seconds=1624.0,
+    limit_bytes=2048 << 20,
+)
+
+
+@pytest.mark.parametrize("telemetry", [_TELEMETRY, None])
+async def test_submit_score_carries_harness_memory_only_when_measured(
+    telemetry: HarnessMemoryTelemetry | None,
+) -> None:
+    """SN-500: unsigned telemetry beside the report, absent when unmeasured."""
+    keypair = bittensor.Keypair.create_from_uri("//Alice")
+    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"agent_id": str(agent_id), "status": "evaluating", "accepted": True},
+        )
+
+    config = SimpleNamespace(
+        platform_api_url="https://platform.test",
+        validator_hotkey=keypair.ss58_address,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        await PlatformClient(cast(Any, config), http, keypair).submit_score(
+            agent_id,
+            signature="ab" * 64,
+            report=_score_report(),
+            ticket_deadline=datetime.now(UTC) + timedelta(hours=1),
+            harness_memory=telemetry,
+        )
+
+    if telemetry is None:
+        assert "harness_memory" not in bodies[0]
+    else:
+        assert bodies[0]["harness_memory"]["p95_bytes"] == 1700 << 20
+
+
+async def test_report_ticket_failed_carries_harness_memory() -> None:
+    keypair = bittensor.Keypair.create_from_uri("//Alice")
+    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
+    job = JobResponse(
+        agent_id=agent_id,
+        miner_hotkey="5MinerA" + "x" * 41,
+        sha256="ab" * 32,
+        deadline=datetime(2026, 7, 14, 12, 30, tzinfo=UTC),
+        seed=1,
+        dataset_sha256="cd" * 32,
+        run_size="full",
+    )
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"agent_id": str(agent_id), "reopened": True})
+
+    config = SimpleNamespace(
+        platform_api_url="https://platform.test",
+        validator_hotkey=keypair.ss58_address,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        await PlatformClient(cast(Any, config), http, keypair).report_ticket_failed(
+            job, "sandbox_oom", "harness_oom", harness_memory=_TELEMETRY
+        )
+        await PlatformClient(cast(Any, config), http, keypair).report_ticket_failed(
+            job, "scoring_error"
+        )
+
+    assert bodies[0]["harness_memory"]["peak_bytes"] == 1900 << 20
+    assert "harness_memory" not in bodies[1]

@@ -219,6 +219,102 @@ describe('generator competition MCP tools', () => {
     }
   })
 
+  it('downloads whole archives of both submission kinds only with the artifact scope', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const AGENT = '90cb5697-cbc1-40f4-a27e-439a7986a054'
+    const bytes = new TextEncoder().encode('synthetic archive bytes')
+    const digest = Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex')
+    const chunk = {
+      miner_hotkey: submission.miner_hotkey, sha256: digest, digest_verified: true,
+      size_bytes: bytes.length, offset: 0, chunk_bytes: bytes.length, chunk_sha256: digest,
+      data_base64: Buffer.from(bytes).toString('base64'), next_offset: null,
+    }
+    const routes: Record<string, unknown> = {
+      [`/api/v1/admin/generator-competition/submissions/${SUBMISSION}/source-archive?offset=0&max_bytes=4194304`]: {
+        ...chunk, kind: 'generator_source', submission_id: SUBMISSION, status: 'superseded',
+        filename: `ditto-generator-${SUBMISSION}.tar.gz`, tree_sha256: 'ef'.repeat(32), tree_sha256_verified: true,
+      },
+      [`/api/v1/admin/screening-submissions/${AGENT}/artifact-bytes?offset=0&max_bytes=1048576`]: {
+        ...chunk, kind: 'agent_tarball', submission_id: AGENT, status: 'scored',
+        filename: `ditto-agent-${AGENT}.tar.gz`,
+      },
+    }
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      const path = url.replace('https://platform-api.heyditto.ai', '')
+      if (!(path in routes)) return new Response('not found', { status: 404 })
+      return Response.json(routes[path])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const readOnly = await connect([BACKROOM_READ_SCOPE])
+    try {
+      for (const [name, args] of [
+        ['download_generator_source_archive', { submissionId: SUBMISSION }],
+        ['download_screening_artifact', { agentId: AGENT }],
+      ] as const) {
+        const refused = await readOnly.client.callTool({ name, arguments: args })
+        expect(refused.isError).toBe(true)
+        expect(JSON.stringify(refused.content)).toContain('Reauthorize with backroom:artifact:read')
+      }
+      expect(fetchMock).not.toHaveBeenCalled()
+    } finally {
+      await readOnly.client.close()
+      await readOnly.server.close()
+    }
+
+    // A read-level account can never be granted the artifact scope, with or
+    // without it on the token, so the refusal says reauthorizing will not help.
+    for (const scopes of [[BACKROOM_READ_SCOPE], [BACKROOM_READ_SCOPE, BACKROOM_ARTIFACT_SCOPE]]) {
+      const readLevel = createBackroomMcpServer({
+        session: { ...session, accessLevel: 'read' }, scopes, clientName: 'Test client',
+      })
+      const readLevelClient = new Client({ name: 'generator-test', version: '1.0.0' })
+      const [left, right] = InMemoryTransport.createLinkedPair()
+      await Promise.all([readLevel.connect(right), readLevelClient.connect(left)])
+      try {
+        const refused = await readLevelClient.callTool({
+          name: 'download_generator_source_archive', arguments: { submissionId: SUBMISSION },
+        })
+        expect(refused.isError).toBe(true)
+        expect(JSON.stringify(refused.content)).toContain('Reauthorizing will not help')
+        expect(fetchMock).not.toHaveBeenCalled()
+      } finally {
+        await readLevelClient.close()
+        await readLevel.close()
+      }
+    }
+
+    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_ARTIFACT_SCOPE])
+    try {
+      const generator = json(await client.callTool({
+        name: 'download_generator_source_archive',
+        arguments: { submissionId: SUBMISSION, maxBytes: 4 * 1024 * 1024 },
+      })) as Record<string, unknown>
+      expect(generator).toMatchObject({
+        kind: 'generator_source', status: 'superseded', sha256: digest,
+        tree_sha256_verified: true, next_offset: null,
+      })
+      expect(Buffer.from(String(generator.data_base64), 'base64')).toEqual(Buffer.from(bytes))
+      expect(json(await client.callTool({
+        name: 'download_screening_artifact', arguments: { agentId: AGENT },
+      }))).toMatchObject({ kind: 'agent_tarball', status: 'scored', sha256: digest })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      // Platform audits every chunk under this operator actor.
+      for (const [, init] of fetchMock.mock.calls) {
+        expect(new Headers(init?.headers).get('X-Admin-Actor')).toBe(session.email)
+      }
+      const oversized = await client.callTool({
+        name: 'download_generator_source_archive',
+        arguments: { submissionId: SUBMISSION, maxBytes: 4 * 1024 * 1024 + 1 },
+      })
+      expect(oversized.isError).toBe(true)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
   it('lists pre-screen batches from Platform', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
     const batch = {
@@ -918,7 +1014,8 @@ describe('generator competition MCP tools', () => {
       reason: null, actor: null, ruled_at: null, audit_deadline: '2026-11-10T10:00:00Z',
     }
     const frontier = {
-      round_index: 7, state: 'audit_pending', oracle_agent_id: AGENT, frontier_weight: 1, audit_cases: 2,
+      round_index: 7, state: 'audit_pending', oracle_agent_id: AGENT, oracle_model: 'z-ai/glm-5.3-flash',
+      frontier_weight: 1, audit_cases: 2,
       candidates: ['c1/k0', 'c1/k2', 'c1/k5'], oracle_attempts: 1, oracle_deadline: null,
       oracle: {
         validator_hotkey: '5Validator', run_id: 'run-o', recorded_at: '2026-11-09T10:00:00Z',
@@ -951,6 +1048,7 @@ describe('generator competition MCP tools', () => {
         })
       }
       if (path.endsWith('/rounds/7/frontier/settle')) return Response.json({ ...frontier, state: 'settled', applied: { c1: ['c1/k2', 'c1/k5'] } })
+      if (path.endsWith('/rounds/7/frontier/rerun')) return Response.json({ ...frontier, state: 'oracle_pending', oracle_attempts: 0, oracle: null, attested: {}, audits: [], applied: null })
       if (path.endsWith('/rounds/7/frontier/audits/c1')) return Response.json({ ...frontier, audits: [{ ...audit, status: 'passed' }] })
       if (path.endsWith('/rounds/7/frontier')) return Response.json(frontier)
       return Response.json({ detail: 'unexpected' }, { status: 404 })
@@ -966,7 +1064,10 @@ describe('generator competition MCP tools', () => {
         })
       expect(calls[0][1]).toBe('/api/v1/admin/generator-competition/frontier/audits?include_ruled=false&limit=50&offset=0')
       expect(json(await reader.client.callTool({ name: 'get_generator_round_frontier', arguments: { roundIndex: 7 } })))
-        .toMatchObject({ state: 'audit_pending', attested: { c1: ['c1/k2', 'c1/k5'] }, oracle: { passed: 2 } })
+        .toMatchObject({
+          state: 'audit_pending', oracle_model: 'z-ai/glm-5.3-flash',
+          attested: { c1: ['c1/k2', 'c1/k5'] }, oracle: { passed: 2 },
+        })
       // Case content is private benchmark content: artifact scope only.
       const noArtifact = await reader.client.callTool({ name: 'get_generator_frontier_audit', arguments: { roundIndex: 7, columnId: 'c1' } })
       expect(noArtifact.isError).toBe(true)
@@ -1025,6 +1126,36 @@ describe('generator competition MCP tools', () => {
         arguments: { roundIndex: 7, reason: 'oracle agent misconfigured', confirmation: 'SETTLE GENERATOR FRONTIER 7' },
       }))).toMatchObject({ state: 'settled' })
       expect(calls[0][2]).toMatchObject({ confirmation: 'SETTLE GENERATOR FRONTIER 7', actor: session.email })
+      calls.length = 0
+      const badRerun = await client.callTool({
+        name: 'rerun_generator_round_frontier',
+        arguments: { roundIndex: 7, reason: 'rerun on glm-5.3-flash oracle', confirmation: 'SETTLE GENERATOR FRONTIER 7' },
+      })
+      expect(badRerun.isError).toBe(true)
+      expect(calls).toEqual([])
+      expect(json(await client.callTool({
+        name: 'rerun_generator_round_frontier',
+        arguments: { roundIndex: 7, reason: 'rerun on glm-5.3-flash oracle', confirmation: 'RERUN GENERATOR FRONTIER 7' },
+      }))).toMatchObject({ state: 'oracle_pending', oracle_model: 'z-ai/glm-5.3-flash' })
+      expect(calls[0]).toEqual([
+        'POST', '/api/v1/admin/generator-competition/rounds/7/frontier/rerun',
+        { reason: 'rerun on glm-5.3-flash oracle', actor: session.email, confirmation: 'RERUN GENERATOR FRONTIER 7' },
+      ])
+      calls.length = 0
+      const badReplace = await client.callTool({
+        name: 'rerun_generator_round_frontier',
+        arguments: { roundIndex: 7, reason: 'replace settled round after SN-508 fix', confirmation: 'RERUN GENERATOR FRONTIER 7', replaceSettled: true },
+      })
+      expect(badReplace.isError).toBe(true)
+      expect(calls).toEqual([])
+      expect(json(await client.callTool({
+        name: 'rerun_generator_round_frontier',
+        arguments: { roundIndex: 7, reason: 'replace settled round after SN-508 fix', confirmation: 'REPLACE SETTLED GENERATOR FRONTIER 7', replaceSettled: true },
+      }))).toMatchObject({ state: 'oracle_pending', oracle_model: 'z-ai/glm-5.3-flash' })
+      expect(calls[0]).toEqual([
+        'POST', '/api/v1/admin/generator-competition/rounds/7/frontier/rerun',
+        { reason: 'replace settled round after SN-508 fix', actor: session.email, confirmation: 'REPLACE SETTLED GENERATOR FRONTIER 7', replace_settled: true },
+      ])
     } finally {
       await client.close()
       await server.close()
@@ -1061,8 +1192,20 @@ describe('generator competition MCP tools', () => {
     expect(parsed).toMatchObject({
       frontier_weight: 1, frontier_oracle_agent_id: null, frontier_audit_cases: 3,
       frontier_audit_grace_hours: 24, frontier_oracle_timeout_hours: 12,
+      frontier_oracle_model: null,
     })
     expect(() => generatorCompetitionSettingsSchema.parse({ ...settings, frontier_weight: 1.5 })).toThrow()
+  })
+
+  it('keeps the frontier oracle model to the one route the scorer pins', () => {
+    const parsed = generatorCompetitionSettingsSchema.parse({
+      ...settings, frontier_oracle_model: 'z-ai/glm-5.3-flash',
+    })
+    // A write must carry it through, or the next revision would reset it.
+    expect(parsed.frontier_oracle_model).toBe('z-ai/glm-5.3-flash')
+    expect(() => generatorCompetitionSettingsSchema.parse({
+      ...settings, frontier_oracle_model: 'openai/gpt-5',
+    })).toThrow()
   })
 
   it('defaults the frontier escalation tier off and bounds its caps', () => {

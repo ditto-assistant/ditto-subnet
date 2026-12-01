@@ -383,7 +383,12 @@ opens, once it is scored or void.
     its frontier credit for the round; the round settles once every audit is
     ruled, after `frontier_audit_grace_hours`, or when the oracle times out.
     `settle_generator_round_frontier` (`SETTLE GENERATOR FRONTIER {round}`)
-    settles it now. Until a round settles it pays its unattested score.
+    settles it now. `rerun_generator_round_frontier`
+    (`RERUN GENERATOR FRONTIER {round}`) re-runs a held or zero-credit settled
+    round's oracle through the full oracle -> audit -> settle lifecycle, or
+    with `replaceSettled: true` (`REPLACE SETTLED GENERATOR FRONTIER {round}`)
+    reverts a settled nonzero-credit round to its pre-frontier `base_columns`
+    snapshot and re-runs it. Until a round settles it pays its unattested score.
     With `frontier_escalation_agent_id` set (off by default), the oracle's
     report does not open the audits yet: a stronger escalation agent
     re-checks a capped, secret-seed sample of the cases the oracle failed,
@@ -469,6 +474,24 @@ Platform appends every rescore, rejection and forced rotation to
 `model_context_operator_actions`. The track is known but not payable: no mode
 moves emission until a validator release pays model_context.
 
+### Which Backroom is this connection?
+
+There are two Backroom MCP servers, and an agent connected to the wrong one
+sees no SN118 tools at all:
+
+| Server | URL | What `get_backroom_access` shows |
+|---|---|---|
+| SN118 (this one) | `https://backroom.dittobench.ai/mcp` | `scopes` from `backroom:read`, `backroom:artifact:read` and `backroom:write`, plus `grant` and `grantedScopes` |
+| Private Ditto product Backroom | `backroom.heyditto.ai`, which the Ditto Assistant router also proxies as `ditto-backroom` | `backroom:email:*`, `backroom:credits:write` and `backroom:rewards:write` scopes, and `toolGroups` such as `apps`, `campaigns`, `credits`, `email` and `flags` |
+
+If `get_backroom_access` returns `toolGroups` or email and credit scopes, the
+client is connected to the private product Backroom. That server has no
+generator, screening, review or artifact tools, and no grant there can add
+them. Add `https://backroom.dittobench.ai/mcp` as its own MCP server, for
+example `claude mcp add --transport http ditto-sn118-backroom
+https://backroom.dittobench.ai/mcp`. Then sign in with Google and choose the
+artifact level on consent.
+
 `https://backroom.dittobench.ai/mcp` is an OAuth-protected Streamable HTTP MCP
 server exposing the same operations as the console: screening quarantines and
 disputes, validator queue/slot/inference policy, the scoring lease TTL,
@@ -480,9 +503,15 @@ gate diagnostics. `release_gate.archive_provider`, when present, reports the
 running Platform's configured archive host, authentication mode (`none`,
 `query`, or `path`), and credential presence. It never returns the
 provider URL or key. This is configuration evidence, not a provider health or
-authentication result; older responses without the field mean unknown. Use
-the durable collector cursor and exact-agent payout receipts to verify source
-release recovery. Requires `backroom:read` and changes nothing.
+authentication result; older responses without the field mean unknown.
+`release_gate.collector_stalled` is true once the collector cursor has not
+committed a block for `collector_stall_after_seconds` (one hour), whether or
+not `collector_blocked_reason` says why; `collector_cursor_advanced_at` is when
+it last did. A blocked sweep never moves that time, so a stall reads the same
+on every call rather than flickering with the reason. It is an age signal and
+reads no chain state, so a paused chain reads as a stall too. Null means
+unknown, not current. Use the durable collector cursor and exact-agent payout receipts to
+verify source release recovery. Requires `backroom:read` and changes nothing.
 
 `get_scoring_lease_settings` / `set_scoring_lease_settings` (#1156) read and
 revise the deadline stamped on new canonical and score-retest replacement
@@ -518,7 +547,7 @@ Three scopes, in ascending sensitivity:
 | Scope | Grants |
 |---|---|
 | `backroom:read` | Every read. Required for any connection. |
-| `backroom:artifact:read` | Miner-submitted source and sensitive diagnostics: tarball URLs, file listings, source search, copy/lineage/baseline diffs, and sanitized private screening failure details. |
+| `backroom:artifact:read` | Miner-submitted source and sensitive diagnostics: tarball URLs, whole-archive downloads (agent tarballs and generator source), file listings, source search, copy/lineage/baseline diffs, and sanitized private screening failure details. |
 | `backroom:write` | Mutations, including `set_emission_allocation` and `set_burn_settings`, which move TAO, `queue_treasury_manual_transfer`, which moves SN118 alpha, and `execute_airdrop`, which settles an airdrop run (rehearsal-only today). |
 
 Two independent gates apply to every privileged call. The grant must carry the
@@ -535,6 +564,10 @@ operator selected on consent, and the account's live level. Consent can narrow
 a request but never widen it: a `scope=backroom:read` request yields a
 read-only grant whatever is selected, and a client that needs more must
 reconnect and request the broader scope (the step-up challenge above names it).
+A client that ignores the step-up challenge gets a tool-level refusal instead.
+That refusal says "Reauthorize with backroom:artifact:read" when the token
+lacks the scope. When the token holds the scope but the account is not a
+write-level administrator, the refusal says that reauthorizing will not help.
 The unauthenticated `/mcp` 401 challenge advertises all three ordinary scopes, because
 MCP clients request exactly the challenged scope: a first connection asks for
 everything, and the operator narrows it on consent. The consent screen always
@@ -1045,6 +1078,48 @@ Generator source has the same three tools, keyed on a generator submission id:
 `list_generator_source_files`, `search_generator_source` (a case id, a
 question phrase, or where the generator builds its pack) and
 `read_generator_source_file`. They follow the same order and paging rules.
+
+### Downloading a whole archive
+
+When the audit has to cover the whole tree (a generator judged end to end, a
+copy case, a miner dispute), download the exact stored bytes instead of
+stitching 400-line windows together. Both tools need `backroom:artifact:read`
+and work for every status and version:
+
+| Tool | Archive | Digest |
+|---|---|---|
+| `download_generator_source_archive(submissionId)` | the generator `.tar.gz` the miner signed, released or not | `sha256` (= `source_sha256`), plus `tree_sha256` and `tree_sha256_verified` |
+| `download_screening_artifact(agentId)` | the stored agent tarball, any status (screening, quarantined, rejected, scored, superseded) | `sha256` (= the agent's recorded digest) |
+
+Each call returns one byte range: `data_base64`, `offset`, `chunk_bytes`,
+`chunk_sha256` and `next_offset`. `maxBytes` defaults to 1 MiB and caps at
+4 MiB. A generator archive is at most 4 MiB, so one call usually returns the
+whole of it. To reassemble, decode each chunk in order from offset 0, follow
+`next_offset` until it is null, write the result to `filename`, and check that
+`sha256sum` equals `sha256`.
+
+Every chunk is cut from the whole stored archive after it matched its
+recorded digest. A mismatch is a 502 and nothing is served, so
+`digest_verified` is always true on a response. A generator archive is
+re-hashed on every call. An agent tarball is verified on its first read and
+then held for up to ten minutes in a bounded in-process cache keyed on that
+digest, so paging does not re-download the object for each chunk. For generators it also
+re-derives the tree digest. `tree_sha256_verified` is null only when today's
+upload inspector no longer accepts the archive; the bytes are still
+digest-verified. Every chunk served writes one `artifact_fetch_audit` row under
+the operator's actor, with endpoint `admin.download_generator_source_archive`
+or `admin.download_screening_artifact` and the byte range in `detail`. Read the
+rows back with `get_artifact_fetch_audit`. No route bypasses that audit, and
+no one needs production database access to obtain source.
+
+`get_screening_artifact` remains as an alternative for agent tarballs. It
+issues a five-minute signed object-store URL (also audited) and suits large
+tarballs, up to 64 MiB, when the client has network egress. Each inline
+chunk is one tool result, so a large tarball takes many calls.
+
+The public `/api/v1/public/dueling/generator-sources/{id}/archive` route is not
+an operator path. It serves only sources that a revealed dueling season
+released.
 
 ## Unreleased-copy signal (shadow)
 

@@ -484,6 +484,20 @@ func knownFamilies(benchVersion int) map[string]bool {
 			out["record-quantity-"+suffix] = true
 		}
 	}
+	if benchVersion >= protocol.BenchVersionV19 {
+		for _, family := range []string{
+			"v19-breaker-company-holder",
+			"v19-breaker-computed-key",
+			"v19-breaker-conditional-next",
+			"v19-breaker-constraint-elim",
+			"v19-breaker-late-recorded",
+			"v19-breaker-near-twin",
+			"v19-breaker-swapped-key",
+			"v19-breaker-trigger-fact",
+		} {
+			out[family] = true
+		}
+	}
 	if _, ok := programGrammarFor(benchVersion); ok {
 		out[programFamily(benchVersion)] = true
 	}

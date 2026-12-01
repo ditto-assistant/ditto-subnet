@@ -109,6 +109,13 @@ _CONTRACTS = {
     # posture). Scoring is priced-cost-v2 unchanged. Availability is not
     # activation.
     18: BenchmarkContract(18, 9, True, False),
+    # v19 is the generalization contract (DITTO-2736): eight shortcut and
+    # multi-hop breaker families, full seeded phrase grammar, 75/25 held-out
+    # dueling composite with 0.80 datagen qualifier, z-ai/glm-5.3-flash main
+    # model on price-ordered ZDR, and priced-cost-v3 ($0.20 reference, 0.20
+    # floor, $0.10 full-credit threshold, $0.50 run-budget cap). Availability
+    # is not activation.
+    19: BenchmarkContract(19, 9, True, False),
 }
 
 

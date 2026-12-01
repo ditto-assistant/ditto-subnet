@@ -365,7 +365,7 @@ var v19Current = []string{
 var v19NotAsOf = []string{"now", "currently", "today", "these days", "nowadays", "at present", "latest", "newest", "since", "most recent"}
 
 // v19Grammars is every family, by name.
-var v19Grammars = v19Merge(v19StoryGrammars, v19ProgramGrammars, v19PersonalGrammars, v19AbstentionGrammars)
+var v19Grammars = v19Merge(v19StoryGrammars, v19ProgramGrammars, v19PersonalGrammars, v19AbstentionGrammars, v19BreakerGrammars)
 
 func v19Merge(banks ...map[string]v19Grammar) map[string]v19Grammar {
 	out := map[string]v19Grammar{}

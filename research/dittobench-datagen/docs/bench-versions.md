@@ -1713,7 +1713,7 @@ For seed `123456789`, full profile, public surface salt 0,
 epoch `2027-10-01T00:00:00Z`. Contract tests: `gen/v18_contract_test.go`,
 `datagen/v18_test.go`, `services/dittobench-api/internal/scorer/v18_unlinked_reply_test.go`.
 
-## Bench v19 generalization contract (staged)
+## Bench v19 generalization contract (pre-activation)
 
 Epic DITTO-2736. On v18 the public datagen memory half no longer ranks the top
 of the board: the top four agents score .955-.969 on it, a spread of .014. They
@@ -1745,9 +1745,12 @@ re-score byte-identically:
    including the tool-share tradeoff (about 12.5% of the composite) that must
    be accepted before activation.
 
-V19 keeps v18's run size (`ProfileForVersion`). It is staged in
-`protocol/staged.go`, epoch `2027-11-01T00:00:00Z`, until the cross-layer PR
-supports it. Its known vector is pinned once the datagen half is final.
+V19 keeps v18's run size (`ProfileForVersion`), with epoch
+`2027-11-01T00:00:00Z`. `TestV19KnownVector` pins
+`371a570ab815f738bbae89b17165fc543b9e0e67454deaf994b836fabb9a63fb`.
+Main chat model switches to `z-ai/glm-5.3-flash` on OpenRouter price-ordered
+ZDR routing with `priced-cost-v3` (`$0.20` reference, `0.20` floor, `$0.10`
+full-credit threshold, `$0.50` derived run-budget cutoff).
 
 ### Shortcut-breaker families (DITTO-2737)
 
@@ -1761,11 +1764,17 @@ rule is correct on v18 data and wrong on the matching v19 family:
 | `v19-breaker-company-holder` | `HOLDER_CHECK`: a company is never the holder | a work item handed to a person, then "Org took over the item from the person and keeps it until ..." | the company | the person (a distractor) |
 | `v19-breaker-near-twin` | a typo budget: any word within 1-3 edits is the same name | two people one or two edits apart (Dan/Dana, Lena/Lana), each with an allergy, a new city or a birthday; the asked twin's note comes first | the asked twin's fact | the later twin's fact (a distractor) |
 | `v19-breaker-conditional-next` | `TASK_CHECK`: drop any time or condition from the task of a "person ; task ; channel" answer | "Next step on the work thread: Person will task condition, by channel" | person; task with its condition; channel | the bare task, which misses the action claim |
+| `v19-breaker-swapped-key` | single-hop retrieval / stale-key lookup (no topic overlap on target card) | four separate sessions: dossier filed under Code A; stale Code A card names a distractor; audit note redirects Code A to Code B; topic-free Code B card names the custodian | custodian under Code B | stale Code A custodian (distractor) |
+| `v19-breaker-computed-key` | lexical/dense retrieval without arithmetic offset computation | four separate sessions: starting catalog number + ordered 7-section list; topic-free catalog cards at base+pos-1, base+pos, and base+pos+1 | lead at base+pos | off-by-one neighbor leads (distractors) |
+| `v19-breaker-constraint-elim` | single-note extraction / recency bias | three separate sessions: 4-option shortlist; two options eliminated; third option eliminated without naming the survivor | surviving fourth option | eliminated options (distractors) |
 
-All five families come from `universe.GenerateV19Breakers`
-(`universe/v19_breakers.go`). Each case is its own thread in its own session,
-so v19 adds no state to the v15 world and v2..v18 regenerate byte-identically.
-The draws are seeded per case. People and pets come from the `humandata` name
+All eight families come from `universe.GenerateV19Breakers`
+(`universe/v19_breakers.go`, `universe/v19_breakers_multihop.go`), and every
+breaker family renders its question through the v19 seeded phrase grammar
+(`universe/v19_breaker_phrasing.go`). Each case adds no state to the v15 world,
+so v2..v18 regenerate byte-identically. The three multi-hop families scatter
+their notes across distinct `SessionID` values so session grouping cannot
+shortcut retrieval. The draws are seeded per case. People and pets come from the `humandata` name
 banks, and organisations and cities from `publicdata`. No breaker name repeats a
 world person's first name or nickname. A near twin is at least two edits from
 every other name in the run except its twin, and every other breaker name is at
@@ -1786,8 +1795,9 @@ unchanged (`gen/v19_envelope.go`, slot `shortcut-breakers`):
 
 | Slot | v18 | v19 |
 | --- | ---: | ---: |
-| Story | 35 (7 arcs x 5) | 25 (5 arcs x 5) |
-| Shortcut breakers | 0 | 10 (2 per family) |
+| Story | 35 (7 arcs x 5) | 20 (4 arcs x 5) |
+| Ordinary world | 19 | 18 |
+| Shortcut breakers | 0 | 16 (2 per family across 8 families) |
 | Every other slot | unchanged | unchanged |
 
 The slots come from story, the most saturated slot in the v17 evidence (six

@@ -2533,6 +2533,14 @@ class PricedCostEstimateTest(unittest.TestCase):
         self.assertIn("0.3 from $1.00 (bench 17+)", v17_text)
         self.assertNotIn("$2.00", v17_text)
         self.assertIn("0.6 from $2.00 (bench 16)", COST.format_estimate(v16, 16))
+        v19 = COST.estimate(idle, {"n": 350}, 19)
+        assert v19 is not None
+        v19_text = COST.format_estimate(v19, 19)
+        self.assertIn("(reference $0.20)", v19_text)
+        self.assertIn("prompt $0.04/M", v19_text)
+        self.assertIn("0.2 from $0.50 (bench 19+)", v19_text)
+        self.assertIn("z-ai/glm-5.3-flash", v19_text)
+        self.assertNotIn("gpt-oss-20b", v19_text)
         idle.stop()
         with self.assertRaises(RuntimeError):
             _ = idle.base_url

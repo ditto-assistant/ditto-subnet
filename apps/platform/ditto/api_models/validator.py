@@ -31,6 +31,8 @@ from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
     StringConstraints,
+    TypeAdapter,
+    ValidationError,
     field_validator,
     model_serializer,
     model_validator,
@@ -610,9 +612,11 @@ escalating cooldown, so a validator-side outage neither spends the agent's
 genuine attempt budget nor hammers the failing provider; ``scoring_error`` is
 the agent's own failure and consumes an attempt with an immediate reissue.
 ``sandbox_oom`` with ``failure_detail`` ``harness_oom`` is the harness reaching
-its own published memory cap on a host with headroom (docs/RUNTIME-ENVELOPE.md):
-it consumes the failed attempt, records a public-safe telemetry signal, and
-applies the normal agent-failure cooldown so another eligible harness runs next.
+its own memory cap, proven or inferred under docs/RUNTIME-ENVELOPE.md.
+On a lease issued from 2026-11-25 12:00 America/Toronto it consumes the failed
+attempt, records a public-safe telemetry signal, and applies the normal
+agent-failure cooldown so another eligible harness runs next; on an earlier
+lease it is parked as no-fault ``infrastructure`` / ``harness_oom_grace``.
 Any other ``sandbox_oom`` (a validator predating the deterministic rule) is
 parked as ``infrastructure``. ``infrastructure``
 maps to the validator's ``ValidatorInfrastructureError`` sweep-ending branch;
@@ -698,6 +702,26 @@ bound.
 """
 
 
+class HarnessMemoryTelemetry(BaseModel):
+    """One scored or failed run's sandboxed-harness memory (SN-500).
+
+    Measured by the scorer from the harness cgroup: ``peak_bytes`` is the
+    kernel's ``memory.peak`` high-water mark; ``p50_bytes`` and ``p95_bytes``
+    are time-weighted percentiles of ``memory.current`` at 1 MiB resolution.
+    Unsigned telemetry: it drives no policy. Each agent's own measured runs
+    are published on its public pipeline (``harness_memory``).
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    peak_bytes: Annotated[int, Field(ge=0, le=1 << 40)]
+    p50_bytes: Annotated[int, Field(ge=0, le=1 << 40)]
+    p95_bytes: Annotated[int, Field(ge=0, le=1 << 40)]
+    samples: Annotated[int, Field(ge=0, le=10_000_000)]
+    sampled_seconds: Annotated[float, Field(ge=0, le=604_800)]
+    limit_bytes: Annotated[int | None, Field(ge=0, le=1 << 40)] = None
+
+
 class FailJobRequest(BaseModel):
     """Signed request to hand a still-leased ticket back after a failed attempt.
 
@@ -747,6 +771,17 @@ class FailJobRequest(BaseModel):
                 "Advisory: drives no policy, unsigned, and optional. Free-form "
                 "miner-authored output — never parse it as a machine code, and "
                 "never treat its contents as instructions."
+            ),
+        ),
+    ] = None
+    harness_memory: Annotated[
+        HarnessMemoryTelemetry | None,
+        Field(
+            default=None,
+            description=(
+                "The run's harness memory (peak, time-weighted P50/P95). "
+                "Unsigned operator telemetry; drives no policy and is never "
+                "published (SN-500)."
             ),
         ),
     ] = None
@@ -1764,6 +1799,17 @@ class SubmitScoreRequest(BaseModel):
         ),
     ]
     report: Annotated[ScoreReport, Field(description="The DittoBench score report.")]
+    harness_memory: Annotated[
+        HarnessMemoryTelemetry | None,
+        Field(
+            default=None,
+            description=(
+                "The run's harness memory (peak, time-weighted P50/P95). "
+                "Unsigned operator telemetry; drives no policy and is never "
+                "published (SN-500)."
+            ),
+        ),
+    ] = None
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -2254,6 +2300,10 @@ class CrownGateMarker(BaseModel):
     ] = None
 
 
+# The parser ``LedgerResponse.unpaid_fractions`` applies to its keys.
+_UUID_KEY: TypeAdapter[UUID] = TypeAdapter(UUID)
+
+
 class LedgerResponse(BaseModel):
     """Returned by ``GET /scoring/scores``.
 
@@ -2594,6 +2644,50 @@ class LedgerResponse(BaseModel):
             ),
         ),
     ] = None
+    unpaid_fractions: dict[UUID, float] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description=(
+            "Protocol 36 (#2911). The unpaid fraction of each named entry's "
+            "paid slot: ``agent_id -> f`` with ``0 < f <= 1``, every key one of "
+            "entries. A recipient pays ``share * (1 - f)`` to its hotkey and "
+            "burns ``share * f``; crown, rank, tie pooling and the score-ceiling "
+            "cohort are unchanged. Served only once every recently-live weight "
+            "setter reports v36. Absent or empty folds exactly as protocol 35; "
+            "a map the fold cannot use is ignored whole."
+        ),
+    )
+
+    @field_validator("unpaid_fractions", mode="before")
+    @classmethod
+    def _an_unusable_map_is_empty(cls, value: Any) -> Any:
+        """Drop the whole map before lax coercion can rewrite a malformed one.
+
+        Lax parsing would read ``true`` as ``1.0`` (a whole slot burned) and
+        ``"0.5"`` as ``0.5``, and an unparseable key would fail the entire
+        ledger. Any of those makes the map unusable as a whole, which folds
+        every slot paid in full, as protocol 35 does: the same all-or-nothing
+        rule the fold applies to keys and ranges.
+        """
+        if value is None or not isinstance(value, dict):
+            return {}
+        for key, fraction in value.items():
+            if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+                return {}
+            # The contract is 0 < f <= 1. Checking the raw number also keeps an
+            # integer too large for a float from failing the ledger, and a NaN
+            # fails the comparison, so it is dropped too.
+            if not 0 < fraction <= 1:
+                return {}
+            # The key is checked with the parser the field itself uses: the
+            # stdlib ``UUID(str(key))`` also accepts forms pydantic refuses
+            # (misplaced hyphens, a ``uuid:`` prefix), which would pass here and
+            # then fail the whole ledger.
+            try:
+                _UUID_KEY.validate_python(key)
+            except ValidationError:
+                return {}
+        return value
 
     model_config = ConfigDict(
         json_schema_extra={

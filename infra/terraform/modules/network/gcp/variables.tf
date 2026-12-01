@@ -63,3 +63,9 @@ variable "nat_logging" {
   type        = bool
   default     = false
 }
+
+variable "enable_flow_logs" {
+  description = "Enable VPC Flow Logs for the subnet."
+  type        = bool
+  default     = false
+}
