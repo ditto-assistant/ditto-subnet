@@ -274,30 +274,45 @@ def to_openai(messages: list[dict]) -> list[dict]:
 
 
 def chat_openrouter(
-    model: str, messages: list[dict], tools: list[dict] | None, think, num_predict: int
+    model: str,
+    messages: list[dict],
+    tools: list[dict] | None,
+    think,
+    num_predict: int,
+    gateway: bool = False,
 ) -> dict:
+    """OpenRouter, or Vercel AI Gateway when gateway is set (Mercury 3 lives
+    only there; its temperature floor is 0.5 and "none" disables reasoning)."""
     import os
 
     body = {
         "model": model,
         "messages": to_openai(messages),
-        "temperature": 0,
+        "temperature": 0.5 if gateway else 0,
         "max_tokens": max(num_predict, 4096) if think else num_predict,
-        "provider": {"data_collection": "deny"},
-        "usage": {"include": True},
     }
-    body["reasoning"] = {"effort": think} if think else {"enabled": False}
+    if gateway:
+        body["reasoning"] = {"effort": think or "none"}
+        url, key = (
+            "https://ai-gateway.vercel.sh/v1/chat/completions",
+            os.environ["AI_GATEWAY_API_KEY"],
+        )
+    else:
+        body["provider"] = {"data_collection": "deny"}
+        body["usage"] = {"include": True}
+        body["reasoning"] = {"effort": think} if think else {"enabled": False}
+        url, key = (
+            "https://openrouter.ai/api/v1/chat/completions",
+            os.environ["OPENROUTER_API_KEY"],
+        )
     if tools:
         body["tools"] = tools
-    req_headers = {
-        "Content-Type": "application/json",
-        "Authorization": "Bearer " + os.environ["OPENROUTER_API_KEY"],
-    }
+    req_headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key}
     t0 = time.time()
     for attempt in range(5):
         try:
             req = urllib.request.Request(
-                "https://openrouter.ai/api/v1/chat/completions",
+                url,
                 data=json.dumps(body).encode(),
                 headers=req_headers,
             )
@@ -336,6 +351,8 @@ def chat(
         return MLX_BACKEND.chat(messages, tools, num_predict)
     if model.startswith("or:"):
         return chat_openrouter(model[3:], messages, tools, think, num_predict)
+    if model.startswith("vg:"):
+        return chat_openrouter(model[3:], messages, tools, think, num_predict, True)
     body = {
         "model": model,
         "messages": messages,

@@ -313,6 +313,7 @@ shortlist, every gold tool is in the 16-tool shortlist in only 37% of cases.
 | v1 | gold forced in | 0.752 [0.69, 0.81] | 0.72 |
 | **v3** | **tools head, 16** | **0.852 [0.80, 0.89]** | **0.82** |
 | v3 | gold forced in | 0.829 [0.78, 0.88] | 0.80 |
+| Mercury 3 (Vercel, reasoning none) | tools head, 16 | 0.597 [0.54, 0.66] | 0.53 |
 
 - **Why v1 fell short with the tools head.** Even with every gold tool
   present, v1 lost 0.10 against gold-forced. The selector's shortlist holds
@@ -340,6 +341,18 @@ shortlist, every gold tool is in the 16-tool shortlist in only 37% of cases.
   - `ditto/qwen35-tools-head:t08`: the adapter, its evals and shortlists.
   - `ditto/qwen35-2b-codemode-executor:v3`: merged weights.
   - `:v3-adapter`: the LoRA alone.
+- **Against Mercury 3 (2026-12-01).** Mercury 3 is today's Fast tools
+  planner, and its API ends on 2026-12-28. It ran as the executor on the
+  same 200 cases and shortlists (`--model vg:inception/mercury-3`, Vercel AI
+  Gateway, temperature 0.5, its minimum).
+  - v3 leads by +0.254 [+0.19, +0.32] paired.
+  - Mercury 3 takes more turns (4.6 vs 3.3) and more prompt tokens (9.4k vs
+    5.7k per episode).
+  - It costs $0.67 per 1k episodes at list price. Its p50 model time is
+    2.8 s over the network; v3's is 4.1 s on an M-series Mac (bf16), about
+    0.3 s per turn on an RTX 5090.
+  - It trails most on decoy (0.50 vs 1.00), connector (0.64 vs 0.95) and
+    world cases (0.39 vs 0.72).
 - **Product consequence.** The live test should use v3 plus the tools head.
   The backend draft does not run the tools head yet; that is the next
   integration step.
