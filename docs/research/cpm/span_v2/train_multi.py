@@ -51,6 +51,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--level", default="needle")
     ap.add_argument("--matching", choices=mm.MATCHINGS, default="ordered")
     ap.add_argument("--count", action="store_true", help="slots: add a count head")
+    ap.add_argument(
+        "--ignore-unlabelled",
+        action="store_true",
+        help="slots: no loss on evidence memories without gold (span-v2.md §14)",
+    )
     ap.add_argument("--k", type=int, default=mm.K_SLOTS)
     ap.add_argument("--max-span", type=int, default=sm.MAX_SPAN_TOKENS)
     ap.add_argument("--base", default="qwen3.5-0.8b")
@@ -69,7 +74,14 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="start from another run's ckpt.pt (head + LoRA weights, fresh optimiser)",
     )
+    ap.add_argument(
+        "--fast-kernels",
+        action="store_true",
+        help="research only: use flash-linear-attention if installed",
+    )
     args = ap.parse_args(argv)
+    if args.fast_kernels:
+        mm.allow_fast_kernels()
 
     import torch
     from peft import LoraConfig, get_peft_model
@@ -82,7 +94,11 @@ def main(argv: list[str] | None = None) -> int:
     base = get_base(args.base)
     base_dir = m.download_base(base)
     tok = m.load_tokenizer(base_dir)
-    encoded = [mm.encode(tok, r, args.level, args.max_span) for r in rows]
+    encoded = [
+        mm.encode(tok, r, args.level, args.max_span, args.ignore_unlabelled)
+        for r in rows
+    ]
+    log(f"{sum(bool(e.ignore) for e in encoded)} examples with ignored memories")
     skipped = sum(len(e.gold) > args.k for e in encoded)
     encoded = [e for e in encoded if len(e.gold) <= args.k]
     log(

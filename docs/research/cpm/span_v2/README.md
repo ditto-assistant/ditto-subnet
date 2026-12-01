@@ -16,6 +16,7 @@ under `docs/` (release-ignored) like `export_cpm.py`, uses only public
 | `train_multi.py` | LoRA plus a K-span head at one gold width, resumable |
 | `eval_multi.py` | `multi` (optionally saving logits), `redecode` (decoding variants from saved logits), `single`, `chunk --top N` and `packall`; set metrics and packer-date cost |
 | `calibrate.py` | Picks a null margin or pointer threshold on a calibration seed's saved logits |
+| `recall.py` | Recall-oriented decoding from saved logits (span-v2.md §14): several proposals per slot, a margin threshold, a count-head gate, an optional ensemble; `sweep` picks the rule on the calibration seed, `apply` runs it, `curve` traces containment against tokens |
 | `reader_eval.py` | Reader test: a pinned small model (Qwen3.5-2B) answers from each packet; answer and decline accuracy |
 
 ```bash
@@ -56,6 +57,25 @@ $R/train_multi.py --head slots --matching set --count --level history --k 12 --m
 # Curriculum: start from another run's weights (fresh optimiser)
 $R/train_multi.py --head slots --matching set --count --level history --k 12 --max-span 96 --init /tmp/span2/history-set-count/ckpt.pt --data /tmp/span3/train-long.jsonl --device mps --out /tmp/span3/curriculum
 ```
+
+Recall decoding and the §14 training options:
+
+```bash
+# 4-8k version of the calibration seed (tuning only)
+$R/multi_data.py --seeds 108 --doc-tokens 4096,8192 --out /tmp/span4/calib-long.jsonl
+# dump logits once per set (calib, calib-long, held-out ...), then decode on the CPU
+$R/eval_multi.py multi --model RUN/final --data /tmp/span4/calib-long.jsonl --device cuda --clip-pairs --dump-logits /tmp/span4/run-calib-long.safetensors --out /tmp/span4/eval/run-calib-long.json
+$R/recall.py sweep --model RUN/final --set /tmp/span2/calib.jsonl:/tmp/span4/run-calib.safetensors --set /tmp/span4/calib-long.jsonl:/tmp/span4/run-calib-long.safetensors --out /tmp/span4/sweep.json
+$R/recall.py apply --model RUN/final --set /tmp/span3/wide.jsonl:/tmp/span4/run-wide.safetensors --rule "$(jq -c .best.rule /tmp/span4/sweep.json)" --out /tmp/span4/eval/run-wide-recall.json
+# ensemble: join several checkpoints' logits for the same set with "+"
+$R/recall.py apply --model RUN/final --set /tmp/span3/wide.jsonl:/tmp/span4/a-wide.safetensors+/tmp/span4/b-wide.safetensors --rule '{...}' --out /tmp/span4/eval/ens-wide.json
+# graded relevance: no loss on evidence memories without gold; fla kernels for training only
+$R/train_multi.py --head slots --matching set --count --level history --k 12 --max-span 96 --ignore-unlabelled --fast-kernels --data /tmp/span2/train.jsonl --device cuda --out /tmp/span4/masked
+```
+
+`--fast-kernels` lets transformers use `flash-linear-attention` when it is
+installed in a separate environment (the scorer refuses it). Score with the
+default environment.
 
 `--device cuda` works the same way. On Apple silicon, the trainer keeps
 gradient checkpointing on: without it, one step of about 1.6k tokens used

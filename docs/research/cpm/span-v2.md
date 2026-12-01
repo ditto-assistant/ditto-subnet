@@ -1093,3 +1093,328 @@ snapshot.
   correct 1.000 on the wide set and 0.973 at 4–8k.
 - **Next lever.** Graded relevance labels (struck or superseded lines, older
   owners), as §11 concluded.
+
+## 14. Recall: fewer missed answers at a bounded packet (2026-12-01)
+
+**Goal.** Cut the share of answers the packet misses to under 5%, without
+overfitting the held-out set.
+
+**Target, defined before any run:**
+
+| Item | Definition |
+| --- | --- |
+| Metric | Needle `gold_contained`: over positive documents, the mean share of needle gold spans wholly inside the predicted spans (the "answer contained" column of §10–§13). A miss is 1 − that. |
+| Bar | At least 0.95 on the wide held-out set (seeds 1–5, sha256 `605ee3b0…`) **and** on its 4–8k version (`0abd8715…`, §11). |
+| Cost | Mean packet at most 150 tokens over positive documents, without the packer's dates. v1's top 3 memories cost about 450 (467 on the wide set, 609 at 4–8k). |
+| "No answer" | Null correct at least 0.95 on both sets. |
+| Protocol | Every threshold, margin and budget is picked on calibration seed 108 only: its 1.5k version (214 documents) and its 4–8k version (215, built for this section, sha256 `bf393260…`). Seeds 1–5 are never used to pick anything. |
+| Confirmation | The final model and rule are run once on **fresh seeds 11–15** (637 documents, `b9085238…`) and their 4–8k version (659, `3371828f…`). They appear in no earlier section. Seed 7 was skipped because §7–§9 used it. |
+
+**Starting point.** `r24` (§13) leaves 18.4% of answers out on the wide set and
+24.5% at 4–8k. Sorting its missed needles:
+
+| Where the missed needle sits | Wide | 4–8k |
+| --- | --- | --- |
+| A memory the packet never touches | 10.2% of needles | 15.5% |
+| A memory the packet quotes, in another clause | 5.6% | 8.1% |
+| Empty packet | 0 | 0.3% |
+
+Widening every quoted span to its whole memory would catch the second row but
+costs about 340 tokens per packet. The first row needs more spans.
+
+### 14.1 Recall decoding (no retraining)
+
+The count head keeps the top n̂ slot proposals, one per slot. But the slots'
+score grids hold more than their argmax: a slot's second and third best spans
+often sit on the answer the count left out.
+
+`recall.py` re-decodes saved logits on the CPU:
+
+1. every slot proposes its `top_m` best non-overlapping spans, each inside one
+   memory, scored by its margin over that slot's null score;
+2. proposals from all slots are ranked by margin and deduplicated;
+3. the count head still decides "no answer" (n̂ = 0); optionally the top
+   margin must also clear `gate_tau`;
+4. it keeps the top n̂ + `extra` proposals plus every proposal with margin
+   above `tau`, optionally capped at `budget` tokens, optionally widened to the
+   sentence or by 8 tokens.
+
+`sweep` scores a grid of 11,520 rules on seed 108 (short and 4–8k) and picks
+the rule with the best worse-of-two containment, subject to at most 150 mean
+tokens and at least 0.95 null correct on both. With the rule `top_m` 1,
+`extra` 0 and no `tau`, the decoder selects the same tokens as
+`eval_multi.py` on every document (627 of 627 for §13's `r24`; it only joins
+touching spans into one).
+
+**What calibration picked.** For `r24`: `top_m` 4, keep every proposal with
+margin above 0, count-head gate. The other checkpoints each got their own
+seed-108 rule by the same procedure. All chose `top_m` 4 and a margin of 0
+or −6. `r24-s1` also needed a margin gate (top margin above 4), because its
+count head fires on too many 4–8k null documents of seed 108.
+
+**Results, wide set and 4–8k set** (needle contained over 456 and 469
+positive documents, 95% bootstrap intervals; tokens are the mean over positive
+documents):
+
+| Checkpoint | Decoding | Wide: contained | Wide: null | Wide: tokens | 4–8k: contained | 4–8k: null | 4–8k: tokens |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `r24` | count head (§13) | 0.816 [0.78, 0.85] | 0.977 | 66 | 0.755 | 0.945 | 64 |
+| `r24` | **recall, seed-108 rule** | **0.971** [0.957, 0.983] | 0.977 | 129 | **0.927** [0.905, 0.947] | 0.945 | 140 |
+| `r24-s1` | recall | 0.962 [0.948, 0.976] | 0.982 | 126 | 0.915 [0.892, 0.937] | 0.918 | 135 |
+| `r48` | recall | 0.966 [0.951, 0.980] | 1.000 | 141 | 0.922 [0.901, 0.942] | 0.973 | 145 |
+| `r24-2b` | recall | 0.966 [0.951, 0.979] | 0.988 | 125 | 0.915 [0.890, 0.936] | 0.934 | 142 |
+
+Paired against each checkpoint's own count-head decoding, needle containment
+rises by +0.154 to +0.167 on the wide set and +0.166 to +0.175 at 4–8k (every
+interval excludes +0.12), at +62 to +87 tokens. Null correct does not move:
+the count head still decides "no answer".
+
+**The containment-vs-tokens curve** (`r24`, `top_m` 4, count gate, varying
+the margin `tau`; containment @ mean tokens):
+
+| `tau` | Seed 108 | Seed 108, 4–8k | Wide | Wide, 4–8k |
+| --- | --- | --- | --- | --- |
+| count head only (§13) | 0.781 @ 74 | 0.769 @ 69 | 0.816 @ 66 | 0.755 @ 64 |
+| +8 | 0.874 @ 93 | 0.797 @ 83 | 0.865 @ 82 | 0.796 @ 82 |
+| +4 | 0.938 @ 119 | 0.899 @ 118 | 0.941 @ 106 | 0.884 @ 111 |
+| +2 | 0.960 @ 134 | 0.938 @ 134 | 0.966 @ 119 | 0.918 @ 127 |
+| **0 (picked)** | 0.969 @ 144 | 0.963 @ 147 | **0.971 @ 129** | **0.927 @ 140** |
+| −2 | 0.978 @ 153 | 0.967 @ 155 | 0.977 @ 138 | 0.933 @ 150 |
+| −6 | 0.985 @ 168 | 0.973 @ 170 | 0.985 @ 153 | 0.953 @ 166 |
+| −12 | 0.985 @ 202 | 0.979 @ 217 | 0.988 @ 184 | 0.959 @ 211 |
+| −24 | 0.996 @ 241 | 0.981 @ 304 | 0.990 @ 237 | 0.965 @ 301 |
+| v1 top 3 memories (§10, §11) | – | – | 0.779 @ 467 | 0.717 @ 609 |
+
+**Ablations on seed 108** (`r24`; the best rule of each restricted family
+within the same constraints, worse of short and 4–8k):
+
+| Variant | Contained | Tokens |
+| --- | --- | --- |
+| Picked rule (`top_m` 4, margin 0) | 0.963 | 147 |
+| One proposal per slot (`top_m` 1), any margin, count or budget | 0.842 | 150 |
+| `top_m` 2 | 0.911 | 141 |
+| `top_m` 3 | 0.955 | 134 |
+| `top_m` 6 | 0.947 | 148 |
+| Count + `extra` only, no margin | 0.930 | 134 |
+| A fixed token budget per document, no margin | 0.903 | 143 |
+| Widen each span to its sentence | 0.858 | 148 |
+| Widen each span by 8 tokens | 0.890 | 149 |
+
+- **More proposals per slot is the lever.** The slots' runner-up spans carry
+  most of the missed answers. Four per slot is the sweet spot; six adds more
+  noise than answers at this budget.
+- **A margin beats a budget.** A margin spends tokens where the model is
+  unsure. On the wide set, a fixed budget of 150 tokens per document reaches
+  0.930 at a mean of 143 tokens; the margin rule reaches 0.971 at 129.
+- **Widening spends tokens on the wrong thing.** Sentences and padding grow
+  every span, including the ones that were already right.
+- **The short-document result holds; the 4–8k one does not.** On short
+  documents every checkpoint passes 0.95 (0.962–0.971) under 145 tokens, and
+  training seeds, 48 seeds and the 2B base land within 0.01 of each other. At
+  4–8k every checkpoint stops at 0.915–0.927 within 150 tokens; `r24` needs
+  about 166 tokens (`tau` −6) to reach 0.95. Seed 108's 4–8k version, which
+  scored 0.963, was easier than seeds 1–5.
+
+### 14.2 Training changes (one at a time, two training seeds each)
+
+The §10 recipe (0.8B, LoRA r 16, K = 12, history width, set matching, count
+head, 1 epoch), changing one thing at a time. Every run is decoded with its
+own seed-108 recall rule (§14.1).
+
+- **mixA: add 4–8k documents.** The 24 training seeds' 1.5k documents
+  (6,447) plus one 4–8k document per case from the same seeds (3,266;
+  `multi_data.py --doc-tokens 4096,8192`, sha256 `452f2ec9…`). Two families
+  in the 4–8k sets, `enterprise-composed-program` and
+  `world-story-status-disagree`, never fit a 1.5k document. `r24` missed a
+  needle in all 10 of their 4–8k documents.
+- **mixB: mixA plus graded relevance as "no loss".** `--ignore-unlabelled`
+  takes every evidence memory that holds no gold at the history width (an
+  identity line, a struck or proposed entry, a glossary line) out of the slot
+  softmax. Pointing at it is neither rewarded nor punished. This is §11's
+  second proposal. 3,225 of the 9,713 training documents have such a memory.
+- **shortC: graded relevance alone.** The `r24` data with
+  `--ignore-unlabelled`.
+- **shortD: more slots.** The `r24` data with K = 24.
+
+| Run | Count head: wide | Count head: 4–8k | Count head: 4–8k null | Recall: wide @ tokens | Recall: 4–8k [95% CI] @ tokens | Recall: 4–8k null |
+| --- | --- | --- | --- | --- | --- | --- |
+| `r24` (seed 0) | 0.816 | 0.755 | 0.945 | 0.971 @ 129 | 0.927 [0.905, 0.947] @ 140 | 0.945 |
+| `r24-s1` (seed 1) | 0.803 | 0.747 | 0.880 | 0.962 @ 126 | 0.915 [0.892, 0.937] @ 135 | 0.918 |
+| mixA, seed 0 | 0.813 | 0.739 | 0.967 | 0.963 @ 122 | 0.899 [0.874, 0.923] @ 133 | 0.967 |
+| mixA, seed 1 | 0.790 | 0.737 | 0.896 | 0.970 @ 125 | 0.926 [0.904, 0.947] @ 132 | 0.934 |
+| mixB, seed 0 | 0.774 | 0.732 | 0.951 | 0.968 @ 133 | 0.927 [0.905, 0.948] @ 140 | 0.951 |
+| mixB, seed 1 | 0.786 | 0.725 | 0.913 | 0.965 @ 132 | 0.908 [0.885, 0.932] @ 139 | 0.934 |
+| shortC, seed 0 | 0.806 | 0.701 | 0.683 | 0.947 @ 127 | 0.878 [0.852, 0.905] @ 137 | 0.874 |
+| shortD (K 24), seed 0 | 0.723 | 0.535 | 1.000 | 0.859 @ 142 | 0.666 [0.622, 0.707] @ 115 | 1.000 |
+
+At a matched 150 tokens on the 4–8k set (read off each run's `tau` curve),
+`r24` holds about 0.934, mixA 0.909 and 0.934 (seeds 0 and 1), mixB 0.931 and
+shortC 0.873.
+
+**What the runs say:**
+
+1. **No training change beats `r24`.** At 4–8k every run lands between 0.899
+   and 0.927, and the two seeds of one recipe differ by up to 0.027.
+   - mixB's first seed was +0.028 [+0.007, +0.049] over mixA's first seed
+     after recall decoding, at 7 more tokens. Its second seed fell to 0.908,
+     so the gain did not replicate.
+   - §11 found long-only training worse. Mixing long documents in is level,
+     not better: the families that need long documents are 10 of 469 4–8k
+     documents, too few to move the mean.
+2. **Graded relevance as "no loss" backfires.** With no penalty, the slots
+   learn to fire on every same-topic memory.
+   - Their margins inflate, so packets cost more tokens at every margin.
+   - "No answer" collapses at 4–8k: the count head's null correct falls from
+     0.945 to 0.683, because a long null document is full of same-topic
+     memories.
+   - With long training documents (mixB) the long nulls teach the count head
+     back, but the containment gain does not hold. Graded labels need a
+     positive target (a `supporting` class the head is trained to rank), not
+     an absent loss.
+3. **K = 24 is much worse.** The count head under-counts (0.723 contained
+   with the count head) and the recall rule cannot recover it at this budget.
+4. **The 4–8k floor is ranking under a budget.** Along their `tau` curves,
+   `r24`, `r24-s1`, `r48`, mixA, mixA-s1 and mixB all reach 0.95 at 4–8k, at
+   166–238 tokens. Below 150 tokens they run out of budget, not out of
+   candidates.
+
+### 14.3 Pooled checkpoints
+
+The cheapest thing that improves ranking is a second opinion.
+`recall.py --set DATA:A+B` pools the proposals of several checkpoints on the
+same document (slots kept apart, each ranked by its own margin). The count is
+the argmax of the mean count distribution, and the rule is again picked on
+seed 108. The checkpoints are the §13 finals (and mixB), and the tokenizer is
+the same for 0.8B and 2B.
+
+| Pool | Seed 108, worse of two | Wide @ tokens | Wide null | 4–8k [95% CI] @ tokens | 4–8k null |
+| --- | --- | --- | --- | --- | --- |
+| `r24` alone | 0.963 | 0.971 @ 129 | 0.977 | 0.927 [0.905, 0.947] @ 140 | 0.945 |
+| `r24` + `r24-s1` | 0.964 | 0.974 @ 121 | 0.988 | 0.923 @ 134 | 0.934 |
+| `r24` + mixB | 0.949 | 0.982 @ 129 | 0.988 | 0.945 @ 139 | 0.951 |
+| `r48` + mixB | 0.968 | 0.968 @ 129 | 0.994 | 0.944 @ 136 | 0.967 |
+| `r24` + `r48` | 0.973 | 0.978 @ 134 | 0.994 | **0.953** [0.936, 0.969] @ 145 | 0.962 |
+| `r24` + `r48` + mixB | 0.967 | 0.974 @ 123 | 0.994 | 0.952 @ 137 | 0.962 |
+| `r24` + `r48` + `r24-2b` | 0.963 | 0.973 @ 116 | 1.000 | 0.941 @ 131 | 0.956 |
+| **`r24` + `r48` + `r24-2b` + `r24-s1`** | **0.977** | **0.980** [0.970, 0.990] @ 122 | 1.000 | 0.949 [0.931, 0.967] @ 141 | 0.951 |
+
+Pooling four checkpoints is +0.022 [+0.003, +0.042] over `r24`'s recall
+decoding at 4–8k on the same documents. Pools land between 0.923 and 0.953
+at 4–8k: the 0.95 line sits inside the spread between pools.
+
+### 14.4 The final pick and fresh seeds
+
+The pick rule was written down before any fresh-seed number was read. Among
+all candidates above (every run in §14.1–14.3), take the highest seed-108
+worse-of-two containment within the constraints; ties go to fewer tokens.
+Seeds 1–5 numbers were seen for every candidate but never used to pick.
+
+- **Single checkpoint:** `r48` (0.9635 on seed 108, against 0.9631 for
+  `r24`). Rule: `top_m` 4, margin −6, a 200-token cap, count gate.
+- **System:** the four-checkpoint pool (0.977 on seed 108). Rule: `top_m` 2,
+  margin −2, count gate.
+
+Each was then run once on **fresh seeds 11–15** (457 positive and 180 null
+documents) and their 4–8k version (468 and 191), with the rule frozen. `r24`
+is shown for reference; it was not picked.
+
+| Packet | Fresh: contained [95% CI] | All needles | Null | Tokens | Fresh 4–8k: contained [95% CI] | All needles | Null [95% CI] | Tokens |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `r24`, count head (§13) | 0.830 [0.799, 0.860] | 0.740 | 0.983 | 65 | 0.795 [0.763, 0.829] | 0.686 | 0.948 | 64 |
+| `r24`, recall | 0.965 [0.950, 0.977] | 0.926 | 0.983 | 128 | 0.917 [0.896, 0.937] | 0.853 | 0.948 | 140 |
+| **`r48`, recall (single pick)** | **0.962** [0.948, 0.975] | 0.917 | 0.994 | 140 | 0.899 [0.875, 0.922] | 0.831 | 0.979 | 148 |
+| **Four-checkpoint pool (system pick)** | **0.975** [0.962, 0.985] | 0.947 | 1.000 | 128 | **0.950** [0.933, 0.966] | 0.917 | 0.953 [0.916, 0.979] | 150 |
+
+- The 1.5k results reproduce on fresh seeds. Every recall packet stays above
+  0.95 at under 150 tokens, on two independent sets.
+- At 4–8k only the pool reaches 0.95: 0.949 on seeds 1–5 and 0.950 on fresh
+  seeds, at 141 and 150 tokens. Both intervals reach down to about 0.93, and
+  the fresh packet sits exactly at the token cap. The single picked
+  checkpoint reaches 0.899 on fresh 4–8k.
+- Against `r24`'s count head on fresh 4–8k, the pool is +0.155 [+0.128,
+  +0.186] contained and +0.231 all needles, for +86 tokens; null correct is
+  level (+0.005).
+
+### 14.5 Reader test
+
+The 2B reader of §9 (wide set, 396 answer, 60 absence and 63 null documents;
+packet tokens here include the packer's dates):
+
+| Packet | Answer accuracy [95% CI] | Absence declined | Null declined | Tokens |
+| --- | --- | --- | --- | --- |
+| Oracle history gold | 0.677 [0.63, 0.72] | 0.850 | 0.952 | 75 |
+| `r24`, count head | 0.545 [0.50, 0.60] | 0.817 | 0.952 | 81 |
+| `r24`, recall | 0.551 [0.50, 0.60] | 0.700 | 0.952 | 165 |
+| `r48`, count head | 0.545 [0.49, 0.60] | 0.850 | 0.952 | 75 |
+| `r48`, recall (single pick) | 0.538 [0.49, 0.59] | 0.783 | 0.952 | 180 |
+| Four-checkpoint pool (system pick) | 0.545 [0.49, 0.60] | 0.667 | 0.952 | 154 |
+
+**The extra recall does not reach this reader.** Pool minus `r24` count head
+is +0.000 [−0.051, +0.048] in answer accuracy, and −0.150 [−0.250, −0.033] in
+absence declines. Split by what the packet holds:
+
+| Answer documents | n | `r24` count head | Pool | Oracle |
+| --- | --- | --- | --- | --- |
+| The pool newly holds every needle | 94 | 0.191 | 0.457 | 0.702 |
+| Both hold every needle | 285 | 0.667 | 0.579 | 0.667 |
+| Neither does | 15 | 0.467 | 0.467 | 0.733 |
+
+(2 more documents lose a needle in the pool.)
+
+The new answers are used: +0.27 on the documents where the pool newly holds
+the answer. But on documents the count-head packet already answered, the
+extra spans (older values, near-misses) cost −0.09, and the two cancel. A 2B
+reader is distracted by exactly the history the larger packet adds. The
+oracle packet still reads +0.131 [+0.086, +0.177] better than the pool: the
+gap is precision, not recall.
+
+### 14.6 Verdict
+
+| Bar | Seeds 1–5 | Fresh seeds 11–15 | Met? |
+| --- | --- | --- | --- |
+| ≥ 0.95 contained, 1.5k documents, ≤ 150 tokens | single model 0.966 @ 141; pool 0.980 @ 122 | single model 0.962 @ 140; pool 0.975 @ 128 | **Yes**, with one checkpoint and no retraining |
+| ≥ 0.95 contained, 4–8k documents, ≤ 150 tokens | single model 0.922 @ 145; pool 0.949 @ 141 | single model 0.899 @ 148; pool 0.950 @ 150 | **Borderline**: only the four-checkpoint pool, at the line, lower interval about 0.93 |
+| Null correct ≥ 0.95 | 1.000 / 0.951 (pool) | 1.000 / 0.953 (pool) | Yes, at 4–8k only just |
+| 2B reader accuracy | 0.545 against 0.677 oracle | – | Not improved |
+
+- **Missed answers on 1.5k documents fall from 17–19% to 2–4%** at 122–141
+  tokens, under a third of v1's top 3 memories. That holds for every checkpoint,
+  with the rule picked on one calibration seed, and on fresh seeds. It needs
+  no retraining, only a decoder change (`recall.py`, about 60 ms per 4–8k
+  document on the Mac mini's CPU, from saved logits).
+- **At 4–8k, missed answers fall from 25% to 5%** only with four checkpoints
+  pooled (four forward passes), and only at the full 150-token budget. One
+  checkpoint gets to 7–10%. Call the long-document target not met robustly.
+- **What would close the gap.** Single checkpoints reach 0.95 at 4–8k between
+  166 and 238 tokens, so the gap is ranking under a budget:
+  1. a budget that scales with document length (the 4–8k packet at 170
+     tokens is still a 36th of the document);
+  2. a positive graded-relevance target, not a masked one (§14.2 item 2), so
+     the slots learn to rank supporting memories below the answer and above
+     noise;
+  3. distilling the four-checkpoint pool into one model;
+  4. for the reader, an ordering or tagging of the packet by confidence, since
+     the 2B reader loses on the documents it already answered.
+
+### 14.7 Notes
+
+- **Training kernels.** `flash-linear-attention` 0.6.0, in a separate
+  environment and enabled by `train_multi.py --fast-kernels`, trains 2.2× as
+  fast on 4–8k documents (78 s against 173 s for the same 76 documents). It gives
+  the same predictions as the reference kernels on seed 108's 4–8k set (215 of
+  215 identical, maximum logit difference 0.16). Every number here comes from
+  the reference kernels: the scorer refuses fla on purpose. Two fla jobs that
+  start at the same moment can race on the Triton cache. One mixB-s1 job died
+  that way and resumed from its step-90 checkpoint.
+- **Cost.** Two Lium RTX 5090s for about 10 GPU-hours in all, $5.22 of pod
+  time ($6.29 of balance).
+- **Checkpoints.** In the private Hippius Hub repo `ditto/qwen35-cpm-span`:
+  - `recall-ens4-r24-r48-r24-2b-r24-s1` (the pool: member tags and SHA-256,
+    the rule, the seed-108 sweep and every eval);
+  - `recall-r48-m4-t6` (the single pick with its rule and evals);
+  - `recall-train-{mixA, mixA-s1, mixB, mixB-s1, shortC, shortD-k24}`.
+
+  Each holds a source snapshot.
+- **Data.** Seed 108 at 4–8k `bf393260…`; fresh seeds `b9085238…` and
+  `3371828f…`; 24-seed 4–8k training `452f2ec9…`. All come from
+  `multi_data.py` as in §11.
