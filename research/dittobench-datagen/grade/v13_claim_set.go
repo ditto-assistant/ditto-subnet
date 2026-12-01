@@ -95,6 +95,16 @@ func gradeClaimSetV13(mc protocol.MemoryCase, resp protocol.RunResponse, an anal
 				}
 			}
 		}
+		if policy.orderKeepsPastMarkers && orderCaseClaimV20(mc, claim) {
+			// v20: an order question asks for the earlier value, so "the
+			// original supplier was A" asserts A (#2975).
+			claimLex.pastStrong = nil
+		}
+		if policy.standaloneCorrectionCues {
+			// v20: a correction retracts the previous sentence for this claim
+			// only when it states a value of this claim's kind (#2976).
+			claimLex.correctionValue = correctionValueV20(cm, cm.AnswerKind, claimLex)
+		}
 		an = analyzeV13(resp.Answer, resp.FinalText, claimLex)
 		v := gradeClaimV13(cm, resp, cm.AnswerKind, an, claimLex, policy)
 		if claim.Kind == protocol.ClaimKindOrder {

@@ -177,10 +177,51 @@ type gradingPolicy struct {
 	// "macaroni and cheese" scored as two fragments and missed. Outer
 	// rejection still applies: "not macaroni and cheese" stays rejected.
 	caseValuesAreAtomic bool
+	// declinesScopedToAnswer (v20) stops a decline phrase from abstaining an
+	// answerable case when it is a side remark beside a plainly asserted
+	// answer ("Charlotte Jackson has it now. There is no later handoff on
+	// file.", #2977). The explicit Abstain slot still abstains, and a decline
+	// still abstains when it sits in the clause that carries the answer or
+	// when the answer is only cited the way a grounded decline cites
+	// evidence ("the only one on file is ..."). Below v20 a decline phrase
+	// anywhere in the reply zeroes an answerable case.
+	declinesScopedToAnswer bool
+	// standaloneCorrectionCues (v20) reads a one-word correction cue ("no",
+	// "sorry", "actually", "hmm") as a self-correction only when it stands
+	// alone as an interjection ("No,", "Sorry —", "Actually:"), and any cue
+	// only when its sentence states a value of the claim's kind (#2976).
+	// Below v20 any sentence opening with a cue word ("No later handoff is
+	// recorded.") rejects every value of the sentence before it.
+	standaloneCorrectionCues bool
+	// orderKeepsPastMarkers (v20) drops strong past-marker supersession for a
+	// world-story-order case: its order claim, its entity sub-claims, and a
+	// claim-less ordered list (#2975). Such a question asks for the earlier
+	// value, so "The original supplier was A" asserts A. Status claims
+	// already drop their own status words from the past markers.
+	orderKeepsPastMarkers bool
+	// publicWordingIsNotPast (v20) masks, before past-marker detection, the
+	// case's own public wording that carries a past marker (a question phrase
+	// such as "the old town water bill row" or "the year before the move")
+	// and a "before" that opens a deadline ("before the end of the month",
+	// "before you send"), the way reviewed claim values are masked (#2975).
+	publicWordingIsNotPast bool
+	// lexiconDeclines (v20) makes the twin post-pass decision probe
+	// (MemoryDeclines, DeclinesForVersion) read a decline with the v13
+	// lexicon and matcher the grader credits declines with, instead of the
+	// legacy pre-v13 Declines lexicon (#2978).
+	lexiconDeclines bool
 }
 
 func gradingPolicyForVersion(benchVersion int) gradingPolicy {
 	switch {
+	case benchVersion >= PolicyFloorV20:
+		policy := gradingPolicyForVersion(PolicyFloorV15)
+		policy.declinesScopedToAnswer = true
+		policy.standaloneCorrectionCues = true
+		policy.orderKeepsPastMarkers = true
+		policy.publicWordingIsNotPast = true
+		policy.lexiconDeclines = true
+		return policy
 	case benchVersion >= PolicyFloorV15:
 		policy := gradingPolicyForVersion(protocol.BenchVersionV14)
 		policy.caseValuesAreAtomic = true

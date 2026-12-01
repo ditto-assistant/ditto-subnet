@@ -79,6 +79,16 @@ type claimLexicon struct {
 	// (numberPunctuationBounds), and a percentage quantity claim reads "15%"
 	// (percentClaims). False below v14.
 	numberPunctuationBounds, percentClaim bool
+	// v20 correction scope (standaloneCorrectionCues): a one-word cue opens a
+	// correction only as a standalone interjection, and correctionValue, when
+	// set, must find a value of the claim's kind in the correcting sentence.
+	standaloneCorrection bool
+	correctionValue      func(sentence string) bool
+	// v20 past-marker scope (publicWordingIsNotPast): phrases masked, like
+	// semanticValues, before strong and weak past markers are detected. They
+	// are the case's public wording that carries a past marker and a "before"
+	// that opens a deadline. They never protect a phrase from segmentation.
+	pastMasks []string
 }
 
 var (
@@ -334,7 +344,7 @@ func analyzeV13(slot, finalText string, lex claimLexicon) analysis {
 	sentences := splitSentencesV13(an.prose)
 	an.sentences = sentences
 	for si, sent := range sentences {
-		if si > 0 && startsWithPhrase(sent.text, lex.correction) &&
+		if si > 0 && correctsPreviousV13(sent.text, lex) &&
 			!(lex.protectedCorrection && isClaimValueSentence(sent.text, lex.semanticValues)) {
 			for i := range an.segments {
 				if an.segments[i].sentence == si-1 {
@@ -349,6 +359,50 @@ func analyzeV13(slot, finalText string, lex claimLexicon) analysis {
 		}
 	}
 	return an
+}
+
+// correctsPreviousV13 reports whether a (non-first) sentence opens with a
+// self-correction that retracts the sentence before it. Below v20 any opening
+// cue word does. From v20 (standaloneCorrection) a one-word cue must stand
+// alone as an interjection -- followed by a comma, colon or dash, or be the
+// whole sentence -- so "No later handoff is recorded." and "Sorry it took a
+// moment." are ordinary sentences; multi-word cues ("scratch that", "on
+// second thought") keep working. The correcting sentence must also state a
+// value of the claim's kind (correctionValue), so "Hmm, that matches the last
+// note." retracts nothing.
+func correctsPreviousV13(sentence string, lex claimLexicon) bool {
+	words := strings.Fields(sentence)
+	n := matchPhraseAt(words, 0, lex.correction)
+	if n == 0 {
+		return false
+	}
+	if !lex.standaloneCorrection {
+		return true
+	}
+	if n == 1 && !standaloneCueV20(words) {
+		return false
+	}
+	return lex.correctionValue == nil || lex.correctionValue(sentence)
+}
+
+// standaloneCueV20 reports whether the one-word cue opening words is an
+// interjection: the whole sentence ("No!" "Sorry."), or followed by a comma,
+// colon or dash ("No,", "Actually:", "Sorry —", "Wait - ").
+func standaloneCueV20(words []string) bool {
+	if len(words) == 1 {
+		return true
+	}
+	first := strings.TrimRight(words[0], "\"'»)")
+	for _, mark := range []string{",", ":", "—", "–"} {
+		if strings.HasSuffix(first, mark) {
+			return true
+		}
+	}
+	switch words[1] {
+	case "—", "–", "-", "--":
+		return true
+	}
+	return false
 }
 
 type sentenceSpan struct {
@@ -408,16 +462,10 @@ func segmentSentenceV13(sentence string, lex claimLexicon) []segment {
 			// "cancel the old plan". Only markers outside those values qualify
 			// the assertion as historical; "previously cancel the old plan"
 			// must still be superseded.
-			context := seg.text
-			for _, value := range lex.semanticValues {
-				for {
-					j := indexBoundedV13(context, value, 0)
-					if j < 0 {
-						break
-					}
-					context = context[:j] + strings.Repeat("_", len(value)) + context[j+len(value):]
-				}
-			}
+			context := maskPhrasesV13(seg.text, lex.semanticValues)
+			// v20: the case's public wording and deadline "before" phrases
+			// are not the reply marking its value historical.
+			context = maskPhrasesV13(context, lex.pastMasks)
 			seg.past = anyBounded(context, lex.pastStrong)
 			if lex.setMembership {
 				// Only completed, clause-final passive removal. Plans, modal
@@ -534,6 +582,21 @@ func segmentSentenceV13(sentence string, lex claimLexicon) []segment {
 	}
 	flush()
 	return out
+}
+
+// maskPhrasesV13 blanks every bounded occurrence of each phrase in text, in
+// order, so markers inside them are not detected.
+func maskPhrasesV13(text string, phrases []string) string {
+	for _, value := range phrases {
+		for {
+			j := indexBoundedV13(text, value, 0)
+			if j < 0 {
+				break
+			}
+			text = text[:j] + strings.Repeat("_", len(value)) + text[j+len(value):]
+		}
+	}
+	return text
 }
 
 // matchPhraseAt returns how many words of phrases match at words[i] (longest
