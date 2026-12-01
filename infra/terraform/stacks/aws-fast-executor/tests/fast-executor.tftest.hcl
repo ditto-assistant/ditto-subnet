@@ -175,7 +175,7 @@ run "user_data_serves_the_contract" {
   assert {
     condition = alltrue([for flag in [
       "--served-model-name 'ditto/qwen35-2b-codemode-executor-v1'", "--max-model-len '16384'",
-      "--enable-auto-tool-choice --tool-call-parser qwen3_coder",
+      "--enable-auto-tool-choice --tool-call-parser qwen3_coder --enable-prompt-tokens-details",
       "--default-chat-template-kwargs '{\"enable_thinking\": false}'",
       "--kv-cache-memory-bytes '4294967296'", "--kv-cache-memory-bytes '536870912'",
       "--served-model-name 'ditto/qwen35-tools-head-t08'", "--runner pooling --convert embed",

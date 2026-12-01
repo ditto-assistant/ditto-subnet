@@ -172,11 +172,13 @@ exec /usr/bin/docker run --rm --name "$name" \
 DITTO_VLLM_EOF
 
 # The Code Mode executor: chat completions with tools, thinking off.
+# --enable-prompt-tokens-details reports usage.prompt_tokens_details.cached_tokens
+# (prefix-cache hits), which the backend bills at its cached-input rate.
 cat >"$lib_dir/run-executor.sh" <<'DITTO_EXECUTOR_EOF'
 #!/bin/bash
 exec /usr/local/lib/ditto-fast-executor/run-vllm.sh ditto-fast-executor-executor vllm executor \
   --served-model-name '${served_model_name}' --max-model-len '${max_model_len}' \
-  --enable-auto-tool-choice --tool-call-parser qwen3_coder \
+  --enable-auto-tool-choice --tool-call-parser qwen3_coder --enable-prompt-tokens-details \
   --default-chat-template-kwargs '{"enable_thinking": false}' \
   --kv-cache-memory-bytes '${executor_kv_cache_bytes}' --gpu-memory-utilization 0.5
 DITTO_EXECUTOR_EOF

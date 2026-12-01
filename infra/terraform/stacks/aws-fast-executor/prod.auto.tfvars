@@ -8,3 +8,7 @@ enable_fast_executor_secrets = true
 # match and point a DNS-only record at output fast_executor_public_ip.
 enable_fast_executor = true
 executor_hostname    = "fast-executor.heyditto.ai"
+# Replacement in progress (README, Operate: new code needs a new instance):
+# termination protection off for the reviewed off/on applies; the re-enable
+# PR restores the default (true).
+deletion_protection = false
