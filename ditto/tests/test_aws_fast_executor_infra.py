@@ -342,8 +342,10 @@ def test_no_ci_role_can_authorize_ingress() -> None:
     assert 'actions = ["ec2:RunInstances"]' in launch
     assert "aws_subnet.fast_executor[0].arn" in launch
     assert "aws_security_group.fast_executor[0].arn" in launch
-    assert '"aws:RequestTag/stack"' in launch
-    assert "values   = [local.fast_executor_stack_tag]" in launch
+    # RunInstances never carries request tags on an existing subnet or group,
+    # so a request-tag condition here denies every launch (apply run
+    # 46744624754: UnauthorizedOperation on the security group).
+    assert "condition" not in launch
 
 
 def test_bootstrap_network_opens_only_tcp_443() -> None:

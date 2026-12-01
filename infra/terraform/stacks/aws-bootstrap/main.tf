@@ -608,9 +608,14 @@ resource "aws_iam_role_policy" "github_apply" {
 data "aws_iam_policy_document" "apply_fast_executor" {
   # The fast executor's subnet and HTTPS group are this root's
   # (fast-executor-network.tf, stack = aws-bootstrap, outside every CI tag
-  # scope). The CI role may name them only in a launch whose instance carries
-  # the aws-fast-executor tag; it can never modify, re-tag or delete them, and
-  # no CI grant authorizes ingress anywhere.
+  # scope). The CI role may name these two exact ARNs in a launch; it can
+  # never modify, re-tag or delete them, and no CI grant authorizes ingress
+  # anywhere. No aws:RequestTag condition here: RunInstances evaluates request
+  # tags only on the resources it creates, never on an existing subnet or
+  # group, so such a condition denies every launch. The instance itself must
+  # still carry a CI stack tag (CreateTaggedRunInstances), and the executor's
+  # instance profile only launches with stack = aws-fast-executor (the
+  # NeverLaunchFastExecutorRole* denies below).
   dynamic "statement" {
     for_each = var.enable_fast_executor_network ? [1] : []
     content {
@@ -620,11 +625,6 @@ data "aws_iam_policy_document" "apply_fast_executor" {
         aws_subnet.fast_executor[0].arn,
         aws_security_group.fast_executor[0].arn,
       ]
-      condition {
-        test     = "StringEquals"
-        variable = "aws:RequestTag/stack"
-        values   = [local.fast_executor_stack_tag]
-      }
     }
   }
 
