@@ -61,3 +61,8 @@ screener_fleet_backlog_per_instance = 6
 # git fetch (uv cache + unbounded pm2 logs + relay trace spool). Provider 6.x
 # ForceNew on size: grow the live disks, then pin 100G here.
 app_boot_disk_gb = 100
+# AWS fast executor (aws-fast-executor): DNS-only A record so Caddy on the host
+# obtains its own certificate. The IP is that stack's fast_executor_public_ip
+# and changes if the instance is stopped and started; update it then.
+fast_executor_hostname = "fast-executor.heyditto.ai"
+fast_executor_ipv4     = "100.31.242.212"
