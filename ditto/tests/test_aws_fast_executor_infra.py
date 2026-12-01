@@ -83,8 +83,9 @@ def _statements(document: str) -> dict[str, str]:
 
 
 def _apply_role_statements() -> dict[str, str]:
-    """Every statement the infra-apply role holds: its inline document plus the
-    fast executor's managed policy (split out for IAM's inline size limit)."""
+    """The infra-apply role's own statements: its inline document plus the fast
+    executor's managed policy (split out for IAM's inline size limit). The plan
+    document it also inherits is added where a check needs every grant."""
     return _statements(_policy(BOOTSTRAP, "apply")) | _statements(
         _policy(BOOTSTRAP, "apply_fast_executor")
     )
@@ -108,9 +109,12 @@ def test_the_fast_executor_managed_policy_is_attached_to_the_apply_role() -> Non
         sid for sid in _statements(_policy(BOOTSTRAP, "apply")) if "FastExecutor" in sid
     ]
     # The apply role can't edit that policy: its only IAM write is PassRole.
+    # Every grant counts, including the plan document the inline policy
+    # inherits through source_policy_documents.
+    inherited = _statements(_policy(BOOTSTRAP, "plan"))
     writes = {
         a
-        for body in _apply_role_statements().values()
+        for body in [*_apply_role_statements().values(), *inherited.values()]
         if 'effect    = "Deny"' not in body and 'effect = "Deny"' not in body
         # condition keys (variable = "iam:PassedToService") are not actions
         for a in re.findall(r'(?<!variable = )"(iam:[A-Za-z]+)"', body)
