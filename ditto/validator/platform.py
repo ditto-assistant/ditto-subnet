@@ -109,6 +109,7 @@ from ditto.api_models.validator import (
     FailJobReason,
     FailJobRequest,
     FailJobResponse,
+    HarnessMemoryTelemetry,
     JobRequest,
     JobResponse,
     LedgerResponse,
@@ -217,6 +218,11 @@ _INFERENCE_BUDGET_EVIDENCE_HEADERS = {
     "max_output_tokens": "X-Ditto-Max-Output-Tokens",
 }
 _INFERENCE_BUDGET_EVIDENCE_FIELDS = tuple(_INFERENCE_BUDGET_EVIDENCE_HEADERS)
+_COST_CEILING_HEADER = "X-Ditto-Cost-Ceiling-Microusd"
+_COST_CEILING_MODE_HEADER = "X-Ditto-Cost-Ceiling-Mode"
+_COST_CEILING_MODES = frozenset({"off", "shadow", "enforce"})
+# The broker decodes the ceiling as a uint64; anything larger cannot arm it.
+_COST_CEILING_MAX = (1 << 64) - 1
 _CODING_AUTHORING_LEASE_MAX_BYTES = 2 << 20
 _CODING_AUTHORING_FREEZE_MAX_BYTES = 64 << 10
 _CODING_GRADING_LEASE_MAX_BYTES = 2 << 20
@@ -330,6 +336,56 @@ def _inference_budget_evidence(response: httpx.Response) -> dict[str, int]:
             "inference exchange returned invalid budget evidence"
         )
     return evidence
+
+
+def _cost_ceiling_evidence(response: httpx.Response) -> dict[str, object]:
+    """Read the cost ceiling from exchange headers when the body omitted it.
+
+    Both headers or neither. Unlike the request/token budgets, a missing or
+    malformed ceiling is not a broken exchange: without it the broker simply
+    never confirms a 4110 as the agent's, which is the safe default.
+    """
+    raw_ceiling = response.headers.get(_COST_CEILING_HEADER)
+    mode = response.headers.get(_COST_CEILING_MODE_HEADER)
+    if raw_ceiling is None or mode not in _COST_CEILING_MODES:
+        return {}
+    # Plain ASCII digits only, as strict as a JSON integer in the body: int()
+    # alone would also take " +1000 ", "1_000" and non-ASCII digits.
+    if not (raw_ceiling.isascii() and raw_ceiling.isdigit()):
+        return {}
+    ceiling = int(raw_ceiling)
+    if not _usable_cost_ceiling(ceiling):
+        return {}
+    return {"cost_ceiling_microusd": ceiling, "cost_ceiling_mode": mode}
+
+
+def _usable_cost_ceiling(value: object) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= _COST_CEILING_MAX
+    )
+
+
+def _without_unusable_cost_ceiling(raw: object) -> object:
+    """Drop a malformed body ceiling field before the exchange is validated.
+
+    A bad ceiling or mode must not fail the whole exchange: the pair is then
+    healed from the headers or dropped, as for a body that omitted it.
+    """
+    if not isinstance(raw, dict):
+        return raw
+    cleaned = dict(raw)
+    ceiling = cleaned.get("cost_ceiling_microusd")
+    if ceiling is not None and not _usable_cost_ceiling(ceiling):
+        del cleaned["cost_ceiling_microusd"]
+    mode = cleaned.get("cost_ceiling_mode")
+    # A JSON array or object is unhashable, so check the type first.
+    if mode is not None and (
+        not isinstance(mode, str) or mode not in _COST_CEILING_MODES
+    ):
+        del cleaned["cost_ceiling_mode"]
+    return cleaned
 
 
 # Platform names the gate behind each lease-lane 204 in this header. Set in
@@ -1937,9 +1993,25 @@ class PlatformClient:
                 f"inference exchange failed: {error}"
             ) from error
         if response.status_code == 200:
-            exchange = InferenceExchangeResponse.model_validate(response.json())
+            exchange = InferenceExchangeResponse.model_validate(
+                _without_unusable_cost_ceiling(response.json())
+            )
             # JSON is authoritative. Prefer it when complete so a Cloudflare
             # hop that drops X-Ditto-* headers cannot disarm the broker.
+            if (
+                exchange.cost_ceiling_mode is None
+                or exchange.cost_ceiling_microusd is None
+            ):
+                # The ceiling travels as a pair. A body with half of it is
+                # healed from the paired headers, or dropped whole, so the
+                # broker never receives a ceiling it can neither arm nor check.
+                exchange = exchange.model_copy(
+                    update={
+                        "cost_ceiling_microusd": None,
+                        "cost_ceiling_mode": None,
+                        **_cost_ceiling_evidence(response),
+                    }
+                )
             json_evidence = _json_budget_evidence(exchange)
             if json_evidence is not None:
                 return exchange
@@ -1958,6 +2030,7 @@ class PlatformClient:
         reason: FailJobReason,
         failure_detail: str | None = None,
         container_log_tail: str | None = None,
+        harness_memory: HarnessMemoryTelemetry | None = None,
     ) -> FailJobResponse:
         """Report one failed ticket so Platform can park the attempt.
 
@@ -2000,6 +2073,7 @@ class PlatformClient:
             reason=reason,
             failure_detail=failure_detail,
             container_log_tail=container_log_tail,
+            harness_memory=harness_memory,
             nonce=nonce,
             requested_at=requested_at,
             signature=sign_job_fail_request(
@@ -2024,10 +2098,11 @@ class PlatformClient:
             return await self._client.post(
                 f"{self._base}{_PREFIX}/job/fail",
                 headers=self._headers,
-                # exclude_none drops only failure_detail — every other field on
-                # this model is required and non-None — so a report with no
-                # detail is byte-identical to what this client sent before the
-                # field existed, and an older platform sees no new key at all.
+                # exclude_none drops only the optional fields (failure_detail,
+                # container_log_tail, harness_memory) — every other field is
+                # required and non-None — so a report without them is
+                # byte-identical to what this client sent before they existed,
+                # and an older platform sees no new key at all.
                 json=payload.model_dump(mode="json", exclude_none=True),
             )
         except httpx.HTTPError as e:
@@ -2622,6 +2697,7 @@ class PlatformClient:
         signature: str,
         report: ScoreReport,
         ticket_deadline: datetime | None = None,
+        harness_memory: HarnessMemoryTelemetry | None = None,
     ) -> SubmitScoreResponse:
         """Report a signed score for ``agent_id``.
 
@@ -2632,13 +2708,24 @@ class PlatformClient:
         that outlasts the retries parks the attempt for Backroom.
         """
         url = f"{self._base}{_PREFIX}/agent/{agent_id}/score"
-        payload = SubmitScoreRequest(
-            validator_hotkey=self._config.validator_hotkey,
-            ticket_deadline=ticket_deadline,
-            signature=signature,
-            report=report,
-        )
+        try:
+            payload = SubmitScoreRequest(
+                validator_hotkey=self._config.validator_hotkey,
+                ticket_deadline=ticket_deadline,
+                signature=signature,
+                report=report,
+                harness_memory=harness_memory,
+            )
+        except ValueError as error:
+            # Nothing was sent: the request itself is invalid, and resending it
+            # can never succeed. A scoring failure, which resolves the ticket,
+            # never ``infrastructure``, which would re-lease it forever.
+            raise PlatformError(f"score request did not validate: {error}") from error
         body = payload.model_dump(mode="json")
+        if harness_memory is None:
+            # SN-500 telemetry is optional and unsigned: without it the body
+            # is byte-identical to what this client sent before the field.
+            body.pop("harness_memory", None)
         attempts = len(_SCORE_SUBMIT_RETRY_DELAYS) + 1
         for attempt in range(attempts):
             try:
@@ -2650,7 +2737,16 @@ class PlatformClient:
                 failure.__cause__ = error
             else:
                 if resp.status_code == 200:
-                    return SubmitScoreResponse.model_validate(resp.json())
+                    try:
+                        return SubmitScoreResponse.model_validate(resp.json())
+                    except ValueError as error:
+                        # A 200 whose body did not parse or validate. Platform
+                        # may still have committed the score, so this is never
+                        # read as a refusal (or, by the worker, a revocation):
+                        # it is handed back as infrastructure.
+                        raise PlatformInfrastructureError(
+                            f"score submission returned an invalid response: {error}"
+                        ) from error
                 message = f"score rejected ({resp.status_code}): {resp.text[:200]}"
                 if resp.status_code not in {408, 429} and resp.status_code < 500:
                     raise PlatformError(message)

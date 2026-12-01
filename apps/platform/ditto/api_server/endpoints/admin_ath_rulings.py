@@ -98,11 +98,16 @@ from ditto.api_server.koth import (
     koth_entries_from_ledger,
     project_koth,
 )
+from ditto.api_server.ledger_pin import (
+    crown_family_root,
+    pin_row_champion_hotkey,
+)
 from ditto.api_server.storage.errors import (
     ObjectDownloadFailedError,
     ObjectNotFoundError,
 )
 from ditto.db.models import Agent, AgentStatus, AthReview, AthReviewAction, Score
+from ditto.db.queries.clean_board import is_automated_clear_actor
 from ditto.db.queries.ledger_epochs import latest_pin
 from ditto.db.queries.terminal_quarantine_reconciliation import (
     TERMINAL_QUARANTINE_AGENT_STATUSES,
@@ -230,6 +235,7 @@ class BoardSnapshot:
     app_state: Any
     anchor_owner_root: str | None
     anchor_agent_id: UUID | None
+    anchor_hotkey: str | None
     pin_context: str
     excluded_agent_ids: frozenset[UUID]
     restored_agent_ids: frozenset[UUID]
@@ -256,6 +262,7 @@ class BoardSnapshot:
         app_state: Any,
         anchor_owner_root: str | None,
         anchor_agent_id: UUID | None,
+        anchor_hotkey: str | None,
         pin_context: str,
         excluded_agent_ids: frozenset[UUID],
         restored_agent_ids: frozenset[UUID],
@@ -276,6 +283,7 @@ class BoardSnapshot:
             app_state=app_state,
             anchor_owner_root=anchor_owner_root,
             anchor_agent_id=anchor_agent_id,
+            anchor_hotkey=anchor_hotkey,
             pin_context=pin_context,
             excluded_agent_ids=excluded_agent_ids,
             restored_agent_ids=restored_agent_ids,
@@ -387,6 +395,7 @@ async def read_board_snapshot_for_state(
         read_at=read_at,
         anchor_owner_root=pin.champion_owner_root if pin else None,
         anchor_agent_id=pin.champion_agent_id if pin else None,
+        anchor_hotkey=pin_row_champion_hotkey(pin) if pin else None,
         pin_context=(
             f"{pin.epoch_index}:{pin.ledger_digest}:{pin.champion_owner_root}:{pin.champion_agent_id}"
             if pin
@@ -405,6 +414,7 @@ async def _project_board(
     read_at: datetime,
     anchor_owner_root: str | None,
     anchor_agent_id: UUID | None,
+    anchor_hotkey: str | None,
     pin_context: str,
     excluded_agent_ids: frozenset[UUID],
     restored_agent_ids: frozenset[UUID],
@@ -423,11 +433,22 @@ async def _project_board(
     incumbent = None
     provisional = None
     if snapshot.crown_mode == "incumbent":
+        # Resolved per hypothetical membership, exactly as ``build_pin_draft``
+        # will resolve it for the membership the ruling leaves behind.
+        family = crown_family_root(
+            stored_root=anchor_owner_root,
+            champion_agent_id=anchor_agent_id,
+            champion_hotkey=anchor_hotkey,
+            members=(
+                (entry.agent_id, entry.miner_hotkey, owner_roots.get(entry.agent_id))
+                for entry in (*snapshot.entries, *(snapshot.withheld_entries or ()))
+            ),
+        )
 
         def matches(entry: Any) -> bool:
             return (
-                owner_roots.get(entry.agent_id) == anchor_owner_root
-                if anchor_owner_root is not None
+                owner_roots.get(entry.agent_id) == family
+                if family is not None
                 else anchor_agent_id is not None and entry.agent_id == anchor_agent_id
             )
 
@@ -458,13 +479,21 @@ async def _project_board(
         app_state=app_state,
         anchor_owner_root=anchor_owner_root,
         anchor_agent_id=anchor_agent_id,
+        anchor_hotkey=anchor_hotkey,
         pin_context=pin_context,
         excluded_agent_ids=excluded_agent_ids,
         restored_agent_ids=restored_agent_ids,
     )
 
 
-def _ready_message(steps: list[AthRulingStep], *, reconsidering: bool) -> str:
+def _ready_message(
+    steps: list[AthRulingStep], *, reconsidering: bool, promoting: bool = False
+) -> str:
+    if steps == ["attest"] and promoting:
+        return (
+            "will promote the automated clear to an operator board attestation "
+            "(the agent stays on the board)"
+        )
     if steps == ["attest"]:
         return "will clear without holding (the agent stays on the board)"
     if steps == ["close_terminal"]:
@@ -496,6 +525,7 @@ async def _crown_effect(
         read_at=board.read_at,
         anchor_owner_root=board.anchor_owner_root,
         anchor_agent_id=board.anchor_agent_id,
+        anchor_hotkey=board.anchor_hotkey,
         pin_context=board.pin_context,
         excluded_agent_ids=(
             board.excluded_agent_ids | {agent.agent_id}
@@ -693,6 +723,7 @@ async def _preview_ruling(
     # open_review reopens exactly that review (``reconsidering_rejection``),
     # retaining the status recorded before the reject so a clear restores it.
     # Any other path into BANNED has no review to reconsider and stays refused.
+    promoting = False
     reconsidering = (
         resolved_as == "reject"
         and agent.status == AgentStatus.BANNED
@@ -720,6 +751,16 @@ async def _preview_ruling(
     elif ruling.action == "clear":
         if held:
             steps = ["clear"]
+        elif (
+            resolved_as == "clear"
+            and scored_or_live
+            and review is not None
+            and is_automated_clear_actor(review.resolved_by)
+        ):
+            # An owner-link or platform auto-clear is not a board review
+            # (#2911): attest promotes it to this operator's clear in place.
+            steps = ["attest"]
+            promoting = True
         elif resolved_as == "clear" and (
             # A cleared below-quorum reject goes back to evaluating.
             scored_or_live or agent.status == AgentStatus.EVALUATING
@@ -836,7 +877,9 @@ async def _preview_ruling(
             ok=True,
             disposition="ready",
             steps=steps,
-            message=_ready_message(steps, reconsidering=reconsidering),
+            message=_ready_message(
+                steps, reconsidering=reconsidering, promoting=promoting
+            ),
         ),
         after,
     )

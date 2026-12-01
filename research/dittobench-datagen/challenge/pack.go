@@ -97,11 +97,17 @@ const GradingBenchVersionV17 = protocol.BenchVersionV17
 // reply rule, not in pack grading.
 const GradingBenchVersionV18 = protocol.BenchVersionV18
 
+// GradingBenchVersionV19 is the v19 memory grading policy. grade/ adds no v19
+// branch, so a v19 pack grades exactly like a v18 pack. It exists because
+// every activatable bench version ships a pack policy of the same number
+// (tandem upgrade): v19 rounds accept packs declaring 18 or 19.
+const GradingBenchVersionV19 = protocol.BenchVersionV19
+
 // supportedGradingBenchVersions is the ordered set of policies a pack may
 // declare. It is also the set of bench versions a generator round can run at
 // (Platform's GENERATOR_ROUND_BENCH_VERSIONS; the pin test diffs them): a
 // round at version N accepts packs graded at any supported version <= N.
-var supportedGradingBenchVersions = []int{GradingBenchVersion, GradingBenchVersionV14, GradingBenchVersionV15, GradingBenchVersionV16, GradingBenchVersionV17, GradingBenchVersionV18}
+var supportedGradingBenchVersions = []int{GradingBenchVersion, GradingBenchVersionV14, GradingBenchVersionV15, GradingBenchVersionV16, GradingBenchVersionV17, GradingBenchVersionV18, GradingBenchVersionV19}
 
 // SupportedGradingBenchVersions returns a copy of the ordered grading policies
 // a pack may declare.

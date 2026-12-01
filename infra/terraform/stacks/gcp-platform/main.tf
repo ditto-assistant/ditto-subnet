@@ -67,13 +67,14 @@ locals {
 
 # --- Network: dedicated VPC + subnet + Cloud NAT (for the private PG VM) ---
 module "network" {
-  source       = "../../modules/network/gcp"
-  project      = var.project
-  region       = var.region
-  network_name = "ditto-platform-net"
-  subnet_name  = "ditto-platform-${var.region}"
-  subnet_cidr  = var.subnet_cidr
-  enable_nat   = true
+  source           = "../../modules/network/gcp"
+  project          = var.project
+  region           = var.region
+  network_name     = "ditto-platform-net"
+  subnet_name      = "ditto-platform-${var.region}"
+  subnet_cidr      = var.subnet_cidr
+  enable_nat       = true
+  enable_flow_logs = true
 }
 
 # Public HTTP/HTTPS ingress to the app VMs. Caddy on each VM terminates TLS on

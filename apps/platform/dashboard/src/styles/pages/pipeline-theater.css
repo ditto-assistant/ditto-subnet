@@ -1,11 +1,14 @@
 /* Pipeline theater (/pipeline): the submission pipeline as three acts,
-   Build (factory), Screening (security) and Scoring (arena), drawn in the
-   Paper style of ditto-app's agent avatars (ditto-assistant/ditto-app#3482).
+   Build (factory), Screening (security) and Scoring (arena). Agents are
+   ditto-app's Ditto Pixel avatars; generators and props keep the Paper style
+   of ditto-app's design draft (ditto-assistant/ditto-app#3482).
 
-   Colour rules. Figures and props are paper: light fills, one ink line,
-   round joins. A figure scopes its own brand-kit tint in light mode
-   (data-ditto-theme + data-ditto-mode="light" in the markup), so paper stays
-   paper on a dark dashboard, exactly as ditto-app renders it. Free-standing
+   Colour rules. A Pixel paints with its own holographic palette (--px-*),
+   a white face and its role prop's fixed colours. Paper people and props
+   are paper: light fills, one ink line, round joins. A person scopes its
+   own brand-kit tint in light mode (data-ditto-theme +
+   data-ditto-mode="light" in the markup), so paper stays paper on a dark
+   dashboard, exactly as ditto-app renders it. Free-standing
    lines (floors, legs, girders) take the page's text roles so they read on
    either ground. Status lights use the shared good / warn / danger encodings.
 
@@ -720,29 +723,60 @@
     theater-dupe-fade 700ms ease-in calc(var(--dur) + 350ms) forwards;
 }
 
-/* ── Paper figures ───────────────────────────────────────────────────────── */
-/* Shapes inside a group that sets its own fill (sunshades, freckles) keep
-   the group's fill; everything else is painted with the figure's tint. */
-.pf-body :is(path, rect):not([fill]),
-.pf-accessories :is(path, rect, circle, ellipse):not([fill]):not([fill] *) {
-  fill: var(--ditto-selection);
+/* ── Figures ─────────────────────────────────────────────────────────────── */
+/* The Ditto Pixel: a holographic head (shared gradient per colour), a crisp
+   rim in the palette's light tone, and a white face (ditto-app PixelAvatar). */
+.px-head:not([fill]) {
+  /* Factory blank: an uncoloured hologram waiting for its palette. */
+  fill: color-mix(in oklab, var(--px-core) 22%, oklch(96% 0.01 220));
 }
-.pf-body-depth :is(path, rect):not([fill]) {
-  fill: var(--ditto-paper-raised);
+.px-rim {
+  fill: none;
+  stroke: var(--px-rim);
+  stroke-linejoin: round;
 }
-.pf-body :is(path, rect),
-.pf-accessories :is(path, rect, circle, ellipse) {
-  stroke: var(--ditto-paper-ink);
-  stroke-width: 2.2;
+.pf-pixel[data-build="blank"] .px-rim {
+  stroke: var(--px-mid);
+  stroke-dasharray: 6 5;
+}
+.pf-pixel .pf-brow {
+  stroke: oklch(100% 0 0);
+  stroke-width: 3.2;
+  opacity: 0.92;
+}
+.pf-pixel .pf-eye circle {
+  fill: none;
+  stroke: oklch(100% 0 0);
+  stroke-width: 3.2;
+}
+.pf-pixel .pf-eye .pf-glint {
+  fill: oklch(100% 0 0);
+  stroke: none;
+}
+.pf-pixel .px-cheek {
+  fill: oklch(100% 0 0);
+  opacity: 0.22;
+}
+.pf-pixel .pf-smile {
+  stroke: oklch(100% 0 0);
+  stroke-width: 3.4;
+}
+.pf-pixel :is(.pf-grin, .pf-gasp) {
+  fill: none;
+  stroke: oklch(100% 0 0);
+  stroke-width: 3.6;
   stroke-linecap: round;
-  stroke-linejoin: round;
 }
-.pf-bubble {
-  fill: var(--ditto-selection);
-  stroke: var(--ditto-paper-ink);
-  stroke-width: 0.9;
-  stroke-linejoin: round;
+/* Hands pick up the Pixel's palette so they read as part of it. */
+.pf-pixel .pf-hand path:first-child {
+  fill: var(--px-mid);
+  stroke: var(--px-rim);
 }
+.pf-pixel .pf-hand path + path {
+  stroke: var(--px-core);
+}
+
+/* Paper people (and the shared face rig they wear). */
 .pf-brow {
   fill: none;
   stroke: var(--ditto-paper-ink);
@@ -803,17 +837,6 @@
   stroke: var(--ditto-paper-ink);
   stroke-width: 1.6;
   stroke-linecap: round;
-}
-
-/* Assembly progress on the factory line. */
-.pf-ditto[data-build="blank"] .pf-body :is(path, rect):not([fill="none"]),
-.pf-ditto[data-build="blank"] .pf-bubble {
-  fill: var(--ditto-paper);
-}
-.pf-ditto[data-build="blank"] .pf-face,
-.pf-ditto[data-build="blank"] .pf-accessories,
-.pf-ditto[data-build="painted"] .pf-accessories {
-  display: none;
 }
 
 /* Moods. */

@@ -141,6 +141,12 @@ func TestPoolCardinalityCanary(t *testing.T) {
 			{Name: "v19BreakerConditions", Size: len(v19BreakerConditions), Role: "answer (next-step condition)"},
 			{Name: "v19BreakerFillers", Size: len(v19BreakerFillers), Role: "record surface"},
 			{Name: "v19BreakerResponses", Size: len(v19BreakerResponses), Role: "record surface"},
+			{Name: "v19BreakerDossiers", Size: len(v19BreakerDossiers), Role: "question entity (swapped-key dossier)"},
+			{Name: "v19BreakerSlotPrefixes", Size: len(v19BreakerSlotPrefixes), Role: "record surface (register slot prefix)"},
+			{Name: "v19BreakerSeries", Size: len(v19BreakerSeries), Role: "question entity (computed-key series)"},
+			{Name: "v19BreakerSections", Size: len(v19BreakerSections), Role: "question entity (computed-key section)"},
+			{Name: "v19BreakerEvents", Size: len(v19BreakerEvents), Role: "question entity (constraint-elim event)"},
+			{Name: "v19BreakerElimReasons", Size: len(v19BreakerElimReasons), Role: "record surface (constraint-elim reason)"},
 			// Bench v19 phrase grammar (v19_phrasing.go): frames, synonym
 			// classes, politeness leads and closers compose per family, so the
 			// surface is the smallest family's count of distinct renderings.
@@ -261,6 +267,7 @@ func TestPoolCardinalityCanary(t *testing.T) {
 			"v19ProgramGrammars":    poolcanary.Keyed,
 			"v19PersonalGrammars":   poolcanary.Keyed,
 			"v19AbstentionGrammars": poolcanary.Keyed,
+			"v19BreakerGrammars":    poolcanary.Keyed,
 			"v19SharedClasses":      poolcanary.Keyed,
 			"v19ProgramClasses":     poolcanary.Keyed,
 			"v19BalanceClasses":     poolcanary.Keyed,

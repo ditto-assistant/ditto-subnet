@@ -34,8 +34,9 @@ seasons use the same rails: validators advertising ``season_commitments`` poll
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
@@ -60,7 +61,12 @@ from ditto.api_models.generator_round_validator import (
     GeneratorRoundScoreRequest,
     GeneratorRoundScoreResponse,
 )
+from ditto.api_models.inference_concurrency_settings import (
+    MAX_CHAT_TOKEN_BUDGET,
+    InferenceConcurrencySettings,
+)
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_server.config import InferenceProxyConfig
 from ditto.api_server.dueling_season_commitments import (
     SeasonCommitmentReportRejected,
     claim_season_commitment_publication,
@@ -74,9 +80,12 @@ from ditto.api_server.generator_frontier import (
     note_oracle_lease,
     oracle_capable,
     oracle_column_cases,
+    oracle_lease_inference_refusal,
+    oracle_model_capable,
     oracle_round,
     oracle_run_agent,
     oracle_run_cases,
+    oracle_run_model,
     record_oracle_results,
 )
 from ditto.api_server.generator_prescreens import (
@@ -134,6 +143,17 @@ router = APIRouter(prefix="/validator", tags=["validator"])
 # A round panel run is a few generator columns of memory cases, far shorter
 # than a full benchmark; this bounds a lease the validator never answers.
 ROUND_TICKET_TTL = timedelta(minutes=90)
+
+
+def _generator_round_runtime(settings: InferenceConcurrencySettings) -> dict[str, Any]:
+    """The lease runtime for a generator-round run, with no memory factor.
+
+    SN-500 step 2's P95 memory factor scores a miner's harness. A generator
+    round measures a generator's pack, so its runs record and apply nothing.
+    """
+    return settings.benchmark_runtime.model_copy(
+        update={"memory_factor_posture": "off"}
+    ).model_dump(mode="json")
 
 
 def round_ticket_seed(row: GeneratorRound | GeneratorPrescreen) -> int:
@@ -426,9 +446,7 @@ async def _lease_panel_job(
             case_count=len(round_case_ids(row)),
             minimum_screening_policy_version=contract.minimum_screening_policy_version,
             requires_screened_image=contract.requires_screened_image,
-            benchmark_runtime=inference_settings.benchmark_runtime.model_dump(
-                mode="json"
-            ),
+            benchmark_runtime=_generator_round_runtime(inference_settings),
             inference=v._inference_grant_offer(
                 request=request, grant=grant, bench_version=bench_version
             ),
@@ -543,9 +561,7 @@ async def _lease_prescreen_job(
             case_count=case_count,
             minimum_screening_policy_version=contract.minimum_screening_policy_version,
             requires_screened_image=contract.requires_screened_image,
-            benchmark_runtime=inference_settings.benchmark_runtime.model_dump(
-                mode="json"
-            ),
+            benchmark_runtime=_generator_round_runtime(inference_settings),
             inference=v._inference_grant_offer(
                 request=request, grant=grant, bench_version=row.bench_version
             ),
@@ -593,6 +609,33 @@ async def _record_prescreen_score(
     )
 
 
+# Measured GLM-5.3-Flash frontier oracle runs spend ~430k-485k prompt tokens
+# per candidate case across 2-3 turns on long-context packs. The default
+# per-grant chat_token_budget (25M-40M) fits ~85-90 candidates, so 100+
+# candidate rounds (e.g. R26151 with 187, R26152 with 191) exhaust their grant
+# mid-run. Scale only the frontier oracle's grant token_budget with candidate
+# count, clamped to MAX_CHAT_TOKEN_BUDGET (200M), without raising miner or
+# panel grant budgets.
+ORACLE_TOKENS_PER_CANDIDATE = 750_000
+
+
+def _oracle_inference_config(
+    inference_config: InferenceProxyConfig, candidate_count: int
+) -> InferenceProxyConfig:
+    if candidate_count <= 0:
+        return inference_config
+    budget = min(
+        MAX_CHAT_TOKEN_BUDGET,
+        max(
+            inference_config.token_budget,
+            candidate_count * ORACLE_TOKENS_PER_CANDIDATE,
+        ),
+    )
+    if budget == inference_config.token_budget:
+        return inference_config
+    return replace(inference_config, token_budget=budget)
+
+
 async def _lease_oracle_job(
     session,  # type: ignore[no-untyped-def]
     *,
@@ -626,10 +669,14 @@ async def _lease_oracle_job(
             # scorer decodes and runs the round's columns, so the largest must
             # fit. Not the candidate total, which spans every column and may
             # legitimately exceed one column's size.
-            capacity = _round_column_capacity(
-                heartbeat, now=now, bench_version=round_bench_version(candidate)
-            )
-            return capacity is not None and oracle_column_cases(candidate) <= capacity
+            version = round_bench_version(candidate)
+            capacity = _round_column_capacity(heartbeat, now=now, bench_version=version)
+            if capacity is None or oracle_column_cases(candidate) > capacity:
+                return False
+            # A round whose oracle answers on its own model (SN-496) needs a
+            # scorer that pins that model's route.
+            model = oracle_run_model(candidate.frontier, bench_version=version)
+            return model is None or oracle_model_capable(heartbeat, model)
 
         # Skips rounds this validator cannot run, so an older incompatible
         # round never hides a younger one it can.
@@ -670,7 +717,10 @@ async def _lease_oracle_job(
         agent = await session.get(Agent, ticket.agent_id)
         assert agent is not None
         grant = await ensure_inference_grant(
-            session, ticket=ticket, config=inference_config
+            session,
+            ticket=ticket,
+            config=_oracle_inference_config(inference_config, len(candidates)),
+            model=oracle_run_model(frontier, bench_version=bench_version),
         )
         if grant is None:
             raise HTTPException(503, "ticket inference capability is unavailable")
@@ -704,9 +754,7 @@ async def _lease_oracle_job(
             oracle_case_ids=candidates,
             minimum_screening_policy_version=contract.minimum_screening_policy_version,
             requires_screened_image=contract.requires_screened_image,
-            benchmark_runtime=inference_settings.benchmark_runtime.model_dump(
-                mode="json"
-            ),
+            benchmark_runtime=_generator_round_runtime(inference_settings),
             inference=v._inference_grant_offer(
                 request=request, grant=grant, bench_version=bench_version
             ),
@@ -817,6 +865,22 @@ async def submit_generator_round_score(
             )
             if attempt is None or attempt.kind != "oracle":
                 raise HTTPException(409, "oracle lease is not open")
+            # Read before the grant is revoked: an oracle whose model calls
+            # were refused upstream answered nothing, and its 0.0 scores
+            # would settle the round as if every candidate beat it (SN-496).
+            refusal = await oracle_lease_inference_refusal(
+                session, ticket, since=attempt.issued_at
+            )
+            if refusal is not None:
+                logger.warning(
+                    "generator round oracle result refused round=%s agent=%s "
+                    "validator=%s: %s",
+                    payload.round_index,
+                    agent_id,
+                    payload.validator_hotkey,
+                    refusal,
+                )
+                raise HTTPException(422, refusal)
             try:
                 record_oracle_results(
                     row,

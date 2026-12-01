@@ -38,7 +38,14 @@ import (
 // bank v18BusinessFamilies (a published case-structure enum, a subset of
 // V14Families) and v18SaturatedStoryOracles (oracle kinds dropped first, never
 // rendered). Every v18 case still draws its values from the v14 pools.
-const poolLedgerAuditedThrough = protocol.BenchVersionV18
+//
+// v19 audit: gen/ adds V19FullEnvelope (slot table, configuration) and
+// v19BreakerMix (mix-audit classification, exempt as internal); universe/ adds
+// the eight shortcut-breaker families (v19_breakers.go, v19_breakers_multihop.go)
+// and the seeded phrase grammar (v19_phrasing.go, v19_breaker_phrasing.go).
+// Every new value pool in universe/ has >= 24 items and is checked on the
+// universe/ pool ledger (universe/pool_cardinality_test.go).
+const poolLedgerAuditedThrough = protocol.BenchVersionV19
 
 // TestPoolCardinalityCanary is the generator's pool-cardinality canary (#492,
 // item 4). A closed pool small enough to copy into a dispatch table is a

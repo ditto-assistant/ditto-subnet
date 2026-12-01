@@ -43,7 +43,7 @@ env:
   OLLAMA_IMAGE: docker.io/ollama/ollama@sha256:a5409cb903d30f9cd67e9f430dd336ddc9274e16fd78f75b675c42065991b4fd
   COMPATIBILITY_EPOCH: "2"
   UPDATE_PROTOCOL: "1"
-  HEARTBEAT_PROTOCOL: "35"
+  HEARTBEAT_PROTOCOL: "36"
   COMPOSE_SCHEMA: "1"
   SCREENER_FLEET_UPDATE_PROTOCOL: "1"
 
@@ -1538,9 +1538,9 @@ jobs:
       needs.release.outputs.released == 'true' &&
       needs.plan.outputs.validator_stack == 'true' &&
       needs.prepare-dittobench.result == 'success'
-    runs-on:
-      group: release-larger-runners
-      labels: ubuntu-24.04-release-8core
+    # Standard runner while the billed release-larger-runners pool is not
+    # serving jobs (v0.508.2 queued indefinitely); see MONOREPO-RELEASES.md.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
@@ -1707,9 +1707,9 @@ jobs:
       needs.release.outputs.released == 'true' &&
       needs.plan.outputs.validator_stack == 'true' &&
       needs.prepare-dittobench.result == 'success'
-    runs-on:
-      group: release-larger-runners
-      labels: ubuntu-24.04-release-arm64-8core
+    # Standard runner while the billed release-larger-runners pool is not
+    # serving jobs (v0.508.2 queued indefinitely); see MONOREPO-RELEASES.md.
+    runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
       packages: write
@@ -2289,10 +2289,10 @@ jobs:
               .source_revision == $sha and
               .software_version == $version and
               (.source_revision_mismatch | not) and
-              (.supported_bench_versions | sort == [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18])
+              (.supported_bench_versions | sort == [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
             ' >/dev/null
-          # 18 is the newest advertised contract (the accuracy contract).
-          for bench_version in 8 9 18; do
+          # 19 is the newest advertised contract (the accuracy contract).
+          for bench_version in 8 9 19; do
             headers_file="$(mktemp)"
             body_file="$(mktemp)"
             trap 'rm -f "$headers_file" "$body_file"' EXIT

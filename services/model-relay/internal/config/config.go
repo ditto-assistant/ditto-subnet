@@ -40,6 +40,14 @@ const (
 	PinnedEmbeddingDimensions = 768
 )
 
+// MaxInferenceTimeoutSeconds caps DITTO_INFERENCE_TIMEOUT_SECONDS below the
+// scorer broker's fixed 100 s client timeout
+// (services/dittobench-api/cmd/dittobench-api/inference_broker.go). The relay
+// bounds a request's whole provider ladder by this one budget; the 5 s margin
+// covers admission, settlement and the broker-to-relay hop, so a reply the
+// relay charges for is still inside the window the broker waits for it.
+const MaxInferenceTimeoutSeconds = 95
+
 // Routing modes accepted by DITTO_INFERENCE_ROUTING_MODE.
 const (
 	RoutingModeAggregateThroughput = "aggregate_throughput"
@@ -280,7 +288,7 @@ type InferenceProxyConfig struct {
 
 	RequestBodyBytes  int64 // DITTO_INFERENCE_REQUEST_BODY_BYTES, default 4 MiB, max 8 MiB
 	ResponseBodyBytes int64 // DITTO_INFERENCE_RESPONSE_BODY_BYTES, default 2 MiB, max 8 MiB
-	TimeoutSeconds    int   // DITTO_INFERENCE_TIMEOUT_SECONDS, default 90, range [1,120]
+	TimeoutSeconds    int   // DITTO_INFERENCE_TIMEOUT_SECONDS, default 90, range [1,MaxInferenceTimeoutSeconds]
 	MaxOutputTokens   int   // DITTO_INFERENCE_MAX_OUTPUT_TOKENS, default 32768, max 65536
 
 	// ConfirmationBackpressureRetry lets a confirmation lane re-dispatch a
@@ -335,6 +343,16 @@ type InferenceProxyConfig struct {
 	DecisionTicketRPM            int    // DB-policy fallback default 600
 	DecisionValidatorRPM         int    // DB-policy fallback default 2400
 	DecisionGlobalRPM            int    // DB-policy fallback default 6000
+
+	// Dedicated POST /seed chat lane (SN-508). Live rails overlaid from the
+	// operator's seed_lane board (applySettings); defaults match SeedLaneSettings.
+	SeedEnabled              bool // DB-policy only, default true (SN-508 Part 2)
+	SeedTicketConcurrency    int  // DB-policy fallback default 16
+	SeedValidatorConcurrency int  // DB-policy fallback default 64
+	SeedGlobalConcurrency    int  // DB-policy fallback default 256
+	SeedTicketRPM            int  // DB-policy fallback default 960
+	SeedValidatorRPM         int  // DB-policy fallback default 3840
+	SeedGlobalRPM            int  // DB-policy fallback default 15360
 
 	// ScoredProviderRouting is the board's scored_provider_routing value
 	// (applySettings). The chat handler resolves the canary mode against the
@@ -651,9 +669,17 @@ func loadInferenceProxy(r *envReader) InferenceProxyConfig {
 		DecisionTicketRPM:            600,
 		DecisionValidatorRPM:         2400,
 		DecisionGlobalRPM:            6000,
+
+		SeedEnabled:              true,
+		SeedTicketConcurrency:    16,
+		SeedValidatorConcurrency: 64,
+		SeedGlobalConcurrency:    256,
+		SeedTicketRPM:            960,
+		SeedValidatorRPM:         3840,
+		SeedGlobalRPM:            15360,
 	}
 
-	models := strings.Split(r.str("DITTO_INFERENCE_ALLOWED_MODELS", "qwen/qwen3-32b,openai/gpt-oss-20b"), ",")
+	models := strings.Split(r.str("DITTO_INFERENCE_ALLOWED_MODELS", "qwen/qwen3-32b,openai/gpt-oss-20b,z-ai/glm-5.3-flash"), ",")
 	for _, m := range models {
 		if m = strings.TrimSpace(m); m != "" {
 			ip.AllowedModels = append(ip.AllowedModels, m)
@@ -728,8 +754,9 @@ func validateInferenceProxy(r *envReader, ip *InferenceProxyConfig) {
 	pos("DITTO_INFERENCE_REQUEST_BODY_BYTES", ip.RequestBodyBytes, 8*1024*1024)
 	pos("DITTO_INFERENCE_RESPONSE_BODY_BYTES", ip.ResponseBodyBytes, 8*1024*1024)
 	pos("DITTO_INFERENCE_MAX_OUTPUT_TOKENS", int64(ip.MaxOutputTokens), 65536)
-	if ip.TimeoutSeconds < 1 || ip.TimeoutSeconds > 120 {
-		r.fail("DITTO_INFERENCE_TIMEOUT_SECONDS out of range: %d (must be 1..120)", ip.TimeoutSeconds)
+	if ip.TimeoutSeconds < 1 || ip.TimeoutSeconds > MaxInferenceTimeoutSeconds {
+		r.fail("DITTO_INFERENCE_TIMEOUT_SECONDS out of range: %d (must be 1..%d)",
+			ip.TimeoutSeconds, MaxInferenceTimeoutSeconds)
 	}
 
 	hierarchy := func(names [3]string, a, b, c, cap int) {

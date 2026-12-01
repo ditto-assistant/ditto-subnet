@@ -1,6 +1,6 @@
 // Act three, Scoring: the arena. The newest scored generator round replays
 // as a friendly battle: Paper people (counted generators) throw cases at
-// Paper Dittos (the round's panel), and every agent is competing to be the
+// Ditto Pixels (the round's panel), and every agent is competing to be the
 // most helpful. Easy cases are caught by everyone, stumpers bonk, a
 // labyrinth case bounces off one agent into another's hands, and a duplicate
 // is stamped mid-air. The boards beside the stage carry the round's real
@@ -23,7 +23,7 @@ import {
   tableauThrow,
   throwPhases,
 } from "./arena-motion";
-import { MiniDitto, MiniHuman, PaperDitto, PaperHand, PaperHuman } from "./PaperFigures";
+import { MiniDitto, MiniHuman, PixelDitto, PaperHand, PaperHuman } from "./PaperFigures";
 import { CaseCard, DupeStamp, NameTag } from "./SceneBits";
 
 /** Drives the replay: one throw at a time while `playing` holds. */
@@ -193,7 +193,7 @@ function Stage(props: {
           const s = (): number => l().agentSize;
           return (
             <>
-              <PaperDitto
+              <PixelDitto
                 persona={agent.persona}
                 x={p().x}
                 y={p().y}
@@ -204,7 +204,7 @@ function Stage(props: {
               >
                 <PaperHand x={2} y={70} size={30} rotate={-14} class="pf-hand-l" />
                 <PaperHand x={98} y={70} size={30} rotate={14} class="pf-hand-r" />
-              </PaperDitto>
+              </PixelDitto>
               <NameTag x={p().x + s() / 2} y={p().y + s() + 16} text={agent.name} max={11} />
             </>
           );

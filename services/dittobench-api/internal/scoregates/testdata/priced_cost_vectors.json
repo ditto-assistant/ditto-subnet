@@ -1224,6 +1224,386 @@
         "factor_bps": 3000,
         "applied_factor_bps": 3000
       }
+    },
+    {
+      "name": "v19_ultra_lean_full_credit",
+      "bench_version": 19,
+      "posture": "enforce",
+      "cases": 350,
+      "chat_complete": true,
+      "source": "relay",
+      "usage": {
+        "prompt_tokens": 1600000,
+        "completion_tokens": 300000,
+        "embedding_tokens": 350000,
+        "decision_calls": 0,
+        "decision_input_tokens": 0,
+        "decision_output_tokens": 0
+      },
+      "summary": {
+        "contract_id": "priced-cost-v3",
+        "posture": "enforce",
+        "applied": true,
+        "result": "priced",
+        "window": "whole_run",
+        "source": "relay",
+        "cases": 350,
+        "prompt_tokens": 1600000,
+        "completion_tokens": 300000,
+        "embedding_tokens": 350000,
+        "decision_calls": 0,
+        "decision_input_tokens": 0,
+        "decision_output_tokens": 0,
+        "prices": {
+          "chat_model": "z-ai/glm-5.3-flash",
+          "prompt_token": 40,
+          "completion_token": 120,
+          "embedding_model": "perplexity/pplx-embed-v1-0.6b",
+          "embedding_token": 4,
+          "decision_model": "typesafe/jev-1.14",
+          "decision_input_token": 42,
+          "decision_output_token": 0,
+          "completion_includes_reasoning": true
+        },
+        "prompt_cost_nano_usd": 64000000,
+        "completion_cost_nano_usd": 36000000,
+        "embedding_cost_nano_usd": 1400000,
+        "decision_cost_nano_usd": 0,
+        "cost_nano_usd": 101400000,
+        "normalization_cases": 350,
+        "normalized_cost_nano_usd": 101400000,
+        "reference_nano_usd": 200000000,
+        "ratio_bps": 5070,
+        "curve": [
+          {
+            "ratio_bps": 5000,
+            "factor_bps": 10000
+          },
+          {
+            "ratio_bps": 10000,
+            "factor_bps": 9500
+          },
+          {
+            "ratio_bps": 15000,
+            "factor_bps": 7500
+          },
+          {
+            "ratio_bps": 20000,
+            "factor_bps": 5000
+          },
+          {
+            "ratio_bps": 25000,
+            "factor_bps": 2000
+          }
+        ],
+        "floor_bps": 2000,
+        "factor_bps": 9993,
+        "applied_factor_bps": 9993
+      }
+    },
+    {
+      "name": "v19_at_reference",
+      "bench_version": 19,
+      "posture": "enforce",
+      "cases": 350,
+      "chat_complete": true,
+      "source": "relay",
+      "usage": {
+        "prompt_tokens": 3500000,
+        "completion_tokens": 500000,
+        "embedding_tokens": 0,
+        "decision_calls": 0,
+        "decision_input_tokens": 0,
+        "decision_output_tokens": 0
+      },
+      "summary": {
+        "contract_id": "priced-cost-v3",
+        "posture": "enforce",
+        "applied": true,
+        "result": "priced",
+        "window": "whole_run",
+        "source": "relay",
+        "cases": 350,
+        "prompt_tokens": 3500000,
+        "completion_tokens": 500000,
+        "embedding_tokens": 0,
+        "decision_calls": 0,
+        "decision_input_tokens": 0,
+        "decision_output_tokens": 0,
+        "prices": {
+          "chat_model": "z-ai/glm-5.3-flash",
+          "prompt_token": 40,
+          "completion_token": 120,
+          "embedding_model": "perplexity/pplx-embed-v1-0.6b",
+          "embedding_token": 4,
+          "decision_model": "typesafe/jev-1.14",
+          "decision_input_token": 42,
+          "decision_output_token": 0,
+          "completion_includes_reasoning": true
+        },
+        "prompt_cost_nano_usd": 140000000,
+        "completion_cost_nano_usd": 60000000,
+        "embedding_cost_nano_usd": 0,
+        "decision_cost_nano_usd": 0,
+        "cost_nano_usd": 200000000,
+        "normalization_cases": 350,
+        "normalized_cost_nano_usd": 200000000,
+        "reference_nano_usd": 200000000,
+        "ratio_bps": 10000,
+        "curve": [
+          {
+            "ratio_bps": 5000,
+            "factor_bps": 10000
+          },
+          {
+            "ratio_bps": 10000,
+            "factor_bps": 9500
+          },
+          {
+            "ratio_bps": 15000,
+            "factor_bps": 7500
+          },
+          {
+            "ratio_bps": 20000,
+            "factor_bps": 5000
+          },
+          {
+            "ratio_bps": 25000,
+            "factor_bps": 2000
+          }
+        ],
+        "floor_bps": 2000,
+        "factor_bps": 9500,
+        "applied_factor_bps": 9500
+      }
+    },
+    {
+      "name": "v19_expensive_penalized",
+      "bench_version": 19,
+      "posture": "enforce",
+      "cases": 350,
+      "chat_complete": true,
+      "source": "relay",
+      "usage": {
+        "prompt_tokens": 6000000,
+        "completion_tokens": 1000000,
+        "embedding_tokens": 350000,
+        "decision_calls": 0,
+        "decision_input_tokens": 0,
+        "decision_output_tokens": 0
+      },
+      "summary": {
+        "contract_id": "priced-cost-v3",
+        "posture": "enforce",
+        "applied": true,
+        "result": "priced",
+        "window": "whole_run",
+        "source": "relay",
+        "cases": 350,
+        "prompt_tokens": 6000000,
+        "completion_tokens": 1000000,
+        "embedding_tokens": 350000,
+        "decision_calls": 0,
+        "decision_input_tokens": 0,
+        "decision_output_tokens": 0,
+        "prices": {
+          "chat_model": "z-ai/glm-5.3-flash",
+          "prompt_token": 40,
+          "completion_token": 120,
+          "embedding_model": "perplexity/pplx-embed-v1-0.6b",
+          "embedding_token": 4,
+          "decision_model": "typesafe/jev-1.14",
+          "decision_input_token": 42,
+          "decision_output_token": 0,
+          "completion_includes_reasoning": true
+        },
+        "prompt_cost_nano_usd": 240000000,
+        "completion_cost_nano_usd": 120000000,
+        "embedding_cost_nano_usd": 1400000,
+        "decision_cost_nano_usd": 0,
+        "cost_nano_usd": 361400000,
+        "normalization_cases": 350,
+        "normalized_cost_nano_usd": 361400000,
+        "reference_nano_usd": 200000000,
+        "ratio_bps": 18070,
+        "curve": [
+          {
+            "ratio_bps": 5000,
+            "factor_bps": 10000
+          },
+          {
+            "ratio_bps": 10000,
+            "factor_bps": 9500
+          },
+          {
+            "ratio_bps": 15000,
+            "factor_bps": 7500
+          },
+          {
+            "ratio_bps": 20000,
+            "factor_bps": 5000
+          },
+          {
+            "ratio_bps": 25000,
+            "factor_bps": 2000
+          }
+        ],
+        "floor_bps": 2000,
+        "factor_bps": 5965,
+        "applied_factor_bps": 5965
+      }
+    },
+    {
+      "name": "v19_floor_and_budget",
+      "bench_version": 19,
+      "posture": "enforce",
+      "cases": 350,
+      "chat_complete": true,
+      "source": "relay",
+      "usage": {
+        "prompt_tokens": 10000000,
+        "completion_tokens": 1000000,
+        "embedding_tokens": 0,
+        "decision_calls": 0,
+        "decision_input_tokens": 0,
+        "decision_output_tokens": 0
+      },
+      "summary": {
+        "contract_id": "priced-cost-v3",
+        "posture": "enforce",
+        "applied": true,
+        "result": "priced",
+        "window": "whole_run",
+        "source": "relay",
+        "cases": 350,
+        "prompt_tokens": 10000000,
+        "completion_tokens": 1000000,
+        "embedding_tokens": 0,
+        "decision_calls": 0,
+        "decision_input_tokens": 0,
+        "decision_output_tokens": 0,
+        "prices": {
+          "chat_model": "z-ai/glm-5.3-flash",
+          "prompt_token": 40,
+          "completion_token": 120,
+          "embedding_model": "perplexity/pplx-embed-v1-0.6b",
+          "embedding_token": 4,
+          "decision_model": "typesafe/jev-1.14",
+          "decision_input_token": 42,
+          "decision_output_token": 0,
+          "completion_includes_reasoning": true
+        },
+        "prompt_cost_nano_usd": 400000000,
+        "completion_cost_nano_usd": 120000000,
+        "embedding_cost_nano_usd": 0,
+        "decision_cost_nano_usd": 0,
+        "cost_nano_usd": 520000000,
+        "normalization_cases": 350,
+        "normalized_cost_nano_usd": 520000000,
+        "reference_nano_usd": 200000000,
+        "ratio_bps": 26000,
+        "curve": [
+          {
+            "ratio_bps": 5000,
+            "factor_bps": 10000
+          },
+          {
+            "ratio_bps": 10000,
+            "factor_bps": 9500
+          },
+          {
+            "ratio_bps": 15000,
+            "factor_bps": 7500
+          },
+          {
+            "ratio_bps": 20000,
+            "factor_bps": 5000
+          },
+          {
+            "ratio_bps": 25000,
+            "factor_bps": 2000
+          }
+        ],
+        "floor_bps": 2000,
+        "factor_bps": 2000,
+        "applied_factor_bps": 2000
+      }
+    },
+    {
+      "name": "v19_with_decision_lane",
+      "bench_version": 19,
+      "posture": "enforce",
+      "cases": 350,
+      "chat_complete": true,
+      "source": "relay",
+      "usage": {
+        "prompt_tokens": 2500000,
+        "completion_tokens": 400000,
+        "embedding_tokens": 350000,
+        "decision_calls": 350,
+        "decision_input_tokens": 2000000,
+        "decision_output_tokens": 35000
+      },
+      "summary": {
+        "contract_id": "priced-cost-v3",
+        "posture": "enforce",
+        "applied": true,
+        "result": "priced",
+        "window": "whole_run",
+        "source": "relay",
+        "cases": 350,
+        "prompt_tokens": 2500000,
+        "completion_tokens": 400000,
+        "embedding_tokens": 350000,
+        "decision_calls": 350,
+        "decision_input_tokens": 2000000,
+        "decision_output_tokens": 35000,
+        "prices": {
+          "chat_model": "z-ai/glm-5.3-flash",
+          "prompt_token": 40,
+          "completion_token": 120,
+          "embedding_model": "perplexity/pplx-embed-v1-0.6b",
+          "embedding_token": 4,
+          "decision_model": "typesafe/jev-1.14",
+          "decision_input_token": 42,
+          "decision_output_token": 0,
+          "completion_includes_reasoning": true
+        },
+        "prompt_cost_nano_usd": 100000000,
+        "completion_cost_nano_usd": 48000000,
+        "embedding_cost_nano_usd": 1400000,
+        "decision_cost_nano_usd": 84000000,
+        "cost_nano_usd": 233400000,
+        "normalization_cases": 350,
+        "normalized_cost_nano_usd": 233400000,
+        "reference_nano_usd": 200000000,
+        "ratio_bps": 11670,
+        "curve": [
+          {
+            "ratio_bps": 5000,
+            "factor_bps": 10000
+          },
+          {
+            "ratio_bps": 10000,
+            "factor_bps": 9500
+          },
+          {
+            "ratio_bps": 15000,
+            "factor_bps": 7500
+          },
+          {
+            "ratio_bps": 20000,
+            "factor_bps": 5000
+          },
+          {
+            "ratio_bps": 25000,
+            "factor_bps": 2000
+          }
+        ],
+        "floor_bps": 2000,
+        "factor_bps": 8832,
+        "applied_factor_bps": 8832
+      }
     }
   ],
   "factors": [

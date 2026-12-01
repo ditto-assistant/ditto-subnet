@@ -62,6 +62,8 @@ import {
   updateSubmissionDepositAddress,
   fetchBurnSettings,
   setBurnSettings,
+  fetchCleanBoardSettings,
+  setCleanBoardSettings,
   fetchContinualRetestSettings,
   setContinualRetestSettings,
   fetchQueuePolicySettings,
@@ -1712,6 +1714,35 @@ describe('artifact release administration', () => {
     expect((await fetchArtifactReleaseControl()).release_gate).toBeUndefined()
   })
 
+  it('carries the collector stall signal and never invents one for an older Platform', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    const gate = {
+      version: 'completed-winner-emission-v2', automatic_confirmation_enabled: true,
+      collector_cursor_block: 9200000,
+      collector_blocked_reason: null,
+      pending_kings: 3, confirmed_kings: 1, rows: [], rows_limit: 25, rows_has_more: false,
+    }
+    const stalled = {
+      ...gate,
+      collector_cursor_advanced_at: '2026-11-24T10:00:00Z',
+      collector_stalled: true,
+      collector_stall_after_seconds: 3600,
+    }
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ ...control, release_gate: stalled }))
+      .mockResolvedValueOnce(Response.json({ ...control, release_gate: gate })))
+    // A stall with no blocked reason is still a stall.
+    expect((await fetchArtifactReleaseControl()).release_gate).toMatchObject({
+      collector_stalled: true,
+      collector_blocked_reason: null,
+      collector_cursor_advanced_at: '2026-11-24T10:00:00Z',
+    })
+    // Absent means unknown: it must not read as a current collector.
+    const older = (await fetchArtifactReleaseControl()).release_gate
+    expect(older).toBeDefined()
+    expect(older?.collector_stalled).toBeUndefined()
+  })
+
   it('writes CAS, reason, confirmation, and operator attribution before refreshing', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'secret'
     const fetchMock = vi
@@ -2361,6 +2392,125 @@ describe('submission deposit address administration', () => {
   })
 })
 
+describe('clean-board policy administration', () => {
+  const settings = (enabled: boolean, share = 0.5) => ({
+    enabled,
+    unattested_slot_burn_share: share,
+    attestation_grace_seconds: 86_400,
+  })
+  const control = (enabled: boolean, revision = 0) => ({
+    current: revision === 0 ? [] : [
+      {
+        revision,
+        parent_revision: revision - 1,
+        scope: '*',
+        settings: settings(enabled),
+        reason: 'owner-approved clean board rollout',
+        actor: 'operator@omniaura.ai',
+        created_at: '2026-11-27T12:00:00Z',
+        checksum: 'ab'.repeat(32),
+      },
+    ],
+    history: [],
+    default: settings(false),
+    effective: {
+      revision,
+      scope: '*',
+      settings: settings(enabled),
+      checksum: revision === 0 ? '' : 'ab'.repeat(32),
+      source: revision === 0 ? 'default' : 'revision',
+      max_age_seconds: 5,
+      required_protocol: 36,
+      served: false,
+    },
+  })
+
+  it('reads the policy and appends a revision, returning the refreshed read', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    const before = control(false)
+    const after = control(true, 1)
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(before))
+      .mockResolvedValueOnce(Response.json(after.current[0]))
+      .mockResolvedValueOnce(Response.json(after))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchCleanBoardSettings()).resolves.toEqual(before)
+    await expect(
+      setCleanBoardSettings(
+        {
+          expectedRevision: 0,
+          settings: settings(true),
+          reason: 'owner-approved clean board rollout',
+          confirmation: 'APPLY CLEAN BOARD POLICY',
+        },
+        'operator@omniaura.ai',
+      ),
+    ).resolves.toEqual(after)
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'https://platform-api.heyditto.ai/api/v1/admin/clean-board-settings',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          scope: '*',
+          expected_revision: 0,
+          settings: settings(true),
+          reason: 'owner-approved clean board rollout',
+          actor: 'operator@omniaura.ai',
+          confirmation: 'APPLY CLEAN BOARD POLICY',
+        }),
+      }),
+    )
+  })
+
+  it('refuses an out-of-range share or a wrong phrase before the platform', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    for (const input of [
+      { settings: settings(true, 1.5), confirmation: 'APPLY CLEAN BOARD POLICY' },
+      { settings: settings(true), confirmation: 'APPLY' },
+    ]) {
+      await expect(
+        setCleanBoardSettings(
+          { expectedRevision: 0, reason: 'owner-approved clean board rollout', ...input },
+          'operator@omniaura.ai',
+        ),
+      ).rejects.toThrow()
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('names the recovery when the platform refuses a stale revision', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        Response.json(
+          {
+            message:
+              'clean board settings changed; refresh before applying (expected 0, current 2)',
+          },
+          { status: 409 },
+        ),
+      ),
+    )
+    await expect(
+      setCleanBoardSettings(
+        {
+          expectedRevision: 0,
+          settings: settings(true),
+          reason: 'owner-approved clean board rollout',
+          confirmation: 'APPLY CLEAN BOARD POLICY',
+        },
+        'operator@omniaura.ai',
+      ),
+    ).rejects.toThrow(/re-read get_clean_board_policy/)
+  })
+})
+
 describe('emission burn administration', () => {
   const control = (burn_share: number, revision = 0) => ({
     current: revision === 0 ? [] : [
@@ -2801,15 +2951,6 @@ describe('queue policy administration', () => {
       jaccard_threshold: 0.9,
       containment_threshold: 0.95,
     },
-    deferred_source_review: {
-      mode: 'off',
-      integrity_double_check_mode: 'off',
-      min_cohort_size: 8,
-      composite_mad_multiplier: 6,
-      axis_mad_multiplier: 6,
-      min_composite_delta: 0.1,
-      min_axis_delta: 0.15,
-    },
     prev_gen_carryover: {
       enabled: false,
       max_agents: 10,
@@ -2939,6 +3080,136 @@ describe('queue policy administration', () => {
         'operator@omniaura.ai',
       ),
     ).rejects.toThrow(/expected 0, current 2.*get_queue_policy_settings/s)
+  })
+
+  const validationRefusal = {
+    error_code: 3001,
+    message: 'request validation failed',
+    request_id: 'req-validation',
+  }
+  const legacyBlock = {
+    mode: 'off',
+    integrity_double_check_mode: 'off',
+    min_cohort_size: 8,
+    composite_mad_multiplier: 6,
+    axis_mad_multiplier: 6,
+    min_composite_delta: 0.1,
+    min_axis_delta: 0.15,
+  }
+
+  it('carries the live deferred_source_review block to a platform that still requires it', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    // A platform released before the retirement: it still returns the block
+    // and 422s a write without it. Release deploys Platform and Backroom in
+    // parallel, so this Backroom can meet that platform.
+    const legacyControl = {
+      ...control,
+      effective: {
+        ...control.effective,
+        revision: 16,
+        source: 'revision',
+        settings: { ...settings, deferred_source_review: legacyBlock },
+      },
+    }
+    const nextSettings = { ...settings, rescore_cohort_size: 8 }
+    const fetchMock = vi
+      .fn()
+      // The exact envelope that platform sends: field names stay in its logs.
+      .mockResolvedValueOnce(Response.json(validationRefusal, { status: 422 }))
+      .mockResolvedValueOnce(Response.json(legacyControl))
+      .mockResolvedValueOnce(Response.json({ revision: 17 }))
+      .mockResolvedValueOnce(Response.json(legacyControl))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await setQueuePolicySettings(
+      {
+        expectedRevision: 16,
+        settings: nextSettings,
+        reason: 'shrink the rescore cohort to eight',
+        confirmation: 'APPLY QUEUE POLICY SETTINGS',
+      },
+      'operator@omniaura.ai',
+    )
+
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    const bodyOf = (call: number) =>
+      JSON.parse(String((fetchMock.mock.calls[call] as [string, RequestInit])[1].body))
+    expect(bodyOf(0).settings).toEqual(nextSettings)
+    expect(bodyOf(2)).toEqual({
+      scope: '*',
+      expected_revision: 16,
+      settings: { ...nextSettings, deferred_source_review: legacyBlock },
+      reason: 'shrink the rescore cohort to eight',
+      actor: 'operator@omniaura.ai',
+      confirmation: 'APPLY QUEUE POLICY SETTINGS',
+    })
+  })
+
+  it('keeps a validation 422 from a retired platform as the refusal and never resends', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(validationRefusal, { status: 422 }))
+      // The retired platform no longer returns the block.
+      .mockResolvedValueOnce(Response.json(control))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      setQueuePolicySettings(
+        {
+          expectedRevision: 0,
+          settings,
+          reason: 'restore the shipped lane cycle after the wave',
+          confirmation: 'APPLY QUEUE POLICY SETTINGS',
+        },
+        'operator@omniaura.ai',
+      ),
+    ).rejects.toThrow(/request validation failed.*get_queue_policy_settings/s)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect((fetchMock.mock.calls[1] as [string, RequestInit])[1].method).toBe('GET')
+  })
+
+  it('never retries an unrelated 422, even from a platform that still requires the block', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    // A route refusal carries its own detail and the HTTP-exception code, not
+    // the validation code, so it is a decision on this write, not a missing
+    // field the carryover could satisfy.
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            error_code: 3002,
+            message: "queue policy is subnet-global; scope must be '*'",
+            request_id: 'req-scope',
+          },
+          { status: 422 },
+        ),
+      )
+      .mockResolvedValue(
+        Response.json({
+          ...control,
+          effective: {
+            ...control.effective,
+            settings: { ...settings, deferred_source_review: legacyBlock },
+          },
+        }),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      setQueuePolicySettings(
+        {
+          expectedRevision: 0,
+          settings,
+          reason: 'restore the shipped lane cycle after the wave',
+          confirmation: 'APPLY QUEUE POLICY SETTINGS',
+        },
+        'operator@omniaura.ai',
+      ),
+    ).rejects.toThrow(/scope must be '\*'.*get_queue_policy_settings/s)
+    // No carryover read and no second POST.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('rejects an unsatisfiable lane policy before any admin call', async () => {
@@ -4687,6 +4958,50 @@ describe('production score reads', () => {
       raw_leader_decision: { required_lead: 0.011, dethrones: false },
       recipients: [{ shared_seed_confirmations: 7 }],
     })
+  })
+
+  // #2911: the clean-board fields survive the read instead of being stripped.
+  it('keeps the clean-board emission fields', async () => {
+    delete process.env.DITTO_ADMIN_API_TOKEN
+    const [crowned] = emissions.recipients
+    const enforced = {
+      ...leaderboard,
+      emissions: {
+        ...emissions,
+        clean_board_mode: 'enforce',
+        clean_board_required_protocol: 36,
+        unattested_burn_share: 0.07,
+        recipients: [
+          { ...crowned, attested: true },
+          {
+            ...crowned,
+            role: 'tail',
+            agent_id: provisionalAgentId,
+            miner_hotkey: '5NewMiner',
+            raw_rank: 2,
+            share_of_miner_pool: 0.14,
+            attested: false,
+            unpaid_fraction: 0.5,
+            paid_fraction: 0.5,
+          },
+        ],
+      },
+    }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(enforced)))
+
+    const page = await fetchScoreLeaderboard({ status: 'finalized', limit: 1, offset: 0 })
+
+    expect(page.emissions).toMatchObject({
+      clean_board_mode: 'enforce',
+      clean_board_required_protocol: 36,
+      unattested_burn_share: 0.07,
+      recipients: [
+        { agent_id: topAgentId, attested: true },
+        { agent_id: provisionalAgentId, attested: false, unpaid_fraction: 0.5, paid_fraction: 0.5 },
+      ],
+    })
+    // Absent fields stay absent: absent unpaid/paid fractions mean 0 and 1.
+    expect(page.emissions?.recipients[0]).not.toHaveProperty('paid_fraction')
   })
 
   // #2981: a score-ceiling joint crown failed every leaderboard read, and an

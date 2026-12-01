@@ -81,7 +81,7 @@ describe("apportion and smoothSequence", () => {
 });
 
 describe("round → arena script", () => {
-  it("casts counted generators as Paper people and the panel as Paper Dittos", () => {
+  it("casts counted generators as Paper people and the panel as Ditto Pixels", () => {
     const script = buildRoundScript(withDefault());
     expect(script.round).toBe(25967);
     // c5 is an uncounted challenger column: it never throws.

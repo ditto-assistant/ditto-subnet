@@ -754,6 +754,17 @@ def frontier_settle_confirmation(round_index: int) -> str:
     return f"SETTLE GENERATOR FRONTIER {round_index}"
 
 
+def frontier_rerun_confirmation(round_index: int) -> str:
+    """The exact confirmation an operator types to re-run a round's frontier oracle."""
+    return f"RERUN GENERATOR FRONTIER {round_index}"
+
+
+def frontier_replace_settled_confirmation(round_index: int) -> str:
+    """The exact confirmation an operator types to replace a settled round's
+    frontier oracle."""
+    return f"REPLACE SETTLED GENERATOR FRONTIER {round_index}"
+
+
 class GeneratorFrontierOracleView(RoundModel):
     """The oracle run's outcome on a round's frontier candidates."""
 
@@ -827,14 +838,18 @@ class GeneratorFrontierView(RoundModel):
     round_index: int
     state: FrontierState
     oracle_agent_id: UUID
+    oracle_model: str | None = None
+    """The model the oracle and escalation runs answer on, frozen from the
+    round's ``frontier_oracle_model``; null runs them on the bench contract's
+    harness model."""
     frontier_weight: float
     audit_cases: int
     candidates: list[str]
     """Round case ids the panel left unsolved on miner columns."""
     oracle_attempts: int
     oracle_deadline: datetime | None
-    """When the round settles with no attestations if the oracle never
-    reports (while ``oracle_pending``)."""
+    """When the round stops leasing and holds for operator action if the oracle
+    never reports (while ``oracle_pending``)."""
     oracle: GeneratorFrontierOracleView | None
     escalation: GeneratorFrontierEscalationView | None = None
     """The escalation tier, when the round's policy ran one after the
@@ -850,6 +865,9 @@ class GeneratorFrontierView(RoundModel):
     created_at: datetime
     settled_at: datetime | None = None
     settle_reason: str | None = None
+    hold_reason: str | None = None
+    """Why auto-settlement is holding this lane for operator action (oracle
+    timeout/exhaustion, zero oracle attestations, or a skipped audit stage)."""
 
 
 class GeneratorFrontierAuditListResponse(RoundModel):
@@ -931,3 +949,20 @@ class GeneratorFrontierSettleRequest(BaseModel):
     actor: Annotated[str, Field(min_length=1, max_length=120)] = "admin_api"
     confirmation: str
     """``SETTLE GENERATOR FRONTIER {round}``."""
+
+
+class GeneratorFrontierRerunRequest(BaseModel):
+    """Re-run a held or zero-credit settled round's frontier oracle through the
+    normal oracle -> audit -> settle lifecycle, or replace a settled
+    nonzero-credit round when ``replace_settled`` is explicitly set."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    reason: Annotated[str, Field(min_length=8)]
+    actor: Annotated[str, Field(min_length=1, max_length=120)] = "admin_api"
+    confirmation: str
+    """``RERUN GENERATOR FRONTIER {round}``, or
+    ``REPLACE SETTLED GENERATOR FRONTIER {round}`` when ``replace_settled`` is true."""
+    replace_settled: bool = False
+    """Explicit opt-in to revert a settled nonzero-credit round back to its
+    pre-frontier ``base_columns`` snapshot before re-running the oracle."""

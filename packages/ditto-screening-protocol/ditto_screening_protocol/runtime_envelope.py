@@ -35,6 +35,8 @@ class RuntimeEnvelope:
     container_start_seconds: int
     healthy_within_seconds: int
     seed_call_seconds: int
+    seed_cumulative_seconds: int
+    generator_round_seed_cumulative_seconds: int
     case_call_seconds: int
     run_wall_seconds: int
     lease_ttl_minutes: int
@@ -140,6 +142,10 @@ def runtime_envelope() -> RuntimeEnvelope:
         container_start_seconds=int(timing["container_start_seconds"]),
         healthy_within_seconds=int(timing["healthy_within_seconds"]),
         seed_call_seconds=int(timing["seed_call_seconds"]),
+        seed_cumulative_seconds=int(timing["seed_cumulative_seconds"]),
+        generator_round_seed_cumulative_seconds=int(
+            timing["generator_round_seed_cumulative_seconds"]
+        ),
         case_call_seconds=int(timing["case_call_seconds"]),
         run_wall_seconds=int(timing["run_wall_seconds"]),
         lease_ttl_minutes=int(timing["lease_ttl_minutes"]),

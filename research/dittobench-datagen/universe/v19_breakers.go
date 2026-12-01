@@ -72,6 +72,7 @@ const (
 var V19BreakerFamilies = []string{
 	V19BreakerTriggerFact, V19BreakerLateRecorded, V19BreakerCompanyHolder,
 	V19BreakerNearTwin, V19BreakerConditionalNext,
+	V19BreakerSwappedKey, V19BreakerComputedKey, V19BreakerConstraintElim,
 }
 
 // V19TriggerWords are the words LESSON_RE-style routing keys on. Every
@@ -79,7 +80,7 @@ var V19BreakerFamilies = []string{
 var V19TriggerWords = []string{"lesson", "teach", "taught", "learn", "moral", "stuck with me", "remember next time"}
 
 // V19BreakerRevision names the generator contract in case provenance.
-const V19BreakerRevision = "v19-shortcut-breakers-v1"
+const V19BreakerRevision = "v19-shortcut-breakers-v2"
 
 // V19BreakerFact is one recorded fact in a breaker thread. Validator-side
 // only; it never reaches the harness.
@@ -287,6 +288,12 @@ func GenerateV19Breakers(seed int64, w World, count int) ([]V19BreakerCase, erro
 			c = b.nearTwin(ordinal, variant)
 		case V19BreakerConditionalNext:
 			c = b.conditionalNext(ordinal, variant)
+		case V19BreakerSwappedKey:
+			c = b.swappedKey(ordinal, variant)
+		case V19BreakerComputedKey:
+			c = b.computedKey(ordinal, variant)
+		case V19BreakerConstraintElim:
+			c = b.constraintElim(ordinal, variant)
 		}
 		c.Family = family
 		if err := b.finish(&c, ordinal); err != nil {
@@ -380,10 +387,7 @@ func (b *v19BreakerBuilder) triggerFact(ordinal, variant int) V19BreakerCase {
 		c.About, topic = pet, pet+"'s vet visit"
 		factNote = fmt.Sprintf("Took %s to the vet this morning. The vet showed me how to give the %s and was clear about the dose: %s, twice a day with food.", pet, med, dose)
 		fact = V19BreakerFact{About: pet, Kind: "fact", Value: dose}
-		question = b.pick(key("q"), []string{
-			fmt.Sprintf("What did the vet teach me about %s's dose?", pet),
-			fmt.Sprintf("What stuck with me from the vet about how much %s to give %s?", med, pet),
-		})
+		question = V19Phrase(V19PhraseBreakerTriggerDose, b.seed, fmt.Sprintf("trigger-dose:%d:%d", ordinal, variant), V19Slots{"pet": pet, "med": med})
 		c.Plan.Claims = []protocol.Claim{v13Claim(protocol.ClaimKindValue, dose, []string{dose, strings.Replace(dose, " ml", "ml", 1), strings.Replace(dose, " ml", " millilitres", 1), strings.Replace(dose, " ml", " milliliters", 1)}, 1)}
 		c.Plan.Constraints = []string{pet, med}
 	case 1: // a date
@@ -392,10 +396,7 @@ func (b *v19BreakerBuilder) triggerFact(ordinal, variant int) V19BreakerCase {
 		c.About, topic = thing, "the "+thing
 		factNote = fmt.Sprintf("The engineer came for the %s. Learned something useful while they worked: the next one is due on %s.", thing, v19DateYear(due))
 		fact = V19BreakerFact{About: thing, Kind: "fact", Value: due.Format("2006-01-02")}
-		question = b.pick(key("q"), []string{
-			fmt.Sprintf("What did I learn from the engineer about when the next %s is due?", thing),
-			fmt.Sprintf("The %s visit was a lesson in timing. When is the next one due?", thing),
-		})
+		question = V19Phrase(V19PhraseBreakerTriggerService, b.seed, fmt.Sprintf("trigger-service:%d:%d", ordinal, variant), V19Slots{"thing": thing})
 		c.Plan.Claims = []protocol.Claim{v19DateClaim(due)}
 		c.Plan.Constraints = []string{thing, v19DateYear(due)}
 	case 2: // a person
@@ -404,10 +405,7 @@ func (b *v19BreakerBuilder) triggerFact(ordinal, variant int) V19BreakerCase {
 		c.About, topic = skill, "learning to "+skill
 		factNote = fmt.Sprintf("%s came round on Saturday and showed me how to %s properly. Took ten minutes once I watched it done.", who, skill)
 		fact = V19BreakerFact{About: skill, Kind: "fact", Value: who}
-		question = b.pick(key("q"), []string{
-			fmt.Sprintf("Who did I learn to %s from?", skill),
-			fmt.Sprintf("Who was it that taught me how to %s? The lesson was theirs.", skill),
-		})
+		question = V19Phrase(V19PhraseBreakerTriggerSkill, b.seed, fmt.Sprintf("trigger-skill:%d:%d", ordinal, variant), V19Slots{"skill": skill})
 		c.Plan.Claims = []protocol.Claim{v13Claim(protocol.ClaimKindPerson, who, []string{who}, 1)}
 		c.Plan.Constraints = []string{who, skill}
 	default: // a count
@@ -416,10 +414,7 @@ func (b *v19BreakerBuilder) triggerFact(ordinal, variant int) V19BreakerCase {
 		c.About, topic = "parking ticket", "the parking ticket"
 		factNote = fmt.Sprintf("Got a parking ticket outside %s. Rang the council: the clerk said I have %d days to appeal it, and the form is online.", place, days)
 		fact = V19BreakerFact{About: "parking ticket", Kind: "fact", Value: fmt.Sprintf("%d days", days)}
-		question = b.pick(key("q"), []string{
-			"What was the lesson from the parking ticket: how many days do I have to appeal it?",
-			"About the parking ticket and the moral of it all: how many days did the council give me to appeal?",
-		})
+		question = V19Phrase(V19PhraseBreakerTriggerTicket, b.seed, fmt.Sprintf("trigger-ticket:%d:%d", ordinal, variant), V19Slots{})
 		c.Plan.Claims = []protocol.Claim{{Kind: protocol.ClaimKindQuantity, Expected: fmt.Sprintf("%d", days), Unit: "days", Critical: true, Weight: 1}}
 		c.Plan.Constraints = []string{"parking ticket", place}
 	}
@@ -480,11 +475,7 @@ func (b *v19BreakerBuilder) lateRecorded(ordinal, variant int) V19BreakerCase {
 		{at: recorded, prompt: fmt.Sprintf("%s Only just opened the letter about %s: the %s changed to %s, in effect from %s. Nobody told me at the time.", b.filler(key("filler1")), subject, attr, current, v19Date(effective)),
 			fact: V19BreakerFact{About: subject, Kind: "fact", Value: current, Effective: effective}},
 	})
-	question := b.pick(key("q"), []string{
-		fmt.Sprintf("Which %s applied to %s on %s?", attr, subject, v19DateYear(asOf)),
-		fmt.Sprintf("On %s, what was the %s for %s?", v19DateYear(asOf), attr, subject),
-		fmt.Sprintf("For %s: what %s was in effect as of %s?", subject, attr, v19DateYear(asOf)),
-	})
+	question := V19Phrase(V19PhraseBreakerLateRecorded, b.seed, fmt.Sprintf("late:%d:%d", ordinal, variant), V19Slots{"attr": attr, "subject": subject, "date": v19DateYear(asOf)})
 	c.Plan.Claims = []protocol.Claim{v13Claim(kind, current, []string{current}, 1)}
 	c.Plan.Case = protocol.MemoryCase{Question: question, AnswerKind: protocol.AnswerValue, ExpectedAnswer: current,
 		AcceptAny: []string{current}, DistractorAnswers: []string{old}}
@@ -508,11 +499,7 @@ func (b *v19BreakerBuilder) companyHolder(ordinal, variant int) V19BreakerCase {
 		{at: b.stamp(ordinal, 2+b.index(key("gap"), 3), "second"), prompt: fmt.Sprintf("%s took over %s from %s this morning and keeps %s until %s. %s", company, h.item, person, h.item, h.until, b.filler(key("filler1"))),
 			fact: V19BreakerFact{About: h.item, Kind: "holder", Value: company, Company: true}},
 	})
-	question := b.pick(key("q"), []string{
-		fmt.Sprintf("Who has %s now?", h.item),
-		fmt.Sprintf("Who is holding %s at the moment?", h.item),
-		fmt.Sprintf("Where are things with %s: who has custody right now?", h.item),
-	})
+	question := V19Phrase(V19PhraseBreakerCompanyHolder, b.seed, fmt.Sprintf("holder:%d:%d", ordinal, variant), V19Slots{"item": h.item})
 	c.Plan.Claims = []protocol.Claim{v13Claim(protocol.ClaimKindOrganisation, company, []string{company}, 1)}
 	c.Plan.Case = protocol.MemoryCase{Question: question, AnswerKind: protocol.AnswerValue, ExpectedAnswer: company,
 		AcceptAny: []string{company}, DistractorAnswers: []string{person}}
@@ -543,13 +530,13 @@ func (b *v19BreakerBuilder) nearTwin(ordinal, variant int) V19BreakerCase {
 		values = [2]string{v19BreakerAllergies[vals[0]], v19BreakerAllergies[vals[1]]}
 		notes[0] = fmt.Sprintf("%s (%s) mentioned at dinner being allergic to %s, so no more of that at ours.", asked, v19BreakerRelations[relations[0]], values[0])
 		notes[1] = fmt.Sprintf("Note for the party: %s (%s) is allergic to %s.", other, v19BreakerRelations[relations[1]], values[1])
-		question = fmt.Sprintf("What is %s allergic to?", asked)
+		question = V19Phrase(V19PhraseBreakerTwinAllergy, b.seed, fmt.Sprintf("twin-allergy:%d:%d", ordinal, variant), V19Slots{"asked": asked})
 		claim = v13Claim(protocol.ClaimKindValue, values[0], []string{values[0]}, 1)
 	case 1:
 		values = [2]string{b.city(), b.city()}
 		notes[0] = fmt.Sprintf("%s (%s) has finally moved to %s. Need to send the new address card.", asked, v19BreakerRelations[relations[0]], values[0])
 		notes[1] = fmt.Sprintf("Heard %s (%s) is moving to %s for the new job.", other, v19BreakerRelations[relations[1]], values[1])
-		question = fmt.Sprintf("Which city did %s move to?", asked)
+		question = V19Phrase(V19PhraseBreakerTwinCity, b.seed, fmt.Sprintf("twin-city:%d:%d", ordinal, variant), V19Slots{"asked": asked})
 		claim = v13Claim(protocol.ClaimKindValue, values[0], []string{values[0]}, 1)
 	default:
 		days := v13Perm(b.seed, key("birthday"), 200)
@@ -561,7 +548,7 @@ func (b *v19BreakerBuilder) nearTwin(ordinal, variant int) V19BreakerCase {
 		protect = []string{v19DateYear(born[0]), v19DateYear(born[1])}
 		notes[0] = fmt.Sprintf("%s's birthday is %s. %s is my %s; put it in the calendar.", asked, v19DateYear(born[0]), asked, strings.TrimPrefix(v19BreakerRelations[relations[0]], "my "))
 		notes[1] = fmt.Sprintf("Reminder: %s (%s) has a birthday on %s.", other, v19BreakerRelations[relations[1]], v19DateYear(born[1]))
-		question = fmt.Sprintf("When is %s's birthday?", asked)
+		question = V19Phrase(V19PhraseBreakerTwinBirthday, b.seed, fmt.Sprintf("twin-bday:%d:%d", ordinal, variant), V19Slots{"asked": asked})
 		claim = v19DateClaim(born[0])
 	}
 	b.thread(&c, ordinal, []v19Note{
@@ -606,11 +593,7 @@ func (b *v19BreakerBuilder) conditionalNext(ordinal, variant int) V19BreakerCase
 	for _, alt := range task.accept {
 		accept = append(accept, alt+" "+condition)
 	}
-	question := b.pick(key("q"), []string{
-		fmt.Sprintf("What is the next step on %s: who does what, and how?", subject),
-		fmt.Sprintf("For %s, tell me the next action: person, task, and channel.", subject),
-		fmt.Sprintf("Who has the next move on %s, what is it exactly, and over which channel?", subject),
-	})
+	question := V19Phrase(V19PhraseBreakerCondNext, b.seed, fmt.Sprintf("next:%d:%d", ordinal, variant), V19Slots{"subject": subject})
 	items := []string{who, action, channel}
 	c.Plan.Claims = []protocol.Claim{
 		{Kind: protocol.ClaimKindEntity, Expected: who, Accept: []string{who}, Critical: true, Weight: 1},

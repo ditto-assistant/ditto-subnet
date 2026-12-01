@@ -675,6 +675,58 @@
     "type": "object"
   },
   "FailJobRequest": {
+    "$defs": {
+      "HarnessMemoryTelemetry": {
+        "properties": {
+          "limit_bytes": {
+            "anyOf": [
+              {
+                "maximum": 1099511627776,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "p50_bytes": {
+            "maximum": 1099511627776,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "p95_bytes": {
+            "maximum": 1099511627776,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "peak_bytes": {
+            "maximum": 1099511627776,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sampled_seconds": {
+            "maximum": 604800,
+            "minimum": 0,
+            "type": "number"
+          },
+          "samples": {
+            "maximum": 10000000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "peak_bytes",
+          "p50_bytes",
+          "p95_bytes",
+          "samples",
+          "sampled_seconds"
+        ],
+        "type": "object"
+      }
+    },
     "properties": {
       "agent_id": {
         "format": "uuid",
@@ -697,6 +749,17 @@
           {
             "maxLength": 4096,
             "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "harness_memory": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/HarnessMemoryTelemetry"
           },
           {
             "type": "null"
@@ -769,6 +832,27 @@
             "maximum": 64,
             "minimum": 1,
             "type": "integer"
+          },
+          "memory_factor_floor_bps": {
+            "default": 9000,
+            "maximum": 10000,
+            "minimum": 5000,
+            "type": "integer"
+          },
+          "memory_factor_free_mib": {
+            "default": 512,
+            "maximum": 32768,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_factor_posture": {
+            "default": "shadow",
+            "enum": [
+              "off",
+              "shadow",
+              "enforce"
+            ],
+            "type": "string"
           },
           "relay_delay_fingerprint_max_ms": {
             "default": 250,
@@ -1387,7 +1471,8 @@
               15,
               16,
               17,
-              18
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -2062,7 +2147,8 @@
               15,
               16,
               17,
-              18
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -2688,7 +2774,8 @@
               15,
               16,
               17,
-              18
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -2825,7 +2912,8 @@
               15,
               16,
               17,
-              18
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -3195,7 +3283,8 @@
               15,
               16,
               17,
-              18
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -3717,7 +3806,8 @@
               15,
               16,
               17,
-              18
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -4787,7 +4877,8 @@
               15,
               16,
               17,
-              18
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -5667,7 +5758,8 @@
               15,
               16,
               17,
-              18
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -5804,7 +5896,8 @@
               15,
               16,
               17,
-              18
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -6174,7 +6267,8 @@
               15,
               16,
               17,
-              18
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -6505,6 +6599,15 @@
           }
         ],
         "default": null
+      },
+      "unpaid_fractions": {
+        "additionalProperties": {
+          "type": "number"
+        },
+        "propertyNames": {
+          "format": "uuid"
+        },
+        "type": "object"
       },
       "v9_confirmation_mode": {
         "anyOf": [
@@ -7688,6 +7791,56 @@
         ],
         "type": "object"
       },
+      "HarnessMemoryTelemetry": {
+        "properties": {
+          "limit_bytes": {
+            "anyOf": [
+              {
+                "maximum": 1099511627776,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "p50_bytes": {
+            "maximum": 1099511627776,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "p95_bytes": {
+            "maximum": 1099511627776,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "peak_bytes": {
+            "maximum": 1099511627776,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sampled_seconds": {
+            "maximum": 604800,
+            "minimum": 0,
+            "type": "number"
+          },
+          "samples": {
+            "maximum": 10000000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "peak_bytes",
+          "p50_bytes",
+          "p95_bytes",
+          "samples",
+          "sampled_seconds"
+        ],
+        "type": "object"
+      },
       "InferenceCostEvidence": {
         "properties": {
           "attributed": {
@@ -7968,6 +8121,17 @@
       }
     },
     "properties": {
+      "harness_memory": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/HarnessMemoryTelemetry"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
       "report": {
         "$ref": "#/$defs/ScoreReport"
       },
@@ -8441,6 +8605,25 @@
           "generator_frontier_oracle": {
             "default": false,
             "type": "boolean"
+          },
+          "generator_frontier_oracle_models": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 128,
+                  "minLength": 3,
+                  "pattern": "^[a-z0-9][a-z0-9._/:-]*$",
+                  "type": "string"
+                },
+                "maxLength": 4,
+                "minLength": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "generator_round_bench_versions": {
             "anyOf": [
