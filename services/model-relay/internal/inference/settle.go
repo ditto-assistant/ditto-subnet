@@ -30,6 +30,11 @@ type finishParams struct {
 	openrouterAttempts int32
 	fallbackPhase      int32
 	terminalErrorCode  pgtype.Text
+	// bookedLedger, when set, receives the ledger cost this call booked on
+	// the run ledger (#3271). It is written only once the request settles
+	// here, so a replayed or already-reclaimed request, and a seed call,
+	// leave it untouched.
+	bookedLedger *int64
 }
 
 // finishInferenceRequest reproduces ditto/db/queries/inference.py::
@@ -146,6 +151,12 @@ func finishInferenceRequest(ctx context.Context, q *postgres.Queries, p finishPa
 		Nonce:              pgUUID(p.nonce),
 	}); err != nil {
 		return false, nil, err
+	}
+	// A seed call books into seed_cost_microusd, never the run ledger
+	// (SN-508), so it reports nothing here even though its request row
+	// stores the figure in ledger_cost_microusd.
+	if p.bookedLedger != nil && request.RequestKind != kindSeedChat {
+		*p.bookedLedger = ledgerCost
 	}
 	var updated postgres.InferenceGrant
 	if request.RequestKind == kindChat {
