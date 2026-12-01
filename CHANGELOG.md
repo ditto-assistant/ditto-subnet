@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.519.0 (2026-12-01)
+
+### Features
+
+- **bench**: Support bench v19 with glm-5.3-flash price-ZDR routing and priced-cost-v3
+  ([#3655](https://github.com/ditto-assistant/ditto-subnet/pull/3655),
+  [`42349a9`](https://github.com/ditto-assistant/ditto-subnet/commit/42349a92508ef8eabfedc5fa58064af4cf136ab7))
+
+
 ## v0.518.0 (2026-12-01)
 
 ### Features
