@@ -106,6 +106,7 @@ def _settings(**overrides: Any) -> dict[str, Any]:
         "frontier_audit_cases": 3,
         "frontier_audit_grace_hours": 24,
         "frontier_oracle_timeout_hours": 12,
+        "frontier_oracle_model": None,
         "frontier_escalation_agent_id": None,
         "frontier_escalation_solve_threshold": 1.0,
         "frontier_escalation_max_cases": 8,
@@ -1788,6 +1789,77 @@ class TestSourceReads:
         assert (rows[1].detail or {}).get("path") == "data/world1.json"
         assert (rows[2].detail or {}).get("pattern") == "v3h1-q"
 
+    async def test_whole_archive_downloads_for_any_status(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """The exact signed archive, chunked, digest- and tree-verified, audited.
+
+        A superseded (or rejected) version is still downloadable: an operator
+        judging a miner needs every version, not only the released ones.
+        """
+        _install(app, session_maker)
+        await _open_lane(client)
+        archive = _world_archive()
+        accepted = await _upload(client, archive)
+        sub_id = accepted["submission_id"]
+        async with session_maker() as session:
+            row = await session.get(GeneratorSubmission, UUID(sub_id))
+            assert row is not None
+            row.status = "superseded"
+            await session.commit()
+        url = f"/api/v1/admin/generator-competition/submissions/{sub_id}/source-archive"
+
+        whole = await client.get(url, headers=_SOURCE_READER)
+        assert whole.status_code == 200, whole.text
+        payload = whole.json()
+        assert base64.b64decode(payload["data_base64"]) == archive
+        assert payload["kind"] == "generator_source"
+        assert payload["status"] == "superseded"
+        assert payload["sha256"] == accepted["source_sha256"]
+        assert payload["tree_sha256"] == accepted["tree_sha256"]
+        assert payload["tree_sha256_verified"] is True
+        assert payload["digest_verified"] is True
+        assert payload["next_offset"] is None
+        assert payload["filename"] == f"ditto-generator-{sub_id}.tar.gz"
+
+        first = (
+            await client.get(url, params={"max_bytes": 100}, headers=_SOURCE_READER)
+        ).json()
+        assert first["chunk_bytes"] == 100
+        assert first["next_offset"] == 100
+        rest = (
+            await client.get(url, params={"offset": 100}, headers=_SOURCE_READER)
+        ).json()
+        assert (
+            base64.b64decode(first["data_base64"])
+            + base64.b64decode(rest["data_base64"])
+            == archive
+        )
+        assert rest["next_offset"] is None
+
+        assert (await client.get(url, headers=_ADMIN)).status_code == 422
+        assert (await client.get(url)).status_code == 401
+        past_end = await client.get(
+            url, params={"offset": len(archive)}, headers=_SOURCE_READER
+        )
+        assert past_end.status_code == 416
+
+        async with session_maker() as session:
+            rows = (
+                await session.scalars(
+                    select(ArtifactFetchAudit).order_by(ArtifactFetchAudit.seq)
+                )
+            ).all()
+        assert [row.endpoint for row in rows] == [
+            "admin.download_generator_source_archive"
+        ] * 3
+        assert [(row.detail or {}).get("offset") for row in rows] == [0, 0, 100]
+        assert {row.requester_id for row in rows} == {"backroom:test"}
+        assert {row.artifact_sha256 for row in rows} == {accepted["source_sha256"]}
+
     async def test_source_reads_are_guarded(
         self,
         app: FastAPI,
@@ -1834,6 +1906,10 @@ class TestSourceReads:
             await session.commit()
         refused = await client.get(f"{base}/source-files", headers=_SOURCE_READER)
         assert refused.status_code == 502
+        refused_archive = await client.get(
+            f"{base}/source-archive", headers=_SOURCE_READER
+        )
+        assert refused_archive.status_code == 502
         async with session_maker() as session:
             served = (await session.scalars(select(ArtifactFetchAudit))).all()
         assert served == []  # a refused read leaves no "served" row

@@ -155,6 +155,35 @@ DEFAULT_CHAT_TOKEN_BUDGET = 25_000_000
 # board accepts can never be a value the next restart rejects.
 MAX_CHAT_TOKEN_BUDGET = 200_000_000
 
+# The per-run cost ceiling (#3271), in ledger micro-USD: receipted units times
+# the list prices stamped on the grant, summed over every lane. ``None`` means
+# no ceiling. The hard bound is $1,000 per run -- two orders of magnitude above
+# a 200M-token chat run at today's list prices -- so a typo cannot disarm the
+# guard by accident while the operator still sizes the live value from the
+# ledger-cost distribution.
+MAX_RUN_COST_CEILING_MICROUSD = 1_000_000_000
+COST_CEILING_MODES = ("off", "shadow", "enforce")
+CostCeilingMode = Literal["off", "shadow", "enforce"]
+# Fields added after the whole-object board shipped. A pre-upgrade Backroom
+# may omit them; the write endpoint preserves their current values instead of
+# resetting them to the defaults.
+ADDITIVE_SETTINGS_FIELDS = frozenset(
+    (
+        "benchmark_runtime",
+        "decision_lane",
+        "seed_lane",
+        "scored_provider_routing",
+        "danilabs_percent",
+        "run_cost_ceiling_microusd",
+        "cost_ceiling_mode",
+        "case_cost_report_microusd",
+    )
+)
+# The additive fields the cost-ceiling rules read.
+ADDITIVE_COST_CEILING_FIELDS = frozenset(
+    ("run_cost_ceiling_microusd", "cost_ceiling_mode", "case_cost_report_microusd")
+)
+
 DEFAULT_BENCHMARK_CASE_CONCURRENCY = 4
 MAX_BENCHMARK_CASE_CONCURRENCY = 64
 DEFAULT_RELAY_DELAY_FINGERPRINT_MIN_MS = 25
@@ -167,6 +196,12 @@ MAX_RELAY_DELAY_FINGERPRINT_MS = 5_000
 DEFAULT_SANDBOX_MEMORY_LIMIT_MIB = 6_144
 MIN_SANDBOX_MEMORY_LIMIT_MIB = 512
 MAX_SANDBOX_MEMORY_LIMIT_MIB = 32_768
+# SN-500 step 2: the P95 harness-memory factor. Below the free allowance a run
+# keeps its full composite; above it the factor falls linearly to the floor at
+# the run's own cap. Shadow by default: recorded, never applied.
+DEFAULT_MEMORY_FACTOR_FREE_MIB = 512
+DEFAULT_MEMORY_FACTOR_FLOOR_BPS = 9_000
+MIN_MEMORY_FACTOR_FLOOR_BPS = 5_000
 
 
 class BenchmarkRuntimeSettings(BaseModel):
@@ -194,6 +229,18 @@ class BenchmarkRuntimeSettings(BaseModel):
         int,
         Field(ge=MIN_SANDBOX_MEMORY_LIMIT_MIB, le=MAX_SANDBOX_MEMORY_LIMIT_MIB),
     ] = DEFAULT_SANDBOX_MEMORY_LIMIT_MIB
+    # SN-500 step 2. ``shadow`` records details.memory_factor on every v16+
+    # score without touching the composite; ``enforce`` multiplies the factor
+    # into the composite gate; ``off`` records nothing. Flip only at a season
+    # boundary, and only once the fleet runs a release that reads it: a lease
+    # stamps the posture, so one quorum never mixes postures.
+    memory_factor_posture: Literal["off", "shadow", "enforce"] = "shadow"
+    memory_factor_free_mib: Annotated[
+        int, Field(ge=0, le=MAX_SANDBOX_MEMORY_LIMIT_MIB)
+    ] = DEFAULT_MEMORY_FACTOR_FREE_MIB
+    memory_factor_floor_bps: Annotated[
+        int, Field(ge=MIN_MEMORY_FACTOR_FLOOR_BPS, le=10_000)
+    ] = DEFAULT_MEMORY_FACTOR_FLOOR_BPS
 
     @model_validator(mode="after")
     def _delay_range_is_ordered(self) -> BenchmarkRuntimeSettings:
@@ -305,6 +352,115 @@ class DecisionLaneSettings(BaseModel):
         ):
             raise ValueError(
                 "decision requests-per-minute must satisfy per_ticket <= "
+                "per_validator <= global"
+            )
+        return self
+
+
+# Dedicated seeding-phase chat lane (SN-508). Gives harnesses a stronger pinned
+# model (z-ai/glm-5.3-flash) exclusively during POST /seed waves under its own
+# hard dollar cap ($0.50/run), token wall (20M), request wall (4,096), and
+# concurrency rails (16/ticket), while keeping live QA locked to gpt-oss-20b
+# with untouched priced-cost-v2 and run-budget-v1 limits.
+DEFAULT_SEED_MODEL = "z-ai/glm-5.3-flash"
+DEFAULT_SEED_PROMPT_MICROUSD_PER_MTOK = 52_500
+DEFAULT_SEED_COMPLETION_MICROUSD_PER_MTOK = 81_500
+MAX_SEED_PRICE_MICROUSD_PER_MTOK = 100_000_000
+DEFAULT_SEED_COST_CEILING_MICROUSD = 500_000
+MAX_SEED_COST_CEILING_MICROUSD = 10_000_000
+DEFAULT_SEED_REQUEST_BUDGET = 4_096
+MAX_SEED_REQUEST_BUDGET = 32_768
+DEFAULT_SEED_TOKEN_BUDGET = 20_000_000
+MAX_SEED_TOKEN_BUDGET = 200_000_000
+DEFAULT_SEED_PER_TICKET_CONCURRENCY = 16
+DEFAULT_SEED_PER_VALIDATOR_CONCURRENCY = 64
+DEFAULT_SEED_GLOBAL_CONCURRENCY = 256
+MAX_SEED_CONCURRENCY = 512
+DEFAULT_SEED_PER_TICKET_REQUESTS_PER_MINUTE = 960
+DEFAULT_SEED_PER_VALIDATOR_REQUESTS_PER_MINUTE = 3_840
+DEFAULT_SEED_GLOBAL_REQUESTS_PER_MINUTE = 15_360
+
+
+class SeedLaneSettings(BaseModel):
+    """Operator policy for the dedicated ``POST /seed`` inference lane (SN-508).
+
+    ``enabled``, ``model``, prices, cost ceiling, and token/request walls are
+    stamped onto each new ``bench_version >= 18`` grant at mint. Concurrency,
+    RPM, and the ``enabled`` kill-switch are live admission rails at the relay.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
+
+    enabled: bool = True
+    model: Annotated[str, Field(pattern=DECISION_MODEL_PATTERN)] | None = (
+        DEFAULT_SEED_MODEL
+    )
+    prompt_microusd_per_mtok: Annotated[
+        int, Field(ge=0, le=MAX_SEED_PRICE_MICROUSD_PER_MTOK)
+    ] = DEFAULT_SEED_PROMPT_MICROUSD_PER_MTOK
+    completion_microusd_per_mtok: Annotated[
+        int, Field(ge=0, le=MAX_SEED_PRICE_MICROUSD_PER_MTOK)
+    ] = DEFAULT_SEED_COMPLETION_MICROUSD_PER_MTOK
+    cost_ceiling_microusd: Annotated[
+        int, Field(ge=1, le=MAX_SEED_COST_CEILING_MICROUSD)
+    ] = DEFAULT_SEED_COST_CEILING_MICROUSD
+    request_budget: Annotated[int, Field(ge=1, le=MAX_SEED_REQUEST_BUDGET)] = (
+        DEFAULT_SEED_REQUEST_BUDGET
+    )
+    token_budget: Annotated[int, Field(ge=1, le=MAX_SEED_TOKEN_BUDGET)] = (
+        DEFAULT_SEED_TOKEN_BUDGET
+    )
+    per_ticket_concurrency: Annotated[int, Field(ge=1, le=MAX_SEED_CONCURRENCY)] = (
+        DEFAULT_SEED_PER_TICKET_CONCURRENCY
+    )
+    per_validator_concurrency: Annotated[int, Field(ge=1, le=MAX_SEED_CONCURRENCY)] = (
+        DEFAULT_SEED_PER_VALIDATOR_CONCURRENCY
+    )
+    global_concurrency: Annotated[int, Field(ge=1, le=MAX_SEED_CONCURRENCY)] = (
+        DEFAULT_SEED_GLOBAL_CONCURRENCY
+    )
+    per_ticket_requests_per_minute: Annotated[
+        int, Field(ge=1, le=MAX_REQUESTS_PER_MINUTE)
+    ] = DEFAULT_SEED_PER_TICKET_REQUESTS_PER_MINUTE
+    per_validator_requests_per_minute: Annotated[
+        int, Field(ge=1, le=MAX_REQUESTS_PER_MINUTE)
+    ] = DEFAULT_SEED_PER_VALIDATOR_REQUESTS_PER_MINUTE
+    global_requests_per_minute: Annotated[
+        int, Field(ge=1, le=MAX_REQUESTS_PER_MINUTE)
+    ] = DEFAULT_SEED_GLOBAL_REQUESTS_PER_MINUTE
+
+    @model_validator(mode="after")
+    def _coherent(self) -> SeedLaneSettings:
+        if self.enabled and self.model is None:
+            raise ValueError("an enabled seed lane must pin a model version")
+        if (
+            self.enabled
+            and self.prompt_microusd_per_mtok == 0
+            and self.completion_microusd_per_mtok == 0
+        ):
+            raise ValueError(
+                "an enabled seed lane must stamp a positive prompt or completion price"
+            )
+        if self.model is not None and self.model.endswith("latest"):
+            raise ValueError(
+                "pin an exact seed model version (e.g. z-ai/glm-5.3-flash), "
+                "never a floating -latest alias"
+            )
+        if not (
+            self.per_ticket_concurrency
+            <= self.per_validator_concurrency
+            <= self.global_concurrency
+        ):
+            raise ValueError(
+                "seed concurrency must satisfy per_ticket <= per_validator <= global"
+            )
+        if not (
+            self.per_ticket_requests_per_minute
+            <= self.per_validator_requests_per_minute
+            <= self.global_requests_per_minute
+        ):
+            raise ValueError(
+                "seed requests-per-minute must satisfy per_ticket <= "
                 "per_validator <= global"
             )
         return self
@@ -448,6 +604,36 @@ class InferenceConcurrencySettings(BaseModel):
 
     decision_lane: DecisionLaneSettings = Field(default_factory=DecisionLaneSettings)
     """The dark decision-model lane: pin, price, walls and rails. Off by default."""
+    seed_lane: SeedLaneSettings = Field(default_factory=SeedLaneSettings)
+    """Dedicated POST /seed chat lane: pin, price, $0.50 cap and rails (SN-508)."""
+    run_cost_ceiling_microusd: (
+        Annotated[int, Field(ge=1, le=MAX_RUN_COST_CEILING_MICROUSD)] | None
+    ) = None
+    """Ledger cost, in micro-USD, one scoring run's grant may settle (#3271).
+
+    Ledger cost is receipted units times the list prices stamped on the grant
+    at mint -- chat prompt/completion and embedding alike -- never the
+    provider bill, so routing and aggregator cost reports cannot move it.
+    ``None`` means no ceiling. Stamped onto the grant at mint like the chat
+    budgets, so a revision changes only the next lease.
+    """
+
+    cost_ceiling_mode: CostCeilingMode = "off"
+    """``off`` (default): no admission effect. ``shadow``: admit, but count
+    every admission ``enforce`` would decline on the grant and in metrics.
+    ``enforce``: the first admission after settled ledger cost reaches the
+    ceiling is declined with 4110 and the grant is exhausted on both lanes.
+
+    Rollout order: ship the 4110-aware scorer first (#3272), run ``shadow``
+    until the validator fleet runs it, then ``enforce``. An old broker treats
+    an unknown 4110 as platform fault and re-leases the run indefinitely.
+    """
+
+    case_cost_report_microusd: (
+        Annotated[int, Field(ge=1, le=MAX_RUN_COST_CEILING_MICROUSD)] | None
+    ) = None
+    """Report-only per-case ledger-cost threshold. Never an admission input:
+    case attribution is an advisory claim from the scorer."""
 
     scored_provider_routing: ScoredProviderRouting = "throughput"
     """OpenRouter provider preference for the aggregate scored chat route.
@@ -470,8 +656,27 @@ class InferenceConcurrencySettings(BaseModel):
     an unexpired free-trial deadline; ineligible requests use OpenRouter.
     """
 
+    def _cost_ceiling_holds(self) -> None:
+        if self.cost_ceiling_mode != "off" and self.run_cost_ceiling_microusd is None:
+            raise ValueError(
+                f"cost_ceiling_mode {self.cost_ceiling_mode!r} needs "
+                "run_cost_ceiling_microusd: a mode with no ceiling would read "
+                "as protected while bounding nothing"
+            )
+        if (
+            self.case_cost_report_microusd is not None
+            and self.run_cost_ceiling_microusd is not None
+            and self.case_cost_report_microusd > self.run_cost_ceiling_microusd
+        ):
+            raise ValueError(
+                "case_cost_report_microusd "
+                f"({self.case_cost_report_microusd}) may not exceed "
+                f"run_cost_ceiling_microusd ({self.run_cost_ceiling_microusd})"
+            )
+
     @model_validator(mode="after")
     def _hierarchy_holds(self) -> InferenceConcurrencySettings:
+        self._cost_ceiling_holds()
         if self.chat_per_ticket_concurrency > self.chat_per_validator_concurrency:
             raise ValueError(
                 "chat_per_ticket_concurrency "
@@ -546,6 +751,21 @@ class InferenceConcurrencySettings(BaseModel):
         return self
 
 
+class InferenceConcurrencySettingsWrite(InferenceConcurrencySettings):
+    """The settings body of a write, which may omit ``ADDITIVE_SETTINGS_FIELDS``.
+
+    The cost-ceiling rules read additive fields. When a write omits one, the
+    endpoint overlays its current value and re-validates the merged policy as
+    a plain :class:`InferenceConcurrencySettings`, so the rule is judged there
+    rather than against a default the caller never sent. Every other rule, and
+    every rule over fields the write did send, still runs here.
+    """
+
+    def _cost_ceiling_holds(self) -> None:
+        if ADDITIVE_COST_CEILING_FIELDS.issubset(self.model_fields_set):
+            super()._cost_ceiling_holds()
+
+
 class InferenceConcurrencySettingsRevision(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -577,7 +797,7 @@ class AdminInferenceConcurrencySettingsRequest(BaseModel):
 
     scope: str = "*"
     expected_revision: Annotated[int, Field(ge=0)]
-    settings: InferenceConcurrencySettings
+    settings: InferenceConcurrencySettingsWrite
     reason: Annotated[str, Field(min_length=8)]
     actor: Annotated[str, Field(min_length=1, max_length=120)] = "admin_api"
     confirmation: str
@@ -594,18 +814,14 @@ class AdminInferenceConcurrencySettingsRequest(BaseModel):
         changed one number. ``expected_revision`` cannot catch that -- they hold
         the current revision, they just under-specified the body.
         """
-        # ``benchmark_runtime``, ``decision_lane`` and ``scored_provider_routing``
+        # ``benchmark_runtime``, ``decision_lane``, the provider-routing fields
+        # and the cost-ceiling fields
         # were added after this whole-object board shipped. A pre-upgrade
         # Backroom may omit only those additive fields; the endpoint preserves
         # their current values instead of resetting them.
         missing = sorted(
             set(InferenceConcurrencySettings.model_fields)
-            - {
-                "benchmark_runtime",
-                "decision_lane",
-                "scored_provider_routing",
-                "danilabs_percent",
-            }
+            - ADDITIVE_SETTINGS_FIELDS
             - self.settings.model_fields_set
         )
         if missing:

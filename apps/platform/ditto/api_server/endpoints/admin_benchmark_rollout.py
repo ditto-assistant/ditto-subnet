@@ -63,6 +63,7 @@ from ditto.db.queries.benchmark_rollout import (
     create_rollout_snapshot,
     heartbeat_matches_inference_contract,
     historical_rescore_cohort,
+    latest_rollouts_by_desired_version,
     open_rollout,
     rollout_for_desired_version,
     rollout_state,
@@ -498,9 +499,16 @@ async def get_rollout_control(
     lane_settings_cache: dict[str, InferenceConcurrencySettings] = {}
     try:
         async with asyncio.timeout(_remaining(deadline)):
+            rollouts_by_version = await latest_rollouts_by_desired_version(
+                session, desired_versions=targets
+            )
             for version in targets:
                 candidates.append(
-                    await authority_selection_state(session, bench_version=version)
+                    await authority_selection_state(
+                        session,
+                        bench_version=version,
+                        rollout_by_version=rollouts_by_version,
+                    )
                 )
                 blockers: list[str] = []
                 inference_config = (

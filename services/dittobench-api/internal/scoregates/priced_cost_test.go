@@ -74,6 +74,12 @@ func buildPricedCostVectors() PricedCostVectors {
 		{"zero_inference", 16, "enforce", 350, true, pricedCostVectorUsage{}},
 		{"saturating_counts", 16, "enforce", 1, true, pricedCostVectorUsage{PromptTokens: MaxUsageCount, CompletionTokens: MaxUsageCount, EmbeddingTokens: MaxUsageCount, DecisionInputTokens: MaxUsageCount}},
 		{"v17_inherits", 17, "enforce", 350, true, pricedCostVectorUsage{PromptTokens: 14_000_000, CompletionTokens: 1_300_000}},
+		// v19 priced-cost-v3 (z-ai/glm-5.3-flash: $0.04/M prompt, $0.12/M completion, $0.20 reference, 0.20 floor).
+		{"v19_ultra_lean_full_credit", 19, "enforce", 350, true, pricedCostVectorUsage{PromptTokens: 1_600_000, CompletionTokens: 300_000, EmbeddingTokens: 350_000}},
+		{"v19_at_reference", 19, "enforce", 350, true, pricedCostVectorUsage{PromptTokens: 3_500_000, CompletionTokens: 500_000}},
+		{"v19_expensive_penalized", 19, "enforce", 350, true, pricedCostVectorUsage{PromptTokens: 6_000_000, CompletionTokens: 1_000_000, EmbeddingTokens: 350_000}},
+		{"v19_floor_and_budget", 19, "enforce", 350, true, pricedCostVectorUsage{PromptTokens: 10_000_000, CompletionTokens: 1_000_000}},
+		{"v19_with_decision_lane", 19, "enforce", 350, true, pricedCostVectorUsage{PromptTokens: 2_500_000, CompletionTokens: 400_000, EmbeddingTokens: 350_000, DecisionCalls: 350, DecisionInputTokens: 2_000_000, DecisionOutputTokens: 35_000}},
 	}
 	out := PricedCostVectors{ContractID: PricedCostContractID}
 	for _, v := range inputs {

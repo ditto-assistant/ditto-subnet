@@ -78,8 +78,21 @@ The accepted score and its exact run are the authority, so they may run
 before quorum (evaluating or ATH-held agents), may re-lease a row a continual
 retest left ``expired``, and a failed replacement restores the consumed ticket
 and closes instead of stranding the lifecycle."""
+EXPIRED_ROW_RELEASE_BASES = REPAIR_RETEST_BASES | {DUELING_ROTATION_RETEST_BASIS}
+"""Queued bases that may re-lease a shared ticket row another lane's lapsed
+lease left ``expired`` (SN-497). The continual retest lane leases the same
+``(agent, version, validator)`` row as the accepted score; when that lease
+lapses the row reads ``expired`` although the accepted score and its run are
+untouched. Closing a season rotation re-test there left that validator's row
+in an older season while the others moved on, splitting a valid quorum across
+non-adjacent seasons so no two-season window held it. A rotation re-test
+waits out the row's ``retry_after`` cooldown instead of closing."""
 MAX_AUTOMATIC_CONTRACT_RETEST_ATTEMPTS = 1
 _FINALIZED_STATUSES = (AgentStatus.SCORED, AgentStatus.LIVE)
+
+
+def _utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
 def _agent_retestable(agent: Agent | None, entry: ScoreAuditEntry) -> bool:
@@ -282,6 +295,100 @@ async def _requeue_failed_contract_retests(
         )
 
 
+async def _has_lapsed_replacement(
+    session: AsyncSession,
+    *,
+    validator_hotkey: str,
+    latest: dict[UUID, ScoreAuditEntry],
+) -> bool:
+    """Whether an active re-test's replacement row already reads ``expired``.
+
+    An unlocked status read, made only for ``score_retest_requested``
+    lifecycles (rare: an operator action). It lets every re-test lane on this
+    validator settle the lapse, not only the lane of the re-test's own basis.
+    """
+    for entry in latest.values():
+        if entry.event != EVENT_SCORE_RETEST_REQUESTED:
+            continue
+        status = await session.scalar(
+            select(ValidatorTicket.status).where(
+                ValidatorTicket.agent_id == entry.agent_id,
+                ValidatorTicket.bench_version
+                == int(entry.payload.get("bench_version", -1)),
+                ValidatorTicket.validator_hotkey == validator_hotkey,
+            )
+        )
+        if status == TicketStatus.EXPIRED:
+            return True
+    return False
+
+
+def _lapsed_replacement_reason(entry: ScoreAuditEntry, ticket: ValidatorTicket) -> str:
+    """Name how the replacement lease ended: its deadline, or a failure.
+
+    The overdue sweep leaves the deadline the replacement was promoted with;
+    ``fail_job`` moves it to the moment the validator reported the failure.
+    """
+    promoted = entry.payload.get("replacement_deadline")
+    try:
+        promoted_deadline = (
+            None if promoted is None else _utc(datetime.fromisoformat(str(promoted)))
+        )
+    except ValueError:
+        promoted_deadline = None
+    if promoted_deadline is not None and _utc(ticket.deadline) < promoted_deadline:
+        return "replacement run ended before completion"
+    return "replacement ticket expired before completion"
+
+
+async def _close_lapsed_replacements(
+    session: AsyncSession,
+    *,
+    validator_hotkey: str,
+    latest: dict[UUID, ScoreAuditEntry],
+    now: datetime,
+) -> None:
+    """Release ordinary re-tests whose replacement lease ended without a score.
+
+    The repair bases are requeued by :func:`_requeue_failed_contract_retests`.
+    Every other basis closes, exactly as the ``issued``-past-deadline branch of
+    :func:`activate_next_score_retest` closes it. That branch sees the row only
+    while it is still ``issued``. Every job request runs the fleet-wide
+    ``expire_overdue_tickets`` sweep first, and ``fail_job`` also writes
+    ``expired``, so the row usually reads ``expired`` before this validator's
+    lane looks at it. Without this transition the lifecycle stayed
+    ``score_retest_requested`` forever. That blocked confirmation and continual
+    leases for the (agent, validator) pair, and Backroom kept showing an active
+    re-test (#2965). The accepted score is untouched, so the row is restored to
+    its consumed ``scored`` shape, as the manual ``release-ticket`` does.
+    """
+    for entry in tuple(latest.values()):
+        if (
+            entry.event != EVENT_SCORE_RETEST_REQUESTED
+            or entry.payload.get("basis") in REPAIR_RETEST_BASES
+        ):
+            continue
+        ticket = await session.get(
+            ValidatorTicket,
+            (
+                entry.agent_id,
+                int(entry.payload.get("bench_version", -1)),
+                validator_hotkey,
+            ),
+            with_for_update=True,
+        )
+        if ticket is None or ticket.status != TicketStatus.EXPIRED:
+            continue
+        ticket.status = TicketStatus.SCORED
+        ticket.retry_after = None
+        await _close_unserviceable(
+            session,
+            entry=entry,
+            now=now,
+            reason=_lapsed_replacement_reason(entry, ticket),
+        )
+
+
 async def _rollout_member_positions(
     session: AsyncSession, *, bench_version: int
 ) -> dict[UUID, int]:
@@ -454,13 +561,20 @@ async def activate_next_score_retest(
     probe = await latest_retest_events_for_validator(
         session, validator_hotkey=validator_hotkey
     )
+    # A replacement whose row the overdue sweep or ``fail_job`` already
+    # expired is settled by whichever lane polls first. The ordinary lane runs
+    # only on an idle validator outside a rollout, so waiting for the
+    # re-test's own lane could strand the lifecycle indefinitely.
+    lapsed = await _has_lapsed_replacement(
+        session, validator_hotkey=validator_hotkey, latest=probe
+    )
     if required_basis is not None:
         probe = {
             agent_id: entry
             for agent_id, entry in probe.items()
             if entry.payload.get("basis") == required_basis
         }
-    if not probe:
+    if not probe and not lapsed:
         return None
 
     if not await try_lock_validator(session, validator_hotkey):
@@ -470,16 +584,13 @@ async def activate_next_score_retest(
     latest = await latest_retest_events_for_validator(
         session, validator_hotkey=validator_hotkey
     )
-    await _requeue_failed_contract_retests(
-        session,
-        validator_hotkey=validator_hotkey,
-        latest=latest,
-        now=now,
-    )
-    latest = await latest_retest_events_for_validator(
-        session, validator_hotkey=validator_hotkey
-    )
-
+    # Lock every issued ticket BEFORE either cleanup below appends to the audit
+    # chain. ``submit_score`` holds its own ticket row and then takes the
+    # transaction-scoped audit-chain lock, so taking the audit lock first and
+    # the issued rows after would wait on a scorer that is waiting on us, and
+    # Postgres would abort one side (a 500 that discards a finished run). The
+    # cleanups only move ``expired`` rows back to ``scored``, so they never
+    # change which rows are ``issued``: this set is still exact afterwards.
     issued_rows = list(
         (
             await session.scalars(
@@ -492,6 +603,22 @@ async def activate_next_score_retest(
             )
         ).all()
     )
+    await _requeue_failed_contract_retests(
+        session,
+        validator_hotkey=validator_hotkey,
+        latest=latest,
+        now=now,
+    )
+    await _close_lapsed_replacements(
+        session,
+        validator_hotkey=validator_hotkey,
+        latest=latest,
+        now=now,
+    )
+    latest = await latest_retest_events_for_validator(
+        session, validator_hotkey=validator_hotkey
+    )
+
     issued_retests = [
         ticket
         for ticket in issued_rows
@@ -633,7 +760,7 @@ async def activate_next_score_retest(
             continue
         elif ticket.status != TicketStatus.SCORED and not (
             ticket.status == TicketStatus.EXPIRED
-            and entry.payload.get("basis") in REPAIR_RETEST_BASES
+            and entry.payload.get("basis") in EXPIRED_ROW_RELEASE_BASES
         ):
             stale_reason = "accepted score ticket is no longer reusable"
         elif score is None or score.run_id != entry.payload.get("run_id"):
@@ -646,6 +773,17 @@ async def activate_next_score_retest(
             await _close_unserviceable(
                 session, entry=entry, now=now, reason=stale_reason
             )
+            continue
+        assert ticket is not None
+        if (
+            ticket.status == TicketStatus.EXPIRED
+            and entry.payload.get("basis") == DUELING_ROTATION_RETEST_BASIS
+            and ticket.retry_after is not None
+            and _utc(ticket.retry_after) > now
+        ):
+            # SN-497: another lane's lease on this shared row just lapsed.
+            # Keep the rotation re-test queued through that lease's cooldown;
+            # the season boundary closes it if the season ends first.
             continue
         if (
             entry.payload.get("basis") == DUELING_ROTATION_RETEST_BASIS
@@ -725,8 +863,13 @@ async def _rotation_retest_stale_reason(
     if season is None or str(season.id) != entry.payload.get("dueling_season_id"):
         return "the dueling season it was queued for is no longer open"
     if score.dueling_season_id == season.id:
-        return "the score is already from the open dueling season"
+        return ROTATION_ALREADY_CURRENT_REASON
     return None
+
+
+ROTATION_ALREADY_CURRENT_REASON = "the score is already from the open dueling season"
+"""The one automatic close of a rotation re-test that is not a missed
+re-score: the validator's accepted score is already from the open season."""
 
 
 CATCH_UP_SOURCE_BOARD = "board"
@@ -913,6 +1056,8 @@ __all__ = [
     "EVENT_SCORE_INVALIDATED",
     "REPLACEMENT_TICKET_TTL",
     "REPAIR_RETEST_BASES",
+    "EXPIRED_ROW_RELEASE_BASES",
+    "ROTATION_ALREADY_CURRENT_REASON",
     "MAX_AUTOMATIC_CONTRACT_RETEST_ATTEMPTS",
     "OUTAGE_VOID_RETEST_BASIS",
     "V9_CONTRACT_RETEST_BASIS",

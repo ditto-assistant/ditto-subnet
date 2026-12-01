@@ -128,6 +128,40 @@ a call whose relay response body cannot be read. A transport failure with no
 response is not charged. A practice run with no broker session
 meters nothing and names no `source`.
 
+### Bench 16+ P95 harness-memory factor (`details.memory_factor`, SN-500)
+
+From bench 16 every run also records its own time-weighted P95 harness memory
+(the cgroup `memory.current` histogram the sandbox sampler keeps; see
+`internal/sandbox/memory_watch.go`) and the factor it maps to
+(`internal/scoregates/memory_factor.go`, mirrored by
+`ditto_screening_protocol.memory_factor`):
+
+```
+P95 <= free             -> 10000 bps
+free < P95 < cap        -> 10000 - (10000 - floor) x (P95 - free) / (cap - free)
+P95 >= cap              -> floor
+```
+
+`cap` is the harness memory limit the run ran under. `free` and `floor` come
+from the lease's `benchmark_runtime` (`memory_factor_free_mib`, default 512;
+`memory_factor_floor_bps`, default 9000). A run that exceeds its cap is an
+OOM, which is a failed run with no score, so the floor is the lowest factor a
+scored run can carry. A run whose sampler read no `memory.current` (no
+sandbox, or an image the sampler could not exec into) reports
+`result: "no_telemetry"` and keeps 10000.
+
+**Posture.** `memory_factor_posture` on the lease decides it, never the
+scorer's environment, so every validator on one quorum applies the same rule.
+`shadow` (the default, and how any unknown value reads) records the block and
+applies 10000. `enforce` multiplies the factor into the composite gate beside
+priced cost, inside `details.dueling.datagen_gate`, so dethrone and title-duel
+recomputations carry it with no fold change. `off` records nothing.
+Generator-round leases always stamp `off`. Turning `enforce` on is an operator
+settings change. Make it at a season boundary, once the fleet runs a release
+that forwards the policy: a validator or scorer that predates it scores in
+shadow. Unlike priced cost, P95 cannot be recomputed from the report: it is
+the scorer's own measurement, and Platform re-derives only the factor from it.
+
 The report adds:
 
 ```jsonc
@@ -164,7 +198,8 @@ body (`{state, questions, assets?}`) there. The broker signs it with the run's
 grant (the same `X-Ditto-*` proof as chat) and forwards it to Platform's
 `/api/v1/inference/decisions`; the relay forces the operator-pinned decision
 model, meters it, and answers `{model, answers, usage}`. Relay status codes
-and `Retry-After` pass through. The broker allows 16 decision calls in flight
+and `Retry-After` pass through, except a `4110` cost-ceiling refusal, which is
+judged as on the other lanes (see **Run cost ceiling**). The broker allows 16 decision calls in flight
 per run; the relay's per-ticket rail is authoritative. Below v15, and on
 confirmation or ablation sessions, the route answers 404.
 
@@ -586,6 +621,27 @@ benchmark case under concurrent `/run`. Without any claim a serial run is still
 attributed exactly; a concurrent run records the candidate set. Harnesses built
 on `ditto-harness`'s `ChatModelConfig::OpenAiCompat` can set headers fixed at model construction; a client shared across cases
 cannot dynamically re-stamp them. Prefer the per-case `inference_base_url`.
+
+**Run cost ceiling.** The platform may stamp one dollar-denominated ceiling on
+a run's inference grant that spans every lane (chat, embeddings and, from v15,
+decisions), counted in
+ledger micro-USD: receipted units at the grant's stamped list prices, never
+the provider's own bill. While it is armed (mode `shadow` or `enforce`) every
+successful chat, embedding and decision response the broker returns carries
+`X-Ditto-Cost-Spent-Microusd` (settled ledger cost so far) and
+`X-Ditto-Cost-Ceiling-Microusd`, so a harness can pace itself. Both are
+informational and absent when no ceiling is armed. Under `enforce`, the first
+call admitted after the settled cost reaches the ceiling is refused, and the
+harness sees the same `502` a spent token budget produces; the call that crossed
+the ceiling still completes. The run then ends as
+`sandbox_failure / inference_allowance_exhausted` (non-retryable) with
+`diagnostics.wall = "cost"`. The scorer charges this to the agent only when its
+own record of the platform's settled ledger total confirms the ceiling was
+reached. A refusal that arrives while sibling calls are still in flight waits
+for their settled totals before it is judged, so a harness's concurrent calls
+cannot turn a genuine ceiling into a re-lease. A platform refusal
+(`4110 COST_CEILING_EXHAUSTED`) it still cannot confirm stays a no-fault
+infrastructure failure and the run is re-leased.
 
 **v13 attribution contract.** Under `bench_version >= 13` a chat completion
 made while several cases are in flight that names no case (neither the

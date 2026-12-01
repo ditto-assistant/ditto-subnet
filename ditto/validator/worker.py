@@ -57,6 +57,7 @@ from ditto.api_models.validator import (
 )
 from ditto.api_models.validator import (
     ConfirmationDatasetPin,
+    HarnessMemoryTelemetry,
     ValidatorHeartbeatRequest,
     ValidatorHeartbeatResponse,
     ValidatorRuntimeState,
@@ -101,10 +102,12 @@ from ditto.validator.errors import (
     PlatformInfrastructureError,
     PlatformRetryLaterError,
     SandboxOomError,
+    ScoreSubmissionUnresolvedError,
     ValidatorInfrastructureError,
     WeightSubmissionError,
     container_log_tail,
     failure_detail,
+    harness_memory_of,
 )
 from ditto.validator.lease_roster import (
     RosterUnknown,
@@ -365,6 +368,41 @@ def _ledger_provisional_incumbent(ledger: LedgerResponse) -> LedgerEntry | None:
     return provisional
 
 
+def _ledger_unpaid_fractions(ledger: LedgerResponse) -> dict[UUID, float]:
+    """The protocol-36 unpaid fraction of each named paid slot (#2911).
+
+    Platform serves the map only once every recently-live weight setter reports
+    v36, so the whole fleet burns the same fractions in the same epoch. It is
+    all-or-nothing: a key that is not a payable entry, or a value that is not a
+    finite float in ``(0, 1]``, makes the whole map unusable. Like a malformed
+    payout curve (:func:`_ledger_rank_shares`), every validator then ignores it
+    identically and folds exactly as protocol 35, paying every slot in full.
+    """
+    served = getattr(ledger, "unpaid_fractions", None)
+    if not served:
+        return {}
+    payable = {entry.agent_id for entry in ledger.entries}
+    fractions: dict[UUID, float] = {}
+    for agent_id, fraction in served.items():
+        if (
+            not isinstance(agent_id, UUID)
+            or agent_id not in payable
+            or isinstance(fraction, bool)
+            or not isinstance(fraction, (int, float))
+            or not math.isfinite(fraction)
+            or not 0.0 < fraction <= 1.0
+        ):
+            logger.warning(
+                "ledger unpaid_fractions is unusable (%s -> %r); folding every "
+                "slot paid in full",
+                agent_id,
+                fraction,
+            )
+            return {}
+        fractions[agent_id] = float(fraction)
+    return fractions
+
+
 def _receipt_provenance_ready(ledger: Any) -> bool:
     """True when the ledger can take the Pylon receipt path.
 
@@ -485,6 +523,28 @@ _ACTIVE_TELEMETRY_HARD_TIMEOUT_SECONDS = 30.0
 # older than two minutes, so a report prepared at the abort point has to land
 # well inside that window regardless.
 _FAIL_REPORT_TIMEOUT_SECONDS = 30.0
+# Bound on the best-effort work behind an accepted score: publishing the signed
+# transcript (up to the platform's 32 MiB cap). Once the score is accepted the
+# lease budget no longer bounds the slot (#2966), so this is what stops a hung
+# upload from holding it. The score already stands; a lost upload only costs
+# the public artifact.
+_POST_SCORE_TIMEOUT_SECONDS = 300.0
+# Bound on everything the slot still does for a lease once its score is
+# accepted: the transcript upload above, stopping the run's heartbeat, the
+# final ``polling`` heartbeat and closing the inference session. Acceptance
+# moves the lease bound here instead of lifting it, so no await after an
+# accepted score can hold the slot -- and, through the sweep's
+# ``asyncio.gather``, every sibling -- indefinitely. If it fires, the accepted
+# score is still returned: nothing is handed back for a scored ticket.
+_POST_SCORE_LEASE_SECONDS = _POST_SCORE_TIMEOUT_SECONDS + 60.0
+# Hard bound on an in-flight score submission, past the ticket deadline. The
+# lease budget ends a reporting margin before the deadline, too early for a
+# request Platform may already have committed (#2966), and the per-request HTTP
+# timeout never fires for a peer that answers slowly but never finishes.
+# ``submit_score`` starts its last replay at least _SCORE_SUBMIT_DEADLINE_MARGIN
+# before the deadline, so this grace only absorbs host/Platform clock skew and
+# a slow final answer.
+_SCORE_SUBMIT_GRACE_SECONDS = 120.0
 # Keep a successfully reported generic failure visible through at least one
 # progress reporting interval. A new ticket supersedes it immediately.
 _FAILED_PROGRESS_MIN_VISIBLE_SECONDS = 60.0
@@ -832,6 +892,20 @@ def _attach_transform_audit(
     return representative.model_copy(update={"details": details})
 
 
+def worst_seed_memory(
+    measured: Sequence[HarnessMemoryTelemetry],
+) -> HarnessMemoryTelemetry | None:
+    """The heaviest seed's harness memory: highest P95, then highest peak.
+
+    SN-500: a multi-seed submission reports its worst seed, not the median
+    run, so a seed that needed the most memory is the one operators and miners
+    see. ``None`` when no seed was measured.
+    """
+    if not measured:
+        return None
+    return max(measured, key=lambda memory: (memory.p95_bytes, memory.peak_bytes))
+
+
 def _pooled_confirmation_stderr(
     composites: Sequence[float], single_run_stderr: float | None
 ) -> float | None:
@@ -901,6 +975,32 @@ class _SlotState:
     # Only ever *requests* a stop: the scoring path owns the unwind, so the
     # scorer-side container kill and the slot reset keep their single home.
     revoked: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set when the running lease's finished score goes to ``submit_score``.
+    # From then Platform's own answer decides the lease, not the roster: a
+    # submission that committed before its response (or retry) arrived has
+    # already left the roster, and cancelling it would lose an accepted score
+    # (#2966). A lease Platform really took back is refused with a 409. When
+    # the roster already dropped the lease (``revoked`` is set),
+    # ``_submit_report`` relabels that refusal as the revocation it was;
+    # without that roster evidence the refusal keeps its ordinary
+    # ``scoring_error`` hand-back.
+    submitting_score: bool = False
+    # Set once Platform accepts that score. The ticket is ``SCORED`` and leaves
+    # the roster at once, while the slot is still publishing the transcript
+    # behind it: the lease is spent, not revoked, and neither a roster answer
+    # nor the lease deadline may unwind it.
+    score_accepted: bool = False
+    # The lease-budget timeout bounding the running lease, so submission can
+    # move it and acceptance can lift it for the post-score work.
+    lease_timeout: asyncio.Timeout | None = None
+    # Set when that timeout cut the score submission itself, whose outcome is
+    # then unknown (ScoreSubmissionUnresolvedError).
+    submission_unresolved: bool = False
+    # The score Platform accepted for the running canonical lease. Unlike
+    # ``score_accepted`` it outlives the revocation watchdog, so a lease bound
+    # that cuts the post-score cleanup still returns the accepted score instead
+    # of handing the scored ticket back.
+    accepted_report: ScoreReport | None = None
 
 
 _CURRENT_SLOT: contextvars.ContextVar[str] = contextvars.ContextVar(
@@ -1797,6 +1897,19 @@ class ValidatorWorker:
                             slot_scored.append(
                                 scored_agent_stat(job.miner_hotkey, report, details)
                             )
+                        except ScoreSubmissionUnresolvedError as error:
+                            # A LeaseRevokedError, so silent on the wire for the
+                            # same reasons; logged on its own because nothing
+                            # revoked the lease.
+                            logger.warning(
+                                "score submission for agent %s on %s did not "
+                                "resolve; leaving the ticket to Platform: %s",
+                                job.agent_id,
+                                slot_id,
+                                error,
+                            )
+                            self._clear_active_ticket()
+                            slot_failed += 1
                         except LeaseRevokedError as error:
                             # Nothing is reported back, and that is the point.
                             # The platform revoked this lease itself, so there
@@ -1843,6 +1956,7 @@ class ValidatorWorker:
                                 "scoring_error",
                                 failure_detail(error),
                                 container_log_tail(error),
+                                harness_memory_of(error),
                             )
                             slot_failed += 1
                         except SandboxOomError as error:
@@ -1858,6 +1972,7 @@ class ValidatorWorker:
                                 "sandbox_oom",
                                 failure_detail(error),
                                 container_log_tail(error),
+                                harness_memory_of(error),
                             )
                             slot_failed += 1
                         except (
@@ -1876,6 +1991,7 @@ class ValidatorWorker:
                                 "infrastructure",
                                 failure_detail(error),
                                 container_log_tail(error),
+                                harness_memory_of(error),
                             )
                             self._healthy_slots.discard(slot_id)
                             if any(
@@ -1903,6 +2019,7 @@ class ValidatorWorker:
                                 "scoring_error",
                                 failure_detail(error),
                                 container_log_tail(error),
+                                harness_memory_of(error),
                             )
                             slot_failed += 1
                         finally:
@@ -2496,6 +2613,23 @@ class ValidatorWorker:
                 continue
             if slot.revoked.is_set():
                 continue
+            if slot.score_accepted:
+                # Platform dropped the lease because it accepted this slot's
+                # score, not because it took the lease back: the transcript
+                # upload behind the accepted score is still running (#2966).
+                continue
+            if slot.submitting_score:
+                # Recorded, not acted on: the in-flight submission's answer
+                # decides, and a refusal is then reported as this revocation.
+                logger.info(
+                    "platform stopped listing the lease for agent %s on %s "
+                    "while its score was being submitted; the submission's "
+                    "answer decides",
+                    agent_id,
+                    slot_id,
+                )
+                slot.revoked.set()
+                continue
             logger.warning(
                 "platform no longer holds the lease for agent %s on %s; "
                 "cancelling the run rather than spending the rest of the lease "
@@ -2850,6 +2984,8 @@ class ValidatorWorker:
         self._retain_failed_progress_until = 0.0
         self._active_agent_id = agent_id
         self._active_ticket_deadline = ticket_deadline
+        self._slot_state().submitting_score = False
+        self._slot_state().score_accepted = False
         self._slot_state().bench_version = bench_version
         self._active_run_token = None
         self._benchmark_progress = None
@@ -2858,6 +2994,9 @@ class ValidatorWorker:
         await self._publish_benchmark_progress("preparing")
 
     def _clear_active_ticket(self) -> None:
+        # ``submitting_score``/``score_accepted`` are left for the lease's
+        # revocation watchdog, which resets them once it is gone; the next
+        # ``_begin_active_ticket`` resets them too.
         self._active_agent_id = None
         self._active_ticket_deadline = None
         self._active_run_token = None
@@ -3011,6 +3150,8 @@ class ValidatorWorker:
         # slot it occupies burns; it passes the same confirmation and
         # registration filters as any payable entry.
         provisional = _ledger_provisional_incumbent(ledger)
+        # Protocol 36: part of an unattested paid slot burns the same way.
+        unpaid_fractions = _ledger_unpaid_fractions(ledger)
         weight_entries = _ledger_weight_entries(ledger)
         dueling_dropped = dueling_fold_dropped(weight_entries)
         if dueling_dropped:
@@ -3142,6 +3283,7 @@ class ValidatorWorker:
                 unpaid_agent_id=(
                     provisional.agent_id if provisional is not None else None
                 ),
+                unpaid_fractions=unpaid_fractions,
             ),
             router_entries=tuple(
                 e
@@ -3199,11 +3341,15 @@ class ValidatorWorker:
             blend_track_weights(eligible_vectors, paying_shares_bps)
         )
         if paid_fraction < 1.0:
+            # The map names every unattested ledger entry past grace, paid or
+            # not; only those among the fold's recipients burn anything.
             logger.info(
-                "provisional incumbent %s holds the crown unpaid; %.2f%% of the "
-                "miner vector burns instead of being reassigned",
-                provisional.agent_id if provisional is not None else None,
+                "%.2f%% of the miner vector burns instead of being reassigned "
+                "(provisional incumbent: %s; unattested ledger entries on the "
+                "unpaid-fraction map: %d)",
                 (1.0 - paid_fraction) * 100.0,
+                provisional.agent_id if provisional is not None else "none",
+                len(unpaid_fractions),
             )
         self._log_shadow_tracks(registry, track_vectors, router_ledger)
         # The burn is operator policy served on the ledger, not a compiled-in
@@ -4051,12 +4197,27 @@ class ValidatorWorker:
                     job, "scoring_error", "confirmation_run_produced_no_report"
                 )
                 return True
-            await self._platform.submit_top5_confirmation_score(
-                job.agent_id,
-                report=report,
-                ticket_deadline=job.deadline,
+            await self._submit_within_deadline_grace(
+                lambda: self._platform.submit_top5_confirmation_score(
+                    job.agent_id,
+                    report=report,
+                    ticket_deadline=job.deadline,
+                ),
+                agent_id=job.agent_id,
+                deadline=job.deadline,
+                slot=slot,
             )
             self._resolve_ticket_deadline(job.agent_id, job.deadline)
+        except ScoreSubmissionUnresolvedError as exc:
+            # Silent on the wire, like the revocation below, but logged as what
+            # it is: nothing revoked the lease (see the canonical lane).
+            logger.warning(
+                "top-five confirmation submission for agent %s on %s did not "
+                "resolve; leaving the ticket to Platform: %s",
+                job.agent_id if job is not None else None,
+                job.slot_id if job is not None else _slot_id,
+                exc,
+            )
         except LeaseRevokedError as exc:
             # Same wire rule as the canonical lane: the platform took this lease
             # back itself, so nothing is handed back. ``scoring_error`` would
@@ -4255,8 +4416,13 @@ class ValidatorWorker:
                 # else (an older scorer running the whole dataset) is refused
                 # here rather than posted as an attestation.
                 raise DittobenchError("oracle run results do not match the job")
-            accepted = await self._platform.submit_generator_round_score(
-                job, run_id=run_id, results=results
+            accepted = await self._submit_within_deadline_grace(
+                lambda: self._platform.submit_generator_round_score(
+                    job, run_id=run_id, results=results
+                ),
+                agent_id=job.agent_id,
+                deadline=job.deadline,
+                slot=slot,
             )
             logger.info(
                 "generator round %s agent %s submitted (%d cases, accepted=%s)",
@@ -4264,6 +4430,13 @@ class ValidatorWorker:
                 job.agent_id,
                 len(results),
                 accepted.accepted,
+            )
+        except ScoreSubmissionUnresolvedError as exc:
+            logger.warning(
+                "generator round submission for agent %s did not resolve; "
+                "leaving it to Platform: %s",
+                job.agent_id,
+                exc,
             )
         except LeaseRevokedError as exc:
             logger.warning(
@@ -4956,6 +5129,7 @@ class ValidatorWorker:
         reason: FailJobReason,
         detail: str | None = None,
         log_tail: str | None = None,
+        harness_memory: HarnessMemoryTelemetry | None = None,
     ) -> None:
         """Best-effort hand-back of a failed ticket for immediate reissue.
 
@@ -5001,9 +5175,14 @@ class ValidatorWorker:
         if log_tail is not None:
             self._sweep_failures_with_log_tail += 1
         try:
+            # SN-500 telemetry rides only when measured, so a hand-back without
+            # it is unchanged on the wire and for every existing caller.
+            telemetry = (
+                {"harness_memory": harness_memory} if harness_memory is not None else {}
+            )
             await asyncio.wait_for(
                 self._platform.report_ticket_failed(
-                    job, reason, detail, container_log_tail=log_tail
+                    job, reason, detail, container_log_tail=log_tail, **telemetry
                 ),
                 timeout=_FAIL_REPORT_TIMEOUT_SECONDS,
             )
@@ -5097,6 +5276,12 @@ class ValidatorWorker:
                 embedding_request_budget=exchange.embedding_request_budget,
                 embedding_token_budget=exchange.embedding_token_budget,
                 max_output_tokens=exchange.max_output_tokens,
+                cost_ceiling_microusd=exchange.cost_ceiling_microusd,
+                cost_ceiling_mode=exchange.cost_ceiling_mode,
+                seed_model=exchange.seed_model,
+                seed_cost_ceiling_microusd=exchange.seed_cost_ceiling_microusd,
+                seed_request_budget=exchange.seed_request_budget,
+                seed_token_budget=exchange.seed_token_budget,
             )
         except BaseException:
             await self._dittobench.cancel_inference_session(broker.session_id)
@@ -5131,9 +5316,29 @@ class ValidatorWorker:
         # one this slot picks up. If the new lease is also gone the very next
         # heartbeat says so again.
         slot.revoked.clear()
-        return await self._run_within_lease(
-            lambda: self._score_job(job), job=job, slot=slot
-        )
+        slot.accepted_report = None
+        try:
+            return await self._run_within_lease(
+                lambda: self._score_job(job), job=job, slot=slot
+            )
+        except LeaseDeadlineError:
+            accepted = slot.accepted_report
+            if accepted is None:
+                raise
+            # The bound fired in the cleanup behind an accepted score (see
+            # ``_POST_SCORE_LEASE_SECONDS``). The ticket is scored, so this is
+            # the score's outcome, not a lease deadline to hand back.
+            logger.warning(
+                "cleanup after the accepted score for agent %s on %s did not "
+                "finish within %.0fs; the score stands",
+                job.agent_id,
+                job.slot_id,
+                _POST_SCORE_LEASE_SECONDS,
+            )
+            self._clear_active_ticket()
+            return accepted
+        finally:
+            slot.accepted_report = None
 
     async def _run_within_lease[T](
         self,
@@ -5158,10 +5363,22 @@ class ValidatorWorker:
                 f"ticket for agent {job.agent_id} has less than the reporting "
                 f"margin left before {job.deadline.isoformat()}; not starting"
             )
+        slot.submission_unresolved = False
         try:
-            async with asyncio.timeout(budget):
-                return await self._run_until_revoked(operation, job=job, slot=slot)
+            async with asyncio.timeout(budget) as lease_timeout:
+                slot.lease_timeout = lease_timeout
+                try:
+                    return await self._run_until_revoked(operation, job=job, slot=slot)
+                finally:
+                    slot.lease_timeout = None
         except TimeoutError as error:
+            if slot.submission_unresolved:
+                slot.submission_unresolved = False
+                raise ScoreSubmissionUnresolvedError(
+                    f"score submission for agent {job.agent_id} did not resolve "
+                    f"within {_SCORE_SUBMIT_GRACE_SECONDS:.0f}s past its ticket "
+                    f"deadline {job.deadline.isoformat()}; Platform settles it"
+                ) from error
             raise LeaseDeadlineError(
                 f"scoring agent {job.agent_id} did not resolve within the "
                 f"{budget:.0f}s its lease could fund before "
@@ -5197,22 +5414,45 @@ class ValidatorWorker:
         revocation racing in at the very end must not turn it into silence.
         """
         running = asyncio.current_task()
+        # ``cancelling()`` just before the watchdog's own cancel, or ``None``
+        # while the watchdog has not cancelled.
+        cancels_before_watchdog: int | None = None
 
         async def watch_for_revocation() -> None:
+            nonlocal cancels_before_watchdog
             await slot.revoked.wait()
-            if running is not None:
+            # Never cancel a submission or what follows it: Platform may already
+            # have accepted it (#2966), and its answer resolves the lease. The
+            # flags stay set until this watchdog is gone (see ``finally``), so a
+            # watchdog woken late, after the run cleared its ticket, still sees
+            # them.
+            if (
+                running is not None
+                and not slot.submitting_score
+                and not slot.score_accepted
+            ):
+                cancels_before_watchdog = running.cancelling()
                 running.cancel()
 
         watchdog = asyncio.create_task(watch_for_revocation())
         try:
             return await operation()
         except asyncio.CancelledError:
-            if not slot.revoked.is_set() or lease_budget_seconds(job.deadline) <= 0:
+            # Only the watchdog's own cancel is a revocation. ``slot.revoked``
+            # alone is not proof: a revocation seen mid-submission is recorded
+            # without cancelling, so a later cancel from an enclosing scope
+            # (shutdown, an outer ``wait_for``) must keep propagating.
+            if (
+                cancels_before_watchdog is None
+                or running is None
+                or lease_budget_seconds(job.deadline) <= 0
+            ):
                 raise
             # Balance the watchdog's cancel so an enclosing ``asyncio.timeout``
-            # does not later read this as its own expiry.
-            if running is not None:
-                running.uncancel()
+            # does not later read this as its own expiry. A cancel requested
+            # since the watchdog's came from someone else, and wins.
+            if running.uncancel() > cancels_before_watchdog:
+                raise
             raise LeaseRevokedError(
                 f"platform no longer holds the lease for agent {job.agent_id} "
                 f"on {job.slot_id}; stopping the run"
@@ -5224,6 +5464,9 @@ class ValidatorWorker:
             # awaiting it would risk swallowing this task's *own* cancellation
             # and losing the lease-deadline abort it was meant to preserve.
             watchdog.cancel()
+            # Only now can no watchdog act on this lease's submission state.
+            slot.submitting_score = False
+            slot.score_accepted = False
 
     async def _score_job(self, job: JobResponse) -> ScoreReport:
         """Score one issued ticket against its platform-pinned dataset.
@@ -5476,6 +5719,12 @@ class ValidatorWorker:
         )
         return report
 
+    def _take_harness_memory(self, run_id: str) -> HarnessMemoryTelemetry | None:
+        """Consume the scorer's memory for ``run_id``, when the client keeps it."""
+        take = getattr(self._dittobench, "take_harness_memory", None)
+        memory = take(run_id) if callable(take) else None
+        return memory if isinstance(memory, HarnessMemoryTelemetry) else None
+
     async def _submit_report(
         self,
         agent_id: UUID,
@@ -5483,12 +5732,16 @@ class ValidatorWorker:
         report: ScoreReport,
         *,
         ticket_deadline: datetime | None = None,
+        harness_memory: HarnessMemoryTelemetry | None = None,
     ) -> ScoreReport:
         """Sign and submit an already-scored :class:`ScoreReport`. The signature
         binds ``(validator_hotkey, agent_id, ticket_deadline, run_id, composite,
         seed)`` of this exact run. The ticket deadline is the lease identity, so
         a late result cannot be replayed after reissue. Advisory
-        ``confirmation_composites`` rides unsigned (like ``composite_stderr``)."""
+        ``confirmation_composites`` rides unsigned (like ``composite_stderr``).
+
+        ``harness_memory`` overrides the run's own measurement: a multi-seed
+        caller passes its worst seed's memory (SN-500)."""
         if (
             ticket_deadline is not None
             and ticket_deadline.tzinfo is not None
@@ -5521,14 +5774,61 @@ class ValidatorWorker:
             transcript_sha256=transcript_sha256,
             base_evidence_sha256=base_evidence_sha256,
         )
-        await self._platform.submit_score(
-            agent_id,
-            signature=signature,
-            report=report,
-            ticket_deadline=ticket_deadline,
-        )
+        own_memory = self._take_harness_memory(report.run_id)
+        if harness_memory is None:
+            harness_memory = own_memory
+        lease_slot = self._running_lease_slot(agent_id, ticket_deadline)
+        if lease_slot is not None and ticket_deadline is not None:
+            lease_slot.submitting_score = True
+            self._bound_submission_past_deadline(lease_slot, ticket_deadline)
+        try:
+            await self._platform.submit_score(
+                agent_id,
+                signature=signature,
+                report=report,
+                ticket_deadline=ticket_deadline,
+                # SN-500 telemetry, unsigned and only when the scorer measured it.
+                **(
+                    {"harness_memory": harness_memory}
+                    if isinstance(harness_memory, HarnessMemoryTelemetry)
+                    else {}
+                ),
+            )
+        except asyncio.CancelledError:
+            # The submission's own bound fired mid-request: Platform may have
+            # committed the score, so this must not read as a lease deadline.
+            if (
+                lease_slot is not None
+                and lease_slot.lease_timeout is not None
+                and lease_slot.lease_timeout.expired()
+            ):
+                lease_slot.submission_unresolved = True
+            raise
+        except PlatformError as error:
+            if (
+                lease_slot is not None
+                and lease_slot.revoked.is_set()
+                and not isinstance(error, PlatformInfrastructureError)
+            ):
+                # The roster dropped this lease mid-submission and Platform then
+                # refused the score (a definitive 4xx): a revocation, which
+                # hands nothing back, as if the watchdog had cancelled the run
+                # before it submitted. A 5xx/transport failure that outlasted
+                # ``submit_score``'s retries, or an answer that did not parse,
+                # says nothing about why the roster dropped the lease -- an
+                # accepted score drops it too -- so it keeps its ordinary
+                # handling. That hand-back is safe either way: ``fail_job``
+                # finds no open ticket for a withdrawn or scored lease and
+                # charges nothing.
+                raise LeaseRevokedError(
+                    f"platform no longer holds the lease for agent {agent_id} "
+                    f"on {lease_slot.slot_id}; score refused: {error}"
+                ) from error
+            raise
         if ticket_deadline is not None:
             self._resolve_ticket_deadline(agent_id, ticket_deadline)
+        if lease_slot is not None:
+            self._mark_score_accepted(lease_slot, report)
         logger.info(
             "scored agent %s (miner=%s composite=%.3f seed=%d)",
             agent_id,
@@ -5536,7 +5836,35 @@ class ValidatorWorker:
             report.composite,
             report.seed,
         )
-        await self._publish_transcript(agent_id, report, transcript_sha256)
+        upload_bound = asyncio.timeout(_POST_SCORE_TIMEOUT_SECONDS)
+        try:
+            async with upload_bound:
+                await self._publish_transcript(agent_id, report, transcript_sha256)
+        except TimeoutError:
+            if not upload_bound.expired():
+                # Raised inside the upload, not this bound: an ordinary failure.
+                logger.warning(
+                    "transcript publication failed for agent %s (run=%s)",
+                    agent_id,
+                    report.run_id,
+                    exc_info=True,
+                )
+            else:
+                logger.warning(
+                    "transcript publication for agent %s (run=%s) did not "
+                    "finish within %.0fs; the accepted score stands without it",
+                    agent_id,
+                    report.run_id,
+                    _POST_SCORE_TIMEOUT_SECONDS,
+                )
+        except Exception:
+            # Nothing after acceptance may reach a lane's hand-back handler.
+            logger.warning(
+                "transcript publication failed for agent %s (run=%s)",
+                agent_id,
+                report.run_id,
+                exc_info=True,
+            )
         if self._after_score is not None and report.bench_version is not None:
             try:
                 self._after_score(agent_id, report.bench_version)
@@ -5547,6 +5875,131 @@ class ValidatorWorker:
                     exc_info=True,
                 )
         return report
+
+    def _running_lease_slot(
+        self, agent_id: UUID, ticket_deadline: datetime | None
+    ) -> _SlotState | None:
+        """The current slot, when it is running exactly this lease.
+
+        An unleased re-score shares the slot context but must never mark
+        whatever lease the slot happens to hold.
+        """
+        slot = self._slot_state()
+        if (
+            ticket_deadline is None
+            or slot.active_agent_id != agent_id
+            or slot.ticket_deadline != ticket_deadline
+        ):
+            return None
+        return slot
+
+    @staticmethod
+    def _bound_submission_past_deadline(
+        slot: _SlotState, ticket_deadline: datetime
+    ) -> None:
+        """Bound the submission by its ticket deadline plus a grace.
+
+        The lease budget ends a reporting margin before the deadline, and even
+        a cut at the deadline itself would cancel a score Platform committed
+        just before it, or under host/Platform clock skew, and hand back
+        ``scoring_error`` for a scored ticket (#2966). The per-request HTTP
+        timeout does not bound a peer that answers slowly but never finishes,
+        so the slot keeps a hard bound ``_SCORE_SUBMIT_GRACE_SECONDS`` past the
+        deadline. If that fires mid-request the outcome is unknown and nothing
+        is handed back (:class:`ScoreSubmissionUnresolvedError`). Acceptance
+        moves the bound to the post-score cleanup (:meth:`_mark_score_accepted`).
+        """
+        lease_timeout = slot.lease_timeout
+        if lease_timeout is None or lease_timeout.expired():
+            return
+        current = lease_timeout.when()
+        if current is None:
+            return
+        deadline = (
+            ticket_deadline
+            if ticket_deadline.tzinfo is not None
+            else ticket_deadline.replace(tzinfo=UTC)
+        )
+        remaining = (deadline - datetime.now(UTC)).total_seconds()
+        at = asyncio.get_running_loop().time() + remaining + _SCORE_SUBMIT_GRACE_SECONDS
+        if at > current:
+            lease_timeout.reschedule(at)
+
+    @staticmethod
+    async def _submit_within_deadline_grace[T](
+        submit: Callable[[], Awaitable[T]],
+        *,
+        agent_id: UUID,
+        deadline: datetime,
+        slot: _SlotState | None = None,
+    ) -> T:
+        """Bound a submission made after its lease work, like the canonical one.
+
+        The top-five confirmation and generator-round lanes submit after
+        ``_run_within_lease`` returns, so neither the lease timeout nor the
+        per-request HTTP timeout bounds a peer that answers slowly but never
+        finishes. The bound matches :meth:`_bound_submission_past_deadline`: the
+        ticket deadline plus ``_SCORE_SUBMIT_GRACE_SECONDS``. Cut there, the
+        outcome is unknown, so it raises
+        :class:`ScoreSubmissionUnresolvedError` and nothing is handed back.
+
+        A bound already spent before the request leaves is not an unresolved
+        submission: nothing was sent, so it is refused as the expired ticket it
+        is, exactly like the canonical lane's pre-submission check.
+
+        ``slot`` is marked as submitting while the request is in flight, so a
+        roster drop then (Platform committed the score) is recorded rather than
+        logged as a run being cancelled: these lanes have no run left to cancel.
+        """
+        aware = (
+            deadline if deadline.tzinfo is not None else deadline.replace(tzinfo=UTC)
+        )
+        budget = (
+            aware - datetime.now(UTC)
+        ).total_seconds() + _SCORE_SUBMIT_GRACE_SECONDS
+        if budget <= 0:
+            raise PlatformError(
+                f"ticket for agent {agent_id} expired before score submission "
+                f"({aware.isoformat()}); leaving it to reopen"
+            )
+        bound = asyncio.timeout(budget)
+        if slot is not None:
+            slot.submitting_score = True
+        try:
+            async with bound:
+                return await submit()
+        except TimeoutError as error:
+            # Only this bound's own expiry is an unresolved submission.
+            if not bound.expired():
+                raise
+            raise ScoreSubmissionUnresolvedError(
+                f"score submission for agent {agent_id} did not resolve within "
+                f"{_SCORE_SUBMIT_GRACE_SECONDS:.0f}s past its ticket deadline "
+                f"{aware.isoformat()}; Platform settles it"
+            ) from error
+        finally:
+            if slot is not None:
+                slot.submitting_score = False
+
+    @staticmethod
+    def _mark_score_accepted(slot: _SlotState, report: ScoreReport) -> None:
+        """Mark the slot's running lease as spent by its own accepted score.
+
+        Platform has made the ticket ``SCORED`` and stops listing it in the
+        roster at once, so from here a heartbeat would read as a revocation and
+        the lease budget would turn a slow transcript upload into a
+        ``scoring_error`` hand-back for a ticket that is already scored (#2966).
+        The lease bound moves to ``_POST_SCORE_LEASE_SECONDS`` from now rather
+        than lifting, so the cleanup behind the score stays bounded; if it
+        fires, ``_score_job_within_lease`` returns ``report`` regardless.
+        """
+        slot.score_accepted = True
+        slot.accepted_report = report
+        lease_timeout = slot.lease_timeout
+        if lease_timeout is not None and not lease_timeout.expired():
+            lease_timeout.reschedule(
+                asyncio.get_running_loop().time() + _POST_SCORE_LEASE_SECONDS
+            )
 
     async def _publish_transcript(
         self, agent_id: UUID, report: ScoreReport, transcript_sha256: str | None
@@ -5660,6 +6113,10 @@ class ValidatorWorker:
                 report,
                 ticket_deadline=ticket_deadline,
             )
+        except LeaseRevokedError:
+            # A refused submission on a lease the roster already dropped: the
+            # same silence as a watchdog revocation, with no failure progress.
+            raise
         except Exception:
             previous = self._benchmark_progress
             completed = previous.completed if previous is not None else None
@@ -5720,23 +6177,32 @@ class ValidatorWorker:
             )
             return None
         reports: list[ScoreReport] = []
+        # SN-500: every seed's measured memory, including a seed that failed,
+        # so the submission carries the worst seed rather than the median run.
+        seed_memory: list[HarnessMemoryTelemetry] = []
         for s in seeds:
             try:
-                reports.append(
-                    await self._evaluate(
-                        agent_id,
-                        expected_sha256,
-                        seed=s,
-                        bench_version=bench_version,
-                    )
+                report = await self._evaluate(
+                    agent_id,
+                    expected_sha256,
+                    seed=s,
+                    bench_version=bench_version,
                 )
             except (PlatformError, DittobenchError) as exc:
+                failed_memory = harness_memory_of(exc)
+                if failed_memory is not None:
+                    seed_memory.append(failed_memory)
                 logger.warning(
                     "re-score of stale agent %s (seed %d) failed; skipping seed: %s",
                     agent_id,
                     s,
                     exc,
                 )
+                continue
+            reports.append(report)
+            measured = self._take_harness_memory(report.run_id)
+            if measured is not None:
+                seed_memory.append(measured)
         if not reports:
             return None
         # Representative = the middle run by composite (a real run, so the signed
@@ -5765,7 +6231,12 @@ class ValidatorWorker:
                 }
             )
         representative = _attach_transform_audit(representative, reports)
-        return await self._submit_report(agent_id, miner_hotkey, representative)
+        return await self._submit_report(
+            agent_id,
+            miner_hotkey,
+            representative,
+            harness_memory=worst_seed_memory(seed_memory),
+        )
 
     async def run_forever(
         self,

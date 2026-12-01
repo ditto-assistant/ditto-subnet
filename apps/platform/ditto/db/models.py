@@ -8534,6 +8534,40 @@ class InferenceGrant(Base):
     decision_active_requests: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
+    seed_model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """Pinned POST /seed chat model, or NULL when the seeding lane was not granted."""
+    seed_prompt_microusd_per_mtok: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    seed_completion_microusd_per_mtok: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    seed_cost_ceiling_microusd: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    """Hard per-run seeding-lane dollar cap in micro-USD ($0.50 = 500_000)."""
+    seed_request_budget: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    seed_token_budget: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    seed_request_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    seed_prompt_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    seed_completion_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    seed_cost_microusd: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    """Settled seeding-lane ledger cost; separate from QA ledger_cost_microusd."""
+    seed_active_requests: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
     inference_mode: Mapped[str] = mapped_column(
         Text, nullable=False, default="chat", server_default=text("'chat'")
     )
@@ -8559,6 +8593,39 @@ class InferenceGrant(Base):
     active_requests: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
+    ledger_cost_microusd: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    """Settled list-price cost over every lane (#3271).
+
+    Receipted units times the prices stamped on this grant, summed at
+    settlement. Never the provider bill (``cost_microusd`` /
+    ``embedding_cost_microusd`` stay that), so provider routing, aggregator
+    cost reports and cache hits cannot change what a run is charged. A future
+    lane joins the run's cost ceiling purely by adding to this column.
+    """
+    cost_ceiling_microusd: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    """Per-run ledger-cost ceiling stamped at mint; ``NULL`` means none."""
+    cost_ceiling_mode: Mapped[str] = mapped_column(
+        Text, nullable=False, default="off", server_default=text("'off'")
+    )
+    """``off`` / ``shadow`` / ``enforce``, stamped at mint with the ceiling."""
+    cost_ceiling_would_decline: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    """Shadow-mode admissions that ``enforce`` would have declined."""
+    ledger_prompt_price_per_token: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+    """Stamped chat prompt list price, USD per token (the route_* unit)."""
+    ledger_completion_price_per_token: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+    """Stamped chat completion list price, USD per token."""
+    embedding_price_microusd_per_token: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.004, server_default=text("0.004")
+    )
+    """Stamped embedding list price, micro-USD per input token ($0.004/1M)."""
     usage_accounting_version: Mapped[int] = mapped_column(
         Integer, nullable=False, default=2, server_default=text("1")
     )
@@ -8644,9 +8711,37 @@ class InferenceGrant(Base):
             name="inference_grants_decision_accounting",
         ),
         CheckConstraint(
+            "seed_prompt_microusd_per_mtok >= 0 "
+            "AND seed_completion_microusd_per_mtok >= 0 "
+            "AND seed_cost_ceiling_microusd >= 0 AND seed_request_budget >= 0 "
+            "AND seed_token_budget >= 0 AND seed_request_count >= 0 "
+            "AND seed_prompt_tokens >= 0 AND seed_completion_tokens >= 0 "
+            "AND seed_cost_microusd >= 0 AND seed_active_requests >= 0 "
+            "AND (seed_model IS NULL OR "
+            "(seed_cost_ceiling_microusd > 0 AND seed_request_budget > 0 "
+            "AND seed_token_budget > 0))",
+            name="inference_grants_seed_accounting",
+        ),
+        CheckConstraint(
             "inference_mode IN ('chat', 'no_chat') "
             "AND (inference_mode = 'chat' OR decision_model IS NOT NULL)",
             name="inference_grants_inference_mode",
+        ),
+        CheckConstraint(
+            "cost_ceiling_mode IN ('off', 'shadow', 'enforce')",
+            name="inference_grants_cost_ceiling_mode",
+        ),
+        CheckConstraint(
+            "cost_ceiling_microusd IS NULL OR cost_ceiling_microusd > 0",
+            name="inference_grants_cost_ceiling_microusd",
+        ),
+        CheckConstraint(
+            "ledger_cost_microusd >= 0",
+            name="inference_grants_ledger_cost_microusd",
+        ),
+        CheckConstraint(
+            "embedding_price_microusd_per_token >= 0",
+            name="inference_grants_embedding_price",
         ),
         Index("inference_grants_expiry_idx", "expires_at"),
     )
@@ -8974,6 +9069,10 @@ class InferenceRequest(Base):
         BigInteger, nullable=False, default=0
     )
     cost_microusd: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    ledger_cost_microusd: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    """This request's list-price cost, booked at settlement (#3271)."""
     upstream_provider: Mapped[str | None] = mapped_column(Text, nullable=True)
     upstream_attempts: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
@@ -9004,13 +9103,17 @@ class InferenceRequest(Base):
             name="inference_requests_status",
         ),
         CheckConstraint(
-            "request_kind IN ('chat', 'embedding', 'decision')",
+            "request_kind IN ('chat', 'embedding', 'decision', 'seed_chat')",
             name="inference_requests_kind",
         ),
         CheckConstraint(
             "reserved_tokens > 0", name="inference_requests_reserved_tokens"
         ),
         CheckConstraint("generation > 0", name="inference_requests_generation"),
+        CheckConstraint(
+            "ledger_cost_microusd >= 0",
+            name="inference_requests_ledger_cost_microusd",
+        ),
         CheckConstraint(
             "upstream_attempts >= 0", name="inference_requests_upstream_attempts"
         ),
@@ -9830,6 +9933,59 @@ class TreasurySettingsRevision(Base):
             "length(trim(reason)) >= 8", name="treasury_settings_reason_check"
         ),
         UniqueConstraint("parent_revision", name="treasury_settings_parent_key"),
+    )
+
+
+class CleanBoardSettingsRevision(Base):
+    """Append-only operator policy for the clean-board partial burn (#2911).
+
+    Append-only like every other emission-affecting control: after an
+    unexpected weight vector the question is "what was the policy at the
+    time", and only a revision log answers it.
+    """
+
+    __tablename__ = "clean_board_settings_revisions"
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    scope: Mapped[str] = mapped_column(Text, nullable=False)
+    settings: Mapped[dict] = mapped_column(_JSON_VARIANT, nullable=False)
+    checksum: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("scope = '*'", name="clean_board_settings_scope_check"),
+        CheckConstraint(
+            "length(checksum) = 64",
+            name="clean_board_settings_checksum_check",
+        ),
+        CheckConstraint(
+            "parent_revision >= 0",
+            name="clean_board_settings_parent_revision_check",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) >= 8",
+            name="clean_board_settings_reason_check",
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="clean_board_settings_actor_check",
+        ),
+        Index(
+            "clean_board_settings_scope_revision_idx",
+            "scope",
+            "revision",
+            unique=True,
+        ),
+        UniqueConstraint(
+            "scope",
+            "parent_revision",
+            name="clean_board_settings_scope_parent_key",
+        ),
     )
 
 
@@ -16429,4 +16585,65 @@ class ModelContextScorerHeartbeat(Base):
             "(gpu_sku IS NULL OR length(gpu_sku) <= 64) AND length(last_poll) <= 32",
             name="model_context_scorer_heartbeats_bounds",
         ),
+    )
+
+
+class HarnessMemoryObservation(Base):
+    """One scored or failed run's harness memory, as the scorer measured it.
+
+    SN-500 step 1: operator observability only. ``peak_bytes`` is the
+    cgroup's ``memory.peak``; ``p50_bytes`` / ``p95_bytes`` are time-weighted
+    percentiles of ``memory.current``. Reported unsigned by the validator with
+    the score or the failed-ticket hand-back; one row per lease, upserted, so a
+    replayed report never double-counts. Drives no policy; each agent's runs are
+    published on its public pipeline without failure detail.
+    The migration ``2026_11_22_add_harness_memory_observations`` owns it.
+    """
+
+    __tablename__ = "harness_memory_observations"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    agent_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    bench_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    validator_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    lease_issued_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    outcome: Mapped[str] = mapped_column(Text, nullable=False)
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    failure_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    peak_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    p50_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    p95_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    samples: Mapped[int] = mapped_column(Integer, nullable=False)
+    sampled_seconds: Mapped[float] = mapped_column(Float, nullable=False)
+    limit_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    recorded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["agent_id"],
+            ["agents.agent_id"],
+            ondelete="CASCADE",
+            name="harness_memory_observations_agent_fkey",
+        ),
+        UniqueConstraint(
+            "agent_id",
+            "bench_version",
+            "validator_hotkey",
+            "lease_issued_at",
+            name="harness_memory_observations_lease_key",
+        ),
+        CheckConstraint(
+            "outcome IN ('scored', 'failed')",
+            name="outcome",
+        ),
+        CheckConstraint(
+            "peak_bytes >= 0 AND p50_bytes >= 0 AND p95_bytes >= 0 "
+            "AND samples >= 0 AND sampled_seconds >= 0",
+            name="nonnegative",
+        ),
+        Index("harness_memory_observations_agent_idx", "agent_id", "recorded_at"),
     )

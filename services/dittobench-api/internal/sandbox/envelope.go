@@ -28,10 +28,12 @@ type RuntimeEnvelope struct {
 		TmpfsMiB       int `json:"tmpfs_mib"`
 	} `json:"harness"`
 	Timing struct {
-		ContainerStartSeconds int `json:"container_start_seconds"`
-		HealthyWithinSeconds  int `json:"healthy_within_seconds"`
-		SeedCallSeconds       int `json:"seed_call_seconds"`
-		CaseCallSeconds       int `json:"case_call_seconds"`
+		ContainerStartSeconds               int `json:"container_start_seconds"`
+		HealthyWithinSeconds                int `json:"healthy_within_seconds"`
+		SeedCallSeconds                     int `json:"seed_call_seconds"`
+		SeedCumulativeSeconds               int `json:"seed_cumulative_seconds"`
+		GeneratorRoundSeedCumulativeSeconds int `json:"generator_round_seed_cumulative_seconds"`
+		CaseCallSeconds                     int `json:"case_call_seconds"`
 	} `json:"timing"`
 	OOM struct {
 		PeakToleranceMiB      int `json:"peak_tolerance_mib"`
@@ -54,6 +56,8 @@ func mustDecodeEnvelope(raw []byte) RuntimeEnvelope {
 		envelope.Harness.CPUs <= 0 || envelope.Harness.PidsLimit <= 0 ||
 		envelope.Harness.TmpfsMiB <= 0 || envelope.OOM.PeakToleranceMiB <= 0 ||
 		envelope.Timing.ContainerStartSeconds <= 0 || envelope.Timing.HealthyWithinSeconds <= 0 ||
+		envelope.Timing.SeedCallSeconds <= 0 || envelope.Timing.SeedCumulativeSeconds <= 0 ||
+		envelope.Timing.GeneratorRoundSeedCumulativeSeconds <= 0 ||
 		envelope.OOM.HostAvailableFloorMiB <= 0 {
 		panic("runtime envelope is incomplete")
 	}

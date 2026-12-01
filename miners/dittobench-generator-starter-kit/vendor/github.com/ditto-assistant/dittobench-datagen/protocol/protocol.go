@@ -197,6 +197,11 @@ type ToolCase struct {
 	// mutation has been asked. The harness projection places the follow-up
 	// well after its mutation in the run order. Never serialized.
 	RunAfterCaseID string `json:"-"`
+	// Encounter (bench_version 18, grader-only) is a multi-call tool
+	// encounter: an argument-keyed mock world graded on the final answer, the
+	// required calls (unordered) and the forbidden ones (encounter.go). The
+	// mock endpoint serves Encounter.Rules for the case. Never serialized.
+	Encounter *Encounter `json:"-"`
 }
 
 // AnswerKind values: how a memory case is graded deterministically. Grading is
@@ -466,6 +471,15 @@ type SeedRequest struct {
 	Pairs    []MemoryPair  `json:"pairs,omitempty"`
 	Subjects []Subject     `json:"subjects,omitempty"`
 	Links    []SubjectLink `json:"links,omitempty"`
+	// SeedInferenceBaseURL (bench_version 18+, SN-508) is a validator-minted,
+	// wave-scoped OpenAI-compatible inference base URL backed by the dedicated
+	// seeding model (z-ai/glm-5.3-flash) with its own $0.50/run dollar cap,
+	// strictly exempt from live QA priced-cost-v2 and run-budget-v1. It is
+	// valid only while this POST /seed call is in flight and is revoked
+	// immediately upon 2xx acknowledgement (or error); requests during /run
+	// receive 403 Forbidden. Additive-optional: harnesses that omit or ignore
+	// it keep their existing seeding behavior.
+	SeedInferenceBaseURL string `json:"seed_inference_base_url,omitempty"`
 }
 
 // SeedResponse is what <harness>/seed returns: counts actually loaded.
@@ -1075,6 +1089,14 @@ type CaseScore struct {
 	// gives future bounded per-case recovery an unambiguous gate exclusion
 	// without overloading Undelivered. It is never miner supplied.
 	ValidatorFault bool `json:"validator_fault,omitempty"`
+	// BudgetExhausted (bench_version >= RunBudgetMinBenchVersion) marks a case
+	// the scorer did not run because the run's priced cost had already reached
+	// its budget (details.run_budget). It scores 0. It is the harness's own
+	// spend, never an infrastructure failure: it is not Undelivered or
+	// ValidatorFault, never triggers an infrastructure retry or void, and only
+	// the gates and sibling comparisons skip it (the case had no answer to
+	// compare). Additive-optional.
+	BudgetExhausted bool `json:"budget_exhausted,omitempty"`
 	// AllowExtraTools echoes the case's ToolCase.AllowExtraTools so aggregate
 	// factors can tell a case that REQUIRES extra calls (the serving layer forces
 	// the first content-tool call to fail, so a correct harness must retry) from
@@ -1419,6 +1441,15 @@ type RunDetails struct {
 	// inference priced at the contract's locked public rates and the cost
 	// factor it maps to (priced_cost.go). nil for every earlier contract.
 	PricedCost *PricedCostSummary `json:"priced_cost,omitempty"`
+	// MemoryFactor (bench_version >= MemoryFactorMinBenchVersion) is the run's
+	// P95 harness memory and the composite factor it maps to
+	// (memory_factor.go). nil for every earlier contract and when the posture
+	// is off.
+	MemoryFactor *MemoryFactorSummary `json:"memory_factor,omitempty"`
+	// RunBudget (bench_version >= RunBudgetMinBenchVersion) is the run's
+	// priced-cost budget and where it stopped the run (run_budget.go). nil for
+	// every earlier contract.
+	RunBudget *RunBudgetSummary `json:"run_budget,omitempty"`
 }
 
 // TokenUsage is validator-observed model consumption for one isolated run.

@@ -129,10 +129,14 @@ dashboard surfaces separately, so neither surface reruns for an unrelated
 Platform component.
 
 The later DittoBench scorer build publishes one native child on each of the
-organization-configured GitHub-hosted `ubuntu-24.04-release-8core` and
-`ubuntu-24.04-release-arm64-8core` runners. Both are in the
-`release-larger-runners` group, which is limited to this repository and
-`release.yml` on `main`; each architecture is capped at one concurrent runner.
+standard GitHub-hosted `ubuntu-24.04` and `ubuntu-24.04-arm` runners. It
+previously used the organization-configured `ubuntu-24.04-release-8core` and
+`ubuntu-24.04-release-arm64-8core` larger runners in the
+`release-larger-runners` group (limited to this repository and `release.yml`
+on `main`, one concurrent runner per architecture). On 2026-11-29 that pool
+stopped serving jobs and the v0.508.2 release queued indefinitely, so both
+children moved to the standard runners per the fallback rule below. Moving
+them back requires an organization admin to confirm the pool and its billing.
 The fan-in job combines those immutable digests into the canonical
 multi-platform index. This avoids running the cgo/tree-sitter arm64 compile
 through QEMU: it took 2m38s under emulation in v0.62.2 versus 19.4s in a

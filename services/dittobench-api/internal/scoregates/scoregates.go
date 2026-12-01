@@ -29,6 +29,7 @@ const (
 	BenchVersionV16 = 16
 	BenchVersionV17 = 17
 	BenchVersionV18 = 18
+	BenchVersionV19 = 19
 	BasisPointScale = 10_000
 	MaxCaseCount    = 10_000_000
 	MaxUsageCount   = uint64(9_007_199_254_740_991)
@@ -56,9 +57,12 @@ const (
 // v18 (the accuracy contract) inherits v17's gate stack and priced-cost-v2
 // unchanged; its changes are the first-party datagen half and the
 // unlinked-probe reply rule (scorer.ApplyV18UnlinkedReply).
+// v19 (the generalization contract) inherits v18's gate stack unchanged and
+// switches main chat pricing to priced-cost-v3 (z-ai/glm-5.3-flash, $0.20
+// reference, 0.20 floor, $0.10 full-credit threshold, $0.50 run-budget cap).
 func SupportedBenchVersion(benchVersion int) bool {
 	return benchVersion >= BenchVersionV9 &&
-		(benchVersion <= BenchVersionV18 || protocol.StagedBenchVersion(benchVersion))
+		(benchVersion <= BenchVersionV19 || protocol.StagedBenchVersion(benchVersion))
 }
 
 var (

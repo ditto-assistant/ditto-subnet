@@ -9,6 +9,7 @@ import (
 	"math"
 
 	"github.com/ditto-assistant/dittobench-api/internal/challengerun"
+	"github.com/ditto-assistant/dittobench-api/internal/runner"
 	"github.com/ditto-assistant/dittobench-api/internal/scoregates"
 	"github.com/ditto-assistant/dittobench-api/internal/scorer"
 	"github.com/ditto-assistant/dittobench-datagen/challenge"
@@ -209,6 +210,11 @@ type duelingSliceEnv struct {
 	// budget, when set, is the run's bench v18 cost budget; a slice case it
 	// refuses never runs and scores 0 (run_budget.go).
 	budget *runBudget
+	// seedBudget and beginSeedWave carry the run's SN-508 cumulative /seed
+	// wall-clock cap (45m) and wave-scoped seeding inference capability into
+	// slice column seeding waves.
+	seedBudget    *runner.SeedBudget
+	beginSeedWave func() (string, func())
 }
 
 // duelingSliceResult is everything about a slice run that leaves the scorer:
@@ -293,8 +299,10 @@ func executeDuelingSlice(ctx context.Context, slice *duelingSlice, env duelingSl
 					env.budget.refuse("slice")
 					return false
 				},
-				RefusalNote: env.budget.refusalNote,
-				Exhausted:   env.budget.isExhausted,
+				RefusalNote:   env.budget.refusalNote,
+				Exhausted:     env.budget.isExhausted,
+				SeedBudget:    env.seedBudget,
+				BeginSeedWave: env.beginSeedWave,
 			})
 			if err != nil {
 				return duelingSliceResult{}, fmt.Errorf("column %s: %w", id, err)

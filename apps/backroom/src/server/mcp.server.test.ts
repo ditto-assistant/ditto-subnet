@@ -748,6 +748,7 @@ describe('Backroom MCP tools', () => {
         'get_generator_frontier_audit',
         'rule_generator_frontier_audit',
         'settle_generator_round_frontier',
+        'rerun_generator_round_frontier',
         'register_default_generator',
         'create_default_generator_upload',
         'get_model_context_settings',
@@ -771,6 +772,7 @@ describe('Backroom MCP tools', () => {
         'get_stranded_admissions',
         'list_readmissions',
         'get_burn_settings',
+        'get_clean_board_policy',
         'get_edge_lane_settings',
         'get_edge_lane_overview',
         'list_edge_lane_nodes',
@@ -800,6 +802,8 @@ describe('Backroom MCP tools', () => {
         'download_inference_trace',
         'peek_inference_trace',
         'download_runtime_profile',
+        'download_generator_source_archive',
+        'download_screening_artifact',
         'get_queue_policy_settings',
         'get_screener_capacity',
         'get_database_backup_status',
@@ -834,8 +838,11 @@ describe('Backroom MCP tools', () => {
         'list_validator_assignments',
         'get_validator_capacity',
         'get_validator_request_outcomes',
+        'list_harness_memory',
+        'get_agent_harness_memory',
         'list_confirmation_bundles',
         'set_burn_settings',
+        'set_clean_board_policy',
         'set_track_share_settings',
         'set_emission_allocation',
         'set_continual_retest_settings',
@@ -1219,7 +1226,20 @@ describe('Backroom MCP tools', () => {
     // summaries, detail in tool help) add 7,405 bytes, 2,432 of them the
     // whole-policy settings write with its base allowlist: measured 254,268
     // bytes; keep about 0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(254_800)
+    // The two SN-500 harness memory reads (paged list and per-agent; one-line
+    // summaries, detail in tool help) add 1,228 bytes: measured 255,496
+    // bytes; keep about 0.5 KB.
+    // The audited frontier oracle rerun write (rerun_generator_round_frontier;
+    // one-line summary, detail in tool help) adds 707 bytes: measured 256,203
+    // bytes; keep about 0.5 KB.
+    // The two audited whole-archive downloads (download_generator_source_archive
+    // and download_screening_artifact; one-line summaries, detail in tool help)
+    // add 1,393 bytes: measured 257,596 bytes; keep about 0.5 KB.
+    // The clean-board policy read and write (#2911; one-line summaries,
+    // detail in tool help) add 1,579 bytes; keep about 0.5 KB.
+    // The SN-508 seed_lane schema on set_inference_concurrency_settings adds
+    // 1,383 bytes: measured 260,558 bytes; keep about 0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(261_100)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
@@ -1289,7 +1309,11 @@ describe('Backroom MCP tools', () => {
       // keep about 200 chars.
       // The ten one-line model_context (CPM) summaries add 665 chars:
       // measured 31,153; keep about 200 chars.
-      31_350,
+      // The two one-line whole-archive download summaries (generator source
+      // and agent tarball) measure 31,550; keep about 200 chars.
+      // The two one-line clean-board policy summaries (#2911) bring it to ~31,725;
+      // keep about 200 chars.
+      31_950,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
     expect(
@@ -5226,15 +5250,6 @@ describe('Backroom MCP tools', () => {
       lane_cycle_size: 5,
       fresh_submission_slots: [0, 1, 3],
       owner_concurrent_submission_limit: 2,
-      deferred_source_review: {
-        mode: 'off',
-        integrity_double_check_mode: 'off',
-        min_cohort_size: 8,
-        composite_mad_multiplier: 6,
-        axis_mad_multiplier: 6,
-        min_composite_delta: 0.1,
-        min_axis_delta: 0.15,
-      },
       similarity_budget: {
         enabled: true,
         concurrent_submission_limit: 1,
@@ -5332,15 +5347,6 @@ describe('Backroom MCP tools', () => {
           lane_cycle_size: 6,
           fresh_submission_slots: [0, 1, 2, 4],
           owner_concurrent_submission_limit: 2,
-          deferred_source_review: {
-            mode: 'off',
-            integrity_double_check_mode: 'off',
-            min_cohort_size: 8,
-            composite_mad_multiplier: 6,
-            axis_mad_multiplier: 6,
-            min_composite_delta: 0.1,
-            min_axis_delta: 0.15,
-          },
           similarity_budget: {
             enabled: true,
             concurrent_submission_limit: 1,
@@ -5396,6 +5402,9 @@ describe('Backroom MCP tools', () => {
       relay_delay_fingerprint_min_ms: 25,
       relay_delay_fingerprint_max_ms: 250,
       sandbox_memory_limit_mib: 6144,
+      memory_factor_posture: 'shadow',
+      memory_factor_free_mib: 512,
+      memory_factor_floor_bps: 9000,
     },
   }
 
@@ -5836,6 +5845,21 @@ describe('Backroom MCP tools', () => {
       },
     })
     expect(body).not.toHaveProperty('ath_review_error')
+    // SN-499: every breached clock is summarized first, in hours.
+    expect((body as { overdue_clocks: unknown }).overdue_clocks).toEqual([
+      {
+        clock: 'copy',
+        backlog_count: 2,
+        overdue_count: 1,
+        max_age_threshold_hours: 1,
+        oldest_age_hours: 2.1,
+        oldest_agent_id: '00000000-0000-4000-8000-000000000001',
+        oldest_reason: 'escalation',
+        p95_age_hours: 2,
+        p95_threshold_hours: null,
+        p95_exceeds_threshold: null,
+      },
+    ])
     expect(fetchMock).toHaveBeenCalledTimes(2)
 
     await client.close()
@@ -8671,7 +8695,7 @@ describe('Backroom MCP tools', () => {
     // status and generation are pinned, never taken from the caller: a queue
     // narrowed by review status or scoring cohort is how it went empty.
     expect(fetchMock).toHaveBeenCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/copy-reviews?status=pending&generation=all&limit=12&offset=24&review_kind=deferred_source_review',
+      'https://platform-api.heyditto.ai/api/v1/admin/copy-reviews?status=pending&generation=all&order=public_reference_first&limit=12&offset=24&review_kind=deferred_source_review',
       expect.objectContaining({
         headers: expect.objectContaining({
           Authorization: 'Bearer platform-admin-token',
@@ -8857,7 +8881,7 @@ describe('Backroom MCP tools', () => {
     // evidence belongs to get_ath_review.
     expect(JSON.stringify(queue)).not.toContain('fingerprint_versions')
     expect(fetchMock).toHaveBeenCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/copy-reviews?status=pending&generation=all&limit=50&offset=0',
+      'https://platform-api.heyditto.ai/api/v1/admin/copy-reviews?status=pending&generation=all&order=public_reference_first&limit=50&offset=0',
       expect.anything(),
     )
 
@@ -11151,6 +11175,7 @@ describe('Backroom MCP tools', () => {
       arguments: {
         expectedRevision: 0,
         mode: 'enforce',
+        threshold: 40,
         reason: revision.reason,
         confirmation: 'APPLY UNRELEASED COPY ENFORCE',
       },
@@ -11168,6 +11193,7 @@ describe('Backroom MCP tools', () => {
         arguments: {
           expectedRevision: 0,
           mode: 'enforce',
+          threshold: 40,
           reason: revision.reason,
           confirmation: 'APPLY UNRELEASED COPY ENFORCE',
         },

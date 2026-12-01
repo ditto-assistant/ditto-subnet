@@ -69,6 +69,7 @@ import {
   inferencePolicyConfirmation,
   inferenceConcurrencySettingsSchema,
   DEFAULT_DECISION_LANE_SETTINGS,
+  DEFAULT_SEED_LANE_SETTINGS,
   INFERENCE_CONCURRENCY_CONFIRMATION,
   MAX_CHAT_CONCURRENCY,
   MAX_CHAT_REQUEST_BUDGET,
@@ -173,12 +174,16 @@ describe('admin API schemas', () => {
         relay_delay_fingerprint_min_ms: 25,
         relay_delay_fingerprint_max_ms: 250,
         sandbox_memory_limit_mib: 6144,
+        memory_factor_posture: 'shadow',
+        memory_factor_free_mib: 512,
+        memory_factor_floor_bps: 9000,
       },
     }
     expect(MAX_CHAT_REQUEST_BUDGET).toBe(32768)
     expect(inferenceConcurrencySettingsSchema.parse(settings)).toEqual({
       ...settings,
       decision_lane: DEFAULT_DECISION_LANE_SETTINGS,
+      seed_lane: DEFAULT_SEED_LANE_SETTINGS,
       scored_provider_routing: 'throughput',
       danilabs_percent: 0,
     })
@@ -205,12 +210,16 @@ describe('admin API schemas', () => {
         relay_delay_fingerprint_min_ms: 25,
         relay_delay_fingerprint_max_ms: 250,
         sandbox_memory_limit_mib: 6144,
+        memory_factor_posture: 'shadow',
+        memory_factor_free_mib: 512,
+        memory_factor_floor_bps: 9000,
       },
     }
     expect(MAX_CHAT_TOKEN_BUDGET).toBe(200_000_000)
     expect(inferenceConcurrencySettingsSchema.parse(settings)).toEqual({
       ...settings,
       decision_lane: DEFAULT_DECISION_LANE_SETTINGS,
+      seed_lane: DEFAULT_SEED_LANE_SETTINGS,
       scored_provider_routing: 'throughput',
       danilabs_percent: 0,
     })
@@ -237,6 +246,9 @@ describe('admin API schemas', () => {
         relay_delay_fingerprint_min_ms: 25,
         relay_delay_fingerprint_max_ms: 250,
         sandbox_memory_limit_mib: 6144,
+        memory_factor_posture: 'shadow',
+        memory_factor_free_mib: 512,
+        memory_factor_floor_bps: 9000,
       },
     }
     expect(MAX_CHAT_CONCURRENCY).toBe(512)
@@ -245,6 +257,7 @@ describe('admin API schemas', () => {
     expect(inferenceConcurrencySettingsSchema.parse(settings)).toEqual({
       ...settings,
       decision_lane: DEFAULT_DECISION_LANE_SETTINGS,
+      seed_lane: DEFAULT_SEED_LANE_SETTINGS,
       scored_provider_routing: 'throughput',
       danilabs_percent: 0,
     })
@@ -272,6 +285,9 @@ describe('admin API schemas', () => {
       relay_delay_fingerprint_min_ms: 25,
       relay_delay_fingerprint_max_ms: 250,
       sandbox_memory_limit_mib: 6144,
+      memory_factor_posture: 'shadow',
+      memory_factor_free_mib: 512,
+      memory_factor_floor_bps: 9000,
     })
     expect(() =>
       setInferenceConcurrencySettingsInputSchema.parse({
@@ -300,6 +316,9 @@ describe('admin API schemas', () => {
         relay_delay_fingerprint_min_ms: 25,
         relay_delay_fingerprint_max_ms: 250,
         sandbox_memory_limit_mib: 6144,
+        memory_factor_posture: 'shadow',
+        memory_factor_free_mib: 512,
+        memory_factor_floor_bps: 9000,
       },
     }
     const write = (extra: Record<string, unknown>) =>
@@ -2391,6 +2410,21 @@ describe('screener review settings schemas', () => {
     expect(() => screenerReviewSettingsSchema.parse({ ...settings, timeout_seconds: 3_601 })).toThrow()
   })
 
+  it('accepts GPT-6.1 Sol for L2 and L3 with a GPT-6.1 Terra fallback', () => {
+    const parsed = screenerReviewSettingsSchema.parse({
+      ...settings,
+      l2_model: 'openai/gpt-6.1-sol',
+      l2_fallback_models: ['openai/gpt-6.1-terra', 'z-ai/glm-5.2'],
+      l3_model: 'openai/gpt-6.1-sol',
+      timeout_seconds: 2_700,
+    })
+    expect(parsed.l2_model).toBe('openai/gpt-6.1-sol')
+    expect(parsed.l3_model).toBe('openai/gpt-6.1-sol')
+    expect(() => screenerReviewSettingsSchema.parse({
+      ...settings, source_review_model: 'openai/gpt-6.1-luna',
+    })).toThrow()
+  })
+
   it('parses current, history, and signed worker application status', () => {
     const parsed = screenerReviewControlSchema.parse({
       current: [],
@@ -2989,15 +3023,6 @@ describe('queue policy settings schemas', () => {
     lane_cycle_size: 4,
     fresh_submission_slots: [0, 1, 3],
     owner_concurrent_submission_limit: 2,
-    deferred_source_review: {
-      mode: 'off',
-      integrity_double_check_mode: 'off',
-      min_cohort_size: 8,
-      composite_mad_multiplier: 6,
-      axis_mad_multiplier: 6,
-      min_composite_delta: 0.1,
-      min_axis_delta: 0.15,
-    },
     similarity_budget: {
       enabled: true,
       concurrent_submission_limit: 1,
@@ -3128,7 +3153,6 @@ describe('queue policy settings schemas', () => {
   // platform-side addition fail loudly in CI instead of silently in prod.
   it('declares exactly the platform-owned policy field set', () => {
     expect(Object.keys(queuePolicySettingsSchema.parse({})).sort()).toEqual([
-      'deferred_source_review',
       'fresh_submission_slots',
       'lane_cycle_size',
       'lineage_reference_mode',
@@ -3158,23 +3182,10 @@ describe('queue policy settings schemas', () => {
     const { similarity_budget: _similarity, ...missingSimilarity } = settings
     expect(() => queuePolicySettingsWriteSchema.parse(missingSimilarity)).toThrow()
 
-    const { deferred_source_review: _deferred, ...missingDeferred } = settings
-    expect(() => queuePolicySettingsWriteSchema.parse(missingDeferred)).toThrow()
-
     expect(() =>
       queuePolicySettingsWriteSchema.parse({
         ...settings,
         similarity_budget: { ...settings.similarity_budget, jaccard_threshold: undefined },
-      }),
-    ).toThrow()
-
-    expect(() =>
-      queuePolicySettingsWriteSchema.parse({
-        ...settings,
-        deferred_source_review: {
-          ...settings.deferred_source_review,
-          composite_mad_multiplier: undefined,
-        },
       }),
     ).toThrow()
 
@@ -3214,48 +3225,27 @@ describe('queue policy settings schemas', () => {
     ).toThrow()
   })
 
-  it('keeps deferred anomaly review inside the platform bounds', () => {
-    expect(() =>
-      queuePolicySettingsWriteSchema.parse({
-        ...settings,
-        deferred_source_review: { ...settings.deferred_source_review, min_cohort_size: 4 },
-      }),
-    ).toThrow()
-    expect(() =>
-      queuePolicySettingsWriteSchema.parse({
-        ...settings,
-        deferred_source_review: {
-          ...settings.deferred_source_review,
-          axis_mad_multiplier: 20.1,
-        },
-      }),
-    ).toThrow()
-    expect(() =>
-      queuePolicySettingsWriteSchema.parse({
-        ...settings,
-        deferred_source_review: { ...settings.deferred_source_review, mode: 'disabled' },
-      }),
-    ).toThrow()
+  it('drops the retired deferred source-review block on read and write', () => {
+    // Revisions stored before source review was retired (2026-11-07) still
+    // carry the block. It must neither fail the board read nor be sent back.
+    const legacy = {
+      ...settings,
+      deferred_source_review: {
+        mode: 'bypass',
+        integrity_double_check_mode: 'enforce',
+        min_cohort_size: 8,
+        composite_mad_multiplier: 6,
+        axis_mad_multiplier: 6,
+        min_composite_delta: 0.1,
+        min_axis_delta: 0.15,
+      },
+    }
+    expect(queuePolicySettingsSchema.parse(legacy)).not.toHaveProperty('deferred_source_review')
+    expect(queuePolicySettingsWriteSchema.parse(legacy)).not.toHaveProperty(
+      'deferred_source_review',
+    )
+    expect(queuePolicySettingsWriteSchema.parse(legacy)).toEqual(settings)
   })
-
-  it.each(['off', 'observe', 'enforce', 'bypass'] as const)(
-    'carries the %s source-review mode through read and write',
-    (mode) => {
-      // `bypass` is the no-source-review mode. The read schema matters as much
-      // as the write one: an enum that did not know the value would fail the
-      // whole queue-policy read the moment an operator selected it, taking the
-      // board down with it.
-      const deferred = { ...settings.deferred_source_review, mode }
-      expect(
-        queuePolicySettingsWriteSchema.parse({ ...settings, deferred_source_review: deferred })
-          .deferred_source_review.mode,
-      ).toBe(mode)
-      expect(
-        queuePolicySettingsSchema.parse({ ...settings, deferred_source_review: deferred })
-          .deferred_source_review.mode,
-      ).toBe(mode)
-    },
-  )
 
   it('surfaces whether an open rollout is actually locking the lane fields', () => {
     // `rollout_locked_fields` is a constant; `rollout_is_open` is the only

@@ -40,7 +40,7 @@ import os
 import re
 import statistics
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, cast
@@ -98,6 +98,8 @@ from ditto.api_models import (
     PublicEfficiencySnapshotResponse,
     PublicEfficiencyStatus,
     PublicEmissionRecipient,
+    PublicHarnessMemory,
+    PublicHarnessMemoryRun,
     PublicHealthResponse,
     PublicHostSpecs,
     PublicInferenceRun,
@@ -166,6 +168,7 @@ from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.benchmark_capacity import BenchmarkCapacity
 from ditto.api_models.benchmark_progress import BenchmarkProgressStage
 from ditto.api_models.burn_settings import RANK_SHARES_PROTOCOL
+from ditto.api_models.clean_board import CLEAN_BOARD_PROTOCOL
 from ditto.api_models.confirmation_bundles import supports_confirmation
 from ditto.api_models.confirmation_progress import ConfirmationProgress
 from ditto.api_models.continual_retest_settings import (
@@ -237,6 +240,7 @@ from ditto.api_server.ath_review_state import (
 )
 from ditto.api_server.bench import CURRENT_BENCH_VERSION, is_bench_version_retired
 from ditto.api_server.benchmark_rollout import rolling_qualification_blockers
+from ditto.api_server.clean_board import unpaid_fractions as clean_board_fractions
 from ditto.api_server.continual_retest_settings import (
     aggregate_is_active,
     configured_crown_gate,
@@ -320,9 +324,11 @@ from ditto.api_server.koth import (
 )
 from ditto.api_server.ledger_pin import (
     classify_vector_against_pins,
+    crown_family_root,
     pin_expected_shares,
     pin_generator_fraction,
     pin_provisional_incumbent,
+    pin_row_champion_hotkey,
     served_crown_gate,
     served_rank_shares,
 )
@@ -405,6 +411,7 @@ from ditto.db.queries.benchmark_rollout import (
     rollout_state,
     verified_scorer_for_version,
 )
+from ditto.db.queries.clean_board import load_clean_board_facts
 from ditto.db.queries.confirmation_bundles import (
     ActiveConfirmationWork,
     list_active_confirmation_work,
@@ -433,6 +440,7 @@ from ditto.db.queries.emission_eligibility import (
     AgentReviewPosture,
     load_review_postures,
 )
+from ditto.db.queries.harness_memory import agent_harness_memory
 from ditto.db.queries.heartbeats import (
     ActiveValidatorAssignment,
     ActiveValidatorWork,
@@ -542,6 +550,9 @@ from ditto_screening_protocol.bench_v9 import V9EvidenceBenchVersion
 from ditto_screening_protocol.dueling import is_dueling_bench_version
 
 logger = logging.getLogger(__name__)
+
+# Recent harness memory runs published per agent on the pipeline (SN-500).
+_PUBLIC_HARNESS_MEMORY_RUNS = 20
 
 router = APIRouter(prefix="/public", tags=["public"])
 
@@ -3012,6 +3023,9 @@ def _public_koth_emissions(
     crown_gate: CrownGate | None = None,
     crown_rules: CrownGate | None = None,
     duel_history: Mapping[UUID, Sequence[Any]] | None = None,
+    clean_board_fractions: Mapping[UUID, float] | None = None,
+    clean_board_attested: Collection[UUID] | None = None,
+    clean_board_mode: Literal["enforce", "shadow"] | None = None,
 ) -> PublicKothEmissions | None:
     """Project the caller's finalized, registration-eligible score pool.
 
@@ -3029,6 +3043,11 @@ def _public_koth_emissions(
     ``dueling_history`` (bench v16+) is each agent's raw confirmation records
     with their signed ``details.dueling``; the seeds this projection admits
     pair-mask exactly as the pinned fold does.
+
+    ``clean_board_fractions`` are the #2911 unpaid fractions the policy computes
+    for this pool, and ``clean_board_mode`` says whether validators apply them.
+    Ranks and shares are untouched; only ``paid_fraction`` and the burned total
+    move, exactly as the protocol-36 fold reports them.
     """
     quorum_values = quorum_by_agent or {}
     bonus_values = efficiency_bonuses or {}
@@ -3149,27 +3168,46 @@ def _public_koth_emissions(
     curve = tuple(rank_shares) if rank_shares is not None else KOTH_RANK_SHARES
     share_total = sum(allocation.shares)
     normalized_shares = tuple(share / share_total for share in allocation.shares)
-    recipients = [
-        PublicEmissionRecipient(
-            role=(
-                "joint_champion"
-                if allocation.mode == "score_ceiling_pool"
-                else "champion"
-                if index == 0
-                else "tail"
-            ),
-            agent_id=entry.agent_id,
-            miner_hotkey=entry.miner_hotkey,
-            raw_rank=entry.raw_rank,
-            share_of_miner_pool=normalized_shares[index],
-            paid=(
-                provisional_incumbent is None
-                or entry.agent_id != provisional_incumbent.agent_id
-            ),
-            shared_seed_confirmations=depths.get(entry.agent_id, 0),
+    fractions = clean_board_fractions or {}
+    attested_ids = (
+        set(clean_board_attested) if clean_board_attested is not None else None
+    )
+    enforcing_clean_board = clean_board_mode == "enforce"
+    recipients = []
+    unattested_burn_share = 0.0
+    for index, entry in enumerate(allocation.members):
+        paid = (
+            provisional_incumbent is None
+            or entry.agent_id != provisional_incumbent.agent_id
         )
-        for index, entry in enumerate(allocation.members)
-    ]
+        # A provisional incumbent is unpaid whole; the clean-board fraction
+        # reads only the payable pool.
+        unpaid = fractions.get(entry.agent_id, 0.0) if paid else 0.0
+        unattested_burn_share += normalized_shares[index] * unpaid
+        recipients.append(
+            PublicEmissionRecipient(
+                role=(
+                    "joint_champion"
+                    if allocation.mode == "score_ceiling_pool"
+                    else "champion"
+                    if index == 0
+                    else "tail"
+                ),
+                agent_id=entry.agent_id,
+                miner_hotkey=entry.miner_hotkey,
+                raw_rank=entry.raw_rank,
+                share_of_miner_pool=normalized_shares[index],
+                paid=paid,
+                attested=(
+                    entry.agent_id in attested_ids if attested_ids is not None else None
+                ),
+                unpaid_fraction=unpaid,
+                paid_fraction=(
+                    0.0 if not paid else 1.0 - unpaid if enforcing_clean_board else 1.0
+                ),
+                shared_seed_confirmations=depths.get(entry.agent_id, 0),
+            )
+        )
     champion_record = (reward_eligibility or {}).get(projection.champion.agent_id)
     # Holding the crown and being paid are separate facts. An enforcing gate has
     # already removed withheld rows from ``rows``; the one withheld row that can
@@ -3275,6 +3313,9 @@ def _public_koth_emissions(
             else None
         ),
         recipients=recipients,
+        clean_board_mode=clean_board_mode,
+        clean_board_required_protocol=CLEAN_BOARD_PROTOCOL,
+        unattested_burn_share=min(1.0, max(0.0, unattested_burn_share)),
         crown_rules=PublicCrownRules(
             active=crown_gate is not None,
             required_protocol=CROWN_GATE_PROTOCOL,
@@ -4067,6 +4108,28 @@ async def build_public_leaderboard(
         if burn_resolver is not None and bench_version is None
         else None
     )
+    # The clean-board partial burn (#2911), projected exactly as the ledger
+    # serves it: enforced once enabled and the weight setters report v36,
+    # otherwise published as a shadow rehearsal.
+    clean_board_resolver = getattr(request.app.state, "clean_board_settings", None)
+    clean_board_policy = (
+        await clean_board_resolver.resolve(session_maker)
+        if clean_board_resolver is not None and bench_version is None
+        else None
+    )
+    board_clean_board_mode: Literal["enforce", "shadow"] | None = (
+        None
+        if clean_board_policy is None
+        else "enforce"
+        if clean_board_policy.enabled
+        and await live_weight_setter_fleet_supports_protocol(
+            session,
+            minimum_protocol=CLEAN_BOARD_PROTOCOL,
+            now=now,
+            freshness=_VALIDATOR_STALE_WINDOW,
+        )
+        else "shadow"
+    )
     board_rank_shares = (
         operator_rank_shares
         if operator_rank_shares is not None
@@ -4689,7 +4752,9 @@ async def build_public_leaderboard(
         # next pin still carries the crown through the owner family, so the
         # projection must too, or it opens a classic first-seen walk and names
         # a senior rival the fleet will never crown.
-        emission_incumbent_id = _pin_crown_heir(eligibility_pin, emission_rows)
+        emission_incumbent_id = _pin_crown_heir(
+            eligibility_pin, emission_rows, family_rows=finalized_generations
+        )
     entries = []
     for i, row in enumerate(finalized_rows, start=1):
         settled, rolling, rolling_count = rollout_states.get(
@@ -4935,6 +5000,20 @@ async def build_public_leaderboard(
         season_entry(item, len(entries) + 1).model_copy(update={"rank": None})
         for item in expired_rows
     )
+    clean_board_facts = (
+        await load_clean_board_facts(
+            session, [row.agent_id for row in emission_rows], quorum=SCORING_QUORUM
+        )
+        if board_clean_board_mode is not None and clean_board_policy is not None
+        else {}
+    )
+    board_clean_board_fractions = (
+        clean_board_fractions(
+            list(clean_board_facts), clean_board_facts, clean_board_policy, now=now
+        )
+        if clean_board_policy is not None
+        else {}
+    )
     return PublicLeaderboardResponse(
         generated_at=now,
         count=len(entries),
@@ -4988,6 +5067,17 @@ async def build_public_leaderboard(
                 rank_shares=board_rank_shares,
                 crown_gate=crown_gate_active_rules,
                 crown_rules=crown_rules,
+                clean_board_fractions=board_clean_board_fractions,
+                clean_board_attested=(
+                    {
+                        agent_id
+                        for agent_id, facts in clean_board_facts.items()
+                        if facts.attested
+                    }
+                    if board_clean_board_mode is not None
+                    else None
+                ),
+                clean_board_mode=board_clean_board_mode,
                 duel_history=(
                     await duel_history_by_agent(
                         session,
@@ -5034,19 +5124,34 @@ def _ledger_pin_model(
     )
 
 
-def _pin_crown_heir(pin: LedgerEpochSnapshot, rows: Sequence[LedgerRow]) -> UUID | None:
+def _pin_crown_heir(
+    pin: LedgerEpochSnapshot,
+    rows: Sequence[LedgerRow],
+    *,
+    family_rows: Sequence[LedgerRow] | None = None,
+) -> UUID | None:
     """The row the next pin hands ``pin``'s crown to, as ``build_pin_draft`` does.
 
     The owner family's representative in ``rows`` inherits the crown; a legacy
-    pin without an owner root only carries it to the exact same agent.
+    pin without an owner root only carries it to the exact same agent. The
+    family is resolved through the champion's identity over ``family_rows``
+    (including withheld generations, matching ``build_pin_draft``) by the same
+    :func:`crown_family_root` the next pin uses, so a family renamed by an
+    owner link since ``pin`` was taken keeps its crown here too (#2991).
     """
     if pin.champion_owner_root is not None:
-        return next(
-            (
-                row.agent_id
-                for row in rows
-                if row.emission_owner_root == pin.champion_owner_root
+        member_rows = rows if family_rows is None else family_rows
+        family = crown_family_root(
+            stored_root=pin.champion_owner_root,
+            champion_agent_id=pin.champion_agent_id,
+            champion_hotkey=pin_row_champion_hotkey(pin),
+            members=(
+                (row.agent_id, row.miner_hotkey, row.emission_owner_root)
+                for row in member_rows
             ),
+        )
+        return next(
+            (row.agent_id for row in rows if row.emission_owner_root == family),
             None,
         )
     return next(
@@ -9009,6 +9114,11 @@ async def agent_pipeline(
             )
         )
     )
+    # SN-500: miners see their own harness memory beside their inference
+    # spend. Bounded: one indexed rollup and at most 20 recent runs.
+    memory_rollup, memory_runs = await agent_harness_memory(
+        session, agent_id=agent_id, limit=_PUBLIC_HARNESS_MEMORY_RUNS
+    )
     inference_grants = list(
         await session.scalars(
             select(InferenceGrant)
@@ -9585,6 +9695,34 @@ async def agent_pipeline(
             )
             for grant in inference_grants
         ],
+        harness_memory=(
+            PublicHarnessMemory(
+                runs=memory_rollup.runs,
+                peak_bytes_max=memory_rollup.peak_bytes_max,
+                p50_bytes_median=memory_rollup.p50_bytes_median,
+                p95_bytes_median=memory_rollup.p95_bytes_median,
+                p95_bytes_max=memory_rollup.p95_bytes_max,
+                limit_bytes_max=memory_rollup.limit_bytes_max,
+                last_recorded_at=memory_rollup.last_recorded_at,
+                recent_runs=[
+                    PublicHarnessMemoryRun(
+                        validator_hotkey=run.validator_hotkey,
+                        bench_version=run.bench_version,
+                        lease_issued_at=run.lease_issued_at,
+                        outcome="scored" if run.outcome == "scored" else "failed",
+                        peak_bytes=run.peak_bytes,
+                        p50_bytes=run.p50_bytes,
+                        p95_bytes=run.p95_bytes,
+                        samples=run.samples,
+                        sampled_seconds=run.sampled_seconds,
+                        limit_bytes=run.limit_bytes,
+                    )
+                    for run in memory_runs
+                ],
+            )
+            if memory_rollup is not None
+            else None
+        ),
         dispute=_public_dispute(dispute) if dispute is not None else None,
     )
 
@@ -9975,9 +10113,19 @@ async def bench_config(
     rollout = await open_rollout(session)
     desired_version = rollout.desired_version if rollout is not None else None
     v7_or_newer = active_version >= 7
-    default_model = "openai/gpt-oss-20b" if v7_or_newer else "qwen/qwen3-32b"
+    default_model = (
+        "z-ai/glm-5.3-flash"
+        if active_version >= 19
+        else "openai/gpt-oss-20b"
+        if v7_or_newer
+        else "qwen/qwen3-32b"
+    )
     default_serving = (
-        "OpenRouter dynamic provider route" if v7_or_newer else "Qwen/Qwen3-32B-TEE"
+        "OpenRouter price-ordered ZDR route"
+        if active_version >= 19
+        else "OpenRouter dynamic provider route"
+        if v7_or_newer
+        else "Qwen/Qwen3-32B-TEE"
     )
     public_bucket = os.environ.get("STORAGE_PUBLIC_BUCKET", "")
     mirror = (

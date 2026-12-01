@@ -192,9 +192,25 @@ class InferenceProxyConfig:
     decision_input_microusd_per_mtok: int = 0
     decision_request_budget: int = 0
     decision_token_budget: int = 0
+    # Dedicated POST /seed lane grant stamps (SN-508). Overlaid from the
+    # operator's ``seed_lane`` board (``apply_settings``).
+    seed_model: str | None = None
+    seed_prompt_microusd_per_mtok: int = 0
+    seed_completion_microusd_per_mtok: int = 0
+    seed_cost_ceiling_microusd: int = 0
+    seed_request_budget: int = 0
+    seed_token_budget: int = 0
     # The board's ``scored_provider_routing``; never read from env. The chat
     # endpoint resolves the canary mode per ticket before the provider call.
     scored_provider_routing: str = "throughput"
+    run_cost_ceiling_microusd: int | None = None
+    """Per-run ledger-cost ceiling stamped on new grants (#3271); overlaid from
+    the inference concurrency board, never an env var."""
+    cost_ceiling_mode: str = "off"
+    """``off`` / ``shadow`` / ``enforce``; overlaid from the board."""
+    embedding_price_microusd_per_token: float = 0.004
+    """Embedding list price stamped on new grants: $0.004 per 1M input tokens,
+    the catalog price the proxy has always settled embeddings at."""
 
 
 @dataclass(frozen=True)
@@ -357,7 +373,11 @@ class ApiServerConfig:
             openrouter_api_key=None,
             perplexity_api_key=None,
             upstream_url="https://openrouter.ai/api/v1/chat/completions",
-            allowed_models=("qwen/qwen3-32b", "openai/gpt-oss-20b"),
+            allowed_models=(
+                "qwen/qwen3-32b",
+                "openai/gpt-oss-20b",
+                "z-ai/glm-5.3-flash",
+            ),
             provider="nebius",
             routing_mode="aggregate_throughput",
             request_budget=DEFAULT_CHAT_REQUEST_BUDGET,
@@ -469,13 +489,14 @@ class ApiServerConfig:
         default_factory=SourceReviewQueueSloConfig
     )
     """Observability-only overdue thresholds for the ordinary source-review
-    queue-age SLO (ditto-subnet#2042). Both thresholds default unset."""
+    queue-age SLO (ditto-subnet#2042). The env parser ships defaults (SN-499)."""
 
     ath_review_queue_slo: AthReviewQueueSloConfig = field(
         default_factory=AthReviewQueueSloConfig
     )
     """Observability-only overdue thresholds for the ATH-hold and copy-review
-    queue-age SLO (ditto-subnet#2042, slice 2). Every threshold defaults unset."""
+    queue-age SLO (ditto-subnet#2042, slice 2). The env parser ships per-class
+    defaults (SN-499)."""
 
     source_emission_confirmation_enabled: bool = True
     """Allow verified payout attribution to arm the embargo; collection stays on."""
@@ -625,7 +646,7 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
                 model.strip()
                 for model in os.environ.get(
                     "DITTO_INFERENCE_ALLOWED_MODELS",
-                    "qwen/qwen3-32b,openai/gpt-oss-20b",
+                    "qwen/qwen3-32b,openai/gpt-oss-20b,z-ai/glm-5.3-flash",
                 ).split(",")
                 if model.strip()
             ),
@@ -1322,10 +1343,8 @@ def check_config(config: ApiServerConfig) -> None:
         or inference.embedding_response_body_bytes > 16 << 20
     ):
         raise ApiServerConfigError("embedding proxy limit exceeds its safety bound")
-    if not 1 <= inference.timeout_seconds <= 120:
-        raise ApiServerConfigError(
-            "inference timeout must be between 1 and 120 seconds"
-        )
+    if not 1 <= inference.timeout_seconds <= 95:
+        raise ApiServerConfigError("inference timeout must be between 1 and 95 seconds")
     efficiency = config.efficiency_bonus
     if efficiency.fold_enabled and not efficiency.enabled:
         raise ApiServerConfigError(
