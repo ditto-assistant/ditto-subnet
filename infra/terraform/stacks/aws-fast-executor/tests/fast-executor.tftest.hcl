@@ -245,10 +245,100 @@ run "accepts_pinned_images" {
   }
 }
 
-run "rejects_a_memory_split_that_cannot_fit" {
+run "rejects_a_cpm_cap_out_of_range" {
   command = plan
   variables {
     cpm_gpu_memory_gib = 12
   }
   expect_failures = [var.cpm_gpu_memory_gib]
+}
+
+# The defaults, stated: 16.6 of 22 GiB at peak, and both start guards hold.
+run "accepts_the_default_memory_split" {
+  command = plan
+  variables {
+    enable_fast_executor_secrets = true
+    enable_fast_executor         = true
+    executor_kv_cache_gib        = 4
+    embed_kv_cache_gib           = 0.5
+    cpm_gpu_memory_gib           = 4
+  }
+
+  assert {
+    condition     = strcontains(local.user_data, "--kv-cache-memory-bytes '4294967296'") && strcontains(local.user_data, "--gpu-memory-gib '4'")
+    error_message = "The default split reaches the servers."
+  }
+}
+
+# A larger executor cache still fits: 20.6 of 22 GiB, starts 7.5 and 17.5.
+run "accepts_a_larger_split_that_fits" {
+  command = plan
+  variables {
+    executor_kv_cache_gib = 8
+    embed_kv_cache_gib    = 0.5
+    cpm_gpu_memory_gib    = 4
+  }
+}
+
+# Each value is in its own range, but together they need 24 + 8.1 GiB.
+run "rejects_a_split_over_the_l4" {
+  command = plan
+  variables {
+    executor_kv_cache_gib = 12
+    embed_kv_cache_gib    = 4
+    cpm_gpu_memory_gib    = 8
+  }
+  expect_failures = [var.cpm_gpu_memory_gib]
+}
+
+# 12 + 4 + 3 GiB: the two caches alone leave too little for weights.
+run "rejects_caches_that_crowd_out_the_weights" {
+  command = plan
+  variables {
+    executor_kv_cache_gib = 12
+    embed_kv_cache_gib    = 4
+    cpm_gpu_memory_gib    = 3
+  }
+  expect_failures = [var.cpm_gpu_memory_gib]
+}
+
+# Fits at peak (21.1 of 22 GiB), but with the tools head and CPM at peak the
+# executor's vLLM could not find 0.5 of the device free to start.
+run "rejects_a_split_the_executor_cannot_start_into" {
+  command = plan
+  variables {
+    executor_kv_cache_gib = 1
+    embed_kv_cache_gib    = 4
+    cpm_gpu_memory_gib    = 8
+  }
+  expect_failures = [var.cpm_gpu_memory_gib]
+}
+
+run "rejects_another_aws_account" {
+  command = plan
+  variables {
+    aws_account_id = "123456789012"
+  }
+  expect_failures = [var.aws_account_id]
+}
+
+run "pins_the_cpm_rule_beside_the_revision" {
+  command = plan
+  variables {
+    enable_fast_executor_secrets = true
+    enable_fast_executor         = true
+  }
+
+  assert {
+    condition     = local.executor_config.models.cpm.rule_sha256 == "6d73aafe67ea39b88cc4966433597fd219e6e98d2dc96342dd0afe0b93b9a322"
+    error_message = "The boot config carries the reviewed rule pin; prepare.py checks cpm_server.py against it."
+  }
+}
+
+run "rejects_an_unhashed_cpm_rule_pin" {
+  command = plan
+  variables {
+    cpm_rule_sha256 = "recall-r48-m4-t6"
+  }
+  expect_failures = [var.cpm_rule_sha256]
 }

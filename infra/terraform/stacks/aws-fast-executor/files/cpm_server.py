@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import hashlib
 import hmac
 import json
 import re
@@ -60,12 +61,36 @@ TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 HEAD_FILE = "span_head.safetensors"
 # recall.py's rule for r48, as recorded in the recall-r48-m4-t6 revision
 # (gate "count", top_m 4, extra 0, tau -6.0, budget 200, no widening). It was
-# picked on calibration seed 108 only and belongs to that checkpoint, which
-# prepare.py pins by SHA-256. Do not tune these here.
-RECALL_TOP_M = 4  # proposals per slot
-RECALL_EXTRA = 0  # proposals kept past the count head's n
-RECALL_MARGIN = -6.0  # also keep every proposal whose margin is above this
-RECALL_BUDGET = 200  # packet tokens; a span that would overflow is skipped
+# picked on calibration seed 108 only and belongs to the checkpoint named in
+# it, whose files prepare.py pins by SHA-256. Do not tune these here.
+#
+# The rule is one literal so that prepare.py can read it without importing
+# this file. Before anything is served it refuses to start unless
+# `checkpoint` names the configured CPM revision and rule_sha256() equals
+# variables.tf cpm_rule_sha256, a pin reviewed beside cpm_revision: changing
+# the revision or this rule alone fails closed.
+RECALL_RULE: dict[str, str | int | float] = {
+    "checkpoint": "ditto/qwen35-cpm-span:recall-r48-m4-t6",
+    "top_m": 4,  # proposals per slot
+    "extra": 0,  # proposals kept past the count head's n
+    "margin": -6.0,  # also keep every proposal whose margin is above this
+    "budget": 200,  # packet tokens; a span that would overflow is skipped
+}
+RECALL_TOP_M = int(RECALL_RULE["top_m"])
+RECALL_EXTRA = int(RECALL_RULE["extra"])
+RECALL_MARGIN = float(RECALL_RULE["margin"])
+RECALL_BUDGET = int(RECALL_RULE["budget"])
+# Longest a socket read may block: a request line, its headers or its body.
+# Longer than Caddy's 2-minute idle keep-alive, so Caddy always drops an idle
+# upstream connection first; a caller that stalls mid-request only holds its
+# handler thread this long.
+SOCKET_TIMEOUT_S = 180
+
+
+def rule_sha256(rule: dict) -> str:
+    """SHA-256 of the rule as canonical JSON (prepare.py computes the same)."""
+    canonical = json.dumps(rule, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 class RequestError(Exception):
@@ -169,7 +194,9 @@ def render_prompt(tok, query: str, doc: str) -> tuple[str, int, bool]:
         add_generation_prompt=True,
         enable_thinking=False,
     )
-    start = text.index(DOC_OPEN + doc + DOC_CLOSE) + len(DOC_OPEN)
+    # The last occurrence: the query comes first and may itself contain the
+    # marked document, but nothing after the document repeats it.
+    start = text.rindex(DOC_OPEN + doc + DOC_CLOSE) + len(DOC_OPEN)
     return text, start, truncated
 
 
@@ -493,12 +520,17 @@ def make_handler(service: Service, log=print):
         protocol_version = "HTTP/1.1"
         server_version = "ditto-cpm"
         sys_version = ""
+        # StreamRequestHandler sets this on the socket: a stalled read raises
+        # and the connection closes instead of pinning the thread.
+        timeout = SOCKET_TIMEOUT_S
 
-        def _send(self, status: int, payload: dict) -> None:
+        def _send(self, status: int, payload: dict, close: bool = False) -> None:
             body = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            if close:  # also sets self.close_connection
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -512,6 +544,11 @@ def make_handler(service: Service, log=print):
 
         def do_POST(self) -> None:
             started, status, info = time.monotonic(), 500, {}
+            # An error sent before the body is read (404, 401, 411, 413, or a
+            # read that timed out) leaves body bytes on the socket, where they
+            # would be parsed as the next request: that response closes the
+            # connection.
+            body_read = False
             try:
                 if self.path != "/v1/cpm/pack":
                     raise RequestError(404, "not found")
@@ -522,7 +559,9 @@ def make_handler(service: Service, log=print):
                     raise RequestError(411, "Content-Length is required")
                 if int(length) > MAX_BODY_BYTES:
                     raise RequestError(413, f"body is over {MAX_BODY_BYTES} bytes")
-                result = service.pack(self.rfile.read(int(length)))
+                body = self.rfile.read(int(length))
+                body_read = True
+                result = service.pack(body)
                 status = 200
                 info = {k: result[k] for k in ("document_tokens", "packed_tokens")} | {
                     "spans": len(result["spans"])
@@ -530,11 +569,10 @@ def make_handler(service: Service, log=print):
                 self._send(200, result)
             except RequestError as error:
                 status = error.status
-                self.close_connection = status in (411, 413)
-                self._send(status, {"error": str(error)})
+                self._send(status, {"error": str(error)}, close=not body_read)
             except Exception as error:  # never echo: a message could quote input
                 info = {"exception": type(error).__name__}
-                self._send(500, {"error": "internal error"})
+                self._send(500, {"error": "internal error"}, close=not body_read)
             elapsed = (time.monotonic() - started) * 1000
             log(
                 json.dumps(
@@ -566,7 +604,8 @@ def main(argv: list[str] | None = None) -> int:
     service = Service(engine, args.model_name, api_key, args.queue_timeout)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(service))
     server.daemon_threads = True
-    print(json.dumps({"status": "serving", "port": args.port}), flush=True)
+    serving = {"status": "serving", "port": args.port}
+    print(json.dumps(serving | {"rule_sha256": rule_sha256(RECALL_RULE)}), flush=True)
     server.serve_forever()
     return 0
 

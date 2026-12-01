@@ -1,7 +1,12 @@
 variable "aws_account_id" {
-  description = "The only AWS account this root may touch (provider allowed_account_ids)."
+  description = "The only AWS account this root may touch (provider allowed_account_ids). Fixed: aws-bootstrap scopes every grant this root uses to that account."
   type        = string
   default     = "339713011188"
+
+  validation {
+    condition     = var.aws_account_id == "339713011188"
+    error_message = "aws_account_id is fixed to aws-bootstrap's account; an override would only move the provider's allowed_account_ids guard."
+  }
 }
 
 variable "region" {
@@ -213,6 +218,17 @@ variable "cpm_sha256" {
   }
 }
 
+variable "cpm_rule_sha256" {
+  description = "SHA-256 (canonical JSON, sorted keys) of files/cpm_server.py's RECALL_RULE, the decoding rule calibrated for cpm_revision. prepare.py refuses to serve unless the deployed server's rule names cpm_repository:cpm_revision and hashes to this value. A literal reviewed beside cpm_revision, never computed from the file: change all three together."
+  type        = string
+  default     = "6d73aafe67ea39b88cc4966433597fd219e6e98d2dc96342dd0afe0b93b9a322"
+
+  validation {
+    condition     = can(regex("^[0-9a-f]{64}$", var.cpm_rule_sha256))
+    error_message = "cpm_rule_sha256 must be a lowercase hex SHA-256."
+  }
+}
+
 variable "cpm_served_name" {
   description = "Model id the CPM packer reports in its responses."
   type        = string
@@ -225,11 +241,27 @@ variable "cpm_served_name" {
 }
 
 # --- GPU memory split -------------------------------------------------------------
-# The L4 has 22 GiB usable. Measured on the smoke test (README): executor
-# weights 4.3 GiB plus activations, tools head 1.6 GiB plus activations, CPM
-# 2.5 GiB peak for an 8k-token document in bfloat16. The KV caches are fixed
-# sizes (--kv-cache-memory-bytes) rather than fractions, so the split does not
-# depend on which process starts first.
+# The L4 has about 22 GiB usable. The KV caches are fixed sizes
+# (--kv-cache-memory-bytes) rather than fractions, so the split does not depend
+# on which process starts first. cpm_gpu_memory_gib's last validation checks
+# the three settings together against the smoke-test peaks (README, Serving
+# and GPU memory).
+
+locals {
+  gpu_budget = {
+    usable_gib = 22
+    # Smoke-test peak minus its KV cache: weights, activations, CUDA graphs
+    # and the CUDA context. Executor 9.1 - 4, tools head 3.1 - 0.5.
+    executor_fixed_gib = 5.1
+    embed_fixed_gib    = 2.6
+    # Whole-device burst peak (16.6 GiB) minus the three per-server peaks.
+    device_gib = 0.4
+    # --gpu-memory-utilization guards (user-data.sh.tftpl): vLLM starts only
+    # when that fraction of the device is free.
+    executor_guard = 0.5
+    embed_guard    = 0.2
+  }
+}
 
 variable "executor_kv_cache_gib" {
   description = "Executor vLLM KV cache (GiB). 4 GiB holds well over the 16k context times the expected concurrency on this hybrid model."
@@ -261,6 +293,28 @@ variable "cpm_gpu_memory_gib" {
   validation {
     condition     = var.cpm_gpu_memory_gib >= 3 && var.cpm_gpu_memory_gib <= 8
     error_message = "cpm_gpu_memory_gib must be from 3 to 8."
+  }
+
+  # The whole split, on every plan whether or not the host is enabled:
+  # 1. every server at its peak fits the usable memory;
+  # 2. the executor's vLLM can start last: with the tools head and the CPM
+  #    packer at their peaks, its guard fraction is still free;
+  # 3. likewise the tools head, with the executor and the CPM packer at peak.
+  # Defaults: 16.6 of 22 GiB, executor start 7.5 of 11, tools head start
+  # 13.5 of 17.6.
+  validation {
+    condition = (
+      var.executor_kv_cache_gib + var.embed_kv_cache_gib + var.cpm_gpu_memory_gib +
+      local.gpu_budget.executor_fixed_gib + local.gpu_budget.embed_fixed_gib + local.gpu_budget.device_gib
+      <= local.gpu_budget.usable_gib
+      ) && (
+      var.embed_kv_cache_gib + local.gpu_budget.embed_fixed_gib + var.cpm_gpu_memory_gib + local.gpu_budget.device_gib
+      <= (1 - local.gpu_budget.executor_guard) * local.gpu_budget.usable_gib
+      ) && (
+      var.executor_kv_cache_gib + local.gpu_budget.executor_fixed_gib + var.cpm_gpu_memory_gib + local.gpu_budget.device_gib
+      <= (1 - local.gpu_budget.embed_guard) * local.gpu_budget.usable_gib
+    )
+    error_message = "The GPU memory split does not fit one L4 (22 GiB usable): executor_kv_cache_gib + embed_kv_cache_gib + cpm_gpu_memory_gib plus 8.1 GiB of measured weights, activations and overhead must be at most 22; embed_kv_cache_gib + cpm_gpu_memory_gib at most 8.0 (so the executor's 0.5 start guard holds); executor_kv_cache_gib + cpm_gpu_memory_gib at most 12.1 (so the tools head's 0.2 start guard holds)."
   }
 }
 

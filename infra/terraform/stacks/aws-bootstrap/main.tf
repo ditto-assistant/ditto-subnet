@@ -10,9 +10,21 @@
 # screener's two identities (screener.tf) and the fast executor's instance
 # identity and network (fast-executor-identity.tf, fast-executor-network.tf),
 # so no CI root can change which roles GCP trusts, who may start the screener,
-# who may read the executor's secrets, or open any ingress. There are no long-lived AWS keys. Apply locally as an SSO
-# administrator; this root is deliberately not selectable in the workflow,
-# since it creates the identity that authorizes the workflow itself.
+# which role may read the executor's secrets, or open any ingress. There are
+# no long-lived AWS keys. Apply locally as an SSO administrator; this root is
+# deliberately not selectable in the workflow, since it creates the identity
+# that authorizes the workflow itself.
+#
+# Trust boundary. Only a job in GitHub environment infra-apply can assume the
+# apply role (exact OIDC subject below), and that environment deploys only
+# protected main, needs a required reviewer, and applies only the exact saved
+# plan of the current main commit. The apply role can launch a host with a
+# host role (PassHostRolesToEc2 and the launch grants). User data is not an
+# IAM condition key, so whoever launches the instance decides the code that
+# runs with its role. A reviewed apply is therefore trusted with what each
+# host role can do: GCP federation for the scorer and screener node, and the
+# fast executor's two secret values. The plan role (no required reviewer) can
+# launch nothing, pass no role and write no object but its lock.
 ###############################################################################
 
 terraform {
@@ -255,6 +267,21 @@ locals {
     "arn:aws:iam::${local.account_id}:role/${local.fast_executor_role_name}",
     "arn:aws:iam::${local.account_id}:instance-profile/${local.fast_executor_role_name}",
   ]
+  fast_executor_profile_arn = local.fast_executor_iam[1]
+  # The only objects aws-fast-executor writes to its code bucket.
+  fast_executor_boot_objects = [
+    for name in ["prepare.py", "cpm_server.py"] :
+    "arn:aws:s3:::${local.fast_executor_files_bucket}/code/${name}"
+  ]
+  # A launch carrying the fast executor's profile is refused unless it has
+  # the reviewed shape (aws-fast-executor/main.tf and modules/compute/aws):
+  # its own stack tag, IMDSv2 required and a hop limit of 1, so no container
+  # on the host can reach the role's credentials.
+  fast_executor_launch_shape = {
+    OutsideItsStack = { test = "StringNotEquals", variable = "aws:RequestTag/stack", values = [local.fast_executor_stack_tag] }
+    WithoutImdsV2   = { test = "StringNotEquals", variable = "ec2:MetadataHttpTokens", values = ["required"] }
+    PastOneHop      = { test = "NumericGreaterThan", variable = "ec2:MetadataHttpPutResponseHopLimit", values = ["1"] }
+  }
   public_amis = [
     "arn:aws:ssm:${local.region}::parameter/aws/service/debian/*",
     "arn:aws:ssm:${local.region}::parameter/aws/service/canonical/*",
@@ -346,7 +373,9 @@ data "aws_iam_policy_document" "plan" {
   # Terraform never needs a secret value: aws-fast-executor manages empty
   # containers and an operator sets the values out of band. Neither CI role
   # (apply inherits this document) may read, write or restage any value in the
-  # account, so a later widening cannot hand a workflow run a secret.
+  # account, so a later widening cannot hand a workflow run a secret directly.
+  # The fast executor host reads its two values with its own role; launching
+  # it is a reviewed apply (trust boundary, top of this file).
   statement {
     sid    = "NeverHandleSecretValues"
     effect = "Deny"
@@ -536,7 +565,9 @@ data "aws_iam_policy_document" "apply" {
   }
 
   # Each host role (generator scorer, screener node, fast executor) may be
-  # passed to EC2 only. The wake role is never passable.
+  # passed to EC2 only. The wake role is never passable. Passing a role to an
+  # instance hands it to that instance's code, which the launch request
+  # chooses: this is the trust boundary at the top of this file.
   statement {
     sid     = "PassHostRolesToEc2"
     actions = ["iam:PassRole"]
@@ -587,6 +618,40 @@ data "aws_iam_policy_document" "apply" {
     resources = local.fast_executor_iam
   }
 
+  # The fast executor's role reaches EC2 only in the reviewed launch shape
+  # (local.fast_executor_launch_shape), and never by attaching its profile to
+  # an instance that already runs other code.
+  dynamic "statement" {
+    for_each = local.fast_executor_launch_shape
+    content {
+      sid       = "NeverLaunchFastExecutorRole${statement.key}"
+      effect    = "Deny"
+      actions   = ["ec2:RunInstances"]
+      resources = ["${local.ec2_arn}:instance/*"]
+      condition {
+        test     = "ArnEquals"
+        variable = "ec2:InstanceProfile"
+        values   = [local.fast_executor_profile_arn]
+      }
+      condition {
+        test     = statement.value.test
+        variable = statement.value.variable
+        values   = statement.value.values
+      }
+    }
+  }
+  statement {
+    sid       = "NeverAttachFastExecutorRole"
+    effect    = "Deny"
+    actions   = ["ec2:AssociateIamInstanceProfile", "ec2:ReplaceIamInstanceProfileAssociation"]
+    resources = ["*"]
+    condition {
+      test     = "ArnEquals"
+      variable = "ec2:NewInstanceProfile"
+      values   = [local.fast_executor_profile_arn]
+    }
+  }
+
   # aws-fast-executor's two secret containers, by exact name, and nothing
   # else in Secrets Manager. Creation must carry that root's stack tag. No
   # value API is allowed (NeverHandleSecretValues in the plan document).
@@ -613,15 +678,23 @@ data "aws_iam_policy_document" "apply" {
     resources = local.fast_executor_secret_arns
   }
 
-  # aws-fast-executor's code bucket: the same shape as the scorer's transfer
-  # bucket. It holds only source from this repository, never a secret.
+  # aws-fast-executor's code bucket. It holds only source from this
+  # repository, never a secret. Bucket configuration is the root's; object
+  # writes reach exactly the two boot files, whose SHA-256 the reviewed user
+  # data pins (the host refuses any other content). Reads come from the plan
+  # document (ReadFastExecutorFilesBucket).
   statement {
-    sid     = "ManageFastExecutorFilesBucket"
-    actions = ["s3:*"]
-    resources = [
-      "arn:aws:s3:::${local.fast_executor_files_bucket}",
-      "arn:aws:s3:::${local.fast_executor_files_bucket}/*",
+    sid       = "ManageFastExecutorFilesBucket"
+    actions   = ["s3:*"]
+    resources = ["arn:aws:s3:::${local.fast_executor_files_bucket}"]
+  }
+  statement {
+    sid = "WriteFastExecutorBootObjects"
+    actions = [
+      "s3:PutObject", "s3:PutObjectTagging", "s3:DeleteObjectTagging",
+      "s3:DeleteObject", "s3:DeleteObjectVersion",
     ]
+    resources = local.fast_executor_boot_objects
   }
 
   statement {

@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -210,6 +211,71 @@ def test_apply_role_cannot_write_or_retrust_the_executor_identity() -> None:
     assert '"iam:PassedToService"' in passrole and '"ec2.amazonaws.com"' in passrole
 
 
+def test_the_executor_role_rides_only_the_reviewed_launch_shape() -> None:
+    apply = _statements(_policy(BOOTSTRAP, "apply"))
+    launch = apply["NeverLaunchFastExecutorRole${statement.key}"]
+    assert 'effect    = "Deny"' in launch
+    assert 'actions   = ["ec2:RunInstances"]' in launch
+    assert 'resources = ["${local.ec2_arn}:instance/*"]' in launch
+    assert '"ec2:InstanceProfile"' in launch
+    assert "values   = [local.fast_executor_profile_arn]" in launch
+    assert "for_each = local.fast_executor_launch_shape" in launch
+    shape = re.search(r"fast_executor_launch_shape = \{(.*?)\n  \}", BOOTSTRAP, re.S)
+    assert shape
+    rules = re.findall(r"(\w+)\s+= \{ test = ", shape.group(1))
+    assert set(rules) == {"OutsideItsStack", "WithoutImdsV2", "PastOneHop"}
+    body = shape.group(1)
+    assert (
+        'variable = "aws:RequestTag/stack", '
+        "values = [local.fast_executor_stack_tag]" in body
+    )
+    assert 'variable = "ec2:MetadataHttpTokens", values = ["required"]' in body
+    assert (
+        'test = "NumericGreaterThan", '
+        'variable = "ec2:MetadataHttpPutResponseHopLimit", values = ["1"]' in body
+    )
+    assert (
+        "fast_executor_profile_arn = local.fast_executor_iam[1]" in BOOTSTRAP
+        and ":instance-profile/${local.fast_executor_role_name}" in BOOTSTRAP
+    )
+    attach = apply["NeverAttachFastExecutorRole"]
+    assert 'effect    = "Deny"' in attach
+    assert '"ec2:AssociateIamInstanceProfile"' in attach
+    assert '"ec2:ReplaceIamInstanceProfileAssociation"' in attach
+    assert '"ec2:NewInstanceProfile"' in attach
+    # The root launches exactly that shape (modules/compute/aws defaults).
+    assert "metadata_hop_limit                   = 1" in MAIN
+    module = (TF / "modules" / "compute" / "aws" / "main.tf").read_text()
+    assert 'http_tokens                 = "required"' in module
+    assert 'stack  = "aws-fast-executor"' in (ROOT / "versions.tf").read_text()
+
+
+def test_the_plan_role_can_launch_pass_or_write_nothing() -> None:
+    # The plan role's environment has no required reviewer, so it must not
+    # reach any path that runs code with a host role.
+    plan = _policy(BOOTSTRAP, "plan")
+    for action in (
+        "iam:PassRole",
+        "ec2:RunInstances",
+        "ec2:AssociateIamInstanceProfile",
+        "ec2:ModifyInstanceAttribute",
+        "s3:*",
+    ):
+        assert f'"{action}"' not in plan, action
+    writes = {
+        sid: body
+        for sid, body in _statements(plan).items()
+        if re.search(r'"s3:(Put|Delete)', body)
+    }
+    assert set(writes) == {"HoldRootLocks"}
+    assert "resources = local.lock_keys" in writes["HoldRootLocks"]
+    # And only infra-apply's exact subject can assume the apply role.
+    subject = 'apply_subject = "repo:${local.repository}:environment:infra-apply"'
+    assert subject in BOOTSTRAP
+    trust = 'data.aws_iam_policy_document.github_assume["apply"].json'
+    assert f"assume_role_policy   = {trust}" in BOOTSTRAP
+
+
 def test_the_root_is_selectable_and_tested_in_ci() -> None:
     assert "aws-fast-executor]" in WORKFLOW
     assert WORKFLOW.count("aws-generator-scorer|aws-screener|aws-fast-executor)") == 2
@@ -271,8 +337,25 @@ def test_code_bucket_names_match_and_ci_holds_no_wider_s3() -> None:
     )
     apply = _statements(_policy(BOOTSTRAP, "apply"))
     manage = apply["ManageFastExecutorFilesBucket"]
-    assert '"arn:aws:s3:::${local.fast_executor_files_bucket}"' in manage
-    assert '"arn:aws:s3:::${local.fast_executor_files_bucket}/*"' in manage
+    # Bucket configuration only: s3:* on the bucket ARN reaches no object.
+    assert 'resources = ["arn:aws:s3:::${local.fast_executor_files_bucket}"]' in manage
+    write = apply["WriteFastExecutorBootObjects"]
+    assert "resources = local.fast_executor_boot_objects" in write
+    assert "s3:*" not in write
+    objects = re.search(r"fast_executor_boot_objects = \[(.*?)\n  \]", BOOTSTRAP, re.S)
+    assert objects and 'for name in ["prepare.py", "cpm_server.py"]' in objects.group(1)
+    exact = '"arn:aws:s3:::${local.fast_executor_files_bucket}/code/${name}"'
+    assert exact in objects.group(1)
+    # Exactly the objects the root uploads.
+    assert 'key          = "code/${each.key}"' in MAIN
+    assert re.search(r'"prepare\.py"\s+= file\(', MAIN)
+    assert re.search(r'"cpm_server\.py" = file\(', MAIN)
+    no_wildcard = [
+        body
+        for sid, body in apply.items()
+        if "${local.fast_executor_files_bucket}/*" in body
+    ]
+    assert no_wildcard == []
     for name in ("block_public_acls", "block_public_policy", "restrict_public_buckets"):
         assert f"{name}" in MAIN
 
@@ -305,10 +388,34 @@ def test_only_caddy_publishes_a_port_and_model_servers_are_internal_only() -> No
         assert f"--network ditto-fast-executor-internal --network-alias {alias}" in body
         assert body.count("--network ") == 1
         assert "--health-cmd" in body
-    assert "ditto-fast-executor-vllm vllm executor" in _heredoc("DITTO_EXECUTOR_EOF")
+    assert "ditto-fast-executor-executor vllm executor" in _heredoc(
+        "DITTO_EXECUTOR_EOF"
+    )
     assert "ditto-fast-executor-embed embed tools_head" in _heredoc("DITTO_EMBED_EOF")
     assert set(prepare.UPSTREAMS.values()) == {"vllm:8000", "embed:8000", "cpm:8000"}
     assert prepare.INTERNAL_NETWORK == "ditto-fast-executor-internal"
+
+
+def test_each_unit_cleans_up_the_container_its_script_starts() -> None:
+    # The unit's ExecStartPre/ExecStop name ditto-fast-executor-<script>; each
+    # run-<script>.sh must start a container with exactly that name, or a
+    # leftover container blocks the next start.
+    loop = re.search(r"\nfor script in ([a-z ]+); do\n", USER_DATA)
+    assert loop
+    scripts = loop.group(1).split()
+    assert scripts == ["executor", "embed", "cpm", "caddy"]
+    assert 'container="ditto-fast-executor-$script"' in USER_DATA
+    assert "ExecStartPre=-/usr/bin/docker rm -f $container" in USER_DATA
+    assert "ExecStop=/usr/bin/docker stop -t 30 $container" in USER_DATA
+    started = {
+        "executor": re.search(r"run-vllm\.sh (\S+) ", _heredoc("DITTO_EXECUTOR_EOF")),
+        "embed": re.search(r"run-vllm\.sh (\S+) ", _heredoc("DITTO_EMBED_EOF")),
+        "cpm": re.search(r"--name (\S+) ", _heredoc("DITTO_CPM_EOF")),
+        "caddy": re.search(r"--name (\S+) ", _heredoc("DITTO_CADDY_EOF")),
+    }
+    for script, match in started.items():
+        assert match, script
+        assert match.group(1) == f"ditto-fast-executor-{script}", script
 
 
 def test_vllm_reads_the_key_into_its_environment_never_argv() -> None:
@@ -526,6 +633,150 @@ def test_terraform_pins_the_cpm_revision_files() -> None:
     assert names == set(prepare.SPAN_ADAPTER_FILES)
     assert 'default     = "recall-r48-m4-t6"' in VARS
     assert "sha256 = var.cpm_sha256" in MAIN
+
+
+def _server_with(tmp_path: Path, **rule) -> Path:
+    """A copy of cpm_server.py whose RECALL_RULE has `rule` merged in."""
+    source = (ROOT / "files" / "cpm_server.py").read_text()
+    current = prepare.read_recall_rule(ROOT / "files" / "cpm_server.py")
+    start = source.index("RECALL_RULE: dict[str, str | int | float] = {")
+    end = source.index("\n}\n", start) + 3
+    replaced = (
+        source[:start]
+        + f"RECALL_RULE: dict[str, str | int | float] = { ({**current, **rule})!r}\n"
+        + source[end:]
+    )
+    path = tmp_path / "cpm_server.py"
+    path.write_text(replaced)
+    return path
+
+
+CPM_SPEC = {
+    "source": "hippius",
+    "kind": "span_adapter",
+    "repository": _default(VARS, "cpm_repository"),
+    "revision": _default(VARS, "cpm_revision"),
+    "rule_sha256": _default(VARS, "cpm_rule_sha256"),
+}
+
+
+def test_terraform_pins_the_servers_rule_beside_the_cpm_revision() -> None:
+    # The pin is a literal reviewed with cpm_revision, never derived from the
+    # file, and the shipped server matches it.
+    server = ROOT / "files" / "cpm_server.py"
+    rule = prepare.read_recall_rule(server)
+    assert rule["checkpoint"] == f"{CPM_SPEC['repository']}:{CPM_SPEC['revision']}"
+    assert prepare.canonical_sha256(rule) == CPM_SPEC["rule_sha256"]
+    assert "rule_sha256 = var.cpm_rule_sha256" in MAIN
+    assert re.fullmatch(r"[0-9a-f]{64}", CPM_SPEC["rule_sha256"])
+    prepare.check_cpm_rule(CPM_SPEC, server)
+
+
+def test_a_new_cpm_revision_without_its_rule_fails_closed() -> None:
+    server = ROOT / "files" / "cpm_server.py"
+    for spec in (
+        {**CPM_SPEC, "revision": "recall-r60-m4-t6"},
+        {**CPM_SPEC, "repository": "ditto/other-cpm"},
+    ):
+        with pytest.raises(prepare.PrepareError, match="another CPM revision"):
+            prepare.check_cpm_rule(spec, server)
+
+
+def test_a_retuned_rule_without_a_new_pin_fails_closed(tmp_path: Path) -> None:
+    retuned = _server_with(tmp_path, margin=-5.0)
+    with pytest.raises(prepare.PrepareError, match="does not match the rule pinned"):
+        prepare.check_cpm_rule(CPM_SPEC, retuned)
+    # A new pin for the retuned rule is accepted, and the old server is then
+    # refused under it: the binding fails closed in both directions.
+    repinned = {
+        **CPM_SPEC,
+        "rule_sha256": prepare.canonical_sha256(prepare.read_recall_rule(retuned)),
+    }
+    prepare.check_cpm_rule(repinned, retuned)
+    with pytest.raises(prepare.PrepareError, match="does not match the rule pinned"):
+        prepare.check_cpm_rule(repinned, ROOT / "files" / "cpm_server.py")
+
+
+def test_the_rule_check_needs_a_pin_and_a_literal_rule(tmp_path: Path) -> None:
+    server = ROOT / "files" / "cpm_server.py"
+    for pin in (None, "", "0" * 63, "A" * 64):
+        with pytest.raises(prepare.PrepareError, match="no pinned"):
+            prepare.check_cpm_rule({**CPM_SPEC, "rule_sha256": pin}, server)
+    computed = tmp_path / "computed.py"
+    computed.write_text("RECALL_RULE = dict(top_m=4)\n")
+    with pytest.raises(prepare.PrepareError, match="not a literal"):
+        prepare.check_cpm_rule(CPM_SPEC, computed)
+    twice = tmp_path / "twice.py"
+    twice.write_text("RECALL_RULE = {}\nRECALL_RULE = {}\n")
+    with pytest.raises(prepare.PrepareError, match="once"):
+        prepare.check_cpm_rule(CPM_SPEC, twice)
+    with pytest.raises(prepare.PrepareError, match="cannot read"):
+        prepare.check_cpm_rule(CPM_SPEC, tmp_path / "missing.py")
+
+
+def test_every_boot_checks_the_rule_before_any_pull(models_dir: Path) -> None:
+    config = {"models": {"cpm": {**CPM_SPEC, "revision": "recall-r60-m4-t6"}}}
+
+    def no_secret() -> str:
+        raise AssertionError("nothing is pulled when the rule is refused")
+
+    with pytest.raises(prepare.PrepareError, match="another CPM revision"):
+        prepare.install_models(config, no_secret, ROOT / "files" / "cpm_server.py")
+    assert not models_dir.exists() or not any(models_dir.iterdir())
+
+
+def test_pins_are_part_of_the_model_identity() -> None:
+    spec: dict[str, Any] = {
+        "source": "hippius",
+        "kind": "span_adapter",
+        "repository": "ditto/qwen35-cpm-span",
+        "revision": "recall-r48-m4-t6",
+        "sha256": {"a.json": "1" * 64, "b.safetensors": "2" * 64},
+    }
+
+    def ident(**changes) -> str:
+        models = {"cpm": {**spec, **changes}}
+        ((_, _, value, _),) = prepare.model_plan({"models": models})
+        return value
+
+    base = ident()
+    assert base.startswith("hippius:ditto/qwen35-cpm-span:recall-r48-m4-t6:sha256=")
+    # Same repository and revision, other pins: another identity, so a pull
+    # completed under the old pins is never recovered without new checks.
+    assert ident(sha256={**spec["sha256"], "b.safetensors": "3" * 64}) != base
+    assert ident(sha256={"a.json": "1" * 64}) != base
+    # Key order does not matter (canonical JSON).
+    assert ident(sha256=dict(reversed(list(spec["sha256"].items())))) == base
+    # Unpinned models keep the plain identity.
+    assert ident(sha256=None) == "hippius:ditto/qwen35-cpm-span:recall-r48-m4-t6"
+    hf = {
+        "source": "huggingface",
+        "kind": "qwen35_pinned",
+        "repository": "Qwen/x",
+        "revision": "c0ffee",
+    }
+    hf_pinned = {**hf, "sha256": {"a": "1" * 64}}
+    ((_, _, plain, _),) = prepare.model_plan({"models": {"base": hf}})
+    ((_, _, pinned, _),) = prepare.model_plan({"models": {"base": hf_pinned}})
+    assert plain == "huggingface:Qwen/x@c0ffee"
+    assert pinned.startswith(plain + ":sha256=")
+
+
+@pytest.mark.usefixtures("models_dir")
+def test_changed_pins_miss_recovery_and_are_checked() -> None:
+    spec = {
+        "source": "huggingface",
+        "kind": "qwen35_pinned",
+        "repository": "Qwen/x",
+        "revision": "c0ffee",
+        "sha256": {"config.json": "1" * 64},
+    }
+    ((key, _, old, _),) = prepare.model_plan({"models": {"base": spec}})
+    prepare.install(key, old, _writer("OLD"), _accept)
+    repinned = {**spec, "sha256": {"config.json": "2" * 64}}
+    ((_, _, new, _),) = prepare.model_plan({"models": {"base": repinned}})
+    assert not prepare.recover(key, new)
+    assert prepare.recover(key, old)
 
 
 def test_pinned_hashes_are_enforced(tmp_path: Path) -> None:

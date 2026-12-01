@@ -99,13 +99,29 @@ region-scoped EC2 network/instance changes on resources carrying one of those
 roots' `stack` tags, read the `ditto-generator-scorer`, `ditto-screener-node`
 and `ditto-fast-executor` roles and instance profiles, pass those three roles
 to EC2 only, manage only the scorer's SSM transfer bucket and the fast
-executor's code bucket, and create, tag and delete only the fast executor's two
+executor's code bucket (objects: exactly `code/prepare.py` and
+`code/cpm_server.py`), and create, tag and delete only the fast executor's two
 secret containers. It can write no IAM role or instance profile, and neither
 role can read, write or restage any Secrets Manager value. No CI grant
 authorizes ingress on any security group: the fast executor's one inbound rule
 (TCP 443) belongs to this root, and the apply role may only launch an
 `aws-fast-executor`-tagged instance into that subnet and group. Widen it in
 this root, reviewed, when a new AWS root is added.
+
+**Trust boundary.** Only a job in `infra-apply` can assume the apply role
+(exact OIDC subject), and that environment deploys only protected `main`,
+needs a required reviewer, and applies only the exact saved plan of the
+current `main` commit. Passing a host role to EC2 hands it to whatever code
+the launch request boots: user data is not an IAM condition key, so no policy
+can let a principal launch an instance with a role without also letting it
+choose that instance's code. A reviewed apply is therefore trusted with what
+each host role can do, the same as it already is with the GCP federation of
+the scorer and screener node roles: for the fast executor, its two secret
+values. The plan role, whose environment has no required reviewer, can pass no
+role, launch nothing and write no object but its state lock. Moving the
+executor's launch to an administrator would remove it from the reviewed
+workflow; if that boundary is ever needed, the executor belongs in this root,
+not in a CI root.
 
 ### Generator scorer identity
 
@@ -143,7 +159,11 @@ exactly `ditto-fast-executor/hippius-registry-read-??????` and
 `ditto-fast-executor/api-key-??????`, and `s3:GetObject` on the executor's
 code bucket under `code/`) and its instance profile. Whoever can retrust that
 role can read both secrets, so the CI apply role is denied every IAM write on
-it (`NeverWriteFastExecutorIdentity`), like the generator scorer's.
+it (`NeverWriteFastExecutorIdentity`), like the generator scorer's. The apply
+role can pass it to EC2 (see the trust boundary above), but only into a launch
+with the reviewed shape: an `aws-fast-executor`-tagged instance with IMDSv2
+required and a hop limit of 1 (`NeverLaunchFastExecutorRole*`). It can never
+attach the profile to an existing instance (`NeverAttachFastExecutorRole`).
 
 It also owns the executor's network (`fast-executor-network.tf`): a VPC, one
 public subnet and route, and the security group that opens TCP 443 from

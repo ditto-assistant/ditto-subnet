@@ -124,7 +124,10 @@ def _is_deny(statement: str) -> bool:
 
 def test_apply_role_ec2_mutation_is_tag_scoped() -> None:
     statements = _apply_statements()
-    ec2 = [s for s in statements if '"ec2:' in s]
+    # Grants only: an explicit Deny narrows and needs no bound.
+    ec2 = [
+        s for s in statements if '"ec2:' in s and not re.search(r'effect\s+= "Deny"', s)
+    ]
     assert ec2
     # Every EC2 grant is bounded by the scorer stack tag, tag-on-create, or the
     # image publisher, except two named grants whose residual scope the policy

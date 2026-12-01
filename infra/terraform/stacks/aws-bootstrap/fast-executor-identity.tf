@@ -8,7 +8,10 @@
 # gets them. The CI apply role may only read the role and profile and pass the
 # role to EC2; main.tf NeverWriteFastExecutorIdentity denies it every IAM write
 # on both, including delete-and-recreate, and the CI roles are denied every
-# secret value read (NeverHandleFastExecutorSecretValues).
+# secret value read (NeverHandleSecretValues). Passing the role to EC2 lets
+# the reviewed apply that launches the host read the values through it: that
+# is main.tf's trust boundary, and NeverLaunchFastExecutorRole* and
+# NeverAttachFastExecutorRole keep the role on the reviewed launch shape.
 #
 # aws-fast-executor creates the two empty secret containers under these exact
 # names, reads the profile by name and checks that it wraps this role.

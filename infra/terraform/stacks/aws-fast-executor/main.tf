@@ -104,7 +104,7 @@ locals {
     models = {
       executor   = { source = "hippius", kind = "qwen35", repository = var.executor_model_repository, revision = var.executor_model_revision }
       tools_head = { source = "hippius", kind = "qwen35", repository = var.tools_head_repository, revision = var.tools_head_revision }
-      cpm        = { source = "hippius", kind = "span_adapter", repository = var.cpm_repository, revision = var.cpm_revision, base = "cpm_base", sha256 = var.cpm_sha256 }
+      cpm        = { source = "hippius", kind = "span_adapter", repository = var.cpm_repository, revision = var.cpm_revision, base = "cpm_base", sha256 = var.cpm_sha256, rule_sha256 = var.cpm_rule_sha256 }
       cpm_base   = { source = "huggingface", kind = "qwen35_pinned", repository = local.cpm_base_repository, revision = local.cpm_base_revision, sha256 = local.cpm_base_sha256 }
     }
   }

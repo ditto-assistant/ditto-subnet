@@ -63,7 +63,10 @@ backend --HTTPS 443, Bearer--> Caddy (TLS, bearer, exact routes) --internal net-
   `files/prepare.py` writes them only to root-only files on `/run` (tmpfs). The
   Hippius login lives in a temporary HOME that is deleted right after the
   pulls. Terraform creates the containers only. Neither CI role can read or
-  write a value (`aws-bootstrap` `NeverHandleSecretValues`).
+  write a value (`aws-bootstrap` `NeverHandleSecretValues`). The apply role
+  launches the host, and the host's role reads both values, so an approved
+  `infra-apply` run is trusted with them: `infra/docs/ci-bootstrap.md`,
+  "Trust boundary".
 - **Boot** (`user-data.sh.tftpl`, gzip-compressed). It installs NVIDIA's pinned
   r595 driver and container toolkit (the same pins as
   `infra/ansible/roles/cpm_scorer`), Docker, and a hash-locked venv with
@@ -85,7 +88,11 @@ backend --HTTPS 443, Bearer--> Caddy (TLS, bearer, exact routes) --internal net-
   slots/count head trained on the pinned base revision, and each of its four
   files must match its pinned SHA-256 (`variables.tf` `cpm_sha256`: the
   decoding rule in `cpm_server.py` belongs to that one checkpoint, so a
-  re-pushed tag fails closed); the base comes from Hugging Face at commit
+  re-pushed tag fails closed). `cpm_server.py`'s `RECALL_RULE` must name that
+  repository and revision and hash to `cpm_rule_sha256`, a literal reviewed
+  beside `cpm_revision`, so changing the revision or the rule alone stops the
+  boot. The pins are part of each model's identity on disk, so changed pins
+  never reuse a completed pull. The base comes from Hugging Face at commit
   `2fc06364…` and every file must match its pinned SHA-256 (`main.tf`
   `cpm_base_sha256`).
 
@@ -108,6 +115,12 @@ fraction of the device is free; 0.5 and 0.2 of an L4 are free whichever server
 starts last. Measured peak for the whole device under a mixed burst (8
 executor turns, two 1,500-tool embedding requests and four 8k-token packs at
 once): **16.6 GiB**, against about 22 GiB usable on an L4.
+
+Every plan checks the three settings together (`variables.tf`
+`cpm_gpu_memory_gib`), using these peaks less their KV caches (executor
+5.1 GiB, tools head 2.6 GiB, 0.4 GiB for the device): all three at peak fit
+22 GiB, and each vLLM's start guard still holds with the other two servers at
+peak.
 
 ## HTTP contract
 

@@ -174,7 +174,7 @@ DITTO_VLLM_EOF
 # The Code Mode executor: chat completions with tools, thinking off.
 cat >"$lib_dir/run-executor.sh" <<'DITTO_EXECUTOR_EOF'
 #!/bin/bash
-exec /usr/local/lib/ditto-fast-executor/run-vllm.sh ditto-fast-executor-vllm vllm executor \
+exec /usr/local/lib/ditto-fast-executor/run-vllm.sh ditto-fast-executor-executor vllm executor \
   --served-model-name '${served_model_name}' --max-model-len '${max_model_len}' \
   --enable-auto-tool-choice --tool-call-parser qwen3_coder \
   --default-chat-template-kwargs '{"enable_thinking": false}' \
@@ -258,8 +258,9 @@ TimeoutStartSec=2h
 WantedBy=multi-user.target
 EOF
 units=(ditto-fast-executor-prepare.service)
-for unit in executor:vllm embed:embed cpm:cpm caddy:caddy; do
-  script="$${unit%%:*}" container="ditto-fast-executor-$${unit##*:}"
+# Each unit's container is named after the unit: ditto-fast-executor-<script>.
+for script in executor embed cpm caddy; do
+  container="ditto-fast-executor-$script"
   cat >"/etc/systemd/system/ditto-fast-executor-$script.service" <<EOF
 [Unit]
 Description=Fast executor $script container

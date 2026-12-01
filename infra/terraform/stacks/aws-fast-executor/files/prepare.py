@@ -20,6 +20,7 @@ as soon as the pulls finish. Every error message is a fixed string.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import json
@@ -33,6 +34,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 CONFIG = Path("/etc/ditto-fast-executor/config.json")
+# Written by the first boot from the code bucket after its SHA-256 check.
+CPM_SERVER = Path("/usr/local/lib/ditto-fast-executor/cpm_server.py")
 RUN_DIR = Path("/run/ditto-fast-executor")
 STATE_DIR = Path("/var/lib/ditto-fast-executor")
 MODELS_DIR = STATE_DIR / "models"
@@ -60,6 +63,7 @@ HEALTH = ("executor", "embeddings", "cpm")
 API_KEY_RE = re.compile(r"[A-Za-z0-9._~-]{32,256}")
 HOSTNAME_RE = re.compile(r"([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 SLUG_RE = re.compile(r"[A-Za-z0-9._-]{1,200}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
 # vLLM v0.32.0 registers both (vllm/model_executor/models/registry.py).
 QWEN35_ARCHITECTURES = frozenset(
     {"Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration"}
@@ -214,6 +218,62 @@ def check_hashes(model_dir: Path, sha256: dict[str, str]) -> None:
             raise PrepareError(f"download is missing {name}") from None
         if digest.hexdigest() != want:
             raise PrepareError(f"{name} does not match its pinned sha256")
+
+
+def canonical_sha256(value: object) -> str:
+    """SHA-256 of `value` as canonical JSON (sorted keys, no spaces)."""
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def read_recall_rule(server: Path) -> dict:
+    """cpm_server.py's RECALL_RULE literal, read with ast (never imported)."""
+    try:
+        tree = ast.parse(server.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError):
+        raise PrepareError("cannot read cpm_server.py") from None
+    found: list[ast.expr | None] = []
+    for node in tree.body:
+        targets: list[ast.expr]
+        value: ast.expr | None
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        else:
+            continue
+        if any(isinstance(t, ast.Name) and t.id == "RECALL_RULE" for t in targets):
+            found.append(value)
+    literal = found[0] if len(found) == 1 else None
+    if literal is None:
+        raise PrepareError("cpm_server.py does not define RECALL_RULE once")
+    try:
+        rule = ast.literal_eval(literal)
+    except ValueError:
+        raise PrepareError("cpm_server.py's RECALL_RULE is not a literal") from None
+    if not isinstance(rule, dict) or not all(isinstance(k, str) for k in rule):
+        raise PrepareError("cpm_server.py's RECALL_RULE is not a mapping")
+    return rule
+
+
+def check_cpm_rule(spec: dict, server: Path) -> None:
+    """Refuse a CPM revision unless cpm_server.py's decoding rule is the one
+    pinned for it. The pin (variables.tf cpm_rule_sha256) is reviewed beside
+    cpm_revision and never derived from the deployed file, so changing either
+    the revision or the rule alone fails closed."""
+    want = spec.get("rule_sha256")
+    if not isinstance(want, str) or not SHA256_RE.fullmatch(want):
+        raise PrepareError("CPM revision has no pinned cpm_server.py rule sha256")
+    rule = read_recall_rule(server)
+    if rule.get("checkpoint") != f"{spec['repository']}:{spec['revision']}":
+        raise PrepareError(
+            "cpm_server.py's decoding rule belongs to another CPM revision"
+        )
+    if canonical_sha256(rule) != want:
+        raise PrepareError(
+            "cpm_server.py's decoding rule does not match the rule pinned "
+            "for this CPM revision"
+        )
 
 
 # --- crash-safe install ----------------------------------------------------------
@@ -386,6 +446,10 @@ def model_plan(config: dict) -> list[tuple[str, str, str, dict]]:
             ident = f"huggingface:{spec['repository']}@{spec['revision']}"
         else:
             raise PrepareError(f"model {key} has an unknown source")
+        # The file pins are part of the identity: a revision completed under
+        # other pins is not recovered, so new pins are always checked.
+        if spec.get("sha256"):
+            ident += f":sha256={canonical_sha256(spec['sha256'])[:16]}"
         plan.append((key, source, ident, spec))
     return plan
 
@@ -421,7 +485,14 @@ def recover(key: str, ident: str) -> bool:
     return True
 
 
-def install_models(config: dict, hippius_secret: Callable[[], str]) -> None:
+def install_models(
+    config: dict, hippius_secret: Callable[[], str], cpm_server: Path = CPM_SERVER
+) -> None:
+    # Every boot, before any pull: the server's rule must be the CPM
+    # revision's (a recovered revision skips check_for).
+    for spec in config["models"].values():
+        if spec["kind"] == "span_adapter":
+            check_cpm_rule(spec, cpm_server)
     missing = []
     for key, source, ident, spec in model_plan(config):
         if recover(key, ident):

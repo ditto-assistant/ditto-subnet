@@ -14,8 +14,10 @@ import http.client
 import importlib.util
 import json
 import random
+import socket
 import sys
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -149,6 +151,23 @@ def test_encode_finds_the_document_and_each_memory() -> None:
     assert not e.query_truncated
 
 
+def test_a_query_that_quotes_the_document_does_not_move_it() -> None:
+    # The query comes first in the prompt and may contain the exact marked
+    # document; the document's offsets must still be the real document's.
+    memories = [cs.Memory("ab", None), cs.Memory("cd", None)]
+    doc = cs.render_document(memories)
+    quoted = cs.DOC_OPEN + doc.text + cs.DOC_CLOSE
+    text, start, _ = cs.render_prompt(CharTokenizer(), quoted, doc.text)
+    assert text.count(quoted) == 2
+    assert start == text.rindex(quoted) + len(cs.DOC_OPEN)
+    assert text[:start].endswith("</Query>\n" + cs.DOC_OPEN)
+    e = cs.encode(CharTokenizer(), quoted, doc)
+    prompt = "".join(chr(i) for i in e.input_ids)
+    assert prompt[: e.first].endswith("</Query>\n" + cs.DOC_OPEN)
+    assert prompt[e.first : e.last + 1] == doc.text
+    assert e.seg == [0, 0, -1, -1, 1, 1]
+
+
 def test_long_queries_are_cut_to_256_tokens() -> None:
     doc = cs.render_document([cs.Memory("x", None)])
     e = cs.encode(CharTokenizer(), "q" * 300, doc)
@@ -226,6 +245,13 @@ def test_the_recall_rule_is_r48_m4_t6() -> None:
         -6.0,
         200,
     )
+    assert cs.RECALL_RULE == {
+        "checkpoint": "ditto/qwen35-cpm-span:recall-r48-m4-t6",
+        "top_m": 4,
+        "extra": 0,
+        "margin": -6.0,
+        "budget": 200,
+    }
 
 
 @pytest.mark.parametrize("seed", range(40))
@@ -424,7 +450,10 @@ def test_bearer_must_match_exactly() -> None:
 
 
 @pytest.fixture
-def server():
+def server(request):
+    timeout = getattr(request, "param", None)
+    if timeout is not None:  # the handler class reads it when it is made
+        request.getfixturevalue("monkeypatch").setattr(cs, "SOCKET_TIMEOUT_S", timeout)
     logs = []
     engine = FakeEngine()
     service = cs.Service(
@@ -485,3 +514,86 @@ def test_http_contract_and_logs_hold_no_request_text(server) -> None:
         "packed_tokens",
         "spans",
     }
+
+
+def _raw(port: int) -> socket.socket:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    return sock
+
+
+def _read_until_closed(sock: socket.socket) -> bytes:
+    data = b""
+    while chunk := sock.recv(65536):
+        data += chunk
+    return data
+
+
+@pytest.mark.parametrize(
+    ("path", "auth", "status"),
+    [("/v1/other", True, 404), ("/v1/cpm/pack", False, 401)],
+)
+def test_errors_before_the_body_is_read_close_the_connection(
+    server, path: str, auth: bool, status: int
+) -> None:
+    # The unread body here is itself a well-formed request; were the
+    # connection kept open, it would be parsed and answered as a second one.
+    port, _, engine = server
+    smuggled = (
+        b"POST /v1/cpm/pack HTTP/1.1\r\nHost: x\r\n"
+        + f"Authorization: Bearer {KEY}\r\n".encode()
+        + f"Content-Length: {len(_body())}\r\n\r\n".encode()
+        + _body()
+    )
+    headers = f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(smuggled)}\r\n"
+    if auth:
+        headers += f"Authorization: Bearer {KEY}\r\n"
+    sock = _raw(port)
+    sock.sendall(headers.encode() + b"\r\n" + smuggled)
+    reply = _read_until_closed(sock)  # returns only because the server closed
+    sock.close()
+    assert reply.startswith(f"HTTP/1.1 {status} ".encode())
+    assert reply.count(b"HTTP/1.1 ") == 1
+    assert b"\r\nConnection: close\r\n" in reply
+    assert engine.seen == []
+
+
+def test_errors_after_the_body_is_read_keep_the_connection(server) -> None:
+    port, _, _ = server
+    auth = {"Authorization": f"Bearer {KEY}", "Content-Type": "application/json"}
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("POST", "/v1/cpm/pack", body=b"[", headers=auth)
+    first = conn.getresponse()
+    first.read()
+    assert first.status == 400 and not first.will_close
+    conn.request("POST", "/v1/cpm/pack", body=_body(), headers=auth)
+    second = conn.getresponse()
+    assert second.status == 200
+    second.read()
+    conn.close()
+
+
+def test_the_handler_bounds_every_socket_read() -> None:
+    handler = cs.make_handler(cs.Service(FakeEngine(), "m", KEY, queue_timeout=1))
+    # Finite, and longer than Caddy's 2-minute idle keep-alive so Caddy
+    # always closes an idle upstream connection first.
+    assert handler.timeout == cs.SOCKET_TIMEOUT_S
+    assert 120 < cs.SOCKET_TIMEOUT_S <= 300
+
+
+@pytest.mark.parametrize("server", [0.5], indirect=True)
+def test_a_stalled_body_releases_its_connection(server) -> None:
+    port, logs, engine = server
+    sock = _raw(port)
+    sock.sendall(
+        b"POST /v1/cpm/pack HTTP/1.1\r\nHost: x\r\n"
+        + f"Authorization: Bearer {KEY}\r\nContent-Length: 100\r\n\r\n".encode()
+        + b'{"query": '
+    )
+    started = time.monotonic()
+    reply = _read_until_closed(sock)  # the client never sends the rest
+    sock.close()
+    assert time.monotonic() - started < 4
+    assert reply.startswith(b"HTTP/1.1 500 ")
+    assert b"\r\nConnection: close\r\n" in reply
+    assert engine.seen == []
+    assert json.loads(logs[-1])["exception"] == "TimeoutError"
