@@ -412,17 +412,20 @@ curl -sS -o /dev/null -w '%{http_code}\n' -K "$cfg" "$host/metrics"   # expect 4
   served name, memory setting, `prepare.py` or `cpm_server.py` needs a new
   instance: flip `enable_fast_executor` off and back on (two reviewed applies,
   see Teardown step 1).
-- **Stop/start or replacement changes the public IP.** It is ephemeral.
-  Keep the DNS name from pointing at a released address:
-  1. Before an off apply or a stop, set the backend's `DITTO_EXECUTOR_ENABLED`
-     to `false`.
-  2. In the PR that brings the host back (the on apply or the start), also
-     set `fast_executor_ipv4` in `gcp-platform` to `""`, and apply
-     `gcp-platform` so the record is deleted.
-  3. After the aws-fast-executor apply, open a `gcp-platform` PR setting
-     `fast_executor_ipv4` to the new `fast_executor_public_ip`. Merge it, then
-     plan and apply.
-  4. Run the smoke test, then set `DITTO_EXECUTOR_ENABLED` back to `true`.
+- **The public address is stable.** It is aws-bootstrap's Elastic IP
+  (`ditto-fast-executor-ip`, `prevent_destroy`). This root only associates it
+  with the current instance, so replacement and stop/start never change
+  `fast_executor_public_ip` or the DNS record. While a replacement boots, the
+  address is unattached (requests fail to connect), so set the backend's
+  `DITTO_EXECUTOR_ENABLED` to `false` first and back to `true` after the smoke
+  test.
+- **Migrating from the ephemeral IP** (deployments before the Elastic IP): the
+  bootstrap apply allocates a new address, so the DNS record still names the
+  old one. In the PR that applies this root with the association, also set
+  `gcp-platform`'s `fast_executor_ipv4` to aws-bootstrap's output
+  `fast_executor_public_ip`, then apply `gcp-platform` after this root. Check
+  that `dig +short <executor_hostname>` returns it before re-enabling the
+  backend.
 
 ## Teardown
 

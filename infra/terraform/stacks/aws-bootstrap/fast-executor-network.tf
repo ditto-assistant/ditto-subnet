@@ -11,11 +11,18 @@
 # resources carry stack = aws-bootstrap, outside every CI tag scope, so CI can
 # neither modify, re-tag, nor delete them.
 #
-# aws-fast-executor reads the subnet and group by Name tag.
+# The Elastic IP is here too, so the executor's public address (and the
+# DNS-only record gcp-platform publishes for it) survives instance
+# replacement and stop/start. The CI apply role may only associate this one
+# address with an instance tagged stack = aws-fast-executor
+# (main.tf AssociateFastExecutorAddress*); it can never allocate, release or
+# re-tag it.
+#
+# aws-fast-executor reads the subnet, group and address by Name tag.
 ###############################################################################
 
 variable "enable_fast_executor_network" {
-  description = "Create the fast executor's VPC, public subnet and HTTPS security group. Off by default so applying this root changes nothing for the executor. Free: no NAT gateway, no address."
+  description = "Create the fast executor's VPC, public subnet, HTTPS security group and Elastic IP. Off by default so applying this root changes nothing for the executor. No NAT gateway; the one public IPv4 address bills like any other (about $3.65 a month)."
   type        = bool
   default     = false
 }
@@ -58,6 +65,7 @@ locals {
   # aws-fast-executor looks these up by Name.
   fast_executor_subnet_name         = "ditto-fast-executor-subnet"
   fast_executor_security_group_name = "ditto-fast-executor-https"
+  fast_executor_address_name        = "ditto-fast-executor-ip"
 }
 
 resource "aws_vpc" "fast_executor" {
@@ -136,6 +144,27 @@ resource "aws_vpc_security_group_egress_rule" "fast_executor" {
   from_port         = tonumber(each.key)
   to_port           = tonumber(each.key)
   cidr_ipv4         = "0.0.0.0/0"
+}
+
+# The executor's stable public address. gcp-platform's fast_executor_ipv4
+# points the DNS-only record at it; aws-fast-executor associates it with the
+# current instance, so replacing or restarting the host never changes it.
+resource "aws_eip" "fast_executor" {
+  count      = local.fast_executor_network_count
+  domain     = "vpc"
+  tags       = { Name = local.fast_executor_address_name }
+  depends_on = [aws_internet_gateway.fast_executor]
+
+  lifecycle {
+    # Releasing it would hand the published address back to AWS while DNS
+    # still names it.
+    prevent_destroy = true
+  }
+}
+
+output "fast_executor_public_ip" {
+  description = "The executor's Elastic IP: gcp-platform's fast_executor_ipv4. Empty when disabled."
+  value       = var.enable_fast_executor_network ? aws_eip.fast_executor[0].public_ip : ""
 }
 
 output "fast_executor_subnet_id" {

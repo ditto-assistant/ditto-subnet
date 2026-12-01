@@ -62,10 +62,8 @@ screener_fleet_backlog_per_instance = 6
 # ForceNew on size: grow the live disks, then pin 100G here.
 app_boot_disk_gb = 100
 # AWS fast executor (aws-fast-executor): DNS-only A record so Caddy on the host
-# obtains its own certificate. The IP is that stack's fast_executor_public_ip
-# and changes if the instance is replaced or stopped and started.
-# Empty while the instance is being replaced: the old address is released, and
-# the name must never point at an IP someone else can claim. The follow-up PR
-# sets the replacement's fast_executor_public_ip (README, Operate).
+# obtains its own certificate. The IP is aws-bootstrap's Elastic IP
+# (output fast_executor_public_ip), which aws-fast-executor associates with
+# its instance; it is stable across replacement and stop/start.
 fast_executor_hostname = "fast-executor.heyditto.ai"
-fast_executor_ipv4     = ""
+fast_executor_ipv4     = "184.73.174.241"

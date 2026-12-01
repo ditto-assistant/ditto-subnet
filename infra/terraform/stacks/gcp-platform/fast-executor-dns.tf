@@ -21,7 +21,7 @@ variable "fast_executor_hostname" {
 }
 
 variable "fast_executor_ipv4" {
-  description = "aws-fast-executor output fast_executor_public_ip. Empty creates no record. Update it if that instance is stopped and started (its public IP changes)."
+  description = "aws-fast-executor output fast_executor_public_ip: aws-bootstrap's Elastic IP, stable across instance replacement and stop/start. Empty creates no record."
   type        = string
   default     = ""
 

@@ -31,8 +31,8 @@ output "fast_executor_hippius_secret_name" {
 }
 
 output "fast_executor_public_ip" {
-  description = "Public IPv4 for gcp-platform's fast_executor_ipv4 (DNS-only A record). Changes if the instance is stopped and started. Empty when disabled."
-  value       = var.enable_fast_executor ? module.executor[0].ipv4 : ""
+  description = "The executor's Elastic IP (aws-bootstrap's), associated with the current instance: gcp-platform's fast_executor_ipv4. Stable across replacement and stop/start. Empty when disabled. Upgrading from the earlier ephemeral IP: set gcp-platform's fast_executor_ipv4 to this value and apply gcp-platform (README, Operate)."
+  value       = var.enable_fast_executor ? aws_eip_association.executor[0].public_ip : ""
 }
 
 output "fast_executor_instance_id" {

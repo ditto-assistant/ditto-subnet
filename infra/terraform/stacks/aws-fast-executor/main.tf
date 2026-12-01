@@ -182,6 +182,29 @@ data "aws_security_group" "executor" {
   }
 }
 
+# The executor's Elastic IP is aws-bootstrap's too (fast-executor-network.tf):
+# the stable address gcp-platform's DNS-only record names. This root only
+# associates it with the current instance (aws-bootstrap
+# AssociateFastExecutorAddress*), so replacing, stopping or starting the host
+# never changes the published address.
+data "aws_eip" "executor" {
+  count = local.executor_count
+  filter {
+    name   = "tag:Name"
+    values = ["ditto-fast-executor-ip"]
+  }
+  filter {
+    name   = "tag:stack"
+    values = ["aws-bootstrap"]
+  }
+}
+
+resource "aws_eip_association" "executor" {
+  count         = local.executor_count
+  allocation_id = data.aws_eip.executor[0].id
+  instance_id   = module.executor[0].id
+}
+
 # --- boot code (phase 2) --------------------------------------------------------
 
 # prepare.py and cpm_server.py together exceed EC2's 16 KiB user-data limit,
@@ -278,8 +301,9 @@ module "executor" {
   subnetwork = data.aws_subnet.executor[0].id
   # aws-bootstrap's group: ingress TCP 443 only, egress 80/443 only.
   firewall_id = data.aws_security_group.executor[0].id
-  # The public IPv4 is ephemeral: it is stable while the instance runs and
-  # changes if it is stopped and started (README, Operate).
+  # Egress needs a public IPv4 from the first instant of boot. The published
+  # address is the Elastic IP associated below (aws_eip_association), which
+  # replaces this ephemeral one and stays fixed across replacement.
   assign_public_ip = true
   boot_disk_gb     = var.boot_disk_gb
 

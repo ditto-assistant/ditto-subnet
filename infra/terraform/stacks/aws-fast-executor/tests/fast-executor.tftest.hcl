@@ -21,6 +21,12 @@ mock_provider "aws" {
       id = "sg-0123456789abcdef0"
     }
   }
+  mock_data "aws_eip" {
+    defaults = {
+      id        = "eipalloc-0123456789abcdef0"
+      public_ip = "203.0.113.10"
+    }
+  }
 }
 
 # Test-file variables override prod.auto.tfvars, so every run starts from the
@@ -41,6 +47,7 @@ run "merging_creates_nothing" {
     condition = (
       length(aws_secretsmanager_secret.executor) + length(data.aws_iam_instance_profile.executor) +
       length(data.aws_subnet.executor) + length(data.aws_security_group.executor) +
+      length(data.aws_eip.executor) + length(aws_eip_association.executor) +
       length(aws_s3_bucket.code) + length(aws_s3_object.code) + length(module.executor)
     ) == 0
     error_message = "The root must create nothing until an owner enables it."
