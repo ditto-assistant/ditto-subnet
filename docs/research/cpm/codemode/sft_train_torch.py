@@ -115,8 +115,9 @@ def main() -> None:
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.0)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt,
-        lambda s: 0.1
-        + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / max(1, steps)))),
+        lambda s: (
+            0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / max(1, steps))))
+        ),
     )
     if step0:
         st = torch.load(
