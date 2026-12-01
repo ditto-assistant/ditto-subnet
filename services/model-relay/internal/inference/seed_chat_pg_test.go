@@ -20,6 +20,7 @@ import (
 	"github.com/ditto-assistant/model-relay/internal/postgres"
 	"github.com/ditto-assistant/model-relay/internal/relayhttp"
 	"github.com/ditto-assistant/model-relay/internal/testutil"
+	"github.com/ditto-assistant/model-relay/internal/traces"
 )
 
 const (
@@ -370,5 +371,27 @@ func TestSeedChatSettleReportsNoRunLedgerCost(t *testing.T) {
 	if outcome.ledgerCostMicrousd != nil || outcome.ledgerCostAfter != nil {
 		t.Fatalf("seed call must report no run-ledger cost: booked=%v after=%v",
 			outcome.ledgerCostMicrousd, outcome.ledgerCostAfter)
+	}
+}
+
+// The seed lane stores its requests as request_kind 'seed_chat', the same
+// string as traces.KindSeedChat, which is what the trace backfill keys on to
+// keep seed spend out of the exported run-ledger cost (#3271).
+func TestSeedChatStoresSeedChatRequestKind(t *testing.T) {
+	var calls atomic.Int32
+	upstream := seedChatUpstream(t, 50, 200, 0.000010, &calls, nil)
+	f := seedFixture(t, upstream.URL, 1_000_000, 18, true)
+	if w := postSeedChat(f, uuid.New()); w.Code != http.StatusOK {
+		t.Fatalf("seed call status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var kind string
+	var ledger int64
+	if err := f.pool.QueryRow(t.Context(),
+		`SELECT request_kind, ledger_cost_microusd FROM inference_requests WHERE grant_id = $1`,
+		f.grantID).Scan(&kind, &ledger); err != nil {
+		t.Fatalf("read request: %v", err)
+	}
+	if kind != traces.KindSeedChat || ledger != 19 {
+		t.Fatalf("stored seed request: kind=%q ledger=%d", kind, ledger)
 	}
 }
