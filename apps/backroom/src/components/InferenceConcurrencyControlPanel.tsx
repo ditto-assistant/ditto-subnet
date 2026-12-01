@@ -130,8 +130,15 @@ function parseOptionalMicrousd(value: string): { value: number | null; bad: bool
   }
 }
 
-function dollars(microusd: number | null): string {
-  return microusd === null ? 'none' : `$${(microusd / 1_000_000).toFixed(2)}`
+// Micro-USD is a whole number, so six decimals always render it exactly; the
+// trailing zeros past the cents are dropped. Rounding to cents would show a
+// legal sub-cent ceiling (1 micro-USD) as "$0.00", hiding that it is set.
+export function dollars(microusd: number | null): string {
+  if (microusd === null) return 'none'
+  const exact = (microusd / 1_000_000).toFixed(6)
+  let end = exact.length
+  while (end > exact.length - 4 && exact[end - 1] === '0') end -= 1
+  return `$${exact.slice(0, end)}`
 }
 type Draft = Record<FieldKey, string>
 

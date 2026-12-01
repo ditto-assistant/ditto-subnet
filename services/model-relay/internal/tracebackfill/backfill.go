@@ -394,21 +394,29 @@ func inferenceRecord(r postgres.ListInferenceRequestsForBackfillRow) *traces.Rec
 		},
 		Usage: &traces.Usage{
 			PromptTokens: r.PromptTokens, CompletionTokens: r.CompletionTokens, CostMicrousd: r.CostMicrousd,
-			UsageAvailable: r.Status == "completed", LedgerCostMicrousd: backfilledLedgerCost(r.RequestKind, r.LedgerCostMicrousd),
+			UsageAvailable: r.Status == "completed", LedgerCostMicrousd: backfilledLedgerCost(r.RequestKind, r.Status, r.GrantLedgerPriced, r.LedgerCostMicrousd),
 		},
 		Outcome: &traces.Outcome{Status: r.Status, StartedAt: started, CompletedAt: completed},
 	}
 }
 
-// backfilledLedgerCost is the row's booked ledger cost (#3271), or nil. A row
-// settled before the ledger existed holds the column default 0, which is not
-// a booked zero, so only a positive figure is exported. A seed_chat row keeps
-// its seed spend in the same column but books it to seed_cost_microusd, never
-// the run ledger (SN-508), so it exports nothing. The grant's running total at
-// the time (grant.ledger_cost_after) was never recorded, so a backfill record
-// never carries it.
-func backfilledLedgerCost(kind string, ledger int64) *int64 {
-	if kind == traces.KindSeedChat || ledger <= 0 {
+// backfilledLedgerCost is the row's booked ledger cost (#3271), or nil.
+//
+// The column defaults to 0, so a 0 is a booked zero only when the row is known
+// to have settled under the ledger. A grant stamped with both list prices was
+// minted under it, so once such a row has left "started" its 0 is what the
+// settle (or a reclamation) booked, and it is exported like the live trace
+// exports it. Any other 0 is either a pre-ledger default or a grant minted with
+// no list price; the two cannot be told apart, so it is left out. A seed_chat
+// row keeps its seed spend in the same column but books it to
+// seed_cost_microusd, never the run ledger (SN-508), so it exports nothing. The
+// grant's running total at the time (grant.ledger_cost_after) was never
+// recorded, so a backfill record never carries it.
+func backfilledLedgerCost(kind, status string, grantLedgerPriced bool, ledger int64) *int64 {
+	switch {
+	case kind == traces.KindSeedChat || ledger < 0:
+		return nil
+	case ledger == 0 && (!grantLedgerPriced || status == "started"):
 		return nil
 	}
 	return &ledger
