@@ -37,7 +37,7 @@ Metal/MPS memory), not RSS (`memfoot.py`).
 | **CPM: MLX at 8-bit.** A pack takes 0.33 s for a 1.6k-token document and 1.4 s for a 6k one; torch MPS fp32 takes 0.61 s and 2.9 s. 95–98% of spans are identical to the reference. On 4–8k documents, 4-bit drops containment from 0.788 to 0.734. | §3 |
 | **One shared 0.8B backbone works.** The tools head and CPM run as two switchable LoRAs on one base (1.34 GB at 8-bit), with no loss of parity. The adapters are unmerged, so each call is 20–40% slower. | §4 |
 | **All three resident.** Scores are unchanged inside the stack: 0.901 and 0.910 on 48 cases, the same as each executor alone on those cases. A live shortlist takes 15 ms, and the gold tool was in every one. | §5 |
-| **0.8B executor.** See §6. | §6 |
+| **A 0.8B executor is fast but behind.** It was trained on v3's data for $0.71 on a rented RTX 5090. At 8-bit with the prefix cache it scores 0.777 [0.72, 0.83], −0.075 vs the 2B. That is level with a 4-bit 2B and above v1 (0.651) and GLM-5.3-Flash (0.675). Its episodes take 1.0 s p50 and 4.5 s p95, and it is 0.78 GB on disk. | §6 |
 
 ## 1. Executor v3: quantization and the prefix cache
 
@@ -218,8 +218,38 @@ capped at 1 GB. The executor alone, with the prefix cache, scores 0.901 and
 
 ## 6. A 0.8B executor (Lium RTX 5090)
 
-*Pending: trained on the v3 SFT data with the same recipe; results are
-added below when scored.*
+**Training.** The recipe is the same as v3.
+- **Data.** v3's SFT data (3,933 per-turn examples, with 4 over 6,144
+  tokens dropped).
+- **Settings.** `sft_train_torch.py --base qwen3.5-0.8b`: LoRA r16/α32 on
+  every allowed target, lr 1e-4, accumulation 4, 2 epochs, 1,966 steps.
+- **Hardware and cost.** One Lium RTX 5090 in fp32 with the reference
+  gated-delta kernels: 2.5 s/step, 82 min, $0.71 in total.
+- **Loss.** Validation loss went from 0.704 to 0.246.
+
+**Scoring.** The adapter is merged with `sft_merge.py --snapshot <0.8B>`
+and scored like §1: 200 cases on the t08 shortlists.
+
+| Executor | Disk | Score [95% CI] | Δ vs 2B base [95% CI] | Same score | Call s p50 / p95 | TTFT s p50 / p95 | Episode s p50 / p95 | Prefill tok/s | Decode tok/s | Peak GB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0.8B bf16 | 1.4 GB | 0.778 [0.72, 0.83] | −0.073 [−0.118, −0.028] | 165/200 | 0.69 / 1.70 | 0.27 / 0.90 | 1.8 / 9.1 | 5,189 | 132 | 3.95 |
+| 0.8B 8-bit | 0.78 GB | 0.776 [0.72, 0.83] | −0.076 [−0.122, −0.030] | 165/200 | 0.53 / 1.35 | 0.27 / 0.89 | 1.5 / 7.4 | 5,082 | 219 | 3.46 |
+| **0.8B 8-bit + prefix cache** | 0.78 GB | 0.777 [0.72, 0.83] | −0.075 [−0.121, −0.029] | 165/200 | 0.41 / 0.96 | 0.10 / 0.28 | **1.0 / 4.5** | — | 217 | 5.24 |
+| *2B 6-bit + prefix cache (§1)* | *1.4 GB* | *0.851* | *−0.001* | | *0.82 / 1.68* | *0.14 / 0.61* | *2.1 / 6.7* | | *120* | *5.25* |
+
+**Findings.**
+- **Where it loses.** The losses concentrate in multi-hop `encounter`
+  chains: errata, job follow-through, reconciling sources and status triage.
+  It needed the forced-final turn 27 times, against 11 for the 2B.
+- **It quantizes well.** 8-bit costs nothing.
+- **The weight saving is small.** Against the 2B at 6-bit, the 0.8B at 8-bit
+  saves only 0.6 GB of weights and halves latency, but gives up 0.074.
+- **The peak is not the weights.** The 3.5 GB peak is mostly mlx_lm's
+  full-vocabulary prefill logits (2,048 tokens × 248k vocabulary per chunk),
+  which the prefix cache's backbone-only prefill avoids. The 5.2 GB
+  footprint with the cache is the buffer pool (see §1).
+- **Possible levers.** Distillation from the 2B, or more multi-hop data,
+  might close the gap. Neither was tried here.
 
 ## 7. Recommended profiles
 
@@ -235,7 +265,7 @@ Assumptions:
 | --- | --- | --- | --- | --- |
 | **32–64 GB** | 8-bit + prefix cache | separate merged 8-bit models (or bf16) | 4.4 / 6.4 GB | Measured (§5). bf16 everywhere also fits (about 6–8 GB) and buys nothing. |
 | **16 GB** | **6-bit + prefix cache** | shared 8-bit backbone + two LoRAs | ≈ 3.2 / ≈ 5 GB (estimate) | §5's 6-bit stack measured 3.9 / 5.2–5.8 GB with separate models. The shared backbone saves about 0.7 GB more (§4). Cap the MLX buffer pool, keep the tool-vector cache on disk, and cap the CPM document at about 4k tokens per forward pass to trim the peak. |
-| **8 GB** | 6-bit + prefix cache, or the 0.8B executor (§6) | tools head on the shared 8-bit backbone; **CPM off device** (it is a cloud shadow today) or 4k-token chunks | ≈ 2.5–3 GB resident (estimate) | 4-bit executors lose 0.06–0.08, so don't use them. Below 6-bit, the 0.8B executor is the next candidate. Load models on demand and unload the CPM adapter between uses. |
+| **8 GB** | **2B 6-bit + prefix cache** (1.4 GB, 0.851). Fallback: the 0.8B at 8-bit (0.78 GB, 0.777, 2× faster). | tools head on the shared 8-bit backbone; **CPM off device** (it is a cloud shadow today) or 4k-token chunks | ≈ 2.5–3 GB resident (estimate) | Don't use a 4-bit 2B: at 1.0 GB it scores about what the 0.8B does (0.77–0.79). The 0.8B saves only 0.6 GB against the 2B at 6-bit, so it only makes sense if the 2B does not fit or speed matters more than 0.07. Load models on demand and unload the CPM adapter between uses. |
 
 What not to do:
 - **No 4-bit anywhere.** The executor loses 0.06–0.08, the tools-head
