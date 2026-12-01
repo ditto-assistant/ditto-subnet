@@ -412,8 +412,20 @@ curl -sS -o /dev/null -w '%{http_code}\n' -K "$cfg" "$host/metrics"   # expect 4
   served name, memory setting, `prepare.py` or `cpm_server.py` needs a new
   instance: flip `enable_fast_executor` off and back on (two reviewed applies,
   see Teardown step 1).
-- **Stop/start changes the public IP.** It is ephemeral, so update
-  `fast_executor_ipv4` in `gcp-platform` after any stop and start.
+- **The public address is stable.** It is aws-bootstrap's Elastic IP
+  (`ditto-fast-executor-ip`, `prevent_destroy`). This root only associates it
+  with the current instance, so replacement and stop/start never change
+  `fast_executor_public_ip` or the DNS record. While a replacement boots, the
+  address is unattached (requests fail to connect), so set the backend's
+  `DITTO_EXECUTOR_ENABLED` to `false` first and back to `true` after the smoke
+  test.
+- **Migrating from the ephemeral IP** (deployments before the Elastic IP): the
+  bootstrap apply allocates a new address, so the DNS record still names the
+  old one. In the PR that applies this root with the association, also set
+  `gcp-platform`'s `fast_executor_ipv4` to aws-bootstrap's output
+  `fast_executor_public_ip`, then apply `gcp-platform` after this root. Check
+  that `dig +short <executor_hostname>` returns it before re-enabling the
+  backend.
 
 ## Teardown
 

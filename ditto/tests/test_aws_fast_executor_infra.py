@@ -372,7 +372,8 @@ def test_bootstrap_network_opens_only_tcp_443() -> None:
     # The root finds exactly these, by name and the bootstrap's own tag.
     assert '"ditto-fast-executor-subnet"' in NETWORK
     assert '"ditto-fast-executor-https"' in NETWORK
-    assert MAIN.count('values = ["aws-bootstrap"]') == 2
+    # The subnet, the HTTPS group and the Elastic IP.
+    assert MAIN.count('values = ["aws-bootstrap"]') == 3
     assert 'values = ["ditto-fast-executor-subnet"]' in MAIN
     assert 'values = ["ditto-fast-executor-https"]' in MAIN
 
@@ -1034,3 +1035,43 @@ def test_dns_record_accepts_only_dotted_quad_ipv4() -> None:
     for bad in ("2a00:1450:4001:81b::200e", "::1", "256.1.1.1", "1.2.3", "01.2.3.4"):
         assert not ipv4.fullmatch(bad), bad
     assert "can(cidrhost(" not in DNS
+
+
+def test_the_executor_address_is_a_bootstrap_elastic_ip_ci_can_only_move() -> None:
+    # A stable address: replacing or restarting the instance never changes
+    # what gcp-platform's DNS-only record names.
+    eip = NETWORK[NETWORK.index('resource "aws_eip" "fast_executor"') :]
+    eip = eip[: eip.index("\n}\n")]
+    assert 'domain     = "vpc"' in eip
+    assert "tags       = { Name = local.fast_executor_address_name }" in eip
+    assert "prevent_destroy = true" in eip
+    assert 'output "fast_executor_public_ip"' in NETWORK
+    apply = _apply_role_statements()
+    owned = apply["AssociateFastExecutorAddress"]
+    assert 'actions   = ["ec2:AssociateAddress", "ec2:DisassociateAddress"]' in owned
+    assert "elastic-ip/${aws_eip.fast_executor[0].allocation_id}" in owned
+    instance = apply["AssociateFastExecutorAddressToItsInstance"]
+    assert 'actions   = ["ec2:AssociateAddress"]' in instance
+    assert '"aws:ResourceTag/stack"' in instance
+    assert "values   = [local.fast_executor_stack_tag]" in instance
+    eni = apply["AssociateFastExecutorAddressInItsSubnet"]
+    assert '"ec2:Subnet"' in eni
+    assert "values   = [aws_subnet.fast_executor[0].arn]" in eni
+    # No CI role can allocate, release or re-tag an address.
+    for action in ("ec2:AllocateAddress", "ec2:ReleaseAddress", "ec2:*"):
+        assert f'"{action}"' not in BOOTSTRAP
+
+
+def test_the_executor_publishes_the_bootstrap_elastic_ip() -> None:
+    eip = MAIN[MAIN.index('data "aws_eip" "executor"') :]
+    eip = eip[: eip.index("\n}\n")]
+    assert 'values = ["ditto-fast-executor-ip"]' in eip
+    assert 'values = ["aws-bootstrap"]' in eip
+    assoc = MAIN[MAIN.index('resource "aws_eip_association" "executor"') :]
+    assoc = assoc[: assoc.index("\n}\n")]
+    assert "allocation_id = data.aws_eip.executor[0].id" in assoc
+    assert "instance_id   = module.executor[0].id" in assoc
+    # This root never allocates or releases an address of its own.
+    assert 'resource "aws_eip" ' not in MAIN
+    outputs = (ROOT / "outputs.tf").read_text()
+    assert "aws_eip_association.executor[0].public_ip" in outputs
