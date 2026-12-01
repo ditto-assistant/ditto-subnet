@@ -6,9 +6,10 @@ Runs as root in the hash-locked venv the first boot installs. It:
    and writes it, and a Caddyfile that requires it, to root-only files on
    /run (tmpfs, so neither survives a reboot);
 2. installs every configured model that is not already on disk: the three
-   Hippius Hub revisions (executor, tools head, CPM span adapter) with the
-   read-only Hippius key, and the CPM adapter's public base from Hugging Face
-   at a pinned commit with pinned file hashes. Each pull is checked before it
+   Hippius Hub revisions (executor, tools head, CPM span adapter, whose files
+   are pinned by SHA-256) with the read-only Hippius key, and the CPM
+   adapter's public base from Hugging Face at a pinned commit with pinned file
+   hashes. Each pull is checked before it
    is promoted, and promotion never removes the model in use (install());
 3. creates the two Docker networks the containers use.
 
@@ -395,7 +396,15 @@ def check_for(spec: dict, config: dict) -> Callable[[Path], None]:
         return check_checkpoint
     if kind == "span_adapter":
         base = config["models"][spec["base"]]
-        return lambda path: check_span_adapter(path, base["revision"])
+        pinned = spec.get("sha256") or {}
+        # cpm_server.py's decoding rule belongs to one checkpoint: every file
+        # it loads is pinned, so a re-pushed tag fails closed.
+        if not set(SPAN_ADAPTER_FILES) <= set(pinned):
+            raise PrepareError("CPM revision files are not all pinned by sha256")
+        return lambda path: (
+            check_span_adapter(path, base["revision"]),
+            check_hashes(path, pinned),
+        )
     if kind == "qwen35_pinned":
         return lambda path: (check_checkpoint(path), check_hashes(path, spec["sha256"]))
     raise PrepareError("model has an unknown kind")

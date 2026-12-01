@@ -1,10 +1,11 @@
 """The shadow CPM span packer the fast executor host serves (files/cpm_server.py).
 
 Everything above its Engine is pure Python plus numpy, so these tests run the
-request contract, document layout, encoding, the slots/count decode (against
-a brute-force port of the research decode, ties included), span offsets,
-admission and the HTTP layer without torch or a GPU. The smoke test on a GPU
-compared the whole pipeline with the research evaluation (README).
+request contract, document layout, encoding, the recall decode (against a
+brute-force port of docs/research/cpm/span_v2/recall.py with the r48 rule,
+ties included, and on a pinned fixture), span offsets, admission and the HTTP
+layer without torch or a GPU. The README records the decoder's parity with
+recall.py on saved r48 logits and the GPU smoke test of the whole pipeline.
 """
 
 from __future__ import annotations
@@ -168,7 +169,7 @@ def test_documents_over_the_token_limit_are_refused(monkeypatch) -> None:
 
 
 def _reference_decode(logits, k, max_span, seg):
-    """multi_model.decode(kind="slots", use_count=True, seg=...) in plain Python."""
+    """recall.py (slot_proposals, then select with the r48 rule) in plain Python."""
     n = len(logits) - 1
     n_hat = max(range(k + 1), key=lambda c: (logits[n][2 * k + c], -c))
     props = []
@@ -176,30 +177,63 @@ def _reference_decode(logits, k, max_span, seg):
         s = [row[2 * slot] for row in logits[:n]]
         t = [row[2 * slot + 1] for row in logits[:n]]
         null = logits[n][2 * slot] + logits[n][2 * slot + 1]
-        best = None
-        for i in range(n):  # row-major, first maximum wins
-            for off in range(max_span):
-                j = i + off
-                if j >= n or seg[i] < 0 or seg[j] != seg[i]:
-                    continue
-                score = s[i] + t[j]
-                if best is None or score > best[2]:
-                    best = (i, j, score)
-        if best is not None:
-            props.append((null - best[2], best[0], best[1]))
+        used: list[tuple[int, int]] = []
+        for rank in range(cs.RECALL_TOP_M):
+            best = None
+            for i in range(n):  # row-major, first maximum wins
+                for off in range(max_span):
+                    j = i + off
+                    if j >= n or seg[i] < 0 or seg[j] != seg[i]:
+                        continue
+                    if any(i <= b and a <= j for a, b in used):
+                        continue
+                    if best is None or s[i] + t[j] > best[2]:
+                        best = (i, j, s[i] + t[j])
+            if best is None:
+                break
+            used.append(best[:2])
+            props.append((best[2] - null, best[0], best[1], slot, rank))
+    props.sort(key=lambda p: (-p[0], p[1], p[2]))
     taken = []
-    for _, i, j in sorted(props):
-        if len(taken) == n_hat:
-            break
-        if any(i <= b and a <= j for a, b in taken):
+    for p in props:
+        if not any(p[1] <= q[2] and q[1] <= p[2] for q in taken):
+            taken.append(p)
+    if n_hat == 0:
+        return [], n_hat
+    chosen: list[tuple[int, int]] = []
+    for r, p in enumerate(taken):
+        if r >= n_hat and p[0] <= cs.RECALL_MARGIN:
             continue
-        taken.append((i, j))
-    return sorted(taken), n_hat
+        cover = sorted(
+            {x for a, b in chosen for x in range(a, b + 1)} | set(range(p[1], p[2] + 1))
+        )
+        if chosen and len(cover) > cs.RECALL_BUDGET:
+            continue
+        chosen = []
+        for x in cover:  # runs of consecutive tokens
+            if chosen and x == chosen[-1][1] + 1:
+                chosen[-1] = (chosen[-1][0], x)
+            else:
+                chosen.append((x, x))
+    return chosen, n_hat
+
+
+def test_the_recall_rule_is_r48_m4_t6() -> None:
+    # recall-r48-m4-t6's recorded rule (span-v2.md §14.4); never tuned here.
+    assert (cs.RECALL_TOP_M, cs.RECALL_EXTRA, cs.RECALL_MARGIN, cs.RECALL_BUDGET) == (
+        4,
+        0,
+        -6.0,
+        200,
+    )
 
 
 @pytest.mark.parametrize("seed", range(40))
-def test_decode_matches_the_research_decode(seed: int) -> None:
+def test_decode_matches_the_research_decode(seed: int, monkeypatch) -> None:
     rng = random.Random(seed)
+    # A small budget and margin so both bind on these short documents.
+    monkeypatch.setattr(cs, "RECALL_BUDGET", rng.choice([3, 8, 200]))
+    monkeypatch.setattr(cs, "RECALL_MARGIN", float(rng.choice([-6, -1, 0, 2])))
     k, max_span = 3, rng.choice([1, 2, 5])
     n = rng.randint(1, 30)
     # Small integer logits force ties; the decode must break them the same way.
@@ -210,15 +244,71 @@ def test_decode_matches_the_research_decode(seed: int) -> None:
     while len(seg) < n:
         seg += [len(seg) % 4 - 1] * rng.randint(1, 6)
     seg = seg[:n]
-    got = cs.decode_count(np.array(logits), k, max_span, seg)
+    got = cs.decode_recall(np.array(logits), k, max_span, seg)
     assert got == _reference_decode(logits, k, max_span, seg)
+
+
+def test_decode_output_is_pinned_on_a_fixture() -> None:
+    # Two slots over two memories (tokens 0-5 and 7-11; token 6 a separator).
+    # Slot 0 proposes 1-2 (margin 5.0), 9-10 (4.0), 4-5 (-1.0), 7-7 (-6.5);
+    # slot 1 proposes 1-2 again (3.5, overlaps), 8-8 (-5.5), then 4-4 and
+    # 11-11 tied at -7.0 (the earlier position first). The count head says
+    # n = 1: 1-2 by count, then 9-10, 4-5 and 8-8 by margin; 8-8 touches 9-10
+    # and joins it; 7-7, 4-4 and 11-11 fall below the margin.
+    k, max_span, n = 2, 3, 12
+    seg = [0] * 6 + [-1] + [1] * 5
+    logits = np.full((n + 1, 2 * k + k + 1), -20.0)
+    logits[n, : 2 * k] = 0.0  # null scores
+    logits[n, 2 * k :] = [0.0, 4.0, 1.0]  # n_hat = 1
+    for slot, spans in {
+        0: [
+            (1, 2, 2.5, 2.5),
+            (9, 10, 2.0, 2.0),
+            (4, 5, -0.5, -0.5),
+            (7, 7, -3.25, -3.25),
+        ],
+        1: [
+            (1, 2, 1.75, 1.75),
+            (8, 8, -2.75, -2.75),
+            (11, 11, -3.5, -3.5),
+            (4, 4, -3.5, -3.5),
+        ],
+    }.items():
+        for i, j, start, end in spans:
+            logits[i, 2 * slot] = start
+            logits[j, 2 * slot + 1] = end
+    spans, n_hat = cs.decode_recall(logits, k, max_span, seg)
+    assert n_hat == 1
+    assert spans == [(1, 2), (4, 5), (8, 10)]
+    props, _ = cs.slot_proposals(logits, k, max_span, seg, cs.RECALL_TOP_M)
+    assert [p[:3] for p in props if p[0] > -20] == [
+        (5.0, 1, 2),
+        (4.0, 9, 10),
+        (-1.0, 4, 5),
+        (-6.5, 7, 7),
+        (3.5, 1, 2),
+        (-5.5, 8, 8),
+        (-7.0, 4, 4),
+        (-7.0, 11, 11),
+    ]
+    assert spans == _reference_decode(logits.tolist(), k, max_span, seg)[0]
+
+
+def test_the_budget_skips_a_span_that_would_overflow(monkeypatch) -> None:
+    monkeypatch.setattr(cs, "RECALL_BUDGET", 4)
+    # Ranked: 0-2 (3 tokens), 4-7 (4, skipped: 7 > 4), 9-9 (1, fits: 4).
+    props = [(9.0, 0, 2, 0, 0), (8.0, 4, 7, 1, 0), (7.0, 9, 9, 2, 0)]
+    assert cs.select_recall(props, 3) == [(0, 2), (9, 9)]
+    # The first span is kept whatever its length.
+    assert cs.select_recall([(1.0, 0, 9, 0, 0)], 1) == [(0, 9)]
 
 
 def test_count_zero_means_no_spans() -> None:
     k = 2
     logits = np.zeros((5, 2 * k + k + 1))
+    logits[:4, : 2 * k] = 9.0  # confident spans, but the count head says none
     logits[4, 2 * k] = 9.0  # n_hat = 0
-    assert cs.decode_count(logits, k, 4, [0, 0, 0, 0]) == ([], 0)
+    assert cs.decode_recall(logits, k, 4, [0, 0, 0, 0]) == ([], 0)
 
 
 def test_spans_report_offsets_into_each_memorys_own_text() -> None:
@@ -239,6 +329,25 @@ def test_spans_report_offsets_into_each_memorys_own_text() -> None:
     assert out == [
         {"memory_index": 0, "start": 0, "end": 4, "text": "User", "tokens": prefix + 4},
         {"memory_index": 1, "start": 6, "end": 9, "text": "two", "tokens": 3},
+    ]
+
+
+def test_a_joined_span_is_reported_per_memory() -> None:
+    # Defensive: if two memories ever touched with no separator token, a
+    # joined span is split at the boundary instead of crossing it.
+    memories = [cs.Memory("ab", None), cs.Memory("cd", None)]
+    doc = cs.render_document(memories)  # "ab\n\ncd"
+    e = cs.Encoded(
+        input_ids=[0] * 4,
+        first=0,
+        last=3,
+        offsets=[(0, 1), (1, 2), (4, 5), (5, 6)],
+        seg=[0, 0, 1, 1],
+        query_truncated=False,
+    )
+    assert cs.spans_out(e, doc, memories, [(1, 2)]) == [
+        {"memory_index": 0, "start": 1, "end": 2, "text": "b", "tokens": 1},
+        {"memory_index": 1, "start": 0, "end": 1, "text": "c", "tokens": 1},
     ]
 
 
@@ -318,7 +427,9 @@ def test_bearer_must_match_exactly() -> None:
 def server():
     logs = []
     engine = FakeEngine()
-    service = cs.Service(engine, "ditto/qwen35-cpm-span-r24", KEY, queue_timeout=1)
+    service = cs.Service(
+        engine, "ditto/qwen35-cpm-span-recall-r48-m4-t6", KEY, queue_timeout=1
+    )
     handler = cs.make_handler(service, log=lambda line, **_: logs.append(line))
     httpd = cs.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -344,11 +455,11 @@ def test_http_contract_and_logs_hold_no_request_text(server) -> None:
     )
     assert _call(port, "GET", "/health") == (
         200,
-        {"status": "ok", "model": "ditto/qwen35-cpm-span-r24"},
+        {"status": "ok", "model": "ditto/qwen35-cpm-span-recall-r48-m4-t6"},
     )
     status, payload = _call(port, "POST", "/v1/cpm/pack", body, auth)
     assert status == 200
-    assert payload["model"] == "ditto/qwen35-cpm-span-r24"
+    assert payload["model"] == "ditto/qwen35-cpm-span-recall-r48-m4-t6"
     assert payload["spans"][0]["memory_index"] == 0
     assert engine.seen[0][0] == SECRET
     assert _call(port, "POST", "/v1/cpm/pack", body, {})[0] == 401

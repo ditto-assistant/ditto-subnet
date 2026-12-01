@@ -8,7 +8,7 @@ one bearer (`DITTO_EXECUTOR_*`, ditto-assistant/backend#5176).
 |---|---|---|
 | Code Mode executor | `ditto/qwen35-2b-codemode-executor:v3` (Qwen3.5-2B, merged) | `POST /v1/chat/completions` (vLLM, tools, `qwen3_coder` parser, thinking off) |
 | Tools head | `ditto/qwen35-tools-head:t08-merged` (Qwen3.5-0.8B bi-encoder, merged) | `POST /v1/embeddings` (vLLM pooling runner) |
-| CPM span packer, **shadow only** | `ditto/qwen35-cpm-span:r24` (LoRA plus slots/count span head on public `Qwen/Qwen3.5-0.8B` at a pinned commit) | `POST /v1/cpm/pack` (`files/cpm_server.py`) |
+| CPM span packer, **shadow only** | `ditto/qwen35-cpm-span:recall-r48-m4-t6` (the `r48` LoRA plus slots/count span head on public `Qwen/Qwen3.5-0.8B` at a pinned commit, recall decoding) | `POST /v1/cpm/pack` (`files/cpm_server.py`) |
 
 **Inert by default.** Merging and applying this root creates nothing. Two
 switches, both `false`, turn it on in two reviewed applies:
@@ -82,9 +82,12 @@ backend --HTTPS 443, Bearer--> Caddy (TLS, bearer, exact routes) --internal net-
   model, and a revision already complete on disk is promoted at the next boot
   without another download. Checks: executor and tools head must be Qwen3.5
   checkpoints with `.safetensors`; the CPM adapter must be a plain LoRA with a
-  slots/count head trained on the pinned base revision; the base comes from
-  Hugging Face at commit `2fc06364…` and every file must match its pinned
-  SHA-256 (`main.tf` `cpm_base_sha256`).
+  slots/count head trained on the pinned base revision, and each of its four
+  files must match its pinned SHA-256 (`variables.tf` `cpm_sha256`: the
+  decoding rule in `cpm_server.py` belongs to that one checkpoint, so a
+  re-pushed tag fails closed); the base comes from Hugging Face at commit
+  `2fc06364…` and every file must match its pinned SHA-256 (`main.tf`
+  `cpm_base_sha256`).
 
 ## Serving and GPU memory
 
@@ -159,16 +162,31 @@ as `[timestamp] text`, joins them with a blank line, and refuses a document over
 over 2 MiB. The query is cut to 256 tokens. Response:
 
 ```json
-{"model": "ditto/qwen35-cpm-span-r24",
+{"model": "ditto/qwen35-cpm-span-recall-r48-m4-t6",
  "spans": [{"memory_index": 9, "start": 5, "end": 96, "text": " When they were at ...", "tokens": 27}],
- "span_count": 2, "packed_tokens": 50, "document_tokens": 4897,
+ "span_count": 2, "packed_tokens": 131, "document_tokens": 4897,
  "query_truncated": false, "forward_ms": 145.5}
 ```
 
 `start`/`end` are character offsets into that memory's own `text`, and
-`text` is the verbatim slice. Spans never cross memories, come in document
-order, and are at most 12. `span_count` is the count head's estimate (0 means
-nothing is relevant). The packer adds each quoted memory's date itself. One
+`text` is the verbatim slice. Spans never cross memories, never overlap, and
+come in document order. `span_count` is the count head's estimate; 0 means
+nothing is relevant and `spans` is empty. The packer adds each quoted
+memory's date itself.
+
+**Recall decoding** (`recall.py` on the CPM PoC branch, `span-v2.md` §14).
+Each of the 12 slots proposes its 4 best non-overlapping spans, scored by
+margin over that slot's "no span" score. Proposals are ranked by margin and
+deduplicated. The packet keeps the top `span_count` of them plus every one
+with a margin above −6, in rank order, skipping any that would take the packet
+past 200 tokens (the first is always kept, and is at most 96), and joins
+touching spans. The rule (`cpm_server.py` `RECALL_*`) was picked on
+calibration seed 108 only and is frozen with the checkpoint. With it `r48`
+held 0.966 of answers at 141 tokens on held-out 1.5k-token documents and
+0.962 at 140 on fresh seeds, against 0.808 at 61 for its count head alone;
+at 4–8k tokens it holds 0.90–0.92 at 145–148. "No answer" stayed at or above
+0.97. A 2B reader did not answer better from the larger packet
+(§14.5), which is why this stays shadow. One
 pack runs at a time; at most 8 wait, each up to 30 s, and the rest get 503.
 No log line holds request text.
 
@@ -195,11 +213,21 @@ Correctness, checked on the same run:
 - tools head: served vectors against the research encoder
   (`tools_model.embed`), 61 query and tool texts including one truncated
   query: minimum cosine **0.99989** against float32, 0.99987 against bfloat16;
-- CPM: the server against the research evaluation (`eval_multi.py multi
-  --clip-pairs`, float32) on 40 held-out 4–8k-token documents: identical span
-  sets on **40/40** in float32 and **38/40** in the shipped bfloat16 (the other
-  two keep the same span count with shifted boundaries). bfloat16 is the
-  default because float32 needs 8.2 GiB for an 8k-token document;
+- CPM (`r24` with count-head decoding, before the switch to recall): the
+  server against the research evaluation (`eval_multi.py multi --clip-pairs`,
+  float32) on 40 held-out 4–8k-token documents: identical span sets on
+  **40/40** in float32 and **38/40** in the shipped bfloat16 (the other two
+  keep the same span count with shifted boundaries). bfloat16 is the default
+  because float32 needs 8.2 GiB for an 8k-token document. The encoding and
+  forward pass are unchanged since; `r48` has the same base, LoRA rank and
+  head shape (K 12, spans up to 96 tokens), so memory peaks carry over;
+- CPM recall decoding: `cpm_server.decode_recall` against `recall.py`
+  (`slot_proposals` then `select` with the frozen rule) on the saved `r48`
+  head logits of every evaluated set (seeds 1–5, fresh seeds 11–15 and
+  calibration seed 108, each at 1.5k and 4–8k tokens): identical spans and
+  count on **3,004/3,004** documents, and the predictions hash to the
+  `preds_sha256` the four `recall-r48-m4-t6` evals recorded. No GPU run of
+  `r48` through the server yet: re-run the smoke test after activation;
 - the edge: 401 without the bearer on every route, 404 on `/metrics`,
   `/health`, `/tokenize`, `/pooling`, `/v1/completions`; thinking is off; no
   container log holds request text; a second `prepare` run promotes all four
@@ -317,7 +345,7 @@ gh workflow run infra-plan-apply.yml -f operation=apply -f root=aws-fast-executo
 | `DITTO_EXECUTOR_BASE_URL` | output `fast_executor_base_url` (`https://<executor_hostname>/v1`; the client appends `/chat/completions`, `/embeddings` or `/cpm/pack`) |
 | `DITTO_EXECUTOR_MODEL` | output `fast_executor_model` (`ditto/qwen35-2b-codemode-executor-v1`) |
 | tools-head model | output `fast_executor_tools_head_model` (`ditto/qwen35-tools-head-t08`) |
-| CPM packer model | output `fast_executor_cpm_model` (`ditto/qwen35-cpm-span-r24`; reported, not sent) |
+| CPM packer model | output `fast_executor_cpm_model` (`ditto/qwen35-cpm-span-recall-r48-m4-t6`; reported, not sent) |
 | `DITTO_EXECUTOR_API_KEY` | the value of output `fast_executor_api_key_secret_name` (step 3 copies it) |
 | `DITTO_EXECUTOR_ENABLED` | `true` only after the smoke test passes |
 

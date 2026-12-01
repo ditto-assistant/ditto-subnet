@@ -184,9 +184,9 @@ variable "cpm_repository" {
 }
 
 variable "cpm_revision" {
-  description = "Hippius Hub tag of the CPM span model."
+  description = "Hippius Hub tag of the CPM span model. files/cpm_server.py's RECALL_* decoding rule was calibrated for this checkpoint; change them together."
   type        = string
-  default     = "r24"
+  default     = "recall-r48-m4-t6"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.cpm_revision))
@@ -194,10 +194,29 @@ variable "cpm_revision" {
   }
 }
 
+variable "cpm_sha256" {
+  description = "SHA-256 of every file cpm_server.py loads from cpm_revision. prepare.py refuses a pull that differs, so a re-pushed tag fails closed. Change with cpm_revision."
+  type        = map(string)
+  default = {
+    "adapter_config.json"       = "153ae334ef6e464c171fadac80c3c94e16479b47261cc7c4fa26eecb02a9cdba"
+    "adapter_model.safetensors" = "df93495c137e0ccbfadcf59f37403bdde47dd67a97c37e669112761104bae8fe"
+    "head_meta.json"            = "1d9628ed81f69de6051f0746fbce5094d970c9dc5ed76702be58e1896d6853a7"
+    "span_head.safetensors"     = "66b2d6655daab1313f23121d74acab24d19a676002cbc03bfb8a5965a1d090b1"
+  }
+
+  validation {
+    condition = (
+      toset(keys(var.cpm_sha256)) == toset(["adapter_config.json", "adapter_model.safetensors", "head_meta.json", "span_head.safetensors"]) &&
+      alltrue([for v in values(var.cpm_sha256) : can(regex("^[0-9a-f]{64}$", v))])
+    )
+    error_message = "cpm_sha256 must pin exactly adapter_config.json, adapter_model.safetensors, head_meta.json and span_head.safetensors to lowercase hex SHA-256."
+  }
+}
+
 variable "cpm_served_name" {
   description = "Model id the CPM packer reports in its responses."
   type        = string
-  default     = "ditto/qwen35-cpm-span-r24"
+  default     = "ditto/qwen35-cpm-span-recall-r48-m4-t6"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$", var.cpm_served_name))

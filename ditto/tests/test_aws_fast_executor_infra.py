@@ -499,6 +499,35 @@ def test_span_adapter_must_match_the_pinned_base_and_head(tmp_path: Path) -> Non
         prepare.check_span_adapter(tmp_path, BASE_REVISION)
 
 
+def test_the_cpm_pull_is_pinned_file_by_file(tmp_path: Path) -> None:
+    # cpm_server.py's recall rule belongs to one checkpoint: the CPM pull
+    # checks every file it loads against variables.tf cpm_sha256.
+    _span_adapter(tmp_path)
+    digest = {
+        name: hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
+        for name in prepare.SPAN_ADAPTER_FILES
+    }
+    base = {"revision": BASE_REVISION}
+    spec = {"kind": "span_adapter", "base": "cpm_base", "sha256": digest}
+    config = {"models": {"cpm_base": base, "cpm": spec}}
+    prepare.check_for(spec, config)(tmp_path)
+    (tmp_path / "span_head.safetensors").write_bytes(b"re-pushed")
+    with pytest.raises(prepare.PrepareError, match="pinned sha256"):
+        prepare.check_for(spec, config)(tmp_path)
+    for pins in ({}, {k: v for k, v in digest.items() if k != "head_meta.json"}):
+        with pytest.raises(prepare.PrepareError, match="not all pinned"):
+            prepare.check_for({**spec, "sha256": pins}, config)
+
+
+def test_terraform_pins_the_cpm_revision_files() -> None:
+    block = re.search(r'variable "cpm_sha256" \{.*?default = \{(.*?)\n  \}', VARS, re.S)
+    assert block
+    names = set(re.findall(r'"([\w.-]+)"\s+= "[0-9a-f]{64}"', block.group(1)))
+    assert names == set(prepare.SPAN_ADAPTER_FILES)
+    assert 'default     = "recall-r48-m4-t6"' in VARS
+    assert "sha256 = var.cpm_sha256" in MAIN
+
+
 def test_pinned_hashes_are_enforced(tmp_path: Path) -> None:
     (tmp_path / "a.json").write_text("{}")
     good = hashlib.sha256(b"{}").hexdigest()

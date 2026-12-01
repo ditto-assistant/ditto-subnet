@@ -141,17 +141,18 @@ run "enabled_executor_shape" {
     error_message = "DITTO_EXECUTOR_MODEL stays the served name the backend already uses."
   }
   assert {
-    condition     = output.fast_executor_tools_head_model == "ditto/qwen35-tools-head-t08" && output.fast_executor_cpm_model == "ditto/qwen35-cpm-span-r24"
+    condition     = output.fast_executor_tools_head_model == "ditto/qwen35-tools-head-t08" && output.fast_executor_cpm_model == "ditto/qwen35-cpm-span-recall-r48-m4-t6"
     error_message = "The embeddings and CPM model ids are published."
   }
   assert {
     condition = (
       local.executor_config.models.executor.revision == "v3" &&
       local.executor_config.models.tools_head.revision == "t08-merged" &&
-      local.executor_config.models.cpm.revision == "r24" &&
+      local.executor_config.models.cpm.revision == "recall-r48-m4-t6" &&
+      local.executor_config.models.cpm.sha256["span_head.safetensors"] == "66b2d6655daab1313f23121d74acab24d19a676002cbc03bfb8a5965a1d090b1" &&
       local.executor_config.models.cpm_base.revision == "2fc06364715b967f1860aea9cf38778875588b17"
     )
-    error_message = "The boot pulls executor v3, tools head t08-merged and CPM r24 on the pinned base."
+    error_message = "The boot pulls executor v3, tools head t08-merged and CPM recall-r48-m4-t6 (files pinned) on the pinned base."
   }
 }
 
@@ -175,7 +176,7 @@ run "user_data_serves_the_contract" {
       "--kv-cache-memory-bytes '4294967296'", "--kv-cache-memory-bytes '536870912'",
       "--served-model-name 'ditto/qwen35-tools-head-t08'", "--runner pooling --convert embed",
       "--pooler-config '{\"pooling_type\": \"LAST\", \"use_activation\": true}'",
-      "--model-name 'ditto/qwen35-cpm-span-r24'", "--gpu-memory-gib '4'",
+      "--model-name 'ditto/qwen35-cpm-span-recall-r48-m4-t6'", "--gpu-memory-gib '4'",
       "export VLLM_API_KEY=\"$(cat /run/secrets/executor-api-key)\"",
     ] : strcontains(local.user_data, flag)])
     error_message = "The three servers get their contract flags, the memory split, and a file-sourced key."

@@ -1,18 +1,24 @@
 """Shadow CPM span packer: POST /v1/cpm/pack on the fast executor host.
 
-Serves ditto/qwen35-cpm-span (Qwen3.5-0.8B, a merged LoRA, and a slots span
-head with a count head; research code docs/research/cpm/span_v2 on the CPM
-PoC branch). Given a query and the user's memories, it returns the verbatim
-spans of those memories the model marks relevant. Shadow only: a caller logs
-the result beside its production packet and never hands it to a reader.
+Serves ditto/qwen35-cpm-span:recall-r48-m4-t6 (Qwen3.5-0.8B, a merged LoRA,
+and a slots span head with a count head; research code
+docs/research/cpm/span_v2 on the CPM PoC branches, write-up span-v2.md §14).
+Given a query and the user's memories, it returns the verbatim spans of those
+memories the model marks relevant. Shadow only: a caller logs the result
+beside its production packet and never hands it to a reader.
 
-The pipeline is eval_multi.py's `multi` mode with `--clip-pairs`:
+The pipeline is eval_multi.py's `multi` encoding with `--clip-pairs`, decoded
+by recall.py's `apply` with the checkpoint's frozen rule (RECALL_* below):
 - each memory renders as "[timestamp] text" and memories join with a blank
   line into one document;
 - the base chat template (thinking off) puts the query, cut to 256 tokens,
   before the document;
-- the count head picks n; the n best non-overlapping slot spans, each inside
-  one memory, are returned in document order.
+- each of the K slots proposes its RECALL_TOP_M best non-overlapping spans,
+  each inside one memory, scored by margin over the slot's null score;
+- the count head's n = 0 means "no answer" (no spans); otherwise the top n
+  proposals plus every proposal above RECALL_MARGIN are kept in rank order
+  while the packet stays within RECALL_BUDGET tokens, and touching spans
+  join. Spans are returned in document order.
 Decoding runs in float64 on the CPU with ties to the earliest position.
 
 Bounds: one forward pass at a time, at most MAX_WAITING requests waiting and
@@ -44,7 +50,7 @@ SYSTEM_PROMPT = (
 DOC_OPEN, DOC_CLOSE = "<Document>", "</Document>"
 SEPARATOR = "\n\n"
 QUERY_MAX_TOKENS = 256
-MAX_DOC_TOKENS = 8192  # the r24 model was checked on 4-8k-token documents
+MAX_DOC_TOKENS = 8192  # the r48 model was checked on 4-8k-token documents
 MAX_DOC_CHARS = 200_000  # rejects before tokenizing
 MAX_QUERY_CHARS = 8_000
 MAX_MEMORIES = 2_000
@@ -52,6 +58,14 @@ MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_WAITING = 8
 TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 HEAD_FILE = "span_head.safetensors"
+# recall.py's rule for r48, as recorded in the recall-r48-m4-t6 revision
+# (gate "count", top_m 4, extra 0, tau -6.0, budget 200, no widening). It was
+# picked on calibration seed 108 only and belongs to that checkpoint, which
+# prepare.py pins by SHA-256. Do not tune these here.
+RECALL_TOP_M = 4  # proposals per slot
+RECALL_EXTRA = 0  # proposals kept past the count head's n
+RECALL_MARGIN = -6.0  # also keep every proposal whose margin is above this
+RECALL_BUDGET = 200  # packet tokens; a span that would overflow is skipped
 
 
 class RequestError(Exception):
@@ -185,10 +199,11 @@ def encode(tok, query: str, document: Document) -> Encoded:
     return Encoded(ids, first, last, rel, seg, truncated)
 
 
-# --- decoding (multi_model.decode: slots, count head, clipped to memories) ---
+# --- decoding (recall.py: slot proposals, count gate, margin, budget) -------
 
 
 def _same_segment(seg, max_span: int):
+    """ok[i, o]: tokens i and i + o sit in the same memory (seg >= 0)."""
     import numpy as np
 
     seg = np.asarray(seg, dtype=np.int64)
@@ -198,76 +213,121 @@ def _same_segment(seg, max_span: int):
     return np.stack(cols, 1)
 
 
-def _best_span(s, t, max_span: int, ok):
-    """Best (i, j, score), i <= j < i + max_span, inside `ok`; float64."""
-    import numpy as np
+def slot_proposals(logits, k: int, max_span: int, seg, top_m: int):
+    """recall.slot_proposals: [(margin, i, j, slot, rank)], count logits.
 
-    n = s.shape[0]
-    grid = np.full((n, max_span), -np.inf)
-    for k in range(min(max_span, n)):
-        grid[: n - k, k] = s[: n - k] + t[k:]
-    grid[~ok] = -np.inf
-    if not np.isfinite(grid).any():
-        return None
-    i, k = divmod(int(np.argmax(grid)), max_span)  # first maximum, row-major
-    return i, i + k, float(grid[i, k])
-
-
-def _fill(props, k: int) -> list[tuple[int, int]]:
-    """Top-k non-overlapping proposals (score, then position), in order."""
-    taken: list[tuple[int, int]] = []
-    for _, i, j in sorted(props):
-        if len(taken) == k:
-            break
-        if any(i <= b and a <= j for a, b in taken):
-            continue
-        taken.append((i, j))
-    return sorted(taken)
-
-
-def decode_count(logits, k: int, max_span: int, seg) -> tuple[list, int]:
-    """Spans as document-token (start, end), and the count head's n.
-
-    logits: float64 [n + 1, 2k + k + 1], rows are the document tokens then
-    the null position (the last input token)."""
+    logits: [n + 1, 2k + k + 1], rows are the document tokens then the null
+    position (the last input token). i and j are document-token positions.
+    Each slot proposes its `top_m` best spans (i <= j < i + max_span, inside
+    one memory), each the first maximum in row-major order after removing
+    every span that overlaps the ones it already proposed."""
     import numpy as np
 
     full = np.asarray(logits, dtype=np.float64)
     n = full.shape[0] - 1
     sub = full[:, : 2 * k]
-    n_hat = int(np.argmax(full[n, 2 * k :]))
+    count = full[n, 2 * k :]
     ok = _same_segment(seg, max_span)
-    props = []
+    ii = np.arange(n)[:, None]
+    jj = ii + np.arange(max_span)[None, :]
+    out = []
     for slot in range(k):
         s, t = sub[:n, 2 * slot], sub[:n, 2 * slot + 1]
         null = float(sub[n, 2 * slot] + sub[n, 2 * slot + 1])
-        best = _best_span(s, t, max_span, ok)
-        if best is not None:
-            props.append((null - best[2], best[0], best[1]))
-    return _fill(props, n_hat), n_hat
+        grid = np.full((n, max_span), -np.inf)
+        for o in range(min(max_span, n)):
+            grid[: n - o, o] = s[: n - o] + t[o:]
+        grid[~ok] = -np.inf
+        for rank in range(top_m):
+            i, o = divmod(int(np.argmax(grid)), max_span)
+            score = float(grid[i, o])
+            if score == -np.inf:
+                break
+            j = i + o
+            out.append((score - null, i, i + o, slot, rank))
+            grid[(ii <= j) & (jj >= i)] = -np.inf
+    return out, count
+
+
+def merge_spans(spans) -> list[tuple[int, int]]:
+    """recall.merge: join overlapping or touching spans."""
+    out: list[list[int]] = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return [(a, b) for a, b in out]
+
+
+def select_recall(props, n_hat: int) -> list[tuple[int, int]]:
+    """recall.select with the RECALL_* rule (count gate, no widening)."""
+    ranked = sorted(
+        (p for p in props if p[4] < RECALL_TOP_M), key=lambda p: (-p[0], p[1], p[2])
+    )
+    taken: list[tuple] = []
+    for p in ranked:
+        if any(p[1] <= q[2] and q[1] <= p[2] for q in taken):
+            continue
+        taken.append(p)
+    if n_hat == 0:
+        return []
+    chosen: list[tuple[int, int]] = []
+    for r, p in enumerate(taken):
+        if not (r < n_hat + RECALL_EXTRA or p[0] > RECALL_MARGIN):
+            continue
+        trial = merge_spans([*chosen, (p[1], p[2])])
+        if chosen and sum(b - a + 1 for a, b in trial) > RECALL_BUDGET:
+            continue
+        chosen = trial
+    return chosen
+
+
+def decode_recall(logits, k: int, max_span: int, seg) -> tuple[list, int]:
+    """Spans as sorted, disjoint document-token (start, end), and the count
+    head's n (its first maximum)."""
+    import numpy as np
+
+    props, count = slot_proposals(logits, k, max_span, seg, RECALL_TOP_M)
+    n_hat = int(np.argmax(count))
+    return select_recall(props, n_hat), n_hat
 
 
 def spans_out(e: Encoded, doc: Document, memories: list[Memory], spans) -> list:
-    """Document-token spans -> offsets into each memory's own text."""
+    """Document-token spans -> offsets into each memory's own text.
+
+    A joined span is reported per memory: every proposal sits inside one
+    memory and a separator token belongs to none, so a span only splits here
+    if two memories ever touched with no separator token between them."""
     out = []
     for i, j in spans:
-        idx = e.seg[i]
-        start, end, text_start = doc.bounds[idx]
-        a = e.offsets[e.first + i][0]
-        b = min(e.offsets[e.first + j][1], end)
-        lo, hi = max(a, text_start) - text_start, b - text_start
-        if hi <= lo:  # only the "[timestamp] " the caller adds itself
-            continue
-        out.append(
-            {
-                "memory_index": idx,
-                "start": lo,
-                "end": hi,
-                "text": memories[idx].text[lo:hi],
-                "tokens": j - i + 1,
-            }
-        )
+        start = i
+        for x in range(i + 1, j + 2):
+            if x <= j and e.seg[x] == e.seg[start]:
+                continue
+            if e.seg[start] >= 0:
+                item = _span_item(e, doc, memories, start, x - 1)
+                if item is not None:
+                    out.append(item)
+            start = x
     return out
+
+
+def _span_item(e: Encoded, doc: Document, memories: list[Memory], i: int, j: int):
+    idx = e.seg[i]
+    _, end, text_start = doc.bounds[idx]
+    a = e.offsets[e.first + i][0]
+    b = min(e.offsets[e.first + j][1], end)
+    lo, hi = max(a, text_start) - text_start, b - text_start
+    if hi <= lo:  # only the "[timestamp] " the caller adds itself
+        return None
+    return {
+        "memory_index": idx,
+        "start": lo,
+        "end": hi,
+        "text": memories[idx].text[lo:hi],
+        "tokens": j - i + 1,
+    }
 
 
 # --- model -------------------------------------------------------------------
@@ -384,7 +444,7 @@ class Engine:
             self.torch.cuda.empty_cache()
             raise RequestError(503, "out of GPU memory; retry later") from None
         forward_ms = (time.monotonic() - started) * 1000
-        spans, n_hat = decode_count(logits, self.k, self.max_span, e.seg)
+        spans, n_hat = decode_recall(logits, self.k, self.max_span, e.seg)
         out = spans_out(e, doc, memories, spans)
         return {
             "spans": out,
