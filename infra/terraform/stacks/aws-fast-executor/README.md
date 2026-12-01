@@ -412,8 +412,17 @@ curl -sS -o /dev/null -w '%{http_code}\n' -K "$cfg" "$host/metrics"   # expect 4
   served name, memory setting, `prepare.py` or `cpm_server.py` needs a new
   instance: flip `enable_fast_executor` off and back on (two reviewed applies,
   see Teardown step 1).
-- **Stop/start changes the public IP.** It is ephemeral, so update
-  `fast_executor_ipv4` in `gcp-platform` after any stop and start.
+- **Stop/start or replacement changes the public IP.** It is ephemeral.
+  Keep the DNS name from pointing at a released address:
+  1. Before an off apply or a stop, set the backend's `DITTO_EXECUTOR_ENABLED`
+     to `false`.
+  2. In the PR that brings the host back (the on apply or the start), also
+     set `fast_executor_ipv4` in `gcp-platform` to `""`, and apply
+     `gcp-platform` so the record is deleted.
+  3. After the aws-fast-executor apply, open a `gcp-platform` PR setting
+     `fast_executor_ipv4` to the new `fast_executor_public_ip`. Merge it, then
+     plan and apply.
+  4. Run the smoke test, then set `DITTO_EXECUTOR_ENABLED` back to `true`.
 
 ## Teardown
 
