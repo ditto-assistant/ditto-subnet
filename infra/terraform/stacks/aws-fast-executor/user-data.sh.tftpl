@@ -36,7 +36,7 @@ apt-get update
 apt-get install -y --no-install-recommends ca-certificates curl python3-venv
 
 fetch() {
-  curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 5 -o "$2" "$1"
+  curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$2" "$1"
 }
 fetch "$${nvidia_repo}3bf863cc.pub" "$workdir/nvidia.asc"
 echo '${nvidia_apt_key_sha256}  '"$workdir/nvidia.asc" | sha256sum --check --strict

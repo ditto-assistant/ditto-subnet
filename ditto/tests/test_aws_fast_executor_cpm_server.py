@@ -597,3 +597,16 @@ def test_a_stalled_body_releases_its_connection(server) -> None:
     assert b"\r\nConnection: close\r\n" in reply
     assert engine.seen == []
     assert json.loads(logs[-1])["exception"] == "TimeoutError"
+
+
+def test_an_error_reply_to_a_vanished_client_is_swallowed() -> None:
+    handler = cs.make_handler(cs.Service(FakeEngine(), "m", KEY, queue_timeout=1))
+    replying = object.__new__(handler)  # no socket: only the helper is exercised
+    replying.close_connection = False
+
+    def gone(*_args, **_kwargs):
+        raise BrokenPipeError
+
+    replying._send = gone
+    replying._send_quietly(500, {"error": "internal error"}, close=False)
+    assert replying.close_connection is True

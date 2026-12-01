@@ -91,8 +91,8 @@ variable "executor_hostname" {
   default     = ""
 
   validation {
-    condition     = var.executor_hostname == "" || can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$", var.executor_hostname))
-    error_message = "executor_hostname must be empty or a lowercase fully qualified DNS name."
+    condition     = var.executor_hostname == "" || can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+heyditto\\.ai$", var.executor_hostname))
+    error_message = "executor_hostname must be empty or a lowercase name under heyditto.ai (the zone gcp-platform's fast_executor_hostname can serve)."
   }
 }
 

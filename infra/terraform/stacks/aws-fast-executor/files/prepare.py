@@ -367,7 +367,8 @@ def install(
 @contextlib.contextmanager
 def hippius_login(username: str, password: str):
     """Log hippius-hub in under a private HOME, deleted on exit."""
-    home = Path(tempfile.mkdtemp(dir=STATE_DIR, prefix=".hippius-home-"))
+    # RUN_DIR is tmpfs: an abrupt stop cannot leave the saved login on disk.
+    home = Path(tempfile.mkdtemp(dir=RUN_DIR, prefix=".hippius-home-"))
     previous_home = os.environ.get("HOME")
     try:
         # hippius_hub resolves ~/.cache/hippius/hub when it is imported, so the

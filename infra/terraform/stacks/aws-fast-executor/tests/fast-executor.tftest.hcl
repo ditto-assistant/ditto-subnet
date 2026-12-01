@@ -24,7 +24,7 @@ mock_provider "aws" {
 }
 
 variables {
-  executor_hostname = "executor.example.com"
+  executor_hostname = "executor.test.heyditto.ai"
 }
 
 run "merging_creates_nothing" {
@@ -133,7 +133,7 @@ run "enabled_executor_shape" {
     error_message = "The code bucket is private."
   }
   assert {
-    condition     = output.fast_executor_base_url == "https://executor.example.com/v1"
+    condition     = output.fast_executor_base_url == "https://executor.test.heyditto.ai/v1"
     error_message = "DITTO_EXECUTOR_BASE_URL is https://<hostname>/v1."
   }
   assert {
@@ -312,6 +312,14 @@ run "rejects_a_split_the_executor_cannot_start_into" {
     cpm_gpu_memory_gib    = 8
   }
   expect_failures = [var.cpm_gpu_memory_gib]
+}
+
+run "rejects_a_hostname_outside_the_dns_zone" {
+  command = plan
+  variables {
+    executor_hostname = "executor.example.com"
+  }
+  expect_failures = [var.executor_hostname]
 }
 
 run "rejects_another_aws_account" {

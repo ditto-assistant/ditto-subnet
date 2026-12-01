@@ -534,6 +534,14 @@ def make_handler(service: Service, log=print):
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_quietly(self, status: int, payload: dict, close: bool) -> None:
+            # An error reply to a client that already went away must not escape
+            # do_POST: the request is still logged.
+            try:
+                self._send(status, payload, close=close)
+            except OSError:
+                self.close_connection = True
+
         def log_message(self, *args) -> None:  # the default logs the request line
             pass
 
@@ -569,10 +577,12 @@ def make_handler(service: Service, log=print):
                 self._send(200, result)
             except RequestError as error:
                 status = error.status
-                self._send(status, {"error": str(error)}, close=not body_read)
+                self._send_quietly(status, {"error": str(error)}, close=not body_read)
             except Exception as error:  # never echo: a message could quote input
                 info = {"exception": type(error).__name__}
-                self._send(500, {"error": "internal error"}, close=not body_read)
+                self._send_quietly(
+                    500, {"error": "internal error"}, close=not body_read
+                )
             elapsed = (time.monotonic() - started) * 1000
             log(
                 json.dumps(
