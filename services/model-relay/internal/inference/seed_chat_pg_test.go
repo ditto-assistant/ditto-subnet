@@ -332,3 +332,43 @@ func TestExchangeSeedFieldsPositiveAndNonpositiveOmission(t *testing.T) {
 		t.Fatalf("unexpected exchange seed fields: %s", w.Body.String())
 	}
 }
+
+// A seed call books its spend into seed_cost_microusd and, like every request,
+// stores it in its own row's ledger_cost_microusd, but it never reaches the run
+// ledger (SN-508). The settle outcome the #3271 trace fields come from must
+// therefore report no run-ledger cost for it.
+func TestSeedChatSettleReportsNoRunLedgerCost(t *testing.T) {
+	f := seedFixture(t, "http://127.0.0.1:1", 1_000_000, 18, true)
+	nonce := uuid.New()
+	testutil.SeedSQL(t, f.pool,
+		`INSERT INTO inference_requests (grant_id, nonce, generation, status, request_kind, model,
+		    reserved_tokens, max_chargeable_tokens, prompt_tokens, completion_tokens, cost_microusd, started_at)
+		 VALUES ($1, $2, 1, 'started', 'seed_chat', $3, 4096, 4096, 0, 0, 0, now())`,
+		f.grantID, nonce, seedModelPin)
+	testutil.SeedSQL(t, f.pool,
+		`UPDATE inference_grants SET seed_active_requests = 1, seed_request_count = 1 WHERE grant_id = $1`, f.grantID)
+
+	outcome := &settleOutcome{
+		status: "completed", usageAvailable: true,
+		promptTokens: 50, completionTokens: 200, costMicrousd: 10,
+	}
+	if _, _, err := f.deps.settleRequest(t.Context(),
+		&proxyHeaders{grant: f.grantID, generation: 1, nonce: nonce}, outcome); err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+	var rowLedger, seedCost, qaLedger int64
+	if err := f.pool.QueryRow(t.Context(),
+		`SELECT r.ledger_cost_microusd, g.seed_cost_microusd, g.ledger_cost_microusd
+		   FROM inference_requests r JOIN inference_grants g USING (grant_id)
+		  WHERE r.grant_id = $1 AND r.nonce = $2`, f.grantID, nonce).
+		Scan(&rowLedger, &seedCost, &qaLedger); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if rowLedger != 19 || seedCost != 19 || qaLedger != 0 {
+		t.Fatalf("seed settle: row=%d seed=%d run ledger=%d", rowLedger, seedCost, qaLedger)
+	}
+	if outcome.ledgerCostMicrousd != nil || outcome.ledgerCostAfter != nil {
+		t.Fatalf("seed call must report no run-ledger cost: booked=%v after=%v",
+			outcome.ledgerCostMicrousd, outcome.ledgerCostAfter)
+	}
+}

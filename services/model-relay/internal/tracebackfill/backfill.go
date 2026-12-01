@@ -394,7 +394,7 @@ func inferenceRecord(r postgres.ListInferenceRequestsForBackfillRow) *traces.Rec
 		},
 		Usage: &traces.Usage{
 			PromptTokens: r.PromptTokens, CompletionTokens: r.CompletionTokens, CostMicrousd: r.CostMicrousd,
-			UsageAvailable: r.Status == "completed", LedgerCostMicrousd: backfilledLedgerCost(r.LedgerCostMicrousd),
+			UsageAvailable: r.Status == "completed", LedgerCostMicrousd: backfilledLedgerCost(r.RequestKind, r.LedgerCostMicrousd),
 		},
 		Outcome: &traces.Outcome{Status: r.Status, StartedAt: started, CompletedAt: completed},
 	}
@@ -402,11 +402,13 @@ func inferenceRecord(r postgres.ListInferenceRequestsForBackfillRow) *traces.Rec
 
 // backfilledLedgerCost is the row's booked ledger cost (#3271), or nil. A row
 // settled before the ledger existed holds the column default 0, which is not
-// a booked zero, so only a positive figure is exported. The grant's running
-// total at the time (grant.ledger_cost_after) was never recorded, so a
-// backfill record never carries it.
-func backfilledLedgerCost(ledger int64) *int64 {
-	if ledger <= 0 {
+// a booked zero, so only a positive figure is exported. A seed_chat row keeps
+// its seed spend in the same column but books it to seed_cost_microusd, never
+// the run ledger (SN-508), so it exports nothing. The grant's running total at
+// the time (grant.ledger_cost_after) was never recorded, so a backfill record
+// never carries it.
+func backfilledLedgerCost(kind string, ledger int64) *int64 {
+	if kind == traces.KindSeedChat || ledger <= 0 {
 		return nil
 	}
 	return &ledger
