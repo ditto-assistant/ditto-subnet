@@ -484,7 +484,8 @@ def test_servers_get_the_serving_contract_and_an_explicit_memory_split() -> None
     for flag in (
         "--served-model-name '${served_model_name}'",
         "--max-model-len '${max_model_len}'",
-        "--enable-auto-tool-choice --tool-call-parser qwen3_coder --enable-prompt-tokens-details",
+        "--enable-auto-tool-choice --tool-call-parser qwen3_coder "
+        "--enable-prompt-tokens-details",
         """--default-chat-template-kwargs '{"enable_thinking": false}'""",
         "--kv-cache-memory-bytes '${executor_kv_cache_bytes}'",
         "--gpu-memory-utilization 0.5",
