@@ -190,7 +190,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--clip-pairs", action="store_true")
     ap.add_argument("--no-count", action="store_true", help="ignore a count head")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument(
+        "--fast-kernels",
+        action="store_true",
+        help="research only: use flash-linear-attention if installed",
+    )
     args = ap.parse_args(argv)
+    if args.fast_kernels:
+        mm.allow_fast_kernels()
 
     import torch
     from safetensors.torch import load_file, save_file

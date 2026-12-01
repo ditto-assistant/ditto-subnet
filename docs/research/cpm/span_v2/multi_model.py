@@ -53,13 +53,26 @@ class EncodedMulti:
     doc_tokens: tuple[int, int]  # [first, last] input positions of the doc
     offsets: list[tuple[int, int]]  # per input token, in document chars
     gold: tuple[tuple[int, int], ...]  # sorted, disjoint, inclusive
+    # Input positions left out of the training loss (`ignore_unlabelled`).
+    ignore: tuple[int, ...] = ()
 
     @property
     def null_pos(self) -> int:
         return len(self.input_ids) - 1
 
 
-def encode(tok, ex: dict, level: str, max_span: int) -> EncodedMulti:
+def encode(
+    tok, ex: dict, level: str, max_span: int, ignore_unlabelled: bool = False
+) -> EncodedMulti:
+    """Template-encode one example with its gold at `level` as token spans.
+
+    `ignore_unlabelled` (graded relevance, span-v2.md §14): in a document with
+    gold, the tokens of every evidence memory (`relevant`) that holds no gold
+    span at this level are recorded in `ignore`, so the loss neither rewards
+    nor punishes pointing at them. These are the generator's "needed" memories
+    with no labelled string: identity lines, struck or proposed entries, a
+    glossary line. Null documents keep every token as a negative.
+    """
     text, d0 = sm.render(tok, ex["query"], ex["doc"])
     d1 = d0 + len(ex["doc"])
     enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
@@ -80,7 +93,43 @@ def encode(tok, ex: dict, level: str, max_span: int) -> EncodedMulti:
     for a, b in spans:
         if b - a + 1 > max_span:
             raise RuntimeError(f"gold span over {max_span} tokens in {ex['case_id']}")
-    return EncodedMulti(ids, (first, last), rel, tuple((a, b) for a, b in spans))
+    ignore: list[int] = []
+    if ignore_unlabelled and spans:
+        by_pair: dict[int, list[int]] = {}
+        pairs, j = ex["pairs"], 0
+        for i in doc_pos:  # tokens and pairs are both in document order
+            while j < len(pairs) and pairs[j]["end"] < rel[i][1]:
+                j += 1
+            if j < len(pairs) and rel[i][0] >= pairs[j]["start"]:
+                by_pair.setdefault(j, []).append(i)
+        for j, pos in sorted(by_pair.items()):
+            if not pairs[j]["relevant"]:
+                continue
+            if any(a <= pos[-1] and pos[0] <= b for a, b in spans):
+                continue
+            ignore.extend(pos)
+    return EncodedMulti(
+        ids, (first, last), rel, tuple((a, b) for a, b in spans), tuple(ignore)
+    )
+
+
+def allow_fast_kernels() -> None:
+    """Research only: let transformers use flash-linear-attention if installed.
+
+    The scorer refuses unpinned kernel packages (`cpm_scorer.model._pin_kernels`)
+    so that scoring runs the pure-torch path. Training is not scoring: with
+    this, Qwen3.5's gated delta layers run fla's Triton kernels (2.2x as
+    fast for training on 4-8k documents). Scoring must still use the default path;
+    span-v2.md §14 checks the two agree.
+    """
+    from cpm_scorer import model as m
+
+    def pin_conv_only() -> None:
+        import transformers.models.qwen3_5.modeling_qwen3_5 as mq
+
+        mq.causal_conv1d_fn = m.shift_causal_conv1d
+
+    m._pin_kernels = pin_conv_only
 
 
 def build_head(
@@ -165,6 +214,10 @@ def loss(
     if kind == "slots":
         pos = torch.tensor(_slot_positions(e), device=logits.device)
         sub = logits[pos][:, : 2 * k]  # [n + 1, 2k]; row n is null
+        if e.ignore:
+            drop = torch.zeros(n + 1, 1, dtype=torch.bool, device=logits.device)
+            drop[torch.tensor(e.ignore, device=logits.device) - first] = True
+            sub = sub.masked_fill(drop, float("-inf"))
         count_loss = 0.0
         if logits.shape[1] > 2 * k:  # count columns at the null position
             target = torch.tensor([min(len(e.gold), k)], device=logits.device)
