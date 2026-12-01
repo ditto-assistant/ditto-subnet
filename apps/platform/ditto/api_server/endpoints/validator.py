@@ -138,6 +138,7 @@ from ditto.api_models.weight_receipt import (
     SubmitWeightReceiptResponse,
     weight_receipt_signing_message,
 )
+from ditto.api_server import harness_oom_policy
 from ditto.api_server.anti_copy_comparison import ANTI_COPY_ALGORITHM_VERSION
 from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.attestation import expected_netuid
@@ -336,7 +337,12 @@ from ditto.db.queries.confirmation_scores import (
     confirmation_history_by_agent,
     fold_eligible_seeds_by_agent,
 )
+from ditto.db.queries.copy_hold_reference import (
+    PROVENANCE_KEY as COPY_HOLD_REFERENCE_PROVENANCE_KEY,
+)
+from ditto.db.queries.copy_hold_reference import derive_reference_public_release
 from ditto.db.queries.desired_era_backlog import desired_era_work_outstanding
+from ditto.db.queries.harness_memory import record_harness_memory
 from ditto.db.queries.heartbeats import (
     HeartbeatProgressRegressionError,
     _validate_same_lease_progress,
@@ -6973,6 +6979,14 @@ async def fail_job(
                 payload.reason == "sandbox_oom"
                 and payload.failure_detail != HARNESS_OOM_FAILURE_DETAIL
             )
+            # A proven harness OOM counts against the agent only on leases
+            # issued from the published effective time (SN-488). Before it,
+            # it is parked as no-fault infrastructure under its own detail.
+            grace_oom = (
+                payload.reason == "sandbox_oom"
+                and payload.failure_detail == HARNESS_OOM_FAILURE_DETAIL
+                and not harness_oom_policy.harness_oom_charged(ticket.issued_at)
+            )
             if grant_spent_allowance and payload.reason == "infrastructure":
                 # Correct both billing and diagnosis. The stuck-list withdraws
                 # only on named agent codes; leaving budget_evidence_absent
@@ -6998,6 +7012,20 @@ async def fail_job(
                     payload.validator_hotkey,
                     payload.failure_detail,
                 )
+            elif grace_oom:
+                ticket.failure_reason = "infrastructure"
+                ticket.failure_detail = (
+                    harness_oom_policy.HARNESS_OOM_GRACE_FAILURE_DETAIL
+                )
+                logger.warning(
+                    "harness OOM on a lease issued before the charge takes "
+                    "effect parked as infrastructure agent=%s validator=%s "
+                    "lease_issued_at=%s effective_at=%s",
+                    payload.agent_id,
+                    payload.validator_hotkey,
+                    ticket.issued_at,
+                    harness_oom_policy.HARNESS_OOM_CHARGE_EFFECTIVE_AT.isoformat(),
+                )
             else:
                 ticket.failure_reason = payload.reason
                 ticket.failure_detail = payload.failure_detail
@@ -7009,6 +7037,20 @@ async def fail_job(
                 ticket.attempt_count if payload.container_log_tail is not None else None
             )
             ticket.failed_at = now
+            if payload.harness_memory is not None:
+                # SN-500 operator telemetry, recorded with the stored (post-
+                # classification) reason; a savepoint, never fails the report.
+                await record_harness_memory(
+                    session,
+                    agent_id=ticket.agent_id,
+                    bench_version=ticket.bench_version,
+                    validator_hotkey=payload.validator_hotkey,
+                    lease_issued_at=ticket.issued_at,
+                    outcome="failed",
+                    telemetry=payload.harness_memory,
+                    failure_reason=ticket.failure_reason,
+                    failure_detail=ticket.failure_detail,
+                )
             if ticket.failure_reason == "infrastructure" or platform_revoked:
                 # Keep the historical cooldown timestamp as evidence/UI context;
                 # it cannot make the exhausted ticket claimable.
@@ -7788,6 +7830,17 @@ async def submit_score(
             dueling_season_id=dueling_season_id,
             dueling=dueling,
         )
+        if payload.harness_memory is not None:
+            # SN-500 operator telemetry; a savepoint, never fails the score.
+            await record_harness_memory(
+                session,
+                agent_id=agent_id,
+                bench_version=ticket.bench_version,
+                validator_hotkey=payload.validator_hotkey,
+                lease_issued_at=ticket.issued_at,
+                outcome="scored",
+                telemetry=payload.harness_memory,
+            )
         # Phase B2: a season-seeded rotation re-score is also that duel
         # seed's confirmation record (no-op for every canonical ticket), with
         # the run's audited cost evidence as a single-seed retest records it.
@@ -8082,6 +8135,18 @@ async def submit_score(
                 if decision.held:
                     await preserve_desired_authority(session, now=audit_now)
                     reference_provenance = reference_corpus_provenance()
+                    # SN-499: record whether the matched agent was already
+                    # public at upload, so the operator queue can rule forks
+                    # of a public release first. Evidence only.
+                    reference_release = (
+                        await derive_reference_public_release(
+                            session,
+                            reference_agent_id=decision.duplicate_of,
+                            held_uploaded_at=submitted_at_utc,
+                        )
+                        if decision.duplicate_of is not None
+                        else None
+                    )
                     agent.status = AgentStatus.ATH_PENDING_REVIEW
                     agent.duplicate_of = decision.duplicate_of
                     agent.review_reason = decision.reason
@@ -8127,6 +8192,15 @@ async def submit_score(
                                 **(
                                     {"trigger": "unreleased_copy"}
                                     if unreleased_copy_hold
+                                    else {}
+                                ),
+                                **(
+                                    {
+                                        COPY_HOLD_REFERENCE_PROVENANCE_KEY: (
+                                            reference_release.as_provenance()
+                                        )
+                                    }
+                                    if reference_release is not None
                                     else {}
                                 ),
                             },

@@ -36,6 +36,7 @@ from ditto.api_models.validator import (
     BenchmarkRuntimeSettings,
     ConfirmationDatasetPin,
     FailJobResponse,
+    HarnessMemoryTelemetry,
     JobResponse,
     LedgerEntry,
     LedgerResponse,
@@ -3434,6 +3435,95 @@ class TestRunOnce:
         assert "slot-0" not in worker._resource_blocked_until
         platform.submit_score.assert_awaited_once()
 
+    async def test_host_memory_pressure_is_infrastructure_and_blocks_the_slot(
+        self,
+    ) -> None:
+        """SN-488: genuine infra stays infra while a harness OOM is the agent's.
+
+        The counterpart of the test above. A kill the scorer cannot pin on the
+        harness's own cap is handed back as ``infrastructure`` (Platform parks
+        it for an operator retry and never charges the miner), and the slot
+        rests so the host can recover.
+        """
+        jobs = [_job("5MinerA" + "x" * 41)]
+        platform = _platform_with_ledger(jobs=jobs, ledger=[])
+        dittobench = MagicMock()
+        dittobench.preflight = AsyncMock()
+        dittobench.score_tarball = AsyncMock(
+            side_effect=ValidatorInfrastructureError("host_memory_pressure")
+        )
+        dittobench.last_details = {}
+        worker = ValidatorWorker(
+            config=_config(),
+            platform=platform,
+            dittobench=dittobench,
+            chain=MagicMock(),
+            keypair=MagicMock(sign=MagicMock(return_value=b"\x01" * 64)),
+        )
+
+        await worker.run_once(set_weights=False)
+
+        reason = platform.report_ticket_failed.await_args.args[1]
+        assert reason == "infrastructure"
+        assert "slot-0" not in worker._healthy_slots
+        assert "slot-0" in worker._resource_blocked_until
+
+    async def test_harness_memory_reaches_platform_with_score_and_failure(
+        self,
+    ) -> None:
+        """SN-500: measured memory rides with both outcomes, unsigned."""
+        telemetry = HarnessMemoryTelemetry(
+            peak_bytes=1900 << 20,
+            p50_bytes=600 << 20,
+            p95_bytes=1700 << 20,
+            samples=812,
+            sampled_seconds=1624.0,
+            limit_bytes=2048 << 20,
+        )
+        jobs = [_job("5MinerA" + "x" * 41), _job("5MinerB" + "x" * 41)]
+        platform = _platform_with_ledger(jobs=jobs, ledger=[])
+        oom = SandboxOomError("memory allowance")
+        oom.harness_memory = telemetry
+        dittobench = MagicMock()
+        dittobench.preflight = AsyncMock()
+        dittobench.score_tarball = AsyncMock(side_effect=[oom, _report("run-b", 0.7)])
+        dittobench.take_harness_memory = MagicMock(return_value=telemetry)
+        dittobench.last_details = {}
+        worker = ValidatorWorker(
+            config=_config(),
+            platform=platform,
+            dittobench=dittobench,
+            chain=MagicMock(),
+            keypair=MagicMock(sign=MagicMock(return_value=b"\x01" * 64)),
+        )
+
+        await worker.run_once(set_weights=False)
+
+        failed_kwargs = platform.report_ticket_failed.await_args.kwargs
+        assert failed_kwargs["harness_memory"] == telemetry
+        dittobench.take_harness_memory.assert_called_once_with("run-b")
+        assert platform.submit_score.await_args.kwargs["harness_memory"] == telemetry
+
+    async def test_unmeasured_runs_send_no_harness_memory(self) -> None:
+        jobs = [_job("5MinerA" + "x" * 41)]
+        platform = _platform_with_ledger(jobs=jobs, ledger=[])
+        dittobench = MagicMock()
+        dittobench.preflight = AsyncMock()
+        dittobench.score_tarball = AsyncMock(return_value=_report("run-a", 0.7))
+        # A bare mock answers anything; only real telemetry may ride.
+        dittobench.last_details = {}
+        worker = ValidatorWorker(
+            config=_config(),
+            platform=platform,
+            dittobench=dittobench,
+            chain=MagicMock(),
+            keypair=MagicMock(sign=MagicMock(return_value=b"\x01" * 64)),
+        )
+
+        await worker.run_once(set_weights=False)
+
+        assert "harness_memory" not in platform.submit_score.await_args.kwargs
+
     async def test_ticket_hand_back_failure_never_crashes_the_sweep(self) -> None:
         jobs = [_job("5MinerA" + "x" * 41)]
         platform = _platform_with_ledger(jobs=jobs, ledger=[])
@@ -6236,6 +6326,90 @@ class TestConfirmAndSubmit:
         assert out is None
         platform.submit_score.assert_not_awaited()
 
+    async def test_multi_seed_submit_carries_the_worst_seeds_memory(self) -> None:
+        """SN-500: the submission reports the heaviest seed, failed or not."""
+        agent_id = uuid4()
+        mib = 1 << 20
+
+        def _memory(p95: int, peak: int) -> HarnessMemoryTelemetry:
+            return HarnessMemoryTelemetry(
+                peak_bytes=peak * mib,
+                p50_bytes=100 * mib,
+                p95_bytes=p95 * mib,
+                samples=10,
+                sampled_seconds=20.0,
+                limit_bytes=2048 * mib,
+            )
+
+        by_run = {"run-10": _memory(300, 320), "run-20": _memory(500, 520)}
+        failed = worker_mod.DittobenchError("seed 30 died")
+        failed.harness_memory = _memory(900, 1000)
+
+        async def _score(**kw: Any) -> ScoreReport:
+            if kw["seed"] == 30:
+                raise failed
+            composite = {10: 0.8, 20: 0.7}[kw["seed"]]
+            return self._seeded_report(kw["seed"], composite).model_copy(
+                update={"bench_version": 8, "details": {"bench_version": 8}}
+            )
+
+        dittobench = MagicMock()
+        dittobench.score_tarball = AsyncMock(side_effect=_score)
+        # Consumes like the real client: once, then None.
+        dittobench.take_harness_memory = MagicMock(
+            side_effect=lambda run_id: by_run.pop(run_id, None)
+        )
+        dittobench.last_details = None
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.get_artifact = AsyncMock(
+            return_value=ArtifactResponse(
+                agent_id=agent_id,
+                sha256="ab" * 32,
+                download_url="https://signed.example/x.tar.gz",
+                expires_at=datetime.now(UTC),
+                bench_version=8,
+                screening_policy_version=9,
+                screened_image_url="https://signed.example/image.tar",
+                screened_image_sha256="12" * 32,
+                screened_image_size_bytes=123,
+                screened_image_id="sha256:" + "34" * 32,
+                screened_image_ref=(
+                    "ditto-screen/550e8400-e29b-41d4-a716-446655440000:latest"
+                ),
+            )
+        )
+        w = await self._worker(dittobench, platform)
+        await w._confirm_and_submit(
+            agent_id,
+            "ab" * 32,
+            "5Miner" + "x" * 42,
+            bench_version=8,
+            seeds=[10, 20, 30],
+        )
+
+        assert platform.submit_score.await_count == 1
+        submitted = platform.submit_score.await_args.kwargs["harness_memory"]
+        assert submitted.p95_bytes == 900 * mib
+        # Every scored seed's cached entry was consumed, not left to evict.
+        assert by_run == {}
+
+    def test_worst_seed_memory_orders_by_p95_then_peak(self) -> None:
+        mib = 1 << 20
+
+        def _memory(p95: int, peak: int) -> HarnessMemoryTelemetry:
+            return HarnessMemoryTelemetry(
+                peak_bytes=peak * mib,
+                p50_bytes=50 * mib,
+                p95_bytes=p95 * mib,
+                samples=1,
+                sampled_seconds=1.0,
+            )
+
+        assert worker_mod.worst_seed_memory([]) is None
+        tie = [_memory(400, 410), _memory(400, 450), _memory(300, 900)]
+        worst = worker_mod.worst_seed_memory(tie)
+        assert worst is not None and worst.peak_bytes == 450 * mib
+
 
 class TestPooledConfirmationStderr:
     def test_none_below_two_seeds(self) -> None:
@@ -6862,6 +7036,21 @@ class TestResourceConstrainedAdmission:
         for malformed in (None, True, 0, "8192", MagicMock()):
             assert worker_mod._lease_memory_limit_mib(lease(malformed)) is None
         assert worker_mod._lease_memory_limit_mib(SimpleNamespace()) is None
+
+    def test_published_cap_admits_three_slots_on_the_smallest_host(self) -> None:
+        """SN-488: at the published 2048 MiB cap a 7,934 MiB host runs 3."""
+        collector = self._collector()
+        collector.host_specs = MagicMock(
+            return_value=HostSpecs(
+                cpu_count=4,
+                memory_total_mib=7934,
+                disk_total_gib=200,
+                architecture="x86_64",
+            )
+        )
+        worker, _ = self._worker(collector=collector)
+        assert worker._sandbox_memory_limit_mib == 2048
+        assert worker._memory_admitted_slots() == 3
 
     def test_heartbeat_reply_resizes_admission_to_the_live_cap(self) -> None:
         """A host admitting no slot gets no lease; the heartbeat must tell it."""

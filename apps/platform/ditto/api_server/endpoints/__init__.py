@@ -26,6 +26,9 @@ from ditto.api_server.endpoints.admin_burn_settings import (
 from ditto.api_server.endpoints.admin_claim_provenance import (
     router as admin_claim_provenance_router,
 )
+from ditto.api_server.endpoints.admin_clean_board_settings import (
+    router as admin_clean_board_settings_router,
+)
 from ditto.api_server.endpoints.admin_competition_improvement import (
     router as admin_competition_improvement_router,
 )
@@ -70,6 +73,9 @@ from ditto.api_server.endpoints.admin_generator_competition import (
 )
 from ditto.api_server.endpoints.admin_generator_rounds import (
     router as admin_generator_rounds_router,
+)
+from ditto.api_server.endpoints.admin_harness_memory import (
+    router as admin_harness_memory_router,
 )
 from ditto.api_server.endpoints.admin_hotkey_bans import (
     router as admin_hotkey_bans_router,
@@ -253,6 +259,7 @@ __all__ = [
     "admin_attestation_router",
     "admin_benchmark_rollout_router",
     "admin_burn_settings_router",
+    "admin_clean_board_settings_router",
     "admin_edge_lane_settings_router",
     "admin_track_share_settings_router",
     "admin_emission_allocation_router",
@@ -310,6 +317,7 @@ __all__ = [
     "admin_confirmation_score_voids_router",
     "admin_provider_outages_router",
     "admin_validation_retry_router",
+    "admin_harness_memory_router",
     "admin_validator_capacity_router",
     "admin_validator_request_outcomes_router",
     "admin_validator_slot_settings_router",

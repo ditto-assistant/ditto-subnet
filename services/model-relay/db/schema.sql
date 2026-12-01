@@ -2458,6 +2458,47 @@ CREATE TABLE public.cla_versions (
 
 
 --
+-- Name: clean_board_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.clean_board_settings_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    scope text NOT NULL,
+    settings jsonb NOT NULL,
+    checksum text NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_clean_board_settings_revisions_clean_board_settings__400d CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_clean_board_settings_revisions_clean_board_settings__8c92 CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_clean_board_settings_revisions_clean_board_settings__8d3c CHECK ((length(checksum) = 64)),
+    CONSTRAINT ck_clean_board_settings_revisions_clean_board_settings__8dda CHECK ((parent_revision >= 0)),
+    CONSTRAINT ck_clean_board_settings_revisions_clean_board_settings__da11 CHECK ((scope = '*'::text))
+);
+
+
+--
+-- Name: clean_board_settings_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.clean_board_settings_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: clean_board_settings_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.clean_board_settings_revisions_revision_seq OWNED BY public.clean_board_settings_revisions.revision;
+
+
+--
 -- Name: coding_capability_certifications; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5191,6 +5232,50 @@ CREATE TABLE public.generator_submissions (
 
 
 --
+-- Name: harness_memory_observations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.harness_memory_observations (
+    id bigint NOT NULL,
+    agent_id uuid NOT NULL,
+    bench_version integer NOT NULL,
+    validator_hotkey text NOT NULL,
+    lease_issued_at timestamp with time zone NOT NULL,
+    outcome text NOT NULL,
+    failure_reason text,
+    failure_detail text,
+    peak_bytes bigint NOT NULL,
+    p50_bytes bigint NOT NULL,
+    p95_bytes bigint NOT NULL,
+    samples integer NOT NULL,
+    sampled_seconds double precision NOT NULL,
+    limit_bytes bigint,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_harness_memory_observations_nonnegative CHECK (((peak_bytes >= 0) AND (p50_bytes >= 0) AND (p95_bytes >= 0) AND (samples >= 0) AND (sampled_seconds >= (0)::double precision))),
+    CONSTRAINT ck_harness_memory_observations_outcome CHECK ((outcome = ANY (ARRAY['scored'::text, 'failed'::text])))
+);
+
+
+--
+-- Name: harness_memory_observations_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.harness_memory_observations_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: harness_memory_observations_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.harness_memory_observations_id_seq OWNED BY public.harness_memory_observations.id;
+
+
+--
 -- Name: hotkey_ban_audit; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5344,14 +5429,37 @@ CREATE TABLE public.inference_grants (
     decision_cost_microusd bigint DEFAULT 0 NOT NULL,
     decision_active_requests integer DEFAULT 0 NOT NULL,
     inference_mode text DEFAULT 'chat'::text NOT NULL,
+    ledger_cost_microusd bigint DEFAULT 0 NOT NULL,
+    cost_ceiling_microusd bigint,
+    cost_ceiling_mode text DEFAULT 'off'::text NOT NULL,
+    cost_ceiling_would_decline bigint DEFAULT 0 NOT NULL,
+    ledger_prompt_price_per_token double precision,
+    ledger_completion_price_per_token double precision,
+    embedding_price_microusd_per_token double precision DEFAULT 0.004 NOT NULL,
+    seed_model text,
+    seed_prompt_microusd_per_mtok bigint DEFAULT 0 NOT NULL,
+    seed_completion_microusd_per_mtok bigint DEFAULT 0 NOT NULL,
+    seed_cost_ceiling_microusd bigint DEFAULT 0 NOT NULL,
+    seed_request_budget integer DEFAULT 0 NOT NULL,
+    seed_token_budget bigint DEFAULT 0 NOT NULL,
+    seed_request_count integer DEFAULT 0 NOT NULL,
+    seed_prompt_tokens bigint DEFAULT 0 NOT NULL,
+    seed_completion_tokens bigint DEFAULT 0 NOT NULL,
+    seed_cost_microusd bigint DEFAULT 0 NOT NULL,
+    seed_active_requests integer DEFAULT 0 NOT NULL,
     CONSTRAINT ck_inference_grants_inference_grants_active_requests CHECK ((active_requests >= 0)),
+    CONSTRAINT ck_inference_grants_inference_grants_cost_ceiling_microusd CHECK (((cost_ceiling_microusd IS NULL) OR (cost_ceiling_microusd > 0))),
+    CONSTRAINT ck_inference_grants_inference_grants_cost_ceiling_mode CHECK ((cost_ceiling_mode = ANY (ARRAY['off'::text, 'shadow'::text, 'enforce'::text]))),
     CONSTRAINT ck_inference_grants_inference_grants_decision_accounting CHECK (((decision_input_microusd_per_mtok >= 0) AND (decision_request_budget >= 0) AND (decision_token_budget >= 0) AND (decision_request_count >= 0) AND (decision_tokens >= 0) AND (decision_cost_microusd >= 0) AND (decision_active_requests >= 0) AND ((decision_model IS NULL) OR ((decision_request_budget > 0) AND (decision_token_budget > 0))))),
     CONSTRAINT ck_inference_grants_inference_grants_embedding_active_requests CHECK ((embedding_active_requests >= 0)),
     CONSTRAINT ck_inference_grants_inference_grants_embedding_dimensions CHECK ((embedding_dimensions = 768)),
+    CONSTRAINT ck_inference_grants_inference_grants_embedding_price CHECK ((embedding_price_microusd_per_token >= (0)::double precision)),
     CONSTRAINT ck_inference_grants_inference_grants_embedding_request_budget CHECK ((embedding_request_budget > 0)),
     CONSTRAINT ck_inference_grants_inference_grants_embedding_token_budget CHECK ((embedding_token_budget > 0)),
     CONSTRAINT ck_inference_grants_inference_grants_inference_mode CHECK (((inference_mode = ANY (ARRAY['chat'::text, 'no_chat'::text])) AND ((inference_mode = 'chat'::text) OR (decision_model IS NOT NULL)))),
+    CONSTRAINT ck_inference_grants_inference_grants_ledger_cost_microusd CHECK ((ledger_cost_microusd >= 0)),
     CONSTRAINT ck_inference_grants_inference_grants_request_budget CHECK ((request_budget > 0)),
+    CONSTRAINT ck_inference_grants_inference_grants_seed_accounting CHECK (((seed_prompt_microusd_per_mtok >= 0) AND (seed_completion_microusd_per_mtok >= 0) AND (seed_cost_ceiling_microusd >= 0) AND (seed_request_budget >= 0) AND (seed_token_budget >= 0) AND (seed_request_count >= 0) AND (seed_prompt_tokens >= 0) AND (seed_completion_tokens >= 0) AND (seed_cost_microusd >= 0) AND (seed_active_requests >= 0) AND ((seed_model IS NULL) OR ((seed_cost_ceiling_microusd > 0) AND (seed_request_budget > 0) AND (seed_token_budget > 0))))),
     CONSTRAINT ck_inference_grants_inference_grants_status CHECK ((status = ANY (ARRAY['pending'::text, 'active'::text, 'revoked'::text, 'exhausted'::text]))),
     CONSTRAINT ck_inference_grants_inference_grants_token_budget CHECK ((token_budget > 0))
 );
@@ -5425,9 +5533,11 @@ CREATE TABLE public.inference_requests (
     openrouter_attempts integer DEFAULT 0 NOT NULL,
     fallback_phase integer DEFAULT 0 NOT NULL,
     terminal_error_code text,
+    ledger_cost_microusd bigint DEFAULT 0 NOT NULL,
     CONSTRAINT ck_inference_requests_inference_requests_fallback_phase CHECK (((fallback_phase >= 0) AND (fallback_phase <= 1))),
     CONSTRAINT ck_inference_requests_inference_requests_generation CHECK ((generation > 0)),
-    CONSTRAINT ck_inference_requests_inference_requests_kind CHECK ((request_kind = ANY (ARRAY['chat'::text, 'embedding'::text, 'decision'::text]))),
+    CONSTRAINT ck_inference_requests_inference_requests_kind CHECK ((request_kind = ANY (ARRAY['chat'::text, 'embedding'::text, 'decision'::text, 'seed_chat'::text]))),
+    CONSTRAINT ck_inference_requests_inference_requests_ledger_cost_microusd CHECK ((ledger_cost_microusd >= 0)),
     CONSTRAINT ck_inference_requests_inference_requests_openrouter_attempts CHECK ((openrouter_attempts >= 0)),
     CONSTRAINT ck_inference_requests_inference_requests_reserved_tokens CHECK ((reserved_tokens > 0)),
     CONSTRAINT ck_inference_requests_inference_requests_status CHECK ((status = ANY (ARRAY['started'::text, 'completed'::text, 'failed'::text, 'canceled'::text]))),
@@ -8766,6 +8876,13 @@ ALTER TABLE ONLY public.burn_settings_revisions ALTER COLUMN revision SET DEFAUL
 
 
 --
+-- Name: clean_board_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.clean_board_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.clean_board_settings_revisions_revision_seq'::regclass);
+
+
+--
 -- Name: confirmation_bundle_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -8875,6 +8992,13 @@ ALTER TABLE ONLY public.generator_probe_epochs ALTER COLUMN epoch SET DEFAULT ne
 --
 
 ALTER TABLE ONLY public.generator_rounds ALTER COLUMN round_index SET DEFAULT nextval('public.generator_rounds_round_index_seq'::regclass);
+
+
+--
+-- Name: harness_memory_observations id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.harness_memory_observations ALTER COLUMN id SET DEFAULT nextval('public.harness_memory_observations_id_seq'::regclass);
 
 
 --
@@ -9156,6 +9280,14 @@ ALTER TABLE ONLY public.burn_settings_revisions
 
 ALTER TABLE public.scores
     ADD CONSTRAINT ck_scores_scores_dueling_bench_floor CHECK ((((dueling_season_id IS NULL) AND (dueling IS NULL)) OR (bench_version >= 16))) NOT VALID;
+
+
+--
+-- Name: clean_board_settings_revisions clean_board_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.clean_board_settings_revisions
+    ADD CONSTRAINT clean_board_settings_scope_parent_key UNIQUE (scope, parent_revision);
 
 
 --
@@ -9983,6 +10115,14 @@ ALTER TABLE ONLY public.generator_submissions
 
 
 --
+-- Name: harness_memory_observations harness_memory_observations_lease_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.harness_memory_observations
+    ADD CONSTRAINT harness_memory_observations_lease_key UNIQUE (agent_id, bench_version, validator_hotkey, lease_issued_at);
+
+
+--
 -- Name: hotkey_ban_audit hotkey_ban_audit_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10551,6 +10691,14 @@ ALTER TABLE ONLY public.cla_versions
 
 
 --
+-- Name: clean_board_settings_revisions pk_clean_board_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.clean_board_settings_revisions
+    ADD CONSTRAINT pk_clean_board_settings_revisions PRIMARY KEY (revision);
+
+
+--
 -- Name: coding_certification_leases pk_coding_certification_leases; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11092,6 +11240,14 @@ ALTER TABLE ONLY public.generator_source_releases
 
 ALTER TABLE ONLY public.generator_submissions
     ADD CONSTRAINT pk_generator_submissions PRIMARY KEY (submission_id);
+
+
+--
+-- Name: harness_memory_observations pk_harness_memory_observations; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.harness_memory_observations
+    ADD CONSTRAINT pk_harness_memory_observations PRIMARY KEY (id);
 
 
 --
@@ -12995,6 +13151,13 @@ CREATE INDEX cla_shadow_uploads_netuid_idx ON public.cla_shadow_uploads USING bt
 
 
 --
+-- Name: clean_board_settings_scope_revision_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX clean_board_settings_scope_revision_idx ON public.clean_board_settings_revisions USING btree (scope, revision);
+
+
+--
 -- Name: coding_catalog_exposures_run_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13601,6 +13764,13 @@ CREATE INDEX generator_submissions_runnable_idx ON public.generator_submissions 
 --
 
 CREATE INDEX generator_submissions_tree_idx ON public.generator_submissions USING btree (tree_sha256);
+
+
+--
+-- Name: harness_memory_observations_agent_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX harness_memory_observations_agent_idx ON public.harness_memory_observations USING btree (agent_id, recorded_at);
 
 
 --
@@ -17236,6 +17406,14 @@ ALTER TABLE ONLY public.v13_replay_private_generation_groups
 
 ALTER TABLE ONLY public.generator_submission_payments
     ADD CONSTRAINT generator_submission_payments_submission_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: harness_memory_observations harness_memory_observations_agent_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.harness_memory_observations
+    ADD CONSTRAINT harness_memory_observations_agent_fkey FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
 
 
 --

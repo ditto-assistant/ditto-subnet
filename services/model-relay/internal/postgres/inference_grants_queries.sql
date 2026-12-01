@@ -58,6 +58,7 @@ SET bearer_digest = sqlc.arg(bearer_digest)::text,
     active_requests = 0,
     embedding_active_requests = 0,
     decision_active_requests = 0,
+    seed_active_requests = 0,
     updated_at = sqlc.arg(now)::timestamptz
 WHERE grant_id = sqlc.arg(grant_id)::uuid;
 
@@ -99,6 +100,13 @@ SET decision_active_requests = sqlc.arg(decision_active_requests)::integer,
     updated_at = sqlc.arg(now)::timestamptz
 WHERE grant_id = sqlc.arg(grant_id)::uuid;
 
+-- name: SetGrantSeedActiveRequests :exec
+-- Seed-lane twin of SetGrantChatActiveRequests (SN-508).
+UPDATE inference_grants
+SET seed_active_requests = sqlc.arg(seed_active_requests)::integer,
+    updated_at = sqlc.arg(now)::timestamptz
+WHERE grant_id = sqlc.arg(grant_id)::uuid;
+
 -- name: IncrementGrantChatAdmission :exec
 -- Admission bookkeeping after the request row INSERT: one more chat request
 -- admitted and in flight. Grant row is locked by the caller.
@@ -124,6 +132,14 @@ SET decision_request_count = decision_request_count + 1,
     updated_at = sqlc.arg(now)::timestamptz
 WHERE grant_id = sqlc.arg(grant_id)::uuid;
 
+-- name: IncrementGrantSeedAdmission :exec
+-- Seed-lane twin of IncrementGrantChatAdmission (SN-508).
+UPDATE inference_grants
+SET seed_request_count = seed_request_count + 1,
+    seed_active_requests = seed_active_requests + 1,
+    updated_at = sqlc.arg(now)::timestamptz
+WHERE grant_id = sqlc.arg(grant_id)::uuid;
+
 -- name: ApplyGrantChatSettlement :one
 -- Settle-transaction grant accounting for the chat lane. active_requests is
 -- an ABSOLUTE value: the caller computes max(0, active_requests-1) from the
@@ -137,17 +153,22 @@ SET active_requests = sqlc.arg(active_requests)::integer,
     prompt_tokens = prompt_tokens + sqlc.arg(prompt_tokens)::bigint,
     completion_tokens = completion_tokens + sqlc.arg(completion_tokens)::bigint,
     cost_microusd = cost_microusd + sqlc.arg(cost_microusd)::bigint,
+    ledger_cost_microusd = ledger_cost_microusd + sqlc.arg(ledger_cost_microusd)::bigint,
     updated_at = sqlc.arg(now)::timestamptz
 WHERE grant_id = sqlc.arg(grant_id)::uuid
 RETURNING *;
 
 -- name: ApplyGrantEmbeddingSettlement :one
--- Embedding-lane settle accounting. No exhaustion rule on this lane (killing
--- the grant would take the chat lane down with it).
+-- Embedding-lane settle accounting. No token exhaustion rule on this lane
+-- (killing the grant would take the chat lane down with it); only the run's
+-- enforced cost ceiling, applied by the caller, ends both lanes.
+-- ledger_cost_microusd is the lane-agnostic list-price total (#3271): any lane
+-- joins the cost ceiling purely by adding to it here.
 UPDATE inference_grants
 SET embedding_active_requests = sqlc.arg(embedding_active_requests)::integer,
     embedding_tokens = embedding_tokens + sqlc.arg(embedding_tokens)::bigint,
     embedding_cost_microusd = embedding_cost_microusd + sqlc.arg(embedding_cost_microusd)::bigint,
+    ledger_cost_microusd = ledger_cost_microusd + sqlc.arg(ledger_cost_microusd)::bigint,
     updated_at = sqlc.arg(now)::timestamptz
 WHERE grant_id = sqlc.arg(grant_id)::uuid
 RETURNING *;
@@ -155,15 +176,41 @@ RETURNING *;
 -- name: ApplyGrantDecisionSettlement :one
 -- Decision-lane settle accounting. decision_cost_microusd is LEDGER cost
 -- (receipted input tokens x the grant-stamped price), never the provider
--- bill, so a per-run dollar ceiling can sum it with the other lanes. No
--- exhaustion rule: a spent decision wall must not take chat down with it.
+-- bill, so the per-run cost ceiling (#3271) sums it with the other lanes
+-- through ledger_cost_microusd. No decision-wall exhaustion rule: a spent
+-- decision wall must not take chat down with it. Only the run's cost ceiling,
+-- which spans every lane, may exhaust the grant from here (settle.go).
 UPDATE inference_grants
 SET decision_active_requests = sqlc.arg(decision_active_requests)::integer,
     decision_tokens = decision_tokens + sqlc.arg(decision_tokens)::bigint,
     decision_cost_microusd = decision_cost_microusd + sqlc.arg(decision_cost_microusd)::bigint,
+    ledger_cost_microusd = ledger_cost_microusd + sqlc.arg(ledger_cost_microusd)::bigint,
     updated_at = sqlc.arg(now)::timestamptz
 WHERE grant_id = sqlc.arg(grant_id)::uuid
 RETURNING *;
+
+-- name: ApplyGrantSeedSettlement :one
+-- Seed-lane settle accounting (SN-508). Strictly isolated from QA
+-- ledger_cost_microusd, prompt_tokens, completion_tokens, and cost_microusd so
+-- seeding spend is exempt from QA priced-cost-v2, run-budget-v1, and QA cost
+-- ceilings, and hitting the seed cap never exhausts the grant for live QA.
+UPDATE inference_grants
+SET seed_active_requests = sqlc.arg(seed_active_requests)::integer,
+    seed_prompt_tokens = seed_prompt_tokens + sqlc.arg(seed_prompt_tokens)::bigint,
+    seed_completion_tokens = seed_completion_tokens + sqlc.arg(seed_completion_tokens)::bigint,
+    seed_cost_microusd = seed_cost_microusd + sqlc.arg(seed_cost_microusd)::bigint,
+    updated_at = sqlc.arg(now)::timestamptz
+WHERE grant_id = sqlc.arg(grant_id)::uuid
+RETURNING *;
+
+-- name: IncrementGrantCostCeilingWouldDecline :exec
+-- Shadow-mode cost ceiling (#3271): one more admission that enforce mode
+-- would have declined with 4110. Runs inside the (committing) admission
+-- transaction of an admitted request, on the caller-locked grant row.
+UPDATE inference_grants
+SET cost_ceiling_would_decline = cost_ceiling_would_decline + 1,
+    updated_at = sqlc.arg(now)::timestamptz
+WHERE grant_id = sqlc.arg(grant_id)::uuid;
 
 -- name: CountFreshValidatorActiveRequests :one
 -- Cross-grant per-validator concurrency rail (PR #735). Aggregates the

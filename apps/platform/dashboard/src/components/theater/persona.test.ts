@@ -1,11 +1,8 @@
 import { describe, expect, it } from "vitest";
 
+import { PIXEL_COLORS, PIXEL_PROPS, PIXEL_SHAPES } from "./pixel";
 import {
-  BODIES,
-  EYEWEAR,
-  EXTRAS,
   HAIRSTYLES,
-  HEADWEAR,
   HUMAN_PROPS,
   SKINS,
   TONES,
@@ -41,7 +38,7 @@ describe("persona picker", () => {
     }
   });
 
-  it("gives an agent the same Paper Ditto every time", () => {
+  it("gives an agent the same Ditto Pixel every time", () => {
     const id = "c77140d8-3ac5-42c3-8f5c-a99cd283365d";
     expect(agentPersona(id)).toEqual(agentPersona(id));
     expect(humanPersona(id)).toEqual(humanPersona(id));
@@ -53,15 +50,12 @@ describe("persona picker", () => {
     expect(personaKey(undefined, null)).toBe("anonymous");
   });
 
-  it("only picks from the Paper catalogue", () => {
+  it("only picks from the Pixel and Paper catalogues", () => {
     for (const id of IDS) {
       const ditto = agentPersona(id);
-      expect(ditto.body).toBeGreaterThanOrEqual(0);
-      expect(ditto.body).toBeLessThan(BODIES.length);
-      expect(TONES).toContain(ditto.tone);
-      expect(ditto.eyewear).toBeLessThan(EYEWEAR.length);
-      expect(ditto.headwear).toBeLessThan(HEADWEAR.length);
-      expect(ditto.extra).toBeLessThan(EXTRAS.length);
+      expect(PIXEL_COLORS).toContain(ditto.color);
+      expect(PIXEL_SHAPES).toContain(ditto.shape);
+      expect(PIXEL_PROPS).toContain(ditto.prop);
       const human = humanPersona(id);
       expect(human.skin).toBeLessThan(SKINS.length);
       expect(human.hair).toBeLessThan(HAIRSTYLES.length);
@@ -70,17 +64,19 @@ describe("persona picker", () => {
     }
   });
 
-  it("spreads agents across every body, tint and skin", () => {
-    const bodies = new Set(IDS.map((id) => agentPersona(id).body));
-    const tones = new Set(IDS.map((id) => agentPersona(id).tone));
+  it("spreads agents across every Pixel colour, shape and prop, and people across every skin", () => {
+    const colors = new Set(IDS.map((id) => agentPersona(id).color));
+    const shapes = new Set(IDS.map((id) => agentPersona(id).shape));
+    const props = new Set(IDS.map((id) => agentPersona(id).prop));
     const skins = new Set(IDS.map((id) => humanPersona(id).skin));
-    expect(bodies.size).toBe(BODIES.length);
-    expect(tones.size).toBe(TONES.length);
+    expect(colors.size).toBe(PIXEL_COLORS.length);
+    expect(shapes.size).toBe(PIXEL_SHAPES.length);
+    expect(props.size).toBe(PIXEL_PROPS.length);
     expect(skins.size).toBe(SKINS.length);
-    // Accessories stay quiet: a real share of agents wears none.
-    const bare = IDS.filter((id) => agentPersona(id).headwear === 0).length;
-    expect(bare).toBeGreaterThan(IDS.length * 0.3);
-    expect(bare).toBeLessThan(IDS.length * 0.65);
+    // Props stay quiet, as in ditto-app: about a third of agents wears none.
+    const bare = IDS.filter((id) => agentPersona(id).prop === "none").length;
+    expect(bare).toBeGreaterThan(IDS.length * 0.2);
+    expect(bare).toBeLessThan(IDS.length * 0.5);
   });
 
   it("picks a generator's person independently of an agent with the same id", () => {
@@ -89,8 +85,11 @@ describe("persona picker", () => {
   });
 
   it("describes a persona in words", () => {
-    expect(
-      describeDitto({ seed: 1, body: 1, tone: "tide", eyewear: 2, headwear: 6, extra: 0 }),
-    ).toBe("tide turned corner Ditto, crown, round frames");
+    expect(describeDitto({ seed: 1, color: "violet", shape: "ears", prop: "cansmax" })).toBe(
+      "violet ears Pixel, headphones",
+    );
+    expect(describeDitto({ seed: 1, color: "tide", shape: "round", prop: "none" })).toBe(
+      "tide round Pixel",
+    );
   });
 });

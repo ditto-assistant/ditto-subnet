@@ -72,6 +72,7 @@ export const WRITE_TOOL_NAMES = new Set([
   'release_generator_round_lease',
   'rule_generator_frontier_audit',
   'settle_generator_round_frontier',
+  'rerun_generator_round_frontier',
   'register_default_generator',
   'create_default_generator_upload',
   'set_model_context_settings',
@@ -173,6 +174,7 @@ export const WRITE_TOOL_NAMES = new Set([
   'record_bounty_evaluation',
   'decide_bounty_evaluation',
   'set_burn_settings',
+  'set_clean_board_policy',
   'set_track_share_settings',
   'set_emission_allocation',
   'set_confirmation_bundle_settings',
@@ -209,6 +211,10 @@ export const TOOL_SCOPE_REQUIREMENTS = new Map<string, string>([
   // Generator source is miner-submitted code too, read through the same
   // bounded inspector, so its manifest, excerpts and search gate the same.
   ['list_generator_source_files', BACKROOM_ARTIFACT_SCOPE],
+  // Whole-archive downloads return the exact stored bytes of either kind of
+  // submission, so they gate on the same dedicated artifact scope.
+  ['download_generator_source_archive', BACKROOM_ARTIFACT_SCOPE],
+  ['download_screening_artifact', BACKROOM_ARTIFACT_SCOPE],
   ['read_generator_source_file', BACKROOM_ARTIFACT_SCOPE],
   ['search_generator_source', BACKROOM_ARTIFACT_SCOPE],
   // Copy-review diffs render miner source from two submissions side by side,

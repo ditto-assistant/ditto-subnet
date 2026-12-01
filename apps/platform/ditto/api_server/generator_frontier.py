@@ -23,11 +23,13 @@ generator-competition.md``, "Frontier cases"):
    Platform cannot grind the choice. Operators rule each audit in Backroom; an
    invalid case voids every attestation on the column.
 4. **Settle.** Once every audit is ruled, or ``frontier_audit_grace_hours``
-   pass, or the oracle never reports within ``frontier_oracle_timeout_hours``,
-   :func:`settle_frontier` applies :func:`apply_frontier` to the stored
+   pass, :func:`settle_frontier` applies :func:`apply_frontier` to the stored
    verdicts: attested unsolved cases become ``frontier``, and the column
    score, verdict rows, and the generator's ``round_score`` are rewritten.
-   The pre-frontier column scores stay on the round.
+   The pre-frontier column scores stay on the round. Rounds whose oracle
+   times out or exhausts its attempts, whose oracle credits zero cases across
+   every column, or whose audit stage was skipped are held for operator action
+   (:func:`frontier_hold_reason`) instead of auto-settling to zero.
 
 **Escalation** (``frontier_escalation_agent_id``, off by default). A case the
 panel and the oracle both fail stays unsolved, so a hard but valid case
@@ -72,8 +74,14 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
-from ditto.api_models.generator import GeneratorCompetitionSettings
-from ditto.api_models.generator_round_validator import GeneratorRoundCaseResult
+from ditto.api_models.generator import (
+    FRONTIER_ORACLE_MIN_BENCH_VERSION,
+    GeneratorCompetitionSettings,
+)
+from ditto.api_models.generator_round_validator import (
+    LEGACY_ROUND_BENCH_VERSION,
+    GeneratorRoundCaseResult,
+)
 from ditto.api_models.generator_rounds import (
     GeneratorFrontierAuditView,
     GeneratorFrontierCaseView,
@@ -89,9 +97,11 @@ from ditto.db.models import (
     GeneratorRoundAttempt,
     GeneratorRoundCaseVerdict,
     GeneratorSubmission,
+    InferenceGrant,
     ValidatorHeartbeat,
     ValidatorTicket,
 )
+from ditto.db.queries.canonical_outage_voids import GrantOutage, grant_outage
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +112,21 @@ FRONTIER_DOCUMENT_VERSION = 1
 # broken oracle cannot pin a round. A lease still running is always allowed to
 # finish (its ticket TTL bounds it), so the last attempt can still deliver.
 MAX_ORACLE_ATTEMPTS = 4
+# Share of an oracle (or escalation) run's chat calls that may fail upstream
+# before its answers are refused as an infrastructure failure. A harness whose
+# model calls are refused (context overflow, provider 400, timeout) still
+# answers /run, so every case it could not reason about grades as an honest
+# 0.0 and the round would settle with no attestations, as if the oracle had
+# tried and failed. SN-496: in rounds 26139-26161 every all-zero oracle run
+# had 73-97% of its chat calls fail upstream; every run that attested had at
+# most 27%.
+ORACLE_MAX_FAILED_CHAT_FRACTION = 0.5
+# Fewer failed calls than this never refuse a run that also got answers: one or
+# two transient failures are not an outage. The established outage gate uses
+# the same floor (``confirmation_score_voids.MIN_OUTAGE_FAILED_CALLS``). A run
+# whose every chat call failed is refused at any count, because no model
+# answered any case. Every blind run in SN-496 had at least 36 failed calls.
+MIN_ORACLE_FAILED_CALLS = 5
 
 STATE_ORACLE_PENDING = "oracle_pending"
 STATE_AUDIT_PENDING = "audit_pending"
@@ -344,6 +369,8 @@ def begin_frontier(
         "audit_cases": settings.frontier_audit_cases,
         "audit_grace_hours": settings.frontier_audit_grace_hours,
         "oracle_timeout_hours": settings.frontier_oracle_timeout_hours,
+        # None runs the oracle on the bench contract's harness model.
+        "oracle_model": settings.frontier_oracle_model,
         "solve_threshold": settings.solve_threshold,
         "candidates": candidates,
         "created_at": _iso(now),
@@ -395,6 +422,37 @@ def oracle_run_cases(frontier: dict[str, Any]) -> list[str]:
     if in_escalation(frontier):
         return list(frontier["escalation"]["selected"])
     return list(frontier.get("candidates") or ())
+
+
+def oracle_run_model(
+    frontier: dict[str, Any] | None, *, bench_version: int
+) -> str | None:
+    """The model the lane's open run (oracle or escalation) answers on: the
+    round's frozen ``frontier_oracle_model``, or None for the bench
+    contract's harness model. A lane that predates the field, or a round below
+    bench v9 (where the scorer pins no oracle route), keeps the contract
+    model."""
+    model = (frontier or {}).get("oracle_model")
+    if not model or bench_version < FRONTIER_ORACLE_MIN_BENCH_VERSION:
+        return None
+    return str(model)
+
+
+def oracle_model_capable(heartbeat: ValidatorHeartbeat | None, model: str) -> bool:
+    """The validator's scorer lets an oracle run answer on ``model``
+    (its ``generator-frontier-oracle-model:<model>`` feature)."""
+    if heartbeat is None:
+        return False
+    try:
+        capabilities = ValidatorCapabilities.model_validate(heartbeat.capabilities)
+    except ValidationError:
+        return False
+    scorer = capabilities.scorer_benchmarks
+    return bool(
+        scorer is not None
+        and scorer.generator_frontier_oracle_models is not None
+        and model in scorer.generator_frontier_oracle_models
+    )
 
 
 def oracle_capable(heartbeat: ValidatorHeartbeat | None) -> bool:
@@ -539,7 +597,8 @@ async def oracle_round(
         if row is None or await live_oracle_lease(session, row, now=now) is not None:
             continue
         if (
-            settle_reason(row, now=now) is not None
+            frontier_hold_reason(row, now=now) is not None
+            or settle_reason(row, now=now) is not None
             or escalation_expired(row, now=now) is not None
         ):
             continue
@@ -603,6 +662,70 @@ def validate_oracle_results(
             "every oracle case faulted; hand the lease back as an infrastructure "
             "failure"
         )
+
+
+def oracle_inference_refusal(outage: GrantOutage | None) -> str | None:
+    """Why an oracle run's answers cannot stand as a witness, or None.
+
+    An unknown grant (``None``) or a run with no chat calls is never refused
+    here: absent evidence is not an outage. Only failed calls count, so a
+    call still in flight when the run reports never tips the share.
+
+    Every failure code counts, not only the outage class
+    (``OUTAGE_FAILURE_CODES``: 402, 429, 503) that the miner-score gates use.
+    Those gates decide whether a *miner's* score was ours to void, and a
+    miner harness's context overflow is its own fault. The oracle is the
+    subnet's own reference harness, and the generator it judges is someone
+    else. A refused call of any kind leaves that generator's case unjudged.
+    SN-496's blind runs failed with ``provider_context_length_exceeded``,
+    ``upstream_http_400`` and timeouts: zero outage-class failures."""
+    if outage is None or outage.chat_requests == 0:
+        return None
+    share = outage.failed_requests / outage.chat_requests
+    if share < ORACLE_MAX_FAILED_CHAT_FRACTION:
+        return None
+    every_call_failed = outage.failed_requests == outage.chat_requests
+    if outage.failed_requests < MIN_ORACLE_FAILED_CALLS and not every_call_failed:
+        return None
+    codes = ", ".join(
+        f"{code}={count}"
+        for code, count in sorted(
+            outage.failure_codes.items(), key=lambda item: (-item[1], item[0])
+        )
+    )
+    return (
+        f"oracle inference failed upstream on {outage.failed_requests} of "
+        f"{outage.chat_requests} chat calls ({codes}); hand the lease back as "
+        "an infrastructure failure"
+    )
+
+
+async def oracle_lease_inference_refusal(
+    session: AsyncSession, ticket: ValidatorTicket, *, since: datetime
+) -> str | None:
+    """:func:`oracle_inference_refusal` for the grant of ``ticket``'s lease.
+
+    The grant is resolved on the ``inference_grants_ticket_lease`` key, so it
+    is exactly this run's, never a neighbouring lease's. Only calls started at
+    or after ``since`` (the attempt's ``issued_at``) count. A grant is minted
+    per lease, and this keeps a reused grant's earlier calls from ever
+    counting against a later run. Read-only."""
+    deadline = ticket.deadline
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=UTC)
+    grant_id = await session.scalar(
+        select(InferenceGrant.grant_id).where(
+            InferenceGrant.agent_id == ticket.agent_id,
+            InferenceGrant.bench_version == ticket.bench_version,
+            InferenceGrant.validator_hotkey == ticket.validator_hotkey,
+            InferenceGrant.ticket_deadline == deadline,
+        )
+    )
+    if grant_id is None:
+        return None
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=UTC)
+    return oracle_inference_refusal(await grant_outage(session, grant_id, since=since))
 
 
 def _columns_of(case_ids: Iterable[str]) -> dict[str, list[str]]:
@@ -695,6 +818,8 @@ def record_oracle_results(
         "results": [r.model_dump(mode="json") for r in results],
     }
     frontier = dict(row.frontier or {})
+    frontier.pop("held_reason", None)
+    frontier.pop("held_at", None)
     fingerprints = _case_fingerprints(row)
     if in_escalation(frontier):
         escalation = dict(frontier["escalation"])
@@ -844,20 +969,43 @@ def rule_audit(
     return audit
 
 
-def settle_reason(
+def _attested_columns(frontier: dict[str, Any]) -> set[str]:
+    """Column ids with at least one attested case."""
+    return {
+        column_id
+        for column_id, case_ids in (frontier.get("attested") or {}).items()
+        if case_ids
+    }
+
+
+def frontier_hold_reason(
     row: GeneratorRound, *, now: datetime, oracle_running: bool = False
 ) -> str | None:
-    """Why the round's frontier lane should settle now, or None to wait.
+    """Why the round's frontier lane is held for operator action instead of
+    auto-settling or re-leasing, or None.
 
     While an oracle lease is running the lane waits for it, past the timeout
-    and the attempt cap alike: its ticket TTL bounds the wait, and settling
-    under it would throw away a run that may yet deliver."""
+    and the attempt cap alike: its ticket TTL bounds the wait, and holding or
+    settling under it would throw away a run that may yet deliver.
+
+    Once no lease is running, a lane is held (never auto-settled to zero credit
+    or with its audit stage skipped) when:
+
+    * ``oracle_pending`` (oracle phase) reached ``oracle_timeout_hours`` or
+      ``MAX_ORACLE_ATTEMPTS`` without a valid oracle report;
+    * ``audit_pending`` has frontier candidates but zero attested cases across
+      every column; or
+    * ``audit_pending`` has ``audit_cases > 0`` yet one or more attested
+      columns (or the whole lane) has no audit entry.
+    """
     frontier = row.frontier or {}
     state = frontier.get("state")
+    if state == STATE_SETTLED:
+        return None
     if in_escalation(frontier):
         # The oracle reported: an escalation that never reports opens the
-        # audits (close_escalation, escalation_expired), never a settle that
-        # would skip them.
+        # audits (close_escalation, escalation_expired), where the checks below
+        # apply to the oracle's own attestations.
         return None
     if state == STATE_ORACLE_PENDING:
         if oracle_running:
@@ -869,16 +1017,43 @@ def settle_reason(
         if int(frontier.get("oracle_attempts") or 0) >= MAX_ORACLE_ATTEMPTS:
             return "oracle attempts exhausted"
         return None
-    if state != STATE_AUDIT_PENDING:
-        return None
-    audits = (frontier.get("audits") or {}).values()
-    if all(audit["status"] != AUDIT_PENDING for audit in audits):
-        return "audits ruled" if frontier.get("audits") else "no audit required"
-    opened = _parse(frontier.get("audit_opened_at")) or now
-    grace = timedelta(hours=int(frontier.get("audit_grace_hours") or 24))
-    if now - opened >= grace:
-        return "audit grace elapsed"
+    if state == STATE_AUDIT_PENDING:
+        if not (frontier.get("candidates") or ()):
+            return None
+        attested_columns = _attested_columns(frontier)
+        if not attested_columns:
+            return "oracle credited zero cases across every column"
+        audit_cases = int(frontier.get("audit_cases") or 0)
+        audits = frontier.get("audits") or {}
+        if audit_cases > 0 and not (attested_columns <= set(audits)):
+            return "audit stage skipped"
     return None
+
+
+def settle_reason(
+    row: GeneratorRound, *, now: datetime, oracle_running: bool = False
+) -> str | None:
+    """Why the round's frontier lane should auto-settle now, or None to wait.
+
+    Lanes held by :func:`frontier_hold_reason` (oracle timeout/exhaustion, zero
+    oracle attestations across every column, or a skipped audit stage) never
+    auto-settle; they wait for explicit operator action.
+    """
+    frontier = row.frontier or {}
+    if frontier_hold_reason(row, now=now, oracle_running=oracle_running) is not None:
+        return None
+    if frontier.get("state") != STATE_AUDIT_PENDING:
+        return None
+    audits = frontier.get("audits") or {}
+    if audits:
+        if all(audit["status"] != AUDIT_PENDING for audit in audits.values()):
+            return "audits ruled"
+        opened = _parse(frontier.get("audit_opened_at")) or now
+        grace = timedelta(hours=int(frontier.get("audit_grace_hours") or 24))
+        if now - opened >= grace:
+            return "audit grace elapsed"
+        return None
+    return "no audit required"
 
 
 async def settle_frontier(
@@ -888,14 +1063,41 @@ async def settle_frontier(
     params: dict[str, Any],
     reason: str,
     now: datetime,
+    operator_override: bool = False,
 ) -> dict[str, list[str]]:
     """Apply the round's surviving attestations and close its frontier lane.
 
     A column whose audit failed applies none. ``params`` is the round's own
-    ``score_params()``. Returns the case ids applied per column."""
+    ``score_params()``. Returns the case ids applied per column.
+
+    Without ``operator_override=True``, refuses to settle a round that has not
+    reached ``audit_pending``, whose oracle credited zero cases across every
+    column, or whose audit stage was skipped despite ``audit_cases > 0``.
+    """
     frontier = dict(row.frontier or {})
     if frontier.get("state") == STATE_SETTLED:
         return dict(frontier.get("applied") or {})
+    if not operator_override:
+        state = frontier.get("state")
+        if state != STATE_AUDIT_PENDING:
+            raise FrontierRejected(
+                f"refusing to settle round {row.round_index} from state {state!r} "
+                "without completing the audit stage"
+            )
+        if frontier.get("candidates"):
+            attested_columns = _attested_columns(frontier)
+            if not attested_columns:
+                raise FrontierRejected(
+                    f"refusing to settle round {row.round_index}: oracle credited "
+                    "zero cases across every column"
+                )
+            audit_cases = int(frontier.get("audit_cases") or 0)
+            audits_present = frontier.get("audits") or {}
+            if audit_cases > 0 and not (attested_columns <= set(audits_present)):
+                raise FrontierRejected(
+                    f"refusing to settle round {row.round_index}: audit stage was "
+                    "skipped"
+                )
     if frontier.get("state") == STATE_ORACLE_PENDING:
         # An operator settle can land under a running oracle lease: expire it
         # (revoking its inference) and close its attempt, so the validator
@@ -980,6 +1182,218 @@ async def settle_frontier(
     return applied
 
 
+async def rerun_frontier_oracle(
+    session: AsyncSession,
+    row: GeneratorRound,
+    *,
+    settings: GeneratorCompetitionSettings,
+    reason: str,
+    actor: str,
+    now: datetime,
+    replace_settled: bool = False,
+) -> dict[str, Any]:
+    """Reset a held or zero-credit settled round's frontier lane so the oracle
+    runs again under the current oracle settings and proceeds through the full
+    audit stage.
+
+    With ``replace_settled=True``, also accepts a settled round with nonzero
+    frontier credit, reverting ``row.score``, ``GeneratorRoundCaseVerdict``,
+    and ``GeneratorSubmission.round_score`` back to the archived pre-frontier
+    ``base_columns`` snapshot before reopening ``oracle_pending``.
+
+    Refuses rounds with a live oracle lease, healthy open rounds (e.g.
+    ``audit_pending`` with attested cases or active ``oracle_pending`` within
+    timeout/attempts), and (unless ``replace_settled=True``) rounds that
+    already settled with nonzero frontier credit.
+    Returns a summary of the superseded prior lane state for audit logging."""
+    if row.status != "scored" or not row.frontier:
+        raise FrontierRejected(f"round {row.round_index} has no frontier lane")
+    if row.dataset_sha256 is None or row.dataset_bytes is None:
+        raise FrontierRejected(f"round {row.round_index} dataset is unavailable")
+    if not settings.frontier_enabled:
+        raise FrontierRejected(
+            "frontier scoring is not enabled in current generator competition settings"
+        )
+    frontier = dict(row.frontier)
+    candidates = list(frontier.get("candidates") or ())
+    if not candidates:
+        raise FrontierRejected(f"round {row.round_index} has no frontier candidates")
+    if await live_oracle_lease(session, row, now=now) is not None:
+        raise FrontierRejected(f"round {row.round_index} has a live oracle lease")
+
+    state = frontier.get("state")
+    hold: str | None = None
+    prior_applied: dict[str, list[str]] | None = None
+    revert_base_columns: list[dict[str, Any]] | None = None
+    if replace_settled and state != STATE_SETTLED:
+        raise FrontierRejected(
+            f"round {row.round_index} is not settled (state {state!r}); "
+            "omit replace_settled for non-settled rounds"
+        )
+    if state == STATE_SETTLED:
+        applied = frontier.get("applied") or {}
+        has_applied = any(bool(ids) for ids in applied.values())
+        has_frontier_verdict = any(
+            case.get("status") == CASE_FRONTIER
+            for column in (row.score or {}).get("columns", ())
+            for case in (column.get("pack") or {}).get("cases", ())
+        )
+        if has_applied or has_frontier_verdict:
+            if not replace_settled:
+                raise FrontierRejected(
+                    f"round {row.round_index} already settled with nonzero "
+                    "frontier credit"
+                )
+            base_columns = frontier.get("base_columns")
+            if not isinstance(base_columns, list) or not base_columns:
+                raise FrontierRejected(
+                    f"round {row.round_index} has no pre-frontier base_columns "
+                    "snapshot to revert"
+                )
+            if any(
+                case.get("status") == CASE_FRONTIER
+                for column in base_columns
+                for case in (column.get("pack") or {}).get("cases", ())
+            ):
+                raise FrontierRejected(
+                    f"round {row.round_index} base_columns snapshot already "
+                    "contains frontier verdicts"
+                )
+            revert_base_columns = copy.deepcopy(base_columns)
+            prior_applied = copy.deepcopy(applied)
+    else:
+        hold = frontier.get("held_reason") or frontier_hold_reason(
+            row, now=now, oracle_running=False
+        )
+        if hold is None:
+            raise FrontierRejected(
+                f"round {row.round_index} frontier is neither held nor settled "
+                f"with zero credit (state {state!r})"
+            )
+
+    if revert_base_columns is not None:
+        base_cases: dict[tuple[str, str], dict[str, Any]] = {}
+        for column in revert_base_columns:
+            col_id = str(column["column_id"])
+            for case in (column.get("pack") or {}).get("cases", ()):
+                base_cases[(col_id, str(case["case_id"]))] = case
+        verdicts = list(
+            await session.scalars(
+                select(GeneratorRoundCaseVerdict)
+                .where(
+                    GeneratorRoundCaseVerdict.round_index == row.round_index,
+                    GeneratorRoundCaseVerdict.status == CASE_FRONTIER,
+                )
+                .order_by(
+                    GeneratorRoundCaseVerdict.column_id,
+                    GeneratorRoundCaseVerdict.case_id,
+                )
+                .with_for_update()
+            )
+        )
+        for verdict in verdicts:
+            base_case = base_cases.get((verdict.column_id, verdict.case_id))
+            if base_case is None:
+                raise FrontierRejected(
+                    f"round {row.round_index} base_columns missing verdict "
+                    f"{verdict.column_id}/{verdict.case_id}"
+                )
+            verdict.status = str(base_case["status"])
+            verdict.credit = float(base_case["credit"])
+        frozen = {column["column_id"]: column for column in row.columns or ()}
+        for base_col in sorted(
+            revert_base_columns, key=lambda column: str(column["column_id"])
+        ):
+            meta = frozen.get(base_col["column_id"]) or {}
+            if not meta.get("public_default") and meta.get("submission_id"):
+                sub = await session.get(
+                    GeneratorSubmission,
+                    UUID(meta["submission_id"]),
+                    with_for_update=True,
+                )
+                if sub is not None and sub.round_scored_index == row.round_index:
+                    sub.round_score = float(base_col["pack"]["score"])
+                    sub.updated_at = now
+        reverted_score = copy.deepcopy(row.score or {})
+        reverted_score["columns"] = revert_base_columns
+        row.score = reverted_score
+
+    from ditto.api_server.generator_rounds import expire_round_tickets
+
+    await expire_round_tickets(
+        session,
+        row,
+        now=now,
+        detail=f"frontier rerun ({actor}): {reason}"[:500],
+    )
+    await close_stale_oracle_attempts(session, row, now=now)
+
+    prior_run: dict[str, Any] = {
+        "state": state,
+        "oracle_model": frontier.get("oracle_model"),
+        "oracle_attempts": int(frontier.get("oracle_attempts") or 0),
+        "settle_reason": frontier.get("settle_reason"),
+        "settled_at": frontier.get("settled_at"),
+        "held_reason": frontier.get("held_reason") or hold,
+        "oracle_run_id": (frontier.get("oracle") or {}).get("run_id"),
+        "rerun_at": _iso(now),
+        "rerun_actor": actor,
+        "rerun_reason": reason,
+        **(
+            {"replace_settled": True, "prior_applied": prior_applied}
+            if replace_settled
+            else {}
+        ),
+    }
+    prior_runs = [*list(frontier.get("prior_runs") or ()), prior_run]
+
+    reopened: dict[str, Any] = {
+        "version": int(frontier.get("version") or FRONTIER_DOCUMENT_VERSION),
+        "state": STATE_ORACLE_PENDING,
+        "oracle_agent_id": str(settings.frontier_oracle_agent_id),
+        "frontier_weight": (
+            float(frontier["frontier_weight"])
+            if frontier.get("frontier_weight") is not None
+            else 0.0
+        ),
+        "audit_cases": settings.frontier_audit_cases,
+        "audit_grace_hours": settings.frontier_audit_grace_hours,
+        "oracle_timeout_hours": settings.frontier_oracle_timeout_hours,
+        "oracle_model": settings.frontier_oracle_model,
+        "solve_threshold": float(frontier.get("solve_threshold") or 0.5),
+        "candidates": candidates,
+        "created_at": _iso(now),
+        "oracle_attempts": 0,
+        "oracle": None,
+        "attested": {},
+        "audits": {},
+        "phase": PHASE_ORACLE,
+        "escalation_policy": (
+            {
+                "agent_id": str(settings.frontier_escalation_agent_id),
+                "solve_threshold": settings.frontier_escalation_solve_threshold,
+                "max_cases": settings.frontier_escalation_max_cases,
+                "max_cases_per_column": (
+                    settings.frontier_escalation_max_cases_per_column
+                ),
+                "max_failed_fraction": settings.frontier_escalation_max_failed_fraction,
+            }
+            if settings.frontier_escalation_enabled
+            else None
+        ),
+        "escalation": None,
+        "prior_runs": prior_runs,
+        **(
+            {"base_columns": frontier["base_columns"]}
+            if "base_columns" in frontier
+            else {}
+        ),
+    }
+    row.frontier = reopened
+    await session.flush()
+    return prior_run
+
+
 async def advance_frontier_rounds(
     session: AsyncSession,
     *,
@@ -1023,6 +1437,45 @@ async def advance_frontier_rounds(
             await close_stale_oracle_attempts(session, row, now=now)
             close_escalation(row, reason=expired, now=now)
             notes.append(f"round {row.round_index} frontier {expired}")
+        if not running and (
+            held := frontier_hold_reason(row, now=now, oracle_running=running)
+        ):
+            frontier = dict(row.frontier or {})
+            if frontier.get("held_reason") != held:
+                try:
+                    async with session.begin_nested():
+                        if frontier.get("state") == STATE_ORACLE_PENDING:
+                            from ditto.api_server.generator_rounds import (
+                                expire_round_tickets,
+                            )
+
+                            await expire_round_tickets(
+                                session,
+                                row,
+                                now=now,
+                                detail=f"frontier held: {held}"[:500],
+                            )
+                            await close_stale_oracle_attempts(session, row, now=now)
+                        frontier["held_reason"] = held
+                        frontier["held_at"] = _iso(now)
+                        row.frontier = frontier
+                        await session.flush()
+                except Exception as exc:  # noqa: BLE001 - isolate one round
+                    logger.exception(
+                        "frontier hold failed for round %s", row.round_index
+                    )
+                    notes.append(
+                        f"round {row.round_index} frontier hold failed: "
+                        f"{type(exc).__name__}: {exc}"[:300]
+                    )
+                    continue
+                logger.warning(
+                    "frontier round %s held for operator action: %s",
+                    row.round_index,
+                    held,
+                )
+                notes.append(f"round {row.round_index} frontier held ({held})")
+            continue
         reason = settle_reason(row, now=now, oracle_running=running)
         if reason is None:
             continue
@@ -1150,10 +1603,24 @@ def frontier_view(row: GeneratorRound) -> GeneratorFrontierView | None:
         frontier
     )
     base = frontier.get("base_columns")
+    state = frontier["state"]
+    hold_reason: str | None = None
+    if state != STATE_SETTLED:
+        hold_reason = frontier.get("held_reason")
+        if hold_reason is None and state == STATE_AUDIT_PENDING:
+            hold_reason = frontier_hold_reason(row, now=datetime.now(UTC))
     return GeneratorFrontierView(
         round_index=row.round_index,
-        state=frontier["state"],
+        state=state,
         oracle_agent_id=UUID(frontier["oracle_agent_id"]),
+        oracle_model=oracle_run_model(
+            frontier,
+            bench_version=(
+                LEGACY_ROUND_BENCH_VERSION
+                if row.bench_version is None
+                else int(row.bench_version)
+            ),
+        ),
         frontier_weight=float(frontier["frontier_weight"]),
         audit_cases=int(frontier.get("audit_cases") or 0),
         candidates=list(frontier.get("candidates") or ()),
@@ -1169,6 +1636,7 @@ def frontier_view(row: GeneratorRound) -> GeneratorFrontierView | None:
         created_at=created,
         settled_at=_parse(frontier.get("settled_at")),
         settle_reason=frontier.get("settle_reason"),
+        hold_reason=hold_reason,
     )
 
 

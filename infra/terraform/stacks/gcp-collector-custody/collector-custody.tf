@@ -109,6 +109,12 @@ resource "google_compute_subnetwork" "collector_custody" {
   network                  = google_compute_network.collector_custody[0].id
   ip_cidr_range            = "10.81.118.0/24"
   private_ip_google_access = true
+
+  log_config {
+    aggregation_interval = "INTERVAL_5_MIN"
+    flow_sampling        = 0.1
+    metadata             = "EXCLUDE_ALL_METADATA"
+  }
 }
 
 resource "google_compute_router" "collector_custody" {

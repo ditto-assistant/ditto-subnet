@@ -320,3 +320,34 @@ func TestV18EverySizeFills(t *testing.T) {
 		}
 	}
 }
+
+// A v19 round (window {18, 19}) gets the hardened families, declares policy
+// 19, and passes every rule at every size.
+func TestV19RequestUsesTheHardenedFamilies(t *testing.T) {
+	for _, seed := range []int64{1, 2, 3} {
+		for _, cases := range []int{challenge.MinCases, 35, MaxCases} {
+			req := challenge.NewGenerateRequestFor(challenge.SeedFromInt64(seed), testHotkey, cases, challenge.GradingBenchVersionV19)
+			pack, err := Generate(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pack.GradingBenchVersion != challenge.GradingBenchVersionV19 {
+				t.Fatalf("seed %d: declared v%d", seed, pack.GradingBenchVersion)
+			}
+			raw, _ := json.Marshal(pack)
+			if r := challenge.ValidateGenerated(raw, req); !r.Valid {
+				b, _ := json.MarshalIndent(r.Issues, "", "  ")
+				t.Fatalf("seed %d cases %d invalid at v19:\n%s", seed, cases, b)
+			}
+			v18Pack, err := Generate(challenge.NewGenerateRequestFor(challenge.SeedFromInt64(seed), testHotkey, cases, challenge.GradingBenchVersionV18))
+			if err != nil {
+				t.Fatal(err)
+			}
+			v18Pack.GradingBenchVersion = pack.GradingBenchVersion
+			again, _ := json.Marshal(v18Pack)
+			if !bytes.Equal(raw, again) {
+				t.Fatalf("seed %d cases %d: v19 pack differs from the v18 pack beyond its policy", seed, cases)
+			}
+		}
+	}
+}

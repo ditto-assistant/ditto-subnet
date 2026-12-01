@@ -24,6 +24,29 @@ python3 -I tools_eval.py --data data --model idf --out eval/idf.json
 # end to end: cm_run.py --shortlist-file eval/t08-short.json --mlx-path <merged executor> --seeds 42,7,1234,2026
 ```
 
+## Hosted selectors (2026-12-01)
+
+`decide_bench.py` runs hosted models on the same 200 held-out cases and the
+same `gold_in@16` metric (memory tools plus 12 picks). Of the 200 cases, 186
+have a gold tool.
+
+| Selector | gold_in@16 | Held-out apps | p50 latency | Cost per 1k requests |
+| --- | --- | --- | --- | --- |
+| **Tools head t08 (0.8B, ours)** | **1.000** | **1.000** | 54 ms query embed (RTX 5090) | hosting only |
+| Mercury 3, whole catalog in context | 0.860 | 0.857 | 1.07 s | $1.23 |
+| Jev 1.13 (`typesafe/jev-1.13`, chunked `choice`) | 0.817 | 0.750 | 1.61 s | $5.10 |
+
+- **Mercury 3** runs through Vercel AI Gateway (`--provider mercury3`). It
+  reads every tool signature, 71–104k tokens. Gateway prefix caching cuts
+  the list price from about $7 to $1.23 per 1k requests.
+  - It returned 6.3 tools on average, not 12.
+  - It produced 49 names that are not in the catalog, and 6 empty answers.
+  - Strict `json_schema` output was worse: it sometimes answered with an
+    error object claiming that a listed tool was missing.
+- **Mercury Decide** could not be run. It was served only by Inception's
+  API, and by OpenRouter until 2026-11-08. Inception sign-ups are closed,
+  and the whole Mercury API shuts down after 2026-12-28.
+
 **Caveat.** v18 prompts name the app, so the selector saturates. Harder
 discovery cases are needed before this becomes a competition objective:
 requests that don't name the app, and more look-alike tools.

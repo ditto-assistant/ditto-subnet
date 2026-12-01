@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 from uuid import UUID, uuid4
 
 import httpx
+from pydantic import ValidationError
 
 from ditto.api_models.benchmark_progress import (
     MAX_BENCHMARK_CHECKS,
@@ -42,6 +43,7 @@ from ditto.api_models.generator_round_validator import (
 from ditto.api_models.validator import (
     ArtifactResponse,
     BenchmarkRuntimeSettings,
+    HarnessMemoryTelemetry,
     JobResponse,
     ScoreReport,
 )
@@ -117,6 +119,46 @@ SOURCE_FREE_SCREENED_IMAGE_FEATURE = "screened-image-source-free-v1"
 _ROUND_MAX_CASES_FEATURE = re.compile(
     re.escape(GENERATOR_ROUND_MAX_CASES_FEATURE_PREFIX) + r"([1-9][0-9]{0,3})"
 )
+
+
+# ``ScorerBenchmarkCapability.generator_frontier_oracle_models`` holds at most
+# this many models.
+MAX_FRONTIER_ORACLE_MODELS = 4
+_FRONTIER_ORACLE_MODEL_FEATURE = re.compile(
+    r"generator-frontier-oracle-model:([a-z0-9][a-z0-9._/:-]{2,127})"
+)
+
+
+def scorer_frontier_oracle_models(features: object) -> tuple[str, ...] | None:
+    """The models the scorer lets a frontier oracle run answer on.
+
+    The scorer advertises ``generator-frontier-oracle-model:<model>`` for each
+    pinned oracle route it accepts (``llm.FrontierOracleModel``). ``None`` when
+    it advertises none: Platform then runs the oracle on the bench contract's
+    harness model only. More than the capability's limit is a scorer contract
+    error: nothing is forwarded (never a partial list Platform would read as
+    the scorer's whole support), so this validator's oracle runs stay on the
+    contract model, and the overflow is logged.
+    """
+    if not isinstance(features, list):
+        return None
+    models = sorted(
+        {
+            match.group(1)
+            for feature in features
+            if isinstance(feature, str)
+            and (match := _FRONTIER_ORACLE_MODEL_FEATURE.fullmatch(feature))
+        }
+    )
+    if len(models) > MAX_FRONTIER_ORACLE_MODELS:
+        logger.warning(
+            "scorer advertises %d frontier oracle models, more than the %d a "
+            "capability carries; forwarding none",
+            len(models),
+            MAX_FRONTIER_ORACLE_MODELS,
+        )
+        return None
+    return tuple(models) or None
 
 
 def scorer_generator_round_max_cases(features: object) -> int | None:
@@ -527,9 +569,10 @@ _SANDBOX_INFRASTRUCTURE_CODES = {
     # as this code with no cap or host evidence. It stays no-fault.
     "sandbox_oom",
     "sandbox_tmpfs_exhausted",
-    # An OOM kill the evidence cannot pin on the harness's own cap: the cgroup
-    # stayed below its limit, or host MemAvailable fell under the published
-    # floor before the kill. docs/RUNTIME-ENVELOPE.md publishes the rule.
+    # An OOM kill the evidence cannot pin on the harness's own cap: its cgroup
+    # never recorded an ``oom``, and its peak stayed below the cap or host
+    # MemAvailable fell under the published floor before the kill. Genuine
+    # validator infrastructure, retried. docs/RUNTIME-ENVELOPE.md publishes it.
     "host_memory_pressure",
     # A SIGKILL (exit 137) with no OOM flag. Nothing proves who sent it, so the
     # attempt is no-fault; Platform counts a repeat on a second validator as
@@ -693,10 +736,12 @@ _AGENT_ATTRIBUTABLE_INFERENCE_CODES = frozenset(
     }
 )
 
-# The one sandbox resource verdict that is the agent's: an OOM kill at the
-# harness's own published cap while the host kept headroom. The scorer sends it
-# as terminal ``sandbox_failure`` / ``retryable: false`` so the wire kind matches
-# the charge; it reaches Platform as ``sandbox_oom`` with this detail.
+# The one sandbox resource verdict that is the agent's, as a failed run and
+# never an infra retry: an OOM kill at the harness's own cap -- proven by its
+# cgroup's memory.events ``oom``, or a peak at the cap while the host kept
+# headroom. The scorer sends it as terminal ``sandbox_failure`` /
+# ``retryable: false`` so the wire kind matches the charge; it reaches Platform
+# as ``sandbox_oom`` with this detail.
 _HARNESS_OOM = "harness_oom"
 
 assert not (_AGENT_ATTRIBUTABLE_INFERENCE_CODES & _SANDBOX_INFRASTRUCTURE_CODES)
@@ -917,6 +962,9 @@ class DittobenchClient:
         # so one mutable slot is insufficient. Keep a small insertion-ordered
         # cache; publication consumes the selected entry.
         self._transcripts: dict[str, bytes] = {}
+        # SN-500: each run's harness memory, keyed by run id like transcripts,
+        # because concurrent slots share this client.
+        self._harness_memory: dict[str, HarnessMemoryTelemetry] = {}
         # Backward-compatible diagnostic view of the most recent run.
         self.last_transcript: bytes | None = None
         self.full_run_capacity = (
@@ -941,6 +989,33 @@ class DittobenchClient:
     def take_transcript(self, run_id: str) -> bytes | None:
         """Consume the verified transcript belonging to exactly ``run_id``."""
         return self._transcripts.pop(run_id, None)
+
+    def take_harness_memory(self, run_id: str) -> HarnessMemoryTelemetry | None:
+        """Consume the harness memory the scorer measured for ``run_id``."""
+        return self._harness_memory.pop(run_id, None)
+
+    def _remember_harness_memory(self, run_id: str, job: dict) -> None:
+        """Keep a terminal run's harness memory, ignoring a malformed block."""
+        raw = job.get("harness_memory")
+        if not isinstance(raw, dict):
+            return
+        try:
+            memory = HarnessMemoryTelemetry.model_validate(raw)
+        except ValidationError:
+            logger.warning("run %s harness memory block was malformed", run_id)
+            return
+        # The scorer's percentiles are ordered and clamped to the peak by
+        # construction; a block that is not is dropped here rather than
+        # rejected at the Platform wire, where it would fail the score it
+        # rides with.
+        if memory.p50_bytes > memory.p95_bytes or (
+            memory.peak_bytes > 0 and memory.p95_bytes > memory.peak_bytes
+        ):
+            logger.warning("run %s harness memory percentiles are inconsistent", run_id)
+            return
+        self._harness_memory[run_id] = memory
+        while len(self._harness_memory) > 64:
+            self._harness_memory.pop(next(iter(self._harness_memory)))
 
     def _control_headers(self) -> dict[str, str]:
         """Authorize this validator on the scorer's control plane.
@@ -1181,6 +1256,12 @@ class DittobenchClient:
         embedding_request_budget: int | None = None,
         embedding_token_budget: int | None = None,
         max_output_tokens: int | None = None,
+        cost_ceiling_microusd: int | None = None,
+        cost_ceiling_mode: str | None = None,
+        seed_model: str | None = None,
+        seed_cost_ceiling_microusd: int | None = None,
+        seed_request_budget: int | None = None,
+        seed_token_budget: int | None = None,
     ) -> None:
         """Deliver the platform capability directly to the trusted broker."""
         try:
@@ -1207,6 +1288,12 @@ class DittobenchClient:
                 ("embedding_request_budget", embedding_request_budget),
                 ("embedding_token_budget", embedding_token_budget),
                 ("max_output_tokens", max_output_tokens),
+                ("cost_ceiling_microusd", cost_ceiling_microusd),
+                ("cost_ceiling_mode", cost_ceiling_mode),
+                ("seed_model", seed_model),
+                ("seed_cost_ceiling_microusd", seed_cost_ceiling_microusd),
+                ("seed_request_budget", seed_request_budget),
+                ("seed_token_budget", seed_token_budget),
             ):
                 if value is not None:
                     activation[name] = value
@@ -1567,6 +1654,12 @@ class DittobenchClient:
                     generator_rounds
                     and GENERATOR_FRONTIER_ORACLE_FEATURE in payload["features"]
                 ),
+                generator_frontier_oracle_models=(
+                    scorer_frontier_oracle_models(payload.get("features"))
+                    if generator_rounds
+                    and GENERATOR_FRONTIER_ORACLE_FEATURE in payload["features"]
+                    else None
+                ),
                 source_free_screened_images=source_free_screened_images,
                 generator_round_max_cases=(
                     scorer_generator_round_max_cases(payload.get("features"))
@@ -1775,15 +1868,13 @@ class DittobenchClient:
             benchmark_runtime=benchmark_runtime,
             dueling_slice=dueling_slice,
         )
-        report = await self._poll(
+        return await self._poll_attaching_memory(
             run_id,
             progress_callback=progress_callback,
             expected_bench_version=bench_version,
             ticket_deadline=ticket_deadline,
+            dueling_slice=dueling_slice,
         )
-        if dueling_slice is not None:
-            verify_dueling_report(report, dueling_slice, bench_version=bench_version)
-        return report
 
     async def run_generator_round(
         self,
@@ -2083,6 +2174,40 @@ class DittobenchClient:
         )
         return str(run_id)
 
+    async def _poll_attaching_memory(
+        self,
+        run_id: str,
+        *,
+        progress_callback: ProgressCallback | None = None,
+        expected_bench_version: int,
+        ticket_deadline: datetime | None = None,
+        dueling_slice: DuelingSlice | None = None,
+    ) -> ScoreReport:
+        """:meth:`_poll` plus dueling verification, with a failed run's
+        harness memory on its error.
+
+        SN-500: the worker that reports a failure never sees the run id, so
+        the memory measured for that run rides on the raised error. That
+        includes a done run whose report then fails dueling verification. A
+        scored run's memory stays keyed by run id for
+        :meth:`take_harness_memory`.
+        """
+        try:
+            report = await self._poll(
+                run_id,
+                progress_callback=progress_callback,
+                expected_bench_version=expected_bench_version,
+                ticket_deadline=ticket_deadline,
+            )
+            if dueling_slice is not None:
+                verify_dueling_report(
+                    report, dueling_slice, bench_version=expected_bench_version
+                )
+            return report
+        except DittobenchError as failed:
+            failed.harness_memory = self._harness_memory.pop(run_id, None)
+            raise
+
     async def _poll(
         self,
         run_id: str,
@@ -2203,6 +2328,10 @@ class DittobenchClient:
                             "dittobench progress callback failed; scoring continues"
                         )
                 status = data.get("status")
+                if status in (_DONE, _FAILED) and not raw:
+                    # Raw polls are generator rounds: no consumer takes their
+                    # memory, so caching it would only evict a scored run's.
+                    self._remember_harness_memory(run_id, data)
                 if status == _DONE:
                     rep = data.get("report")
                     details = rep.get("details") if isinstance(rep, dict) else None

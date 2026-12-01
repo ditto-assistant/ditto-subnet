@@ -44,6 +44,7 @@ import (
 	"github.com/ditto-assistant/dittobench-api/internal/routerledger"
 	"github.com/ditto-assistant/dittobench-api/internal/runner"
 	"github.com/ditto-assistant/dittobench-api/internal/sandbox"
+	"github.com/ditto-assistant/dittobench-api/internal/scoregates"
 	"github.com/ditto-assistant/dittobench-api/internal/scorer"
 	"github.com/ditto-assistant/dittobench-api/internal/store"
 	"github.com/ditto-assistant/dittobench-datagen/catalog"
@@ -467,6 +468,7 @@ type capabilitiesResponse struct {
 	V16ScoredRuntimeEnv *scoredRuntimeEnvEvidence `json:"v16_scored_runtime_env,omitempty"`
 	V17ScoredRuntimeEnv *scoredRuntimeEnvEvidence `json:"v17_scored_runtime_env,omitempty"`
 	V18ScoredRuntimeEnv *scoredRuntimeEnvEvidence `json:"v18_scored_runtime_env,omitempty"`
+	V19ScoredRuntimeEnv *scoredRuntimeEnvEvidence `json:"v19_scored_runtime_env,omitempty"`
 }
 
 type scoredRuntimeEnvEvidence struct {
@@ -502,7 +504,7 @@ func (s *server) scoredRuntimeEnvEvidenceForVersion(version int) *scoredRuntimeE
 // Platform's reviewed rollout and exact scorer packet govern scheduling.
 const (
 	advertisedMinBenchVersion = protocol.BenchVersionV8
-	advertisedMaxBenchVersion = protocol.BenchVersionV18
+	advertisedMaxBenchVersion = protocol.BenchVersionV19
 )
 
 // supportedBenchVersions is the capability set this build can administer. It is
@@ -595,6 +597,7 @@ func (s *server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		V16ScoredRuntimeEnv:    s.scoredRuntimeEnvEvidenceForVersion(protocol.BenchVersionV16),
 		V17ScoredRuntimeEnv:    s.scoredRuntimeEnvEvidenceForVersion(protocol.BenchVersionV17),
 		V18ScoredRuntimeEnv:    s.scoredRuntimeEnvEvidenceForVersion(protocol.BenchVersionV18),
+		V19ScoredRuntimeEnv:    s.scoredRuntimeEnvEvidenceForVersion(protocol.BenchVersionV19),
 	})
 }
 
@@ -841,6 +844,13 @@ type benchmarkRuntimeSettings struct {
 	// SandboxMemoryLimitMiB is the Platform-issued harness memory cap. Zero
 	// means an older Platform issued none and the host default applies.
 	SandboxMemoryLimitMiB int `json:"sandbox_memory_limit_mib,omitempty"`
+	// MemoryFactorPosture, MemoryFactorFreeMiB and MemoryFactorFloorBPS are
+	// the SN-500 P95 harness-memory factor policy. An empty posture (an older
+	// Platform or validator) means shadow with the published curve; a nil free
+	// allowance or zero floor keeps that default.
+	MemoryFactorPosture  string `json:"memory_factor_posture,omitempty"`
+	MemoryFactorFreeMiB  *int   `json:"memory_factor_free_mib,omitempty"`
+	MemoryFactorFloorBPS int    `json:"memory_factor_floor_bps,omitempty"`
 }
 
 const (
@@ -884,7 +894,37 @@ func (r *benchmarkRuntimeSettings) validate(benchVersion int) error {
 			minSandboxMemoryLimitMiB, maxSandboxMemoryLimitMiB,
 		)
 	}
+	switch r.MemoryFactorPosture {
+	case "", scoregates.MemoryFactorPostureOff, scoregates.MemoryFactorPostureShadow, scoregates.MemoryFactorPostureEnforce:
+	default:
+		return fmt.Errorf("benchmark_runtime.memory_factor_posture must be off, shadow or enforce")
+	}
+	if r.MemoryFactorFreeMiB != nil && (*r.MemoryFactorFreeMiB < 0 || *r.MemoryFactorFreeMiB > maxSandboxMemoryLimitMiB) {
+		return fmt.Errorf("benchmark_runtime.memory_factor_free_mib must be between 0 and %d", maxSandboxMemoryLimitMiB)
+	}
+	if r.MemoryFactorFloorBPS != 0 && (r.MemoryFactorFloorBPS < 5000 || r.MemoryFactorFloorBPS > 10000) {
+		return fmt.Errorf("benchmark_runtime.memory_factor_floor_bps must be between 5000 and 10000")
+	}
 	return nil
+}
+
+// memoryFactorPolicy is the lease's P95 memory-factor policy over the
+// published defaults (shadow, 512 MiB free, 9000 bps at the cap).
+func (r *benchmarkRuntimeSettings) memoryFactorPolicy() scoregates.MemoryFactorPolicy {
+	policy := scoregates.DefaultMemoryFactorPolicy()
+	if r == nil {
+		return policy
+	}
+	if r.MemoryFactorPosture != "" {
+		policy.Posture = r.MemoryFactorPosture
+	}
+	if r.MemoryFactorFreeMiB != nil {
+		policy.FreeMiB = *r.MemoryFactorFreeMiB
+	}
+	if r.MemoryFactorFloorBPS != 0 {
+		policy.FloorBPS = r.MemoryFactorFloorBPS
+	}
+	return policy
 }
 
 func (r *benchmarkRuntimeSettings) delayConfig() delayFingerprintConfig {
@@ -1434,7 +1474,8 @@ func (s *server) submitRunSize(w http.ResponseWriter, r *http.Request, req submi
 	seed := pinnedOrFreshSeed(req.Seed)
 	runID := uuid.NewString()
 	if req.InferenceSessionID != "" &&
-		!s.broker.claimRun(req.InferenceSessionID, runID, inferenceTicketIdentity(req), req.BenchVersion) {
+		!s.broker.claimRunForMode(req.InferenceSessionID, runID, inferenceTicketIdentity(req), req.BenchVersion,
+			req.PrivateDatasetMode == generatorFrontierOracleMode) {
 		<-s.runSlots
 		writeError(w, http.StatusConflict, "ticket inference session is unavailable")
 		return
@@ -1806,6 +1847,16 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 			}
 			s.broker.setHarnessBase(inferenceSessionID, env["DITTOBENCH_INFERENCE_BASE_URL"])
 		}
+		harnessAuthToken, tokErr := mintHarnessAuthToken()
+		if tokErr != nil {
+			if sourceCapability != "" {
+				_ = s.broker.revokeSourceCapability(inferenceSessionID, runID, sourceCapability)
+				sourceCapability = ""
+			}
+			s.store.Fail(runID, "harness auth token generation failed")
+			return
+		}
+		env["DITTOBENCH_ORACLE_AUTH_TOKEN"] = harnessAuthToken
 		harnessInferenceGateway = env["DITTOBENCH_INFERENCE_BASE_URL"]
 		handle, runErr = s.sandbox.Run(req.BenchmarkRuntime.sandboxContext(ctx), image, env)
 		if runErr != nil {
@@ -1831,12 +1882,12 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 			}
 		}
 		harnessURL = handle.BaseURL
-		ctx = runner.TrustSandbox(ctx)
+		ctx = runner.WithAuthToken(runner.TrustSandbox(ctx), harnessAuthToken)
 	} else if inferenceSessionID != "" {
-		// The local practice path deliberately skips the sandbox, but ticket
-		// inference is still source-bound. Only admit a literal loopback harness:
-		// this preserves the broker's one-source invariant without allowing a
-		// caller-selected remote host to inherit the ticket capability.
+		// This harness URL is caller-supplied; never attach any shared oracle
+		// token to direct non-sandbox requests. Ticket inference is still
+		// source-bound to literal loopback only so a remote host cannot inherit
+		// the ticket capability.
 		sourceIP, ok := loopbackHarnessSourceIP(harnessURL)
 		if !ok || !s.broker.bindSource(inferenceSessionID, runID, sourceIP) {
 			s.store.Fail(runID, "local ticket inference requires a loopback harness")
@@ -1948,6 +1999,9 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 				req.Env, req.BenchVersion, v8CompatLockedProvider, inferenceSessionID, sourceCapability,
 			)
 			if capabilityErr == nil {
+				if tok := runner.AuthTokenFrom(ctx); tok != "" {
+					compatEnv["DITTOBENCH_ORACLE_AUTH_TOKEN"] = tok
+				}
 				s.broker.setHarnessBase(inferenceSessionID, compatEnv["DITTOBENCH_INFERENCE_BASE_URL"])
 			}
 			if capabilityErr != nil {
@@ -2083,6 +2137,24 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 		log.Printf("run %s: tool_endpoint not advertised (remote harness unreachable); observable tool cases scored capped (practice)", runID)
 	}
 
+	// Cumulative /seed wall-clock budget for this canonical run (SN-508: 45m
+	// across all waves including tool prereq, secondary isolation, staged
+	// memory waves, and dueling slice columns). Each wave also has a 30m cap.
+	var seedBudget *runner.SeedBudget
+	if req.BenchVersion >= protocol.BenchVersionV18 {
+		seedBudget = runner.NewSeedBudget(time.Duration(sandbox.PublishedEnvelope.Timing.SeedCumulativeSeconds) * time.Second)
+	}
+	beginSeedWave := func() (string, func()) {
+		return s.broker.beginSeedWave(inferenceSessionID)
+	}
+	seedWave := func(ctx context.Context, wave protocol.SeedRequest) error {
+		seedURL, revoke := beginSeedWave()
+		defer revoke()
+		wave.SeedInferenceBaseURL = seedURL
+		_, err := runner.SeedForVersionWithBudget(ctx, harnessURL, wave, req.BenchVersion, seedBudget)
+		return err
+	}
+
 	// V8 tool routing is intentionally derived from fresh, seed-bound state.
 	// Load only the validator-internal prerequisite facts before tool execution;
 	// they are absent from v7 artifacts, so the frozen v7 ordering and bytes are
@@ -2098,7 +2170,7 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 				prerequisites.UserID = harnessProjection.WireUserID(gen.PrimaryUser)
 			}
 			s.store.SetStage(runID, store.StatusSeeding, 0, total)
-			if _, err := runner.SeedForVersion(ctx, harnessURL, prerequisites, req.BenchVersion); err != nil {
+			if err := seedWave(ctx, prerequisites); err != nil {
 				s.failV7Seeding(runID, "seeding v8 tool routing state failed: ", err)
 				return
 			}
@@ -2304,7 +2376,7 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 	// user isolation cases can run in any wave.
 	if len(iso.SecondaryWave.Pairs) > 0 {
 		s.store.SetStage(runID, store.StatusSeeding, len(perCase), total)
-		if _, err := runner.SeedForVersion(ctx, harnessURL, iso.SecondaryWave, req.BenchVersion); err != nil {
+		if err := seedWave(ctx, iso.SecondaryWave); err != nil {
 			if req.BenchVersion >= protocol.BenchVersionV7 {
 				s.failV7Seeding(runID, "seeding secondary isolation graph failed: ", err)
 			} else {
@@ -2329,8 +2401,7 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 			return nil
 		}
 		s.store.SetStage(runID, store.StatusSeeding, len(perCase), total)
-		_, err := runner.SeedForVersion(ctx, harnessURL, wave, req.BenchVersion)
-		return err
+		return seedWave(ctx, wave)
 	}, func(ctx context.Context, w int, bucket []int) error {
 		wave := memSuite.Waves[w]
 		s.store.SetStage(runID, store.StatusRunning, len(perCase), total)
@@ -2506,8 +2577,10 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 			harnessURL: harnessURL, benchVersion: req.BenchVersion, seed: seed,
 			tools: tools, toolSrv: toolSrv, toolEndpoint: toolEndpoint,
 			gateway: harnessInferenceGateway, concurrency: effectiveCaseConcurrency,
-			progress: func(done int) { s.store.SetStage(runID, store.StatusRunning, datagenCases+done, total) },
-			budget:   budget,
+			progress:      func(done int) { s.store.SetStage(runID, store.StatusRunning, datagenCases+done, total) },
+			budget:        budget,
+			seedBudget:    seedBudget,
+			beginSeedWave: beginSeedWave,
 		})
 		if sliceErr != nil {
 			switch {
@@ -2608,12 +2681,19 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 	// Bench >= 16 also prices the whole run (v16_priced_cost.go) and carries
 	// the applied cost factor in that same composite gate.
 	pricedCost := s.v16PricedCostFor(req.BenchVersion, v16PricedCostPosture, wholeRunUsage, inferenceSessionID, len(perCase)+len(sliceResult.rows))
+	// SN-500 step 2: the run's own P95 harness memory, mapped to a factor in
+	// the same composite gate. The sampler still runs (Stop is deferred), so
+	// this reads the whole scored run.
+	memoryFactor := memoryFactorFor(req.BenchVersion, req.BenchmarkRuntime, handle)
 	var datagenHalf scorer.DatagenHalf
 	if slice == nil {
-		report = applyPricedCostToReport(report, pricedCost)
+		report = applyMemoryFactorToReport(applyPricedCostToReport(report, pricedCost), memoryFactor)
 	}
 	if slice != nil {
-		datagenHalf = applyPricedCostToHalf(scorer.DatagenHalfForVersion(perCase, req.BenchVersion), pricedCost)
+		datagenHalf = applyMemoryFactorToHalf(
+			applyPricedCostToHalf(scorer.DatagenHalfForVersion(perCase, req.BenchVersion), pricedCost),
+			memoryFactor,
+		)
 		composite, stderr, err := duelingOrdinaryScore(req.BenchVersion, datagenHalf, sliceResult.columns, slice.ownerKey)
 		if err != nil {
 			// CheckDuelingColumns names only column ids and statistics, never
@@ -2709,6 +2789,7 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 	report.Details.TwinPostPass = twinSummary
 	report.Details.InferenceCost = summarizeV13InferenceCostFrom(req.BenchVersion, perCase, sessionTotals.unattributedCost)
 	report.Details.PricedCost = pricedCost
+	report.Details.MemoryFactor = memoryFactor
 	report.Details.RunBudget = budget.summary()
 	report = applyTokenContract(report, req.BenchVersion, req.RunSize, tokenUsage)
 	if injections > 0 {
@@ -2786,6 +2867,8 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 			runID, pricedCost.Result, pricedCost.Posture, pricedCost.CostNanoUSD, pricedCost.NormalizedCostNanoUSD,
 			pricedCost.RatioBPS, pricedCost.FactorBPS, pricedCost.AppliedFactorBPS)
 	}
+	// Before Finish, so the validator never reads a done run without it.
+	s.store.SetHarnessMemory(runID, harnessMemory(handle))
 	s.store.Finish(runID, report)
 	log.Printf("run %s done: bench_version=%d composite=%.3f tool_mean=%.3f memory_mean=%.3f observed=%d capped=%d",
 		runID, req.BenchVersion, report.Composite, report.ToolMean, report.MemoryMean, observedTool, cappedTool)
@@ -2886,6 +2969,22 @@ func validateBenchVersionResult(requested, artifactVersion int, details *protoco
 	return nil
 }
 
+// harnessMemory converts the sandbox's memory profile for the run record.
+func harnessMemory(handle *sandbox.Handle) *store.HarnessMemory {
+	profile := handle.MemoryProfile()
+	if profile == nil {
+		return nil
+	}
+	return &store.HarnessMemory{
+		PeakBytes:      profile.PeakBytes,
+		P50Bytes:       profile.P50Bytes,
+		P95Bytes:       profile.P95Bytes,
+		Samples:        profile.Samples,
+		SampledSeconds: profile.SampledSeconds,
+		LimitBytes:     profile.LimitBytes,
+	}
+}
+
 // finishSandboxRun runs deferred, after the scored path has returned. Its job is
 // to attach post-mortem sandbox diagnostics to a failed run and stop the
 // container -- NOT to decide whose fault the failure was. The scored path is the
@@ -2915,6 +3014,8 @@ func validateBenchVersionResult(requested, artifactVersion int, details *protoco
 func (s *server) finishSandboxRun(runID string, handle *sandbox.Handle) {
 	job, ok := s.store.Get(runID)
 	if ok && job.Status == store.StatusFailed {
+		// Read before Stop below freezes the sampler (SN-500).
+		s.store.SetHarnessMemory(runID, harnessMemory(handle))
 		diagnostics := s.sandbox.Diagnostics(context.Background(), handle)
 		// Read the container's own output BEFORE the Stop below removes it.
 		// `docker logs` cannot read a removed container, so every prior failed
@@ -3224,8 +3325,12 @@ func (s *server) unregisterRunCancel(runID string) {
 // Waiting for final relay accounting used to let every remaining case send the
 // same doomed request, producing hundreds of declines and occupying a scorer
 // slot long after the run could no longer succeed.
-func (s *server) failAgentInferenceRun(runID string) {
-	failure := relayFinalizeFailure(errAgentInferenceDeclined)
+func (s *server) failAgentInferenceRun(runID string, wall allowanceWall) {
+	err := errAgentInferenceDeclined
+	if wall != "" {
+		err = fmt.Errorf("%w: %w", errAgentInferenceDeclined, wall)
+	}
+	failure := relayFinalizeFailure(err)
 	_, _, transitioned := s.store.FailIfActive(
 		runID,
 		"harness exhausted its inference allowance: the platform refused an agent-attributable inference request",
@@ -3432,6 +3537,7 @@ var lockedEnvKeys = map[string]bool{
 	"DITTOBENCH_DECISIONS_URL":      true,
 	"DITTOBENCH_DB":                 true,
 	"DITTOBENCH_MEMORY_PATH":        true,
+	"DITTOBENCH_ORACLE_AUTH_TOKEN":  true,
 }
 
 // sandboxPersistencePaths are the known harness persistence variables and the

@@ -38,6 +38,7 @@ import (
 type InferenceHandlers struct {
 	Exchange                    http.Handler
 	ChatCompletions             http.Handler
+	SeedChatCompletions         http.Handler
 	Embeddings                  http.Handler
 	Decisions                   http.Handler
 	ConfirmationChatCompletions http.Handler
@@ -161,6 +162,9 @@ func (s *Server) registerInferenceRoutes(register func(method, path string, h ht
 	}
 	if s.inference.ChatCompletions != nil {
 		register(http.MethodPost, "/api/v1/inference/chat/completions", s.inference.ChatCompletions)
+	}
+	if s.inference.SeedChatCompletions != nil {
+		register(http.MethodPost, "/api/v1/inference/seed/chat/completions", s.inference.SeedChatCompletions)
 	}
 	if s.inference.Embeddings != nil {
 		register(http.MethodPost, "/api/v1/inference/embeddings", s.inference.Embeddings)

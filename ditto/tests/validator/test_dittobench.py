@@ -51,6 +51,7 @@ from ditto.validator.errors import (
     ValidatorInfrastructureError,
     container_log_tail,
     failure_detail,
+    harness_memory_of,
 )
 from ditto.validator.signing import score_signing_message
 from ditto_screening_protocol.dueling import is_dueling_bench_version
@@ -105,8 +106,12 @@ async def test_activate_inference_session_binds_dynamic_route_to_trusted_broker(
             embedding_request_budget=100_000,
             embedding_token_budget=1_000_000_000,
             max_output_tokens=8192,
+            cost_ceiling_microusd=2_500_000,
+            cost_ceiling_mode="shadow",
         )
 
+    assert captured["cost_ceiling_microusd"] == 2_500_000
+    assert captured["cost_ceiling_mode"] == "shadow"
     assert captured["provider"] == "WandB"
     assert captured["profile_revision"] == "openrouter-route-wandb-v1"
     assert captured["model"] == "openai/gpt-oss-20b"
@@ -551,6 +556,81 @@ async def test_scorer_frontier_oracle_mode_is_forwarded(features, oracle) -> Non
     assert observed.generator_frontier_oracle is oracle
     # Absent from the signed bytes unless advertised.
     assert ("generator_frontier_oracle" in observed.model_dump(mode="json")) is oracle
+
+
+_ORACLE_MODEL = "generator-frontier-oracle-model:z-ai/glm-5.3-flash"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "features,models",
+    [
+        # A scorer that predates the feature runs the oracle on the contract
+        # model only.
+        (["generator-round-v1", "generator-frontier-oracle-v1"], None),
+        (
+            ["generator-round-v1", "generator-frontier-oracle-v1", _ORACLE_MODEL],
+            ("z-ai/glm-5.3-flash",),
+        ),
+        # An oracle model without the oracle mode is never forwarded.
+        (["generator-round-v1", _ORACLE_MODEL], None),
+        # The capability's limit is carried whole.
+        (
+            [
+                "generator-round-v1",
+                "generator-frontier-oracle-v1",
+                *(f"generator-frontier-oracle-model:z-ai/m{i}" for i in range(4)),
+            ],
+            tuple(f"z-ai/m{i}" for i in range(4)),
+        ),
+        # Past it nothing is forwarded, never a partial list.
+        (
+            [
+                "generator-round-v1",
+                "generator-frontier-oracle-v1",
+                *(f"generator-frontier-oracle-model:z-ai/m{i}" for i in range(5)),
+            ],
+            None,
+        ),
+        # Malformed ids are dropped, duplicates collapse.
+        (
+            [
+                "generator-round-v1",
+                "generator-frontier-oracle-v1",
+                _ORACLE_MODEL,
+                _ORACLE_MODEL,
+                "generator-frontier-oracle-model:Bad Model",
+            ],
+            ("z-ai/glm-5.3-flash",),
+        ),
+    ],
+)
+async def test_scorer_frontier_oracle_models_are_forwarded(features, models) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "software_version": "0.22.0",
+                "source_revision": _REVISION,
+                "supported_bench_versions": list(SUPPORTED_BENCH_VERSIONS),
+                "full_run_capacity": 2,
+                "features": features,
+            },
+        )
+
+    config = SimpleNamespace(
+        dittobench_api_url="http://dittobench.test",
+        dittobench_mock=False,
+        dittobench_capabilities_timeout_seconds=1,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(config, http)  # type: ignore[arg-type]
+        observed = await client.scorer_benchmark_capability(_stack())
+
+    assert observed.generator_frontier_oracle_models == models
+    # Absent from the signed bytes unless advertised.
+    dumped = observed.model_dump(mode="json")
+    assert ("generator_frontier_oracle_models" in dumped) is (models is not None)
 
 
 @pytest.mark.asyncio
@@ -1315,6 +1395,10 @@ async def test_v10_submit_forwards_platform_stamped_runtime_policy() -> None:
         relay_delay_fingerprint_mode="shadow",
         relay_delay_fingerprint_min_ms=40,
         relay_delay_fingerprint_max_ms=160,
+        # SN-500: the lease's memory-factor policy must reach the scorer.
+        memory_factor_posture="enforce",
+        memory_factor_free_mib=256,
+        memory_factor_floor_bps=9_500,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         await DittobenchClient(config, http)._submit(  # type: ignore[arg-type]
@@ -1330,6 +1414,11 @@ async def test_v10_submit_forwards_platform_stamped_runtime_policy() -> None:
         )
 
     assert seen["benchmark_runtime"] == runtime.model_dump(mode="json")
+    forwarded = seen["benchmark_runtime"]
+    assert isinstance(forwarded, dict)
+    assert forwarded["memory_factor_posture"] == "enforce"
+    assert forwarded["memory_factor_free_mib"] == 256
+    assert forwarded["memory_factor_floor_bps"] == 9_500
 
 
 @pytest.mark.asyncio
@@ -3444,3 +3533,164 @@ def test_every_scorer_infrastructure_code_is_classified_by_the_validator() -> No
         f"scorer validator_infrastructure codes the validator would charge to "
         f"the miner as scoring_error: {sorted(unclassified)}"
     )
+
+
+_HARNESS_MEMORY_BLOCK = {
+    "peak_bytes": 1900 << 20,
+    "p50_bytes": 600 << 20,
+    "p95_bytes": 1700 << 20,
+    "samples": 812,
+    "sampled_seconds": 1624.0,
+    "limit_bytes": 2048 << 20,
+}
+
+
+@pytest.mark.asyncio
+async def test_scored_run_keeps_its_harness_memory_by_run_id() -> None:
+    """SN-500: a done run's memory is held for exactly its own run id."""
+    payload = _done_job()
+    payload["harness_memory"] = dict(_HARNESS_MEMORY_BLOCK)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(cast(Any, _poll_config()), http)
+        await client._poll_attaching_memory("run-1", expected_bench_version=8)
+        assert client.take_harness_memory("run-other") is None
+        memory = client.take_harness_memory("run-1")
+        assert memory is not None and memory.p95_bytes == 1700 << 20
+        # Consumed once.
+        assert client.take_harness_memory("run-1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "error_type"),
+    [
+        (
+            {"kind": "sandbox_failure", "code": "harness_oom", "retryable": False},
+            SandboxOomError,
+        ),
+        (
+            {
+                "kind": "validator_infrastructure",
+                "code": "host_memory_pressure",
+                "retryable": True,
+            },
+            ValidatorInfrastructureError,
+        ),
+    ],
+)
+async def test_failed_run_carries_its_harness_memory_on_the_error(
+    failure: dict[str, object], error_type: type[Exception]
+) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "status": "failed",
+                "error": "private",
+                "failure": failure,
+                "harness_memory": dict(_HARNESS_MEMORY_BLOCK),
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(cast(Any, _poll_config()), http)
+        with pytest.raises(error_type) as caught:
+            await client._poll_attaching_memory("run-1", expected_bench_version=8)
+    memory = harness_memory_of(caught.value)
+    assert memory is not None and memory.peak_bytes == 1900 << 20
+    assert client.take_harness_memory("run-1") is None
+
+
+@pytest.mark.asyncio
+async def test_generator_round_polls_never_cache_harness_memory() -> None:
+    """Raw polls have no consumer, so their memory must not crowd the cache."""
+    payload = _done_job()
+    payload["harness_memory"] = dict(_HARNESS_MEMORY_BLOCK)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(cast(Any, _poll_config()), http)
+        await client._poll_run(
+            "run-1",
+            progress_callback=None,
+            expected_bench_version=8,
+            ticket_deadline=None,
+            raw=True,
+        )
+        assert client.take_harness_memory("run-1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "inverted",
+    [
+        {"p50_bytes": 800 << 20, "p95_bytes": 600 << 20},
+        {"p95_bytes": 1950 << 20, "peak_bytes": 1900 << 20},
+    ],
+)
+async def test_inconsistent_harness_memory_is_dropped_not_forwarded(
+    inverted: dict[str, int],
+) -> None:
+    payload = _done_job()
+    payload["harness_memory"] = {**_HARNESS_MEMORY_BLOCK, **inverted}
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(cast(Any, _poll_config()), http)
+        await client._poll_attaching_memory("run-1", expected_bench_version=8)
+        assert client.take_harness_memory("run-1") is None
+
+
+@pytest.mark.asyncio
+async def test_refused_dueling_report_still_carries_its_harness_memory() -> None:
+    """A done run whose report fails dueling verification was still measured."""
+    payload = _done_job()  # its report has no details.dueling block
+    payload["harness_memory"] = dict(_HARNESS_MEMORY_BLOCK)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    dueling = DuelingSlice(
+        slice_bytes=b"slice",
+        expected_slice_sha256="a" * 64,
+        owner_key="coldkey:a",
+        season_id="s16-0001",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(cast(Any, _poll_config()), http)
+        with pytest.raises(ValidatorInfrastructureError) as refused:
+            await client._poll_attaching_memory(
+                "run-1", expected_bench_version=8, dueling_slice=dueling
+            )
+    assert refused.value.code == "dueling_report_invalid"
+    memory = harness_memory_of(refused.value)
+    assert memory is not None and memory.p95_bytes == 1700 << 20
+    assert client.take_harness_memory("run-1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "block", [None, "not-an-object", {"peak_bytes": -1}, {"p50_bytes": 1}]
+)
+async def test_missing_or_malformed_harness_memory_is_simply_absent(
+    block: object,
+) -> None:
+    payload = _done_job()
+    if block is not None:
+        payload["harness_memory"] = block
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(cast(Any, _poll_config()), http)
+        await client._poll_attaching_memory("run-1", expected_bench_version=8)
+        assert client.take_harness_memory("run-1") is None
