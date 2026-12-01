@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -132,7 +133,29 @@ func main() {
 	mux.HandleFunc("POST /score", handleScore)
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)
 	log.Printf("cmsim listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, mux))
+	log.Fatal(http.ListenAndServe(addr, localOnly(mux)))
+}
+
+// localOnly refuses browser requests so a web page cannot drive this loopback
+// simulator: any Origin header or cross-site Sec-Fetch-Site is rejected, and a
+// POST must be application/json, which a page cannot send cross-origin
+// without a CORS preflight (never answered here).
+func localOnly(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		site := r.Header.Get("Sec-Fetch-Site")
+		if r.Header.Get("Origin") != "" || (site != "" && site != "none" && site != "same-origin") {
+			http.Error(w, "browser requests are not accepted", http.StatusForbidden)
+			return
+		}
+		if r.Method == http.MethodPost {
+			ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if ct != "application/json" {
+				http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+				return
+			}
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 func seedParam(r *http.Request) (*seedEnv, error) {

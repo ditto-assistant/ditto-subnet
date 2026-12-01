@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -143,5 +145,36 @@ func TestClipKeepsUTF8(t *testing.T) {
 	}
 	if got := clip("abc", 3); got != "abc" {
 		t.Fatalf("clip kept-whole = %q", got)
+	}
+}
+
+func TestLocalOnlyRefusesBrowserRequests(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	h := localOnly(ok)
+	for _, tc := range []struct {
+		name, method, ct, origin, site string
+		want                           int
+	}{
+		{"script json", http.MethodPost, "application/json", "", "", http.StatusOK},
+		{"script get", http.MethodGet, "", "", "", http.StatusOK},
+		{"text/plain post", http.MethodPost, "text/plain", "", "", http.StatusUnsupportedMediaType},
+		{"cross-origin", http.MethodPost, "application/json", "https://example.com", "cross-site", http.StatusForbidden},
+		{"cross-site get", http.MethodGet, "", "", "cross-site", http.StatusForbidden},
+	} {
+		req := httptest.NewRequest(tc.method, "/begin", strings.NewReader("{}"))
+		if tc.ct != "" {
+			req.Header.Set("Content-Type", tc.ct)
+		}
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		if tc.site != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.site)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s: got %d, want %d", tc.name, rec.Code, tc.want)
+		}
 	}
 }
