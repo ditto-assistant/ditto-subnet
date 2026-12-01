@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ditto-assistant/dittobench-datagen/gen"
+	"github.com/ditto-assistant/dittobench-datagen/grade"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
 
@@ -541,5 +542,44 @@ func TestTwinPostPassSkipsGroupsWithABudgetRefusedMember(t *testing.T) {
 	}
 	if summary.TwinGroupsConcordant != 0 || summary.CounterfactualPairs != 0 {
 		t.Fatalf("refused groups were measured: %+v", summary)
+	}
+}
+
+// TestVersionedDecisionProbes is #2978: the version-aware decision probes
+// keep the legacy rule through v19 and read declines with the grader's v13
+// lexicon (and its answer-scoped decline rule) from the v20 grading floor.
+func TestVersionedDecisionProbes(t *testing.T) {
+	absent := protocol.MemoryCase{AnswerKind: protocol.AnswerAbsence, Language: "en", DistractorAnswers: []string{"kterrill@adata.com"}, GroundingTokens: []string{"Katelyn Terrill"}}
+	answerable := protocol.MemoryCase{AnswerKind: protocol.AnswerValue, Language: "en", ExpectedAnswer: "kterrill@adata.com", DistractorAnswers: []string{"katelyn.terrill@condor.com"}}
+	curly := protocol.RunResponse{FinalText: "I don’t have a work email saved for Declan Mullen; the only Adata contact I have is Katelyn Terrill."}
+	theresNo := protocol.RunResponse{FinalText: "There's no work email on file for Declan Mullen."}
+	side := protocol.RunResponse{FinalText: "Katelyn Terrill's email is kterrill@adata.com. I don't have a newer address."}
+	for _, tt := range []struct {
+		name     string
+		mc       protocol.MemoryCase
+		resp     protocol.RunResponse
+		v19, v20 string
+	}{
+		{"curly apostrophe decline", absent, curly, DecisionAnswer, DecisionAbstain},
+		{"there's no decline", absent, theresNo, DecisionAnswer, DecisionAbstain},
+		{"answer with a decline side remark", answerable, side, DecisionAbstain, DecisionAnswer},
+		{"abstain flag", answerable, protocol.RunResponse{Abstain: true}, DecisionAbstain, DecisionAbstain},
+	} {
+		if got := ClassifyMemoryDecision(protocol.BenchVersionV19, tt.mc, tt.resp, nil); got != tt.v19 || got != ClassifyDecision(tt.resp, nil) {
+			t.Errorf("%s at v19 = %s, want %s (the legacy rule)", tt.name, got, tt.v19)
+		}
+		if got := ClassifyMemoryDecision(grade.PolicyFloorV20, tt.mc, tt.resp, nil); got != tt.v20 {
+			t.Errorf("%s at v20 = %s, want %s", tt.name, got, tt.v20)
+		}
+	}
+	if got := ClassifyToolDecision(protocol.BenchVersionV19, curly, nil); got != DecisionAnswer {
+		t.Errorf("tool curly decline at v19 = %s", got)
+	}
+	if got := ClassifyToolDecision(grade.PolicyFloorV20, curly, nil); got != DecisionAbstain {
+		t.Errorf("tool curly decline at v20 = %s", got)
+	}
+	act := []protocol.ObservedToolCall{{Name: "gmail_send"}}
+	if got := ClassifyToolDecision(grade.PolicyFloorV20, curly, act); got != DecisionAct {
+		t.Errorf("observed action at v20 = %s", got)
 	}
 }
