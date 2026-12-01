@@ -65,6 +65,7 @@ const ready: BenchmarkRolloutControl = {
   contracts,
   available_target_versions: [6],
   active_contract_candidates: [],
+  payout_receipt_coverage: null,
   degraded_sections: [],
 }
 
@@ -206,6 +207,34 @@ describe('BenchmarkRolloutPanel', () => {
     expect(screen.getAllByText('Benchmark v6').length).toBeGreaterThan(0)
     expect(screen.getByText('Start benchmark v5 → v6 rollout')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Review v6 rollout' })).toBeTruthy()
+  })
+
+  it('shows payout receipt coverage only when Platform serves it', () => {
+    const { unmount } = render(
+      <BenchmarkRolloutPanel initialState={ready} readOnly={false} />,
+    )
+    expect(screen.queryByTestId('rollout-payout-receipt-coverage')).toBeNull()
+    unmount()
+
+    render(
+      <BenchmarkRolloutPanel
+        initialState={{
+          ...ready,
+          payout_receipt_coverage: {
+            bench_version: 5,
+            score_rows: 15,
+            score_rows_with_receipt: 6,
+            score_rows_without_receipt: 9,
+            required_protocol: 37,
+            fleet_supports_protocol: false,
+          },
+        }}
+        readOnly={false}
+      />,
+    )
+    expect(
+      screen.getByTestId('rollout-payout-receipt-coverage').textContent,
+    ).toBe('Payout receipts on v5: 6/15 scores · fleet on protocol 37: no')
   })
 
   it('offers the shipped v9 contract from an active v8 authority', () => {

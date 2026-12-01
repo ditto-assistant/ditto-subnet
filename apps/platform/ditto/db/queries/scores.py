@@ -3265,6 +3265,27 @@ async def quorum_score_rows(
     return out
 
 
+async def payout_receipt_coverage(
+    session: AsyncSession, *, bench_version: int
+) -> tuple[int, int]:
+    """Count ``(score rows, rows with a payout receipt)`` at one bench version.
+
+    Every ``scores`` row is one validator's canonical-quorum receipt (top-5
+    confirmations live in their own tables), and each is served as a ledger
+    proof once its agent reaches quorum. A payout receipt (#2661) is stored only
+    after it verified at submit, so the second count is the receipts a reader
+    would find. Read-only; backs Backroom's rollout console.
+    """
+    total, with_receipt = (
+        await session.execute(
+            select(func.count(), func.count(Score.payout_signature)).where(
+                Score.bench_version == bench_version
+            )
+        )
+    ).one()
+    return int(total), int(with_receipt)
+
+
 async def quorum_ledger_proof_rows(
     session: AsyncSession,
     agent_ids: Sequence[UUID],
