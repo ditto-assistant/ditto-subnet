@@ -186,10 +186,12 @@ type gradingPolicy struct {
 	// evidence ("the only one on file is ..."). Below v20 a decline phrase
 	// anywhere in the reply zeroes an answerable case.
 	declinesScopedToAnswer bool
-	// standaloneCorrectionCues (v20) reads a one-word correction cue ("no",
-	// "sorry", "actually", "hmm") as a self-correction only when it stands
-	// alone as an interjection ("No,", "Sorry —", "Actually:"), and any cue
-	// only when its sentence states a value of the claim's kind (#2976).
+	// standaloneCorrectionCues (v20) reads a cue word that commonly opens an
+	// ordinary sentence ("no", "sorry", "rather", "hmm", "wait", "oops") as a
+	// self-correction only when it stands alone as an interjection ("No,",
+	// "Sorry —", "Wait:"), and any cue -- these, "actually", "correction" or
+	// a multi-word cue -- only when its sentence states a value of the
+	// claim's kind (#2976).
 	// Below v20 any sentence opening with a cue word ("No later handoff is
 	// recorded.") rejects every value of the sentence before it.
 	standaloneCorrectionCues bool

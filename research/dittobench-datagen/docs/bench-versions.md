@@ -1925,18 +1925,22 @@ that zeroed honest answers.
   file; the only one on file is X") therefore still abstains on the answerable
   twin, mirroring how the absence grader excuses the same reply, so one reply
   cannot score on both twins.
-- **Correction cues are interjections** (`standaloneCorrectionCues`, #2976).
-  Through v19 a sentence opening with any cue word ("No later handoff is
-  recorded.", "Sorry it took a moment.") rejected every value of the sentence
-  before it. From v20 a one-word cue corrects only as a standalone interjection
-  (`No,` `Sorry —` `Actually:` or the whole sentence); multi-word cues
-  ("scratch that", "on second thought") keep working; and the correcting
-  sentence must state a value of the claim's own kind (any amount, number,
-  date, duration or direction for a typed claim; a known expected, accepted or
-  distractor value for a free-text claim). A free-text claim whose case has no
-  distractor, and the unanswerable and interaction kinds, keep the cue-only
-  test. Consequence: "Joseph Graham has it. Actually Charlotte Jackson has it."
-  (no comma) no longer corrects.
+- **Ambiguous correction cues are interjections** (`standaloneCorrectionCues`,
+  #2976). Through v19 a sentence opening with any cue word ("No later handoff
+  is recorded.", "Sorry it took a moment.") rejected every value of the
+  sentence before it. From v20 the one-word cues that commonly open an
+  ordinary follow-up sentence -- `no`, `sorry`, `rather`, `hmm`, `wait`,
+  `oops` -- correct only as a standalone interjection (`No,` `Sorry —`
+  `Wait:` or the whole sentence). Unambiguous cues (`actually`,
+  `correction`) and multi-word cues ("scratch that", "on second thought")
+  need no punctuation, so "Joseph Graham has it. Actually Charlotte Jackson
+  has it." still corrects. Every cue's sentence must also state a value of
+  the claim's own kind (any amount, number, date, duration or direction for a
+  typed claim; a known expected, accepted or distractor value for a free-text
+  claim), so "Hmm, that matches the last handoff note." retracts nothing. A
+  free-text claim whose case has no distractor, and the unanswerable and
+  interaction kinds, keep the cue-only test. The ambiguous set is English;
+  the multilingual one-word cues keep the cue-and-value test.
 - **Order cases keep their earlier values** (`orderKeepsPastMarkers`, #2975).
   A world-story-order question asks for the earlier provider, so its order
   claim, its entity sub-claims and a claim-less ordered list drop strong

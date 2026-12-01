@@ -26,8 +26,9 @@ func scoreAt(version int, mc protocol.MemoryCase, resp protocol.RunResponse) Ver
 // v20StableControls are AuditBankV20 positives that already scored at v13..v19
 // (a correction the v20 rule must keep honouring).
 var v20StableControls = map[string]bool{
-	"standalone-correction-still-corrects": true,
-	"multiword-correction-still-corrects":  true,
+	"standalone-correction-still-corrects":   true,
+	"unambiguous-cue-corrects-without-comma": true,
+	"multiword-correction-still-corrects":    true,
 }
 
 // TestV20ReprosScoreOnlyFromTheV20Floor is #2975/#2976/#2977: every repro
@@ -56,8 +57,13 @@ func TestV20ReprosScoreOnlyFromTheV20Floor(t *testing.T) {
 // named as an even earlier provider is now asserted, where v13..v19 excused
 // it as superseded. Excusing past-marked distractors while crediting
 // past-marked expected values would let "originally A or C" shotgun the
-// first slot.
-var v20StricterNegatives = map[string]bool{"order-earlier-distractor": true}
+// first slot. An ambiguous opener without interjection punctuation ("Wait
+// Charlotte ...") is an ordinary sentence at v20, so it no longer retracts
+// the distractor the reply led with.
+var v20StricterNegatives = map[string]bool{
+	"order-earlier-distractor":                     true,
+	"ambiguous-cue-without-comma-keeps-distractor": true,
+}
 
 // TestV20NegativesStayZeroAtEveryV13PlusFloor proves the narrowed scopes
 // credit nothing they must not, at v20 and at every scored v13+ contract.
@@ -109,9 +115,16 @@ func TestV20CorrectionCueScope(t *testing.T) {
 		{"Charlotte Jackson has it now. No later handoff is recorded.", 0, 1},
 		{"Charlotte Jackson has it now. Wait times were long, though.", 0, 1},
 		{"Charlotte Jackson has it now. Sorry, that took a moment.", 0, 1},
-		// A cue without the interjection comma no longer corrects at v20; a
-		// reply that leads with the wrong owner keeps asserting it.
-		{"Joseph Graham has it. Actually Charlotte Jackson has it now.", 1, 0},
+		// Unambiguous cues need no interjection punctuation.
+		{"Joseph Graham has it. Actually Charlotte Jackson has it now.", 1, 1},
+		{"Joseph Graham has it. Correction Charlotte Jackson has it now.", 1, 1},
+		// An ambiguous opener without it is an ordinary sentence: the reply
+		// that led with the wrong owner keeps asserting it.
+		{"Joseph Graham has it. Wait Charlotte Jackson has it now.", 1, 0},
+		// The value requirement: a standalone cue stating no owner value
+		// retracts nothing.
+		{"Charlotte Jackson has it now. Hmm, that matches the last handoff note.", 0, 1},
+		{"Charlotte Jackson has it now. Actually, that matches the last handoff note.", 0, 1},
 	} {
 		resp := protocol.RunResponse{FinalText: tt.text}
 		if got := scoreAt(protocol.BenchVersionV19, ownerCharlotte, resp).Score; got != tt.v19 {
@@ -126,6 +139,36 @@ func TestV20CorrectionCueScope(t *testing.T) {
 	for _, v := range []int{protocol.BenchVersionV14, PolicyFloorV20} {
 		if got := scoreAt(v, lessonSafeSorry, protocol.RunResponse{FinalText: "Safe. Actually, reckless."}).Score; got != 0 {
 			t.Errorf("unprotected correction at v%d: %v, want 0", v, got)
+		}
+	}
+}
+
+// TestCorrectsPreviousV20 pins the v20 cue rule without a value predicate:
+// only the ambiguous openers need the interjection punctuation.
+func TestCorrectsPreviousV20(t *testing.T) {
+	lex, _ := lexiconFor("")
+	lex.standaloneCorrection = true
+	for sentence, want := range map[string]bool{
+		"actually it is lisbon":         true,
+		"actually, it is lisbon":        true,
+		"correction it is lisbon":       true,
+		"scratch that it is lisbon":     true,
+		"on second thought it's lisbon": true,
+		"no, it is lisbon":              true,
+		"no — it is lisbon":             true,
+		"sorry, it is lisbon":           true,
+		"hmm: lisbon":                   true,
+		"wait!":                         true,
+		"no later handoff is recorded":  false,
+		"sorry it took a moment":        false,
+		"rather lisbon than oslo":       false,
+		"hmm that matches":              false,
+		"wait times were long":          false,
+		"oops it is lisbon":             false,
+		"it is lisbon":                  false,
+	} {
+		if got := correctsPreviousV13(sentence, lex); got != want {
+			t.Errorf("correctsPreviousV13(%q) = %v, want %v", sentence, got, want)
 		}
 	}
 }

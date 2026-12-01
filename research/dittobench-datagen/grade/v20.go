@@ -16,8 +16,9 @@ import (
 //   - #2977 declinesScopedToAnswer: a decline phrase abstains an answerable
 //     case only when the answer is not plainly asserted outside it
 //     (answerBesideDeclineV20);
-//   - #2976 standaloneCorrectionCues: a correction cue retracts the previous
-//     sentence only as a standalone interjection that states a value of the
+//   - #2976 standaloneCorrectionCues: an ambiguous one-word cue ("no",
+//     "sorry", "hmm") retracts the previous sentence only as a standalone
+//     interjection, and any cue only when its sentence states a value of the
 //     claim's kind (correctsPreviousV13, correctionValueV20);
 //   - #2975 orderKeepsPastMarkers / publicWordingIsNotPast: an order case
 //     asks for the earlier value, and the case's own public wording or a

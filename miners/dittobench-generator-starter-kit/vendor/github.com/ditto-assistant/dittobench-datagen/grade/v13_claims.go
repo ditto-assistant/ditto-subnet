@@ -363,13 +363,15 @@ func analyzeV13(slot, finalText string, lex claimLexicon) analysis {
 
 // correctsPreviousV13 reports whether a (non-first) sentence opens with a
 // self-correction that retracts the sentence before it. Below v20 any opening
-// cue word does. From v20 (standaloneCorrection) a one-word cue must stand
-// alone as an interjection -- followed by a comma, colon or dash, or be the
-// whole sentence -- so "No later handoff is recorded." and "Sorry it took a
-// moment." are ordinary sentences; multi-word cues ("scratch that", "on
-// second thought") keep working. The correcting sentence must also state a
-// value of the claim's kind (correctionValue), so "Hmm, that matches the last
-// note." retracts nothing.
+// cue word does. From v20 (standaloneCorrection) a cue word that commonly
+// opens an ordinary follow-up sentence (ambiguousCuesV20: "no", "sorry",
+// "rather", "hmm", "wait", "oops") must stand alone as an interjection --
+// followed by a comma, colon or dash, or be the whole sentence -- so "No
+// later handoff is recorded." and "Sorry it took a moment." are ordinary
+// sentences. Unambiguous cues ("actually", "correction") and multi-word cues
+// ("scratch that", "on second thought") need no punctuation. Every cue's
+// sentence must also state a value of the claim's kind (correctionValue), so
+// "Hmm, that matches the last note." retracts nothing.
 func correctsPreviousV13(sentence string, lex claimLexicon) bool {
 	words := strings.Fields(sentence)
 	n := matchPhraseAt(words, 0, lex.correction)
@@ -379,11 +381,20 @@ func correctsPreviousV13(sentence string, lex claimLexicon) bool {
 	if !lex.standaloneCorrection {
 		return true
 	}
-	if n == 1 && !standaloneCueV20(words) {
+	if n == 1 && ambiguousCuesV20[strings.Trim(words[0], cueTrimV20)] && !standaloneCueV20(words) {
 		return false
 	}
 	return lex.correctionValue == nil || lex.correctionValue(sentence)
 }
+
+// ambiguousCuesV20 are the one-word correction cues that also open ordinary
+// follow-up sentences ("No later handoff is recorded.", "Wait times were
+// long."); from v20 they correct only as a standalone interjection.
+var ambiguousCuesV20 = map[string]bool{"no": true, "sorry": true, "rather": true, "hmm": true, "wait": true, "oops": true}
+
+// cueTrimV20 is the punctuation matchPhraseAt ignores around a word, plus
+// the dashes an interjection may carry ("no—").
+const cueTrimV20 = "\"'(),;:!?¿¡«»—–-"
 
 // standaloneCueV20 reports whether the one-word cue opening words is an
 // interjection: the whole sentence ("No!" "Sorry."), or followed by a comma,

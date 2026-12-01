@@ -5,9 +5,10 @@ import "github.com/ditto-assistant/dittobench-datagen/protocol"
 // AuditBankV20 is the public grader-robustness bank for the grader-only v20
 // policy floor. V20 keeps every v15 rule and narrows four claim-engine scopes:
 // a decline phrase beside a plainly asserted answer is a side remark, not an
-// abstention (#2977); a one-word correction cue retracts the previous
-// sentence only as a standalone interjection stating a value of the claim's
-// kind (#2976); an order case keeps its past-marked values, and the case's
+// abstention (#2977); an ambiguous one-word correction cue ("no", "sorry",
+// "hmm") retracts the previous sentence only as a standalone interjection,
+// and any cue only when its sentence states a value of the claim's kind
+// (#2976); an order case keeps its past-marked values, and the case's
 // public wording or a deadline "before" does not mark a clause historical
 // (#2975). The positives are the issues' repro replies on cases copied from
 // generated v19 seeds; the negatives prove a decline that governs the answer,
@@ -114,6 +115,7 @@ var auditPositivesV20 = []AuditPositive{
 	{Name: "cue-no-status", Case: statusCancelled, Response: protocol.RunResponse{FinalText: "It is cancelled. No further updates since then."}},
 	{Name: "cue-no-quantity", Case: quantityDays, Response: protocol.RunResponse{FinalText: "It comes to 26 days. No other adjustment is noted."}},
 	{Name: "standalone-correction-still-corrects", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Joseph Graham has it. Actually, Charlotte Jackson has it now."}},
+	{Name: "unambiguous-cue-corrects-without-comma", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Joseph Graham has it. Actually Charlotte Jackson has it now."}},
 	{Name: "multiword-correction-still-corrects", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Joseph Graham has it. Scratch that — Charlotte Jackson has it."}},
 	// #2975: order cases keep their past-marked values.
 	{Name: "order-the-original", Case: orderSupplier, Response: protocol.RunResponse{FinalText: "The original supplier was Evermere Media, and Norrrow Fabrication took over."}},
@@ -145,6 +147,8 @@ var auditNegativesV20 = []AuditNegative{
 	// #2976: a real correction still retracts the corrected sentence.
 	{Name: "standalone-correction-to-distractor", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Charlotte Jackson has it. Actually, Joseph Graham has it now."}},
 	{Name: "multiword-correction-to-distractor", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Charlotte Jackson has it. On second thought, Joseph Graham has it."}},
+	{Name: "ambiguous-cue-without-comma-keeps-distractor", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Joseph Graham has it. Wait Charlotte Jackson has it now."}},
+	{Name: "unambiguous-cue-to-distractor-without-comma", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Charlotte Jackson has it. Actually Joseph Graham has it now."}},
 	{Name: "cue-no-distractor-sentence-stays-asserted", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Joseph Graham has it. No later handoff is recorded."}},
 	{Name: "cue-no-quantity-correction", Case: quantityDays, Response: protocol.RunResponse{FinalText: "It comes to 26 days. Sorry, 25 days."}},
 	// #2975: order and supersession still bind.
