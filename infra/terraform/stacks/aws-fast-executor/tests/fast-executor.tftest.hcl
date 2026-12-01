@@ -23,8 +23,12 @@ mock_provider "aws" {
   }
 }
 
+# Test-file variables override prod.auto.tfvars, so every run starts from the
+# disabled defaults whatever production intent says.
 variables {
-  executor_hostname = "executor.test.heyditto.ai"
+  enable_fast_executor_secrets = false
+  enable_fast_executor         = false
+  executor_hostname            = "executor.test.heyditto.ai"
 }
 
 run "merging_creates_nothing" {
