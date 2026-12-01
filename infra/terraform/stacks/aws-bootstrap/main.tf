@@ -628,6 +628,48 @@ data "aws_iam_policy_document" "apply_fast_executor" {
     }
   }
 
+  # The fast executor's Elastic IP is this root's too. The CI role may move
+  # exactly that address onto an instance it launched with stack =
+  # aws-fast-executor (or the network interface of one in the executor's
+  # subnet), and take it off again; it has no AllocateAddress, ReleaseAddress
+  # or tagging grant on it.
+  dynamic "statement" {
+    for_each = var.enable_fast_executor_network ? [1] : []
+    content {
+      sid       = "AssociateFastExecutorAddress"
+      actions   = ["ec2:AssociateAddress", "ec2:DisassociateAddress"]
+      resources = ["${local.ec2_arn}:elastic-ip/${aws_eip.fast_executor[0].allocation_id}"]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = var.enable_fast_executor_network ? [1] : []
+    content {
+      sid       = "AssociateFastExecutorAddressToItsInstance"
+      actions   = ["ec2:AssociateAddress"]
+      resources = ["${local.ec2_arn}:instance/*"]
+      condition {
+        test     = "StringEquals"
+        variable = "aws:ResourceTag/stack"
+        values   = [local.fast_executor_stack_tag]
+      }
+    }
+  }
+
+  dynamic "statement" {
+    for_each = var.enable_fast_executor_network ? [1] : []
+    content {
+      sid       = "AssociateFastExecutorAddressInItsSubnet"
+      actions   = ["ec2:AssociateAddress", "ec2:DisassociateAddress"]
+      resources = ["${local.ec2_arn}:network-interface/*"]
+      condition {
+        test     = "ArnEquals"
+        variable = "ec2:Subnet"
+        values   = [aws_subnet.fast_executor[0].arn]
+      }
+    }
+  }
+
   # The fast executor identity (fast-executor-identity.tf) decides who reads
   # its two secrets: the same denies as the generator scorer's, so CI can
   # neither retrust it nor delete and recreate it with a trust of its choosing.
