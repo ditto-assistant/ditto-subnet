@@ -323,6 +323,14 @@ export function BenchmarkRolloutPanel({
               {state.payout_receipt_coverage.required_protocol}:{' '}
               {state.payout_receipt_coverage.fleet_supports_protocol ? 'yes' : 'no'}
             </p>
+          ) : state.degraded_sections.includes('payout_receipt_coverage') ? (
+            <p
+              className="mt-3 text-xs text-[var(--amber)]"
+              data-testid="rollout-payout-receipt-coverage-degraded"
+            >
+              Payout receipt coverage was bounded out of a slow read. That is an
+              unknown, not a zero; refresh to try again.
+            </p>
           ) : null}
 
           <div className="mt-5 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">

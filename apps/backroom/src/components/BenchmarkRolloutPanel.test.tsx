@@ -237,6 +237,30 @@ describe('BenchmarkRolloutPanel', () => {
     ).toBe('Payout receipts on v5: 6/15 scores · fleet on protocol 37: no')
   })
 
+  it('names a bounded payout coverage read as unknown, not as absent', () => {
+    const { unmount } = render(
+      <BenchmarkRolloutPanel initialState={ready} readOnly={false} />,
+    )
+    // An older Platform without the field: nothing is shown.
+    expect(screen.queryByTestId('rollout-payout-receipt-coverage-degraded')).toBeNull()
+    unmount()
+
+    render(
+      <BenchmarkRolloutPanel
+        initialState={{
+          ...ready,
+          payout_receipt_coverage: null,
+          degraded_sections: [...ready.degraded_sections, 'payout_receipt_coverage'],
+        }}
+        readOnly={false}
+      />,
+    )
+    expect(screen.queryByTestId('rollout-payout-receipt-coverage')).toBeNull()
+    expect(
+      screen.getByTestId('rollout-payout-receipt-coverage-degraded').textContent,
+    ).toContain('unknown, not a zero')
+  })
+
   it('offers the shipped v9 contract from an active v8 authority', () => {
     render(<BenchmarkRolloutPanel initialState={v9Ready} readOnly={false} />)
 
