@@ -182,8 +182,11 @@ terraform -chdir=infra/terraform/stacks/aws-bootstrap plan -out=bootstrap.tfplan
 terraform -chdir=infra/terraform/stacks/aws-bootstrap apply bootstrap.tfplan
 ```
 
-Expect in-place updates of the two CI role policies (the apply role gains
-`LaunchIntoFastExecutorNetwork` for the new subnet and group), plus the role,
+Expect in-place updates of the two CI role policies, a new managed policy
+`ditto-subnet-infra-apply-fast-executor` attached to the apply role (it holds
+every fast-executor grant and deny, including `LaunchIntoFastExecutorNetwork`
+for the new subnet and group; inline, they would pass IAM's 10,240-byte
+per-role inline limit), plus the role,
 its SSM attachment, its inline policy, the instance profile and the seven
 network resources plus one ingress and two egress rules. Keep both values in
 every later bootstrap plan. The executor root reads the profile by

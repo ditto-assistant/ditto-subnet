@@ -82,6 +82,49 @@ def _statements(document: str) -> dict[str, str]:
     return out
 
 
+def _apply_role_statements() -> dict[str, str]:
+    """Every statement the infra-apply role holds: its inline document plus the
+    fast executor's managed policy (split out for IAM's inline size limit)."""
+    return _statements(_policy(BOOTSTRAP, "apply")) | _statements(
+        _policy(BOOTSTRAP, "apply_fast_executor")
+    )
+
+
+def test_the_fast_executor_managed_policy_is_attached_to_the_apply_role() -> None:
+    assert (
+        "policy      = data.aws_iam_policy_document.apply_fast_executor.json"
+        in BOOTSTRAP
+    )
+    attach = BOOTSTRAP[
+        BOOTSTRAP.index(
+            'resource "aws_iam_role_policy_attachment" "github_apply_fast_executor"'
+        ) :
+    ]
+    attach = attach[: attach.index("\n}\n")]
+    assert "role       = aws_iam_role.github_apply.name" in attach
+    assert "aws_iam_policy.github_apply_fast_executor.arn" in attach
+    # No fast-executor grant is left in, or duplicated into, the inline document.
+    assert not [
+        sid for sid in _statements(_policy(BOOTSTRAP, "apply")) if "FastExecutor" in sid
+    ]
+    # The apply role can't edit that policy: its only IAM write is PassRole.
+    writes = {
+        a
+        for body in _apply_role_statements().values()
+        if 'effect    = "Deny"' not in body and 'effect = "Deny"' not in body
+        # condition keys (variable = "iam:PassedToService") are not actions
+        for a in re.findall(r'(?<!variable = )"(iam:[A-Za-z]+)"', body)
+    }
+    assert writes <= {
+        "iam:PassRole",
+        "iam:GetRole",
+        "iam:GetInstanceProfile",
+        "iam:ListRolePolicies",
+        "iam:ListAttachedRolePolicies",
+        "iam:ListInstanceProfilesForRole",
+    }, writes
+
+
 # --- inert by default -------------------------------------------------------
 
 
@@ -169,7 +212,7 @@ def test_ci_roles_never_handle_a_secret_value() -> None:
 
 
 def test_apply_role_manages_only_the_two_containers() -> None:
-    apply = _statements(_policy(BOOTSTRAP, "apply"))
+    apply = _apply_role_statements()
     allows = {
         sid: body
         for sid, body in apply.items()
@@ -195,7 +238,7 @@ def test_apply_role_manages_only_the_two_containers() -> None:
 
 
 def test_apply_role_cannot_write_or_retrust_the_executor_identity() -> None:
-    apply = _statements(_policy(BOOTSTRAP, "apply"))
+    apply = _apply_role_statements()
     deny = apply["NeverWriteFastExecutorIdentity"]
     assert 'effect = "Deny"' in deny
     assert "resources = local.fast_executor_iam" in deny
@@ -212,7 +255,7 @@ def test_apply_role_cannot_write_or_retrust_the_executor_identity() -> None:
 
 
 def test_the_executor_role_rides_only_the_reviewed_launch_shape() -> None:
-    apply = _statements(_policy(BOOTSTRAP, "apply"))
+    apply = _apply_role_statements()
     launch = apply["NeverLaunchFastExecutorRole${statement.key}"]
     assert 'effect    = "Deny"' in launch
     assert 'actions   = ["ec2:RunInstances"]' in launch
@@ -290,7 +333,7 @@ def test_no_ci_role_can_authorize_ingress() -> None:
     assert "AuthorizeSecurityGroupIngress" not in MAIN
     assert 'resource "aws_vpc_security_group_ingress_rule"' not in MAIN
     assert 'resource "aws_security_group"' not in MAIN
-    apply = _statements(_policy(BOOTSTRAP, "apply"))
+    apply = _apply_role_statements()
     launch = apply["LaunchIntoFastExecutorNetwork"]
     assert 'actions = ["ec2:RunInstances"]' in launch
     assert "aws_subnet.fast_executor[0].arn" in launch
@@ -335,7 +378,7 @@ def test_code_bucket_names_match_and_ci_holds_no_wider_s3() -> None:
         'fast_executor_files_bucket = "ditto-fast-executor-files-${local.account_id}"'
         in BOOTSTRAP
     )
-    apply = _statements(_policy(BOOTSTRAP, "apply"))
+    apply = _apply_role_statements()
     manage = apply["ManageFastExecutorFilesBucket"]
     # Bucket configuration only: s3:* on the bucket ARN reaches no object.
     assert 'resources = ["arn:aws:s3:::${local.fast_executor_files_bucket}"]' in manage

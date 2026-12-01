@@ -431,28 +431,6 @@ data "aws_iam_policy_document" "apply" {
     }
   }
 
-  # The fast executor's subnet and HTTPS group are this root's
-  # (fast-executor-network.tf, stack = aws-bootstrap, outside every CI tag
-  # scope). The CI role may name them only in a launch whose instance carries
-  # the aws-fast-executor tag; it can never modify, re-tag or delete them, and
-  # no CI grant authorizes ingress anywhere.
-  dynamic "statement" {
-    for_each = var.enable_fast_executor_network ? [1] : []
-    content {
-      sid     = "LaunchIntoFastExecutorNetwork"
-      actions = ["ec2:RunInstances"]
-      resources = [
-        aws_subnet.fast_executor[0].arn,
-        aws_security_group.fast_executor[0].arn,
-      ]
-      condition {
-        test     = "StringEquals"
-        variable = "aws:RequestTag/stack"
-        values   = [local.fast_executor_stack_tag]
-      }
-    }
-  }
-
   # Everything that touches an existing resource, including the parent VPC,
   # subnet and security group a create or launch names, requires the tag.
   statement {
@@ -600,6 +578,56 @@ data "aws_iam_policy_document" "apply" {
     resources = local.scorer_iam
   }
 
+  statement {
+    sid     = "ManageScorerTransferBucket"
+    actions = ["s3:*"]
+    resources = [
+      "arn:aws:s3:::${local.scorer_ssm_bucket}",
+      "arn:aws:s3:::${local.scorer_ssm_bucket}/*",
+    ]
+  }
+}
+
+resource "aws_iam_role_policy" "github_plan" {
+  name   = "terraform-plan"
+  role   = aws_iam_role.github_plan.id
+  policy = data.aws_iam_policy_document.plan.json
+}
+
+resource "aws_iam_role_policy" "github_apply" {
+  name   = "terraform-apply"
+  role   = aws_iam_role.github_apply.id
+  policy = data.aws_iam_policy_document.apply.json
+}
+
+# The fast executor's grants live in their own managed policy: together with
+# everything above, the apply role's inline policy would pass IAM's
+# 10,240-byte per-role inline limit. Its denies apply exactly as if inline,
+# and the apply role has no IAM write that could edit this policy (its only
+# IAM write is iam:PassRole).
+data "aws_iam_policy_document" "apply_fast_executor" {
+  # The fast executor's subnet and HTTPS group are this root's
+  # (fast-executor-network.tf, stack = aws-bootstrap, outside every CI tag
+  # scope). The CI role may name them only in a launch whose instance carries
+  # the aws-fast-executor tag; it can never modify, re-tag or delete them, and
+  # no CI grant authorizes ingress anywhere.
+  dynamic "statement" {
+    for_each = var.enable_fast_executor_network ? [1] : []
+    content {
+      sid     = "LaunchIntoFastExecutorNetwork"
+      actions = ["ec2:RunInstances"]
+      resources = [
+        aws_subnet.fast_executor[0].arn,
+        aws_security_group.fast_executor[0].arn,
+      ]
+      condition {
+        test     = "StringEquals"
+        variable = "aws:RequestTag/stack"
+        values   = [local.fast_executor_stack_tag]
+      }
+    }
+  }
+
   # The fast executor identity (fast-executor-identity.tf) decides who reads
   # its two secrets: the same denies as the generator scorer's, so CI can
   # neither retrust it nor delete and recreate it with a trust of its choosing.
@@ -696,27 +724,17 @@ data "aws_iam_policy_document" "apply" {
     ]
     resources = local.fast_executor_boot_objects
   }
-
-  statement {
-    sid     = "ManageScorerTransferBucket"
-    actions = ["s3:*"]
-    resources = [
-      "arn:aws:s3:::${local.scorer_ssm_bucket}",
-      "arn:aws:s3:::${local.scorer_ssm_bucket}/*",
-    ]
-  }
 }
 
-resource "aws_iam_role_policy" "github_plan" {
-  name   = "terraform-plan"
-  role   = aws_iam_role.github_plan.id
-  policy = data.aws_iam_policy_document.plan.json
+resource "aws_iam_policy" "github_apply_fast_executor" {
+  name        = "ditto-subnet-infra-apply-fast-executor"
+  description = "aws-fast-executor grants for the infra-apply role (kept out of its inline policy for size)."
+  policy      = data.aws_iam_policy_document.apply_fast_executor.json
 }
 
-resource "aws_iam_role_policy" "github_apply" {
-  name   = "terraform-apply"
-  role   = aws_iam_role.github_apply.id
-  policy = data.aws_iam_policy_document.apply.json
+resource "aws_iam_role_policy_attachment" "github_apply_fast_executor" {
+  role       = aws_iam_role.github_apply.name
+  policy_arn = aws_iam_policy.github_apply_fast_executor.arn
 }
 
 output "state_bucket" {
