@@ -103,6 +103,10 @@ func gradeClaimSetV13(mc protocol.MemoryCase, resp protocol.RunResponse, an anal
 		if policy.standaloneCorrectionCues {
 			// v20: a correction retracts the previous sentence for this claim
 			// only when it states a value of this claim's kind (#2976).
+			// standaloneCorrection is already inherited from the case
+			// lexicon (withScopeRulesV20); set it here too so this per-claim
+			// path does not depend on that.
+			claimLex.standaloneCorrection = true
 			claimLex.correctionValue = correctionValueV20(cm, cm.AnswerKind, claimLex)
 		}
 		an = analyzeV13(resp.Answer, resp.FinalText, claimLex)

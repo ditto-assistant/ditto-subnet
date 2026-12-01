@@ -204,8 +204,9 @@ type gradingPolicy struct {
 	// publicWordingIsNotPast (v20) masks, before past-marker detection, the
 	// case's own public wording that carries a past marker (a question phrase
 	// such as "the old town water bill row" or "the year before the move")
-	// and a "before" that opens a deadline ("before the end of the month",
-	// "before you send"), the way reviewed claim values are masked (#2975).
+	// and a "before" that opens a deadline or condition ("before the end of
+	// the month", "before you send", never a past-tense "before we
+	// switched"), the way reviewed claim values are masked (#2975).
 	publicWordingIsNotPast bool
 	// lexiconDeclines (v20) makes the twin post-pass decision probe
 	// (MemoryDeclines, DeclinesForVersion) read a decline with the v13

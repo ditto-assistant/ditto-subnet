@@ -1920,8 +1920,12 @@ that zeroed honest answers.
   no decline sits in the answer slot or in a clause carrying the credited value
   (masking the credited value, so a reviewed value such as "money you don't
   have" is not a decline), and some clause asserts that value without a
-  rejection, decline, citation, hedge or guess marker governing it from the
-  same sentence. A grounded decline that cites the value ("I don't have it on
+  rejection, decline, citation, hedge or guess marker or a superseded clause
+  governing it from the same sentence, and without a later clause disowning
+  it ("X, which is not what you asked about"). The reply is read with the
+  case's effective claim lexicon (atomic values, v20 cue and past-marker
+  rules), and a superseded mention ("she previously used X") is not an
+  answer. A grounded decline that cites the value ("I don't have it on
   file; the only one on file is X") therefore still abstains on the answerable
   twin, mirroring how the absence grader excuses the same reply, so one reply
   cannot score on both twins.
@@ -1953,9 +1957,13 @@ that zeroed honest answers.
   masks the case's public wording that carries a strong past marker (each
   marker in the question through the first content word it modifies: "the
   old town", "before the move", "the original vendor"; never a phrase holding
-  a hidden value) and a `before` that opens a deadline or condition ("before
-  the end of", "before you", "before Friday"). A past marker the reply adds
-  itself still supersedes.
+  a hidden value) and a `before` that opens a deadline or condition: "before
+  the end of the month" (not "of last year"), "before the deadline",
+  "before tomorrow", "before next week", and a subject pronoun with a
+  present-form verb ("before you send", "before she signs"). A past-tense
+  pronoun clause ("before we switched", "before you moved") and a weekday
+  ("before Friday", as often historical as a deadline) keep the past marker,
+  as does any past marker the reply adds itself.
 - **The twin decision probe is the grader's** (`lexiconDeclines`, #2978).
   `grade.MemoryDeclines` / `grade.DeclinesForVersion` (used by the scorer's
   twin post-pass through `ClassifyMemoryDecision` / `ClassifyToolDecision`)

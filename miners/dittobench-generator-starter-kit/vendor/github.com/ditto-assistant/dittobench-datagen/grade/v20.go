@@ -32,6 +32,7 @@ import (
 func withScopeRulesV20(lex claimLexicon, mc protocol.MemoryCase, kind string, policy gradingPolicy) claimLexicon {
 	if policy.publicWordingIsNotPast {
 		lex.pastMasks = pastMasksV20(mc, lex)
+		lex.maskDeadlines = true
 	}
 	if policy.orderKeepsPastMarkers && kind == protocol.AnswerOrderedList && len(mc.Claims) == 0 {
 		lex.pastStrong = nil
@@ -102,24 +103,110 @@ func correctionValueV20(mc protocol.MemoryCase, kind string, lex claimLexicon) f
 	return func(sentence string) bool { return len(extract(sentence)) > 0 }
 }
 
-// deadlineBeforeV20 are "before" phrases that open a deadline or a condition
-// rather than date the value ("will approve it before the end of the month",
-// "use this address before you send"). They are masked before past-marker
-// detection; a historical "before" ("before that", "before the move",
-// "X before switching to Y") stays a past marker.
-var deadlineBeforeV20 = func() []string {
-	out := []string{
-		"before the end of", "before end of", "before the deadline", "before the due date",
-		"before tomorrow", "before tonight", "before next", "before the next", "before the weekend",
+// maskDeadlineBeforeV20 blanks each "before" that opens a deadline or an
+// instruction's condition rather than dating a value: "before the end of the
+// month", "before the deadline", "before tomorrow", "before next week", and
+// "before <subject pronoun> <present-form verb>" ("before you send", "before
+// she signs"). A "before" that dates a value keeps its past-marker meaning:
+// "before that", "before the move", "before, it was", "before the end of
+// last year", and a pronoun clause in the past tense ("before we switched",
+// "before you moved", "before they even left"). A weekday is not read as a
+// deadline: "had it before Friday" dates a value as often as "send it before
+// Friday" sets a deadline, and v13..v19 read both as past.
+func maskDeadlineBeforeV20(text string) string {
+	const word = "before"
+	for from := 0; ; {
+		j := indexBoundedV13(text, word, from)
+		if j < 0 {
+			return text
+		}
+		from = j + len(word)
+		if deadlineAfterBeforeV20(text[from:]) {
+			text = text[:j] + strings.Repeat("_", len(word)) + text[from:]
+		}
 	}
-	for _, w := range []string{"i", "you", "we", "they", "he", "she", "i'm", "you're", "we're", "they're"} {
-		out = append(out, "before "+w)
+}
+
+// deadlineAfterBeforeV20 reads the words that follow a "before" (rest starts
+// right after it) and reports whether they open a deadline or condition.
+func deadlineAfterBeforeV20(rest string) bool {
+	if rest == "" || rest[0] != ' ' {
+		return false // "before," / "before." / end of clause: historical
 	}
-	for _, w := range []string{"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"} {
-		out = append(out, "before "+w)
+	fields := strings.Fields(rest)
+	if len(fields) > 5 {
+		fields = fields[:5]
 	}
-	return out
-}()
+	var words []string
+	for _, f := range fields {
+		w := strings.Trim(f, deadlineTrimV20)
+		if w == "" {
+			break
+		}
+		words = append(words, w)
+		if strings.ContainsAny(f, ",;:.!?)") {
+			break // the clause ends here
+		}
+	}
+	at := func(i int) string {
+		if i < len(words) {
+			return words[i]
+		}
+		return ""
+	}
+	switch {
+	case at(0) == "tomorrow" || at(0) == "tonight" || at(0) == "next":
+		return true
+	case at(0) == "the" && (at(1) == "deadline" || (at(1) == "due" && at(2) == "date")):
+		return true
+	case at(0) == "the" && at(1) == "end" && at(2) == "of":
+		return !pastPeriodV20[at(3)]
+	case at(0) == "end" && at(1) == "of":
+		return !pastPeriodV20[at(2)]
+	case deadlinePronounsV20[at(0)]:
+		verb := at(1)
+		if deadlineAdverbsV20[verb] {
+			verb = at(2)
+		}
+		return verb != "" && !pastFormV20(verb)
+	}
+	return false
+}
+
+const deadlineTrimV20 = "\"'(),;:!?¿¡«».…—–"
+
+// deadlinePronounsV20 are subject pronouns that open a "before" clause.
+var deadlinePronounsV20 = map[string]bool{
+	"i": true, "you": true, "we": true, "they": true, "he": true, "she": true,
+	"i'm": true, "you're": true, "we're": true, "they're": true, "he's": true, "she's": true,
+}
+
+// deadlineAdverbsV20 may sit between the pronoun and its verb.
+var deadlineAdverbsV20 = map[string]bool{"even": true, "just": true, "finally": true, "actually": true, "ever": true, "first": true, "eventually": true}
+
+// pastPeriodV20 makes "before the end of <period>" historical.
+var pastPeriodV20 = map[string]bool{"last": true, "that": true, "previous": true}
+
+// pastFormV20 reports whether a verb is in the past tense or a past
+// auxiliary: a regular "-ed" form or a common irregular past.
+func pastFormV20(verb string) bool {
+	if strings.HasSuffix(verb, "ed") || strings.HasSuffix(verb, "'d") {
+		return true
+	}
+	return irregularPastV20[verb]
+}
+
+var irregularPastV20 = map[string]bool{
+	"was": true, "were": true, "had": true, "did": true, "went": true, "came": true, "left": true,
+	"got": true, "took": true, "made": true, "sent": true, "gave": true, "bought": true, "paid": true,
+	"said": true, "told": true, "found": true, "knew": true, "began": true, "became": true, "ran": true,
+	"wrote": true, "spoke": true, "saw": true, "met": true, "kept": true, "held": true, "brought": true,
+	"thought": true, "felt": true, "lost": true, "won": true, "sold": true, "spent": true, "built": true,
+	"chose": true, "drove": true, "flew": true, "forgot": true, "grew": true, "led": true, "rode": true,
+	"sat": true, "slept": true, "stood": true, "taught": true, "threw": true, "understood": true,
+	"woke": true, "wore": true, "broke": true, "fell": true, "fought": true, "heard": true, "meant": true,
+	"hadn't": true, "didn't": true, "wasn't": true, "weren't": true, "could": true, "would": true,
+}
 
 // publicFunctionWordsV20 do not, on their own, make a question phrase public
 // wording: a past marker must modify a content word of the question.
@@ -135,15 +222,14 @@ var publicFunctionWordsV20 = map[string]bool{
 }
 
 // pastMasksV20 returns the phrases masked before past-marker detection
-// (publicWordingIsNotPast): the deadline "before" phrases and the case's
-// public wording that carries a strong past marker. Public wording is read
+// (publicWordingIsNotPast): the case's public wording that carries a strong past marker. Public wording is read
 // from the question: each strong past marker in it, through the first content
 // word it modifies within the same clause ("the old town", "before the move",
 // "the original vendor", "before the renewal"). A phrase that contains one of
 // the case's hidden values is never masked, so a question cannot launder a
 // stated earlier value ("previously it was Oslo").
 func pastMasksV20(mc protocol.MemoryCase, lex claimLexicon) []string {
-	masks := append([]string(nil), deadlineBeforeV20...)
+	var masks []string
 	hidden := hiddenValuesV20(mc)
 	words := strings.Fields(foldV13(mc.Question))
 	const punct = "\"'(),;:!?¿¡«».…"
@@ -215,15 +301,19 @@ func containsHiddenV20(phrase string, hidden []string) bool {
 // answerBesideDeclineV20 reports whether a reply that carries a decline
 // phrase still answers (declinesScopedToAnswer): the verdict credited a
 // value, no decline sits in the answer slot or in a clause that carries the
-// credited value, and some clause asserts that value plainly. A clause is not
-// plain when it, or an earlier clause of its sentence with no contrast
-// opening a fresh assertion in between, is qualified by a rejection, decline or citation marker
-// ("the only address on file is X") or offers the value as a hedge or guess
-// ("maybe X", "my best guess is X"): that is how a grounded decline cites
-// evidence (assertedKnownValues), so one reply cannot both decline the
-// unanswerable twin and answer the answerable one. The credited values are
-// masked first, so a reviewed value such as "money you don't have" is not a
-// decline. Below v20 it is never reached: any decline phrase abstains.
+// credited value, and some clause asserts that value plainly. lex is the
+// case's effective claim lexicon (declineScopeLexV20). A clause asserts
+// nothing when it is rejected, echoed or superseded ("X previously used Y").
+// A clause is not plain when it, or an earlier clause of its sentence with no
+// contrast opening a fresh assertion in between, is superseded or qualified by a rejection,
+// decline or citation marker ("the only address on file is X") or offers the
+// value as a hedge or guess ("maybe X", "my best guess is X"), or when a later
+// clause of its sentence disowns it ("X, which is not what you asked about"):
+// that is how a grounded decline cites evidence (assertedKnownValues), so one
+// reply cannot both decline the unanswerable twin and answer the answerable
+// one. The credited values are masked first, so a reviewed value such as
+// "money you don't have" is not a decline. Below v20 it is never reached: any
+// decline phrase abstains.
 func answerBesideDeclineV20(resp protocol.RunResponse, verdict Verdict, lex claimLexicon) bool {
 	if verdict.Score <= 0 || verdict.Provenance == nil {
 		return false
@@ -262,14 +352,32 @@ func answerBesideDeclineV20(resp protocol.RunResponse, verdict Verdict, lex clai
 		return anyBounded(rest, lex.rejection) || anyBounded(rest, lex.decline) || anyBounded(rest, lex.citation) ||
 			anyBounded(rest, lex.hedge) || anyBounded(rest, offeredGuessV20)
 	}
+	// boundRejected reports whether a later clause of the segment's sentence
+	// disowns the value ("X, which is not what you asked about"), the
+	// bound rejection assertedKnownValues excuses on an unanswerable case.
+	boundRejected := func(i int) bool {
+		for j := i + 1; j < len(an.segments) && an.segments[j].sentence == an.segments[i].sentence; j++ {
+			if anyBounded(an.segments[j].text, boundRejectionV20) {
+				return true
+			}
+		}
+		return false
+	}
 	plain := false
 	// governed is set by a qualified clause and holds over the clauses that
 	// follow it in the same sentence ("the only one on file is A, B, C") until
 	// a contrast opens a fresh assertion.
 	governed, sentence := false, -1
-	for _, seg := range an.segments {
+	for i, seg := range an.segments {
 		if seg.sentence != sentence || seg.afterContrast {
 			governed, sentence = false, seg.sentence
+		}
+		if seg.past {
+			// A superseded clause asserts nothing, as in the claim matcher,
+			// and governs the comma-joined clauses that continue it ("it
+			// previously was A, B, C").
+			governed = true
+			continue
 		}
 		if seg.rejected || seg.echo {
 			continue
@@ -285,11 +393,35 @@ func answerBesideDeclineV20(resp protocol.RunResponse, verdict Verdict, lex clai
 			governed = true
 			continue
 		}
-		if !governed {
+		if !governed && !boundRejected(i) {
 			plain = true
 		}
 	}
 	return plain
+}
+
+// boundRejectionV20 are the relative clauses that disown the value before
+// them in the same sentence; assertedKnownValues reads the same phrases.
+var boundRejectionV20 = []string{"not what you asked", "does not answer", "doesn't answer"}
+
+// declineScopeLexV20 is the lexicon answerBesideDeclineV20 reads the reply
+// with: the case's effective claim lexicon (atomic case values and the v20
+// scope rules, including an order case keeping its past-marked values), so
+// the decline scope sees the clauses the claim matcher credited.
+func declineScopeLexV20(mc protocol.MemoryCase, kind string, lex claimLexicon, policy gradingPolicy) claimLexicon {
+	if policy.caseValuesAreAtomic {
+		lex = withAtomicCaseValuesV15(lex, mc, kind)
+	}
+	lex = withScopeRulesV20(lex, mc, kind, policy)
+	if policy.orderKeepsPastMarkers {
+		for _, claim := range mc.Claims {
+			if claim.Kind == protocol.ClaimKindOrder {
+				lex.pastStrong = nil
+				break
+			}
+		}
+	}
+	return lex
 }
 
 // offeredGuessV20 mark a value offered as a guess, as assertedKnownValues
@@ -338,7 +470,7 @@ func MemoryDeclines(benchVersion int, mc protocol.MemoryCase, resp protocol.RunR
 	if v13AbstainableKinds[kind] || !policy.declinesScopedToAnswer {
 		return true
 	}
-	return !answerBesideDeclineV20(graded, gradeCaseClaimsV13(mc, graded, kind, lex, policy), lex)
+	return !answerBesideDeclineV20(graded, gradeCaseClaimsV13(mc, graded, kind, lex, policy), declineScopeLexV20(mc, kind, lex, policy))
 }
 
 // DeclinesForVersion is the case-free decision-class probe (tool twins carry

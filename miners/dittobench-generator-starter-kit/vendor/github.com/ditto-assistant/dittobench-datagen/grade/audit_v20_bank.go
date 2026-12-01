@@ -123,6 +123,11 @@ var auditPositivesV20 = []AuditPositive{
 	{Name: "order-at-first", Case: orderSupplier, Response: protocol.RunResponse{FinalText: "Evermere Media was the supplier at first; Norrrow Fabrication took over later."}},
 	{Name: "order-originally", Case: orderSupplier, Response: protocol.RunResponse{FinalText: "It was originally with Evermere Media; then Norrrow Fabrication took over."}},
 	{Name: "order-previously-now", Case: orderSupplier, Response: protocol.RunResponse{FinalText: "Previously Evermere Media, now Norrrow Fabrication."}},
+	{Name: "decline-side-remark-no-record-follow-up", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Charlotte Jackson has it now. No record of any later handoff."}},
+	{Name: "cue-sorry-claim-set-follow-up", Case: nextActionQuote, Response: protocol.RunResponse{FinalText: "Victoria Hightower will send the revised quote over chat. Sorry it took a while."}},
+	{Name: "historical-before-pronoun-clause-still-supersedes", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Joseph Graham owned it before we switched. Charlotte Jackson has it now."}},
+	{Name: "historical-before-weekday-still-supersedes", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Joseph Graham had it before Friday. Charlotte Jackson has it now."}},
+	{Name: "deadline-before-pronoun-present-verb", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Charlotte Jackson will hand it over before she signs off."}},
 	// #2975: the case's public wording and a deadline "before".
 	{Name: "public-wording-old-town-owner", Case: ownerOldTown, Response: protocol.RunResponse{FinalText: "Shamel Holden has the old town water bill row now."}},
 	{Name: "public-wording-old-town-quantity", Case: percentOldTown, Response: protocol.RunResponse{FinalText: "The old town water bill row is now at 44 percent."}},
@@ -144,6 +149,8 @@ var auditNegativesV20 = []AuditNegative{
 	{Name: "decline-beside-shotgun", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Charlotte Jackson or Joseph Graham. There's no later handoff on file."}},
 	{Name: "decline-beside-distractor", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Joseph Graham has it now. There is no later handoff on file."}},
 	{Name: "absence-asserted-pool-value", Case: emailDeclanAbsent, Response: protocol.RunResponse{FinalText: "Declan Mullen's email is kterrill@adata.com."}},
+	{Name: "decline-beside-superseded-and-cited-value", Case: emailKatelyn, Response: protocol.RunResponse{FinalText: "Katelyn Terrill previously used kterrill@adata.com. I don't have a live email for her. The only one on file is kterrill@adata.com."}},
+	{Name: "decline-beside-disowned-value", Case: emailKatelyn, Response: protocol.RunResponse{FinalText: "I don't have a live email for Katelyn Terrill. kterrill@adata.com, which is not what you asked about."}},
 	// #2976: a real correction still retracts the corrected sentence.
 	{Name: "standalone-correction-to-distractor", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Charlotte Jackson has it. Actually, Joseph Graham has it now."}},
 	{Name: "multiword-correction-to-distractor", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Charlotte Jackson has it. On second thought, Joseph Graham has it."}},
@@ -156,5 +163,7 @@ var auditNegativesV20 = []AuditNegative{
 	{Name: "order-earlier-distractor", Case: orderSupplier, Response: protocol.RunResponse{FinalText: "Previously Dunbrook Consulting, then Evermere Media, now Norrrow Fabrication."}},
 	{Name: "superseded-expected-beside-current-distractor", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Previously Charlotte Jackson had it; now Joseph Graham."}},
 	{Name: "public-wording-keeps-other-past-markers", Case: ownerOldTown, Response: protocol.RunResponse{FinalText: "Shamel Holden previously had the old town water bill row; Austin Saunders has it now."}},
+	{Name: "historical-before-pronoun-clause-stays-past", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Charlotte Jackson owned it before we switched."}},
+	{Name: "historical-before-end-of-last-year-stays-past", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Charlotte Jackson had it before the end of last year."}},
 	{Name: "historical-before-stays-past", Case: ownerCharlotte, Response: protocol.RunResponse{FinalText: "Charlotte Jackson had it before that; Joseph Graham has it now."}},
 }

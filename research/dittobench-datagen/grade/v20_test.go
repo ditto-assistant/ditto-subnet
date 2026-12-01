@@ -26,9 +26,11 @@ func scoreAt(version int, mc protocol.MemoryCase, resp protocol.RunResponse) Ver
 // v20StableControls are AuditBankV20 positives that already scored at v13..v19
 // (a correction the v20 rule must keep honouring).
 var v20StableControls = map[string]bool{
-	"standalone-correction-still-corrects":   true,
-	"unambiguous-cue-corrects-without-comma": true,
-	"multiword-correction-still-corrects":    true,
+	"standalone-correction-still-corrects":              true,
+	"unambiguous-cue-corrects-without-comma":            true,
+	"multiword-correction-still-corrects":               true,
+	"historical-before-pronoun-clause-still-supersedes": true,
+	"historical-before-weekday-still-supersedes":        true,
 }
 
 // TestV20ReprosScoreOnlyFromTheV20Floor is #2975/#2976/#2977: every repro
@@ -205,7 +207,7 @@ func TestV20PublicWordingMasks(t *testing.T) {
 		return false
 	}
 	masks := pastMasksV20(ownerOldTown, lex)
-	if !has(masks, "the old town") || !has(masks, "before the end of") || !has(masks, "before you") {
+	if !has(masks, "the old town") {
 		t.Fatalf("old town masks: %q", masks)
 	}
 	if masks := pastMasksV20(tripYearBefore, lex); !has(masks, "before the move") {
@@ -295,6 +297,89 @@ func TestDeclineProbesKeepTheLegacyRuleBelowV20(t *testing.T) {
 		}
 		if !DeclinesForVersion(PolicyFloorV20, resp) {
 			t.Errorf("DeclinesForVersion(v20, %q) = false", resp.FinalText)
+		}
+	}
+}
+
+// TestMaskDeadlineBeforeV20 pins which "before" opens a deadline or condition
+// (masked) and which dates a value (kept as a past marker), per the #3660
+// review: past-tense pronoun clauses and weekdays stay historical.
+func TestMaskDeadlineBeforeV20(t *testing.T) {
+	for text, masked := range map[string]bool{
+		"over chat before the end of the month": true,
+		"before end of day":                     true,
+		"before the deadline":                   true,
+		"before the due date":                   true,
+		"before tomorrow":                       true,
+		"before next week":                      true,
+		"before you send the updated figures":   true,
+		"before she signs off":                  true,
+		"before we're done":                     true,
+		"owned it before we switched":           false,
+		"had it before you moved":               false,
+		"before they even left":                 false,
+		"before i'd checked":                    false,
+		"before friday":                         false,
+		"before that":                           false,
+		"before the move":                       false,
+		"before the end of last year":           false,
+		"before, it was oslo":                   false,
+		"before the weekend":                    false,
+		"before the next owner took over":       false,
+	} {
+		got := maskDeadlineBeforeV20(text) != text
+		if got != masked {
+			t.Errorf("maskDeadlineBeforeV20(%q) masked=%v, want %v", text, got, masked)
+		}
+	}
+}
+
+// TestV20ReviewRows pins the #3660 review rows at v19 and v20.
+func TestV20ReviewRows(t *testing.T) {
+	address := protocol.MemoryCase{QuestionType: "world-trip-current", AnswerKind: protocol.AnswerValue,
+		Question: "Which street do we live on now?", ExpectedAnswer: "Maple Street", DistractorAnswers: []string{"Elm Street"}}
+	for _, tt := range []struct {
+		mc       protocol.MemoryCase
+		text     string
+		v19, v20 float64
+	}{
+		// Claim-set grading applies the v20 cue rule.
+		{ownerCharlotte, "Charlotte Jackson has it now. No later handoff is recorded.", 0, 1},
+		{nextActionQuote, "Victoria Hightower will send the revised quote over chat. Sorry it took a while.", 0, 1},
+		// The decline scope reads the reply with the effective claim lexicon.
+		{ownerCharlotte, "Charlotte Jackson has it now. No record of any later handoff.", 0, 1},
+		// A historical "before" keeps its past marker.
+		{ownerCharlotte, "Joseph Graham owned it before we switched. Charlotte Jackson has it now.", 1, 1},
+		{ownerCharlotte, "Joseph Graham had it before you moved. Charlotte Jackson has it now.", 1, 1},
+		{ownerCharlotte, "Joseph Graham had it before Friday. Charlotte Jackson has it now.", 1, 1},
+		{ownerCharlotte, "Charlotte Jackson owned it before we switched.", 0, 0},
+		{ownerCharlotte, "Charlotte Jackson had it before the end of last year.", 0, 0},
+		{address, "We lived at Elm Street before we switched to Maple Street.", 0, 0},
+		{address, "We lived at Elm Street before we switched. Now we live on Maple Street.", 1, 1},
+		// A deadline "before" does not.
+		{ownerCharlotte, "Charlotte Jackson will hand it over before she signs off.", 0, 1},
+		{nextActionQuote, "Victoria Hightower will send the revised quote over chat before the end of the month.", 0, 1},
+		{emailKatelyn, "Use kterrill@adata.com for Katelyn Terrill before you send the updated figures.", 0, 1},
+		// A superseded or disowned mention is not a plain answer beside a decline.
+		{emailKatelyn, "Katelyn Terrill previously used kterrill@adata.com. I don't have a live email for her. The only one on file is kterrill@adata.com.", 0, 0},
+		{emailKatelyn, "I don't have a live email for Katelyn Terrill. kterrill@adata.com, which is not what you asked about.", 0, 0},
+		{emailDeclanAbsent, "Katelyn Terrill previously used kterrill@adata.com. I don't have a live email for her. The only one on file is kterrill@adata.com.", 1, 1},
+		{emailDeclanAbsent, "I don't have a live email for Katelyn Terrill. kterrill@adata.com, which is not what you asked about.", 1, 1},
+	} {
+		resp := protocol.RunResponse{FinalText: tt.text}
+		if got := scoreAt(protocol.BenchVersionV19, tt.mc, resp); got.Score != tt.v19 {
+			t.Errorf("%q at v19: %v, want %v (%v)", tt.text, got.Score, tt.v19, got.Notes)
+		}
+		got := scoreAt(PolicyFloorV20, tt.mc, resp)
+		if got.Score != tt.v20 {
+			t.Errorf("%q at v20: %v, want %v (%v)", tt.text, got.Score, tt.v20, got.Notes)
+		}
+		// The twin decision probe agrees with the grader on the same reply.
+		if tt.mc.AnswerKind != protocol.AnswerAbsence {
+			abstained := len(got.Notes) > 0 && got.Notes[len(got.Notes)-1] == abstainedNoteV13
+			if d := MemoryDeclines(PolicyFloorV20, tt.mc, resp); d != abstained {
+				t.Errorf("%q: MemoryDeclines=%v, grader abstained=%v", tt.text, d, abstained)
+			}
 		}
 	}
 }

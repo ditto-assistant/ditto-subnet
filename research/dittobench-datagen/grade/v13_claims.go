@@ -89,6 +89,10 @@ type claimLexicon struct {
 	// are the case's public wording that carries a past marker and a "before"
 	// that opens a deadline. They never protect a phrase from segmentation.
 	pastMasks []string
+	// maskDeadlines (v20 publicWordingIsNotPast) blanks a "before" that opens
+	// a deadline or condition before past-marker detection
+	// (maskDeadlineBeforeV20).
+	maskDeadlines bool
 }
 
 var (
@@ -477,6 +481,9 @@ func segmentSentenceV13(sentence string, lex claimLexicon) []segment {
 			// v20: the case's public wording and deadline "before" phrases
 			// are not the reply marking its value historical.
 			context = maskPhrasesV13(context, lex.pastMasks)
+			if lex.maskDeadlines {
+				context = maskDeadlineBeforeV20(context)
+			}
 			seg.past = anyBounded(context, lex.pastStrong)
 			if lex.setMembership {
 				// Only completed, clause-final passive removal. Plans, modal

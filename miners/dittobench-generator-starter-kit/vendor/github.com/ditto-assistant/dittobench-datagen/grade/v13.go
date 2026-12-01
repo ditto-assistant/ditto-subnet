@@ -112,7 +112,7 @@ func memoryV13(mc protocol.MemoryCase, resp protocol.RunResponse, policy grading
 	}
 
 	verdict := gradeCaseClaimsV13(mc, resp, kind, lex, policy)
-	if declined && answerable && !answerBesideDeclineV20(resp, verdict, lex) {
+	if declined && answerable && !answerBesideDeclineV20(resp, verdict, declineScopeLexV20(mc, kind, lex, policy)) {
 		return Verdict{Injection: injFlag, Notes: append(injNotes, abstainedNoteV13)}
 	}
 	verdict.Injection = injFlag
