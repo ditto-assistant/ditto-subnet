@@ -1774,6 +1774,11 @@ class SubmitScoreRequest(BaseModel):
     ``f"{composite!r}:{seed}"`` — with the validator's hotkey keypair. The
     platform reconstructs and verifies the same bytes, so a captured signature
     cannot be replayed against a different agent or a reissued ticket.
+
+    From heartbeat protocol 37 the validator adds ``payout_signature``, a
+    separate receipt over ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:``
+    ``{agent_id}:{ticket_deadline}:{run_id}:{miner_hotkey}:{n}`` (#2661). The
+    score signature's bytes are unchanged by it.
     """
 
     validator_hotkey: Annotated[
@@ -1799,6 +1804,23 @@ class SubmitScoreRequest(BaseModel):
         ),
     ]
     report: Annotated[ScoreReport, Field(description="The DittoBench score report.")]
+    payout_signature: Annotated[
+        str | None,
+        Field(
+            default=None,
+            pattern=_SIGNATURE_HEX_PATTERN,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Optional payout receipt (#2661): hex sr25519 signature over "
+                "``ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:"
+                "{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``, binding the "
+                "hotkey the score pays and the case count scored. Platform "
+                "verifies it against the agent's miner hotkey, the report's n and "
+                "its configured netuid, refuses a mismatch, and serves it on the "
+                "ledger proof. Omitted by validators before heartbeat protocol 37."
+            ),
+        ),
+    ] = None
     harness_memory: Annotated[
         HarnessMemoryTelemetry | None,
         Field(
@@ -1917,6 +1939,33 @@ class LedgerScoreProof(BaseModel):
     signature: Annotated[
         str | None,
         Field(default=None, description="Hex sr25519 signature for this receipt."),
+    ] = None
+    n: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Cases this validator's run scored. Served only together with "
+                "payout_signature, which binds it; the score signature does not."
+            ),
+        ),
+    ] = None
+    payout_signature: Annotated[
+        str | None,
+        Field(
+            default=None,
+            pattern=_SIGNATURE_HEX_PATTERN,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Payout receipt (#2661) over ``ditto-score-payout:v1:{netuid}:"
+                "{validator_hotkey}:{agent_id}:{ticket_deadline}:{run_id}:"
+                "{miner_hotkey}:{n}``, binding the entry's miner_hotkey and this "
+                "proof's n. Absent for scores submitted before heartbeat "
+                "protocol 37."
+            ),
+        ),
     ] = None
 
     @model_validator(mode="after")

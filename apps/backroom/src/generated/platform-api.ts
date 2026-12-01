@@ -32501,6 +32501,16 @@ export interface components {
             /** Composite */
             composite: number;
             /**
+             * N
+             * @description Cases this validator's run scored. Served only together with payout_signature, which binds it; the score signature does not.
+             */
+            n?: number | null;
+            /**
+             * Payout Signature
+             * @description Payout receipt (#2661) over ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``, binding the entry's miner_hotkey and this proof's n. Absent for scores submitted before heartbeat protocol 37.
+             */
+            payout_signature?: string | null;
+            /**
              * Run Id
              * @description Signature-bound scoring run id.
              */
@@ -47651,6 +47661,11 @@ export interface components {
          *     ``f"{composite!r}:{seed}"`` — with the validator's hotkey keypair. The
          *     platform reconstructs and verifies the same bytes, so a captured signature
          *     cannot be replayed against a different agent or a reissued ticket.
+         *
+         *     From heartbeat protocol 37 the validator adds ``payout_signature``, a
+         *     separate receipt over ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:``
+         *     ``{agent_id}:{ticket_deadline}:{run_id}:{miner_hotkey}:{n}`` (#2661). The
+         *     score signature's bytes are unchanged by it.
          * @example {
          *       "report": {
          *         "composite": 0.82,
@@ -47671,6 +47686,11 @@ export interface components {
         SubmitScoreRequest: {
             /** @description The run's harness memory (peak, time-weighted P50/P95). Unsigned operator telemetry; drives no policy and is never published (SN-500). */
             harness_memory?: components["schemas"]["HarnessMemoryTelemetry"] | null;
+            /**
+             * Payout Signature
+             * @description Optional payout receipt (#2661): hex sr25519 signature over ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``, binding the hotkey the score pays and the case count scored. Platform verifies it against the agent's miner hotkey, the report's n and its configured netuid, refuses a mismatch, and serves it on the ledger proof. Omitted by validators before heartbeat protocol 37.
+             */
+            payout_signature?: string | null;
             /** @description The DittoBench score report. */
             report: components["schemas"]["ScoreReport"];
             /**
@@ -72811,7 +72831,7 @@ export interface operations {
                     "application/json": components["schemas"]["SubmitScoreResponse"];
                 };
             };
-            /** @description Signature did not verify / not a permitted validator. */
+            /** @description Signature or payout receipt did not verify / not a permitted validator. */
             401: {
                 headers: {
                     [name: string]: unknown;
