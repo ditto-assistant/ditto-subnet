@@ -6522,6 +6522,7 @@ CREATE TABLE public.scores (
     stderr_projection jsonb,
     dueling_season_id uuid,
     dueling jsonb,
+    payout_signature text,
     CONSTRAINT ck_scores_scores_bench_version_positive CHECK ((bench_version > 0)),
     CONSTRAINT ck_scores_scores_gate_evidence_bench_floor CHECK (((gate_evidence IS NULL) OR (bench_version >= 13))),
     CONSTRAINT scores_composite_check CHECK (((composite >= (0)::double precision) AND (composite <= (1)::double precision))),
