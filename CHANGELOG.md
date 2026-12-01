@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.518.0 (2026-12-01)
+
+### Features
+
+- **datagen**: Add bench v19 multi-hop indirection, computed-key, and constraint-elimination
+  families ([#3654](https://github.com/ditto-assistant/ditto-subnet/pull/3654),
+  [`1b893c3`](https://github.com/ditto-assistant/ditto-subnet/commit/1b893c3c7eb797799e36fa1127af1e390af09394))
+
+
 ## v0.517.0 (2026-11-30)
 
 ### Features
