@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -143,5 +145,38 @@ func TestClipKeepsUTF8(t *testing.T) {
 	}
 	if got := clip("abc", 3); got != "abc" {
 		t.Fatalf("clip kept-whole = %q", got)
+	}
+}
+
+func TestLocalOnlyRefusesBrowserRequests(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	h := localOnly(ok, 8765)
+	for _, tc := range []struct {
+		name, method, ct, origin, site, host string
+		want                                 int
+	}{
+		{"script json", http.MethodPost, "application/json", "", "", "127.0.0.1:8765", http.StatusOK},
+		{"script get localhost", http.MethodGet, "", "", "", "localhost:8765", http.StatusOK},
+		{"text/plain post", http.MethodPost, "text/plain", "", "", "127.0.0.1:8765", http.StatusUnsupportedMediaType},
+		{"cross-origin text/plain", http.MethodPost, "text/plain", "https://example.com", "cross-site", "127.0.0.1:8765", http.StatusForbidden},
+		{"cross-site get", http.MethodGet, "", "", "cross-site", "127.0.0.1:8765", http.StatusForbidden},
+		{"rebound host", http.MethodPost, "application/json", "", "", "attacker.example:8765", http.StatusForbidden},
+	} {
+		req := httptest.NewRequest(tc.method, "/begin", strings.NewReader("{}"))
+		req.Host = tc.host
+		if tc.ct != "" {
+			req.Header.Set("Content-Type", tc.ct)
+		}
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		if tc.site != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.site)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s: got %d, want %d", tc.name, rec.Code, tc.want)
+		}
 	}
 }
