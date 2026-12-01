@@ -208,7 +208,8 @@ def load_docs(args, meta, data: Path, logits_path: Path) -> list[Doc]:
     encn = [mm.encode(tok, r, "needle", 96) for r in rows]
     segs = [mm.segments(e, r["pairs"]) for r, e in zip(rows, enc, strict=True)]
     with logits_path.open("rb") as fh:
-        key = hashlib.sha256(raw + fh.read(1 << 16)).hexdigest()
+        head = json.dumps([meta["k"], meta["max_span"], meta["level"]]).encode()
+        key = hashlib.sha256(raw + fh.read(1 << 16) + head).hexdigest()
     if cache.exists():
         saved = pickle.loads(cache.read_bytes())
         if saved["key"] == key:
@@ -234,6 +235,34 @@ def load_docs(args, meta, data: Path, logits_path: Path) -> list[Doc]:
         Doc(r, e, en, s, *pc)
         for r, e, en, s, pc in zip(rows, enc, encn, segs, props, strict=True)
     ]
+
+
+def pool(members: list[list[Doc]]) -> list[Doc]:
+    """Ensemble several checkpoints' proposals on the same documents.
+
+    Proposals are pooled (slot ids kept apart) and ranked by their own margins;
+    the count is the argmax of the mean count distribution.
+    """
+    import math
+
+    out = []
+    for docs in zip(*members, strict=True):
+        props = [
+            (mg, i, j, 1000 * n + slot, rank)
+            for n, d in enumerate(docs)
+            for mg, i, j, slot, rank in d.props
+        ]
+        count = None
+        if all(d.count for d in docs):
+            probs = []
+            for d in docs:
+                z = max(d.count)
+                ex = [math.exp(c - z) for c in d.count]
+                probs.append([x / sum(ex) for x in ex])
+            count = [sum(col) / len(col) for col in zip(*probs, strict=True)]
+        d0 = docs[0]
+        out.append(Doc(d0.r, d0.e, d0.en, d0.seg, props, count))
+    return out
 
 
 def run_rule(docs: list[Doc], rule: dict):
@@ -324,12 +353,20 @@ def grid():
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("mode", choices=["sweep", "apply", "curve"])
-    ap.add_argument("--model", type=Path, required=True)
+    ap.add_argument(
+        "--model",
+        type=Path,
+        action="append",
+        required=True,
+        help="run dir with head_meta.json; repeat once per '+' logits file "
+        "when an ensemble mixes heads",
+    )
     ap.add_argument(
         "--set",
         action="append",
         required=True,
-        help="DATA.jsonl:LOGITS.safetensors; sweep needs the rule to hold on each",
+        help="DATA.jsonl:LOGITS.safetensors[+LOGITS2...] (several logits files "
+        "pool their checkpoints' proposals); sweep needs the rule to hold on each",
     )
     ap.add_argument("--base", default="qwen3.5-0.8b")
     ap.add_argument("--rule", help="apply: JSON rule; curve: base rule")
@@ -340,9 +377,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
 
-    meta = json.loads((args.model / "head_meta.json").read_text())
-    sets = [tuple(Path(x) for x in spec.split(":")) for spec in args.set]
-    all_docs = [load_docs(args, meta, d, lg) for d, lg in sets]
+    metas = [json.loads((p / "head_meta.json").read_text()) for p in args.model]
+    meta = metas[0]
+    if len({x["level"] for x in metas}) > 1:
+        raise SystemExit("ensemble members must share a gold level")
+    sets = [tuple(spec.split(":")) for spec in args.set]
+    all_docs = [
+        pool(
+            [
+                load_docs(args, metas[n if len(metas) > 1 else 0], Path(d), Path(lg))
+                for n, lg in enumerate(lgs.split("+"))
+            ]
+        )
+        for d, lgs in sets
+    ]
     if args.mode == "sweep":
         results = []
         for rule in grid():
@@ -401,11 +449,11 @@ def main(argv: list[str] | None = None) -> int:
     rule = json.loads(args.rule)
     (data, _), docs = sets[0], all_docs[0]
     rows = run_rule(docs, rule)
-    raw = data.read_bytes()
+    raw = Path(data).read_bytes()
     pos = [x for x in rows if x["n_gold"]]
     summary = {
         "mode": "recall",
-        "model": str(args.model),
+        "model": [str(p) for p in args.model],
         "rule": rule,
         "head": meta,
         "data_sha256": hashlib.sha256(raw).hexdigest(),
