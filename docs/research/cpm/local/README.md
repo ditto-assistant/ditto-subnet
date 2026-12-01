@@ -36,7 +36,7 @@ Metal/MPS memory), not RSS (`memfoot.py`).
 | **Tools head: MLX at 8-bit.** It embeds about 90–100 tools/s (a full 1,450–1,982-tool catalog in 15–22 s, once, cacheable). A query takes 15–17 ms. At least 99.85% of vectors are within cosine 0.999 of the fp32 reference, and recall reproduces tools_eval (1.000). At 4-bit the vectors drift (mean cosine 0.95). | §2 |
 | **CPM: MLX at 8-bit.** A pack takes 0.33 s for a 1.6k-token document and 1.4 s for a 6k one; torch MPS fp32 takes 0.61 s and 2.9 s. 95–98% of spans are identical to the reference. On 4–8k documents, 4-bit drops containment from 0.788 to 0.734. | §3 |
 | **One shared 0.8B backbone works.** The tools head and CPM run as two switchable LoRAs on one base (1.34 GB at 8-bit), with no loss of parity. The adapters are unmerged, so each call is 20–40% slower. | §4 |
-| **All three resident.** Scores are unchanged inside the stack: 0.901 and 0.910 on 48 cases, the same as each executor alone on those cases. A live shortlist takes 15 ms, and the gold tool was in every one. | §5 |
+| **All three resident.** Scores are unchanged inside the stack: 0.901 and 0.910 on 48 cases, within 0.002 of each executor alone on those cases (0.901 and 0.912, §5). A live shortlist takes 15 ms, and the gold tool was in every one. | §5 |
 | **A 0.8B executor is fast but behind.** It was trained on v3's data for $0.71 on a rented RTX 5090. At 8-bit with the prefix cache it scores 0.777 [0.72, 0.83], −0.075 vs the 2B. That is level with a 4-bit 2B and above v1 (0.651) and GLM-5.3-Flash (0.675). Its episodes take 1.0 s p50 and 4.5 s p95, and it is 0.78 GB on disk. | §6 |
 
 ## 1. Executor v3: quantization and the prefix cache
@@ -152,8 +152,10 @@ set (209 documents, about 1.6k tokens) and of wide-long (218 documents,
   byte-identical spans on every subset row.
 - **Pack time.** The forward pass is all of it: decoding takes 13–40 ms on
   the CPU.
-- **MLX vs torch.** MLX is 2× faster than torch MPS at the same precision,
-  and quantization adds no speed past bf16 (about 200 ms per 1k tokens).
+- **MLX vs torch.** MLX is about 1.5× faster than torch MPS at the same
+  precision (fp32: 0.61 → 0.39 s short, 2.90 → 1.91 s long), and about 2×
+  faster at its recommended 8-bit (0.33 s, 1.37 s). Quantization adds no speed
+  past bf16 (about 200 ms per 1k tokens).
 - **4-bit.** It changes 30% of spans. Its short-set gain is within noise on
   this subset; its long-set loss (−0.054 contained) is not.
 
@@ -264,7 +266,7 @@ Assumptions:
 | Mac | Executor | Tools head + CPM | Expected resident / peak | Notes |
 | --- | --- | --- | --- | --- |
 | **32–64 GB** | 8-bit + prefix cache | separate merged 8-bit models (or bf16) | 4.4 / 6.4 GB | Measured (§5). bf16 everywhere also fits (about 6–8 GB) and buys nothing. |
-| **16 GB** | **6-bit + prefix cache** | shared 8-bit backbone + two LoRAs | ≈ 3.2 / ≈ 5 GB (estimate) | §5's 6-bit stack measured 3.9 / 5.2–5.8 GB with separate models. The shared backbone saves about 0.7 GB more (§4). Cap the MLX buffer pool, keep the tool-vector cache on disk, and cap the CPM document at about 4k tokens per forward pass to trim the peak. |
+| **16 GB** | **6-bit + prefix cache** | shared 8-bit backbone + two LoRAs | ≈ 3.2 / ≈ 5 GB (estimate) | §5's 6-bit stack measured 3.9 / 5.2–5.8 GB with separate models. The shared backbone saves about 0.8 GB more (§4). Cap the MLX buffer pool, keep the tool-vector cache on disk, and cap the CPM document at about 4k tokens per forward pass to trim the peak. |
 | **8 GB** | **2B 6-bit + prefix cache** (1.4 GB, 0.851). Fallback: the 0.8B at 8-bit (0.78 GB, 0.777, 2× faster). | tools head on the shared 8-bit backbone; **CPM off device** (it is a cloud shadow today) or 4k-token chunks | ≈ 2.5–3 GB resident (estimate) | Don't use a 4-bit 2B: at 1.0 GB it scores about what the 0.8B does (0.77–0.79). The 0.8B saves only 0.6 GB against the 2B at 6-bit, so it only makes sense if the 2B does not fit or speed matters more than 0.07. Load models on demand and unload the CPM adapter between uses. |
 
 What not to do:
@@ -304,6 +306,7 @@ What not to do:
 | `extract_lora.py` | Recovers a LoRA from a merged checkpoint by truncated SVD |
 | `shared_backbone.py` | Tools head and CPM as two switchable LoRAs on one MLX backbone |
 | `e2e_local.py` | All three resident: live shortlist, CPM pack, executor turns, per stage |
+| `results/` | The measured data behind every table: `results/README.md` is `local_table.py` over each executor and end-to-end run (the arm name is the run id), and the `*.json` files are the tools-head, CPM and shared-backbone summaries. Per-case vectors, predictions and shortlists are not committed. |
 
 ## Reproduce
 
