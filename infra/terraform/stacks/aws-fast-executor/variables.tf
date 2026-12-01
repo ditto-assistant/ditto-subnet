@@ -41,22 +41,8 @@ variable "instance_profile_name" {
   default     = "ditto-fast-executor"
 }
 
-variable "availability_zone" {
-  description = "Zone for the subnet and instance. Confirm g6.xlarge is offered there before enabling (README, Turn it on)."
-  type        = string
-  default     = "us-east-1a"
-}
-
-variable "vpc_cidr" {
-  description = "Dedicated VPC, distinct from the generator scorer's 10.118.0.0/24 and the screener's 10.118.1.0/24 (and 10.118.2.0/24, reserved for the CPM scorer). One /24 holds one public subnet."
-  type        = string
-  default     = "10.118.3.0/24"
-
-  validation {
-    condition     = can(cidrhost(var.vpc_cidr, 0))
-    error_message = "vpc_cidr must be an IPv4 CIDR block."
-  }
-}
+# The VPC, subnet, zone and the HTTPS security group (with its source list)
+# are aws-bootstrap's (fast-executor-network.tf); this root reads them.
 
 variable "size" {
   description = "Logical compute size (modules/compute/aws/locals.tf). gpu-l4 is g6.xlarge: one NVIDIA L4 24 GB, 4 vCPU, 16 GiB."
@@ -105,43 +91,34 @@ variable "executor_hostname" {
   }
 }
 
-variable "ingress_cidrs" {
-  description = "Sources allowed to reach TCP 443. Caddy answers every request without the bearer with 401. The certificate authority validates over this port from addresses it does not publish, so narrowing this list below 0.0.0.0/0 stops certificate issuance and renewal."
-  type        = list(string)
-  default     = ["0.0.0.0/0"]
+# --- models and serving ---------------------------------------------------------
+# Three servers share the one L4 (README, Serving). Each Hippius revision is
+# pulled once with the read-only key; prepare.py checks it before promoting it.
 
-  validation {
-    condition     = length(var.ingress_cidrs) > 0 && alltrue([for cidr in var.ingress_cidrs : can(cidrhost(cidr, 0)) && !strcontains(cidr, ":")])
-    error_message = "ingress_cidrs must be a non-empty list of IPv4 CIDR blocks."
-  }
-}
-
-# --- model and serving --------------------------------------------------------
-
-variable "model_repository" {
-  description = "Private Hippius Hub model repository (registry.hippius.com) the first boot pulls with the read-only key."
+variable "executor_model_repository" {
+  description = "Private Hippius Hub repository (registry.hippius.com) of the Code Mode executor: Qwen3.5-2B, merged fine-tune."
   type        = string
   default     = "ditto/qwen35-2b-codemode-executor"
 
   validation {
-    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,62}/[a-z0-9][a-z0-9._-]{0,127}$", var.model_repository))
-    error_message = "model_repository must be <namespace>/<repository>."
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,62}/[a-z0-9][a-z0-9._-]{0,127}$", var.executor_model_repository))
+    error_message = "executor_model_repository must be <namespace>/<repository>."
   }
 }
 
-variable "model_revision" {
-  description = "Hippius Hub revision (tag) to pull. Changing it on a running host needs a replacement or an operator re-pull (README)."
+variable "executor_model_revision" {
+  description = "Hippius Hub tag of the executor. v3: v1's data plus 977 passing open-teacher episodes on tools-head shortlists. A change on a running host needs a replacement (README)."
   type        = string
-  default     = "v1"
+  default     = "v3"
 
   validation {
-    condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.model_revision))
-    error_message = "model_revision must be an OCI tag."
+    condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.executor_model_revision))
+    error_message = "executor_model_revision must be an OCI tag."
   }
 }
 
 variable "served_model_name" {
-  description = "Model id vLLM serves (--served-model-name); the backend's DITTO_EXECUTOR_MODEL must equal it."
+  description = "Model id vLLM serves for the executor (--served-model-name); the backend's DITTO_EXECUTOR_MODEL must equal it. Kept stable across executor revisions so the backend contract does not move."
   type        = string
   default     = "ditto/qwen35-2b-codemode-executor-v1"
 
@@ -152,7 +129,7 @@ variable "served_model_name" {
 }
 
 variable "max_model_len" {
-  description = "vLLM --max-model-len: prompt plus completion tokens per request."
+  description = "Executor --max-model-len: prompt plus completion tokens per request."
   type        = number
   default     = 16384
 
@@ -162,13 +139,119 @@ variable "max_model_len" {
   }
 }
 
+variable "tools_head_repository" {
+  description = "Private Hippius Hub repository of the tools head: Qwen3.5-0.8B bi-encoder, LoRA merged. Served as /v1/embeddings."
+  type        = string
+  default     = "ditto/qwen35-tools-head"
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,62}/[a-z0-9][a-z0-9._-]{0,127}$", var.tools_head_repository))
+    error_message = "tools_head_repository must be <namespace>/<repository>."
+  }
+}
+
+variable "tools_head_revision" {
+  description = "Hippius Hub tag of the tools head."
+  type        = string
+  default     = "t08-merged"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.tools_head_revision))
+    error_message = "tools_head_revision must be an OCI tag."
+  }
+}
+
+variable "tools_head_served_name" {
+  description = "Model id of the tools head on /v1/embeddings (the request's \"model\")."
+  type        = string
+  default     = "ditto/qwen35-tools-head-t08"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$", var.tools_head_served_name))
+    error_message = "tools_head_served_name must be 1-200 characters of letters, digits, '.', '_', '/' or '-'."
+  }
+}
+
+variable "cpm_repository" {
+  description = "Private Hippius Hub repository of the shadow CPM span model: a LoRA adapter plus span_head.safetensors on the public Qwen/Qwen3.5-0.8B base pinned in main.tf."
+  type        = string
+  default     = "ditto/qwen35-cpm-span"
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,62}/[a-z0-9][a-z0-9._-]{0,127}$", var.cpm_repository))
+    error_message = "cpm_repository must be <namespace>/<repository>."
+  }
+}
+
+variable "cpm_revision" {
+  description = "Hippius Hub tag of the CPM span model."
+  type        = string
+  default     = "r24"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.cpm_revision))
+    error_message = "cpm_revision must be an OCI tag."
+  }
+}
+
+variable "cpm_served_name" {
+  description = "Model id the CPM packer reports in its responses."
+  type        = string
+  default     = "ditto/qwen35-cpm-span-r24"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$", var.cpm_served_name))
+    error_message = "cpm_served_name must be 1-200 characters of letters, digits, '.', '_', '/' or '-'."
+  }
+}
+
+# --- GPU memory split -------------------------------------------------------------
+# The L4 has 22 GiB usable. Measured on the smoke test (README): executor
+# weights 4.3 GiB plus activations, tools head 1.6 GiB plus activations, CPM
+# 2.5 GiB peak for an 8k-token document in bfloat16. The KV caches are fixed
+# sizes (--kv-cache-memory-bytes) rather than fractions, so the split does not
+# depend on which process starts first.
+
+variable "executor_kv_cache_gib" {
+  description = "Executor vLLM KV cache (GiB). 4 GiB holds well over the 16k context times the expected concurrency on this hybrid model."
+  type        = number
+  default     = 4
+
+  validation {
+    condition     = var.executor_kv_cache_gib >= 1 && var.executor_kv_cache_gib <= 12
+    error_message = "executor_kv_cache_gib must be from 1 to 12."
+  }
+}
+
+variable "embed_kv_cache_gib" {
+  description = "Tools-head vLLM KV cache (GiB). Embedding requests hold their cache only for one forward pass."
+  type        = number
+  default     = 0.5
+
+  validation {
+    condition     = var.embed_kv_cache_gib >= 0.25 && var.embed_kv_cache_gib <= 4
+    error_message = "embed_kv_cache_gib must be from 0.25 to 4."
+  }
+}
+
+variable "cpm_gpu_memory_gib" {
+  description = "Hard PyTorch cap for the CPM packer (GiB): bfloat16 weights plus one 8k-token forward pass. Over the cap a request gets 503, never another server's memory."
+  type        = number
+  default     = 4
+
+  validation {
+    condition     = var.cpm_gpu_memory_gib >= 3 && var.cpm_gpu_memory_gib <= 8
+    error_message = "cpm_gpu_memory_gib must be from 3 to 8."
+  }
+}
+
 variable "vllm_image" {
-  description = "vLLM OpenAI server image, pinned by digest. Default: vllm/vllm-openai:v0.32.0 (multi-arch index), which registers Qwen3_5ForCausalLM / Qwen3_5ForConditionalGeneration and the qwen3_coder tool parser."
+  description = "vLLM OpenAI server image, pinned by digest. It runs all three servers: vLLM for the executor and the tools head, and its own Python (torch, transformers) for files/cpm_server.py. Default: vllm/vllm-openai:v0.32.0 (multi-arch index), which registers Qwen3_5ForConditionalGeneration, the qwen3_coder tool parser and the pooling runner."
   type        = string
   default     = "docker.io/vllm/vllm-openai@sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34"
 
   validation {
-    condition     = can(regex("^[a-z0-9.-]+(?::[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$", var.vllm_image))
+    condition     = can(regex("^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$", var.vllm_image))
     error_message = "vllm_image must be registry/repository@sha256:<64 hex>."
   }
 }
@@ -179,7 +262,7 @@ variable "caddy_image" {
   default     = "docker.io/library/caddy@sha256:0c994536bddb66445885237f1a5dcc1916bccea922661c76b4e9fc24061f9b52"
 
   validation {
-    condition     = can(regex("^[a-z0-9.-]+(?::[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$", var.caddy_image))
+    condition     = can(regex("^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$", var.caddy_image))
     error_message = "caddy_image must be registry/repository@sha256:<64 hex>."
   }
 }

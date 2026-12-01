@@ -26,8 +26,10 @@ variable "fast_executor_ipv4" {
   default     = ""
 
   validation {
-    condition     = var.fast_executor_ipv4 == "" || can(cidrhost("${var.fast_executor_ipv4}/32", 0))
-    error_message = "fast_executor_ipv4 must be empty or an IPv4 address."
+    # Dotted quad only: cidrhost() also accepts an IPv6 address with a /32
+    # prefix, which a Cloudflare A record cannot hold.
+    condition     = var.fast_executor_ipv4 == "" || can(regex("^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$", var.fast_executor_ipv4))
+    error_message = "fast_executor_ipv4 must be empty or an IPv4 address (dotted quad)."
   }
 }
 

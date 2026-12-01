@@ -43,14 +43,21 @@ data "aws_iam_policy_document" "fast_executor_secrets" {
     actions   = ["secretsmanager:GetSecretValue"]
     resources = local.fast_executor_secret_arns
   }
+  # The boot code aws-fast-executor uploads; the host checks each object's
+  # SHA-256 against its user data before running it.
+  statement {
+    sid       = "ReadExecutorBootCode"
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::${local.fast_executor_files_bucket}/code/*"]
+  }
 }
 
-# SSM registration (operator access; the host has no SSH ingress) plus the two
-# secret reads above. Nothing else in AWS.
+# SSM registration (operator access; the host has no SSH ingress), the two
+# secret reads and the boot-code read above. Nothing else in AWS.
 resource "aws_iam_role" "fast_executor" {
   count                = local.fast_executor_identity_count
   name                 = local.fast_executor_role_name
-  description          = "Fast executor GPU host: SSM registration; reads its Hippius read key and endpoint API key."
+  description          = "Fast executor GPU host: SSM registration; reads its Hippius read key, endpoint API key and boot code."
   assume_role_policy   = data.aws_iam_policy_document.fast_executor_assume.json
   max_session_duration = 3600
 }

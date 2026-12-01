@@ -1,13 +1,23 @@
 # No output carries a secret value; this root never holds one.
 
 output "fast_executor_base_url" {
-  description = "Backend DITTO_EXECUTOR_BASE_URL (the client appends /chat/completions). Empty when disabled."
+  description = "Backend DITTO_EXECUTOR_BASE_URL (the client appends /chat/completions, /embeddings or /cpm/pack). Empty when disabled."
   value       = var.enable_fast_executor ? "https://${var.executor_hostname}/v1" : ""
 }
 
 output "fast_executor_model" {
   description = "Backend DITTO_EXECUTOR_MODEL: the exact id vLLM serves. Empty when disabled."
   value       = var.enable_fast_executor ? var.served_model_name : ""
+}
+
+output "fast_executor_tools_head_model" {
+  description = "The \"model\" for POST <base_url>/embeddings (the tools head). Empty when disabled."
+  value       = var.enable_fast_executor ? var.tools_head_served_name : ""
+}
+
+output "fast_executor_cpm_model" {
+  description = "The model id POST <base_url>/cpm/pack reports (shadow CPM span packer). Empty when disabled."
+  value       = var.enable_fast_executor ? var.cpm_served_name : ""
 }
 
 output "fast_executor_api_key_secret_name" {

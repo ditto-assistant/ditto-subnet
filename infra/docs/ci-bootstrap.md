@@ -98,12 +98,14 @@ reads its resources. The apply role can also write those state objects, make
 region-scoped EC2 network/instance changes on resources carrying one of those
 roots' `stack` tags, read the `ditto-generator-scorer`, `ditto-screener-node`
 and `ditto-fast-executor` roles and instance profiles, pass those three roles
-to EC2 only, manage only the scorer's SSM transfer bucket, and create, tag and
-delete only the fast executor's two secret containers. It can write no IAM role
-or instance profile, and neither role can read, write or restage any Secrets
-Manager value. The only ingress grant is HTTPS for `aws-fast-executor`'s own
-security group, keyed on that root's tag alone. Widen it in this root,
-reviewed, when a new AWS root is added.
+to EC2 only, manage only the scorer's SSM transfer bucket and the fast
+executor's code bucket, and create, tag and delete only the fast executor's two
+secret containers. It can write no IAM role or instance profile, and neither
+role can read, write or restage any Secrets Manager value. No CI grant
+authorizes ingress on any security group: the fast executor's one inbound rule
+(TCP 443) belongs to this root, and the apply role may only launch an
+`aws-fast-executor`-tagged instance into that subnet and group. Widen it in
+this root, reviewed, when a new AWS root is added.
 
 ### Generator scorer identity
 
@@ -136,25 +138,35 @@ wraps `ditto-generator-scorer`.
 
 `aws-bootstrap` (`fast-executor-identity.tf`), not the CI-applied
 `aws-fast-executor` root, owns the `ditto-fast-executor` instance role (EC2
-trust, `AmazonSSMManagedInstanceCore`, and `secretsmanager:GetSecretValue` on
+trust, `AmazonSSMManagedInstanceCore`, `secretsmanager:GetSecretValue` on
 exactly `ditto-fast-executor/hippius-registry-read-??????` and
-`ditto-fast-executor/api-key-??????`) and its instance profile. Whoever can
-retrust that role can read both secrets, so the CI apply role is denied every
-IAM write on it (`NeverWriteFastExecutorIdentity`), like the generator scorer's.
+`ditto-fast-executor/api-key-??????`, and `s3:GetObject` on the executor's
+code bucket under `code/`) and its instance profile. Whoever can retrust that
+role can read both secrets, so the CI apply role is denied every IAM write on
+it (`NeverWriteFastExecutorIdentity`), like the generator scorer's.
 
-This root also carries the CI grants `aws-fast-executor` needs, so the owner
+It also owns the executor's network (`fast-executor-network.tf`): a VPC, one
+public subnet and route, and the security group that opens TCP 443 from
+`fast_executor_ingress_cidrs` (IPv4 only) with egress 80/443. These carry this
+root's own `stack` tag, so no CI role can modify, re-tag or delete them, and no
+CI role holds any ingress grant.
+
+This root carries the CI grants `aws-fast-executor` needs, so the owner
 applies it, root-applied as an SSO administrator, **before** the first
-`aws-fast-executor` plan. Add the identity in the same apply:
+`aws-fast-executor` plan. Add the identity and the network in the same apply:
 
 ```bash
 terraform -chdir=infra/terraform/stacks/aws-bootstrap plan -out=bootstrap.tfplan \
-  <-var flags of the last bootstrap apply> -var enable_fast_executor_identity=true
+  <-var flags of the last bootstrap apply> \
+  -var enable_fast_executor_identity=true -var enable_fast_executor_network=true
 terraform -chdir=infra/terraform/stacks/aws-bootstrap apply bootstrap.tfplan
 ```
 
-Expect in-place updates of the two CI role policies plus the role, its SSM
-attachment, its inline secret-read policy and the instance profile. Keep the
-value in every later bootstrap plan. The executor root reads the profile by
+Expect in-place updates of the two CI role policies (the apply role gains
+`LaunchIntoFastExecutorNetwork` for the new subnet and group), plus the role,
+its SSM attachment, its inline policy, the instance profile and the seven
+network resources plus one ingress and two egress rules. Keep both values in
+every later bootstrap plan. The executor root reads the profile by
 name and fails its plan unless the profile wraps `ditto-fast-executor`. The
 runbook is `infra/terraform/stacks/aws-fast-executor/README.md`.
 

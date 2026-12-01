@@ -1,28 +1,34 @@
 ###############################################################################
-# Ditto fast executor: one small fine-tuned model behind HTTPS for a product
-# test (Qwen3.5-2B fine-tuned as a Code Mode executor).
+# Ditto fast executor: three small fine-tuned models behind HTTPS on one GPU
+# for a product test.
 #
-# One g6.xlarge (one NVIDIA L4) runs vLLM's OpenAI-compatible server for the
-# Hippius Hub model ditto/qwen35-2b-codemode-executor:v1. Ditto's backend calls
-# it at https://<executor_hostname>/v1/chat/completions with a bearer
-# (DITTO_EXECUTOR_BASE_URL / _MODEL / _API_KEY). Inert by default: see
+# One g6.xlarge (one NVIDIA L4) runs, from the pinned vLLM image:
+# - the Code Mode executor (Hippius ditto/qwen35-2b-codemode-executor:v3,
+#   Qwen3.5-2B) as vLLM chat completions with tools;
+# - the tools head (ditto/qwen35-tools-head:t08-merged, Qwen3.5-0.8B
+#   bi-encoder) as vLLM /v1/embeddings;
+# - the shadow CPM span packer (ditto/qwen35-cpm-span:r24 on the public
+#   Qwen/Qwen3.5-0.8B base) as files/cpm_server.py, POST /v1/cpm/pack.
+# Ditto's backend calls them at https://<executor_hostname>/v1/... with one
+# bearer (DITTO_EXECUTOR_BASE_URL / _MODEL / _API_KEY). Inert by default: see
 # variables.tf "activation".
 #
 # First boot (user-data.sh.tftpl) installs NVIDIA's pinned driver and container
-# toolkit, Docker, and a hash-locked hippius-hub venv, then enables three units.
-# On every boot they read two Secrets Manager values through the instance
-# role, pull the model once with the read-only Hippius key, and run two
+# toolkit, Docker, and a hash-locked hippius-hub venv, then enables five
+# units. On every boot they read two Secrets Manager values through the
+# instance role, pull each model once (files/prepare.py), and run four
 # digest-pinned containers:
 #
-#   :443 Caddy (edge + internal networks)  ->  vLLM :8000 (internal network only)
+#   :443 Caddy (edge + internal)  ->  vllm:8000 | embed:8000 | cpm:8000 (internal only)
 #
 # Ingress follows the repo's Platform pattern (gcp-platform/main.tf app_http):
 # Caddy on the host terminates TLS for a DNS-only Cloudflare record and obtains
 # its own certificate. Unlike Platform it opens only 443 (TLS-ALPN-01, no :80).
 # Caddy rejects every request without the exact bearer with 401 and forwards
-# only /v1/chat/completions and /v1/models; vLLM enforces the same key again.
-# vLLM is published on no host port, so its unauthenticated routes (/health,
-# /metrics, /tokenize, ...) are unreachable from the network.
+# only the listed method+path pairs (prepare.py ROUTES); the model servers
+# check the same key again. They publish no host port, so their
+# unauthenticated routes (/health, /metrics, /tokenize, ...) are unreachable
+# from the network.
 #
 # Identity: the instance role and profile are aws-bootstrap's
 # (fast-executor-identity.tf), never this root's, so the CI apply role cannot
@@ -63,16 +69,43 @@ locals {
   gpu_probe_image                  = "docker.io/nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5"
   expected_gpu                     = "NVIDIA L4"
   model_pull_requirements          = file("${path.module}/files/model-pull-requirements.txt")
-  executor_prepare_py              = file("${path.module}/files/prepare.py")
+  # Uploaded to the code bucket; the user data pins each one's SHA-256.
+  boot_code = {
+    "prepare.py"    = file("${path.module}/files/prepare.py")
+    "cpm_server.py" = file("${path.module}/files/cpm_server.py")
+  }
 
-  # Non-secret runtime contract the boot units read (files/prepare.py).
+  # The CPM adapter's base: public, pulled from Hugging Face at this commit
+  # (services/cpm-scorer/cpm_scorer/bases.py "qwen3.5-0.8b"), every file
+  # checked against these hashes before it is used.
+  cpm_base_repository = "Qwen/Qwen3.5-0.8B"
+  cpm_base_revision   = "2fc06364715b967f1860aea9cf38778875588b17"
+  cpm_base_sha256 = {
+    "chat_template.jinja"                          = "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"
+    "config.json"                                  = "b90b86f35c8e6925ef74ee04d0e758f0a845c83a42089ad82bbaa948de9b4204"
+    "merges.txt"                                   = "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"
+    "model.safetensors-00001-of-00001.safetensors" = "04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696"
+    "model.safetensors.index.json"                 = "d8a08838a613b025eb7952ed9db11696213e57e76a375661ef5c12f9dd5dcf4e"
+    "preprocessor_config.json"                     = "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516"
+    "tokenizer.json"                               = "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+    "tokenizer_config.json"                        = "49e2b6e395f959f077f1e992b338919c0d4a9732fc6e613995e06557f843500c"
+    "video_preprocessor_config.json"               = "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13"
+    "vocab.json"                                   = "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003"
+  }
+
+  # Non-secret runtime contract the boot units read (files/prepare.py). The
+  # model keys name the directories the run-*.sh wrappers mount.
   executor_config = {
     region            = var.region
     hostname          = var.executor_hostname
     api_key_secret_id = local.secrets.api_key.name
     hippius_secret_id = local.secrets.hippius_registry_read.name
-    model_repository  = var.model_repository
-    model_revision    = var.model_revision
+    models = {
+      executor   = { source = "hippius", kind = "qwen35", repository = var.executor_model_repository, revision = var.executor_model_revision }
+      tools_head = { source = "hippius", kind = "qwen35", repository = var.tools_head_repository, revision = var.tools_head_revision }
+      cpm        = { source = "hippius", kind = "span_adapter", repository = var.cpm_repository, revision = var.cpm_revision, base = "cpm_base" }
+      cpm_base   = { source = "huggingface", kind = "qwen35_pinned", repository = local.cpm_base_repository, revision = local.cpm_base_revision, sha256 = local.cpm_base_sha256 }
+    }
   }
 }
 
@@ -106,14 +139,22 @@ data "aws_iam_instance_profile" "executor" {
   }
 }
 
-# --- network (phase 2) --------------------------------------------------------
+# --- network (aws-bootstrap's) -------------------------------------------------
 
-resource "aws_vpc" "executor" {
-  count                = local.executor_count
-  cidr_block           = var.vpc_cidr
-  enable_dns_support   = true
-  enable_dns_hostnames = true
-  tags                 = { Name = "${local.name}-vpc" }
+# The VPC, subnet, route and the HTTPS-only security group are aws-bootstrap's
+# (fast-executor-network.tf), applied by an administrator: no CI role can
+# authorize ingress anywhere. This root reads them by Name and may only launch
+# its tagged instance into them (aws-bootstrap LaunchIntoFastExecutorNetwork).
+data "aws_subnet" "executor" {
+  count = local.executor_count
+  filter {
+    name   = "tag:Name"
+    values = ["ditto-fast-executor-subnet"]
+  }
+  filter {
+    name   = "tag:stack"
+    values = ["aws-bootstrap"]
+  }
 
   lifecycle {
     precondition {
@@ -127,75 +168,69 @@ resource "aws_vpc" "executor" {
   }
 }
 
-# The VPC's AWS-created default security group is left as AWS made it and
-# untouched by Terraform, as in the other AWS roots: managing it would mean
-# tagging an existing group into the CI apply role's scope. Nothing attaches to
-# it; the only instance here uses its own group (module firewall_id).
-
-resource "aws_internet_gateway" "executor" {
+data "aws_security_group" "executor" {
   count  = local.executor_count
-  vpc_id = aws_vpc.executor[0].id
-  tags   = { Name = "${local.name}-igw" }
+  vpc_id = data.aws_subnet.executor[0].vpc_id
+  filter {
+    name   = "group-name"
+    values = ["ditto-fast-executor-https"]
+  }
+  filter {
+    name   = "tag:stack"
+    values = ["aws-bootstrap"]
+  }
 }
 
-resource "aws_subnet" "executor" {
+# --- boot code (phase 2) --------------------------------------------------------
+
+# prepare.py and cpm_server.py together exceed EC2's 16 KiB user-data limit,
+# so they ride in this bucket. The user data pins each file's SHA-256 from
+# the reviewed source, and the host refuses an object that differs. The
+# bucket holds only source from this repository, never a secret.
+resource "aws_s3_bucket" "code" {
+  count         = local.executor_count
+  bucket        = "ditto-fast-executor-files-${var.aws_account_id}"
+  force_destroy = true
+}
+
+resource "aws_s3_bucket_ownership_controls" "code" {
+  count  = local.executor_count
+  bucket = aws_s3_bucket.code[0].id
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "code" {
   count                   = local.executor_count
-  vpc_id                  = aws_vpc.executor[0].id
-  cidr_block              = var.vpc_cidr
-  availability_zone       = var.availability_zone
-  map_public_ip_on_launch = false
-  tags                    = { Name = "${local.name}-subnet" }
+  bucket                  = aws_s3_bucket.code[0].id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
 }
 
-resource "aws_route_table" "executor" {
+resource "aws_s3_bucket_server_side_encryption_configuration" "code" {
   count  = local.executor_count
-  vpc_id = aws_vpc.executor[0].id
-  tags   = { Name = "${local.name}-egress" }
+  bucket = aws_s3_bucket.code[0].id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
 }
 
-resource "aws_route" "executor_egress" {
-  count                  = local.executor_count
-  route_table_id         = aws_route_table.executor[0].id
-  destination_cidr_block = "0.0.0.0/0"
-  gateway_id             = aws_internet_gateway.executor[0].id
-}
-
-resource "aws_route_table_association" "executor" {
-  count          = local.executor_count
-  subnet_id      = aws_subnet.executor[0].id
-  route_table_id = aws_route_table.executor[0].id
-}
-
-resource "aws_security_group" "executor" {
-  count       = local.executor_count
-  name        = "${local.name}-https"
-  description = "Fast executor: HTTPS 443 in (Caddy, bearer enforced); HTTP/HTTPS egress only."
-  vpc_id      = aws_vpc.executor[0].id
-  tags        = { Name = "${local.name}-https" }
-}
-
-# The only inbound rule: TCP 443 to Caddy. No SSH; operators use SSM.
-resource "aws_vpc_security_group_ingress_rule" "executor_https" {
-  for_each          = var.enable_fast_executor ? toset(var.ingress_cidrs) : toset([])
-  security_group_id = aws_security_group.executor[0].id
-  description       = "HTTPS to Caddy (bearer enforced)"
-  ip_protocol       = "tcp"
-  from_port         = 443
-  to_port           = 443
-  cidr_ipv4         = each.key
-}
-
-# apt, NVIDIA and Docker repositories, PyPI, Hippius Hub, Docker Hub, the
-# certificate authority, Secrets Manager and SSM. DNS and Amazon Time Sync use
-# the VPC resolver and link-local addresses that security groups do not filter.
-resource "aws_vpc_security_group_egress_rule" "executor" {
-  for_each          = var.enable_fast_executor ? toset(["80", "443"]) : toset([])
-  security_group_id = aws_security_group.executor[0].id
-  description       = "TCP ${each.key} egress"
-  ip_protocol       = "tcp"
-  from_port         = tonumber(each.key)
-  to_port           = tonumber(each.key)
-  cidr_ipv4         = "0.0.0.0/0"
+resource "aws_s3_object" "code" {
+  for_each     = var.enable_fast_executor ? local.boot_code : {}
+  bucket       = aws_s3_bucket.code[0].id
+  key          = "code/${each.key}"
+  content      = each.value
+  content_type = "text/x-python"
+  depends_on = [
+    aws_s3_bucket_ownership_controls.code,
+    aws_s3_bucket_public_access_block.code,
+    aws_s3_bucket_server_side_encryption_configuration.code,
+  ]
 }
 
 # --- host (phase 2) -----------------------------------------------------------
@@ -217,8 +252,16 @@ locals {
     caddy_image                      = var.caddy_image
     served_model_name                = var.served_model_name
     max_model_len                    = var.max_model_len
+    tools_head_served_name           = var.tools_head_served_name
+    cpm_served_name                  = var.cpm_served_name
+    executor_kv_cache_bytes          = floor(var.executor_kv_cache_gib * 1073741824)
+    embed_kv_cache_bytes             = floor(var.embed_kv_cache_gib * 1073741824)
+    cpm_gpu_memory_gib               = var.cpm_gpu_memory_gib
+    cpm_server_py_sha256             = sha256(local.boot_code["cpm_server.py"])
     model_pull_requirements          = local.model_pull_requirements
-    prepare_py                       = local.executor_prepare_py
+    region                           = var.region
+    code_bucket                      = "ditto-fast-executor-files-${var.aws_account_id}"
+    prepare_py_sha256                = sha256(local.boot_code["prepare.py"])
     config_json_b64                  = base64encode(jsonencode(local.executor_config))
   })
 }
@@ -229,11 +272,11 @@ module "executor" {
   name     = local.name
   size     = var.size
   image    = var.image
-  location = var.availability_zone
+  location = data.aws_subnet.executor[0].availability_zone
 
-  subnetwork = aws_subnet.executor[0].id
-  # Ingress 443 and egress 80/443 only (above).
-  firewall_id = aws_security_group.executor[0].id
+  subnetwork = data.aws_subnet.executor[0].id
+  # aws-bootstrap's group: ingress TCP 443 only, egress 80/443 only.
+  firewall_id = data.aws_security_group.executor[0].id
   # The public IPv4 is ephemeral: it is stable while the instance runs and
   # changes if it is stopped and started (README, Operate).
   assign_public_ip = true
@@ -258,8 +301,7 @@ module "executor" {
   }
 
   depends_on = [
-    aws_route_table_association.executor,
-    aws_route.executor_egress,
+    aws_s3_object.code,
     aws_secretsmanager_secret.executor,
   ]
 }

@@ -8,9 +8,9 @@
 # aws-screener and aws-fast-executor roots). It also owns the generator
 # scorer's instance identity (generator-scorer-identity.tf), the on-demand
 # screener's two identities (screener.tf) and the fast executor's instance
-# identity (fast-executor-identity.tf), so no CI root can change which roles
-# GCP trusts, who may start the screener, or who may read the executor's
-# secrets. There are no long-lived AWS keys. Apply locally as an SSO
+# identity and network (fast-executor-identity.tf, fast-executor-network.tf),
+# so no CI root can change which roles GCP trusts, who may start the screener,
+# who may read the executor's secrets, or open any ingress. There are no long-lived AWS keys. Apply locally as an SSO
 # administrator; this root is deliberately not selectable in the workflow,
 # since it creates the identity that authorizes the workflow itself.
 ###############################################################################
@@ -55,6 +55,10 @@ locals {
   # exact names; "-??????" matches only Secrets Manager's 6-character suffix.
   fast_executor_role_name = "ditto-fast-executor"
   fast_executor_stack_tag = "aws-fast-executor"
+  # aws-fast-executor's boot code (prepare.py, cpm_server.py): too large for
+  # EC2 user data, so that root uploads it here and the host checks each
+  # object against the SHA-256 its user data pins.
+  fast_executor_files_bucket = "ditto-fast-executor-files-${local.account_id}"
   fast_executor_secret_arns = [
     for name in ["ditto-fast-executor/hippius-registry-read", "ditto-fast-executor/api-key"] :
     "arn:aws:secretsmanager:${local.region}:${local.account_id}:secret:${name}-??????"
@@ -325,6 +329,14 @@ data "aws_iam_policy_document" "plan" {
     actions   = ["ssm:GetParameter", "ssm:GetParameters"]
     resources = local.public_amis
   }
+  statement {
+    sid     = "ReadFastExecutorFilesBucket"
+    actions = ["s3:Get*", "s3:ListBucket"]
+    resources = [
+      "arn:aws:s3:::${local.fast_executor_files_bucket}",
+      "arn:aws:s3:::${local.fast_executor_files_bucket}/*",
+    ]
+  }
   # Refresh of aws-fast-executor's two secret containers: metadata only.
   statement {
     sid       = "ReadFastExecutorSecretMetadata"
@@ -362,8 +374,8 @@ data "aws_iam_policy_document" "apply" {
   # only when the request carries one of those tags, and an existing resource
   # is changed only when it already carries one, so the role cannot terminate,
   # modify, open or delete unrelated instances, VPCs or security groups in
-  # us-east-1. Only AuthorizeFastExecutorIngress* below grants ingress, and
-  # only on aws-fast-executor's own groups.
+  # us-east-1. No statement grants ingress: the one inbound rule (the fast
+  # executor's TCP 443) is this root's, in fast-executor-network.tf.
   dynamic "statement" {
     for_each = local.tag_on_create
     content {
@@ -386,38 +398,29 @@ data "aws_iam_policy_document" "apply" {
     condition {
       test     = "StringEquals"
       variable = "ec2:CreateAction"
-      values   = concat(keys(local.tag_on_create), ["AuthorizeSecurityGroupIngress"])
+      values   = keys(local.tag_on_create)
     }
   }
 
-  # The one ingress grant (aws-fast-executor's HTTPS 443 to Caddy). It is keyed
-  # on the aws-fast-executor tag alone, not every CI root's: the new rule must
-  # be created with that tag, and the group it opens must already carry it.
-  # The role can tag a group only while creating it (TagOnCreate), so this
-  # cannot open the scorer's or screener's groups.
-  statement {
-    sid       = "AuthorizeFastExecutorIngressRule"
-    actions   = ["ec2:AuthorizeSecurityGroupIngress"]
-    resources = ["${local.ec2_arn}:security-group-rule/*"]
-    condition {
-      test     = "StringEquals"
-      variable = "aws:RequestTag/stack"
-      values   = [local.fast_executor_stack_tag]
-    }
-  }
-  statement {
-    sid       = "AuthorizeFastExecutorIngressGroup"
-    actions   = ["ec2:AuthorizeSecurityGroupIngress"]
-    resources = ["${local.ec2_arn}:security-group/*"]
-    condition {
-      test     = "StringEquals"
-      variable = "aws:ResourceTag/stack"
-      values   = [local.fast_executor_stack_tag]
-    }
-    condition {
-      test     = "StringEquals"
-      variable = "aws:RequestTag/stack"
-      values   = [local.fast_executor_stack_tag]
+  # The fast executor's subnet and HTTPS group are this root's
+  # (fast-executor-network.tf, stack = aws-bootstrap, outside every CI tag
+  # scope). The CI role may name them only in a launch whose instance carries
+  # the aws-fast-executor tag; it can never modify, re-tag or delete them, and
+  # no CI grant authorizes ingress anywhere.
+  dynamic "statement" {
+    for_each = var.enable_fast_executor_network ? [1] : []
+    content {
+      sid     = "LaunchIntoFastExecutorNetwork"
+      actions = ["ec2:RunInstances"]
+      resources = [
+        aws_subnet.fast_executor[0].arn,
+        aws_security_group.fast_executor[0].arn,
+      ]
+      condition {
+        test     = "StringEquals"
+        variable = "aws:RequestTag/stack"
+        values   = [local.fast_executor_stack_tag]
+      }
     }
   }
 
@@ -608,6 +611,17 @@ data "aws_iam_policy_document" "apply" {
       "secretsmanager:UntagResource",
     ]
     resources = local.fast_executor_secret_arns
+  }
+
+  # aws-fast-executor's code bucket: the same shape as the scorer's transfer
+  # bucket. It holds only source from this repository, never a secret.
+  statement {
+    sid     = "ManageFastExecutorFilesBucket"
+    actions = ["s3:*"]
+    resources = [
+      "arn:aws:s3:::${local.fast_executor_files_bucket}",
+      "arn:aws:s3:::${local.fast_executor_files_bucket}/*",
+    ]
   }
 
   statement {

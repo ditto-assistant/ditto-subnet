@@ -9,6 +9,18 @@ mock_provider "aws" {
       role_name = "ditto-fast-executor"
     }
   }
+  mock_data "aws_subnet" {
+    defaults = {
+      id                = "subnet-0123456789abcdef0"
+      vpc_id            = "vpc-0123456789abcdef0"
+      availability_zone = "us-east-1a"
+    }
+  }
+  mock_data "aws_security_group" {
+    defaults = {
+      id = "sg-0123456789abcdef0"
+    }
+  }
 }
 
 variables {
@@ -24,15 +36,16 @@ run "merging_creates_nothing" {
   assert {
     condition = (
       length(aws_secretsmanager_secret.executor) + length(data.aws_iam_instance_profile.executor) +
-      length(aws_vpc.executor) + length(aws_security_group.executor) + length(module.executor) +
-      length(aws_vpc_security_group_ingress_rule.executor_https) + length(aws_vpc_security_group_egress_rule.executor)
+      length(data.aws_subnet.executor) + length(data.aws_security_group.executor) +
+      length(aws_s3_bucket.code) + length(aws_s3_object.code) + length(module.executor)
     ) == 0
     error_message = "The root must create nothing until an owner enables it."
   }
   assert {
     condition = (
       output.fast_executor_base_url == "" && output.fast_executor_public_ip == "" &&
-      output.fast_executor_api_key_secret_name == "" && output.fast_executor_instance_id == ""
+      output.fast_executor_api_key_secret_name == "" && output.fast_executor_instance_id == "" &&
+      output.fast_executor_tools_head_model == "" && output.fast_executor_cpm_model == ""
     )
     error_message = "Disabled outputs are empty."
   }
@@ -52,7 +65,7 @@ run "phase_one_creates_only_empty_secret_containers" {
     error_message = "Exactly the two secret names aws-bootstrap grants the instance role."
   }
   assert {
-    condition     = length(module.executor) + length(aws_vpc.executor) == 0
+    condition     = length(module.executor) + length(aws_s3_bucket.code) == 0
     error_message = "Phase 1 bills no compute."
   }
   assert {
@@ -70,7 +83,7 @@ run "phase_two_requires_the_secret_containers" {
   variables {
     enable_fast_executor = true
   }
-  expect_failures = [aws_vpc.executor]
+  expect_failures = [data.aws_subnet.executor]
 }
 
 run "phase_two_requires_a_hostname" {
@@ -80,7 +93,7 @@ run "phase_two_requires_a_hostname" {
     enable_fast_executor         = true
     executor_hostname            = ""
   }
-  expect_failures = [aws_vpc.executor]
+  expect_failures = [data.aws_subnet.executor]
 }
 
 run "enabled_executor_shape" {
@@ -98,21 +111,26 @@ run "enabled_executor_shape" {
     condition     = data.aws_iam_instance_profile.executor[0].name == "ditto-fast-executor"
     error_message = "The root reads the bootstrap-created profile by name; it never creates one."
   }
-  # Ingress is exactly TCP 443; egress exactly 80 and 443.
+  # The network is aws-bootstrap's, found by Name and the bootstrap's tag.
   assert {
     condition = alltrue([
-      for rule in aws_vpc_security_group_ingress_rule.executor_https :
-      rule.ip_protocol == "tcp" && rule.from_port == 443 && rule.to_port == 443
-    ]) && length(aws_vpc_security_group_ingress_rule.executor_https) == 1
-    error_message = "The only inbound rule is TCP 443."
+      for f in data.aws_subnet.executor[0].filter : contains(["tag:Name", "tag:stack"], f.name)
+      ]) && alltrue([
+      for f in data.aws_security_group.executor[0].filter : contains(["group-name", "tag:stack"], f.name)
+    ])
+    error_message = "The subnet and group are looked up by name and stack tag only."
   }
   assert {
-    condition     = toset(keys(aws_vpc_security_group_egress_rule.executor)) == toset(["80", "443"])
-    error_message = "Egress is HTTP/HTTPS only."
+    condition     = aws_s3_bucket.code[0].bucket == "ditto-fast-executor-files-${var.aws_account_id}"
+    error_message = "The code bucket is the one aws-bootstrap grants (fast_executor_files_bucket)."
   }
   assert {
-    condition     = !aws_subnet.executor[0].map_public_ip_on_launch
-    error_message = "Only the instance asks for a public address."
+    condition     = toset(keys(aws_s3_object.code)) == toset(["prepare.py", "cpm_server.py"]) && alltrue([for o in aws_s3_object.code : startswith(o.key, "code/")])
+    error_message = "Exactly the two boot files, under code/ (the instance role reads code/*)."
+  }
+  assert {
+    condition     = aws_s3_bucket_public_access_block.code[0].block_public_policy && aws_s3_bucket_public_access_block.code[0].restrict_public_buckets
+    error_message = "The code bucket is private."
   }
   assert {
     condition     = output.fast_executor_base_url == "https://executor.example.com/v1"
@@ -120,7 +138,20 @@ run "enabled_executor_shape" {
   }
   assert {
     condition     = output.fast_executor_model == "ditto/qwen35-2b-codemode-executor-v1"
-    error_message = "DITTO_EXECUTOR_MODEL is the served model name."
+    error_message = "DITTO_EXECUTOR_MODEL stays the served name the backend already uses."
+  }
+  assert {
+    condition     = output.fast_executor_tools_head_model == "ditto/qwen35-tools-head-t08" && output.fast_executor_cpm_model == "ditto/qwen35-cpm-span-r24"
+    error_message = "The embeddings and CPM model ids are published."
+  }
+  assert {
+    condition = (
+      local.executor_config.models.executor.revision == "v3" &&
+      local.executor_config.models.tools_head.revision == "t08-merged" &&
+      local.executor_config.models.cpm.revision == "r24" &&
+      local.executor_config.models.cpm_base.revision == "2fc06364715b967f1860aea9cf38778875588b17"
+    )
+    error_message = "The boot pulls executor v3, tools head t08-merged and CPM r24 on the pinned base."
   }
 }
 
@@ -138,17 +169,33 @@ run "user_data_serves_the_contract" {
   }
   assert {
     condition = alltrue([for flag in [
-      "--served-model-name \"$1\"", "--max-model-len \"$2\"", "--enable-auto-tool-choice",
-      "--tool-call-parser qwen3_coder", "--api-key \"$(cat /run/secrets/executor-api-key)\"",
-      "'ditto/qwen35-2b-codemode-executor-v1' '16384'",
+      "--served-model-name 'ditto/qwen35-2b-codemode-executor-v1'", "--max-model-len '16384'",
+      "--enable-auto-tool-choice --tool-call-parser qwen3_coder",
+      "--default-chat-template-kwargs '{\"enable_thinking\": false}'",
+      "--kv-cache-memory-bytes '4294967296'", "--kv-cache-memory-bytes '536870912'",
+      "--served-model-name 'ditto/qwen35-tools-head-t08'", "--runner pooling --convert embed",
+      "--pooler-config '{\"pooling_type\": \"LAST\", \"use_activation\": true}'",
+      "--model-name 'ditto/qwen35-cpm-span-r24'", "--gpu-memory-gib '4'",
+      "export VLLM_API_KEY=\"$(cat /run/secrets/executor-api-key)\"",
     ] : strcontains(local.user_data, flag)])
-    error_message = "vLLM gets the served name, context length, tool parser and a file-sourced API key."
+    error_message = "The three servers get their contract flags, the memory split, and a file-sourced key."
+  }
+  assert {
+    condition     = !strcontains(local.user_data, "--api-key ") && !strcontains(local.user_data, "--api-key=")
+    error_message = "The key is never a vLLM argument (argv is visible in /proc)."
+  }
+  assert {
+    condition = (
+      strcontains(local.user_data, sha256(file("${path.module}/files/prepare.py"))) &&
+      strcontains(local.user_data, sha256(file("${path.module}/files/cpm_server.py")))
+    )
+    error_message = "The boot checks both code files against the reviewed source's SHA-256."
   }
   assert {
     condition     = strcontains(local.user_data, "'${var.vllm_image}'") && strcontains(local.user_data, "'${var.caddy_image}'")
-    error_message = "Both containers run the digest-pinned images."
+    error_message = "Every container runs a digest-pinned image."
   }
-  # vLLM publishes no port; Caddy publishes only 443.
+  # Model servers publish no port; Caddy publishes only 443.
   assert {
     condition     = length(regexall("-p [0-9]", local.user_data)) == 1 && strcontains(local.user_data, "-p 443:443/tcp")
     error_message = "Only Caddy's 443 is published on the host."
@@ -188,10 +235,19 @@ run "rejects_an_unpinned_image" {
   expect_failures = [var.vllm_image]
 }
 
-run "rejects_an_ipv6_or_empty_ingress_list" {
+# The digest validation accepts the pinned defaults and a registry with a port.
+run "accepts_pinned_images" {
   command = plan
   variables {
-    ingress_cidrs = []
+    vllm_image  = "registry.example.com:5000/vllm/vllm-openai@sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34"
+    caddy_image = "docker.io/library/caddy@sha256:0c994536bddb66445885237f1a5dcc1916bccea922661c76b4e9fc24061f9b52"
   }
-  expect_failures = [var.ingress_cidrs]
+}
+
+run "rejects_a_memory_split_that_cannot_fit" {
+  command = plan
+  variables {
+    cpm_gpu_memory_gib = 12
+  }
+  expect_failures = [var.cpm_gpu_memory_gib]
 }

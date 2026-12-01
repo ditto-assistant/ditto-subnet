@@ -2,15 +2,19 @@
 
 The stack, aws-bootstrap, gcp-platform's DNS record and the boot script name
 the same secrets, role and tags in several places. These checks fail when one
-drifts, when a grant widens, or when the boot path starts handling a secret
-value somewhere other than prepare.py.
+drifts, when a grant widens, when a CI role gains any ingress grant, or when
+the boot path starts handling a secret value somewhere other than prepare.py.
+prepare.py's crash-safe model promotion is exercised here too.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -24,6 +28,7 @@ USER_DATA = (ROOT / "user-data.sh.tftpl").read_text()
 LOCK = (ROOT / "files" / "model-pull-requirements.txt").read_text()
 BOOTSTRAP = (TF / "stacks" / "aws-bootstrap" / "main.tf").read_text()
 IDENTITY = (TF / "stacks" / "aws-bootstrap" / "fast-executor-identity.tf").read_text()
+NETWORK = (TF / "stacks" / "aws-bootstrap" / "fast-executor-network.tf").read_text()
 DNS = (TF / "stacks" / "gcp-platform" / "fast-executor-dns.tf").read_text()
 WORKFLOW = (REPO / ".github" / "workflows" / "infra-plan-apply.yml").read_text()
 INFRA_CI = (REPO / ".github" / "workflows" / "infra-ci.yml").read_text()
@@ -83,6 +88,7 @@ def test_every_switch_defaults_off() -> None:
     assert _default(VARS, "enable_fast_executor_secrets") == "false"
     assert _default(VARS, "enable_fast_executor") == "false"
     assert _default(IDENTITY, "enable_fast_executor_identity") == "false"
+    assert _default(NETWORK, "enable_fast_executor_network") == "false"
     assert _default(DNS, "fast_executor_hostname") == ""
     assert _default(DNS, "fast_executor_ipv4") == ""
     assert "local.executor_count" in MAIN and "count = local.executor_count" in MAIN
@@ -117,12 +123,15 @@ def test_secret_names_match_the_bootstrap_grants() -> None:
     assert _default(VARS, "instance_profile_name") == "ditto-fast-executor"
 
 
-def test_instance_role_reads_only_the_two_secrets() -> None:
+def test_instance_role_reads_only_its_secrets_and_boot_code() -> None:
     statements = _statements(_policy(IDENTITY, "fast_executor_secrets"))
-    assert list(statements) == ["ReadTheTwoExecutorSecrets"]
+    assert list(statements) == ["ReadTheTwoExecutorSecrets", "ReadExecutorBootCode"]
     body = statements["ReadTheTwoExecutorSecrets"]
     assert 'actions   = ["secretsmanager:GetSecretValue"]' in body
     assert "resources = local.fast_executor_secret_arns" in body
+    code = statements["ReadExecutorBootCode"]
+    assert 'actions   = ["s3:GetObject"]' in code
+    assert '"arn:aws:s3:::${local.fast_executor_files_bucket}/code/*"' in code
     assert 'resource "aws_iam_role_policy_attachment" "fast_executor_ssm"' in IDENTITY
     assert IDENTITY.count("policy_arn") == 1
     assert '"arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"' in IDENTITY
@@ -208,6 +217,66 @@ def test_the_root_is_selectable_and_tested_in_ci() -> None:
     assert "matrix.root == 'infra/terraform/stacks/aws-fast-executor'" in INFRA_CI
 
 
+def test_no_ci_role_can_authorize_ingress() -> None:
+    # The one inbound rule is the administrator-applied bootstrap's own
+    # resource; the CI roles have no ingress grant of any kind.
+    assert "AuthorizeSecurityGroupIngress" not in BOOTSTRAP
+    assert "AuthorizeSecurityGroupIngress" not in MAIN
+    assert 'resource "aws_vpc_security_group_ingress_rule"' not in MAIN
+    assert 'resource "aws_security_group"' not in MAIN
+    apply = _statements(_policy(BOOTSTRAP, "apply"))
+    launch = apply["LaunchIntoFastExecutorNetwork"]
+    assert 'actions = ["ec2:RunInstances"]' in launch
+    assert "aws_subnet.fast_executor[0].arn" in launch
+    assert "aws_security_group.fast_executor[0].arn" in launch
+    assert '"aws:RequestTag/stack"' in launch
+    assert "values   = [local.fast_executor_stack_tag]" in launch
+
+
+def test_bootstrap_network_opens_only_tcp_443() -> None:
+    rules = re.findall(
+        r'resource "aws_vpc_security_group_ingress_rule" "(\w+)" \{(.*?)\n\}',
+        NETWORK,
+        re.S,
+    )
+    assert [name for name, _ in rules] == ["fast_executor_https"]
+    body = rules[0][1]
+    assert 'ip_protocol       = "tcp"' in body
+    assert "from_port         = 443" in body and "to_port           = 443" in body
+    assert "cidr_ipv4         = each.key" in body
+    assert "toset(var.fast_executor_ingress_cidrs)" in body
+    # Sources are IPv4 CIDRs only, and the switch defaults off.
+    assert '!strcontains(cidr, ":")' in NETWORK
+    assert _default(NETWORK, "enable_fast_executor_network") == "false"
+    egress = re.search(
+        r'resource "aws_vpc_security_group_egress_rule" "fast_executor" \{(.*?)\n\}',
+        NETWORK,
+        re.S,
+    )
+    assert egress and 'toset(["80", "443"])' in egress.group(1)
+    # The root finds exactly these, by name and the bootstrap's own tag.
+    assert '"ditto-fast-executor-subnet"' in NETWORK
+    assert '"ditto-fast-executor-https"' in NETWORK
+    assert MAIN.count('values = ["aws-bootstrap"]') == 2
+    assert 'values = ["ditto-fast-executor-subnet"]' in MAIN
+    assert 'values = ["ditto-fast-executor-https"]' in MAIN
+
+
+def test_code_bucket_names_match_and_ci_holds_no_wider_s3() -> None:
+    bucket = '"ditto-fast-executor-files-${var.aws_account_id}"'
+    assert MAIN.count(bucket) == 2  # the bucket and the user-data input
+    assert (
+        'fast_executor_files_bucket = "ditto-fast-executor-files-${local.account_id}"'
+        in BOOTSTRAP
+    )
+    apply = _statements(_policy(BOOTSTRAP, "apply"))
+    manage = apply["ManageFastExecutorFilesBucket"]
+    assert '"arn:aws:s3:::${local.fast_executor_files_bucket}"' in manage
+    assert '"arn:aws:s3:::${local.fast_executor_files_bucket}/*"' in manage
+    for name in ("block_public_acls", "block_public_policy", "restrict_public_buckets"):
+        assert f"{name}" in MAIN
+
+
 # --- boot path ----------------------------------------------------------------
 
 
@@ -220,26 +289,82 @@ def test_lock_pins_every_wheel_by_hash() -> None:
         ), line
     assert f"hippius-hub==0.7.2 --hash=sha256:{HIPPIUS_HUB_WHEEL_SHA256}" in lines
     assert any(line.startswith("boto3==") for line in lines)
+    assert any(line.startswith("huggingface-hub==") for line in lines)
     assert "--require-hashes --no-deps --only-binary=:all:" in USER_DATA
 
 
-def test_only_caddy_publishes_a_port_and_vllm_is_internal_only() -> None:
+def _heredoc(name: str) -> str:
+    start = USER_DATA.index(f"<<'{name}'")
+    return USER_DATA[start : USER_DATA.index(f"\n{name}\n", start)]
+
+
+def test_only_caddy_publishes_a_port_and_model_servers_are_internal_only() -> None:
     assert re.findall(r"^\s*-p \S+", USER_DATA, re.M) == ["  -p 443:443/tcp"]
-    vllm = USER_DATA[
-        USER_DATA.index("<<'DITTO_VLLM_EOF'") : USER_DATA.index("\nDITTO_VLLM_EOF\n")
-    ]
-    assert "--network ditto-fast-executor-internal --network-alias vllm" in vllm
-    assert vllm.count("--network ") == 1
-    for flag in (
-        "--enable-auto-tool-choice",
-        "--tool-call-parser qwen3_coder",
-        '--served-model-name "$1"',
-        '--max-model-len "$2"',
-        '--api-key "$(cat /run/secrets/executor-api-key)"',
-    ):
-        assert flag in vllm, flag
+    for name, alias in (("DITTO_VLLM_EOF", '"$alias"'), ("DITTO_CPM_EOF", "cpm")):
+        body = _heredoc(name)
+        assert f"--network ditto-fast-executor-internal --network-alias {alias}" in body
+        assert body.count("--network ") == 1
+        assert "--health-cmd" in body
+    assert "ditto-fast-executor-vllm vllm executor" in _heredoc("DITTO_EXECUTOR_EOF")
+    assert "ditto-fast-executor-embed embed tools_head" in _heredoc("DITTO_EMBED_EOF")
+    assert set(prepare.UPSTREAMS.values()) == {"vllm:8000", "embed:8000", "cpm:8000"}
     assert prepare.INTERNAL_NETWORK == "ditto-fast-executor-internal"
-    assert prepare.VLLM_UPSTREAM == "vllm:8000"
+
+
+def test_vllm_reads_the_key_into_its_environment_never_argv() -> None:
+    vllm = _heredoc("DITTO_VLLM_EOF")
+    assert 'export VLLM_API_KEY="$(cat /run/secrets/executor-api-key)"' in vllm
+    # Only the CPM server's --api-key-file (a path) appears; never the key.
+    assert re.findall(r"--api-key\S*", USER_DATA) == ["--api-key-file"]
+    # Not in Docker metadata either: no -e/--env carries it.
+    assert "-e VLLM_API_KEY" not in USER_DATA and "--env" not in USER_DATA
+    cpm = _heredoc("DITTO_CPM_EOF")
+    assert "--api-key-file /run/secrets/executor-api-key" in cpm
+    assert "--read-only" in cpm
+
+
+def test_servers_get_the_serving_contract_and_an_explicit_memory_split() -> None:
+    executor = _heredoc("DITTO_EXECUTOR_EOF")
+    for flag in (
+        "--served-model-name '${served_model_name}'",
+        "--max-model-len '${max_model_len}'",
+        "--enable-auto-tool-choice --tool-call-parser qwen3_coder",
+        """--default-chat-template-kwargs '{"enable_thinking": false}'""",
+        "--kv-cache-memory-bytes '${executor_kv_cache_bytes}'",
+        "--gpu-memory-utilization 0.5",
+    ):
+        assert flag in executor, flag
+    embed = _heredoc("DITTO_EMBED_EOF")
+    for flag in (
+        "--runner pooling --convert embed",
+        """--pooler-config '{"pooling_type": "LAST", "use_activation": true}'""",
+        "--max-model-len 512",
+        "--kv-cache-memory-bytes '${embed_kv_cache_bytes}'",
+        "--gpu-memory-utilization 0.2",
+    ):
+        assert flag in embed, flag
+    assert "--disable-uvicorn-access-log --language-model-only" in _heredoc(
+        "DITTO_VLLM_EOF"
+    )
+    assert "--enable-log-requests" not in USER_DATA
+    cpm = _heredoc("DITTO_CPM_EOF")
+    assert "--dtype bfloat16 --gpu-memory-gib '${cpm_gpu_memory_gib}'" in cpm
+
+
+def test_boot_code_is_fetched_and_checked_against_pinned_hashes() -> None:
+    fetch = _heredoc("DITTO_FETCH_EOF")
+    assert '"prepare.py": "${prepare_py_sha256}"' in fetch
+    assert '"cpm_server.py": "${cpm_server_py_sha256}"' in fetch
+    assert "hashlib.sha256(body).hexdigest() != digest" in fetch
+    assert (
+        'prepare_py_sha256                = sha256(local.boot_code["prepare.py"])'
+        in MAIN
+    )
+    assert (
+        'cpm_server_py_sha256             = sha256(local.boot_code["cpm_server.py"])'
+        in MAIN
+    )
+    assert "content      = each.value" in MAIN
 
 
 def test_boot_script_never_sees_a_secret_value() -> None:
@@ -254,22 +379,32 @@ def test_boot_script_never_sees_a_secret_value() -> None:
 KEY = "k" * 40
 
 
-def test_caddyfile_requires_the_bearer_on_every_route() -> None:
+def test_caddyfile_requires_the_bearer_and_forwards_exact_routes() -> None:
     rendered = prepare.caddyfile("executor.example.com", KEY)
-    assert (
-        rendered.index("@unauthorized")
-        < rendered.index("@api")
-        < rendered.index("respond 404")
-    )
+    assert rendered.index("@unauthorized") < rendered.index("@route0")
+    assert rendered.rindex("respond 404") > rendered.rindex("@health_cpm")
     assert f'not header Authorization "Bearer {KEY}"' in rendered
-    assert "path /v1/chat/completions /v1/models" in rendered
+    for index, (method, path, name) in enumerate(prepare.ROUTES):
+        block = rendered[rendered.index(f"@route{index} {{") :]
+        block = block[: block.index("\n\t}\n\n", block.index("handle @route"))]
+        assert f"method {method}\n" in block and f"path {path}\n" in block
+        assert f"reverse_proxy {prepare.UPSTREAMS[name]} {{" in block
+        assert "health_uri /health" in block
+    assert [(m, p) for m, p, _ in prepare.ROUTES] == [
+        ("POST", "/v1/chat/completions"),
+        ("GET", "/v1/models"),
+        ("POST", "/v1/embeddings"),
+        ("POST", "/v1/cpm/pack"),
+    ]
+    for name in ("executor", "embeddings", "cpm"):
+        assert f"path /health/{name}\n" in rendered
+    assert rendered.count("rewrite * /health") == 3
+    assert rendered.count("reverse_proxy") == len(prepare.ROUTES) + 3
     assert (
         "disable_http_challenge" in rendered
         and "auto_https disable_redirects" in rendered
     )
     assert "admin off" in rendered
-    assert "reverse_proxy vllm:8000" in rendered
-    assert rendered.count("reverse_proxy") == 1
 
 
 @pytest.mark.parametrize(
@@ -333,8 +468,234 @@ def test_checkpoint_must_be_qwen35_with_weights(tmp_path: Path) -> None:
         prepare.check_checkpoint(tmp_path)
 
 
+BASE_REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
+
+
+def _span_adapter(path: Path, **overrides) -> None:
+    adapter = {"peft_type": "LORA", "use_dora": False, "revision": BASE_REVISION}
+    meta = {"head": "slots", "count": True, "k": 12, "max_span": 96}
+    adapter.update(overrides.pop("adapter", {}))
+    meta.update(overrides.pop("meta", {}))
+    (path / "adapter_config.json").write_text(json.dumps(adapter))
+    (path / "head_meta.json").write_text(json.dumps(meta))
+    (path / "adapter_model.safetensors").write_bytes(b"")
+    (path / "span_head.safetensors").write_bytes(b"")
+
+
+def test_span_adapter_must_match_the_pinned_base_and_head(tmp_path: Path) -> None:
+    _span_adapter(tmp_path)
+    prepare.check_span_adapter(tmp_path, BASE_REVISION)
+    with pytest.raises(prepare.PrepareError, match="another base"):
+        prepare.check_span_adapter(tmp_path, "0" * 40)
+    _span_adapter(tmp_path, meta={"count": False})
+    with pytest.raises(prepare.PrepareError, match="count head"):
+        prepare.check_span_adapter(tmp_path, BASE_REVISION)
+    _span_adapter(tmp_path, adapter={"use_dora": True})
+    with pytest.raises(prepare.PrepareError, match="plain LoRA"):
+        prepare.check_span_adapter(tmp_path, BASE_REVISION)
+    _span_adapter(tmp_path)
+    (tmp_path / "span_head.safetensors").unlink()
+    with pytest.raises(prepare.PrepareError, match="span_head"):
+        prepare.check_span_adapter(tmp_path, BASE_REVISION)
+
+
+def test_pinned_hashes_are_enforced(tmp_path: Path) -> None:
+    (tmp_path / "a.json").write_text("{}")
+    good = hashlib.sha256(b"{}").hexdigest()
+    prepare.check_hashes(tmp_path, {"a.json": good})
+    with pytest.raises(prepare.PrepareError, match="pinned sha256"):
+        prepare.check_hashes(tmp_path, {"a.json": "0" * 64})
+    with pytest.raises(prepare.PrepareError, match="missing b.json"):
+        prepare.check_hashes(tmp_path, {"a.json": good, "b.json": good})
+    with pytest.raises(prepare.PrepareError, match="no file hashes"):
+        prepare.check_hashes(tmp_path, {})
+
+
+def test_terraform_pins_every_base_file_and_the_adapter_base() -> None:
+    pinned = re.search(r"cpm_base_sha256 = \{(.*?)\n  \}", MAIN, re.S)
+    assert pinned
+    names = set(re.findall(r'"([\w.-]+)"\s+= "[0-9a-f]{64}"', pinned.group(1)))
+    assert "model.safetensors-00001-of-00001.safetensors" in names
+    assert {"config.json", "tokenizer.json", "tokenizer_config.json"} <= names
+    assert len(names) == 10
+    assert f'cpm_base_revision   = "{BASE_REVISION}"' in MAIN
+    assert 'kind = "qwen35_pinned"' in MAIN and 'base = "cpm_base"' in MAIN
+
+
+# --- crash-safe model promotion ----------------------------------------------------
+
+
+@pytest.fixture
+def models_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(prepare, "MODELS_DIR", tmp_path / "models")
+    return tmp_path / "models"
+
+
+def _writer(content: str):
+    calls = []
+
+    def fetch(staging: Path) -> None:
+        calls.append(staging)
+        (staging / "weights.safetensors").write_text(content)
+
+    fetch.calls = calls
+    return fetch
+
+
+def _current(models: Path, key: str = "m") -> str:
+    return (models / key / "current" / "weights.safetensors").read_text()
+
+
+def _accept(_: Path) -> None:
+    """A check that passes."""
+
+
+def _never(_: Path) -> None:
+    raise AssertionError("a complete revision must not be downloaded again")
+
+
+def test_install_promotes_and_prunes_the_old_revision(models_dir: Path) -> None:
+    assert prepare.install("m", "rev:a", _writer("A"), _accept)
+    assert _current(models_dir) == "A"
+    old = os.readlink(models_dir / "m" / "current")
+
+    def fetch(staging: Path) -> None:
+        # While the new revision downloads, the old one is untouched and live.
+        assert _current(models_dir) == "A"
+        assert (models_dir / "m" / old).is_dir()
+        (staging / "weights.safetensors").write_text("B")
+
+    assert prepare.install("m", "rev:b", fetch, _accept)
+    assert _current(models_dir) == "B"
+    assert sorted(p.name for p in (models_dir / "m").iterdir()) == sorted(
+        ["current", os.readlink(models_dir / "m" / "current")]
+    )
+    assert not prepare.install("m", "rev:b", _never, _accept)
+
+
+def test_a_failed_check_leaves_the_current_model_in_place(models_dir: Path) -> None:
+    prepare.install("m", "rev:a", _writer("A"), _accept)
+
+    def refuse(_: Path) -> None:
+        raise prepare.PrepareError("not a checkpoint")
+
+    with pytest.raises(prepare.PrepareError):
+        prepare.install("m", "rev:b", _writer("B"), refuse)
+    assert _current(models_dir) == "A"
+    assert not [p for p in (models_dir / "m").iterdir() if p.name.startswith(".")]
+
+
+def test_a_crash_between_commit_and_promotion_recovers_without_a_download(
+    models_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare.install("m", "rev:a", _writer("A"), _accept)
+    real_point = prepare._point
+
+    def crash(*_: object) -> None:
+        raise SystemExit("host lost power")
+
+    monkeypatch.setattr(prepare, "_point", crash)
+    with pytest.raises(SystemExit):
+        prepare.install("m", "rev:b", _writer("B"), _accept)
+    # The old model is still current and intact; the new one is committed.
+    assert _current(models_dir) == "A"
+    monkeypatch.setattr(prepare, "_point", real_point)
+    # Next boot: promoted from disk, no download, old revision pruned.
+    assert not prepare.install("m", "rev:b", _never, _accept)
+    assert _current(models_dir) == "B"
+    assert len(list((models_dir / "m").iterdir())) == 2
+
+
+def test_a_crash_mid_download_keeps_the_old_model(
+    models_dir: Path,
+) -> None:
+    prepare.install("m", "rev:a", _writer("A"), _accept)
+
+    def dies(staging: Path) -> None:
+        (staging / "weights.safetensors").write_text("partial")
+        raise KeyboardInterrupt  # killed mid-pull
+
+    with pytest.raises(KeyboardInterrupt):
+        prepare.install("m", "rev:b", dies, _accept)
+    assert _current(models_dir) == "A"
+    # A later boot downloads rev:b afresh and promotes it.
+    fetch = _writer("B")
+    assert prepare.install("m", "rev:b", fetch, _accept)
+    assert _current(models_dir) == "B" and len(fetch.calls) == 1
+
+
+def test_present_models_need_no_hippius_secret(models_dir: Path) -> None:
+    config = {
+        "models": {
+            "executor": {
+                "source": "hippius",
+                "kind": "qwen35",
+                "repository": "ditto/x",
+                "revision": "v3",
+            }
+        }
+    }
+    ident = "hippius:ditto/x:v3"
+    prepare.install("executor", ident, _writer("E"), _accept)
+
+    def no_secret() -> str:
+        raise AssertionError("the hippius secret must not be read")
+
+    prepare.install_models(config, no_secret)
+    assert _current(models_dir, "executor") == "E"
+
+
+def test_model_keys_must_be_directory_safe() -> None:
+    spec = {"source": "hippius", "repository": "a/b", "revision": "c"}
+    bad = {"models": {"../x": spec}}
+    with pytest.raises(prepare.PrepareError, match="safe directory"):
+        prepare.model_plan(bad)
+
+
+# --- docker networks ---------------------------------------------------------
+
+
+def test_network_create_failure_is_a_fixed_prepare_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert kwargs.get("check") is False
+        return subprocess.CompletedProcess(command, 1, b"", b"daemon says secret-ish")
+
+    monkeypatch.setattr(prepare.subprocess, "run", run)
+    with pytest.raises(prepare.PrepareError) as error:
+        prepare.ensure_networks()
+    assert str(error.value) == (
+        "cannot create docker network ditto-fast-executor-internal"
+    )
+    assert calls[1] == [
+        "docker",
+        "network",
+        "create",
+        "--internal",
+        "ditto-fast-executor-internal",
+    ]
+
+
 def test_private_files_are_owner_read_only(tmp_path: Path) -> None:
     target = tmp_path / "api-key"
     prepare.write_private(target, KEY)
     assert target.read_text() == KEY
     assert target.stat().st_mode & 0o777 == 0o400
+
+
+# --- DNS ----------------------------------------------------------------------------
+
+
+def test_dns_record_accepts_only_dotted_quad_ipv4() -> None:
+    pattern = re.search(r'can\(regex\("(.*?)", var\.fast_executor_ipv4\)\)', DNS)
+    assert pattern, "fast_executor_ipv4 is validated with an IPv4 regex"
+    ipv4 = re.compile(pattern.group(1).replace("\\\\", "\\"))
+    for ok in ("203.0.113.7", "0.0.0.0", "255.255.255.255", "10.118.3.4"):
+        assert ipv4.fullmatch(ok), ok
+    for bad in ("2a00:1450:4001:81b::200e", "::1", "256.1.1.1", "1.2.3", "01.2.3.4"):
+        assert not ipv4.fullmatch(bad), bad
+    assert "can(cidrhost(" not in DNS

@@ -1,10 +1,12 @@
 #!/bin/bash
 # First boot only (rendered by Terraform; cloud-init runs user data once per
-# instance). Installs everything the fast executor needs and enables three
+# instance). Installs everything the fast executor needs and enables five
 # units that run on every boot:
-#   ditto-fast-executor-prepare  secrets -> /run, model pull (once), networks
-#   ditto-fast-executor-vllm     vLLM OpenAI server, internal network only
-#   ditto-fast-executor-caddy    TLS + bearer on :443 -> vLLM
+#   ditto-fast-executor-prepare   secrets -> /run, model pulls (once), networks
+#   ditto-fast-executor-executor  vLLM chat completions (Code Mode executor)
+#   ditto-fast-executor-embed     vLLM /v1/embeddings (tools head)
+#   ditto-fast-executor-cpm       shadow CPM span packer (files/cpm_server.py)
+#   ditto-fast-executor-caddy     TLS + bearer on :443 -> the three servers
 # No secret is known to this script; prepare.py reads both at runtime through
 # the instance role. SSM (the AMI's agent) is the only operator access.
 # Progress: /var/log/ditto-fast-executor-bootstrap.log, journalctl -u 'ditto-fast-executor-*'.
@@ -111,33 +113,108 @@ install -d -m 0700 "$state_dir" "$state_dir/caddy"
 printf '%s' '${config_json_b64}' | base64 -d >"$workdir/config.json"
 install -m 0644 "$workdir/config.json" "$config_dir/config.json"
 
-cat >"$lib_dir/prepare.py" <<'DITTO_PREPARE_EOF'
-${prepare_py}
-DITTO_PREPARE_EOF
-chmod 0644 "$lib_dir/prepare.py"
+# prepare.py and cpm_server.py come from this root's code bucket (together
+# they exceed EC2's 16 KiB user-data limit). Each must match the SHA-256
+# Terraform took from the reviewed source, or the boot stops.
+"$venv/bin/python" -I - '${code_bucket}' "$lib_dir" <<'DITTO_FETCH_EOF'
+import hashlib, sys, time
+import boto3
+bucket, lib = sys.argv[1], sys.argv[2]
+want = {"prepare.py": "${prepare_py_sha256}", "cpm_server.py": "${cpm_server_py_sha256}"}
+s3 = boto3.client("s3", region_name="${region}")
+for name, digest in want.items():
+    for attempt in range(10):
+        try:
+            body = s3.get_object(Bucket=bucket, Key=f"code/{name}")["Body"].read()
+            break
+        except Exception as error:
+            print(f"fetch {name}: {type(error).__name__}; retrying", flush=True)
+            time.sleep(15)
+    else:
+        sys.exit(f"cannot fetch {name} from the code bucket")
+    if hashlib.sha256(body).hexdigest() != digest:
+        sys.exit(f"{name} does not match its pinned sha256")
+    with open(f"{lib}/{name}", "wb") as handle:
+        handle.write(body)
+DITTO_FETCH_EOF
+chmod 0644 "$lib_dir/prepare.py" "$lib_dir/cpm_server.py"
 
-# vLLM: no published port. It joins only the internal (no egress) network,
-# where Caddy reaches it as vllm:8000. The key is read inside the container
-# from a read-only bind mount, so it is in no Docker metadata (inspect, env).
+# Model servers publish no port. Each joins only the internal (no egress)
+# network, where Caddy reaches it by alias on :8000. The key is read inside
+# the container from a read-only bind mount (into VLLM_API_KEY for vLLM), so
+# it is in no Docker metadata (inspect, env) and on no command line. The GPU
+# is split explicitly: each vLLM gets a fixed KV cache and the CPM server a
+# hard PyTorch cap (README, GPU memory). With a fixed KV cache vLLM still
+# refuses to start unless --gpu-memory-utilization of the device is free; 0.5
+# and 0.2 of an L4 are free whichever server starts last.
 cat >"$lib_dir/run-vllm.sh" <<'DITTO_VLLM_EOF'
 #!/bin/bash
+# run-vllm.sh <container> <network alias> <model key> <vllm serve flags...>
 set -euo pipefail
 test -f /run/ditto-fast-executor/ready
-exec /usr/bin/docker run --rm --name ditto-fast-executor-vllm \
-  --network ditto-fast-executor-internal --network-alias vllm \
+name="$1" alias="$2" model="$3"
+shift 3
+exec /usr/bin/docker run --rm --name "$name" \
+  --network ditto-fast-executor-internal --network-alias "$alias" \
   --runtime=nvidia --gpus all --shm-size 2g \
   --security-opt no-new-privileges \
+  --health-cmd 'python3 -c "import urllib.request as u; u.urlopen(\"http://127.0.0.1:8000/health\", timeout=5)"' \
+  --health-interval 30s --health-timeout 10s --health-retries 3 --health-start-period 20m \
   -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 -e DO_NOT_TRACK=1 \
-  -v /var/lib/ditto-fast-executor/model:/model:ro \
+  -v "/var/lib/ditto-fast-executor/models/$model/current:/model:ro" \
   -v /run/ditto-fast-executor/api-key:/run/secrets/executor-api-key:ro \
   --entrypoint /bin/bash \
   '${vllm_image}' \
-  -c 'exec vllm serve /model --host 0.0.0.0 --port 8000 \
-    --served-model-name "$1" --max-model-len "$2" \
-    --enable-auto-tool-choice --tool-call-parser qwen3_coder \
-    --api-key "$(cat /run/secrets/executor-api-key)"' \
-  vllm '${served_model_name}' '${max_model_len}'
+  -c 'export VLLM_API_KEY="$(cat /run/secrets/executor-api-key)"
+    exec vllm serve /model --host 0.0.0.0 --port 8000 \
+      --disable-uvicorn-access-log --language-model-only "$@"' \
+  vllm "$@"
 DITTO_VLLM_EOF
+
+# The Code Mode executor: chat completions with tools, thinking off.
+cat >"$lib_dir/run-executor.sh" <<'DITTO_EXECUTOR_EOF'
+#!/bin/bash
+exec /usr/local/lib/ditto-fast-executor/run-vllm.sh ditto-fast-executor-vllm vllm executor \
+  --served-model-name '${served_model_name}' --max-model-len '${max_model_len}' \
+  --enable-auto-tool-choice --tool-call-parser qwen3_coder \
+  --default-chat-template-kwargs '{"enable_thinking": false}' \
+  --kv-cache-memory-bytes '${executor_kv_cache_bytes}' --gpu-memory-utilization 0.5
+DITTO_EXECUTOR_EOF
+
+# The tools head: /v1/embeddings, the L2-normalised last-token hidden state.
+cat >"$lib_dir/run-embed.sh" <<'DITTO_EMBED_EOF'
+#!/bin/bash
+exec /usr/local/lib/ditto-fast-executor/run-vllm.sh ditto-fast-executor-embed embed tools_head \
+  --served-model-name '${tools_head_served_name}' \
+  --runner pooling --convert embed \
+  --pooler-config '{"pooling_type": "LAST", "use_activation": true}' \
+  --max-model-len 512 --kv-cache-memory-bytes '${embed_kv_cache_bytes}' \
+  --gpu-memory-utilization 0.2
+DITTO_EMBED_EOF
+
+# The shadow CPM span packer (files/cpm_server.py) in the same pinned image.
+cat >"$lib_dir/run-cpm.sh" <<'DITTO_CPM_EOF'
+#!/bin/bash
+set -euo pipefail
+test -f /run/ditto-fast-executor/ready
+models=/var/lib/ditto-fast-executor/models
+exec /usr/bin/docker run --rm --name ditto-fast-executor-cpm \
+  --network ditto-fast-executor-internal --network-alias cpm \
+  --runtime=nvidia --gpus all \
+  --read-only --tmpfs /tmp -e HOME=/tmp -e HF_HUB_OFFLINE=1 \
+  --security-opt no-new-privileges \
+  --health-cmd 'python3 -c "import urllib.request as u; u.urlopen(\"http://127.0.0.1:8000/health\", timeout=5)"' \
+  --health-interval 30s --health-timeout 10s --health-retries 3 --health-start-period 10m \
+  -v "$models/cpm_base/current:/models/cpm-base:ro" \
+  -v "$models/cpm/current:/models/cpm-adapter:ro" \
+  -v /usr/local/lib/ditto-fast-executor/cpm_server.py:/opt/ditto/cpm_server.py:ro \
+  -v /run/ditto-fast-executor/api-key:/run/secrets/executor-api-key:ro \
+  --entrypoint python3 \
+  '${vllm_image}' \
+  -I /opt/ditto/cpm_server.py --base /models/cpm-base --adapter /models/cpm-adapter \
+  --api-key-file /run/secrets/executor-api-key --model-name '${cpm_served_name}' \
+  --dtype bfloat16 --gpu-memory-gib '${cpm_gpu_memory_gib}'
+DITTO_CPM_EOF
 
 # Caddy: the only published port (443). Certificates persist on the root
 # volume so a restart does not re-issue.
@@ -156,13 +233,13 @@ exec /usr/bin/docker run --rm --name ditto-fast-executor-caddy \
   '${caddy_image}' \
   caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
 DITTO_CADDY_EOF
-chmod 0755 "$lib_dir/run-vllm.sh" "$lib_dir/run-caddy.sh"
+chmod 0755 "$lib_dir"/run-*.sh
 
-# prepare retries until both secret values are set and the pull succeeds; the
-# two servers retry until prepare has marked /run/ditto-fast-executor/ready.
+# prepare retries until both secret values are set and every pull succeeds;
+# the servers retry until prepare has marked /run/ditto-fast-executor/ready.
 cat >/etc/systemd/system/ditto-fast-executor-prepare.service <<EOF
 [Unit]
-Description=Fast executor secrets, model pull and networks
+Description=Fast executor secrets, model pulls and networks
 Wants=network-online.target
 After=network-online.target docker.service
 Requires=docker.service
@@ -180,19 +257,21 @@ TimeoutStartSec=2h
 [Install]
 WantedBy=multi-user.target
 EOF
-for unit in vllm caddy; do
-  cat >"/etc/systemd/system/ditto-fast-executor-$unit.service" <<EOF
+units=(ditto-fast-executor-prepare.service)
+for unit in executor:vllm embed:embed cpm:cpm caddy:caddy; do
+  script="$${unit%%:*}" container="ditto-fast-executor-$${unit##*:}"
+  cat >"/etc/systemd/system/ditto-fast-executor-$script.service" <<EOF
 [Unit]
-Description=Fast executor $unit container
+Description=Fast executor $script container
 Wants=ditto-fast-executor-prepare.service
 After=ditto-fast-executor-prepare.service docker.service
 Requires=docker.service
 StartLimitIntervalSec=0
 
 [Service]
-ExecStartPre=-/usr/bin/docker rm -f ditto-fast-executor-$unit
-ExecStart=$lib_dir/run-$unit.sh
-ExecStop=/usr/bin/docker stop -t 30 ditto-fast-executor-$unit
+ExecStartPre=-/usr/bin/docker rm -f $container
+ExecStart=$lib_dir/run-$script.sh
+ExecStop=/usr/bin/docker stop -t 30 $container
 Restart=always
 RestartSec=30
 TimeoutStartSec=1h
@@ -200,9 +279,10 @@ TimeoutStartSec=1h
 [Install]
 WantedBy=multi-user.target
 EOF
+  units+=("ditto-fast-executor-$script.service")
 done
 systemctl daemon-reload
-systemctl enable ditto-fast-executor-prepare.service ditto-fast-executor-vllm.service ditto-fast-executor-caddy.service
+systemctl enable "$${units[@]}"
 
 # --- 6. GPU check, then start ------------------------------------------------
 # A fresh AMI can need a reboot before the DKMS module loads (pending kernel or
@@ -219,5 +299,5 @@ if [ "$gpu" != '${expected_gpu}' ]; then
   echo "ditto-fast-executor-bootstrap: expected one ${expected_gpu}, nvidia-smi reports: $gpu" >&2
   exit 1
 fi
-systemctl start --no-block ditto-fast-executor-prepare.service ditto-fast-executor-vllm.service ditto-fast-executor-caddy.service
+systemctl start --no-block "$${units[@]}"
 echo "ditto-fast-executor-bootstrap: installed; units starting at $(date -u +%Y-%m-%dT%H:%M:%SZ)"

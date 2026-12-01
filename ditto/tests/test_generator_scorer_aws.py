@@ -140,24 +140,10 @@ def test_apply_role_ec2_mutation_is_tag_scoped() -> None:
     for statement in ec2:
         if 'resources = ["*"]' in statement:
             assert '"aws:ResourceTag/stack"' in statement, statement
-    # The scorer has no ingress. The only ingress grants are the fast
-    # executor's, bound to its own stack tag (never every CI root's), plus the
-    # create-action-scoped TagOnCreate.
-    ingress = {
-        _sid(s)
-        for s in statements
-        if '"ec2:AuthorizeSecurityGroupIngress"' in s and not _is_deny(s)
-    }
-    assert ingress == {
-        "AuthorizeFastExecutorIngressRule",
-        "AuthorizeFastExecutorIngressGroup",
-    }
-    for statement in statements:
-        if _sid(statement) in ingress:
-            assert _actions(statement) == {"ec2:AuthorizeSecurityGroupIngress"}
-            assert "values   = [local.fast_executor_stack_tag]" in statement
-            assert "local.ci_stack_tags" not in statement
-    assert 'fast_executor_stack_tag = "aws-fast-executor"' in BOOTSTRAP
+    # No CI root has ingress, so nothing may grant it anywhere. The fast
+    # executor's one inbound rule is the administrator-applied bootstrap's own
+    # resource (fast-executor-network.tf), not a CI grant.
+    assert "AuthorizeSecurityGroupIngress" not in BOOTSTRAP
     assert "UpdateSecurityGroupRuleDescriptionsIngress" not in BOOTSTRAP
 
 
