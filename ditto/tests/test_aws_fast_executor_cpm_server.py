@@ -103,6 +103,19 @@ def test_a_valid_request_parses() -> None:
         (_body(memories=[{"text": "x"}] * (cs.MAX_MEMORIES + 1)), 413),
         (_body(memories=[{"text": SECRET * 10_000}]), 413),
     ],
+    # Short ids: a body in the node id would overflow CI's shard command line.
+    ids=[
+        "not-json",
+        "not-object",
+        "empty-query",
+        "long-query",
+        "no-memories",
+        "memory-not-object",
+        "empty-memory",
+        "bad-timestamp",
+        "too-many-memories",
+        "too-many-chars",
+    ],
 )
 def test_bad_requests_get_fixed_messages(body: bytes, status: int) -> None:
     with pytest.raises(cs.RequestError) as error:
@@ -193,7 +206,7 @@ def test_decode_matches_the_research_decode(seed: int) -> None:
     logits = [
         [float(rng.randint(-3, 3)) for _ in range(2 * k + k + 1)] for _ in range(n + 1)
     ]
-    seg = []
+    seg: list[int] = []
     while len(seg) < n:
         seg += [len(seg) % 4 - 1] * rng.randint(1, 6)
     seg = seg[:n]
@@ -235,7 +248,7 @@ def test_spans_report_offsets_into_each_memorys_own_text() -> None:
 class FakeEngine:
     def __init__(self, gate: threading.Event | None = None):
         self.gate = gate
-        self.seen = []
+        self.seen: list[tuple[str, list]] = []
 
     def pack(self, query, memories):
         self.seen.append((query, memories))

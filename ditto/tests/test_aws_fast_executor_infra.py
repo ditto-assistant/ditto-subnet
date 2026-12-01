@@ -531,15 +531,20 @@ def models_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path / "models"
 
 
-def _writer(content: str):
-    calls = []
+class _Writer:
+    """A fetch that writes one weights file and counts its calls."""
 
-    def fetch(staging: Path) -> None:
-        calls.append(staging)
-        (staging / "weights.safetensors").write_text(content)
+    def __init__(self, content: str) -> None:
+        self.content = content
+        self.calls: list[Path] = []
 
-    fetch.calls = calls
-    return fetch
+    def __call__(self, staging: Path) -> None:
+        self.calls.append(staging)
+        (staging / "weights.safetensors").write_text(self.content)
+
+
+def _writer(content: str) -> _Writer:
+    return _Writer(content)
 
 
 def _current(models: Path, key: str = "m") -> str:
