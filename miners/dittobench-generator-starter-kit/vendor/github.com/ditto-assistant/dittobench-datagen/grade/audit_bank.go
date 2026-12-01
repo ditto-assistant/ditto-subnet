@@ -116,7 +116,7 @@ func GradingPolicyFloor(v int) int {
 // grading policy, ascending. The audit floor (BenchVersionV9) and everything
 // above it must own an audit bank.
 func GradingPolicyFloors() []int {
-	floors := []int{protocol.BenchVersionV2, protocol.BenchVersionV8, protocol.BenchVersionV9, protocol.BenchVersionV12, protocol.BenchVersionV13, protocol.BenchVersionV14, PolicyFloorV15}
+	floors := []int{protocol.BenchVersionV2, protocol.BenchVersionV8, protocol.BenchVersionV9, protocol.BenchVersionV12, protocol.BenchVersionV13, protocol.BenchVersionV14, PolicyFloorV15, PolicyFloorV20}
 	sort.Ints(floors)
 	return floors
 }
@@ -125,6 +125,14 @@ func GradingPolicyFloors() []int {
 // generation contract as a grader-only floor; the contract has landed, so it
 // is now the protocol constant under its historical grader name.
 const PolicyFloorV15 = protocol.BenchVersionV15
+
+// PolicyFloorV20 is a grader-only policy floor ahead of the v20 generation
+// contract, as PolicyFloorV15 once was. It lives here, not in protocol:
+// protocol's BenchVersionVN constants track only versions the generator can
+// reproduce (ditto/tests/test_bench_version_pins.py). V20 is not generatable,
+// advertised or active; when its contract lands, protocol.BenchVersionV20
+// replaces this literal and the contract inherits this policy.
+const PolicyFloorV20 = 20
 
 // AuditBankFloor is the first bench version with a public grader audit bank.
 const AuditBankFloor = protocol.BenchVersionV9
