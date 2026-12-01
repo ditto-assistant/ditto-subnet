@@ -82,7 +82,10 @@ _WALL_SQL = """
 # settled before the ledger column existed (it defaults to 0), or a chat grant
 # with no list price whose provider bill was untrusted. Counting it as a zero
 # would drag every percentile down, so it is excluded and reported apart. A
-# grant that receipted nothing is a genuine zero-cost run and stays in.
+# zero is a booked zero, and stays in, when the grant receipted nothing or was
+# minted under the ledger: both list prices stamped. Such a grant books each
+# call half-to-even, so a run of short embeddings genuinely costs 0. The
+# relay's trace backfill reads the same stamp the same way.
 _DISTRIBUTION_SQL = """
     WITH ended AS (
         SELECT g.bench_version,
@@ -92,7 +95,9 @@ _DISTRIBUTION_SQL = """
                g.cost_ceiling_would_decline                      AS would_decline,
                (g.ledger_cost_microusd = 0
                 AND g.prompt_tokens + g.completion_tokens
-                    + g.embedding_tokens + g.decision_tokens > 0) AS unbooked
+                    + g.embedding_tokens + g.decision_tokens > 0
+                AND (g.ledger_prompt_price_per_token IS NULL
+                     OR g.ledger_completion_price_per_token IS NULL)) AS unbooked
           FROM inference_grants g
          WHERE g.expires_at > :window_start
            AND g.expires_at <= :window_end

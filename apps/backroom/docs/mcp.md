@@ -1517,7 +1517,9 @@ reads leases that **ended** in the window, per bench version:
   enforce would have refused) and `grants_with_would_decline`;
 - `cost_wall_grants`: enforced grants that reached their ceiling;
 - `unbooked_grants`: leases that receipted usage but booked no ledger cost
-  (settled before the ledger existed). They are left out of every figure.
+  (settled before the ledger existed, or minted without list prices). A grant
+  minted with list prices that books 0 is a genuine zero-cost run and counts.
+  Unbooked grants are left out of every figure.
 
 The ceiling, mode and case threshold in force are returned for comparison.
 

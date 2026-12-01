@@ -61,6 +61,7 @@ async def _grant(
     ceiling: int | None = None,
     would_decline: int = 0,
     accounting_version: int = 2,
+    priced: bool = False,
 ) -> None:
     agent = Agent(
         agent_id=uuid4(),
@@ -114,6 +115,8 @@ async def _grant(
             cost_ceiling_microusd=ceiling,
             cost_ceiling_mode=mode,
             cost_ceiling_would_decline=would_decline,
+            ledger_prompt_price_per_token=1e-7 if priced else None,
+            ledger_completion_price_per_token=3e-7 if priced else None,
             usage_accounting_version=accounting_version,
             expires_at=expires_at,
         )
@@ -240,6 +243,10 @@ async def test_distribution_sizes_the_ceiling_from_ended_booked_leases(
         await _grant(session, expires_at=ended)
         # Usage with no ledger: settled before the ledger existed.
         await _grant(session, expires_at=ended, embedding_tokens=50)
+        # Minted under the ledger (list prices stamped): 50 embedding tokens at
+        # 0.004 micro-USD each round half-to-even to a booked 0, a genuine
+        # zero-cost run rather than a missing ledger.
+        await _grant(session, expires_at=ended, embedding_tokens=50, priced=True)
         await _grant(
             session,
             expires_at=ended,
@@ -284,12 +291,12 @@ async def test_distribution_sizes_the_ceiling_from_ended_booked_leases(
     assert body["case_cost_report_microusd"] is None
     assert [bench["bench_version"] for bench in body["benches"]] == [15, 14]
     bench = body["benches"][0]
-    # Booked: 0, 100, 200, 300, 400, 500, 900 (seven); one unbooked left out.
+    # Booked: 0, 0, 100, 200, 300, 400, 500, 900 (eight); one unbooked left out.
     assert bench == {
         "bench_version": 15,
-        "grants": 8,
+        "grants": 9,
         "unbooked_grants": 1,
-        "p50_microusd": 300,
+        "p50_microusd": 200,
         "p95_microusd": 900,
         "p99_microusd": 900,
         "max_microusd": 900,
