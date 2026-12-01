@@ -6,11 +6,5 @@ enable_fast_executor_secrets = true
 # Phase 2: the host (one g6.xlarge) serving executor v3, the tools head and the
 # shadow CPM packer behind Caddy. gcp-platform's fast_executor_hostname must
 # match and point a DNS-only record at output fast_executor_public_ip.
-# Off for one reviewed apply: the instance is replaced so its first-boot
-# user data picks up --enable-prompt-tokens-details (README, Operate).
-enable_fast_executor = false
+enable_fast_executor = true
 executor_hostname    = "fast-executor.heyditto.ai"
-# Replacement in progress (README, Operate: new code needs a new instance):
-# termination protection off for the reviewed off/on applies; the re-enable
-# PR restores the default (true).
-deletion_protection = false
