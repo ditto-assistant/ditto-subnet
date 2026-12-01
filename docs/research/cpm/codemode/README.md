@@ -79,7 +79,12 @@ advisor turns.
   - natively with go-toolscript, falling back to a synchronous goja VM with
     no Promise, as in production;
   - `mcp.<tool>`, `mcp.<server>.<tool>` and `mcp.call` bindings;
-  - a 64-call cap and a 512-frame JS stack cap.
+  - a 64-call cap per script and a 512-frame JS stack cap;
+  - scripts on one episode run one at a time, and each counts only its own
+    calls;
+  - `/score` ends an episode. At most 1,024 unscored episodes stay live (30
+    min idle expiry, least recently used evicted first), each with at most
+    1,024 recorded calls.
 
   It serves tools and grades as follows:
   - Non-memory tools come from the validator's own `toolexec` fixtures.
@@ -362,10 +367,11 @@ shortlist, every gold tool is in the 16-tool shortlist in only 37% of cases.
 ```bash
 W=~/cpm-poc/cm                      # keep data out of /tmp; a reboot wipes it
 cd services/dittobench-api
-mkdir -p cmd/cmsim && cp ../../docs/research/cpm/codemode/cmsim/main.go cmd/cmsim/
+mkdir -p cmd/cmsim && cp ../../docs/research/cpm/codemode/cmsim/*.go cmd/cmsim/
 cp go.mod $W/cmsim.mod && cp go.sum $W/cmsim.sum
 go get -modfile=$W/cmsim.mod github.com/dop251/goja@v0.0.0-20260618133527-c9b2ea77db59 \
   github.com/omniaura/go-toolscript@v0.0.0-20260926160418-25e53390c176
+go test -race -modfile=$W/cmsim.mod ./cmd/cmsim
 go build -modfile=$W/cmsim.mod -o $W/cmsim ./cmd/cmsim && rm -r cmd/cmsim
 $W/cmsim -seeds 42,7,1234,2026 -port 8765 &      # evaluation seeds
 $W/cmsim -seeds 1000,...,1015 -port 8766 &       # training seeds

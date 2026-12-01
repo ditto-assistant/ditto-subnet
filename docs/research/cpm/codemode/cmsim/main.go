@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 	toolscript "github.com/omniaura/go-toolscript"
@@ -55,12 +56,29 @@ type seedEnv struct {
 }
 
 type episode struct {
-	env   *seedEnv
-	tc    protocol.ToolCase
-	srv   *toolexec.Server
-	calls []protocol.ObservedToolCall
-	mu    sync.Mutex
+	env *seedEnv
+	tc  protocol.ToolCase
+	srv *toolexec.Server
+	// execMu serialises /exec on one episode, as a single agent turn would:
+	// each run's call count and call limit then cover only its own calls.
+	execMu sync.Mutex
+	// mu guards calls and lastUsed.
+	mu       sync.Mutex
+	calls    []protocol.ObservedToolCall
+	lastUsed time.Time
 }
+
+const (
+	// maxEpisodes bounds live (begun, unscored) episodes; the least recently
+	// used one is evicted to admit a new one.
+	maxEpisodes = 1024
+	// episodeTTL expires an episode that is never scored.
+	episodeTTL = 30 * time.Minute
+	// maxEpisodeCalls bounds one episode's recorded calls across all runs.
+	maxEpisodeCalls = 1024
+)
+
+var errEpisodeCallLimit = errors.New("episode tool call limit reached")
 
 var (
 	envs     = map[int64]*seedEnv{}
@@ -184,18 +202,81 @@ func handleBegin(w http.ResponseWriter, r *http.Request) {
 	}
 	srv := toolexec.NewServer()
 	srv.Register(tc.ID, env.fixtures[tc.ID])
+	id := addEpisode(&episode{env: env, tc: tc, srv: srv}, time.Now())
+	writeJSON(w, map[string]string{"episode": id})
+}
+
+// addEpisode registers e after dropping expired episodes and, at capacity,
+// the least recently used one.
+func addEpisode(e *episode, now time.Time) string {
+	e.lastUsed = now
 	epMu.Lock()
+	defer epMu.Unlock()
+	var oldestID string
+	var oldest time.Time
+	for id, x := range episodes {
+		last := x.lastSeen()
+		if now.Sub(last) > episodeTTL {
+			delete(episodes, id)
+			continue
+		}
+		if oldestID == "" || last.Before(oldest) {
+			oldestID, oldest = id, last
+		}
+	}
+	if len(episodes) >= maxEpisodes {
+		delete(episodes, oldestID)
+	}
 	epNext++
 	id := strconv.Itoa(epNext)
-	episodes[id] = &episode{env: env, tc: tc, srv: srv}
-	epMu.Unlock()
-	writeJSON(w, map[string]string{"episode": id})
+	episodes[id] = e
+	return id
 }
 
 func getEpisode(id string) *episode {
 	epMu.Lock()
+	e := episodes[id]
+	epMu.Unlock()
+	if e != nil {
+		e.mu.Lock()
+		e.lastUsed = time.Now()
+		e.mu.Unlock()
+	}
+	return e
+}
+
+// takeEpisode removes and returns an episode; /score ends its life.
+func takeEpisode(id string) *episode {
+	epMu.Lock()
 	defer epMu.Unlock()
-	return episodes[id]
+	e := episodes[id]
+	delete(episodes, id)
+	return e
+}
+
+func (e *episode) lastSeen() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastUsed
+}
+
+// record appends one call under e.mu and returns its hop.
+func (e *episode) record(name string, raw json.RawMessage) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.calls) >= maxEpisodeCalls {
+		return 0, errEpisodeCallLimit
+	}
+	hop := len(e.calls)
+	e.calls = append(e.calls, protocol.ObservedToolCall{Name: name, Args: raw, Hop: hop})
+	return hop, nil
+}
+
+// snapshot copies the recorded calls under e.mu.
+func (e *episode) snapshot() []protocol.ObservedToolCall {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]protocol.ObservedToolCall(nil), e.calls...)
 }
 
 // resolve maps mcp.<tool> and mcp.<server>.<tool> to a catalog name.
@@ -215,16 +296,21 @@ func (e *episode) resolve(path []string) (string, bool) {
 	return "", false
 }
 
-// dispatch runs one tool call and records it.
-func (e *episode) dispatch(name string, arg any) any {
+// dispatch runs one tool call and records it. It fails only when the
+// episode's total call budget is spent.
+func (e *episode) dispatch(name string, arg any) (any, error) {
 	raw, _ := json.Marshal(arg)
 	if arg == nil {
 		raw = []byte("{}")
 	}
-	e.mu.Lock()
-	hop := len(e.calls)
-	e.calls = append(e.calls, protocol.ObservedToolCall{Name: name, Args: raw, Hop: hop})
-	e.mu.Unlock()
+	hop, err := e.record(name, raw)
+	if err != nil {
+		return nil, err
+	}
+	return e.serve(name, raw, hop), nil
+}
+
+func (e *episode) serve(name string, raw json.RawMessage, hop int) any {
 	if !toolexec.Serves(name) {
 		var v any
 		b, _ := json.Marshal(e.env.mem.call(name, raw))
@@ -283,9 +369,13 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 
 const maxCalls = 64
 
+// run executes one script. Runs on one episode are serialised by execMu, and
+// each run counts only the calls it dispatched itself.
 func (e *episode) run(code string) execResult {
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
 	var console []string
-	before := len(e.calls)
+	calls := 0
 	prog, err := toolscript.Compile(code, toolscript.CompileOptions{
 		Resolve: e.resolve,
 		ResolveCall: func(raw string) (string, bool) {
@@ -298,7 +388,11 @@ func (e *episode) run(code string) execResult {
 		defer cancel()
 		out, xerr := prog.Execute(ctx, toolscript.ExecuteOptions{
 			Dispatch: func(_ context.Context, name string, arg any) (any, error) {
-				return e.dispatch(name, arg), nil
+				v, derr := e.dispatch(name, arg)
+				if derr == nil {
+					calls++
+				}
+				return v, derr
 			},
 			Console:  func(_ string, line string) { console = append(console, line) },
 			MaxCalls: maxCalls,
@@ -306,7 +400,7 @@ func (e *episode) run(code string) execResult {
 		if errors.Is(xerr, toolscript.ErrRuntimeUnsupported) && out.Calls == 0 {
 			return e.runGoja(code, true)
 		}
-		res := execResult{Engine: "native", Native: true, Console: console, Calls: len(e.calls) - before}
+		res := execResult{Engine: "native", Native: true, Console: console, Calls: calls}
 		if xerr != nil {
 			res.Error = xerr.Error()
 		} else {
@@ -326,24 +420,30 @@ func (e *episode) run(code string) execResult {
 }
 
 // runGoja mirrors the backend's synchronous fallback VM: the script is wrapped
-// in a function, tools return directly and there is no Promise global.
+// in a function, tools return directly and there is no Promise global. The
+// caller (run) holds execMu.
 func (e *episode) runGoja(code string, native bool) execResult {
 	vm := goja.New()
 	// A model-written runaway recursion must become a RangeError, not a fatal
 	// Go stack overflow that kills the whole simulator.
 	vm.SetMaxCallStackSize(512)
 	var console []string
-	before := len(e.calls)
+	calls := 0
 	_ = vm.GlobalObject().Delete("Promise")
 	callTool := func(name string, arg goja.Value) goja.Value {
-		if len(e.calls)-before >= maxCalls {
+		if calls >= maxCalls {
 			panic(vm.NewGoError(fmt.Errorf("tool call limit reached")))
 		}
 		var a any
 		if arg != nil && !goja.IsUndefined(arg) && !goja.IsNull(arg) {
 			a = arg.Export()
 		}
-		return vm.ToValue(e.dispatch(name, a))
+		v, err := e.dispatch(name, a)
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		calls++
+		return vm.ToValue(v)
 	}
 	mcp := vm.NewObject()
 	servers := map[string]*goja.Object{}
@@ -395,7 +495,7 @@ func (e *episode) runGoja(code string, native bool) execResult {
 	timer := time.AfterFunc(20*time.Second, func() { vm.Interrupt("code execution timed out") })
 	defer timer.Stop()
 	v, err := vm.RunString("(function(){\n" + code + "\n})()")
-	res := execResult{Engine: "javascript", Native: native, Console: console, Calls: len(e.calls) - before}
+	res := execResult{Engine: "javascript", Native: native, Console: console, Calls: calls}
 	if err != nil {
 		res.Error = err.Error()
 		return res
@@ -422,14 +522,16 @@ func handleScore(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad body", 400)
 		return
 	}
-	e := getEpisode(req.Episode)
+	// Scoring ends the episode: it leaves the map, and a run still in flight
+	// finishes before the calls are read.
+	e := takeEpisode(req.Episode)
 	if e == nil {
 		http.Error(w, "unknown episode", 400)
 		return
 	}
-	e.mu.Lock()
-	calls := append([]protocol.ObservedToolCall(nil), e.calls...)
-	e.mu.Unlock()
+	e.execMu.Lock()
+	calls := e.snapshot()
+	e.execMu.Unlock()
 	resp := protocol.RunResponse{FinalText: req.FinalText, ToolCalls: calls, Answer: req.Answer, Abstain: req.Abstain}
 	observed := e.srv.Observed(e.tc.ID)
 	// Mirrors the scored run path (cmd/dittobench-api/main.go) minus the relay-
@@ -552,9 +654,13 @@ func (m *memStore) rank(q string, allowed map[string]bool) []int {
 	return idx
 }
 
+// clip cuts s to at most n bytes, backing up to a UTF-8 rune boundary.
 func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n] + "…"
 }
