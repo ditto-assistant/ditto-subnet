@@ -419,6 +419,13 @@ curl -sS -o /dev/null -w '%{http_code}\n' -K "$cfg" "$host/metrics"   # expect 4
   address is unattached (requests fail to connect), so set the backend's
   `DITTO_EXECUTOR_ENABLED` to `false` first and back to `true` after the smoke
   test.
+- **Migrating from the ephemeral IP** (deployments before the Elastic IP): the
+  bootstrap apply allocates a new address, so the DNS record still names the
+  old one. In the PR that applies this root with the association, also set
+  `gcp-platform`'s `fast_executor_ipv4` to aws-bootstrap's output
+  `fast_executor_public_ip`, then apply `gcp-platform` after this root. Check
+  that `dig +short <executor_hostname>` returns it before re-enabling the
+  backend.
 
 ## Teardown
 
