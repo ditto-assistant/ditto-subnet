@@ -133,15 +133,21 @@ func main() {
 	mux.HandleFunc("POST /score", handleScore)
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)
 	log.Printf("cmsim listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, localOnly(mux)))
+	log.Fatal(http.ListenAndServe(addr, localOnly(mux, *port)))
 }
 
 // localOnly refuses browser requests so a web page cannot drive this loopback
-// simulator: any Origin header or cross-site Sec-Fetch-Site is rejected, and a
-// POST must be application/json, which a page cannot send cross-origin
-// without a CORS preflight (never answered here).
-func localOnly(h http.Handler) http.Handler {
+// simulator: the Host must be the loopback address (no DNS rebinding), any
+// Origin header or cross-site Sec-Fetch-Site is rejected, and a POST must be
+// application/json, which a page cannot send cross-origin without a CORS
+// preflight (never answered here).
+func localOnly(h http.Handler, port int) http.Handler {
+	hosts := map[string]bool{fmt.Sprintf("127.0.0.1:%d", port): true, fmt.Sprintf("localhost:%d", port): true}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !hosts[r.Host] {
+			http.Error(w, "bad host", http.StatusForbidden)
+			return
+		}
 		site := r.Header.Get("Sec-Fetch-Site")
 		if r.Header.Get("Origin") != "" || (site != "" && site != "none" && site != "same-origin") {
 			http.Error(w, "browser requests are not accepted", http.StatusForbidden)
