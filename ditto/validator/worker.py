@@ -125,6 +125,7 @@ from ditto.validator.signing import (
     rebuild_v9_confirmation_evidence_root,
     sign_heartbeat,
     sign_score,
+    sign_score_payout,
     sign_v9_confirmation_bundle,
 )
 from ditto.validator.stack_health import fallback_stack_health
@@ -5774,6 +5775,32 @@ class ValidatorWorker:
             transcript_sha256=transcript_sha256,
             base_evidence_sha256=base_evidence_sha256,
         )
+        # The payout receipt (#2661) binds the hotkey this score pays and the
+        # case count it scored, which the score signature above does not.
+        # Platform checks it against the agent row; readers check it on the
+        # ledger once MIN_PAYOUT_RECEIPT_BENCH_VERSION is set. A lease without a
+        # deadline cannot be bound, and Platform refuses that score anyway. The
+        # receipt is optional on the wire, so a field it cannot bind costs only
+        # the receipt, never the finished run.
+        payout_signature: str | None = None
+        if ticket_deadline is not None:
+            try:
+                payout_signature = sign_score_payout(
+                    self._keypair,
+                    netuid=self._config.netuid,
+                    validator_hotkey=self._config.validator_hotkey,
+                    agent_id=agent_id,
+                    ticket_deadline=ticket_deadline,
+                    run_id=report.run_id,
+                    miner_hotkey=miner_hotkey,
+                    n=report.n,
+                )
+            except ValueError as error:
+                logger.warning(
+                    "score for agent %s submitted without a payout receipt: %s",
+                    agent_id,
+                    error,
+                )
         own_memory = self._take_harness_memory(report.run_id)
         if harness_memory is None:
             harness_memory = own_memory
@@ -5787,6 +5814,7 @@ class ValidatorWorker:
                 signature=signature,
                 report=report,
                 ticket_deadline=ticket_deadline,
+                payout_signature=payout_signature,
                 # SN-500 telemetry, unsigned and only when the scorer measured it.
                 **(
                     {"harness_memory": harness_memory}

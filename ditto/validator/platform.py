@@ -151,6 +151,8 @@ from ditto.validator.errors import (
     WeightReceiptConflictError,
 )
 from ditto.validator.signing import (
+    ledger_payout_receipt_coverage,
+    payout_receipts_required,
     sign_artifact_request,
     sign_coding_authoring_freeze,
     sign_coding_authoring_lease,
@@ -2461,12 +2463,25 @@ class PlatformClient:
             raise PlatformError(
                 "ledger carried v9 confirmation receipts without enforce marker"
             )
-        invalid = [entry.agent_id for entry in served if not verify_ledger_entry(entry)]
+        netuid = self._config.netuid
+        invalid = [
+            entry.agent_id
+            for entry in served
+            if not verify_ledger_entry(entry, netuid=netuid)
+        ]
         if invalid:
             sample = ", ".join(str(agent_id) for agent_id in invalid[:3])
             raise PlatformError(
                 "ledger score proof verification failed for "
                 f"{len(invalid)} entr{'y' if len(invalid) == 1 else 'ies'}: {sample}"
+            )
+        if not any(payout_receipts_required(entry.bench_version) for entry in served):
+            # Report-only until MIN_PAYOUT_RECEIPT_BENCH_VERSION is set (#2661).
+            valid, total = ledger_payout_receipt_coverage(served, netuid=netuid)
+            logger.info(
+                "ledger payout receipts: %d of %d quorum proofs carry a valid receipt",
+                valid,
+                total,
             )
         return ledger
 
@@ -2697,9 +2712,13 @@ class PlatformClient:
         signature: str,
         report: ScoreReport,
         ticket_deadline: datetime | None = None,
+        payout_signature: str | None = None,
         harness_memory: HarnessMemoryTelemetry | None = None,
     ) -> SubmitScoreResponse:
         """Report a signed score for ``agent_id``.
+
+        ``payout_signature`` is the optional payout receipt (#2661); without it
+        the body is byte-identical to what this client sent before the field.
 
         A 5xx or transport failure after a finished run is Platform
         infrastructure. Resending the identical signed report is free and
@@ -2714,6 +2733,7 @@ class PlatformClient:
                 ticket_deadline=ticket_deadline,
                 signature=signature,
                 report=report,
+                payout_signature=payout_signature,
                 harness_memory=harness_memory,
             )
         except ValueError as error:
