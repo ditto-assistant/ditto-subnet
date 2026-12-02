@@ -829,6 +829,14 @@ def test_full_render_aws_mode() -> None:
     assert "SCREENER_NODE_PROVIDER=aws\n" in rendered["fleet.env"]
     assert "SCREENER_IDLE_EXIT_SECONDS=900\n" in rendered["fleet.env"]
     assert (
+        "SCREENER_DOCKER_HOST=unix:///run/ditto-screener-docker/docker.sock\n"
+        in rendered["fleet.env"]
+    )
+    assert (
+        "DOCKER_HOST=unix:///run/ditto-screener-docker/docker.sock\n"
+        in rendered["fleet.env"]
+    )
+    assert (
         "SCREENER_SOURCE_REVIEW_API_KEY_FILE=/var/lib/ditto-screener-fleet/secrets/"
         in rendered["fleet.env"]
     )

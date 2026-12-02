@@ -1917,3 +1917,172 @@ class TestEarliestSourceAttribution:
         assert withdrawal.kind == "self_origin"
         assert withdrawal.signal == "exact_byte"
         assert withdrawal.source_agent_id == own_first.agent_id
+
+    def test_padded_containment_match_withdraws_via_larger_earlier_self_lineage(
+        self,
+    ) -> None:
+        """A larger earlier own generation covers a smaller later reference.
+
+        When a candidate triggers copy-gate containment against a smaller
+        third-party submission (``card(candidate) >= 1.15 * card(reference)``),
+        testing whether an earlier own generation ``own`` covers ``reference``
+        must evaluate ``_lexical_strength(own, reference)`` in the same
+        covering direction rather than reversing the arguments.
+        """
+        shared = {f"shared{i:010x}" for i in range(44)}
+        ref_extra = {f"ref{i:013x}" for i in range(1)}
+        own_v1_extra = {f"own1_{i:011x}" for i in range(20)}
+        own_v2_extra = {f"own2_{i:011x}" for i in range(10)}
+        ref_fp = _lsk(shared | ref_extra)
+        own_v1_fp = _lsk(shared | own_v1_extra)
+        cand_fp = _lsk(shared | own_v1_extra | own_v2_extra)
+
+        own_v1 = _entry(
+            agent_id=_id("1a1a1a1a"),
+            composite=0.70,
+            miner="5OwnerLineage",
+            coldkey="5OwnerCold",
+            sha256="11" * 32,
+            size_bytes=500000,
+            content_fingerprint=own_v1_fp,
+            first_seen=datetime(2026, 11, 29, 3, 42, 0, tzinfo=UTC),
+        )
+        later_other = _entry(
+            agent_id=_id("1b1b1b1b"),
+            composite=0.73,
+            miner="5LaterOther",
+            coldkey="5LaterCold",
+            sha256="22" * 32,
+            size_bytes=420000,
+            content_fingerprint=ref_fp,
+            first_seen=datetime(2026, 12, 1, 8, 16, 0, tzinfo=UTC),
+        )
+
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("1c1c1c1c"),
+            miner_hotkey="5OwnerLineage",
+            miner_coldkey="5OwnerCold",
+            sha256="33" * 32,
+            composite=0.83,
+            size_bytes=560000,
+            content_fingerprint=cand_fp,
+            eligible=[later_other],
+            eligible_history=[own_v1, later_other],
+            submitted_at=datetime(2026, 12, 1, 10, 38, 0, tzinfo=UTC),
+        )
+        assert decision.held is False
+        assert decision.duplicate_of is None
+        withdrawal = decision.no_copy_opportunity
+        assert withdrawal is not None
+        assert withdrawal.kind == "self_lineage"
+        assert withdrawal.matched_agent_id == later_other.agent_id
+        assert withdrawal.source_agent_id == own_v1.agent_id
+
+    def test_padded_containment_attribution_reaches_larger_earlier_origin(
+        self,
+    ) -> None:
+        """Earliest-source attribution keeps covering direction on containment.
+
+        When a third-party candidate triggers containment against a smaller
+        intermediate, a larger earlier artifact from another owner that already
+        covered the intermediate is still recognized as the cluster origin.
+        """
+        shared = {f"shared{i:010x}" for i in range(44)}
+        ref_extra = {f"ref{i:013x}" for i in range(1)}
+        origin_extra = {f"orig{i:012x}" for i in range(20)}
+        cand_extra = {f"cand{i:012x}" for i in range(10)}
+        origin_fp = _lsk(shared | origin_extra)
+        intermediate_fp = _lsk(shared | ref_extra)
+        cand_fp = _lsk(shared | origin_extra | cand_extra)
+
+        origin = _entry(
+            agent_id=_id("4a4a4a4a"),
+            composite=0.70,
+            miner="5Origin",
+            coldkey="5OriginCold",
+            sha256="4a" * 32,
+            size_bytes=500000,
+            content_fingerprint=origin_fp,
+            first_seen=datetime(2026, 11, 29, 3, 42, 0, tzinfo=UTC),
+        )
+        intermediate = _entry(
+            agent_id=_id("4b4b4b4b"),
+            composite=0.73,
+            miner="5Intermediate",
+            coldkey="5InterCold",
+            sha256="4b" * 32,
+            size_bytes=420000,
+            content_fingerprint=intermediate_fp,
+            first_seen=datetime(2026, 12, 1, 8, 16, 0, tzinfo=UTC),
+        )
+
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("4c4c4c4c"),
+            miner_hotkey="5ThirdParty",
+            miner_coldkey="5ThirdCold",
+            sha256="4c" * 32,
+            composite=0.83,
+            size_bytes=560000,
+            content_fingerprint=cand_fp,
+            eligible=[intermediate],
+            eligible_history=[origin, intermediate],
+            submitted_at=datetime(2026, 12, 1, 10, 38, 0, tzinfo=UTC),
+        )
+        assert decision.held is True
+        assert decision.duplicate_of == origin.agent_id
+        assert "earliest artifact in the matching cluster" in (decision.reason or "")
+
+    def test_smaller_published_base_cannot_excuse_copied_private_additions(
+        self,
+    ) -> None:
+        """A smaller public base does not cover a larger reference's private code.
+
+        Reversing ``strength_to_reference`` treated ``reference`` being padded
+        over ``base`` as if ``base`` covered ``reference`` at containment 1.0,
+        which could falsely withdraw a padded copy of ``reference``'s private
+        additions.
+        """
+        public_core = {f"pub{i:013x}" for i in range(40)}
+        private_ext = {f"priv{i:012x}" for i in range(20)}
+        copier_pad = {f"pad{i:013x}" for i in range(25)}
+
+        base = _entry(
+            agent_id=_id("5a5a5a5a"),
+            composite=0.75,
+            miner="5Base",
+            coldkey="5BaseCold",
+            sha256="5a" * 32,
+            size_bytes=400000,
+            content_fingerprint=_sk(public_core),
+            first_seen=datetime(2026, 11, 1, 0, 0, 0, tzinfo=UTC),
+        )
+        private_fork = _entry(
+            agent_id=_id("5b5b5b5b"),
+            composite=0.82,
+            miner="5Fork",
+            coldkey="5ForkCold",
+            sha256="5b" * 32,
+            size_bytes=500000,
+            content_fingerprint=_sk(public_core | private_ext),
+            first_seen=datetime(2026, 11, 20, 0, 0, 0, tzinfo=UTC),
+        )
+        released = _released(
+            base, available_at=datetime(2026, 11, 5, 0, 0, 0, tzinfo=UTC)
+        )
+
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("5c5c5c5c"),
+            miner_hotkey="5Copier",
+            miner_coldkey="5CopierCold",
+            sha256="5c" * 32,
+            composite=0.83,
+            size_bytes=600000,
+            content_fingerprint=_sk(public_core | private_ext | copier_pad),
+            eligible=[private_fork],
+            eligible_history=[base, private_fork],
+            public_source_releases=[released],
+            submitted_at=datetime(2026, 11, 25, 0, 0, 0, tzinfo=UTC),
+        )
+        assert decision.held is True
+        assert decision.duplicate_of == private_fork.agent_id
+        assert decision.no_copy_opportunity is None
