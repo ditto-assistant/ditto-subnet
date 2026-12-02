@@ -6,10 +6,12 @@ import asyncio
 import hashlib
 import json
 import os
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -32,6 +34,7 @@ from ditto_screener.heartbeat import (
     HostSpecs,
     ReviewSettingsStatus,
     ScreenerHeartbeatResponse,
+    SystemMetricsCollector,
 )
 from ditto_screener.l2_review import L2RunResult, L2Usage
 from ditto_screener.platform import PlatformClient
@@ -343,6 +346,54 @@ async def test_configured_instance_id_distinguishes_local_worker_heartbeat(
     await worker._report_heartbeat("polling", force=True)
 
     assert platform.heartbeats[-1].instance_id == "subnet-screener-1-worker-2"
+
+
+async def test_heartbeat_metrics_collection_runs_off_event_loop(
+    make_config: Callable[..., ScreenerConfig],
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_docker_probe() -> DockerHealth:
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return DockerHealth(
+            status="healthy", running_containers=1, unhealthy_containers=0
+        )
+
+    collector = SystemMetricsCollector(
+        cpu_percent=lambda: 10.0,
+        virtual_memory=lambda: SimpleNamespace(percent=20.0),
+        disk_usage=lambda _path: SimpleNamespace(percent=30.0),
+        docker_probe=slow_docker_probe,
+    )
+    platform = _FakePlatform([])
+    worker = _worker(
+        make_config(),
+        platform,
+        _FakeGate(_decision(ScreeningOutcome.PASS)),
+        system_metrics=collector,
+    )
+
+    heartbeat_task = asyncio.create_task(
+        worker._report_heartbeat("polling", force=True)
+    )
+    other_task_ran = False
+
+    async def concurrent_task() -> None:
+        nonlocal other_task_ran
+        while not entered.is_set():
+            await asyncio.sleep(0.005)
+        other_task_ran = True
+        release.set()
+
+    await asyncio.wait_for(
+        asyncio.gather(heartbeat_task, concurrent_task()), timeout=2.0
+    )
+
+    assert other_task_ran is True
+    assert platform.heartbeats[-1].system_metrics is not None
+    assert platform.heartbeats[-1].system_metrics.docker.status == "healthy"
 
 
 async def test_fixture_heartbeat_capability_waits_for_platform_ack(

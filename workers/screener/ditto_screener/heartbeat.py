@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -560,23 +561,28 @@ class SystemMetricsCollector:
         self._virtual_memory = virtual_memory
         self._disk_usage = disk_usage
         self._docker_probe = docker_probe
+        self._lock = threading.Lock()
         self._last_sampled = float("-inf")
         self._cached: SystemMetrics | None = None
 
     def collect(self) -> SystemMetrics:
-        now = self._monotonic()
-        if self._cached is not None and now - self._last_sampled < self._sample_seconds:
-            return self._cached
-        sample = SystemMetrics(
-            collected_at=int(self._wall_clock()),
-            cpu_percent=_coarse_percent(self._cpu_percent()),
-            memory_percent=_coarse_percent(self._virtual_memory().percent),
-            disk_percent=_coarse_percent(self._disk_usage("/").percent),
-            docker=self._docker_probe(),
-        )
-        self._cached = sample
-        self._last_sampled = now
-        return sample
+        with self._lock:
+            now = self._monotonic()
+            if (
+                self._cached is not None
+                and now - self._last_sampled < self._sample_seconds
+            ):
+                return self._cached
+            sample = SystemMetrics(
+                collected_at=int(self._wall_clock()),
+                cpu_percent=_coarse_percent(self._cpu_percent()),
+                memory_percent=_coarse_percent(self._virtual_memory().percent),
+                disk_percent=_coarse_percent(self._disk_usage("/").percent),
+                docker=self._docker_probe(),
+            )
+            self._cached = sample
+            self._last_sampled = now
+            return sample
 
 
 __all__ = [

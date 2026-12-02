@@ -504,7 +504,7 @@ class ScreenerWorker:
             # remain strictly ordered even if they arrive out of order.
             self._last_heartbeat_timestamp = timestamp
             metrics = (
-                self._system_metrics.collect()
+                await asyncio.to_thread(self._system_metrics.collect)
                 if self._system_metrics is not None
                 else None
             )
