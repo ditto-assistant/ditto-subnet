@@ -117,6 +117,7 @@ describe("PAGES registry", () => {
       "ditto",
       "reason",
       "attempt",
+      "coldkey-ditto",
       "bounty",
       "generator",
       "round",

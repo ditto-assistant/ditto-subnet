@@ -1,12 +1,15 @@
-import { cleanup, render, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { athReviewSnapshot, athSnapshotLabel } from "../components/reviews/ath";
 import { REFRESH_MS } from "../lib/config";
 import { syncFromLocation } from "../stores/routeStore";
 import { installFixtureFetch, loadFixture } from "../test-fixtures";
+import type { BountyDetail } from "../types/bounty";
 import type { AthSnapshot } from "../types/pipeline";
 import { AthPage } from "./AthPage";
+import { ReviewsPage } from "./ReviewsPage";
+import { clearMinerSession, setMinerSession } from "../stores/sessionStore";
 
 const athFixture = loadFixture<AthSnapshot>("activity-ath");
 const firstEntry = (athFixture.entries ?? [])[0] as NonNullable<
@@ -289,5 +292,284 @@ describe("current ATH review reason (#622)", () => {
     expect(card.querySelector(".ath-review-status")?.textContent).toBe("ATH review pending");
     expect(card.querySelectorAll(".ath-hold-reason").length).toBe(1);
     expect(card.textContent).not.toContain("Initial hold reason");
+  });
+});
+
+async function checkWallet(): Promise<void> {
+  fireEvent.click(await screen.findByRole("button", { name: "Connect Bittensor wallet" }));
+  await waitFor(() => {
+    expect(screen.getByRole("button", { name: "Check coldkey link" })).toBeEnabled();
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Check coldkey link" }));
+}
+
+describe("Ditto account linking in the miner console", () => {
+  const hotkey = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
+  const coldkey =
+    loadFixture<BountyDetail>("bounty-detail").revisions.at(-1)!.terms.fee_escrow_coldkey;
+  const attempt = "afeb26bd-7177-4613-a45e-adcbaa0ff694";
+  const authorize = "https://api.heyditto.ai/oauth/authorize?client_id=dittobench-0f6392";
+  const linked = {
+    miner_coldkey: coldkey,
+    ditto_user_id: "coldkey-holder",
+    ditto_email: "coldkey@example.test",
+    granted_scopes: ["openid", "email", "credits:spend"],
+    credits_spend_enabled: true,
+  };
+
+  beforeEach(() => {
+    history.replaceState(null, "", "/reviews");
+    setMinerSession({
+      token: "miner-session",
+      hotkey,
+      scopes: ["read"],
+      expiresAt: "2099-01-01T00:00:00Z",
+    });
+  });
+
+  afterEach(() => {
+    clearMinerSession();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function serveMiner(
+    status: object,
+    coldkeyResponse: (path: string, request?: RequestInit) => Response = () =>
+      new Response(null, { status: 404 }),
+  ): void {
+    fetchSpy?.mockImplementation(async (input: RequestInfo | URL, request?: RequestInit) => {
+      const path = String(input).replace(/^\/api\/v1/, "");
+      if (path === "/me") {
+        return Response.json({
+          session: { miner_hotkey: hotkey, expires_at: "2099-01-01" },
+          profile: {},
+          commands: [],
+        });
+      }
+      if (path === "/me/submissions") return Response.json([]);
+      if (path === "/me/reviews") return Response.json({ reviews: [] });
+      if (path === "/me/ditto-link") return Response.json(status);
+      return coldkeyResponse(path, request);
+    });
+  }
+
+  function stubWallet() {
+    const signRaw = vi.fn(async (_payload: { address: string; data: string; type: string }) => ({
+      signature: "0x01" + "ab".repeat(64),
+    }));
+    vi.stubGlobal("injectedWeb3", {
+      talisman: {
+        enable: vi.fn(async () => ({
+          accounts: {
+            get: async () => [{ address: coldkey, name: "Cold wallet", type: "sr25519" }],
+          },
+          signer: { signRaw },
+        })),
+      },
+    });
+    return signRaw;
+  }
+
+  const consent = /Allow Ditto credits spending/;
+
+  it("shows the coldkey callback in the OAuth tab without querying the hotkey attempt", () => {
+    history.replaceState(null, "", "/#/reviews?coldkey-ditto=1&ditto=confirm&attempt=" + attempt);
+    render(() => <ReviewsPage />);
+    expect(screen.getByRole("heading", { name: "Coldkey sign-in" })).toBeInTheDocument();
+    expect(screen.getByText(/Return to the original tab/)).toBeInTheDocument();
+    expect(fetchedPaths()).toEqual([]);
+  });
+
+  it("shows the linked hotkey and coldkey with their own spending permissions", async () => {
+    serveMiner({
+      enabled: true,
+      allow_spend_scope: true,
+      link: {
+        ditto_user_id: "hotkey-holder",
+        ditto_email: "hotkey@example.test",
+        granted_scopes: ["openid", "email"],
+        credits_spend_enabled: false,
+      },
+      coldkey_link: linked,
+    });
+    render(() => <ReviewsPage />);
+    const hot = await screen.findByRole("region", { name: "Hotkey Ditto account" });
+    const cold = screen.getByRole("region", { name: "Coldkey Ditto account" });
+    expect(within(hot).getByText("hotkey@example.test")).toBeInTheDocument();
+    expect(within(hot).getByText("Identity only")).toBeInTheDocument();
+    expect(within(cold).getByText("coldkey@example.test")).toBeInTheDocument();
+    expect(within(cold).getByText("Credits spending enabled")).toBeInTheDocument();
+    expect(within(cold).getByText(coldkey)).toBeInTheDocument();
+  });
+
+  it.each([false, true])("gates the hotkey consent checkbox (allowed: %s)", async (allowed) => {
+    const assign = vi.fn();
+    vi.stubGlobal("location", {
+      ...location,
+      origin: "https://dittobench.ai",
+      pathname: "/reviews",
+      search: "",
+      hash: "",
+      assign,
+    });
+    const start = vi.fn();
+    serveMiner({ enabled: true, allow_spend_scope: allowed, link: null }, (path, request) => {
+      if (path !== "/me/ditto-link/start") return new Response(null, { status: 404 });
+      start(JSON.parse(String(request?.body)));
+      return Response.json({ authorize_url: authorize });
+    });
+    render(() => <ReviewsPage />);
+    const hot = within(await screen.findByRole("region", { name: "Hotkey Ditto account" }));
+    if (allowed) {
+      const toggle = hot.getByRole("checkbox", { name: consent });
+      expect(toggle).toBeEnabled();
+      expect(toggle).not.toBeChecked();
+      fireEvent.click(toggle);
+    } else {
+      expect(hot.queryByRole("checkbox", { name: consent })).not.toBeInTheDocument();
+      expect(hot.getByText(/credits spending is unavailable/)).toBeInTheDocument();
+    }
+    fireEvent.click(hot.getByRole("button", { name: "Sign in with Ditto" }));
+    await waitFor(() => expect(assign).toHaveBeenCalledWith(authorize));
+    expect(start).toHaveBeenCalledWith({
+      client: "dashboard",
+      return_to: "https://dittobench.ai/reviews#/reviews",
+      ...(allowed ? { enable_payments: true } : {}),
+    });
+  });
+
+  it("signs, polls with the attempt token, confirms, and unlinks the selected coldkey", async () => {
+    const signRaw = stubWallet();
+    const replace = vi.fn();
+    vi.spyOn(window, "open").mockReturnValue({
+      opener: window,
+      closed: false,
+      location: { replace },
+      close: vi.fn(),
+    } as unknown as Window);
+    const calls: Array<{
+      path: string;
+      body?: Record<string, string>;
+      authorization: string | null;
+    }> = [];
+    let status = "identity_verified";
+    serveMiner({ enabled: true, allow_spend_scope: true, link: null }, (path, request) => {
+      calls.push({
+        path,
+        body: request?.body ? JSON.parse(String(request.body)) : undefined,
+        authorization: new Headers(request?.headers).get("authorization"),
+      });
+      switch (path) {
+        case "/public/cla":
+          return Response.json({ netuid: 118 });
+        case "/coldkey/ditto-link/status":
+          return Response.json({ enabled: true, allow_spend_scope: true, link: null });
+        case "/coldkey/ditto-link/start":
+          return Response.json({
+            attempt_id: attempt,
+            authorize_url: authorize,
+            expires_in: 600,
+            poll_token: "attempt-secret",
+          });
+        case "/coldkey/ditto-link/attempts/" + attempt:
+          return Response.json({ ...linked, status });
+        case "/coldkey/ditto-link/attempts/" + attempt + "/confirm":
+          return Response.json({ status: "linked", coldkey_link: linked });
+        case "/coldkey/ditto-link/unlink":
+          return new Response(null, { status: 204 });
+        default:
+          return new Response(null, { status: 404 });
+      }
+    });
+    render(() => <ReviewsPage />);
+    await checkWallet();
+    const cold = within(screen.getByRole("region", { name: "Coldkey Ditto account" }));
+    const start = await cold.findByRole("button", { name: "Link coldkey to Ditto" });
+    fireEvent.click(cold.getByRole("checkbox", { name: consent }));
+    fireEvent.click(start);
+    expect(await cold.findByRole("link", { name: "Open Ditto sign-in" })).toHaveAttribute(
+      "href",
+      authorize,
+    );
+    expect(replace).toHaveBeenCalledWith(authorize);
+    expect(cold.queryByRole("button", { name: "Confirm coldkey link" })).not.toBeInTheDocument();
+    status = "authenticated";
+    const confirm = await cold.findByRole(
+      "button",
+      { name: "Confirm coldkey link" },
+      { timeout: 3500 },
+    );
+    expect(cold.getByText("coldkey@example.test")).toBeInTheDocument();
+    fireEvent.click(confirm);
+    const unlink = await cold.findByRole("button", { name: "Unlink coldkey" });
+    expect(cold.getByText("Credits spending enabled")).toBeInTheDocument();
+    fireEvent.click(unlink);
+    expect(await cold.findByRole("status")).toHaveTextContent("Coldkey unlinked from Ditto.");
+    expect(cold.queryByText("coldkey@example.test")).not.toBeInTheDocument();
+
+    const signed = calls.filter((call) => call.body);
+    expect(signed.map(({ path }) => path.split("/").at(-1))).toEqual([
+      "status",
+      "start",
+      "confirm",
+      "unlink",
+    ]);
+    expect(
+      signed.every(
+        ({ body }) => body?.miner_coldkey === coldkey && body.signature === "0x" + "ab".repeat(64),
+      ),
+    ).toBe(true);
+    expect(signed[1]?.body).toMatchObject({ client: "dashboard", enable_payments: true });
+    expect(new Set(signed.map(({ body }) => body?.nonce)).size).toBe(4);
+    const payloads = signRaw.mock.calls.map(([message]) =>
+      Buffer.from(message.data.slice(2), "hex").toString(),
+    );
+    const tail = (index: number) =>
+      signed[index]!.body!.nonce + ":" + signed[index]!.body!.issued_at;
+    expect(payloads).toEqual([
+      "ditto-coldkey-ditto-link-status:v1:118:" + coldkey + ":" + tail(0),
+      "ditto-coldkey-ditto-link-start:v1:118:" + coldkey + ":dashboard:1:" + tail(1),
+      "ditto-coldkey-ditto-link-confirm:v1:118:" + attempt + ":" + coldkey + ":" + tail(2),
+      "ditto-coldkey-ditto-link-unlink:v1:118:" + coldkey + ":" + tail(3),
+    ]);
+    expect(signed[0]?.body?.issued_at).toMatch(/\.\d{6}Z$/);
+    expect(
+      calls.filter(({ path }) => path.endsWith(attempt)).map(({ authorization }) => authorization),
+    ).toEqual(["Bearer attempt-secret", "Bearer attempt-secret"]);
+  });
+
+  it("reports a rejected signature and a declined OAuth attempt and allows retry", async () => {
+    clearMinerSession();
+    const signRaw = stubWallet();
+    signRaw.mockRejectedValueOnce(new Error("User rejected the signature"));
+    vi.spyOn(window, "open").mockReturnValue(null);
+    const startBody = vi.fn();
+    serveMiner({}, (path, request) => {
+      if (path === "/public/cla") return Response.json({ netuid: 118 });
+      if (path.endsWith("/status"))
+        return Response.json({ enabled: true, allow_spend_scope: false, link: null });
+      if (path.endsWith("/start")) {
+        startBody(JSON.parse(String(request?.body)));
+        return Response.json({
+          attempt_id: attempt,
+          authorize_url: authorize,
+          expires_in: 600,
+          poll_token: "secret",
+        });
+      }
+      return Response.json({ status: "failed", error: "declined by the Ditto account holder" });
+    });
+    render(() => <ReviewsPage />);
+    await checkWallet();
+    expect(await screen.findByRole("alert")).toHaveTextContent("User rejected the signature");
+    fireEvent.click(screen.getByRole("button", { name: "Check coldkey link" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Link coldkey to Ditto" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("declined by the Ditto account holder"),
+    );
+    expect(screen.queryByRole("checkbox", { name: consent })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Link coldkey to Ditto" })).toBeEnabled();
+    expect(startBody).toHaveBeenCalledWith(expect.objectContaining({ enable_payments: false }));
   });
 });

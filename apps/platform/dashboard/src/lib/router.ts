@@ -168,6 +168,7 @@ export const PAGE_SCOPED_PARAMS: string[] = [
   "ditto",
   "reason",
   "attempt",
+  "coldkey-ditto",
   // The bounty a bounties-page reader opened.
   "bounty",
   // The generator submission a generators-page reader opened.
