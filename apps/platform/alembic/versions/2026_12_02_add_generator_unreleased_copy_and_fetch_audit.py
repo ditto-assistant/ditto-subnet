@@ -1,7 +1,7 @@
 """Add generator unreleased-copy tables/hold columns and generator_scorer fetch audit.
 
 Revision ID: c4e8d2a19f05
-Revises: 5e2a8f4c1d90
+Revises: c4e9b2a17f08
 Create Date: 2026-12-02
 
 SN-520:
@@ -41,7 +41,7 @@ from ditto.db.migration_lock import (
 )
 
 revision: str = "c4e8d2a19f05"
-down_revision: str | Sequence[str] | None = "5e2a8f4c1d90"
+down_revision: str | Sequence[str] | None = "c4e9b2a17f08"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

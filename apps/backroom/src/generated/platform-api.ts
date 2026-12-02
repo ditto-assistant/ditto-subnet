@@ -2038,6 +2038,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/first-seen/proof": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Admin First Seen Proof
+         * @description Return first-seen commitment(s) and Merkle inclusion proofs.
+         *
+         *     Supply exactly one of ``artifact_id``, ``source_sha256``, or
+         *     ``tree_sha256``. Pass ``checkpoint_id`` to anchor proofs for two artifacts
+         *     to one common signed checkpoint for offline ordering verification.
+         */
+        get: operations["get_admin_first_seen_proof_api_v1_admin_first_seen_proof_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/default-generator": {
         parameters: {
             query?: never;
@@ -8923,6 +8947,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/public/first-seen/checkpoints": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Public First Seen Checkpoints
+         * @description List signed periodic Merkle root checkpoints, oldest first.
+         *
+         *     Any verifier can replay from ``since_checkpoint_id=0`` and validate each
+         *     checkpoint's hash chain and Ed25519 signature against
+         *     ``signer_public_keys``. No source, hotkeys, or coldkeys are published.
+         */
+        get: operations["get_public_first_seen_checkpoints_api_v1_public_first_seen_checkpoints_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/first-seen/checkpoints/{checkpoint_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Public First Seen Checkpoint
+         * @description Fetch one signed Merkle checkpoint by its monotonic ``checkpoint_id``.
+         */
+        get: operations["get_public_first_seen_checkpoint_api_v1_public_first_seen_checkpoints__checkpoint_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/public/github-account/{github_user_id}": {
         parameters: {
             query?: never;
@@ -14146,6 +14214,34 @@ export interface components {
             status: "queued" | "leased" | "running" | "succeeded" | "incomplete" | "skipped";
             /** Unmetered */
             unmetered: boolean;
+        };
+        /**
+         * AdminFirstSeenProofResponse
+         * @description Read-only Backroom/admin lookup returning first-seen and inclusion proofs.
+         */
+        AdminFirstSeenProofResponse: {
+            /** Authority Enabled */
+            authority_enabled: boolean;
+            /** Chain Anchor Enabled */
+            chain_anchor_enabled: boolean;
+            /** Enabled */
+            enabled: boolean;
+            first_seen?: components["schemas"]["FirstSeenInclusionProofModel"] | null;
+            /** Lane */
+            lane?: ("agent" | "generator") | null;
+            /** Matches */
+            matches: components["schemas"]["FirstSeenInclusionProofModel"][];
+            /**
+             * Query Kind
+             * @enum {string}
+             */
+            query_kind: "artifact_id" | "source_sha256" | "tree_sha256";
+            /** Query Value */
+            query_value: string;
+            /** Signer Public Keys */
+            signer_public_keys: string[];
+            /** Total Matches */
+            total_matches: number;
         };
         /** AdminGeneratorPrescreenListResponse */
         AdminGeneratorPrescreenListResponse: {
@@ -27818,6 +27914,81 @@ export interface components {
             };
         };
         /**
+         * FirstSeenInclusionProofModel
+         * @description One entry plus its Merkle inclusion path and covering signed checkpoint.
+         */
+        FirstSeenInclusionProofModel: {
+            /** Audit Path */
+            audit_path: components["schemas"]["FirstSeenMerkleStepModel"][];
+            checkpoint?: components["schemas"]["PublicFirstSeenCheckpoint"] | null;
+            /** Checkpoint Pending */
+            checkpoint_pending: boolean;
+            leaf: components["schemas"]["FirstSeenLeafModel"];
+            /** Leaf Index */
+            leaf_index: number;
+            /** Verified */
+            verified: boolean;
+        };
+        /**
+         * FirstSeenLeafModel
+         * @description One signed first-seen commitment leaf (hashes and opaque owner commitment).
+         */
+        FirstSeenLeafModel: {
+            /**
+             * Artifact Id
+             * Format: uuid
+             */
+            artifact_id: string;
+            /**
+             * Backfilled
+             * @default false
+             */
+            backfilled: boolean;
+            /** Entry Hash */
+            entry_hash: string;
+            /** Entry Signature */
+            entry_signature: string;
+            /**
+             * Lane
+             * @enum {string}
+             */
+            lane: "agent" | "generator";
+            /** Leaf Hash */
+            leaf_hash: string;
+            /** Owner Commitment */
+            owner_commitment: string;
+            /** Prev Entry Hash */
+            prev_entry_hash: string;
+            /** Schema Version */
+            schema_version: number;
+            /** Seq */
+            seq: number;
+            /** Signer Key Id */
+            signer_key_id: string;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Tree Sha256 */
+            tree_sha256?: string | null;
+            /**
+             * Uploaded At
+             * Format: date-time
+             */
+            uploaded_at: string;
+        };
+        /**
+         * FirstSeenMerkleStepModel
+         * @description One sibling step in a bottom-up RFC-6962 Merkle audit path.
+         */
+        FirstSeenMerkleStepModel: {
+            /** Hash */
+            hash: string;
+            /**
+             * Side
+             * @enum {string}
+             */
+            side: "left" | "right";
+        };
+        /**
          * FleetRelease
          * @description Which build a screener worker is, as distinct from which policy it screens.
          *
@@ -38642,6 +38813,63 @@ export interface components {
             miner_hotkey: string;
             /** Total */
             total: number;
+        };
+        /**
+         * PublicFirstSeenCheckpoint
+         * @description One signed periodic Merkle root covering log entries ``1..tree_size``.
+         */
+        PublicFirstSeenCheckpoint: {
+            /** Chain Anchor Tx */
+            chain_anchor_tx?: string | null;
+            /** Checkpoint Hash */
+            checkpoint_hash: string;
+            /** Checkpoint Id */
+            checkpoint_id: number;
+            /** First Seq */
+            first_seq: number;
+            /** Head Entry Hash */
+            head_entry_hash: string;
+            /** Last Seq */
+            last_seq: number;
+            /** Merkle Root */
+            merkle_root: string;
+            /** Prev Checkpoint Hash */
+            prev_checkpoint_hash: string;
+            /**
+             * Published At
+             * Format: date-time
+             */
+            published_at: string;
+            /** Schema Version */
+            schema_version: number;
+            /** Signature */
+            signature: string;
+            /** Signer Key Id */
+            signer_key_id: string;
+            /** Tree Size */
+            tree_size: number;
+        };
+        /**
+         * PublicFirstSeenCheckpointsResponse
+         * @description Public read of signed periodic Merkle checkpoints and trusted keys.
+         */
+        PublicFirstSeenCheckpointsResponse: {
+            /** Checkpoints */
+            checkpoints: components["schemas"]["PublicFirstSeenCheckpoint"][];
+            /** Count */
+            count: number;
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Genesis Hash */
+            genesis_hash: string;
+            latest_checkpoint?: components["schemas"]["PublicFirstSeenCheckpoint"] | null;
+            /** Signer Public Keys */
+            signer_public_keys: string[];
         };
         /**
          * PublicGateEvidence
@@ -57466,6 +57694,44 @@ export interface operations {
             };
         };
     };
+    get_admin_first_seen_proof_api_v1_admin_first_seen_proof_get: {
+        parameters: {
+            query?: {
+                artifact_id?: string | null;
+                source_sha256?: string | null;
+                tree_sha256?: string | null;
+                lane?: ("agent" | "generator") | null;
+                checkpoint_id?: number | null;
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminFirstSeenProofResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     admin_register_default_generator_api_v1_admin_generator_competition_default_generator_post: {
         parameters: {
             query?: never;
@@ -70219,6 +70485,69 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PublicFeedbackTrackResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_public_first_seen_checkpoints_api_v1_public_first_seen_checkpoints_get: {
+        parameters: {
+            query?: {
+                since_checkpoint_id?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicFirstSeenCheckpointsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_public_first_seen_checkpoint_api_v1_public_first_seen_checkpoints__checkpoint_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                checkpoint_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicFirstSeenCheckpoint"];
                 };
             };
             /** @description Validation Error */

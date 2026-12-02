@@ -10,6 +10,7 @@ import {
   fetchArtifactFetchAudit,
   fetchValidatorArtifactFetchSummary,
 } from './artifact-fetch-audit.service'
+import { fetchFirstSeenProof } from './first-seen-proof.service'
 import { fetchUploadPaymentProof } from './upload-payment-proof.service'
 import { uploadPaymentProofInputSchema } from '../lib/upload-payment-proof.schemas'
 import { fetchInfraVoids, fetchProviderOutages, voidInfraScores } from './infra-voids.service'
@@ -1077,6 +1078,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
     'Who got source/image URLs before a time; agentId or sha. IPs hashed. See help.',
   get_validator_artifact_fetch_summary:
     'Fleet-wide validator served_source/screened-image fetch counts over a bounded window (default 30d, max 90d). See help.',
+  get_first_seen_proof:
+    'Signed first-seen leaf, RFC-6962 Merkle path and signed checkpoint for an artifactId, sourceSha256 or treeSha256; hashes only, verifiable offline.',
   set_burn_settings:
     'Set burn/payout curve; an allocation owns burn once set. MOVES TAO. See tool help.',
   get_burn_settings:
@@ -2887,6 +2890,21 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     },
     annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchValidatorArtifactFetchSummary(input)))
+
+  registerTool('get_first_seen_proof', {
+    title: 'Get signed first-seen commitment and Merkle inclusion proof',
+    description:
+      'Read the signed append-only first-seen commitment and RFC-6962 Merkle inclusion proof for one artifactId, sourceSha256, or treeSha256 (supply exactly one; optional lane agent|generator and optional checkpointId to pin two proofs to one common signed root for offline ordering verification). Returns leaf hashes, opaque keyed owner_commitment, Merkle audit_path, signed checkpoint root, Ed25519 signature, signer_public_keys, and flags state (enabled, authority_enabled, chain_anchor_enabled). Never returns source bytes, raw hotkeys, or raw coldkeys. Anyone can verify inclusion and strict upload ordering offline against the published public checkpoints without trusting Backroom. Requires backroom:read and changes nothing.',
+    inputSchema: {
+      artifactId: sourceAgentId().optional(),
+      sourceSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      treeSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      lane: z.enum(['agent', 'generator']).optional(),
+      checkpointId: z.number().int().min(1).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    },
+    annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchFirstSeenProof(input)))
 
   registerTool(
     'set_source_release_policy',
