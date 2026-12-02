@@ -882,6 +882,7 @@ describe('Backroom MCP tools', () => {
         'get_source_release_policy',
         'get_agent_source_release_evidence',
         'get_artifact_fetch_audit',
+        'get_validator_artifact_fetch_summary',
         'get_miner_github_link',
         'get_github_contributor_status',
         'get_github_link_revocation_preflight',
@@ -1241,11 +1242,13 @@ describe('Backroom MCP tools', () => {
     // detail in tool help) add 1,579 bytes; keep about 0.5 KB.
     // The SN-508 seed_lane schema on set_inference_concurrency_settings adds
     // 1,383 bytes: measured 260,558 bytes; keep about 0.5 KB.
+    // The SN-522 fleet-wide validator fetch summary tool (one-line summary,
+    // detail in tool help) adds 577 bytes: measured 261,135 bytes; keep ~0.5 KB.
     // The two SN-520 generator unreleased-copy reads
     // (list_generator_unreleased_copy_signals, get_generator_unreleased_copy_signal;
     // one-line summaries, detail in tool help) plus the three generator settings
-    // fields add 1,460 bytes: measured 262,018 bytes; keep about 0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(262_550)
+    // fields add 1,460 bytes: measured 262,595 bytes; keep about 0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(263_100)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
@@ -1319,7 +1322,9 @@ describe('Backroom MCP tools', () => {
       // and agent tarball) measure 31,550; keep about 200 chars.
       // The two one-line clean-board policy summaries (#2911) bring it to ~31,725;
       // keep about 200 chars.
-      31_950,
+      // SN-522 (validator fetch summary) + SN-520 (two generator unreleased-copy
+      // reads) bring it to 31,983; keep about 200 chars.
+      32_200,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
     expect(
@@ -7077,6 +7082,9 @@ describe('Backroom MCP tools', () => {
         stale_window_seconds: 300,
         reported_count: 2,
         online_count: 2,
+        serving_count: 1,
+        source_free_serving_count: 1,
+        require_source_free_screened_images: false,
         validators: [
           {
             validator_hotkey: current,
@@ -7096,6 +7104,8 @@ describe('Backroom MCP tools', () => {
             health: 'healthy',
             scorer_liveness: 'serving',
             bench_serviceability: 'serving',
+            source_free_screened_images: true,
+            scorer_benchmarks_status: 'fresh_verified',
             stack: {
               mode: 'managed',
               compose_schema: 2,
@@ -7109,12 +7119,13 @@ describe('Backroom MCP tools', () => {
                 ollama: null,
               },
             },
-            capabilities: {
+                capabilities: {
               scorer_benchmarks: {
                 status: 'fresh_verified',
                 software_version: '0.64.0',
                 source_revision: revision('d'),
                 supported_bench_versions: [11],
+                source_free_screened_images: true,
               },
             },
             updater_status: {
@@ -7166,12 +7177,39 @@ describe('Backroom MCP tools', () => {
     expect(response.isError).not.toBe(true)
     const body = readJsonResult(response) as {
       online_serving_count: number
+      source_free_serving_count: number
+      online_source_free_serving_count: number
+      source_free_summary: string
+      require_source_free_screened_images: boolean
       software_obsolete_count: number
-      rollout: { software_versions: Array<{ value: string; count: number }> }
-      validators: Array<{ validator_hotkey: string; software_version: string }>
+      rollout: {
+        software_versions: Array<{ value: string; count: number }>
+        source_free_screened_images: Array<{ value: string; count: number; serving_count: number }>
+      }
+      validators: Array<{
+        validator_hotkey: string
+        software_version: string
+        source_free_screened_images: boolean
+        scorer_benchmarks_status: string | null
+      }>
     }
     expect(body.online_serving_count).toBe(1)
+    expect(body.source_free_serving_count).toBe(1)
+    expect(body.online_source_free_serving_count).toBe(1)
+    expect(body.source_free_summary).toBe(
+      '1 of 1 serving validators advertise source-free (1 of 1 online serving)',
+    )
+    expect(body.require_source_free_screened_images).toBe(false)
     expect(body.software_obsolete_count).toBe(1)
+    expect(body.rollout.source_free_screened_images).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ value: 'true', count: 1, serving_count: 1 }),
+        expect.objectContaining({ value: 'false', count: 1, serving_count: 0 }),
+      ]),
+    )
+    const currentRow = body.validators.find((row) => row.validator_hotkey === current)
+    expect(currentRow?.source_free_screened_images).toBe(true)
+    expect(currentRow?.scorer_benchmarks_status).toBe('fresh_verified')
     expect(body.rollout.software_versions).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ value: '0.64.0', count: 1, serving_count: 1 }),
@@ -7184,6 +7222,74 @@ describe('Backroom MCP tools', () => {
     ])
     expect(fetchMock).toHaveBeenLastCalledWith(
       'https://platform-api.heyditto.ai/api/v1/public/validators',
+      expect.objectContaining({ method: 'GET' }),
+    )
+
+    await client.close()
+    await server.close()
+  })
+
+  it('reads fleet-wide validator artifact fetch summary with backroom:read', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const summaryPayload = {
+      requester_kind: 'validator',
+      window_days: 30,
+      window_start: '2026-11-02T00:00:00Z',
+      window_end: '2026-12-02T00:00:00Z',
+      total_fetches: 4,
+      served_source_true_count: 1,
+      served_source_false_count: 3,
+      served_screened_image_true_count: 4,
+      served_screened_image_false_count: 0,
+      served_screened_image_unknown_count: 0,
+      distinct_validator_count: 1,
+      validators_truncated: false,
+      by_endpoint: [
+        {
+          endpoint: 'validator.agent_artifact',
+          served_source: true,
+          served_screened_image: true,
+          fetch_count: 1,
+        },
+        {
+          endpoint: 'validator.agent_artifact',
+          served_source: false,
+          served_screened_image: true,
+          fetch_count: 3,
+        },
+      ],
+      by_validator: [
+        {
+          validator_hotkey_prefix: '5Synth01',
+          validator_hotkey_hash: 'abcdef012345',
+          total_fetches: 4,
+          served_source_true_count: 1,
+          served_source_false_count: 3,
+          served_screened_image_true_count: 4,
+          served_screened_image_false_count: 0,
+          served_screened_image_unknown_count: 0,
+          first_fetched_at: '2026-11-10T00:00:00Z',
+          last_fetched_at: '2026-12-01T00:00:00Z',
+        },
+      ],
+      absence_proves_no_fetch: false,
+      limitations: 'The fetch audit is fail-open.',
+    }
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(summaryPayload))
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const response = await client.callTool({
+      name: 'get_validator_artifact_fetch_summary',
+      arguments: { windowDays: 30 },
+    })
+    expect(response.isError).not.toBe(true)
+    const body = readJsonResult(response) as typeof summaryPayload
+    expect(body.served_source_true_count).toBe(1)
+    expect(body.served_source_false_count).toBe(3)
+    expect(body.absence_proves_no_fetch).toBe(false)
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      'https://platform-api.heyditto.ai/api/v1/admin/artifact-fetch-audit/validator-summary?window_days=30',
       expect.objectContaining({ method: 'GET' }),
     )
 

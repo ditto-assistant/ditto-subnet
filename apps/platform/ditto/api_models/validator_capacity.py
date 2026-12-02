@@ -108,6 +108,7 @@ SlotUnusableReason = Literal[
     "validator_unhealthy",
     "bench_scorer_unverified",
     "bench_software_obsolete",
+    "source_free_required",
     "issuance_paused",
     "platform_slot_cap",
 ]

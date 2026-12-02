@@ -3705,6 +3705,208 @@ class TestArtifact:
             ]
         assert served == [True, False]
 
+    async def test_require_source_free_flag_refuses_tickets_and_never_serves_source(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        upload_id = uuid4()
+        await _seed_ticket(session_maker, agent_id)
+        async with session_maker() as s, s.begin():
+            agent = await s.get(Agent, agent_id)
+            assert agent is not None
+            agent.screened_image_sha256 = "12" * 32
+            agent.screened_image_size_bytes = 123
+            agent.screened_image_id = "sha256:" + "34" * 32
+            agent.screened_image_ref = f"ditto-screen/{agent_id}:latest"
+            agent.screened_image_upload_id = upload_id
+            agent.screened_image_verified_at = datetime.now(UTC)
+
+        # Flag OFF (default): non-source-free validator still receives source URL.
+        assert (
+            app.state.config.validator_compatibility.require_source_free_screened_images
+            is False
+        )
+        _install_db(app, session_maker)
+        _install_chain(app)
+        storage = _install_storage(app)
+        await _seed_validator_heartbeat(
+            session_maker,
+            protocol_version=15,
+            capabilities={
+                "scorer_benchmarks": {
+                    "status": "fresh_verified",
+                    "source_free_screened_images": False,
+                }
+            },
+        )
+        off_response = await client.get(
+            f"/api/v1/validator/agent/{agent_id}/artifact",
+            headers=_artifact_headers(agent_id),
+        )
+        assert off_response.status_code == 200
+        assert off_response.json()["download_url"] is not None
+        assert off_response.json()["screened_image_url"] is not None
+
+        # Enable the flag: artifact route must NEVER serve a source URL even for a
+        # validator that does not advertise source_free_screened_images.
+        app.state.config = replace(
+            app.state.config,
+            validator_compatibility=replace(
+                app.state.config.validator_compatibility,
+                require_source_free_screened_images=True,
+            ),
+        )
+        storage.presigned_get_url.reset_mock()
+        on_response = await client.get(
+            f"/api/v1/validator/agent/{agent_id}/artifact",
+            headers=_artifact_headers(agent_id),
+        )
+        assert on_response.status_code == 200
+        on_body = on_response.json()
+        assert on_body["download_url"] is None
+        assert on_body["screened_image_url"].startswith("https://")
+        image_key = f"{agent_id}/screened-images/{upload_id}.tar"
+        assert [
+            call.kwargs["key"] for call in storage.presigned_get_url.await_args_list
+        ] == [image_key]
+
+        # Ticket issuance refuses a non-source-free validator with HTTP 426.
+        job_refused = await client.post(
+            "/api/v1/validator/job",
+            headers=_AUTH_HEADER,
+            json=_job_payload(slot_id="slot-0"),
+        )
+        assert job_refused.status_code == 426
+        assert "source_free_screened_images" in job_refused.json()["message"]
+
+        # Unverified scorer status with source_free_screened_images=True is refused.
+        await _seed_validator_heartbeat(
+            session_maker,
+            protocol_version=15,
+            capabilities={
+                "scorer_benchmarks": {
+                    "status": "unverified",
+                    "source_free_screened_images": True,
+                }
+            },
+        )
+        unverified_refused = await client.post(
+            "/api/v1/validator/job",
+            headers=_AUTH_HEADER,
+            json=_job_payload(slot_id="slot-0"),
+        )
+        assert unverified_refused.status_code == 426
+        assert "source_free_screened_images" in unverified_refused.json()["message"]
+
+        # Without a screened image, flag ON refuses with 409 and never presigns source.
+        async with session_maker() as s, s.begin():
+            agent = await s.get(Agent, agent_id)
+            assert agent is not None
+            agent.screened_image_sha256 = None
+            agent.screened_image_size_bytes = None
+            agent.screened_image_id = None
+            agent.screened_image_ref = None
+            agent.screened_image_upload_id = None
+            agent.screened_image_verified_at = None
+        storage.presigned_get_url.reset_mock()
+        no_image = await client.get(
+            f"/api/v1/validator/agent/{agent_id}/artifact",
+            headers=_artifact_headers(agent_id),
+        )
+        assert no_image.status_code == 409
+        assert "validator source tarballs are disabled" in no_image.json()["message"]
+        storage.presigned_get_url.assert_not_awaited()
+
+        # Public fleet view surfaces source_free_screened_images, scorer status,
+        # aggregate counts, and critical health + health_reasons when flag is ON.
+        fleet_on = await client.get("/api/v1/public/validators")
+        assert fleet_on.status_code == 200
+        fleet_body = fleet_on.json()
+        assert fleet_body["require_source_free_screened_images"] is True
+        assert fleet_body["source_free_serving_count"] == 0
+        row = fleet_body["validators"][0]
+        assert row["source_free_screened_images"] is False
+        assert row["health"] == "critical"
+        assert any(
+            "source-free screened images required" in reason
+            for reason in row["health_reasons"]
+        )
+
+        # The dashboard operations snapshot applies the exact same source-free gate.
+        ops_on = await client.get("/api/v1/public/operations")
+        assert ops_on.status_code == 200, ops_on.text
+        ops_fleet = ops_on.json()["validators"]
+        assert ops_fleet["require_source_free_screened_images"] is True
+        assert ops_fleet["source_free_serving_count"] == 0
+        ops_row = ops_fleet["validators"][0]
+        assert ops_row["source_free_screened_images"] is False
+        assert ops_row["health"] == "critical"
+        assert any(
+            "source-free screened images required" in reason
+            for reason in ops_row["health_reasons"]
+        )
+
+        # Switching flag back OFF clears the source-free critical health reason.
+        app.state.config = replace(
+            app.state.config,
+            validator_compatibility=replace(
+                app.state.config.validator_compatibility,
+                require_source_free_screened_images=False,
+            ),
+        )
+        fleet_off = await client.get("/api/v1/public/validators")
+        assert fleet_off.status_code == 200
+        off_row = fleet_off.json()["validators"][0]
+        assert fleet_off.json()["require_source_free_screened_images"] is False
+        assert not any(
+            "source-free screened images required" in reason
+            for reason in off_row["health_reasons"]
+        )
+
+        # Verified source-free validator is accepted past the compatibility gate
+        # even when flag is ON.
+        app.state.config = replace(
+            app.state.config,
+            validator_compatibility=replace(
+                app.state.config.validator_compatibility,
+                require_source_free_screened_images=True,
+            ),
+        )
+        await _seed_validator_heartbeat(
+            session_maker,
+            protocol_version=15,
+            capabilities={
+                "scorer_benchmarks": {
+                    "status": "fresh_verified",
+                    "source_free_screened_images": True,
+                }
+            },
+        )
+        verified_job = await client.post(
+            "/api/v1/validator/job",
+            headers=_AUTH_HEADER,
+            json=_job_payload(slot_id="slot-0"),
+        )
+        assert verified_job.status_code != 426
+
+        # Non-validator routes (e.g. admin screening artifact) remain untouched
+        # even when require_source_free_screened_images is True.
+        admin_token = "test-admin-token-for-source-free-regression"
+        app.state.config = replace(app.state.config, admin_api_token=admin_token)
+        storage.presigned_get_url.reset_mock()
+        admin_artifact = await client.get(
+            f"/api/v1/admin/screening-submissions/{agent_id}/artifact",
+            headers={
+                "Authorization": f"Bearer {admin_token}",
+                "X-Admin-Actor": "operator@example.com",
+            },
+        )
+        assert admin_artifact.status_code == 200, admin_artifact.text
+        assert admin_artifact.json()["download_url"] is not None
+
     async def test_without_open_ticket_returns_409(
         self,
         app: FastAPI,

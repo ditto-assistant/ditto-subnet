@@ -10990,6 +10990,12 @@ class ArtifactFetchAudit(Base):
             "fetched_at",
             "seq",
         ),
+        # Fleet-wide validator source-fetch summaries over a bounded window.
+        Index(
+            "artifact_fetch_audit_validator_fetched_idx",
+            "fetched_at",
+            postgresql_where=text("requester_kind = 'validator'"),
+        ),
     )
 
 

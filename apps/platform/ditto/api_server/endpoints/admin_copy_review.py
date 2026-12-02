@@ -5,12 +5,12 @@ import hashlib
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from sqlalchemy import String, exists, false, func, or_, select
+from sqlalchemy import Boolean, String, case, exists, false, func, or_, select
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Load, defer, undefer_group
@@ -42,6 +42,9 @@ from ditto.api_models.artifact_fetch_audit import (
 from ditto.api_models.artifact_fetch_audit import (
     ArtifactFetchAuditRow,
     ArtifactFetchRequesterSummary,
+    ValidatorArtifactFetchEndpointCount,
+    ValidatorArtifactFetchSummary,
+    ValidatorArtifactFetchValidatorCount,
 )
 from ditto.api_models.source_release_evidence import SourceReleaseEvidence
 from ditto.api_models.ticket_status import TicketStatus
@@ -196,6 +199,9 @@ async def get_agent_source_release_evidence(
 
 
 _FETCH_AUDIT_IP_DOMAIN = b"ditto-artifact-fetch-audit-ip:v1:"
+_FETCH_AUDIT_VALIDATOR_DOMAIN = b"ditto-artifact-fetch-audit-validator:v1:"
+_VALIDATOR_SUMMARY_MAX_VALIDATORS = 200
+_VALIDATOR_HOTKEY_PREFIX_LEN = 8
 _SHA256_HEX = r"^[0-9a-f]{64}$"
 
 
@@ -203,6 +209,14 @@ def _hashed_ip(address: str | None) -> str | None:
     if not address:
         return None
     return hashlib.sha256(_FETCH_AUDIT_IP_DOMAIN + address.encode()).hexdigest()[:16]
+
+
+def _validator_hotkey_digest(hotkey: str) -> tuple[str, str]:
+    prefix = hotkey[:_VALIDATOR_HOTKEY_PREFIX_LEN]
+    digest = hashlib.sha256(
+        _FETCH_AUDIT_VALIDATOR_DOMAIN + hotkey.encode()
+    ).hexdigest()[:12]
+    return prefix, digest
 
 
 @router.get("/artifact-fetch-audit", response_model=ArtifactFetchAuditView)
@@ -346,6 +360,205 @@ async def get_artifact_fetch_audit(
         truncated=total > len(rows),
         requesters=sorted(summaries.values(), key=lambda s: s.first_fetched_at),
         rows=rows,
+    )
+
+
+@router.get(
+    "/artifact-fetch-audit/validator-summary",
+    response_model=ValidatorArtifactFetchSummary,
+)
+async def get_validator_artifact_fetch_summary(
+    _admin: AdminDep,
+    session: SessionDep,
+    window_days: Annotated[int, Query(ge=1, le=90)] = 30,
+    before: datetime | None = None,
+) -> ValidatorArtifactFetchSummary:
+    """Fleet-wide validator artifact fetch counts over a bounded window.
+
+    Aggregates ``artifact_fetch_audit`` rows where ``requester_kind = 'validator'``
+    and ``fetched_at`` falls inside ``[before - window_days, before)``, grouped by
+    endpoint, ``served_source``, ``served_screened_image``, and truncated
+    validator hotkey prefix/hash. Uses the partial index
+    ``artifact_fetch_audit_validator_fetched_idx`` so the read stays bounded.
+    """
+    window_end = before or datetime.now(UTC)
+    if window_end.tzinfo is None:
+        window_end = window_end.replace(tzinfo=UTC)
+    window_start = window_end - timedelta(days=window_days)
+
+    served_source_raw = ArtifactFetchAudit.detail.op("->>")("served_source")
+    served_source_expr = sa_cast(
+        case((served_source_raw == "false", False), else_=True),
+        Boolean,
+    )
+    served_image_raw = ArtifactFetchAudit.detail.op("->>")("served_screened_image")
+    served_image_expr = sa_cast(
+        case(
+            (served_image_raw == "true", True),
+            (served_image_raw == "false", False),
+            else_=None,
+        ),
+        Boolean,
+    )
+
+    scope = (
+        ArtifactFetchAudit.requester_kind == "validator",
+        ArtifactFetchAudit.fetched_at >= window_start,
+        ArtifactFetchAudit.fetched_at < window_end,
+    )
+
+    endpoint_rows = (
+        await session.execute(
+            select(
+                ArtifactFetchAudit.endpoint,
+                served_source_expr.label("served_source"),
+                served_image_expr.label("served_screened_image"),
+                func.count().label("fetch_count"),
+            )
+            .where(*scope)
+            .group_by(
+                ArtifactFetchAudit.endpoint,
+                served_source_expr,
+                served_image_expr,
+            )
+            .order_by(
+                ArtifactFetchAudit.endpoint,
+                served_source_expr.desc(),
+                served_image_expr.desc().nullslast(),
+            )
+        )
+    ).all()
+
+    total_fetches = 0
+    served_source_true_count = 0
+    served_source_false_count = 0
+    served_screened_image_true_count = 0
+    served_screened_image_false_count = 0
+    served_screened_image_unknown_count = 0
+    by_endpoint: list[ValidatorArtifactFetchEndpointCount] = []
+    for row in endpoint_rows:
+        count = int(row.fetch_count)
+        served_source = bool(row.served_source)
+        served_image = (
+            None
+            if row.served_screened_image is None
+            else bool(row.served_screened_image)
+        )
+        total_fetches += count
+        if served_source:
+            served_source_true_count += count
+        else:
+            served_source_false_count += count
+        if served_image is True:
+            served_screened_image_true_count += count
+        elif served_image is False:
+            served_screened_image_false_count += count
+        else:
+            served_screened_image_unknown_count += count
+        by_endpoint.append(
+            ValidatorArtifactFetchEndpointCount(
+                endpoint=str(row.endpoint),
+                served_source=served_source,
+                served_screened_image=served_image,
+                fetch_count=count,
+            )
+        )
+
+    validator_rows = (
+        await session.execute(
+            select(
+                ArtifactFetchAudit.requester_id,
+                served_source_expr.label("served_source"),
+                served_image_expr.label("served_screened_image"),
+                func.count().label("fetch_count"),
+                func.min(ArtifactFetchAudit.fetched_at).label("first_fetched_at"),
+                func.max(ArtifactFetchAudit.fetched_at).label("last_fetched_at"),
+            )
+            .where(*scope, ArtifactFetchAudit.requester_id.is_not(None))
+            .group_by(
+                ArtifactFetchAudit.requester_id,
+                served_source_expr,
+                served_image_expr,
+            )
+        )
+    ).all()
+
+    by_validator_map: dict[tuple[str, str], ValidatorArtifactFetchValidatorCount] = {}
+    for vrow in validator_rows:
+        requester_id = str(vrow.requester_id)
+        prefix, digest = _validator_hotkey_digest(requester_id)
+        count = int(vrow.fetch_count)
+        served_source = bool(vrow.served_source)
+        served_image = (
+            None
+            if vrow.served_screened_image is None
+            else bool(vrow.served_screened_image)
+        )
+        first_at = cast(datetime, vrow.first_fetched_at)
+        last_at = cast(datetime, vrow.last_fetched_at)
+        if first_at.tzinfo is None:
+            first_at = first_at.replace(tzinfo=UTC)
+        if last_at.tzinfo is None:
+            last_at = last_at.replace(tzinfo=UTC)
+        key = (prefix, digest)
+        entry = by_validator_map.get(key)
+        if entry is None:
+            by_validator_map[key] = ValidatorArtifactFetchValidatorCount(
+                validator_hotkey_prefix=prefix,
+                validator_hotkey_hash=digest,
+                total_fetches=count,
+                served_source_true_count=count if served_source else 0,
+                served_source_false_count=0 if served_source else count,
+                served_screened_image_true_count=count if served_image is True else 0,
+                served_screened_image_false_count=count if served_image is False else 0,
+                served_screened_image_unknown_count=count
+                if served_image is None
+                else 0,
+                first_fetched_at=first_at,
+                last_fetched_at=last_at,
+            )
+        else:
+            entry.total_fetches += count
+            if served_source:
+                entry.served_source_true_count += count
+            else:
+                entry.served_source_false_count += count
+            if served_image is True:
+                entry.served_screened_image_true_count += count
+            elif served_image is False:
+                entry.served_screened_image_false_count += count
+            else:
+                entry.served_screened_image_unknown_count += count
+            if first_at < entry.first_fetched_at:
+                entry.first_fetched_at = first_at
+            if last_at > entry.last_fetched_at:
+                entry.last_fetched_at = last_at
+
+    sorted_validators = sorted(
+        by_validator_map.values(),
+        key=lambda item: (
+            -item.served_source_true_count,
+            -item.total_fetches,
+            item.validator_hotkey_hash,
+        ),
+    )
+    distinct_validator_count = len(sorted_validators)
+    validators_truncated = distinct_validator_count > _VALIDATOR_SUMMARY_MAX_VALIDATORS
+    return ValidatorArtifactFetchSummary(
+        requester_kind="validator",
+        window_days=window_days,
+        window_start=window_start,
+        window_end=window_end,
+        total_fetches=total_fetches,
+        served_source_true_count=served_source_true_count,
+        served_source_false_count=served_source_false_count,
+        served_screened_image_true_count=served_screened_image_true_count,
+        served_screened_image_false_count=served_screened_image_false_count,
+        served_screened_image_unknown_count=served_screened_image_unknown_count,
+        distinct_validator_count=distinct_validator_count,
+        validators_truncated=validators_truncated,
+        by_endpoint=by_endpoint,
+        by_validator=sorted_validators[:_VALIDATOR_SUMMARY_MAX_VALIDATORS],
     )
 
 

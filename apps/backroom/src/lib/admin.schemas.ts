@@ -5663,6 +5663,8 @@ export const validatorFleetObservabilityMemberSchema = z
     bench_serviceability: z
       .enum(['serving', 'scorer_unverified', 'software_obsolete'])
       .catch('serving'),
+    source_free_screened_images: z.boolean().optional(),
+    scorer_benchmarks_status: z.string().nullish().catch(null),
     system_metrics: z
       .object({
         disk_percent: z.number().int().min(0).max(100).nullish().catch(null),
@@ -5731,6 +5733,7 @@ export const validatorFleetObservabilityMemberSchema = z
               .array(z.number().int())
               .nullish()
               .catch(null),
+            source_free_screened_images: z.boolean().catch(false),
           })
           .nullish()
           .catch(null),
@@ -5738,41 +5741,50 @@ export const validatorFleetObservabilityMemberSchema = z
       .nullish()
       .catch(null),
   })
-  .transform((member) => ({
-    validator_hotkey: member.validator_hotkey,
-    software_version: member.software_version,
-    protocol_version: member.protocol_version > 0 ? member.protocol_version : null,
-    online: member.online,
-    health: member.health,
-    scorer_liveness: member.scorer_liveness,
-    health_reasons: member.health_reasons,
-    bench_serviceability: member.bench_serviceability,
-    admission: member.admission,
-    issuance_paused: member.issuance_paused,
-    configured_slots: member.configured_slots,
-    allowed_slots: member.allowed_slots,
-    memory_admitted_slots: member.memory_admitted_slots ?? null,
-    memory_required_mib: member.memory_required_mib ?? null,
-    memory_note: member.memory_note ?? null,
-    healthy_slot_count: member.healthy_slots.length,
-    active_benchmark_count: member.active_benchmarks.length,
-    confirmation_benchmark_count: member.confirmation_benchmarks.length,
-    active_benchmarks: member.active_benchmarks.slice(0, 8).flatMap((raw) => {
-      const parsed = validatorRunProgressSchema.safeParse(raw)
-      return parsed.success ? [parsed.data] : []
-    }),
-    orphaned_slot_count: member.orphaned_slots.length,
-    claimed_slots: member.claimed_slots,
-    disk_percent: member.system_metrics?.disk_percent ?? null,
-    cpu_percent: member.system_metrics?.cpu_percent ?? null,
-    memory_percent: member.system_metrics?.memory_percent ?? null,
-    host_specs: member.host_specs ?? null,
-    reported_at: member.reported_at,
-    seen_at: member.seen_at,
-    stack: member.stack,
-    scorer: member.capabilities?.scorer_benchmarks ?? null,
-    updater_status: member.updater_status ?? null,
-  }))
+  .transform((member) => {
+    const scorer = member.capabilities?.scorer_benchmarks ?? null
+    const scorerStatus = member.scorer_benchmarks_status ?? scorer?.status ?? null
+    const sourceFree =
+      member.source_free_screened_images ??
+      (scorer?.status === 'fresh_verified' && scorer?.source_free_screened_images === true)
+    return {
+      validator_hotkey: member.validator_hotkey,
+      software_version: member.software_version,
+      protocol_version: member.protocol_version > 0 ? member.protocol_version : null,
+      online: member.online,
+      health: member.health,
+      scorer_liveness: member.scorer_liveness,
+      health_reasons: member.health_reasons,
+      bench_serviceability: member.bench_serviceability,
+      source_free_screened_images: sourceFree,
+      scorer_benchmarks_status: scorerStatus,
+      admission: member.admission,
+      issuance_paused: member.issuance_paused,
+      configured_slots: member.configured_slots,
+      allowed_slots: member.allowed_slots,
+      memory_admitted_slots: member.memory_admitted_slots ?? null,
+      memory_required_mib: member.memory_required_mib ?? null,
+      memory_note: member.memory_note ?? null,
+      healthy_slot_count: member.healthy_slots.length,
+      active_benchmark_count: member.active_benchmarks.length,
+      confirmation_benchmark_count: member.confirmation_benchmarks.length,
+      active_benchmarks: member.active_benchmarks.slice(0, 8).flatMap((raw) => {
+        const parsed = validatorRunProgressSchema.safeParse(raw)
+        return parsed.success ? [parsed.data] : []
+      }),
+      orphaned_slot_count: member.orphaned_slots.length,
+      claimed_slots: member.claimed_slots,
+      disk_percent: member.system_metrics?.disk_percent ?? null,
+      cpu_percent: member.system_metrics?.cpu_percent ?? null,
+      memory_percent: member.system_metrics?.memory_percent ?? null,
+      host_specs: member.host_specs ?? null,
+      reported_at: member.reported_at,
+      seen_at: member.seen_at,
+      stack: member.stack,
+      scorer,
+      updater_status: member.updater_status ?? null,
+    }
+  })
 
 export const validatorFleetObservabilitySchema = z.object({
   generated_at: z.string(),
@@ -5781,6 +5793,7 @@ export const validatorFleetObservabilitySchema = z.object({
   stale_window_seconds: z.number().int().positive().nullish().default(null),
   reported_count: z.number().int().nonnegative().nullish().default(null),
   online_count: z.number().int().nonnegative().nullish().default(null),
+  require_source_free_screened_images: z.boolean().catch(false),
   validators: z.array(validatorFleetObservabilityMemberSchema).catch([]),
 })
 
@@ -10924,6 +10937,7 @@ const validatorCapacitySlotSchema = z.object({
       'validator_unhealthy',
       'bench_scorer_unverified',
       'bench_software_obsolete',
+      'source_free_required',
       'issuance_paused',
       'platform_slot_cap',
     ])

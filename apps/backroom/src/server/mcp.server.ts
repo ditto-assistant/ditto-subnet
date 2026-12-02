@@ -6,7 +6,10 @@ import {
   githubRevocationReadInputSchema, githubRevocationWriteInputSchema,
 } from '../lib/contributor.schemas'
 import { fetchAgentSourceReleaseEvidence } from './source-release-evidence.service'
-import { fetchArtifactFetchAudit } from './artifact-fetch-audit.service'
+import {
+  fetchArtifactFetchAudit,
+  fetchValidatorArtifactFetchSummary,
+} from './artifact-fetch-audit.service'
 import { fetchUploadPaymentProof } from './upload-payment-proof.service'
 import { uploadPaymentProofInputSchema } from '../lib/upload-payment-proof.schemas'
 import { fetchInfraVoids, fetchProviderOutages, voidInfraScores } from './infra-voids.service'
@@ -1025,7 +1028,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_validator_slot_settings:
     'Read slot/disk policy, per-validator overrides, round reservation, per-validator fleet sizing and history (default 0). A validator advertising above cap is not an underutilized host.',
   get_validator_fleet:
-    'Read validator heartbeats, stack identity, scorer round/dueling-slice versions, and version histograms.',
+    'Read validator heartbeats, stack identity, scorer source-free/round/dueling-slice status, and version histograms.',
   get_scoring_lease_settings:
     'Read the scoring ticket TTL for new leases, bounds, and history.',
   set_scoring_lease_settings:
@@ -1072,6 +1075,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
     'Exact-SHA public handoffs versus candidate upload; derived eligibility is not publication proof. Missing audit is unknown, not private. See tool help.',
   get_artifact_fetch_audit:
     'Who got source/image URLs before a time; agentId or sha. IPs hashed. See help.',
+  get_validator_artifact_fetch_summary:
+    'Fleet-wide validator served_source/screened-image fetch counts over a bounded window (default 30d, max 90d). See help.',
   set_burn_settings:
     'Set burn/payout curve; an allocation owns burn once set. MOVES TAO. See tool help.',
   get_burn_settings:
@@ -2873,6 +2878,16 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchArtifactFetchAudit(input)))
 
+  registerTool('get_validator_artifact_fetch_summary', {
+    title: 'Get fleet-wide validator artifact fetch summary',
+    description: 'Summarize validator artifact fetches (requester_kind=validator) across the fleet for a bounded time window (windowDays defaults to 30, max 90; before defaults to now). Returns totals and counts grouped by endpoint, served_source (true/false), and served_screened_image (true/false/null), plus per-validator counts identified only by a short hotkey prefix and 12-char keyed hash (never full hotkeys). Carries absence_proves_no_fetch=false because the underlying audit is fail-open: missing rows never prove an artifact was not served. Requires backroom:read and changes nothing.',
+    inputSchema: {
+      windowDays: z.number().int().min(1).max(90).optional(),
+      before: z.string().optional(),
+    },
+    annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchValidatorArtifactFetchSummary(input)))
+
   registerTool(
     'set_source_release_policy',
     {
@@ -3649,7 +3664,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Get validator fleet',
       description:
-        'Read the platform public validator heartbeat view with the identity the slot-cap console drops. Each row keeps software_version, protocol_version, stack component revisions (ditto_subnet, dittobench_api, model_relay, sandbox), scorer probe identity, updater current/candidate versions and updater self-refresh evidence, bench_serviceability, host metrics, host_specs (CPUs, RAM MiB, root disk GiB, architecture; heartbeat v32+, null on older validators), live work counts, and claimed_slots (signed occupancy before ticket confirmation). active_benchmarks includes up to eight ticket-bound aggregate progress entries: agent_id, slot_id, bench_version, started_at, stage, completed_checks, total_checks, percent, stalled, and purpose. Missing progress is unknown, not zero; pair with reported_at and online before judging freshness. Calibration manifests, private run tokens, and per-case data are stripped. The rollout histogram is computed on the whole fleet before any hotkey filter or page, so online_serving_count and version buckets answer "is this SHA on enough validators" without paging. A missing updater_status is heartbeat protocol older than v23, not a failed update; self_refresh_installed is explicit from v26 onward. software_obsolete validators are issued no scoring work. Requires backroom:read; a failed fleet read is an error, never an empty fleet.',
+        'Read the platform public validator heartbeat view with the identity the slot-cap console drops. Each row keeps software_version, protocol_version, stack component revisions (ditto_subnet, dittobench_api, model_relay, sandbox), scorer probe identity, source_free_screened_images and scorer_benchmarks_status (fresh_verified is required for source-free), updater current/candidate versions and updater self-refresh evidence, bench_serviceability, host metrics, host_specs (CPUs, RAM MiB, root disk GiB, architecture; heartbeat v32+, null on older validators), live work counts, and claimed_slots (signed occupancy before ticket confirmation). active_benchmarks includes up to eight ticket-bound aggregate progress entries: agent_id, slot_id, bench_version, started_at, stage, completed_checks, total_checks, percent, stalled, and purpose. Missing progress is unknown, not zero; pair with reported_at and online before judging freshness. Calibration manifests, private run tokens, and per-case data are stripped. The rollout histogram and source-free counts (require_source_free_screened_images, source_free_serving_count, online_source_free_serving_count, source_free_summary, rollout.source_free_screened_images) are computed on the whole fleet before any hotkey filter or page, so online_serving_count, source-free adoption, and version buckets answer rollout readiness without paging. A missing updater_status is heartbeat protocol older than v23, not a failed update; self_refresh_installed is explicit from v26 onward. software_obsolete validators are issued no scoring work. Requires backroom:read; a failed fleet read is an error, never an empty fleet.',
       inputSchema: {
         validatorHotkey: z.string().min(1).max(64).optional(),
         ...MCP_PAGINATION_INPUT,

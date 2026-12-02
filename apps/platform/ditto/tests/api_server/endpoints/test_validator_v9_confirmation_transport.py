@@ -52,11 +52,16 @@ from ditto.api_server.confirmation_profile_installation import (
     installed_confirmation_verification_profiles,
 )
 from ditto.api_server.confirmation_wire import completion_report_from_go_dimensions
-from ditto.api_server.dependencies import get_chain_client, get_session
+from ditto.api_server.dependencies import (
+    get_chain_client,
+    get_session,
+    get_storage_client,
+)
 from ditto.api_server.endpoints import inference as inference_mod
 from ditto.api_server.endpoints import validator_confirmation as confirmation_mod
 from ditto.api_server.endpoints.inference import _proxy_message
 from ditto.api_server.endpoints.validator_confirmation import (
+    v9_confirmation_artifact_signing_message,
     v9_confirmation_claim_signing_message,
     v9_confirmation_fail_signing_message,
     v9_confirmation_prepare_signing_message,
@@ -65,6 +70,7 @@ from ditto.api_server.endpoints.validator_confirmation import (
 from ditto.chain.models import NeuronInfo
 from ditto.db.models import (
     Agent,
+    ArtifactFetchAudit,
     BenchmarkRollout,
     ConfirmationBudgetDay,
     ConfirmationBudgetReservation,
@@ -77,6 +83,7 @@ from ditto.db.models import (
     ConfirmationInferenceRequest,
     ConfirmationScore,
     Score,
+    ValidatorHeartbeat,
     ValidatorSlotSettingsRevision,
     ValidatorTicket,
 )
@@ -3801,3 +3808,154 @@ class TestV9ConfirmationFailureRecovery:
         assert budget.revision == 2
         assert budget.outstanding_reserved_microusd == 0
         assert budget.settled_microusd == reservation.reserved_microusd
+
+
+class TestConfirmationSourceFreeFlag:
+    async def test_source_free_flag_gates_claim_and_withholds_source(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_transport(app, session_maker)
+        storage = MagicMock()
+        storage.presigned_get_url = AsyncMock(
+            side_effect=lambda *, key, expires_in: (
+                f"https://storage.test/{key}?exp={expires_in}"
+            )
+        )
+        app.dependency_overrides[get_storage_client] = lambda: storage
+        seeded = await _seed_bundle(session_maker)
+        upload_id = uuid4()
+        async with session_maker() as session, session.begin():
+            agent = await session.get(Agent, seeded.agent_id)
+            assert agent is not None
+            agent.screened_image_sha256 = "12" * 32
+            agent.screened_image_size_bytes = 123
+            agent.screened_image_id = "sha256:" + "34" * 32
+            agent.screened_image_ref = f"ditto-screen/{seeded.agent_id}:latest"
+            agent.screened_image_upload_id = upload_id
+            agent.screened_image_verified_at = datetime.now(UTC)
+
+        def _artifact_headers(bundle_id: UUID, ticket_id: UUID) -> dict[str, str]:
+            nonce = uuid4()
+            requested_at = datetime.now(UTC)
+            msg = v9_confirmation_artifact_signing_message(
+                validator_hotkey=VALIDATOR_KEYPAIR.ss58_address,
+                bundle_id=bundle_id,
+                ticket_id=ticket_id,
+                nonce=nonce,
+                requested_at=requested_at,
+            )
+            return {
+                "X-Validator-Hotkey": VALIDATOR_KEYPAIR.ss58_address,
+                "X-Confirmation-Ticket-Id": str(ticket_id),
+                "X-Confirmation-Nonce": str(nonce),
+                "X-Confirmation-Requested-At": requested_at.isoformat(),
+                "X-Confirmation-Signature": VALIDATOR_KEYPAIR.sign(msg).hex(),
+            }
+
+        # Flag OFF (default): non-source-free validator claims and gets both URLs.
+        compat = app.state.config.validator_compatibility
+        assert compat.require_source_free_screened_images is False
+        claimed = await _claim(client)
+        assert claimed.status_code == 200, claimed.text
+        ticket_id = UUID(claimed.json()["ticket_id"])
+
+        artifact_url = (
+            f"/api/v1/validator/v9-confirmation/bundle/{seeded.bundle_id}/artifact"
+        )
+        off_resp = await client.get(
+            artifact_url, headers=_artifact_headers(seeded.bundle_id, ticket_id)
+        )
+        assert off_resp.status_code == 200, off_resp.text
+        assert off_resp.json()["download_url"] is not None
+        assert off_resp.json()["screened_image_url"] is not None
+
+        # Turn flag ON: confirmation artifact route NEVER returns source URL.
+        app.state.config = replace(
+            app.state.config,
+            validator_compatibility=replace(
+                app.state.config.validator_compatibility,
+                require_source_free_screened_images=True,
+            ),
+        )
+        storage.presigned_get_url.reset_mock()
+        on_resp = await client.get(
+            artifact_url, headers=_artifact_headers(seeded.bundle_id, ticket_id)
+        )
+        assert on_resp.status_code == 200, on_resp.text
+        assert on_resp.json()["download_url"] is None
+        assert on_resp.json()["screened_image_url"].startswith("https://")
+        assert [
+            call.kwargs["key"] for call in storage.presigned_get_url.await_args_list
+        ] == [f"{seeded.agent_id}/screened-images/{upload_id}.tar"]
+
+        # Without a screened image, flag ON refuses with 409 and never presigns source.
+        async with session_maker() as session, session.begin():
+            agent = await session.get(Agent, seeded.agent_id)
+            assert agent is not None
+            agent.screened_image_sha256 = None
+            agent.screened_image_size_bytes = None
+            agent.screened_image_id = None
+            agent.screened_image_ref = None
+            agent.screened_image_upload_id = None
+            agent.screened_image_verified_at = None
+        storage.presigned_get_url.reset_mock()
+        no_image = await client.get(
+            artifact_url, headers=_artifact_headers(seeded.bundle_id, ticket_id)
+        )
+        assert no_image.status_code == 409
+        storage.presigned_get_url.assert_not_awaited()
+
+        # New confirmation claim on another slot without source-free gets 426.
+        now = datetime.now(UTC)
+        async with session_maker() as session, session.begin():
+            session.add(
+                ValidatorHeartbeat(
+                    validator_hotkey=VALIDATOR_KEYPAIR.ss58_address,
+                    software_version="0.520.0",
+                    protocol_version=36,
+                    code_digest="a" * 64,
+                    signature="00" * 64,
+                    state="idle",
+                    reported_at=now,
+                    seen_at=now,
+                    capabilities={
+                        "scorer_benchmarks": {
+                            "status": "fresh_verified",
+                            "source_free_screened_images": False,
+                        }
+                    },
+                )
+            )
+        refused_claim = await _claim(
+            client, payload=_claim_payload(slot_id="longmem-1")
+        )
+        assert refused_claim.status_code == 426
+        assert "source_free_screened_images" in refused_claim.json()["message"]
+
+        # Once fresh_verified source_free_screened_images=True is advertised,
+        # the compatibility gate passes (204 because no other pending bundle).
+        async with session_maker() as session, session.begin():
+            hb = await session.get(ValidatorHeartbeat, VALIDATOR_KEYPAIR.ss58_address)
+            assert hb is not None
+            hb.capabilities = {
+                "scorer_benchmarks": {
+                    "status": "fresh_verified",
+                    "source_free_screened_images": True,
+                }
+            }
+        accepted_claim = await _claim(
+            client, payload=_claim_payload(slot_id="longmem-1")
+        )
+        assert accepted_claim.status_code == 204
+
+        async with session_maker() as session:
+            audit_flags = [
+                (row.detail or {}).get("served_source")
+                for row in await session.scalars(
+                    select(ArtifactFetchAudit).order_by(ArtifactFetchAudit.seq)
+                )
+            ]
+        assert audit_flags == [True, False]
