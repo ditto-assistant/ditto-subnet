@@ -54,6 +54,11 @@ from ditto.api_server.validator_names import (
 )
 from ditto.chain import ChainConfig, parse_chain_config_from_env
 from ditto.db import PostgresConfig, parse_postgres_config_from_env
+from ditto.first_seen_log import (
+    FirstSeenSigner,
+    parse_ed25519_public_key,
+    parse_ed25519_seed,
+)
 from ditto_screening_protocol.treasury import TreasuryEmissionPolicy
 from ditto_screening_protocol.treasury_approval import (
     TreasuryPolicyApproval,
@@ -292,6 +297,80 @@ class EfficiencyBonusConfig:
     previous active cohort's median memory_mean once one exists."""
 
 
+DEFAULT_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS = 300
+MIN_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS = 10
+
+
+@dataclass(frozen=True)
+class FirstSeenLogConfig:
+    """Signed append-only first-seen commitment log knobs (SN-521).
+
+    Every feature flag lands default OFF: with ``enabled=False`` no log entry
+    is written on upload, no checkpoint publisher task starts, and behavior is
+    identical to before. Signing reuses either an explicit config-provided
+    Ed25519 seed (``DITTO_FIRST_SEEN_LOG_SIGNING_KEY``) or Platform's existing
+    moderation role key (``DITTO_MODERATION_AUDIT_SIGNING_KEY``) with strict
+    cryptographic domain separation — no new secrets infrastructure.
+    """
+
+    enabled: bool = False
+    """Master switch (``DITTO_FIRST_SEEN_LOG_ENABLED``) for upload commitment
+    logging and periodic signed Merkle checkpoint publication."""
+
+    authority_enabled: bool = False
+    """Separate switch (``DITTO_FIRST_SEEN_AUTHORITY_ENABLED``) letting
+    ``unreleased_copy`` and the generator copy check treat the first-seen log
+    as the authority for "uploaded strictly before"."""
+
+    first_seen_chain_anchor: bool = False
+    """Stub flag (``DITTO_FIRST_SEEN_CHAIN_ANCHOR``), default OFF. On-chain
+    anchoring is not implemented yet; enabling raises ``NotImplementedError``
+    in the anchor hook."""
+
+    checkpoint_interval_seconds: int = DEFAULT_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS
+    """Interval in seconds between periodic signed Merkle checkpoints
+    (``DITTO_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS``)."""
+
+    signing_key_hex: str | None = None
+    """32-byte Ed25519 signing seed (hex). Never logged or returned."""
+
+    previous_public_keys_hex: tuple[str, ...] = ()
+    """Rotated prior Ed25519 public keys (hex) kept for historical verification."""
+
+    owner_hmac_key_hex: str | None = None
+    """Optional 32-byte HMAC key (hex) for ``owner_commitment``; derived via
+    HKDF-SHA256 from ``signing_key_hex`` when unset."""
+
+    signing_key_source: str = "none"
+    """Non-secret provenance label: ``first_seen_env``, ``moderation_audit_env``,
+    or ``none``."""
+
+    def build_signer(self) -> FirstSeenSigner | None:
+        if not self.signing_key_hex:
+            return None
+        return FirstSeenSigner.from_seeds(
+            self.signing_key_hex,
+            owner_hmac_key_hex=self.owner_hmac_key_hex,
+            previous_public_keys_hex=self.previous_public_keys_hex,
+        )
+
+    def published_public_keys_hex(self) -> list[str]:
+        """Public Ed25519 keys trusted for verifying checkpoints and entries."""
+        keys: list[str] = []
+        if self.signing_key_hex:
+            try:
+                signer = self.build_signer()
+            except ValueError:
+                signer = None
+            if signer is not None:
+                return signer.published_public_keys_hex()
+        for item in self.previous_public_keys_hex:
+            cleaned = item.strip().lower()
+            if cleaned and cleaned not in keys:
+                keys.append(cleaned)
+        return keys
+
+
 @dataclass(frozen=True)
 class ApiServerConfig:
     """Resolved configuration for the API server process.
@@ -518,6 +597,9 @@ class ApiServerConfig:
     """Byte cap on any request body without a tighter route cap
     (``DITTO_REQUEST_BODY_MAX_BYTES``). See
     :mod:`ditto.api_server.middleware.request_body_limit`."""
+
+    first_seen_log: FirstSeenLogConfig = field(default_factory=FirstSeenLogConfig)
+    """Signed append-only first-seen commitment log knobs (SN-521); default-off."""
 
 
 _VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
@@ -951,6 +1033,7 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         ath_review_queue_slo=parse_ath_review_queue_slo_config_from_env(),
         public_rate_limit_per_minute=public_rate_limit_per_minute,
         request_body_max_bytes=request_body_max_bytes,
+        first_seen_log=parse_first_seen_log_config_from_env(),
     )
 
 
@@ -1067,6 +1150,7 @@ def check_config(config: ApiServerConfig) -> None:
     check_private_preparation_config(config.private_preparation)
     check_ditto_link_config(config.ditto_link)
     check_github_link_config(config.github_link)
+    check_first_seen_log_config(config.first_seen_log)
     if not 1 <= config.port <= 65535:
         raise ApiServerConfigError(f"port out of range: {config.port}")
     if config.log_level not in _VALID_LOG_LEVELS:
@@ -1466,4 +1550,110 @@ def check_github_link_config(config: GithubLinkConfig) -> None:
     if not 1 <= config.timeout_seconds <= 60:
         raise ApiServerConfigError(
             "GITHUB_LINK_TIMEOUT_SECONDS must be between 1 and 60"
+        )
+
+
+def parse_first_seen_log_config_from_env() -> FirstSeenLogConfig:
+    """Parse ``DITTO_FIRST_SEEN_*`` env knobs (all flags default OFF).
+
+    Reuses ``DITTO_FIRST_SEEN_LOG_SIGNING_KEY`` when set, otherwise falls back
+    to Platform's existing ``DITTO_MODERATION_AUDIT_SIGNING_KEY`` Ed25519 seed
+    with strict domain separation so no new secret infrastructure is required.
+    """
+    enabled = (
+        os.environ.get("DITTO_FIRST_SEEN_LOG_ENABLED", "false").strip().lower()
+        in _TRUTHY
+    )
+    authority_enabled = (
+        os.environ.get("DITTO_FIRST_SEEN_AUTHORITY_ENABLED", "false").strip().lower()
+        in _TRUTHY
+    )
+    first_seen_chain_anchor = (
+        os.environ.get("DITTO_FIRST_SEEN_CHAIN_ANCHOR", "false").strip().lower()
+        in _TRUTHY
+    )
+    raw_interval = os.environ.get(
+        "DITTO_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS",
+        str(DEFAULT_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS),
+    ).strip()
+    try:
+        checkpoint_interval_seconds = int(raw_interval)
+    except ValueError as error:
+        raise ApiServerConfigError(
+            "DITTO_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS must be an integer"
+        ) from error
+
+    dedicated_key = os.environ.get("DITTO_FIRST_SEEN_LOG_SIGNING_KEY", "").strip()
+    moderation_key = os.environ.get("DITTO_MODERATION_AUDIT_SIGNING_KEY", "").strip()
+    if dedicated_key:
+        signing_key_hex: str | None = dedicated_key
+        signing_key_source = "first_seen_env"
+        raw_prev = os.environ.get("DITTO_FIRST_SEEN_LOG_PREVIOUS_PUBLIC_KEYS", "")
+    elif moderation_key:
+        signing_key_hex = moderation_key
+        signing_key_source = "moderation_audit_env"
+        raw_prev = os.environ.get(
+            "DITTO_FIRST_SEEN_LOG_PREVIOUS_PUBLIC_KEYS",
+            os.environ.get("DITTO_MODERATION_AUDIT_PREVIOUS_PUBLIC_KEYS", ""),
+        )
+    else:
+        signing_key_hex = None
+        signing_key_source = "none"
+        raw_prev = os.environ.get("DITTO_FIRST_SEEN_LOG_PREVIOUS_PUBLIC_KEYS", "")
+
+    previous_public_keys_hex = tuple(
+        item.strip().lower() for item in raw_prev.split(",") if item.strip()
+    )
+    owner_hmac_key_hex = (
+        os.environ.get("DITTO_FIRST_SEEN_LOG_OWNER_HMAC_KEY", "").strip() or None
+    )
+    return FirstSeenLogConfig(
+        enabled=enabled,
+        authority_enabled=authority_enabled,
+        first_seen_chain_anchor=first_seen_chain_anchor,
+        checkpoint_interval_seconds=checkpoint_interval_seconds,
+        signing_key_hex=signing_key_hex,
+        previous_public_keys_hex=previous_public_keys_hex,
+        owner_hmac_key_hex=owner_hmac_key_hex,
+        signing_key_source=signing_key_source,
+    )
+
+
+def check_first_seen_log_config(config: FirstSeenLogConfig) -> None:
+    if config.checkpoint_interval_seconds < MIN_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS:
+        raise ApiServerConfigError(
+            "DITTO_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS must be at least "
+            f"{MIN_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS}"
+        )
+    if config.signing_key_hex:
+        try:
+            parse_ed25519_seed(config.signing_key_hex)
+        except ValueError:
+            raise ApiServerConfigError(
+                "first-seen signing key must be a 32-byte (64-hex) Ed25519 seed"
+            ) from None
+    if config.owner_hmac_key_hex is not None:
+        try:
+            raw_hmac = bytes.fromhex(config.owner_hmac_key_hex)
+        except ValueError:
+            raise ApiServerConfigError(
+                "DITTO_FIRST_SEEN_LOG_OWNER_HMAC_KEY must be 64 hex characters"
+            ) from None
+        if len(raw_hmac) != 32:
+            raise ApiServerConfigError(
+                "DITTO_FIRST_SEEN_LOG_OWNER_HMAC_KEY must be 32 bytes (64 hex)"
+            )
+    for key_hex in config.previous_public_keys_hex:
+        try:
+            parse_ed25519_public_key(key_hex)
+        except ValueError:
+            raise ApiServerConfigError(
+                "first-seen previous public keys must be 32-byte (64-hex) Ed25519 keys"
+            ) from None
+    if not config.enabled:
+        return
+    if not config.signing_key_hex:
+        raise ApiServerConfigError(
+            "DITTO_FIRST_SEEN_LOG_ENABLED=true requires either "
+            "DITTO_FIRST_SEEN_LOG_SIGNING_KEY or DITTO_MODERATION_AUDIT_SIGNING_KEY"
         )

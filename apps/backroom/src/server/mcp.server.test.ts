@@ -881,6 +881,7 @@ describe('Backroom MCP tools', () => {
         'get_agent_source_release_evidence',
         'get_artifact_fetch_audit',
         'get_validator_artifact_fetch_summary',
+        'get_first_seen_proof',
         'get_miner_github_link',
         'get_github_contributor_status',
         'get_github_link_revocation_preflight',
@@ -1241,8 +1242,11 @@ describe('Backroom MCP tools', () => {
     // The SN-508 seed_lane schema on set_inference_concurrency_settings adds
     // 1,383 bytes: measured 260,558 bytes; keep about 0.5 KB.
     // The SN-522 fleet-wide validator fetch summary tool (one-line summary,
-    // detail in tool help) adds 577 bytes: measured 261,135 bytes; keep ~0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(261_700)
+    // detail in tool help) adds 577 bytes: measured 261,135 bytes.
+    // The SN-521 get_first_seen_proof read (artifactId/sourceSha256/treeSha256,
+    // lane, checkpointId, limit; one-line summary, detail in tool help) adds
+    // 852 bytes: measured 261,987 bytes; keep about 0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(262_500)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
@@ -1315,8 +1319,9 @@ describe('Backroom MCP tools', () => {
       // The two one-line whole-archive download summaries (generator source
       // and agent tarball) measure 31,550; keep about 200 chars.
       // The two one-line clean-board policy summaries (#2911) bring it to ~31,725;
-      // keep about 200 chars.
-      31_950,
+      // the SN-522 validator fetch summary and SN-521 first-seen proof summary
+      // bring it to 31,999; keep about 200 chars.
+      32_200,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
     expect(

@@ -68,6 +68,7 @@ from ditto.api_server.fingerprint import (
     compute_normalized_source_hash,
     compute_prompt_fingerprint,
 )
+from ditto.api_server.first_seen_authority import compute_agent_tree_sha256
 from ditto.api_server.payment_verifier import (
     PaymentProof,
     PaymentRecoveryExpired,
@@ -85,7 +86,7 @@ from ditto.api_server.upload_feedback import (
     submission_cooldown_message,
 )
 from ditto.chain import ChainError
-from ditto.db.models import AgentClaBinding, AgentStatus
+from ditto.db.models import Agent, AgentClaBinding, AgentStatus
 from ditto.db.queries.agents import (
     SubmissionCooldownError,
     insert_agent,
@@ -93,6 +94,7 @@ from ditto.db.queries.agents import (
 )
 from ditto.db.queries.bans import is_hotkey_banned
 from ditto.db.queries.contributor_identity import lock_identity_writes
+from ditto.db.queries.first_seen_log import append_first_seen_entry
 from ditto.db.queries.name_claims import upload_name_is_reserved
 from ditto.db.queries.payments import (
     consume_evaluation_credit,
@@ -114,6 +116,7 @@ from ditto.db.queries.readmission_gate import (
     announcement_in_effect,
     current_readmission_activation,
 )
+from ditto.db.queries.scores import emission_owner
 from ditto.db.queries.submission_settings import (
     UPLOAD_ADMISSION_TTL,
     consume_or_enforce_upload_admission,
@@ -128,7 +131,7 @@ from ditto.db.queries.unreleased_copy import store_items as store_distinctive_it
 
 if TYPE_CHECKING:
     from ditto.chain import ChainClient
-    from ditto.db.models import Agent, EvaluationPayment, UploadReadmission
+    from ditto.db.models import EvaluationPayment, UploadReadmission
 
 logger = logging.getLogger(__name__)
 
@@ -1026,6 +1029,12 @@ async def upload_agent(
     except Exception:
         logger.exception("distinctive-item extraction failed")
         distinctive_items = None
+    first_seen_config = request.app.state.config.first_seen_log
+    agent_tree_sha256 = (
+        await asyncio.to_thread(compute_agent_tree_sha256, tar_bytes)
+        if first_seen_config.enabled
+        else None
+    )
 
     if session.in_transaction():
         rollback_result = session.rollback()
@@ -1166,6 +1175,28 @@ async def upload_agent(
             await record_shadow_upload(
                 session, netuid=netuid, hotkey=hotkey, decision=final_cla
             )
+            if first_seen_config.enabled:
+                first_seen_signer = first_seen_config.build_signer()
+                if first_seen_signer is None:
+                    raise RuntimeError(
+                        "first-seen commitment log is enabled without a signing key"
+                    )
+                agent_row = await session.get(Agent, agent_id)
+                uploaded_at = (
+                    agent_row.created_at if agent_row is not None else datetime.now(UTC)
+                )
+                await append_first_seen_entry(
+                    session,
+                    signer=first_seen_signer,
+                    artifact_id=agent_id,
+                    lane="agent",
+                    source_sha256=sha256,
+                    tree_sha256=agent_tree_sha256,
+                    owner_key=emission_owner(
+                        miner_hotkey=hotkey, miner_coldkey=owner_coldkey
+                    ),
+                    uploaded_at=uploaded_at,
+                )
     except (PaymentReplayedError, SubmissionCooldownError, ClaConsentRequired):
         # A concurrent identical retry may have passed the first lookup before
         # the winning request committed; the winner then also consumed the
