@@ -11,7 +11,7 @@ export const artifactFetchAuditInputSchema = z.object({
   message: 'Supply exactly one of agentId or sha',
 })
 
-const requesterKind = z.enum(['validator', 'screener', 'admin', 'public', 'miner'])
+const requesterKind = z.enum(['validator', 'screener', 'admin', 'public', 'miner', 'generator_scorer'])
 
 export const artifactFetchAuditSchema = z.object({
   agent_ids: z.array(z.string().uuid()),

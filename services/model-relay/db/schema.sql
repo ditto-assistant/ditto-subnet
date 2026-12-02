@@ -1543,7 +1543,7 @@ CREATE TABLE public.artifact_fetch_audit (
     detail jsonb,
     fetched_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_bench_vers_dafe CHECK (((bench_version IS NULL) OR (bench_version > 0))),
-    CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_requester__148f CHECK ((requester_kind = ANY (ARRAY['validator'::text, 'screener'::text, 'admin'::text, 'public'::text, 'miner'::text]))),
+    CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_requester__148f CHECK ((requester_kind = ANY (ARRAY['validator'::text, 'screener'::text, 'admin'::text, 'public'::text, 'miner'::text, 'generator_scorer'::text]))),
     CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_requester__901e CHECK (((requester_kind = 'public'::text) = (requester_id IS NULL)))
 );
 
@@ -4846,6 +4846,20 @@ ALTER SEQUENCE public.generator_competition_settings_revisions_revision_seq OWNE
 
 
 --
+-- Name: generator_distinctive_items; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_distinctive_items (
+    submission_id uuid NOT NULL,
+    items_version text NOT NULL,
+    item_keys bigint[] NOT NULL,
+    item_count integer NOT NULL,
+    error text,
+    indexed_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: generator_operator_actions; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5299,12 +5313,37 @@ CREATE TABLE public.generator_submissions (
     name text,
     prescreen_score double precision,
     prescreen_index bigint,
+    copy_held_at timestamp with time zone,
+    copy_hold_reason text,
+    copy_hold_matched_submission_id uuid,
+    copy_hold_cleared_at timestamp with time zone,
+    copy_hold_cleared_by text,
     CONSTRAINT ck_generator_submissions_generator_submissions_attempts_check CHECK ((attempts >= 0)),
     CONSTRAINT ck_generator_submissions_generator_submissions_digest_check CHECK (((source_sha256 ~ '^[0-9a-f]{64}$'::text) AND (tree_sha256 ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_generator_submissions_generator_submissions_lease_check CHECK ((((lease_id IS NULL) = (lease_expires_at IS NULL)) AND ((lease_id IS NULL) = (lease_run_id IS NULL)))),
     CONSTRAINT ck_generator_submissions_generator_submissions_name_check CHECK (((name IS NULL) OR ((char_length(name) >= 1) AND (char_length(name) <= 64)))),
     CONSTRAINT ck_generator_submissions_generator_submissions_size_check CHECK (((size_bytes > 0) AND (size_bytes = octet_length(source_bytes)) AND (size_bytes <= 4194304))),
     CONSTRAINT ck_generator_submissions_generator_submissions_status_check CHECK ((status = ANY (ARRAY['active'::text, 'superseded'::text, 'rejected'::text])))
+);
+
+
+--
+-- Name: generator_unreleased_copy_signals; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_unreleased_copy_signals (
+    submission_id uuid NOT NULL,
+    signal_version text NOT NULL,
+    mode text NOT NULL,
+    threshold double precision NOT NULL,
+    flagged boolean NOT NULL,
+    top_score double precision NOT NULL,
+    top_matched_submission_id uuid,
+    compared_submission_count integer NOT NULL,
+    candidate_item_count integer NOT NULL,
+    evidence jsonb NOT NULL,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT generator_unreleased_copy_signals_mode_check CHECK ((mode = ANY (ARRAY['shadow'::text, 'enforce'::text])))
 );
 
 
@@ -10160,6 +10199,14 @@ ALTER TABLE ONLY public.feedback_track_contributions
 
 
 --
+-- Name: generator_distinctive_items generator_distinctive_items_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_distinctive_items
+    ADD CONSTRAINT generator_distinctive_items_pkey PRIMARY KEY (submission_id);
+
+
+--
 -- Name: generator_competition_settings_revisions generator_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10189,6 +10236,14 @@ ALTER TABLE ONLY public.generator_submission_payments
 
 ALTER TABLE ONLY public.generator_submissions
     ADD CONSTRAINT generator_submissions_sha256_key UNIQUE (source_sha256);
+
+
+--
+-- Name: generator_unreleased_copy_signals generator_unreleased_copy_signals_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_unreleased_copy_signals
+    ADD CONSTRAINT generator_unreleased_copy_signals_pkey PRIMARY KEY (submission_id, signal_version);
 
 
 --
@@ -13130,6 +13185,13 @@ CREATE INDEX artifact_fetch_audit_requester_idx ON public.artifact_fetch_audit U
 
 
 --
+-- Name: artifact_fetch_audit_sha_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX artifact_fetch_audit_sha_idx ON public.artifact_fetch_audit USING btree (artifact_sha256, fetched_at);
+
+
+--
 -- Name: artifact_fetch_audit_validator_fetched_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13788,6 +13850,13 @@ CREATE INDEX generator_case_verdicts_fingerprint_idx ON public.generator_case_ve
 
 
 --
+-- Name: generator_distinctive_items_keys_gin_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_distinctive_items_keys_gin_idx ON public.generator_distinctive_items USING gin (item_keys);
+
+
+--
 -- Name: generator_operator_actions_subject_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13879,6 +13948,13 @@ CREATE INDEX generator_submission_payments_miner_coldkey_idx ON public.generator
 
 
 --
+-- Name: generator_submissions_copy_held_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_submissions_copy_held_idx ON public.generator_submissions USING btree (copy_held_at) WHERE ((status = 'active'::text) AND (copy_held_at IS NOT NULL));
+
+
+--
 -- Name: generator_submissions_hotkey_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13904,6 +13980,13 @@ CREATE INDEX generator_submissions_runnable_idx ON public.generator_submissions 
 --
 
 CREATE INDEX generator_submissions_tree_idx ON public.generator_submissions USING btree (tree_sha256);
+
+
+--
+-- Name: generator_unreleased_copy_signals_flagged_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_unreleased_copy_signals_flagged_idx ON public.generator_unreleased_copy_signals USING btree (signal_version, flagged, top_score);
 
 
 --
@@ -17597,11 +17680,27 @@ ALTER TABLE ONLY public.v13_replay_private_generation_groups
 
 
 --
+-- Name: generator_distinctive_items generator_distinctive_items_submission_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_distinctive_items
+    ADD CONSTRAINT generator_distinctive_items_submission_id_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
 -- Name: generator_submission_payments generator_submission_payments_submission_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.generator_submission_payments
     ADD CONSTRAINT generator_submission_payments_submission_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: generator_unreleased_copy_signals generator_unreleased_copy_signals_submission_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_unreleased_copy_signals
+    ADD CONSTRAINT generator_unreleased_copy_signals_submission_id_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
 
 
 --

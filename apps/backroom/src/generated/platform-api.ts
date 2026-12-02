@@ -2768,6 +2768,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/generator-competition/submissions/{submission_id}/clear-copy-hold": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Clear Submission Copy Hold
+         * @description Clear an active unreleased-copy hold on one generator submission.
+         *
+         *     Audited with ``CLEAR GENERATOR COPY HOLD``. If the submission's latest
+         *     qualification run passed in the current probe epoch, it becomes qualified
+         *     immediately; otherwise it is queued for a fresh qualification run.
+         */
+        post: operations["clear_submission_copy_hold_api_v1_admin_generator_competition_submissions__submission_id__clear_copy_hold_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/submissions/{submission_id}/reinstate": {
         parameters: {
             query?: never;
@@ -2928,6 +2952,52 @@ export interface paths {
          *     id, so the operator reads only the region a match names.
          */
         get: operations["admin_generator_source_search_api_v1_admin_generator_competition_submissions__submission_id__source_search_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/unreleased-copy/signals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Generator Unreleased Copy Signals
+         * @description Page recorded generator unreleased-copy signals, highest score first.
+         *
+         *     Names no source text or file lines; read
+         *     ``GET /unreleased-copy/submissions/{submission_id}`` for path:line evidence.
+         */
+        get: operations["list_generator_unreleased_copy_signals_api_v1_admin_generator_competition_unreleased_copy_signals_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/unreleased-copy/submissions/{submission_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Generator Unreleased Copy Signal
+         * @description One generator submission's unreleased-copy signal and path:line evidence.
+         *
+         *     ``live=true`` recomputes read-only against the current index without writing
+         *     a signal or placing a hold.
+         */
+        get: operations["get_generator_unreleased_copy_signal_api_v1_admin_generator_competition_unreleased_copy_submissions__submission_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -14597,6 +14667,14 @@ export interface components {
         AdminGeneratorSubmissionDetail: {
             /** Attempts */
             attempts: number;
+            /** Copy Hold Cleared At */
+            copy_hold_cleared_at?: string | null;
+            /** Copy Hold Cleared By */
+            copy_hold_cleared_by?: string | null;
+            /** Copy Hold Matched Submission Id */
+            copy_hold_matched_submission_id?: string | null;
+            /** Copy Hold Reason */
+            copy_hold_reason?: string | null;
             /** Lease Expires At */
             lease_expires_at: string | null;
             /** Lease Run Id */
@@ -14622,6 +14700,161 @@ export interface components {
             };
             /** Submissions */
             submissions: components["schemas"]["GeneratorSubmissionSummary"][];
+        };
+        /** AdminGeneratorUnreleasedCopyCoverage */
+        AdminGeneratorUnreleasedCopyCoverage: {
+            /** Evaluated */
+            evaluated: number;
+            /** Flagged */
+            flagged: number;
+            /** Held */
+            held: number;
+            /** Indexed */
+            indexed: number;
+            /** Submissions */
+            submissions: number;
+            /** Unreadable */
+            unreadable: number;
+        };
+        /** AdminGeneratorUnreleasedCopyIndex */
+        AdminGeneratorUnreleasedCopyIndex: {
+            /** Error */
+            error?: string | null;
+            /**
+             * Indexed At
+             * Format: date-time
+             */
+            indexed_at: string;
+            /** Item Count */
+            item_count: number;
+            /** Items Version */
+            items_version: string;
+        };
+        /** AdminGeneratorUnreleasedCopySignal */
+        AdminGeneratorUnreleasedCopySignal: {
+            /** Computed At */
+            computed_at?: string | null;
+            /**
+             * Copy Held
+             * @default false
+             */
+            copy_held: boolean;
+            /** Copy Held At */
+            copy_held_at?: string | null;
+            /** Copy Hold Cleared At */
+            copy_hold_cleared_at?: string | null;
+            /**
+             * Effective Mode
+             * @default off
+             * @enum {string}
+             */
+            effective_mode: "off" | "shadow" | "enforce";
+            /**
+             * Effective Threshold
+             * @default 40
+             */
+            effective_threshold: number;
+            index?: components["schemas"]["AdminGeneratorUnreleasedCopyIndex"] | null;
+            live?: components["schemas"]["GeneratorUnreleasedCopyEvaluation"] | null;
+            /** Live Unavailable Reason */
+            live_unavailable_reason?: string | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Mode */
+            mode?: string | null;
+            /** Name */
+            name?: string | null;
+            /** Owner Key */
+            owner_key: string;
+            recorded?: components["schemas"]["GeneratorUnreleasedCopyEvaluation"] | null;
+            /** Status */
+            status: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
+        };
+        /** AdminGeneratorUnreleasedCopySignalList */
+        AdminGeneratorUnreleasedCopySignalList: {
+            coverage: components["schemas"]["AdminGeneratorUnreleasedCopyCoverage"];
+            /**
+             * Effective Mode
+             * @default off
+             * @enum {string}
+             */
+            effective_mode: "off" | "shadow" | "enforce";
+            /**
+             * Effective Threshold
+             * @default 40
+             */
+            effective_threshold: number;
+            /** Items */
+            items: components["schemas"]["AdminGeneratorUnreleasedCopySummary"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /** AdminGeneratorUnreleasedCopySummary */
+        AdminGeneratorUnreleasedCopySummary: {
+            /** Candidate Item Count */
+            candidate_item_count?: number | null;
+            /** Compared Submission Count */
+            compared_submission_count?: number | null;
+            /**
+             * Computed At
+             * Format: date-time
+             */
+            computed_at: string;
+            /**
+             * Copy Held
+             * @default false
+             */
+            copy_held: boolean;
+            /** Enforcement Outcome */
+            enforcement_outcome?: string | null;
+            /** Excluded */
+            excluded?: {
+                [key: string]: number;
+            } | null;
+            /** Flagged */
+            flagged: boolean;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Mode */
+            mode: string;
+            /** Name */
+            name?: string | null;
+            /** Owner Key */
+            owner_key: string;
+            /** Status */
+            status: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
+            /** Top Matched Hotkey */
+            top_matched_hotkey?: string | null;
+            /** Top Matched Name */
+            top_matched_name?: string | null;
+            /** Top Matched Submission Id */
+            top_matched_submission_id?: string | null;
+            /** Top Score */
+            top_score: number;
         };
         /** AdminHotkeyBanAuditEntry */
         AdminHotkeyBanAuditEntry: {
@@ -19714,7 +19947,7 @@ export interface components {
             before: string;
             /**
              * Limitations
-             * @default The fetch audit is fail-open: a dropped audit write leaves no row, so absence never proves an artifact was not served. A row records a served presigned URL, not a completed download. Screener node jobs share fleet identities; requester_id names the node or provider.
+             * @default The fetch audit is fail-open: a dropped audit write leaves no row (counted by ditto_artifact_fetch_audit_drops_total and logged under 'artifact fetch audit write failed'), so absence never proves an artifact was not served. A row records a served presigned URL or inline source payload, not a completed download. Screener node jobs share fleet identities; requester_id names the node or provider.
              */
             limitations: string;
             /** Requesters */
@@ -28129,6 +28362,11 @@ export interface components {
              */
             onchain_commitment: boolean;
             /**
+             * One Paid Entry Per Operator
+             * @default false
+             */
+            one_paid_entry_per_operator: boolean;
+            /**
              * Panel Size
              * @default 5
              */
@@ -28205,6 +28443,17 @@ export interface components {
              * @default 0.5
              */
             solve_threshold: number;
+            /**
+             * Unreleased Copy Mode
+             * @default off
+             * @enum {string}
+             */
+            unreleased_copy_mode: "off" | "shadow" | "enforce";
+            /**
+             * Unreleased Copy Threshold
+             * @default 40
+             */
+            unreleased_copy_threshold: number;
             /**
              * Upload Cooldown Seconds
              * @default 3600
@@ -29898,6 +30147,13 @@ export interface components {
         GeneratorSubmissionSummary: {
             /** Avatar Url */
             avatar_url?: string | null;
+            /**
+             * Copy Held
+             * @default false
+             */
+            copy_held: boolean;
+            /** Copy Held At */
+            copy_held_at?: string | null;
             /** File Count */
             file_count: number;
             /** Go Version */
@@ -29998,6 +30254,96 @@ export interface components {
             superseded?: string[];
             /** Tree Sha256 */
             tree_sha256: string;
+        };
+        /** GeneratorUnreleasedCopyEnforcement */
+        GeneratorUnreleasedCopyEnforcement: {
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            /** Mode */
+            mode: string;
+            /** Outcome */
+            outcome: string;
+        };
+        /** GeneratorUnreleasedCopyEvaluation */
+        GeneratorUnreleasedCopyEvaluation: {
+            /** Candidate Item Count */
+            candidate_item_count: number;
+            /** Compared Submission Count */
+            compared_submission_count: number;
+            enforcement?: components["schemas"]["GeneratorUnreleasedCopyEnforcement"] | null;
+            /**
+             * Evidence Status
+             * @enum {string}
+             */
+            evidence_status: "attached" | "not_needed" | "unavailable";
+            /** Excluded */
+            excluded: {
+                [key: string]: number;
+            };
+            /** Flagged */
+            flagged: boolean;
+            /** Items Version */
+            items_version: string;
+            /** Matches */
+            matches: components["schemas"]["GeneratorUnreleasedCopyMatch"][];
+            /** Signal Version */
+            signal_version: string;
+            /** Threshold */
+            threshold: number;
+            /** Top Score */
+            top_score: number;
+        };
+        /** GeneratorUnreleasedCopyItem */
+        GeneratorUnreleasedCopyItem: {
+            /** Candidate */
+            candidate: string;
+            /** Kind */
+            kind: string;
+            /** Matched */
+            matched: string;
+            /** Preview */
+            preview: string;
+        };
+        /** GeneratorUnreleasedCopyMatch */
+        GeneratorUnreleasedCopyMatch: {
+            /** Items */
+            items: components["schemas"]["GeneratorUnreleasedCopyItem"][];
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Name */
+            name?: string | null;
+            /** Owner Key */
+            owner_key: string;
+            /**
+             * Release State
+             * @enum {string}
+             */
+            release_state: "unreleased" | "released_after_upload";
+            /** Released At */
+            released_at?: string | null;
+            /** Score */
+            score: number;
+            /** Shared By Kind */
+            shared_by_kind: {
+                [key: string]: number;
+            };
+            /** Shared Count */
+            shared_count: number;
+            /** Status */
+            status: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
         };
         /**
          * GeneratorUploadTerms
@@ -58590,6 +58936,43 @@ export interface operations {
             };
         };
     };
+    clear_submission_copy_hold_api_v1_admin_generator_competition_submissions__submission_id__clear_copy_hold_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminGeneratorSubmissionActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSubmissionDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     reinstate_submission_api_v1_admin_generator_competition_submissions__submission_id__reinstate_post: {
         parameters: {
             query?: never;
@@ -58839,6 +59222,77 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminGeneratorSourceSearchResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_generator_unreleased_copy_signals_api_v1_admin_generator_competition_unreleased_copy_signals_get: {
+        parameters: {
+            query?: {
+                flagged_only?: boolean;
+                min_score?: number;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorUnreleasedCopySignalList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_generator_unreleased_copy_signal_api_v1_admin_generator_competition_unreleased_copy_submissions__submission_id__get: {
+        parameters: {
+            query?: {
+                live?: boolean;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorUnreleasedCopySignal"];
                 };
             };
             /** @description Validation Error */

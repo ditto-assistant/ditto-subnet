@@ -714,6 +714,8 @@ describe('Backroom MCP tools', () => {
         'set_generator_competition_settings',
         'list_generator_submissions',
         'get_generator_submission',
+        'list_generator_unreleased_copy_signals',
+        'get_generator_unreleased_copy_signal',
         'get_generator_run',
         'list_generator_source_files',
         'read_generator_source_file',
@@ -1245,8 +1247,12 @@ describe('Backroom MCP tools', () => {
     // detail in tool help) adds 577 bytes: measured 261,135 bytes.
     // The SN-521 get_first_seen_proof read (artifactId/sourceSha256/treeSha256,
     // lane, checkpointId, limit; one-line summary, detail in tool help) adds
-    // 852 bytes: measured 261,987 bytes; keep about 0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(262_500)
+    // 852 bytes: measured 261,987 bytes.
+    // The two SN-520 generator unreleased-copy reads
+    // (list_generator_unreleased_copy_signals, get_generator_unreleased_copy_signal;
+    // one-line summaries, detail in tool help) plus the three generator settings
+    // fields add 1,460 bytes: measured 263,447 bytes; keep about 0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(264_000)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
@@ -1319,9 +1325,9 @@ describe('Backroom MCP tools', () => {
       // The two one-line whole-archive download summaries (generator source
       // and agent tarball) measure 31,550; keep about 200 chars.
       // The two one-line clean-board policy summaries (#2911) bring it to ~31,725;
-      // the SN-522 validator fetch summary and SN-521 first-seen proof summary
-      // bring it to 31,999; keep about 200 chars.
-      32_200,
+      // the SN-522 validator fetch summary, SN-521 first-seen proof summary, and
+      // SN-520 two generator unreleased-copy reads bring it to ~32,165; keep ~200 chars.
+      32_400,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
     expect(

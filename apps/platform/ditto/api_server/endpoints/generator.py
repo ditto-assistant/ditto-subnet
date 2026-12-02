@@ -26,6 +26,7 @@ board here expose identities, lifecycle, and aggregate outcomes only.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Sequence
@@ -108,6 +109,10 @@ from ditto.db.queries.generator import (
     lock_source_tree,
     supersede_active,
     superseded_by,
+)
+from ditto.db.queries.generator_unreleased_copy import (
+    prepare_submission_index,
+    store_generator_items,
 )
 from ditto.db.queries.name_claims import upload_name_is_reserved
 from ditto.db.queries.payments import (
@@ -479,6 +484,12 @@ async def upload_submission(
             ) from exc
         _ensure_payment_fresh(verified)
 
+    # Offload CPU-bound feature extraction before acquiring per-hotkey and
+    # per-tree transaction locks so concurrent uploads do not wait on it.
+    index_keys, index_error = await asyncio.to_thread(
+        prepare_submission_index, upload.raw
+    )
+
     await lock_hotkey_uploads(session, payload.hotkey)
     await lock_source_tree(session, upload.info.tree_sha256)
     now = datetime.now(UTC)
@@ -514,6 +525,12 @@ async def upload_submission(
             )
         superseded = await supersede_active(
             session, miner_hotkey=payload.hotkey, keep=row.submission_id, now=now
+        )
+        await store_generator_items(
+            session,
+            submission_id=row.submission_id,
+            keys=index_keys,
+            error=index_error,
         )
         first_seen_config = request.app.state.config.first_seen_log
         if first_seen_config.enabled:

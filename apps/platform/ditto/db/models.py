@@ -10910,7 +10910,8 @@ class ArtifactFetchAudit(Base):
     the question this column answers is "which door did they come through"."""
 
     requester_kind: Mapped[str] = mapped_column(Text, nullable=False)
-    """``validator`` | ``screener`` | ``admin`` | ``public`` | ``miner``."""
+    """``validator`` | ``screener`` | ``admin`` | ``public`` | ``miner`` |
+    ``generator_scorer``."""
 
     requester_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     """Hotkey (validator/screener/miner) or admin actor. NULL only for ``public``."""
@@ -10948,7 +10949,9 @@ class ArtifactFetchAudit(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "requester_kind IN ('validator', 'screener', 'admin', 'public', 'miner')",
+            "requester_kind IN ("
+            "'validator', 'screener', 'admin', 'public', 'miner', 'generator_scorer'"
+            ")",
             name="artifact_fetch_audit_requester_kind_check",
         ),
         CheckConstraint(
@@ -10964,6 +10967,13 @@ class ArtifactFetchAudit(Base):
         Index(
             "artifact_fetch_audit_agent_idx",
             "agent_id",
+            "fetched_at",
+        ),
+        # "Everything served for this exact artifact digest" — covers both
+        # agent tarballs and generator source archives by SHA-256.
+        Index(
+            "artifact_fetch_audit_sha_idx",
+            "artifact_sha256",
             "fetched_at",
         ),
         # "Everything this requester ever fetched" — the pivot from a suspected
@@ -14420,6 +14430,22 @@ class GeneratorSubmission(Base):
     """Optional miner-chosen display name (1-64 characters), shown with the
     miner's profile on the public generator pages. ``None`` renders a short
     submission id."""
+    copy_held_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """When the generator unreleased-copy check placed an operator review hold.
+    While non-null on an active submission, it is never leased, seated, or paid
+    until an operator clears or rejects it."""
+    copy_hold_reason: Mapped[str | None] = mapped_column(Text)
+    """Miner-visible hold reason citing only the candidate's own locations."""
+    copy_hold_matched_submission_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True)
+    )
+    """Top matched earlier unreleased generator submission (operator-only)."""
+    copy_hold_cleared_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    """When an operator cleared a copy hold on this submission."""
+    copy_hold_cleared_by: Mapped[str | None] = mapped_column(Text)
+    """Operator actor who cleared the copy hold."""
 
     __table_args__ = (
         UniqueConstraint("source_sha256", name="generator_submissions_sha256_key"),
@@ -14455,6 +14481,11 @@ class GeneratorSubmission(Base):
             "generator_submissions_runnable_idx",
             "next_run_at",
             postgresql_where=text("status = 'active'"),
+        ),
+        Index(
+            "generator_submissions_copy_held_idx",
+            "copy_held_at",
+            postgresql_where=text("status = 'active' AND copy_held_at IS NOT NULL"),
         ),
         Index("generator_submissions_tree_idx", "tree_sha256"),
         Index(
@@ -15635,6 +15666,83 @@ class UnreleasedCopySignal(Base):
         ),
         Index(
             "unreleased_copy_signals_flagged_idx",
+            "signal_version",
+            "flagged",
+            "top_score",
+        ),
+    )
+
+
+class GeneratorDistinctiveItems(Base):
+    """Feature-key index of one generator submission for unreleased-copy checks.
+
+    Mirrors :class:`AgentDistinctiveItems` for ``generator_submissions``:
+    ``item_keys`` holds the sorted 64-bit keys left after removing the packaged
+    generator starter-kit / datagen public corpus.
+    """
+
+    __tablename__ = "generator_distinctive_items"
+
+    submission_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    items_version: Mapped[str] = mapped_column(Text, nullable=False)
+    item_keys: Mapped[list[int]] = mapped_column(ARRAY(BigInteger), nullable=False)
+    item_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    indexed_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["submission_id"],
+            ["generator_submissions.submission_id"],
+            ondelete="CASCADE",
+        ),
+        Index(
+            "generator_distinctive_items_keys_gin_idx",
+            "item_keys",
+            postgresql_using="gin",
+        ),
+    )
+
+
+class GeneratorUnreleasedCopySignal(Base):
+    """One evaluation of the generator unreleased-copy signal (SN-520 / SN-479).
+
+    Recorded in ``shadow`` or ``enforce`` mode. In ``enforce`` mode a flag
+    places an operator review hold on the submission — never an auto-reject.
+    """
+
+    __tablename__ = "generator_unreleased_copy_signals"
+
+    submission_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    signal_version: Mapped[str] = mapped_column(Text, primary_key=True)
+    mode: Mapped[str] = mapped_column(Text, nullable=False)
+    threshold: Mapped[float] = mapped_column(Float, nullable=False)
+    flagged: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    top_score: Mapped[float] = mapped_column(Float, nullable=False)
+    top_matched_submission_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True), nullable=True
+    )
+    compared_submission_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    candidate_item_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    evidence: Mapped[dict] = mapped_column(_JSON_VARIANT, nullable=False)
+    computed_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["submission_id"],
+            ["generator_submissions.submission_id"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "mode IN ('shadow', 'enforce')",
+            name="generator_unreleased_copy_signals_mode_check",
+        ),
+        Index(
+            "generator_unreleased_copy_signals_flagged_idx",
             "signal_version",
             "flagged",
             "top_score",

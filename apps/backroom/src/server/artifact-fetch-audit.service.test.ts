@@ -43,6 +43,36 @@ describe('fetchArtifactFetchAudit', () => {
     expect(text).not.toContain('198.51.100.2')
     await expect(fetchArtifactFetchAudit({ sha, agentId: row.agent_id })).rejects.toThrow()
   })
+
+  it('accepts generator_scorer fetch rows found by sha', async () => {
+    vi.stubEnv('DITTO_PLATFORM_API_BASE_URL', 'https://platform.example.test')
+    vi.stubEnv('DITTO_ADMIN_API_TOKEN', 'synthetic-fetch-audit-token')
+    const scorerRow = {
+      ...row,
+      endpoint: 'generator_scorer.qualification_work',
+      requester_kind: 'generator_scorer',
+      requester_id: 'scorer-host-01',
+      requester_instance_id: 'abcdef1234',
+      served_screened_image: null,
+    }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({
+      ...audit,
+      rows: [scorerRow],
+      requesters: [{
+        requester_kind: 'generator_scorer',
+        requester_id: 'scorer-host-01',
+        fetch_count: 1,
+        source_fetch_count: 1,
+        first_fetched_at: scorerRow.fetched_at,
+        last_fetched_at: scorerRow.fetched_at,
+      }],
+    })))
+
+    const result = await fetchArtifactFetchAudit({ sha })
+    expect(result.absence_proves_no_fetch).toBe(false)
+    expect(result.rows[0].requester_kind).toBe('generator_scorer')
+    expect(result.rows[0].endpoint).toBe('generator_scorer.qualification_work')
+  })
 })
 
 describe('fetchValidatorArtifactFetchSummary', () => {
