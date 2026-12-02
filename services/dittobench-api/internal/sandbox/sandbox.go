@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -1347,14 +1348,28 @@ func (d *LocalDocker) mappedPort(ctx context.Context, containerID string) (strin
 	return strings.TrimSpace(first[idx+1:]), nil
 }
 
+func isDockerContainerMissing(output []byte) bool {
+	lower := strings.ToLower(string(output))
+	return strings.Contains(lower, "no such object") ||
+		strings.Contains(lower, "no such container")
+}
+
+func isDockerNetworkMissing(output []byte) bool {
+	lower := strings.ToLower(string(output))
+	return strings.Contains(lower, "no such network") ||
+		strings.Contains(lower, "not found")
+}
+
 // Stop force-removes the container and its request-scoped image tag. Errors are
-// ignored (best-effort cleanup); removing the container first lets Docker reclaim
+// logged (best-effort cleanup); removing the container first lets Docker reclaim
 // the image layers when no concurrent run still references them.
 func (d *LocalDocker) Stop(ctx context.Context, h *Handle) {
 	if h == nil {
 		return
 	}
-	_ = d.StopRetainingImage(ctx, h)
+	if err := d.StopRetainingImage(ctx, h); err != nil {
+		log.Printf("sandbox stop cleanup failed container=%s network=%s: %v", h.ContainerID, h.NetworkName, err)
+	}
 	d.Release(ctx, h.ImageRef)
 }
 
@@ -1365,17 +1380,15 @@ func (d *LocalDocker) StopRetainingImage(ctx context.Context, h *Handle) error {
 	h.watch.stop()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	removeOutput, removeErr := exec.CommandContext(ctx, "docker", "rm", "-f", h.ContainerID).CombinedOutput()
-	inspectOutput, inspectErr := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.Id}}", h.ContainerID).CombinedOutput()
+	removeOutput, removeErr := d.dockerOutput(ctx, "rm", "-f", h.ContainerID)
+	inspectOutput, inspectErr := d.dockerOutput(ctx, "inspect", "--format", "{{.Id}}", h.ContainerID)
 	if inspectErr == nil {
 		return fmt.Errorf("sandbox container removal was not confirmed")
 	}
-	missing := strings.Contains(string(inspectOutput), "No such object") ||
-		strings.Contains(string(inspectOutput), "No such container")
-	if !missing {
+	if !isDockerContainerMissing(inspectOutput) {
 		return fmt.Errorf("verify sandbox container removal: %w", inspectErr)
 	}
-	if removeErr != nil && !strings.Contains(string(removeOutput), "No such container") {
+	if removeErr != nil && !isDockerContainerMissing(removeOutput) {
 		return fmt.Errorf("remove sandbox container: %w", removeErr)
 	}
 	if h.NetworkName != "" {
@@ -1387,12 +1400,10 @@ func (d *LocalDocker) StopRetainingImage(ctx context.Context, h *Handle) error {
 		if networkInspectErr == nil {
 			return fmt.Errorf("sandbox network removal was not confirmed")
 		}
-		networkMissing := strings.Contains(string(networkInspectOutput), "No such network") ||
-			strings.Contains(string(networkInspectOutput), "not found")
-		if !networkMissing {
+		if !isDockerNetworkMissing(networkInspectOutput) {
 			return fmt.Errorf("verify sandbox network removal: %w", networkInspectErr)
 		}
-		if networkRemoveErr != nil && !strings.Contains(string(networkRemoveOutput), "No such network") {
+		if networkRemoveErr != nil && !isDockerNetworkMissing(networkRemoveOutput) {
 			return fmt.Errorf("remove sandbox network: %w", networkRemoveErr)
 		}
 	}

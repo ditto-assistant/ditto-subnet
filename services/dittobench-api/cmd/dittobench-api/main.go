@@ -1065,7 +1065,20 @@ func sandboxStartInfraFailure(err error) *store.Failure {
 			},
 		}
 	}
-	if !strings.Contains(msg, "network") || !strings.Contains(msg, "not found") {
+	if strings.Contains(msg, "create isolated network") {
+		return &store.Failure{
+			Kind:      "validator_infrastructure",
+			Code:      "sandbox_network_unavailable",
+			Retryable: true,
+			Diagnostics: map[string]any{
+				"sandbox_cause": "isolated_network_create_failed",
+			},
+		}
+	}
+	if !strings.Contains(msg, "network") ||
+		(!strings.Contains(msg, "not found") &&
+			!strings.Contains(msg, "address pool") &&
+			!strings.Contains(msg, "fully subnetted")) {
 		return nil
 	}
 	return &store.Failure{
