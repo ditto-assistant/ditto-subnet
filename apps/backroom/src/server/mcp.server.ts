@@ -80,6 +80,8 @@ import {
   fetchGeneratorSourceExcerpt,
   fetchGeneratorSourceFiles,
   fetchGeneratorSubmission,
+  fetchGeneratorUnreleasedCopySignal,
+  fetchGeneratorUnreleasedCopySignals,
   listGeneratorSubmissions,
   rejectGenerator,
   reinstateGenerator,
@@ -135,6 +137,7 @@ import {
   generatorRunIdInputSchema,
   generatorSourceSearchInputSchema,
   generatorSubmissionIdInputSchema,
+  generatorUnreleasedCopySignalsInputSchema,
   listGeneratorSubmissionsInputSchema,
   rejectGeneratorInputSchema,
   reinstateGeneratorInputSchema,
@@ -901,6 +904,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   set_generator_competition_settings: 'Write complete generator policy with CAS and APPLY GENERATOR COMPETITION {MODE}.',
   list_generator_submissions: 'Page generator submissions with latest run; filter hotkey/status.',
   get_generator_submission: 'Read one generator submission, lease, runs and reinstate blockers (source via list_generator_source_files).',
+  list_generator_unreleased_copy_signals: 'Page generator unreleased-copy signals and hold coverage.',
+  get_generator_unreleased_copy_signal: 'Generator unreleased-copy evidence, path:line both sides. Artifact scope.',
   get_generator_run: 'Read one qualification run: evaluation and outcome; seeds once finished.',
   list_generator_source_files: 'Generator archive manifest; has_more/truncated means incomplete. Artifact scope.',
   search_generator_source: 'Search generator source: regex/literal, pathGlob, context, has_more paging. Artifact scope.',
@@ -1915,6 +1920,23 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     description: 'One generator submission: its summary, owner key, consecutive lease attempts, the in-flight run and its lease expiry, and every run newest first (abandoned runs are expired leases whose seeds were retired). For a rejected submission, operator_ruling says whether reject_generator_submission rejected it and reinstate_blockers lists every guard reinstate_generator_submission would refuse on (empty: it would proceed). Use get_generator_run for a run\'s evaluation and verdicts. Source is never returned here; read it with list_generator_source_files, search_generator_source and read_generator_source_file (artifact scope). Requires backroom:read.',
     inputSchema: generatorSubmissionIdInputSchema.extend({ submissionId: sourceAgentId() }), annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchGeneratorSubmission(input)))
+
+  registerTool('list_generator_unreleased_copy_signals', {
+    title: 'List generator unreleased copy signals',
+    description: 'Page recorded generator unreleased-copy signals, highest score first: submission identity, owner_key, status, copy_held, flagged, top_score, top matched submission, mode, enforcement outcome and computed_at, plus coverage (submissions, indexed, unreadable, evaluated, flagged, held) and effective_mode/effective_threshold. flaggedOnly=true (default) is the operator review queue; set it false with minScore to inspect near misses. Names no source text; read get_generator_unreleased_copy_signal for path:line evidence. Requires backroom:read.',
+    inputSchema: generatorUnreleasedCopySignalsInputSchema.shape,
+    annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchGeneratorUnreleasedCopySignals(input)))
+
+  registerTool('get_generator_unreleased_copy_signal', {
+    title: 'Get generator unreleased copy signal',
+    description: 'Read one generator submission\'s unreleased-copy evaluation: per-file content hashes, alpha-renamed file shapes, normalized non-trivial lines and 3-line structural windows compared against earlier other-owner unreleased generator submissions (excluding vendor/, the public starter kit, public_default, publicly released generators, own earlier history and common idioms). Returns recorded evaluation with up to five matches and path:line evidence on both sides, plus index info, hold state and effective mode/threshold. live=true recomputes read-only without writing a signal or placing a hold. A flag in enforce mode produces an operator review hold and never auto-rejects. Requires the dedicated backroom:artifact:read scope.',
+    inputSchema: {
+      submissionId: sourceAgentId(),
+      live: z.boolean().default(false),
+    },
+    annotations: toolAnnotations('read'),
+  }, async (input) => artifact(() => fetchGeneratorUnreleasedCopySignal(input)))
 
   registerTool('get_generator_run', {
     title: 'Get generator run',

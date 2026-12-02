@@ -135,6 +135,7 @@ from ditto.db.queries.generator import (
     lock_source_tree,
     record_operator_action,
 )
+from ditto.db.queries.generator_unreleased_copy import index_submission_bytes
 from ditto.db.queries.inference import revoke_ticket_inference
 from ditto.db.queries.tickets import finish_generator_round_ticket
 
@@ -1168,6 +1169,10 @@ async def admin_register_default_generator(
         public_default=True,
     )
     session.add(row)
+    await session.flush()
+    await index_submission_bytes(
+        session, submission_id=row.submission_id, source_bytes=inspected.raw
+    )
     record_operator_action(
         session,
         action="register_default_generator",

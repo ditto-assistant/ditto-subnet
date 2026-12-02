@@ -116,6 +116,9 @@ def _settings(**overrides: Any) -> dict[str, Any]:
         "prescreen_cases": 16,
         "prescreen_panel_size": 3,
         "prescreen_columns": 4,
+        "unreleased_copy_mode": "off",
+        "unreleased_copy_threshold": 40.0,
+        "one_paid_entry_per_operator": False,
     }
     base.update(overrides)
     return base

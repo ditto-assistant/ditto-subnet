@@ -51,8 +51,10 @@ class ArtifactFetchAudit(BaseModel):
     rows: list[ArtifactFetchAuditRow]
     absence_proves_no_fetch: Literal[False] = False
     limitations: str = (
-        "The fetch audit is fail-open: a dropped audit write leaves no row, so "
-        "absence never proves an artifact was not served. A row records a "
-        "served presigned URL, not a completed download. Screener node jobs "
+        "The fetch audit is fail-open: a dropped audit write leaves no row "
+        "(counted by ditto_artifact_fetch_audit_drops_total and logged under "
+        "'artifact fetch audit write failed'), so absence never proves an "
+        "artifact was not served. A row records a served presigned URL or "
+        "inline source payload, not a completed download. Screener node jobs "
         "share fleet identities; requester_id names the node or provider."
     )

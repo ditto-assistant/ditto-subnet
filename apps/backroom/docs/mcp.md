@@ -1146,6 +1146,14 @@ and earlier flags stay on the review list. `get_copy_court_settings` also
 returns the posture, coverage and top flags under `unreleased_copy`. Design and calibration live in
 `apps/platform/docs/unreleased-copy-signal.md`.
 
+For the generator competition (SN-520 / SN-479), `list_generator_unreleased_copy_signals` (`backroom:read`)
+pages recorded generator unreleased-copy signals with coverage and effective mode/threshold without returning
+source text, and `get_generator_unreleased_copy_signal(submissionId, live?)` (`backroom:artifact:read`)
+returns one submission's recorded or live read-only evaluation with `path:line` evidence on both sides.
+In `enforce` mode (configured via `unreleased_copy_mode` on generator competition settings, default `off`),
+flagged cross-owner copies of earlier unreleased generators are placed on an operator review hold and never
+auto-rejected.
+
 ## Ditto Edge shadow lane (SN-481)
 
 Opt-in Mac nodes hold content-addressed public objects and answer Platform's

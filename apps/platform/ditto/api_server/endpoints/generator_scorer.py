@@ -65,6 +65,7 @@ from ditto.api_models.generator_rounds import (
     GeneratorRoundScoreResult,
     GeneratorRoundWorkResponse,
 )
+from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.dueling_seasons import (
     DUELING_WORK_KINDS,
@@ -103,6 +104,14 @@ from ditto.api_server.generator_scorer_capability import (
     refusal,
 )
 from ditto.db.models import GeneratorPrescreen, GeneratorProbeEpoch, GeneratorRound
+from ditto.db.queries.artifact_fetch_audit import (
+    ENDPOINT_GENERATOR_SCORER_DUELING_BATTERY,
+    ENDPOINT_GENERATOR_SCORER_DUELING_SLICE,
+    ENDPOINT_GENERATOR_SCORER_PRESCREEN_WORK,
+    ENDPOINT_GENERATOR_SCORER_ROUND_WORK,
+    ENDPOINT_GENERATOR_SCORER_WORK,
+    record_artifact_fetch,
+)
 from ditto.db.queries.generator import get_run, get_submission
 
 logger = logging.getLogger(__name__)
@@ -198,9 +207,18 @@ async def _heartbeat(
         await record_heartbeat(session, capability, poll=poll, now=now)
 
 
+def _scorer_identity(capability: ScorerCapability | None) -> tuple[str, str | None]:
+    if capability is None:
+        return "generator_scorer", None
+    return (
+        capability.scorer_id or "generator_scorer",
+        capability.build_revision or capability.scorer_version,
+    )
+
+
 @router.get("/work", response_model=GeneratorWorkResponse)
 async def lease_work(
-    _scorer: ScorerDep, session: SessionDep, capability: CapabilityDep
+    request: Request, _scorer: ScorerDep, session: SessionDep, capability: CapabilityDep
 ) -> GeneratorWorkResponse:
     """Lease the most overdue qualification run, or return ``{"work": null}``.
 
@@ -238,6 +256,25 @@ async def lease_work(
         bench_version=await qualification_bench_version(session, capability),
     )
     await session.commit()
+    requester_id, instance_id = _scorer_identity(capability)
+    await record_artifact_fetch(
+        session,
+        agent_id=work.submission_id,
+        endpoint=ENDPOINT_GENERATOR_SCORER_WORK,
+        requester_kind="generator_scorer",
+        requester_id=requester_id,
+        requester_instance_id=instance_id,
+        lease_id=work.lease_id,
+        bench_version=work.bench_version,
+        artifact_sha256=work.source_sha256,
+        source_ip=client_ip(request),
+        detail=request_detail(
+            request,
+            served_source=True,
+            work_kind="qualification",
+            run_id=str(work.run_id),
+        ),
+    )
     logger.info(
         "generator qualification leased submission_id=%s run_id=%s attempt=%d",
         row.submission_id,
@@ -376,7 +413,7 @@ async def post_fault(
 
 @router.get("/round-work", response_model=GeneratorRoundWorkResponse)
 async def lease_round(
-    _scorer: ScorerDep, session: SessionDep, capability: CapabilityDep
+    request: Request, _scorer: ScorerDep, session: SessionDep, capability: CapabilityDep
 ) -> GeneratorRoundWorkResponse:
     """Lease the oldest round needing generation or scoring, if any, else the
     oldest pre-screen batch (its index rides in ``round_index``).
@@ -402,7 +439,29 @@ async def lease_round(
         await session.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.commit()
+    requester_id, instance_id = _scorer_identity(capability)
     if lease is not None:
+        if lease.work.kind == "generate":
+            for col in lease.work.columns or ():
+                await record_artifact_fetch(
+                    session,
+                    agent_id=col.submission_id,
+                    endpoint=ENDPOINT_GENERATOR_SCORER_ROUND_WORK,
+                    requester_kind="generator_scorer",
+                    requester_id=requester_id,
+                    requester_instance_id=instance_id,
+                    lease_id=lease.work.lease_id,
+                    bench_version=lease.work.bench_version,
+                    artifact_sha256=col.source_sha256,
+                    source_ip=client_ip(request),
+                    detail=request_detail(
+                        request,
+                        served_source=True,
+                        work_kind="round_generate",
+                        round_index=lease.work.round_index,
+                        column_id=col.column_id,
+                    ),
+                )
         logger.info(
             "generator round leased round=%s kind=%s attempt=%d",
             lease.row.round_index,
@@ -411,6 +470,27 @@ async def lease_round(
         )
         return GeneratorRoundWorkResponse(work=lease.work)
     if prescreen is not None:
+        if prescreen.work.kind == "generate":
+            for col in prescreen.work.columns or ():
+                await record_artifact_fetch(
+                    session,
+                    agent_id=col.submission_id,
+                    endpoint=ENDPOINT_GENERATOR_SCORER_PRESCREEN_WORK,
+                    requester_kind="generator_scorer",
+                    requester_id=requester_id,
+                    requester_instance_id=instance_id,
+                    lease_id=prescreen.work.lease_id,
+                    bench_version=prescreen.work.bench_version,
+                    artifact_sha256=col.source_sha256,
+                    source_ip=client_ip(request),
+                    detail=request_detail(
+                        request,
+                        served_source=True,
+                        work_kind="prescreen_generate",
+                        round_index=prescreen.work.round_index,
+                        column_id=col.column_id,
+                    ),
+                )
         logger.info(
             "generator pre-screen leased prescreen=%s kind=%s attempt=%d",
             prescreen.row.prescreen_index,
@@ -470,7 +550,7 @@ async def post_round_score(
 
 @router.get("/dueling-work", response_model=DuelingWorkResponse)
 async def lease_dueling(
-    _scorer: ScorerDep, session: SessionDep, capability: CapabilityDep
+    request: Request, _scorer: ScorerDep, session: SessionDep, capability: CapabilityDep
 ) -> DuelingWorkResponse:
     """Lease a dueling slice preparation (first) or season battery, if any."""
     now = datetime.now(UTC)
@@ -491,6 +571,67 @@ async def lease_dueling(
     await session.commit()
     if work is None:
         return DuelingWorkResponse()
+    requester_id, instance_id = _scorer_identity(capability)
+    if work.kind == "slice":
+        for slice_col in work.columns or ():
+            await record_artifact_fetch(
+                session,
+                agent_id=slice_col.submission_id,
+                endpoint=ENDPOINT_GENERATOR_SCORER_DUELING_SLICE,
+                requester_kind="generator_scorer",
+                requester_id=requester_id,
+                requester_instance_id=instance_id,
+                lease_id=work.lease_id,
+                bench_version=work.bench_version,
+                artifact_sha256=slice_col.source_sha256,
+                source_ip=client_ip(request),
+                detail=request_detail(
+                    request,
+                    served_source=True,
+                    work_kind="dueling_slice",
+                    season_id=str(work.season_id),
+                    column_id=slice_col.column_id,
+                ),
+            )
+        if work.fallback is not None:
+            await record_artifact_fetch(
+                session,
+                agent_id=work.fallback.submission_id,
+                endpoint=ENDPOINT_GENERATOR_SCORER_DUELING_SLICE,
+                requester_kind="generator_scorer",
+                requester_id=requester_id,
+                requester_instance_id=instance_id,
+                lease_id=work.lease_id,
+                bench_version=work.bench_version,
+                artifact_sha256=work.fallback.source_sha256,
+                source_ip=client_ip(request),
+                detail=request_detail(
+                    request,
+                    served_source=True,
+                    work_kind="dueling_slice_fallback",
+                    season_id=str(work.season_id),
+                ),
+            )
+    elif work.kind == "battery":
+        for cand in work.candidates or ():
+            await record_artifact_fetch(
+                session,
+                agent_id=cand.submission_id,
+                endpoint=ENDPOINT_GENERATOR_SCORER_DUELING_BATTERY,
+                requester_kind="generator_scorer",
+                requester_id=requester_id,
+                requester_instance_id=instance_id,
+                lease_id=work.lease_id,
+                bench_version=work.bench_version,
+                artifact_sha256=cand.source_sha256,
+                source_ip=client_ip(request),
+                detail=request_detail(
+                    request,
+                    served_source=True,
+                    work_kind="dueling_battery",
+                    season_id=str(work.season_id),
+                ),
+            )
     logger.info(
         "generator dueling leased kind=%s season=%s lease=%s",
         work.kind,

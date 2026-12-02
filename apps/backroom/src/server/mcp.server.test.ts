@@ -714,6 +714,8 @@ describe('Backroom MCP tools', () => {
         'set_generator_competition_settings',
         'list_generator_submissions',
         'get_generator_submission',
+        'list_generator_unreleased_copy_signals',
+        'get_generator_unreleased_copy_signal',
         'get_generator_run',
         'list_generator_source_files',
         'read_generator_source_file',
@@ -1239,7 +1241,11 @@ describe('Backroom MCP tools', () => {
     // detail in tool help) add 1,579 bytes; keep about 0.5 KB.
     // The SN-508 seed_lane schema on set_inference_concurrency_settings adds
     // 1,383 bytes: measured 260,558 bytes; keep about 0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(261_100)
+    // The two SN-520 generator unreleased-copy reads
+    // (list_generator_unreleased_copy_signals, get_generator_unreleased_copy_signal;
+    // one-line summaries, detail in tool help) plus the three generator settings
+    // fields add 1,460 bytes: measured 262,018 bytes; keep about 0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(262_550)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener

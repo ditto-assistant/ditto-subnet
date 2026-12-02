@@ -230,6 +230,7 @@ export const TOOL_SCOPE_REQUIREMENTS = new Map<string, string>([
   // The unreleased-copy evidence quotes normalized source text and path:line
   // locations from two submissions, so it gates the same.
   ['get_unreleased_copy_signal', BACKROOM_ARTIFACT_SCOPE],
+  ['get_generator_unreleased_copy_signal', BACKROOM_ARTIFACT_SCOPE],
   ['get_screening_review_lineage', BACKROOM_ARTIFACT_SCOPE],
   // Baseline diffs render miner source against the starter kit, so they gate on
   // the same dedicated artifact scope.

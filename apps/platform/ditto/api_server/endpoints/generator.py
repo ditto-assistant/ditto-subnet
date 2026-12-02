@@ -108,6 +108,7 @@ from ditto.db.queries.generator import (
     supersede_active,
     superseded_by,
 )
+from ditto.db.queries.generator_unreleased_copy import index_submission_bytes
 from ditto.db.queries.name_claims import upload_name_is_reserved
 from ditto.db.queries.payments import (
     get_evaluation_payment_for_proof,
@@ -513,6 +514,9 @@ async def upload_submission(
             )
         superseded = await supersede_active(
             session, miner_hotkey=payload.hotkey, keep=row.submission_id, now=now
+        )
+        await index_submission_bytes(
+            session, submission_id=row.submission_id, source_bytes=upload.raw
         )
         await session.commit()
     except PaymentReplayedError:

@@ -35,6 +35,10 @@ import {
   generatorSubmissionDetailSchema,
   generatorSubmissionIdInputSchema,
   generatorSubmissionListSchema,
+  generatorUnreleasedCopySignalInputSchema,
+  generatorUnreleasedCopySignalListSchema,
+  generatorUnreleasedCopySignalSchema,
+  generatorUnreleasedCopySignalsInputSchema,
   generatorPromotionInputSchema,
   listGeneratorSubmissionsInputSchema,
   rejectGeneratorInputSchema,
@@ -150,6 +154,31 @@ export async function fetchGeneratorSubmission(rawInput: unknown) {
   const { submissionId } = generatorSubmissionIdInputSchema.parse(rawInput)
   return generatorSubmissionDetailSchema.parse(
     await platformAdminRequest(`${BASE}/submissions/${encodeURIComponent(submissionId)}`),
+  )
+}
+
+export async function fetchGeneratorUnreleasedCopySignals(rawInput: unknown) {
+  const input = generatorUnreleasedCopySignalsInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    flagged_only: String(input.flaggedOnly),
+    min_score: String(input.minScore),
+    limit: String(input.limit),
+    offset: String(input.offset),
+  })
+  return generatorUnreleasedCopySignalListSchema.parse(
+    await platformAdminRequest(`${BASE}/unreleased-copy/signals?${params}`),
+  )
+}
+
+export async function fetchGeneratorUnreleasedCopySignal(rawInput: unknown) {
+  const input = generatorUnreleasedCopySignalInputSchema.parse(rawInput)
+  const params = new URLSearchParams()
+  if (input.live) params.set('live', 'true')
+  const suffix = params.size > 0 ? `?${params}` : ''
+  return generatorUnreleasedCopySignalSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/unreleased-copy/submissions/${encodeURIComponent(input.submissionId)}${suffix}`,
+    ),
   )
 }
 

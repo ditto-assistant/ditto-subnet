@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy import String, exists, false, func, or_, select
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Load, undefer_group
+from sqlalchemy.orm import Load, defer, undefer_group
 from sqlalchemy.sql.elements import ColumnElement
 
 from ditto.api_models.admin_copy_review import (
@@ -228,39 +228,74 @@ async def get_artifact_fetch_audit(
     reference = before or datetime.now(UTC)
     if reference.tzinfo is None:
         reference = reference.replace(tzinfo=UTC)
+    sha: str | None
+    scope: tuple[ColumnElement[bool], ...]
     if agent_id is not None:
         agent = await session.get(Agent, agent_id)
         agent_ids = [agent_id]
-        sha = agent.sha256 if agent is not None else None
+        if agent is not None:
+            sha = agent.sha256
+        else:
+            from ditto.db.models import GeneratorSubmission
+
+            gen = await session.scalar(
+                select(GeneratorSubmission)
+                .options(defer(GeneratorSubmission.source_bytes))
+                .where(GeneratorSubmission.submission_id == agent_id)
+            )
+            sha = gen.source_sha256 if gen is not None else None
+        scope = (
+            ArtifactFetchAudit.agent_id.in_(agent_ids),
+            ArtifactFetchAudit.fetched_at < reference,
+        )
     else:
+        from ditto.db.models import GeneratorSubmission
+
         sha = artifact_sha256
-        agent_ids = list(
+        agent_matches = list(
             await session.scalars(
                 select(Agent.agent_id)
                 .where(Agent.sha256 == artifact_sha256)
                 .order_by(Agent.created_at)
             )
         )
-    scope = (
-        ArtifactFetchAudit.agent_id.in_(agent_ids),
-        ArtifactFetchAudit.fetched_at < reference,
-    )
-    total = 0
-    records: list[ArtifactFetchAudit] = []
-    if agent_ids:
-        total = int(
-            await session.scalar(
-                select(func.count()).select_from(ArtifactFetchAudit).where(*scope)
-            )
-            or 0
-        )
-        records = list(
+        gen_matches = list(
             await session.scalars(
-                select(ArtifactFetchAudit)
-                .where(*scope)
-                .order_by(ArtifactFetchAudit.fetched_at, ArtifactFetchAudit.seq)
-                .limit(limit)
+                select(GeneratorSubmission.submission_id)
+                .where(GeneratorSubmission.source_sha256 == artifact_sha256)
+                .order_by(GeneratorSubmission.submitted_at)
             )
+        )
+        agent_ids = list(dict.fromkeys([*agent_matches, *gen_matches]))
+        sha_filter: ColumnElement[bool] = (
+            or_(
+                ArtifactFetchAudit.artifact_sha256 == artifact_sha256,
+                ArtifactFetchAudit.agent_id.in_(agent_ids),
+            )
+            if agent_ids
+            else (ArtifactFetchAudit.artifact_sha256 == artifact_sha256)
+        )
+        scope = (
+            sha_filter,
+            ArtifactFetchAudit.fetched_at < reference,
+        )
+    total = int(
+        await session.scalar(
+            select(func.count()).select_from(ArtifactFetchAudit).where(*scope)
+        )
+        or 0
+    )
+    records = list(
+        await session.scalars(
+            select(ArtifactFetchAudit)
+            .where(*scope)
+            .order_by(ArtifactFetchAudit.fetched_at, ArtifactFetchAudit.seq)
+            .limit(limit)
+        )
+    )
+    if agent_id is None and records:
+        agent_ids = list(
+            dict.fromkeys([*agent_ids, *(record.agent_id for record in records)])
         )
     rows: list[ArtifactFetchAuditRow] = []
     summaries: dict[tuple[str, str | None], ArtifactFetchRequesterSummary] = {}

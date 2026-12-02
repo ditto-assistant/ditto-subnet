@@ -1,0 +1,9 @@
+{
+  "head_sha": "be62dd47cd55d009649fcab8c4a625db16c1b38d",
+  "items_version": "guc1",
+  "key_count": 100342,
+  "paths": [
+    "miners/dittobench-generator-starter-kit",
+    "research/dittobench-datagen"
+  ]
+}
