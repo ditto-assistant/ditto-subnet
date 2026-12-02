@@ -12,8 +12,10 @@ generator ``S``:
   and must **not** have been publicly released before ``t`` (via
   ``generator_source_releases`` or an exact-SHA public handoff).
 * Shared features are extracted from non-vendor, non-test source and data files:
-  - ``file_hash``: normalized comment-stripped whole-file digest (catches
-    byte-identical or whitespace-tweaked skeleton files such as PRNG/main).
+  - ``file_hash``: normalized whole-file digest (comment-stripped for Go and
+    supported unambiguous source/config formats such as Python, shell, YAML,
+    TOML, SQL, and C-style files; catches byte-identical or whitespace-tweaked
+    skeleton files such as PRNG/main).
   - ``file_shape``: whole-file alpha-renamed Go token digest (catches
     whole-file rename-only copies even when paths and identifiers change).
   - ``line``: normalized non-trivial line (length > 8 chars after stripping
@@ -575,25 +577,6 @@ _C_STYLE_COMMENT_SUFFIXES = frozenset(
         ".kt",
     }
 )
-_JS_COMMENT_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"})
-_JS_REGEX_PREV_WORDS = frozenset(
-    {
-        "return",
-        "case",
-        "throw",
-        "in",
-        "of",
-        "typeof",
-        "void",
-        "delete",
-        "new",
-        "await",
-        "yield",
-        "else",
-        "do",
-    }
-)
-_JS_REGEX_PREV_CHARS = frozenset("=([{:;,!&|?+-*%~^<>")
 _HASH_COMMENT_SUFFIXES = frozenset(
     {
         ".sh",
@@ -602,8 +585,6 @@ _HASH_COMMENT_SUFFIXES = frozenset(
         ".yaml",
         ".yml",
         ".toml",
-        ".rb",
-        ".pl",
         ".r",
         ".ini",
         ".cfg",
@@ -679,222 +660,6 @@ def _strip_c_comments(source: str) -> list[tuple[int, str]]:
             i += 1
             continue
         out.append(ch)
-        i += 1
-    return list(enumerate("".join(out).splitlines(), start=1))
-
-
-def _strip_js_comments(source: str) -> list[tuple[int, str]]:
-    """Strip JS/TS ``//`` and ``/* ... */`` comments respecting strings, templates,
-    ``${...}`` interpolations, and regex literals."""
-    out: list[str] = []
-    i = 0
-    n = len(source)
-    # Stack of active template-literal expression brace depths; when a template
-    # opens `${`, push 0, increment on `{`, decrement on `}`; popping on `}` at 0
-    # resumes template-text scanning.
-    expr_braces: list[int] = []
-    in_template = False
-    in_dq = False
-    in_sq = False
-    in_regex = False
-    regex_in_class = False
-    in_line = False
-    in_block = False
-    # Tracks whether a `/` at the current code position starts a regex literal.
-    expect_regex = True
-    prev_word = ""
-    in_word = False
-    after_dot = False
-    word_is_prop = False
-
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
-        if in_line:
-            if ch == "\n":
-                in_line = False
-                out.append("\n")
-            i += 1
-            continue
-        if in_block:
-            if ch == "*" and nxt == "/":
-                in_block = False
-                out.append(" ")
-                i += 2
-            else:
-                if ch == "\n":
-                    out.append("\n")
-                i += 1
-            continue
-        if in_dq:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(nxt)
-                i += 2
-                continue
-            if ch == '"':
-                in_dq = False
-                expect_regex = False
-                prev_word = ""
-                in_word = False
-                after_dot = False
-                word_is_prop = False
-            i += 1
-            continue
-        if in_sq:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(nxt)
-                i += 2
-                continue
-            if ch == "'":
-                in_sq = False
-                expect_regex = False
-                prev_word = ""
-                in_word = False
-                after_dot = False
-                word_is_prop = False
-            i += 1
-            continue
-        if in_regex:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(nxt)
-                i += 2
-                continue
-            if ch == "[":
-                regex_in_class = True
-            elif ch == "]":
-                regex_in_class = False
-            elif ch == "/" and not regex_in_class:
-                in_regex = False
-                expect_regex = False
-                prev_word = ""
-                in_word = False
-                after_dot = False
-                word_is_prop = False
-            elif ch == "\n":
-                # Unterminated regex on line: recover cleanly.
-                in_regex = False
-                regex_in_class = False
-                expect_regex = True
-                prev_word = ""
-                in_word = False
-                after_dot = False
-                word_is_prop = False
-            i += 1
-            continue
-        if in_template:
-            if ch == "\\" and i + 1 < n:
-                out.append(ch)
-                out.append(nxt)
-                i += 2
-                continue
-            if ch == "$" and nxt == "{":
-                out.append("${")
-                in_template = False
-                expr_braces.append(0)
-                expect_regex = True
-                prev_word = ""
-                in_word = False
-                after_dot = False
-                word_is_prop = False
-                i += 2
-                continue
-            out.append(ch)
-            if ch == "`":
-                in_template = False
-                expect_regex = False
-                prev_word = ""
-                in_word = False
-                after_dot = False
-                word_is_prop = False
-            i += 1
-            continue
-
-        # Code context (top-level or inside a template `${...}` expression).
-        if ch == "/" and nxt == "/":
-            in_line = True
-            i += 2
-            continue
-        if ch == "/" and nxt == "*":
-            in_block = True
-            i += 2
-            continue
-        if ch == "/" and (
-            expect_regex or (not word_is_prop and prev_word in _JS_REGEX_PREV_WORDS)
-        ):
-            in_regex = True
-            regex_in_class = False
-            out.append(ch)
-            i += 1
-            continue
-        if ch == '"':
-            in_dq = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "'":
-            in_sq = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "`":
-            in_template = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "{":
-            if expr_braces:
-                expr_braces[-1] += 1
-            out.append(ch)
-            expect_regex = True
-            prev_word = ""
-            in_word = False
-            after_dot = False
-            word_is_prop = False
-            i += 1
-            continue
-        if ch == "}":
-            out.append(ch)
-            if expr_braces:
-                if expr_braces[-1] == 0:
-                    expr_braces.pop()
-                    in_template = True
-                else:
-                    expr_braces[-1] -= 1
-                    expect_regex = True
-                    prev_word = ""
-                    in_word = False
-                    after_dot = False
-                    word_is_prop = False
-            else:
-                expect_regex = True
-                prev_word = ""
-                in_word = False
-                after_dot = False
-                word_is_prop = False
-            i += 1
-            continue
-
-        out.append(ch)
-        if ch.isalnum() or ch in ("_", "$"):
-            if in_word:
-                prev_word += ch
-            else:
-                prev_word = ch
-                in_word = True
-                word_is_prop = after_dot
-                after_dot = False
-            expect_regex = False
-        elif ch in (" ", "\t", "\r", "\n"):
-            in_word = False
-        else:
-            prev_word = ""
-            in_word = False
-            word_is_prop = False
-            after_dot = ch == "."
-            expect_regex = ch in _JS_REGEX_PREV_CHARS
         i += 1
     return list(enumerate("".join(out).splitlines(), start=1))
 
@@ -1046,13 +811,16 @@ def _strip_sql_comments(source: str) -> list[tuple[int, str]]:
 
 
 def _strip_file_comments(path: str, source: str) -> list[tuple[int, str]]:
-    """Strip comments for supported source/config formats while preserving lines."""
+    """Strip comments for Go and unambiguous source/config formats.
+
+    Formats with context-sensitive regex/division grammar (such as JS/TS) and
+    commentless data formats (such as JSON/CSV) are kept verbatim so literals
+    and operators are never altered.
+    """
     p = PurePosixPath(path)
     suffix = p.suffix.lower()
     if suffix == ".go":
         return _strip_go_comments(source)
-    if suffix in _JS_COMMENT_SUFFIXES:
-        return _strip_js_comments(source)
     if suffix in _C_STYLE_COMMENT_SUFFIXES:
         return _strip_c_comments(source)
     if suffix == ".py":

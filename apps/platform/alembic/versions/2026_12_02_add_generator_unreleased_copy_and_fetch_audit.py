@@ -70,8 +70,19 @@ def _index_state(bind, name: str) -> bool | None:  # noqa: ANN001 -- alembic bin
     return None if row is None else bool(row[0])
 
 
-def _run_concurrently(bind, statement: str, what: str) -> None:  # noqa: ANN001
-    """Run one ``CONCURRENTLY`` statement under ``lock_timeout`` with retry."""
+def _run_concurrently(
+    bind,  # noqa: ANN001
+    statement: str,
+    what: str,
+    *,
+    create_index_name: str | None = None,
+) -> None:
+    """Run one ``CONCURRENTLY`` statement under ``lock_timeout`` with retry.
+
+    When *create_index_name* is set and a retryable error leaves an ``INVALID``
+    index behind, drop that leftover ``CONCURRENTLY`` before the next attempt so
+    ``IF NOT EXISTS`` cannot silently keep an invalid index.
+    """
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             bind.exec_driver_sql(f"SET lock_timeout = '{LOCK_TIMEOUT}'")
@@ -83,6 +94,20 @@ def _run_concurrently(bind, statement: str, what: str) -> None:  # noqa: ANN001
         except exc.DBAPIError as error:
             if not is_retryable(error) or attempt == MAX_ATTEMPTS:
                 raise
+            if (
+                create_index_name is not None
+                and _index_state(bind, create_index_name) is False
+            ):
+                log.warning(
+                    "%s left an INVALID index after retryable error; "
+                    "dropping before retry",
+                    create_index_name,
+                )
+                _run_concurrently(
+                    bind,
+                    f"DROP INDEX CONCURRENTLY IF EXISTS {create_index_name}",
+                    f"drop invalid {create_index_name}",
+                )
             delay = backoff_delay(attempt)
             log.warning(
                 "%s: %s on attempt %d/%d; retrying in %.1fs",
@@ -111,6 +136,7 @@ def _ensure_concurrent_index(bind, name: str, target: str) -> None:  # noqa: ANN
             bind,
             f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} {target}",
             f"create {name}",
+            create_index_name=name,
         )
     if _index_state(bind, name) is not True:
         raise RuntimeError(f"{name} did not come up valid; re-run the migration")

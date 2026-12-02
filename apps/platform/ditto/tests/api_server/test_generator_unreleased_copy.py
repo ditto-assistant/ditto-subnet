@@ -1619,63 +1619,29 @@ def test_non_go_file_hash_strips_comments_but_keeps_string_literals() -> None:
     )
     assert _file_hash("cfg.yaml", yaml_base) != _file_hash("cfg.yaml", yaml_string_edit)
 
-    ts_base = (
+    c_base = (
         "// lead comment\n"
-        "export function makePrompt(id: number): string {\n"
-        '  const url = "https://example.com//keep/*literal*/";\n'
-        "  const pattern = /https?:\\/\\/[^/]+\\/cases\\//g;\n"
-        "  const tag = `case-${id /* inline expr comment */ + `//inner-${id}`}`;\n"
-        "  const suffix = `priority-${id % 5}`;\n"
+        "static int make_prompt_id(int seed) {\n"
+        '  const char *url = "https://example.com//keep/*literal*/";\n'
+        "  int tag = seed * 7 + 13;\n"
+        "  int suffix = seed % 5;\n"
         "  /* block comment */\n"
-        "  return `${url}?case=${tag}&tier=${suffix}&ok=${pattern.test(url)}`;\n"
+        "  return tag + suffix + (url[0] != 0);\n"
         "}\n"
     )
-    ts_comment_edit = (
+    c_comment_edit = (
         "// modified lead comment\n"
-        "export function makePrompt(id: number): string {\n"
-        '  const url = "https://example.com//keep/*literal*/";\n'
-        "  const pattern = /https?:\\/\\/[^/]+\\/cases\\//g;\n"
-        "  const tag = `case-${id /* changed expr comment */ + `//inner-${id}`}`;\n"
-        "  const suffix = `priority-${id % 5}`;\n"
+        "static int make_prompt_id(int seed) {\n"
+        '  const char *url = "https://example.com//keep/*literal*/";\n'
+        "  int tag = seed * 7 + 13;\n"
+        "  int suffix = seed % 5;\n"
         "  /* rewritten block */\n"
-        "  return `${url}?case=${tag}&tier=${suffix}&ok=${pattern.test(url)}`;\n"
+        "  return tag + suffix + (url[0] != 0);\n"
         "}\n"
     )
-    ts_string_edit = ts_base.replace("/*literal*/", "/*edited*/")
-    ts_regex_edit = ts_base.replace("cases", "items")
-    ts_nested_tpl_edit = ts_base.replace("//inner-", "//changed-")
-    assert _file_hash("prompt.ts", ts_base) == _file_hash("prompt.ts", ts_comment_edit)
-    assert _file_hash("prompt.ts", ts_base) != _file_hash("prompt.ts", ts_string_edit)
-    assert _file_hash("prompt.ts", ts_base) != _file_hash("prompt.ts", ts_regex_edit)
-    assert _file_hash("prompt.ts", ts_base) != _file_hash(
-        "prompt.ts", ts_nested_tpl_edit
-    )
-
-    js_regex_base = (
-        "// js helper\n"
-        "function parseHost(raw, obj) {\n"
-        "  const re = /https?:\\/\\/([^/]+)/i; // match scheme\n"
-        "  const speed = raw.length\n"
-        "    / 2; // ms to s\n"
-        "  const ratio = obj.of / 2; // property of\n"
-        "  const other = obj.in / 4; // property in\n"
-        "  const m = raw.match(re);\n"
-        "  return m ? `${m[1]}-${speed}-${ratio}-${other}` : 'default-host';\n"
-        "}\n"
-    )
-    js_regex_comment_edit = (
-        js_regex_base.replace("match scheme", "different note")
-        .replace("ms to s", "rewritten unit")
-        .replace("property of", "changed of note")
-        .replace("property in", "changed in note")
-    )
-    js_regex_body_edit = js_regex_base.replace("([^/]+)", "([^?]+)")
-    assert _file_hash("host.js", js_regex_base) == _file_hash(
-        "host.js", js_regex_comment_edit
-    )
-    assert _file_hash("host.js", js_regex_base) != _file_hash(
-        "host.js", js_regex_body_edit
-    )
+    c_string_edit = c_base.replace("/*literal*/", "/*edited*/")
+    assert _file_hash("helper.c", c_base) == _file_hash("helper.c", c_comment_edit)
+    assert _file_hash("helper.c", c_base) != _file_hash("helper.c", c_string_edit)
 
     sql_base = (
         "-- top sql comment\n"
@@ -1926,3 +1892,67 @@ async def test_post_results_preindexes_leased_enforce_run_after_settings_turned_
         assert refreshed is not None
         assert refreshed.copy_held_at is not None
         assert refreshed.copy_hold_matched_submission_id == src_id
+
+
+def test_migration_concurrent_index_retry_drops_invalid_leftover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+
+    from sqlalchemy import exc as sa_exc
+
+    mig_path = (
+        Path(__file__).resolve().parents[3]
+        / "alembic"
+        / "versions"
+        / "2026_12_02_add_generator_unreleased_copy_and_fetch_audit.py"
+    )
+    spec = importlib.util.spec_from_file_location("sn520_mig_test", mig_path)
+    assert spec is not None and spec.loader is not None
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+
+    monkeypatch.setattr(mig.time, "sleep", lambda _s: None)
+
+    class _FakeOrig(Exception):
+        sqlstate = "55P03"
+
+    class _FakeResult:
+        def __init__(self, state: bool | None) -> None:
+            self._state = state
+
+        def first(self) -> tuple[bool] | None:
+            return None if self._state is None else (self._state,)
+
+    class _FakeBind:
+        def __init__(self) -> None:
+            self.index_state: bool | None = None
+            self.statements: list[str] = []
+            self.create_calls = 0
+
+        def execute(self, _sql: object, _params: dict[str, object]) -> _FakeResult:
+            return _FakeResult(self.index_state)
+
+        def exec_driver_sql(self, statement: str) -> None:
+            self.statements.append(statement)
+            if statement.startswith("CREATE INDEX CONCURRENTLY"):
+                self.create_calls += 1
+                if self.create_calls == 1:
+                    self.index_state = False
+                    raise sa_exc.OperationalError(statement, {}, _FakeOrig("timeout"))
+                self.index_state = True
+            elif statement.startswith("DROP INDEX CONCURRENTLY"):
+                self.index_state = None
+
+    bind = _FakeBind()
+    mig._ensure_concurrent_index(
+        bind,
+        "artifact_fetch_audit_sha_idx",
+        "ON artifact_fetch_audit (artifact_sha256)",
+    )
+    assert bind.index_state is True
+    assert bind.create_calls == 2
+    assert any(
+        s.startswith("DROP INDEX CONCURRENTLY IF EXISTS artifact_fetch_audit_sha_idx")
+        for s in bind.statements
+    )
