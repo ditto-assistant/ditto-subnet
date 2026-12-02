@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import re
@@ -353,17 +354,61 @@ def _coarse_percent(value: float) -> int:
     return min(100, int((bounded + 2.5) // 5) * 5)
 
 
-def probe_docker_health() -> DockerHealth:
-    """Read aggregate running-container health without identifying metadata."""
+def probe_docker_health(
+    *,
+    docker_host: str | None = None,
+    require_rootless: bool = False,
+    docker_bin: str = "docker",
+) -> DockerHealth:
+    """Read aggregate running-container health without identifying metadata.
+
+    When ``require_rootless`` is true, verify that the configured daemon
+    responds to ``docker info`` and advertises ``rootless`` in
+    ``SecurityOptions`` before reporting it healthy. That matches
+    ``BuildGate._verify_executor`` so a cold-woken host never claims work
+    against a still-starting rootless daemon (or accidentally probes the
+    rootful system socket when only ``SCREENER_DOCKER_HOST`` is set).
+    """
     docker_env = {"PATH": os.environ.get("PATH", "")}
-    if docker_host := os.environ.get("DOCKER_HOST"):
+    resolved_host = (
+        docker_host
+        if docker_host is not None
+        else (os.environ.get("SCREENER_DOCKER_HOST") or os.environ.get("DOCKER_HOST"))
+    )
+    if resolved_host:
         # The fleet uses a dedicated rootless daemon. Preserve only its socket
         # selector; do not copy secrets from the worker environment.
-        docker_env["DOCKER_HOST"] = docker_host
+        docker_env["DOCKER_HOST"] = resolved_host
+    unavailable = DockerHealth(
+        status="unavailable", running_containers=0, unhealthy_containers=0
+    )
+    if require_rootless:
+        try:
+            info_result = subprocess.run(
+                [docker_bin, "info", "--format", "{{json .SecurityOptions}}"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                env=docker_env,
+            )
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            return unavailable
+        if info_result.returncode != 0:
+            return unavailable
+        try:
+            options = json.loads(info_result.stdout)
+        except json.JSONDecodeError:
+            return unavailable
+        if not isinstance(options, list) or not any(
+            isinstance(option, str) and "rootless" in option.casefold()
+            for option in options
+        ):
+            return unavailable
     try:
         result = subprocess.run(
             [
-                "docker",
+                docker_bin,
                 "container",
                 "ls",
                 "--filter",
@@ -378,13 +423,9 @@ def probe_docker_health() -> DockerHealth:
             env=docker_env,
         )
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-        return DockerHealth(
-            status="unavailable", running_containers=0, unhealthy_containers=0
-        )
+        return unavailable
     if result.returncode != 0:
-        return DockerHealth(
-            status="unavailable", running_containers=0, unhealthy_containers=0
-        )
+        return unavailable
     statuses = result.stdout.splitlines()[:1000]
     unhealthy = sum("(unhealthy)" in status.lower() for status in statuses)
     return DockerHealth(

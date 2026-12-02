@@ -448,6 +448,70 @@ async def test_healthy_rootless_executor_can_claim(
     assert readiness.ready
 
 
+async def test_default_rootless_probe_waits_for_cold_boot_before_claiming(
+    make_config: Callable[..., ScreenerConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default pre-claim probe must target config.docker_host and verify rootless."""
+    platform = _FakePlatform([[_item(uuid4())]])
+    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
+    readiness = _FakeReadiness()
+    rootless_ready = False
+    observed_hosts: list[str | None] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> Any:
+        observed_hosts.append(kwargs["env"].get("DOCKER_HOST"))
+        if args[1] == "info":
+            if not rootless_ready:
+                return type(
+                    "Proc",
+                    (),
+                    {
+                        "returncode": 1,
+                        "stdout": "",
+                        "stderr": (
+                            'template: :1:7: executing "" at <.SecurityOptions>: '
+                            "reflect: indirection through nil pointer to embedded "
+                            "struct field Info"
+                        ),
+                    },
+                )()
+            return type(
+                "Proc",
+                (),
+                {"returncode": 0, "stdout": '["name=rootless"]', "stderr": ""},
+            )()
+        return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("SCREENER_DOCKER_HOST", raising=False)
+    monkeypatch.setattr("ditto_screener.heartbeat.subprocess.run", fake_run)
+
+    worker = _worker(
+        make_config(
+            require_rootless_docker=True,
+            docker_host="unix:///run/ditto-screener-docker/docker.sock",
+        ),
+        platform,
+        gate,
+        readiness=readiness,
+    )
+
+    assert await worker._sweep(asyncio.Event()) == 0
+    assert platform.claim_calls == 0
+    assert not readiness.ready
+
+    rootless_ready = True
+    assert await worker._sweep(asyncio.Event()) == 1
+    assert platform.claim_calls == 1
+    assert readiness.ready
+    assert observed_hosts == [
+        "unix:///run/ditto-screener-docker/docker.sock",
+        "unix:///run/ditto-screener-docker/docker.sock",
+        "unix:///run/ditto-screener-docker/docker.sock",
+    ]
+
+
 async def test_report_only_canary_emits_active_progress_and_clears_heartbeat(
     make_config: Callable[..., ScreenerConfig], monkeypatch: pytest.MonkeyPatch
 ) -> None:

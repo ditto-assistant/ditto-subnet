@@ -555,6 +555,30 @@ def _lexical_scorer(
     return score
 
 
+def _lexical_scorer_covering(
+    reference: dict | None, *, jaccard_tol: float, containment_tol: float
+) -> Callable[[LedgerRow], float]:
+    """Bind one reference sketch, scoring how well a row covers it.
+
+    ``_lexical_strength(a, b)`` is directional whenever containment fires: its
+    padding guard checks ``card(a) >= ceil(card(b) * 1.15)`` so ``a`` contains
+    ``b``. Testing whether a prior generation or public base ``row`` covers
+    ``reference`` at least as well as the candidate does must keep ``row`` in
+    the covering (first) slot and ``reference`` in the covered (second) slot,
+    matching ``_lexical_strength(candidate, reference)``.
+    """
+
+    def score(row: LedgerRow) -> float:
+        return _lexical_strength(
+            row.content_fingerprint,
+            reference,
+            jaccard_tol=jaccard_tol,
+            containment_tol=containment_tol,
+        )
+
+    return score
+
+
 def _size_scorer(
     size_bytes: int | None, *, size_tol: int
 ) -> Callable[[LedgerRow], float]:
@@ -1063,8 +1087,8 @@ def evaluate_duplicate_signals(
                 return False
             return (
                 _lexical_strength(
-                    reference.content_fingerprint,
                     row.content_fingerprint,
+                    reference.content_fingerprint,
                     jaccard_tol=jaccard_tol,
                     containment_tol=containment_tol,
                 )
@@ -1202,7 +1226,7 @@ def evaluate_duplicate_signals(
                     jaccard_tol=jaccard_tol,
                     containment_tol=containment_tol,
                 ),
-                strength_to_reference=_lexical_scorer(
+                strength_to_reference=_lexical_scorer_covering(
                     e.content_fingerprint,
                     jaccard_tol=jaccard_tol,
                     containment_tol=containment_tol,
