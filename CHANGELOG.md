@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.520.1 (2026-12-02)
+
+### Bug Fixes
+
+- **scorer**: Clean up isolated networks on Docker 29 CLI and classify pool exhaustion as infra
+  ([#3671](https://github.com/ditto-assistant/ditto-subnet/pull/3671),
+  [`e8a3f99`](https://github.com/ditto-assistant/ditto-subnet/commit/e8a3f992a863fdd24c0697e2b93ec04a2ab00316))
+
+
 ## v0.520.0 (2026-12-02)
 
 ### Bug Fixes
