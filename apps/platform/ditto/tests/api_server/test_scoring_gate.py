@@ -2582,3 +2582,60 @@ class TestSameLineageExemption:
         assert decision.held is True
         assert decision.duplicate_of == other_first.agent_id
         assert decision.no_copy_opportunity is None
+
+    def test_cardless_kmv_sketches_use_sample_max_as_observability_bound(
+        self,
+    ) -> None:
+        """A card-less bottom-k sketch is treated as sampled, never complete.
+
+        When ``card`` is omitted from a sketch, ``_kmv_bound`` must return
+        ``max(members)`` rather than ``None`` so ``_channel_overlap_covered``
+        restricts comparisons to the common exact window ``<= tau``. Without
+        that bound, novel hashes in ``reference`` beyond ``max(candidate.m)``
+        (which ``candidate``'s bottom-k sample cannot observe) would inflate
+        ``ref_novel`` and dilute ``novel_share`` into a false withdrawal.
+        """
+        from ditto.api_server.scoring_gate import _channel_overlap_covered
+
+        shared_with_prior = [f"{i:016x}" for i in range(19)]
+        copied_novel = f"{19:016x}"
+        unobservable_ref_novel = [f"{i:016x}" for i in range(20, 24)]
+
+        # Card-less sketches: candidate truncates at 0x13 (copied_novel), so
+        # 0x14..0x17 in reference are unobservable in candidate. Bounding by
+        # tau = max(cand.m) = 0x13 keeps ref_novel = {0x13} (novel_share = 1.0)
+        # instead of {0x13..0x17} (novel_share = 0.20), so coverage fails closed.
+        cand_members = sorted([*shared_with_prior, copied_novel])
+        ref_members = sorted(
+            [*shared_with_prior, copied_novel, *unobservable_ref_novel]
+        )
+        prior_members = sorted([*shared_with_prior, f"{24:016x}"])
+
+        cand_sketch = {
+            "v": _FP_VERSION,
+            "k": 20,
+            "m": cand_members,
+        }
+        ref_sketch = {
+            "v": _FP_VERSION,
+            "k": 24,
+            "m": ref_members,
+        }
+        prior_sketch = {
+            "v": _FP_VERSION,
+            "k": 20,
+            "m": prior_members,
+        }
+        assert _channel_overlap_covered(cand_sketch, ref_sketch, prior_sketch) is False
+
+        # Contrast: when explicit ``card <= k`` proves all three sketches are
+        # complete (untruncated), 0x14..0x17 are truly absent from candidate,
+        # so novel_share = 1/5 < 0.25 and explained_ratio = 19/20 >= 0.95.
+        assert (
+            _channel_overlap_covered(
+                {**cand_sketch, "card": len(cand_members)},
+                {**ref_sketch, "card": len(ref_members)},
+                {**prior_sketch, "card": len(prior_members)},
+            )
+            is True
+        )

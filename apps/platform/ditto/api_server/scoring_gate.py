@@ -546,8 +546,8 @@ def _size_proximity(a: int | None, b: int | None, *, size_tol: int) -> float:
 def _kmv_bound(sketch: dict, members: set[str]) -> str | None:
     """Upper hash bound where ``members`` is exact for ``sketch``, or ``None``."""
     k = int(sketch.get("k", 256))
-    card = int(sketch.get("card", len(members)))
-    if card <= k:
+    card = sketch.get("card")
+    if card is not None and int(card) <= k:
         return None
     return max(members)
 
