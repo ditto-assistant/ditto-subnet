@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.522.0 (2026-12-02)
+
+### Features
+
+- **platform,backroom**: Add signed first-seen commitment log (SN-521)
+  ([#3675](https://github.com/ditto-assistant/ditto-subnet/pull/3675),
+  [`6b56599`](https://github.com/ditto-assistant/ditto-subnet/commit/6b56599c553d4b78fcf765b5743ad7b854ece4e3))
+
+
 ## v0.521.0 (2026-12-02)
 
 ### Features
