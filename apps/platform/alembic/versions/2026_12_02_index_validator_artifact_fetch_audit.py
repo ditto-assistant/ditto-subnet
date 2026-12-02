@@ -56,6 +56,7 @@ def _index_state(bind) -> bool | None:  # noqa: ANN001 -- alembic bind
 
 def _run_concurrently(bind, statement: str, what: str) -> None:  # noqa: ANN001
     """Run one ``CONCURRENTLY`` statement, retrying lock contention."""
+    create_prefix = f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {INDEX_NAME} "
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             bind.exec_driver_sql(statement)
@@ -63,6 +64,17 @@ def _run_concurrently(bind, statement: str, what: str) -> None:  # noqa: ANN001
         except exc.DBAPIError as error:
             if not is_retryable(error) or attempt == MAX_ATTEMPTS:
                 raise
+            if statement.startswith(create_prefix) and _index_state(bind) is False:
+                log.warning(
+                    "%s left an INVALID index after retryable error; "
+                    "dropping before retry",
+                    INDEX_NAME,
+                )
+                _run_concurrently(
+                    bind,
+                    f"DROP INDEX CONCURRENTLY IF EXISTS {INDEX_NAME}",
+                    f"drop invalid {INDEX_NAME}",
+                )
             delay = backoff_delay(attempt)
             log.warning(
                 "%s: %s on attempt %d/%d; retrying in %.1fs",

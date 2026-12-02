@@ -7074,6 +7074,9 @@ describe('Backroom MCP tools', () => {
         stale_window_seconds: 300,
         reported_count: 2,
         online_count: 2,
+        serving_count: 1,
+        source_free_serving_count: 1,
+        require_source_free_screened_images: false,
         validators: [
           {
             validator_hotkey: current,
@@ -7093,6 +7096,8 @@ describe('Backroom MCP tools', () => {
             health: 'healthy',
             scorer_liveness: 'serving',
             bench_serviceability: 'serving',
+            source_free_screened_images: true,
+            scorer_benchmarks_status: 'fresh_verified',
             stack: {
               mode: 'managed',
               compose_schema: 2,

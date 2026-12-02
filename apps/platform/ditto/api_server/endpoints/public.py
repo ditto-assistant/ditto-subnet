@@ -6110,6 +6110,12 @@ def _validator_heartbeats_response(
     )
 
 
+def _require_source_free_screened_images(app_state: Any) -> bool:
+    config = getattr(app_state, "config", None)
+    compatibility = getattr(config, "validator_compatibility", None)
+    return bool(getattr(compatibility, "require_source_free_screened_images", False))
+
+
 async def load_validator_fleet(
     session: AsyncSession,
     app_state: Any,
@@ -6129,11 +6135,7 @@ async def load_validator_fleet(
             session, now=now
         )
     assignments = await list_active_validator_assignments(session, now=now)
-    config = getattr(app_state, "config", None)
-    compatibility = getattr(config, "validator_compatibility", None)
-    require_source_free = bool(
-        getattr(compatibility, "require_source_free_screened_images", False)
-    )
+    require_source_free = _require_source_free_screened_images(app_state)
     return _validator_heartbeats_response(
         rows=await list_validator_heartbeats(session),
         assignments=assignments,
@@ -8432,9 +8434,14 @@ async def operations(
             request.app.state, session
         ),
         # The dashboard reads the fleet from this snapshot, not /validators, so
-        # it needs the same cap for its memory-limited slots and fix path.
+        # it needs the same cap for its memory-limited slots and fix path, plus
+        # the live source-free enforcement flag so blocked validators never read
+        # healthy on the dashboard.
         sandbox_memory_limit_mib=await _live_sandbox_memory_limit_mib(
             request.app.state, session
+        ),
+        require_source_free_screened_images=_require_source_free_screened_images(
+            request.app.state
         ),
     )
     rows_by_agent = {row.agent.agent_id: row for row in activity_rows}

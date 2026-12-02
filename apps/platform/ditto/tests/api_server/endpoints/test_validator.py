@@ -3835,6 +3835,20 @@ class TestArtifact:
             for reason in row["health_reasons"]
         )
 
+        # The dashboard operations snapshot applies the exact same source-free gate.
+        ops_on = await client.get("/api/v1/public/operations")
+        assert ops_on.status_code == 200, ops_on.text
+        ops_fleet = ops_on.json()["validators"]
+        assert ops_fleet["require_source_free_screened_images"] is True
+        assert ops_fleet["source_free_serving_count"] == 0
+        ops_row = ops_fleet["validators"][0]
+        assert ops_row["source_free_screened_images"] is False
+        assert ops_row["health"] == "critical"
+        assert any(
+            "source-free screened images required" in reason
+            for reason in ops_row["health_reasons"]
+        )
+
         # Switching flag back OFF clears the source-free critical health reason.
         app.state.config = replace(
             app.state.config,
