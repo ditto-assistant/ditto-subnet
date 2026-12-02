@@ -1077,7 +1077,7 @@ func sandboxStartInfraFailure(err error) *store.Failure {
 	}
 	if !strings.Contains(msg, "network") ||
 		(!strings.Contains(msg, "not found") &&
-			!strings.Contains(msg, "address pools") &&
+			!strings.Contains(msg, "address pool") &&
 			!strings.Contains(msg, "fully subnetted")) {
 		return nil
 	}

@@ -104,6 +104,14 @@ func TestSandboxStartInfraFailure(t *testing.T) {
 	if failure.Diagnostics["sandbox_cause"] != "isolated_network_create_failed" {
 		t.Fatalf("isolated network cause was not kept in diagnostics: %+v", failure.Diagnostics)
 	}
+	singularPoolErr := errors.New("docker run failed: could not find an available, non-overlapping IPv4 address pool among the defaults to assign to the network")
+	failure = sandboxStartInfraFailure(singularPoolErr)
+	if failure == nil {
+		t.Fatal("singular address-pool exhaustion was not classified as infrastructure")
+	}
+	if failure.Kind != "validator_infrastructure" || !failure.Retryable || failure.Code != "sandbox_network_unavailable" {
+		t.Fatalf("unexpected singular pool-exhaustion classification: %+v", failure)
+	}
 	// The scorer creates dittobench-sub tags itself. If one disappears before a
 	// compatibility restart, that is likewise validator infrastructure and must
 	// never consume the miner's retry budget as a scoring error.
