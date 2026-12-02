@@ -1,7 +1,7 @@
 """add append-only signed first-seen commitment log and checkpoints (SN-521)
 
 Revision ID: c4e9b2a17f08
-Revises: 9a4f2c8e7b13
+Revises: 5e2a8f4c1d90
 Create Date: 2026-12-02
 
 Adds two DB-enforced append-only tables for commit-reveal upload ordering across
@@ -25,7 +25,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision: str = "c4e9b2a17f08"
-down_revision: str | Sequence[str] | None = "9a4f2c8e7b13"
+down_revision: str | Sequence[str] | None = "5e2a8f4c1d90"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

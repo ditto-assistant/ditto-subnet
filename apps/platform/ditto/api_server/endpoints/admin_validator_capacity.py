@@ -116,6 +116,7 @@ def _slot_breakdown(
     *,
     claimed: set[str],
     memory_admitted: int | None,
+    require_source_free: bool = False,
 ) -> list[ValidatorCapacitySlot]:
     """Label every configured slot, mirroring the validator's and dispatch's gates.
 
@@ -124,7 +125,8 @@ def _slot_breakdown(
     slot it does not offer is unusable for the validator's reason. Platform
     then funds at most ``allowed_slots`` of the offered slots, holding the last
     ``reserved_round_slots`` of those for generator rounds, and none at all when
-    the validator cannot serve the active benchmark or issuance is paused.
+    the validator cannot serve the active benchmark, lacks required source-free
+    support, or issuance is paused.
     """
     healthy = set(validator.healthy_slots)
     slot_ids = sorted(
@@ -139,6 +141,8 @@ def _slot_breakdown(
         platform_reason = "bench_scorer_unverified"
     elif validator.bench_serviceability == "software_obsolete":
         platform_reason = "bench_software_obsolete"
+    elif require_source_free and not validator.source_free_screened_images:
+        platform_reason = "source_free_required"
     elif validator.issuance_paused:
         platform_reason = "issuance_paused"
     funded = [] if platform_reason else offered[: validator.allowed_slots]
@@ -187,6 +191,7 @@ def _entry(
     now: datetime,
     activity: Mapping[LeaseSlotKey, LeaseInferenceActivity] | None = None,
     sandbox_memory_limit_mib: int | None = None,
+    require_source_free: bool = False,
 ) -> ValidatorCapacityEntry:
     # ``assigned_benchmarks`` is every live lease with its synchronized progress
     # merged in, so a lease the validator has not reported yet still appears
@@ -211,7 +216,15 @@ def _entry(
         sandbox_memory_limit_mib=sandbox_memory_limit_mib,
     )
     memory_admitted = admission.admitted_slots if admission is not None else None
-    slots = _slot_breakdown(validator, claimed=claimed, memory_admitted=memory_admitted)
+    source_free_blocked = (
+        require_source_free and not validator.source_free_screened_images
+    )
+    slots = _slot_breakdown(
+        validator,
+        claimed=claimed,
+        memory_admitted=memory_admitted,
+        require_source_free=require_source_free,
+    )
     return ValidatorCapacityEntry(
         validator_hotkey=validator.validator_hotkey,
         seen_at=validator.seen_at,
@@ -221,7 +234,7 @@ def _entry(
         configured_slots=validator.configured_slots,
         serviceable_slots=(
             min(validator.allowed_slots, len(validator.healthy_slots))
-            if validator.bench_serviceability == "serving"
+            if validator.bench_serviceability == "serving" and not source_free_blocked
             else 0
         ),
         reserved_round_slots=validator.reserved_round_slots,
@@ -273,6 +286,7 @@ async def get_validator_capacity(
                 now=now,
                 activity=activity,
                 sandbox_memory_limit_mib=sandbox_memory_limit_mib,
+                require_source_free=fleet.require_source_free_screened_images,
             )
             for validator in fleet.validators
             if validator.online

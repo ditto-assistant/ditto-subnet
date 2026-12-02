@@ -56,6 +56,28 @@ was unreadable on the node, not a healthy result.
 `get_validator_capacity` reads `GET /api/v1/admin/validator-capacity`, a
 bounded roll-up of the same heartbeat, slot-policy, and lease reconciliation
 `get_validator_fleet` serves, limited to validators inside its online window.
+When Platform enforces `DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES=true`,
+a validator that does not advertise `fresh_verified`
+`source_free_screened_images=true` reports `serviceable_slots = 0` with slot
+reason `source_free_required` here, and `health = "critical"` with an explicit
+`health_reasons` entry in `get_validator_fleet`.
+
+`get_validator_fleet` exposes per-validator `source_free_screened_images` and
+`scorer_benchmarks_status` (alongside `scorer.status` and
+`scorer.source_free_screened_images`), plus whole-fleet
+`require_source_free_screened_images`, `source_free_serving_count`,
+`online_source_free_serving_count`, `source_free_summary` ("N of M serving
+validators advertise source-free"), and `rollout.source_free_screened_images`.
+
+`get_validator_artifact_fetch_summary` reads
+`GET /api/v1/admin/artifact-fetch-audit/validator-summary` for a bounded window
+(`windowDays` 1–90, default 30; optional `before` timestamp, default now). It
+summarizes `requester_kind=validator` fetches grouped by endpoint,
+`served_source`, and `served_screened_image`, plus per-validator counts
+identified only by a short hotkey prefix and 12-character keyed hash (never full
+hotkeys). Like `get_artifact_fetch_audit`, it carries
+`absence_proves_no_fetch: false` because the underlying audit is fail-open.
+Requires `backroom:read` and changes nothing.
 It reports serviceable against claimed ordinary slots, each live lease's age and
 check progress, the oldest active-era submission that passes the fleet-wide
 queue filter and holds no lease, and live chat and embedding load against the

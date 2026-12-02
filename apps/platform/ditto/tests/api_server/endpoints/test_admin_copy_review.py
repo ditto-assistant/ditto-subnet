@@ -280,6 +280,151 @@ async def test_artifact_fetch_audit_lists_fetchers_before_reference_by_sha(
     assert "198.51.100.7" not in response.text
 
 
+async def test_validator_artifact_fetch_summary_aggregates_window_and_truncates_hotkeys(
+    app: FastAPI, maker: async_sessionmaker[AsyncSession]
+) -> None:
+    _install(app, maker)
+    val_a = "5SynthValA" + "1" * 38
+    val_b = "5SynthValB" + "2" * 38
+    agent_id = uuid4()
+    async with maker() as session, session.begin():
+        rows = [
+            # In-window validator source + image fetches on ordinary route
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="validator.agent_artifact",
+                requester_kind="validator",
+                requester_id=val_a,
+                fetched_at=_T0 - timedelta(days=2),
+                detail={"served_source": True, "served_screened_image": True},
+            ),
+            # Legacy row without detail flags defaults to source=True, image=None.
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="validator.agent_artifact",
+                requester_kind="validator",
+                requester_id=val_a,
+                fetched_at=_T0 - timedelta(days=1),
+                detail=None,
+            ),
+            # In-window validator image-only fetch on confirmation route
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="validator_confirmation.artifact",
+                requester_kind="validator",
+                requester_id=val_b,
+                fetched_at=_T0 - timedelta(days=3),
+                detail={"served_source": False, "served_screened_image": True},
+            ),
+            # In-window validator source-only fetch (no screened image)
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="validator.agent_artifact",
+                requester_kind="validator",
+                requester_id=val_b,
+                fetched_at=_T0 - timedelta(days=4),
+                detail={"served_source": True, "served_screened_image": False},
+            ),
+            # Out-of-window validator fetch (> 30 days ago) — must be excluded
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="validator.agent_artifact",
+                requester_kind="validator",
+                requester_id=val_a,
+                fetched_at=_T0 - timedelta(days=31),
+                detail={"served_source": True, "served_screened_image": True},
+            ),
+            # Future fetch (>= before) — must be excluded
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="validator.agent_artifact",
+                requester_kind="validator",
+                requester_id=val_a,
+                fetched_at=_T0 + timedelta(minutes=1),
+                detail={"served_source": True, "served_screened_image": True},
+            ),
+            # Non-validator fetch inside window — must be excluded
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="screener.agent_artifact",
+                requester_kind="screener",
+                requester_id="node-1",
+                fetched_at=_T0 - timedelta(days=1),
+                detail={"served_source": True, "served_screened_image": False},
+            ),
+        ]
+        session.add_all(rows)
+
+    path = "/api/v1/admin/artifact-fetch-audit/validator-summary"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        unauth = await client.get(path)
+        assert unauth.status_code in {401, 403}
+
+        bad_low = await client.get(path, params={"window_days": 0}, headers=_HEADERS)
+        assert bad_low.status_code == 422
+        bad_high = await client.get(path, params={"window_days": 91}, headers=_HEADERS)
+        assert bad_high.status_code == 422
+
+        response = await client.get(
+            path,
+            params={"window_days": 30, "before": _T0.isoformat()},
+            headers=_HEADERS,
+        )
+        narrow = await client.get(
+            path,
+            params={"window_days": 2, "before": _T0.isoformat()},
+            headers=_HEADERS,
+        )
+
+    assert response.status_code == 200, response.text
+    # Full hotkeys must never appear anywhere in the summary payload.
+    assert val_a not in response.text
+    assert val_b not in response.text
+
+    body = response.json()
+    assert body["requester_kind"] == "validator"
+    assert body["window_days"] == 30
+    assert body["total_fetches"] == 4
+    assert body["served_source_true_count"] == 3
+    assert body["served_source_false_count"] == 1
+    assert body["served_screened_image_true_count"] == 2
+    assert body["served_screened_image_false_count"] == 1
+    assert body["served_screened_image_unknown_count"] == 1
+    assert body["distinct_validator_count"] == 2
+    assert body["validators_truncated"] is False
+    assert body["absence_proves_no_fetch"] is False
+    assert "fail-open" in body["limitations"]
+
+    by_endpoint = {
+        (row["endpoint"], row["served_source"], row["served_screened_image"]): row[
+            "fetch_count"
+        ]
+        for row in body["by_endpoint"]
+    }
+    assert by_endpoint == {
+        ("validator.agent_artifact", True, True): 1,
+        ("validator.agent_artifact", True, False): 1,
+        ("validator.agent_artifact", True, None): 1,
+        ("validator_confirmation.artifact", False, True): 1,
+    }
+
+    assert [row["validator_hotkey_prefix"] for row in body["by_validator"]] == [
+        val_a[:8],
+        val_b[:8],
+    ]
+    assert body["by_validator"][0]["served_source_true_count"] == 2
+    assert body["by_validator"][0]["served_source_false_count"] == 0
+    assert body["by_validator"][1]["served_source_true_count"] == 1
+    assert body["by_validator"][1]["served_source_false_count"] == 1
+    assert all(len(row["validator_hotkey_hash"]) == 12 for row in body["by_validator"])
+
+    assert narrow.status_code == 200, narrow.text
+    assert narrow.json()["total_fetches"] == 2
+    assert narrow.json()["served_source_true_count"] == 2
+
+
 async def test_source_release_evidence_absence_is_not_private_proof(
     app: FastAPI, maker: async_sessionmaker[AsyncSession]
 ) -> None:

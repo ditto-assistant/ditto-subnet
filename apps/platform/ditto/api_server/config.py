@@ -131,6 +131,10 @@ class ValidatorCompatibilityConfig:
     minimum_software_version: str | None
     minimum_protocol_version: int
     heartbeat_max_age_seconds: int
+    require_source_free_screened_images: bool = False
+    """When true, refuse scoring tickets to validators that do not advertise
+    ``fresh_verified`` ``source_free_screened_images=true`` and never serve
+    source tarball URLs on validator artifact routes. Default off."""
 
 
 @dataclass(frozen=True)
@@ -691,6 +695,12 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
     minimum_validator_version = (
         os.environ.get("DITTO_MIN_VALIDATOR_SOFTWARE_VERSION", "0.7.0").strip() or None
     )
+    require_source_free_screened_images = (
+        os.environ.get("DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES", "false")
+        .strip()
+        .lower()
+        in _TRUTHY
+    )
     try:
         minimum_validator_protocol = int(
             os.environ.get("DITTO_MIN_VALIDATOR_PROTOCOL_VERSION", "4")
@@ -1003,6 +1013,7 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
             minimum_software_version=minimum_validator_version,
             minimum_protocol_version=minimum_validator_protocol,
             heartbeat_max_age_seconds=validator_heartbeat_max_age,
+            require_source_free_screened_images=require_source_free_screened_images,
         ),
         inference_proxy=inference_proxy,
         admin_api_token=os.environ.get("DITTO_ADMIN_API_TOKEN") or None,
