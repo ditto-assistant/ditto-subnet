@@ -23,7 +23,11 @@ from ditto.db.models import (
     EvaluationPayment,
     Score,
 )
-from ditto.db.queries.scores import list_anti_copy_history, list_eligible_ledger
+from ditto.db.queries.scores import (
+    list_anti_copy_history,
+    list_eligible_ledger,
+    list_owner_anti_copy_history,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -333,3 +337,150 @@ async def test_released_king_alibi_pool_spans_earlier_bench_eras(
     assert sorted(row.agent_id for row in alibi_pool) == sorted(
         [earlier_era_king, earlier_era_scored_king]
     )
+
+
+async def test_owner_anti_copy_history_spans_eras_live_and_inflight_clean_statuses(
+    session: AsyncSession,
+) -> None:
+    """Owner lineage history sees earlier-era, live, and in-flight clean uploads."""
+    owner_hk = "5OwnerLineageHotkeyA"
+    sibling_hk = "5OwnerSiblingHotkeyA"
+    linked_hk = "5OwnerLinkedHotkeyA"
+    owner_ck = "5OwnerLineageColdA"
+    other_hk = "5OtherOwnerHotkeyB"
+    other_ck = "5OtherOwnerColdB"
+
+    # Clean earlier same-owner generations that list_anti_copy_history misses:
+    earlier_era_scored = await _generation(
+        session,
+        name="lineage-prev-era",
+        hotkey=owner_hk,
+        coldkey=owner_ck,
+        created_at=_BASE - timedelta(days=5),
+        status=AgentStatus.SCORED,
+        bench_version=_BENCH - 1,
+    )
+    live_champion = await _generation(
+        session,
+        name="lineage-live",
+        hotkey=owner_hk,
+        coldkey=owner_ck,
+        created_at=_BASE - timedelta(days=2),
+        status=AgentStatus.LIVE,
+        bench_version=_BENCH - 1,
+    )
+    inflight_evaluating = await _generation(
+        session,
+        name="lineage-evaluating",
+        hotkey=owner_hk,
+        coldkey=owner_ck,
+        created_at=_BASE - timedelta(hours=2),
+        composites=(),
+        status=AgentStatus.EVALUATING,
+    )
+    screening_passed = await _generation(
+        session,
+        name="lineage-screened",
+        hotkey=owner_hk,
+        coldkey=owner_ck,
+        created_at=_BASE - timedelta(hours=1),
+        composites=(),
+        status=AgentStatus.SCREENING_PASSED,
+    )
+    same_coldkey_sibling = await _generation(
+        session,
+        name="lineage-same-coldkey",
+        hotkey=sibling_hk,
+        coldkey=owner_ck,
+        created_at=_BASE - timedelta(days=3),
+        status=AgentStatus.SCORED,
+        bench_version=_BENCH - 1,
+    )
+    linked_hotkey_prior = await _generation(
+        session,
+        name="lineage-linked-hk",
+        hotkey=linked_hk,
+        coldkey="5RotatedColdA",
+        created_at=_BASE - timedelta(days=4),
+        status=AgentStatus.SCORED,
+        bench_version=_BENCH - 1,
+    )
+    candidate_id = await _generation(
+        session,
+        name="lineage-current",
+        hotkey=owner_hk,
+        coldkey=owner_ck,
+        created_at=_BASE,
+        composites=(),
+        status=AgentStatus.EVALUATING,
+    )
+
+    # Rows that MUST be excluded (non-clean statuses, later upload, other owner):
+    for status_name, status_val in (
+        ("banned", AgentStatus.BANNED),
+        ("rejected", AgentStatus.REJECTED),
+        ("quarantined", AgentStatus.QUARANTINED),
+        ("held", AgentStatus.ATH_PENDING_REVIEW),
+        ("failed", AgentStatus.SCREENING_FAILED),
+        ("uploaded", AgentStatus.UPLOADED),
+        ("screening", AgentStatus.SCREENING),
+    ):
+        await _generation(
+            session,
+            name=f"lineage-{status_name}",
+            hotkey=owner_hk,
+            coldkey=owner_ck,
+            created_at=_BASE - timedelta(hours=3),
+            composites=(),
+            status=status_val,
+        )
+    await _generation(
+        session,
+        name="lineage-later",
+        hotkey=owner_hk,
+        coldkey=owner_ck,
+        created_at=_BASE + timedelta(minutes=5),
+        status=AgentStatus.SCORED,
+        bench_version=_BENCH,
+    )
+    await _generation(
+        session,
+        name="other-owner-scored",
+        hotkey=other_hk,
+        coldkey=other_ck,
+        created_at=_BASE - timedelta(days=1),
+        status=AgentStatus.SCORED,
+        bench_version=_BENCH,
+    )
+
+    # Confirm the default bench-scoped history misses all six owner generations.
+    default_history = await list_anti_copy_history(
+        session, bench_version=_BENCH, before=_BASE
+    )
+    assert {row.agent_id for row in default_history}.isdisjoint(
+        {
+            earlier_era_scored,
+            live_champion,
+            inflight_evaluating,
+            screening_passed,
+            same_coldkey_sibling,
+            linked_hotkey_prior,
+        }
+    )
+
+    owner_rows = await list_owner_anti_copy_history(
+        session,
+        miner_hotkey=owner_hk,
+        miner_coldkey=owner_ck,
+        linked_owner_hotkeys=frozenset({linked_hk}),
+        before=_BASE,
+        exclude_agent_id=candidate_id,
+    )
+    assert {row.agent_id for row in owner_rows} == {
+        earlier_era_scored,
+        live_champion,
+        inflight_evaluating,
+        screening_passed,
+        same_coldkey_sibling,
+        linked_hotkey_prior,
+    }

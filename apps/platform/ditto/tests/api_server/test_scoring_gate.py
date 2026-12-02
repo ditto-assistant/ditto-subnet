@@ -19,7 +19,7 @@ from ditto.api_server.scoring_gate import PublicSourceRelease
 from ditto.api_server.scoring_gate import (
     evaluate_duplicate_signals as _evaluate_duplicate_signals,
 )
-from ditto.db.queries.scores import LedgerRow
+from ditto.db.queries.scores import LedgerRow, OwnerHistoryRow
 
 _FIRST_SEEN = datetime(2026, 6, 8, 12, 0, 0, tzinfo=UTC)
 _CHALLENGER_SEEN = _FIRST_SEEN + timedelta(hours=1)
@@ -2086,3 +2086,556 @@ class TestEarliestSourceAttribution:
         assert decision.held is True
         assert decision.duplicate_of == private_fork.agent_id
         assert decision.no_copy_opportunity is None
+
+
+class TestSameLineageExemption:
+    """Same-owner continuous lineages must not hold against later peers.
+
+    Covers three invariants:
+    1. Same-lineage submissions on the same owner (same hotkey, coldkey, or
+       attested link) are exempted when a predating clean generation already
+       carried the shared surface — even across eras/statuses via
+       ``owner_history`` or after normal lineage evolution reduces pairwise
+       Jaccard/containment below the third-party match.
+    2. True copies from another owner (no predating lineage carrying the shared
+       surface, unrelated prior, or stealing novel additions from another
+       owner's agent) are still held.
+    3. Cross-owner submissions cannot use another owner's history or an
+       intermediate same-owner copy to launder an earlier third-party origin.
+    """
+
+    def test_same_lineage_evolution_exempted_when_predating_prior_covers_overlap(
+        self,
+    ) -> None:
+        """An evolving continuous lineage still predates a same-day peer."""
+        shared = {f"core{i:012x}" for i in range(80)}
+        old_surface = {f"old{i:013x}" for i in range(10)}
+        other_surface = {f"oth{i:013x}" for i in range(5)}
+        new_surface = {f"new{i:013x}" for i in range(6)}
+
+        own_prior_fp = _sk(shared | old_surface)
+        other_fp = _sk(shared | other_surface)
+        candidate_fp = _sk(shared | new_surface)
+
+        # Pairwise Jaccard(candidate, other) exceeds BOTH Jaccard(candidate, own_prior)
+        # and Jaccard(own_prior, other), so ranked withdrawal and cluster attribution
+        # alone fail even though own_prior already carried 100% of candidate ∩ other.
+        assert (
+            content_similarity(candidate_fp, other_fp)[0]
+            > content_similarity(candidate_fp, own_prior_fp)[0]
+        )
+        assert (
+            content_similarity(candidate_fp, other_fp)[0]
+            > content_similarity(own_prior_fp, other_fp)[0]
+        )
+
+        own_prior = _entry(
+            agent_id=_id("a1a1a1a1"),
+            composite=0.78,
+            miner="5OwnerLineageA",
+            coldkey="5OwnerColdA",
+            sha256="a1" * 32,
+            size_bytes=500000,
+            content_fingerprint=own_prior_fp,
+            first_seen=datetime(2026, 11, 25, 10, 0, 0, tzinfo=UTC),
+        )
+        other_same_day = _entry(
+            agent_id=_id("b1b1b1b1"),
+            composite=0.80,
+            miner="5OtherOwnerB",
+            coldkey="5OtherColdB",
+            sha256="b1" * 32,
+            size_bytes=502000,
+            content_fingerprint=other_fp,
+            first_seen=datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC),
+        )
+
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("a2a2a2a2"),
+            miner_hotkey="5OwnerLineageA",
+            miner_coldkey="5OwnerColdA",
+            sha256="a2" * 32,
+            composite=0.82,
+            size_bytes=504000,
+            content_fingerprint=candidate_fp,
+            eligible=[other_same_day],
+            eligible_history=[own_prior, other_same_day],
+            submitted_at=datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC),
+        )
+        assert decision.held is False
+        assert decision.duplicate_of is None
+        withdrawal = decision.no_copy_opportunity
+        assert withdrawal is not None
+        assert withdrawal.kind == "self_lineage"
+        assert withdrawal.signal == "lexical"
+        assert withdrawal.matched_agent_id == other_same_day.agent_id
+        assert withdrawal.source_agent_id == own_prior.agent_id
+
+    def test_same_lineage_padded_containment_exempted_by_predating_prior(
+        self,
+    ) -> None:
+        """Lineage growth triggering containment on a smaller peer still withdraws."""
+        shared = {f"core{i:012x}" for i in range(45)}
+        old_surface = {f"old{i:013x}" for i in range(15)}
+        other_surface = {f"oth{i:013x}" for i in range(1)}
+        new_surface = {f"new{i:013x}" for i in range(25)}
+
+        own_prior = _entry(
+            agent_id=_id("a3a3a3a3"),
+            composite=0.75,
+            miner="5OwnerLineageA",
+            coldkey="5OwnerColdA",
+            sha256="a3" * 32,
+            size_bytes=500000,
+            content_fingerprint=_sk(shared | old_surface),
+            first_seen=datetime(2026, 11, 20, 12, 0, 0, tzinfo=UTC),
+        )
+        other_same_day = _entry(
+            agent_id=_id("b3b3b3b3"),
+            composite=0.79,
+            miner="5OtherOwnerB",
+            coldkey="5OtherColdB",
+            sha256="b3" * 32,
+            size_bytes=450000,
+            content_fingerprint=_sk(shared | other_surface),
+            first_seen=datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC),
+        )
+
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("a4a4a4a4"),
+            miner_hotkey="5OwnerLineageA",
+            miner_coldkey="5OwnerColdA",
+            sha256="a4" * 32,
+            composite=0.84,
+            size_bytes=580000,
+            content_fingerprint=_sk(shared | new_surface),
+            eligible=[other_same_day],
+            eligible_history=[own_prior, other_same_day],
+            submitted_at=datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC),
+        )
+        assert decision.held is False
+        assert decision.duplicate_of is None
+        withdrawal = decision.no_copy_opportunity
+        assert withdrawal is not None
+        assert withdrawal.kind == "self_lineage"
+        assert withdrawal.source_agent_id == own_prior.agent_id
+
+    def test_same_lineage_line_channel_evolution_exempted_by_predating_prior(
+        self,
+    ) -> None:
+        """A module-split line-channel match still withdraws via predating lineage."""
+        shared = {f"line{i:012x}" for i in range(80)}
+        own_prior = _entry(
+            agent_id=_id("a5a5a5a5"),
+            composite=0.75,
+            miner="5OwnerLineageA",
+            coldkey="5OwnerColdA",
+            sha256="a5" * 32,
+            size_bytes=500000,
+            content_fingerprint=_lsk(shared | {f"ol{i:014x}" for i in range(10)}),
+            first_seen=datetime(2026, 11, 20, 12, 0, 0, tzinfo=UTC),
+        )
+        other_same_day = _entry(
+            agent_id=_id("b5b5b5b5"),
+            composite=0.79,
+            miner="5OtherOwnerB",
+            coldkey="5OtherColdB",
+            sha256="b5" * 32,
+            size_bytes=501000,
+            content_fingerprint=_lsk(shared | {f"ot{i:014x}" for i in range(5)}),
+            first_seen=datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC),
+        )
+
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("a6a6a6a6"),
+            miner_hotkey="5OwnerLineageA",
+            miner_coldkey="5OwnerColdA",
+            sha256="a6" * 32,
+            composite=0.81,
+            size_bytes=502000,
+            content_fingerprint=_lsk(shared | {f"nw{i:014x}" for i in range(6)}),
+            eligible=[other_same_day],
+            eligible_history=[own_prior, other_same_day],
+            submitted_at=datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC),
+        )
+        assert decision.held is False
+        withdrawal = decision.no_copy_opportunity
+        assert withdrawal is not None
+        assert withdrawal.kind == "self_lineage"
+        assert withdrawal.source_agent_id == own_prior.agent_id
+
+    def test_same_lineage_via_owner_history_row_exempts_cross_era_or_live_prior(
+        self,
+    ) -> None:
+        """An earlier-era, live, or in-flight ``owner_history`` prior exempts."""
+        shared = {f"core{i:012x}" for i in range(80)}
+        own_prior_row = OwnerHistoryRow(
+            agent_id=_id("a7a7a7a7"),
+            miner_hotkey="5OwnerLineageA",
+            miner_coldkey="5OwnerColdA",
+            first_seen=datetime(2026, 11, 18, 9, 0, 0, tzinfo=UTC),
+            sha256="a7" * 32,
+            size_bytes=500000,
+            status=AgentStatus.LIVE,
+            content_fingerprint=_sk(shared | {f"old{i:013x}" for i in range(10)}),
+        )
+        other_same_day = _entry(
+            agent_id=_id("b7b7b7b7"),
+            composite=0.80,
+            miner="5OtherOwnerB",
+            coldkey="5OtherColdB",
+            sha256="b7" * 32,
+            size_bytes=502000,
+            content_fingerprint=_sk(shared | {f"oth{i:013x}" for i in range(5)}),
+            first_seen=datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC),
+        )
+        kwargs = {
+            "agent_id": _id("a8a8a8a8"),
+            "miner_hotkey": "5OwnerLineageA",
+            "miner_coldkey": "5OwnerColdA",
+            "sha256": "a8" * 32,
+            "composite": 0.82,
+            "size_bytes": 504000,
+            "content_fingerprint": _sk(shared | {f"new{i:013x}" for i in range(6)}),
+            "eligible": [other_same_day],
+            "eligible_history": [other_same_day],
+            "submitted_at": datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC),
+        }
+
+        # Without owner_history (same-era scored pool misses LIVE / earlier-era rows),
+        # the new generation is held against the same-day peer.
+        assert evaluate_duplicate_signals(**kwargs).held is True
+
+        decision = evaluate_duplicate_signals(**kwargs, owner_history=[own_prior_row])
+        assert decision.held is False
+        assert decision.duplicate_of is None
+        withdrawal = decision.no_copy_opportunity
+        assert withdrawal is not None
+        assert withdrawal.kind == "self_lineage"
+        assert withdrawal.source_agent_id == own_prior_row.agent_id
+
+    def test_owner_history_exact_byte_origin_withdraws_as_self_origin(self) -> None:
+        """An earlier-era exact-byte row in ``owner_history`` yields self_origin."""
+        own_prior_row = OwnerHistoryRow(
+            agent_id=_id("a9a9a9a9"),
+            miner_hotkey="5OwnerLineageA",
+            miner_coldkey="5OwnerColdA",
+            first_seen=datetime(2026, 11, 18, 9, 0, 0, tzinfo=UTC),
+            sha256="f0" * 32,
+            size_bytes=500000,
+            status=AgentStatus.SCORED,
+        )
+        other_same_day = _entry(
+            agent_id=_id("b9b9b9b9"),
+            composite=0.80,
+            miner="5OtherOwnerB",
+            coldkey="5OtherColdB",
+            sha256="f0" * 32,
+            size_bytes=500000,
+            first_seen=datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC),
+        )
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("aaaaaaaa"),
+            miner_hotkey="5OwnerLineageA",
+            miner_coldkey="5OwnerColdA",
+            sha256="f0" * 32,
+            composite=0.81,
+            size_bytes=500000,
+            eligible=[other_same_day],
+            eligible_history=[other_same_day],
+            owner_history=[own_prior_row],
+            submitted_at=datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC),
+        )
+        assert decision.held is False
+        withdrawal = decision.no_copy_opportunity
+        assert withdrawal is not None
+        assert withdrawal.kind == "self_origin"
+        assert withdrawal.signal == "exact_byte"
+        assert withdrawal.source_agent_id == own_prior_row.agent_id
+
+    def test_true_copy_from_other_owner_with_unrelated_prior_is_still_held(
+        self,
+    ) -> None:
+        """An earlier unrelated lineage on the same hotkey never excuses a copy."""
+        own_unrelated = OwnerHistoryRow(
+            agent_id=_id("c1c1c1c1"),
+            miner_hotkey="5OwnerLineageA",
+            miner_coldkey="5OwnerColdA",
+            first_seen=datetime(2026, 11, 18, 9, 0, 0, tzinfo=UTC),
+            sha256="c1" * 32,
+            size_bytes=500000,
+            status=AgentStatus.SCORED,
+            content_fingerprint=_sk({f"mine{i:012x}" for i in range(80)}),
+        )
+        other_code = {f"othr{i:012x}" for i in range(80)}
+        other_same_day = _entry(
+            agent_id=_id("d1d1d1d1"),
+            composite=0.85,
+            miner="5OtherOwnerB",
+            coldkey="5OtherColdB",
+            sha256="d1" * 32,
+            size_bytes=502000,
+            content_fingerprint=_sk(other_code),
+            first_seen=datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC),
+        )
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("c2c2c2c2"),
+            miner_hotkey="5OwnerLineageA",
+            miner_coldkey="5OwnerColdA",
+            sha256="c2" * 32,
+            composite=0.86,
+            size_bytes=503000,
+            content_fingerprint=_sk(
+                {f"othr{i:012x}" for i in range(78)}
+                | {f"twk{i:013x}" for i in range(4)}
+            ),
+            eligible=[other_same_day],
+            eligible_history=[other_same_day],
+            owner_history=[own_unrelated],
+            submitted_at=datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC),
+        )
+        assert decision.held is True
+        assert decision.duplicate_of == other_same_day.agent_id
+        assert decision.no_copy_opportunity is None
+
+    def test_true_copy_stealing_other_owners_novel_additions_is_still_held(
+        self,
+    ) -> None:
+        """An earlier shared base never excuses copying a private delta."""
+        shared_core = {f"core{i:012x}" for i in range(150)}
+        other_private = {f"priv{i:012x}" for i in range(6)}
+
+        own_base = OwnerHistoryRow(
+            agent_id=_id("c3c3c3c3"),
+            miner_hotkey="5OwnerLineageA",
+            miner_coldkey="5OwnerColdA",
+            first_seen=datetime(2026, 11, 18, 9, 0, 0, tzinfo=UTC),
+            sha256="c3" * 32,
+            size_bytes=500000,
+            status=AgentStatus.SCORED,
+            content_fingerprint=_sk(shared_core),
+        )
+        other_fork = _entry(
+            agent_id=_id("d3d3d3d3"),
+            composite=0.88,
+            miner="5OtherOwnerB",
+            coldkey="5OtherColdB",
+            sha256="d3" * 32,
+            size_bytes=510000,
+            content_fingerprint=_sk(shared_core | other_private),
+            first_seen=datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC),
+        )
+        # Candidate copies all 6 of other_fork's novel shingles on top of shared_core
+        # with minimal edits: even though 150/156 (>95%) of the overlap is in
+        # own_base, 100% of other_fork's novel surface appears in the candidate.
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("c4c4c4c4"),
+            miner_hotkey="5OwnerLineageA",
+            miner_coldkey="5OwnerColdA",
+            sha256="c4" * 32,
+            composite=0.89,
+            size_bytes=520000,
+            content_fingerprint=_sk(
+                shared_core | other_private | {f"pad{i:013x}" for i in range(2)}
+            ),
+            eligible=[other_fork],
+            eligible_history=[other_fork],
+            owner_history=[own_base],
+            submitted_at=datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC),
+        )
+        assert decision.held is True
+        assert decision.duplicate_of == other_fork.agent_id
+        assert decision.no_copy_opportunity is None
+
+    def test_cross_owner_submission_is_held_and_ignores_foreign_owner_history(
+        self,
+    ) -> None:
+        """A different owner cannot be exempted by someone else's predating lineage."""
+        shared = {f"core{i:012x}" for i in range(80)}
+        foreign_prior = OwnerHistoryRow(
+            agent_id=_id("e1e1e1e1"),
+            miner_hotkey="5OwnerLineageA",
+            miner_coldkey="5OwnerColdA",
+            first_seen=datetime(2026, 11, 18, 9, 0, 0, tzinfo=UTC),
+            sha256="e1" * 32,
+            size_bytes=500000,
+            status=AgentStatus.SCORED,
+            content_fingerprint=_sk(shared | {f"old{i:013x}" for i in range(10)}),
+        )
+        other_same_day = _entry(
+            agent_id=_id("e2e2e2e2"),
+            composite=0.84,
+            miner="5OtherOwnerB",
+            coldkey="5OtherColdB",
+            sha256="e2" * 32,
+            size_bytes=502000,
+            content_fingerprint=_sk(shared | {f"oth{i:013x}" for i in range(5)}),
+            first_seen=datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC),
+        )
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("e3e3e3e3"),
+            miner_hotkey="5CrossOwnerC",
+            miner_coldkey="5CrossColdC",
+            sha256="e3" * 32,
+            composite=0.85,
+            size_bytes=503000,
+            content_fingerprint=_sk(shared | {f"new{i:013x}" for i in range(6)}),
+            eligible=[other_same_day],
+            eligible_history=[other_same_day],
+            # Defensive: even if a foreign row were passed in owner_history,
+            # _same_owner rejects it.
+            owner_history=[foreign_prior],
+            submitted_at=datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC),
+        )
+        assert decision.held is True
+        assert decision.duplicate_of == other_same_day.agent_id
+        assert decision.no_copy_opportunity is None
+
+    def test_cross_owner_origin_cannot_be_laundered_via_intermediate_own_copy(
+        self,
+    ) -> None:
+        """An own copy predating only a relay cannot excuse copying an origin."""
+        shared = {f"core{i:012x}" for i in range(80)}
+        third_party_origin = _entry(
+            agent_id=_id("f1f1f1f1"),
+            composite=0.80,
+            miner="5OriginOwnerX",
+            coldkey="5OriginColdX",
+            sha256="f1" * 32,
+            size_bytes=500000,
+            content_fingerprint=_sk(shared),
+            first_seen=datetime(2026, 11, 10, 8, 0, 0, tzinfo=UTC),
+        )
+        own_copy_after_origin = OwnerHistoryRow(
+            agent_id=_id("f2f2f2f2"),
+            miner_hotkey="5CopierOwnerA",
+            miner_coldkey="5CopierColdA",
+            first_seen=datetime(2026, 11, 20, 8, 0, 0, tzinfo=UTC),
+            sha256="f2" * 32,
+            size_bytes=501000,
+            status=AgentStatus.SCORED,
+            content_fingerprint=_sk(shared | {f"mid{i:013x}" for i in range(10)}),
+        )
+        later_relay = _entry(
+            agent_id=_id("f3f3f3f3"),
+            composite=0.83,
+            miner="5RelayOwnerB",
+            coldkey="5RelayColdB",
+            sha256="f3" * 32,
+            size_bytes=502000,
+            content_fingerprint=_sk(shared | {f"rel{i:013x}" for i in range(5)}),
+            first_seen=datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC),
+        )
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("f4f4f4f4"),
+            miner_hotkey="5CopierOwnerA",
+            miner_coldkey="5CopierColdA",
+            sha256="f4" * 32,
+            composite=0.84,
+            size_bytes=503000,
+            content_fingerprint=_sk(shared | {f"cnd{i:013x}" for i in range(6)}),
+            eligible=[later_relay],
+            eligible_history=[third_party_origin, later_relay],
+            owner_history=[own_copy_after_origin],
+            submitted_at=datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC),
+        )
+        assert decision.held is True
+        assert decision.duplicate_of == third_party_origin.agent_id
+        assert decision.no_copy_opportunity is None
+
+    def test_postdating_same_owner_copy_cannot_exempt_true_copy(self) -> None:
+        """An own upload arriving AFTER the other owner's agent is never an alibi."""
+        shared = {f"core{i:012x}" for i in range(80)}
+        other_first = _entry(
+            agent_id=_id("f5f5f5f5"),
+            composite=0.84,
+            miner="5OtherOwnerB",
+            coldkey="5OtherColdB",
+            sha256="f5" * 32,
+            size_bytes=500000,
+            content_fingerprint=_sk(shared),
+            first_seen=datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC),
+        )
+        own_after = OwnerHistoryRow(
+            agent_id=_id("f6f6f6f6"),
+            miner_hotkey="5CopierOwnerA",
+            miner_coldkey="5CopierColdA",
+            first_seen=datetime(2026, 12, 1, 9, 0, 0, tzinfo=UTC),
+            sha256="f6" * 32,
+            size_bytes=500000,
+            status=AgentStatus.EVALUATING,
+            content_fingerprint=_sk(shared),
+        )
+        decision = evaluate_duplicate_signals(
+            agent_id=_id("f7f7f7f7"),
+            miner_hotkey="5CopierOwnerA",
+            miner_coldkey="5CopierColdA",
+            sha256="f7" * 32,
+            composite=0.85,
+            size_bytes=501000,
+            content_fingerprint=_sk(shared | {f"twk{i:013x}" for i in range(3)}),
+            eligible=[other_first],
+            eligible_history=[other_first],
+            owner_history=[own_after],
+            submitted_at=datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC),
+        )
+        assert decision.held is True
+        assert decision.duplicate_of == other_first.agent_id
+        assert decision.no_copy_opportunity is None
+
+    def test_cardless_kmv_sketches_use_sample_max_as_observability_bound(
+        self,
+    ) -> None:
+        """A card-less bottom-k sketch is treated as sampled, never complete.
+
+        When ``card`` is omitted from a sketch, ``_kmv_bound`` must return
+        ``max(members)`` rather than ``None`` so ``_channel_overlap_covered``
+        restricts comparisons to the common exact window ``<= tau``. Without
+        that bound, novel hashes in ``reference`` beyond ``max(candidate.m)``
+        (which ``candidate``'s bottom-k sample cannot observe) would inflate
+        ``ref_novel`` and dilute ``novel_share`` into a false withdrawal.
+        """
+        from ditto.api_server.scoring_gate import _channel_overlap_covered
+
+        shared_with_prior = [f"{i:016x}" for i in range(19)]
+        copied_novel = f"{19:016x}"
+        unobservable_ref_novel = [f"{i:016x}" for i in range(20, 24)]
+
+        # Card-less sketches: candidate truncates at 0x13 (copied_novel), so
+        # 0x14..0x17 in reference are unobservable in candidate. Bounding by
+        # tau = max(cand.m) = 0x13 keeps ref_novel = {0x13} (novel_share = 1.0)
+        # instead of {0x13..0x17} (novel_share = 0.20), so coverage fails closed.
+        cand_members = sorted([*shared_with_prior, copied_novel])
+        ref_members = sorted(
+            [*shared_with_prior, copied_novel, *unobservable_ref_novel]
+        )
+        prior_members = sorted([*shared_with_prior, f"{24:016x}"])
+
+        cand_sketch = {
+            "v": _FP_VERSION,
+            "k": 20,
+            "m": cand_members,
+        }
+        ref_sketch = {
+            "v": _FP_VERSION,
+            "k": 24,
+            "m": ref_members,
+        }
+        prior_sketch = {
+            "v": _FP_VERSION,
+            "k": 20,
+            "m": prior_members,
+        }
+        assert _channel_overlap_covered(cand_sketch, ref_sketch, prior_sketch) is False
+
+        # Contrast: when explicit ``card <= k`` proves all three sketches are
+        # complete (untruncated), 0x14..0x17 are truly absent from candidate,
+        # so novel_share = 1/5 < 0.25 and explained_ratio = 19/20 >= 0.95.
+        assert (
+            _channel_overlap_covered(
+                {**cand_sketch, "card": len(cand_members)},
+                {**ref_sketch, "card": len(ref_members)},
+                {**prior_sketch, "card": len(prior_members)},
+            )
+            is True
+        )
