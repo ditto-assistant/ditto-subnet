@@ -119,6 +119,76 @@ def test_hash_chain_integrity_and_tamper_detection() -> None:
     other = FirstSeenSigner.from_seeds(_SEED_B)
     assert not verify_leaf(entries[0], trusted_public_keys=[other.public_key_hex]).ok
 
+    # Omitted or empty trusted_public_keys must fail closed on both verifiers.
+    assert not verify_leaf(entries[0]).ok
+    assert not verify_leaf(entries[0], trusted_public_keys=[]).ok
+    assert not verify_hash_chain(entries).ok
+    assert not verify_hash_chain(entries, trusted_public_keys=[]).ok
+    assert not verify_hash_chain([], trusted_public_keys=None).ok
+
+    # Non-genesis leaf referencing GENESIS_HASH must be rejected by sign_entry,
+    # verify_leaf, and verify_inclusion_proof.
+    with pytest.raises(ValueError, match="non-genesis"):
+        sign_entry(
+            signer,
+            seq=2,
+            artifact_id=str(uuid4()),
+            lane="agent",
+            source_sha256="a" * 64,
+            tree_sha256="b" * 64,
+            owner_key="5SyntheticOwnerGenesisCheck0000000000000000000001",
+            uploaded_at=datetime(2026, 12, 1, 12, 5, 0, tzinfo=UTC),
+            prev_entry_hash=GENESIS_HASH,
+        )
+    # Construct a signed leaf at seq=2 with prev_entry_hash=GENESIS_HASH directly
+    # to prove offline verification rejects it even when signed by a trusted key.
+    from ditto.first_seen_log import compute_entry_hash, compute_leaf_hash
+
+    bad_entry_hash = compute_entry_hash(
+        schema_version=1,
+        seq=2,
+        artifact_id=entries[1].artifact_id,
+        lane="generator",
+        source_sha256=entries[1].source_sha256,
+        tree_sha256=entries[1].tree_sha256,
+        owner_commitment=entries[1].owner_commitment,
+        uploaded_at=entries[1].uploaded_at,
+        prev_entry_hash=GENESIS_HASH,
+    )
+    bad_leaf = FirstSeenLeaf(
+        schema_version=1,
+        seq=2,
+        artifact_id=entries[1].artifact_id,
+        lane="generator",
+        source_sha256=entries[1].source_sha256,
+        tree_sha256=entries[1].tree_sha256,
+        owner_commitment=entries[1].owner_commitment,
+        uploaded_at=entries[1].uploaded_at,
+        prev_entry_hash=GENESIS_HASH,
+        entry_hash=bad_entry_hash,
+        leaf_hash=compute_leaf_hash(bad_entry_hash),
+        signer_key_id=signer.key_id,
+        entry_signature=signer.sign_entry_hash(bad_entry_hash),
+    )
+    assert not verify_leaf(bad_leaf, trusted_public_keys=pub).ok
+    bad_leaves = [entries[0].leaf_hash, bad_leaf.leaf_hash]
+    bad_cp = sign_checkpoint(
+        signer,
+        checkpoint_id=1,
+        tree_size=2,
+        head_entry_hash=bad_leaf.entry_hash,
+        root_hash=merkle_root(bad_leaves),
+        prev_checkpoint_hash=GENESIS_HASH,
+        published_at=datetime(2026, 12, 1, 13, 0, 0, tzinfo=UTC),
+    )
+    bad_proof = FirstSeenInclusionProof(
+        leaf=bad_leaf,
+        checkpoint=bad_cp,
+        leaf_index=1,
+        audit_path=merkle_inclusion_path(bad_leaves, 1),
+    )
+    assert not verify_inclusion_proof(bad_proof, trusted_public_keys=pub).ok
+
 
 @pytest.mark.parametrize("tree_size", [1, 2, 3, 4, 5, 7, 8, 9, 13])
 def test_rfc6962_merkle_inclusion_all_positions_and_tamper_negatives(
@@ -419,10 +489,15 @@ def test_config_defaults_off_and_key_resolution(
         == FirstSeenSigner.from_seeds(_SEED_B).public_key_hex
     )
 
-    # Bad key fails fast when enabled.
+    # Bad key fails fast when enabled AND even when disabled (prevents serving
+    # an incomplete signer_public_keys list for historical entries).
     with pytest.raises(ApiServerConfigError):
         check_first_seen_log_config(
             FirstSeenLogConfig(enabled=True, signing_key_hex="not-hex")
+        )
+    with pytest.raises(ApiServerConfigError):
+        check_first_seen_log_config(
+            FirstSeenLogConfig(enabled=False, signing_key_hex="not-hex")
         )
 
 

@@ -496,6 +496,8 @@ def sign_entry(
         raise ValueError("prev_entry_hash must be 64 lowercase hex characters")
     if seq == 1 and prev_entry_hash != GENESIS_HASH:
         raise ValueError("genesis entry must link to GENESIS_HASH")
+    if seq > 1 and prev_entry_hash == GENESIS_HASH:
+        raise ValueError("non-genesis entry must not link to GENESIS_HASH")
     uploaded_iso = canonical_utc_iso(uploaded_at)
     owner_commitment = signer.commit_owner(owner_key)
     entry_hash = compute_entry_hash(
@@ -552,6 +554,8 @@ def sign_checkpoint(
         raise ValueError("prev_checkpoint_hash must be 64 lowercase hex characters")
     if checkpoint_id == 1 and prev_checkpoint_hash != GENESIS_HASH:
         raise ValueError("first checkpoint must link to GENESIS_HASH")
+    if checkpoint_id > 1 and prev_checkpoint_hash == GENESIS_HASH:
+        raise ValueError("non-genesis checkpoint must not link to GENESIS_HASH")
     published_iso = canonical_utc_iso(published_at)
     cp_hash = compute_checkpoint_hash(
         schema_version=SCHEMA_VERSION,
@@ -744,6 +748,10 @@ def verify_leaf(
         return VerificationResult(False, "invalid prev_entry_hash")
     if leaf.seq == 1 and leaf.prev_entry_hash != GENESIS_HASH:
         return VerificationResult(False, "genesis leaf must reference GENESIS_HASH")
+    if leaf.seq > 1 and leaf.prev_entry_hash == GENESIS_HASH:
+        return VerificationResult(
+            False, "non-genesis leaf must not reference GENESIS_HASH"
+        )
     if not _is_hex(leaf.entry_hash, length=64):
         return VerificationResult(False, "invalid entry_hash")
     if not _is_hex(leaf.leaf_hash, length=64):
@@ -772,20 +780,21 @@ def verify_leaf(
     recomputed_leaf = compute_leaf_hash(leaf.entry_hash)
     if not hmac.compare_digest(recomputed_leaf, leaf.leaf_hash):
         return VerificationResult(False, "leaf_hash mismatch")
-    if trusted_public_keys is not None:
-        key_map = _trusted_key_map(trusted_public_keys)
-        if key_map is None:
-            return VerificationResult(False, "trusted_public_keys contains invalid key")
-        pub = key_map.get(leaf.signer_key_id)
-        if pub is None:
-            return VerificationResult(False, "leaf signer_key_id is not trusted")
-        try:
-            Ed25519PublicKey.from_public_bytes(pub).verify(
-                bytes.fromhex(leaf.entry_signature),
-                _ENTRY_SIG_DOMAIN + bytes.fromhex(leaf.entry_hash),
-            )
-        except (InvalidSignature, ValueError):
-            return VerificationResult(False, "leaf Ed25519 signature invalid")
+    if not trusted_public_keys:
+        return VerificationResult(False, "trusted_public_keys is required")
+    key_map = _trusted_key_map(trusted_public_keys)
+    if key_map is None:
+        return VerificationResult(False, "trusted_public_keys contains invalid key")
+    pub = key_map.get(leaf.signer_key_id)
+    if pub is None:
+        return VerificationResult(False, "leaf signer_key_id is not trusted")
+    try:
+        Ed25519PublicKey.from_public_bytes(pub).verify(
+            bytes.fromhex(leaf.entry_signature),
+            _ENTRY_SIG_DOMAIN + bytes.fromhex(leaf.entry_hash),
+        )
+    except (InvalidSignature, ValueError):
+        return VerificationResult(False, "leaf Ed25519 signature invalid")
     return VerificationResult(True)
 
 
@@ -797,6 +806,8 @@ def verify_hash_chain(
     trusted_public_keys: Sequence[str] | None = None,
 ) -> VerificationResult:
     """Verify a contiguous sequence of entries links cleanly without gaps or edits."""
+    if not trusted_public_keys:
+        return VerificationResult(False, "trusted_public_keys is required")
     running_prev = expected_prev
     expected_seq = expected_first_seq
     for leaf in leaves:
@@ -835,6 +846,10 @@ def verify_checkpoint(
         and checkpoint.prev_checkpoint_hash != GENESIS_HASH
     ):
         return VerificationResult(False, "first checkpoint must link to GENESIS_HASH")
+    if checkpoint.checkpoint_id > 1 and checkpoint.prev_checkpoint_hash == GENESIS_HASH:
+        return VerificationResult(
+            False, "non-genesis checkpoint must not link to GENESIS_HASH"
+        )
     for field_name, val in (
         ("head_entry_hash", checkpoint.head_entry_hash),
         ("merkle_root", checkpoint.merkle_root),

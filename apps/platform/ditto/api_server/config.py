@@ -1614,19 +1614,13 @@ def check_first_seen_log_config(config: FirstSeenLogConfig) -> None:
             "DITTO_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS must be at least "
             f"{MIN_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS}"
         )
-    if not config.enabled:
-        return
-    if not config.signing_key_hex:
-        raise ApiServerConfigError(
-            "DITTO_FIRST_SEEN_LOG_ENABLED=true requires either "
-            "DITTO_FIRST_SEEN_LOG_SIGNING_KEY or DITTO_MODERATION_AUDIT_SIGNING_KEY"
-        )
-    try:
-        parse_ed25519_seed(config.signing_key_hex)
-    except ValueError:
-        raise ApiServerConfigError(
-            "first-seen signing key must be a 32-byte (64-hex) Ed25519 seed"
-        ) from None
+    if config.signing_key_hex:
+        try:
+            parse_ed25519_seed(config.signing_key_hex)
+        except ValueError:
+            raise ApiServerConfigError(
+                "first-seen signing key must be a 32-byte (64-hex) Ed25519 seed"
+            ) from None
     if config.owner_hmac_key_hex is not None:
         try:
             raw_hmac = bytes.fromhex(config.owner_hmac_key_hex)
@@ -1645,3 +1639,10 @@ def check_first_seen_log_config(config: FirstSeenLogConfig) -> None:
             raise ApiServerConfigError(
                 "first-seen previous public keys must be 32-byte (64-hex) Ed25519 keys"
             ) from None
+    if not config.enabled:
+        return
+    if not config.signing_key_hex:
+        raise ApiServerConfigError(
+            "DITTO_FIRST_SEEN_LOG_ENABLED=true requires either "
+            "DITTO_FIRST_SEEN_LOG_SIGNING_KEY or DITTO_MODERATION_AUDIT_SIGNING_KEY"
+        )

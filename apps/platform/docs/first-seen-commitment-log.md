@@ -90,7 +90,10 @@ DITTO_FIRST_SEEN_LOG_ENABLED=true uv run python scripts/backfill_first_seen_log.
 ```
 
 Backfill only appends missing `(lane, artifact_id)` rows at the tail of the
-log; it never rewrites or reorders existing entries.
+log with `backfilled = true`; it never rewrites or reorders existing entries,
+and ordering authorities exclude `backfilled = true` entries from sequence
+comparisons so out-of-band historical appends cannot reverse upload chronology
+against live commitments.
 
 ## Offline Verification
 

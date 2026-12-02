@@ -634,3 +634,195 @@ async def test_unreleased_copy_load_context_and_generator_authority_integration(
         assert dec_on.strictly_before is True
         assert dec_on.earlier_seq == 3
         assert dec_on.later_seq == 4
+
+
+async def test_idle_checkpoint_batch_proof_and_backfill_chronology(
+    session_maker,
+) -> None:
+    """Regression coverage for PR #3675 review findings:
+    1. Idle checkpoint ticks do not scan all first_seen_log_entries rows.
+    2. Multi-entry proof lookup scans leaf hashes once for all matches.
+    3. Backfilled entries appended after live uploads never reverse chronology
+       in unreleased_copy (both earlier selection and own_history suppression).
+    4. eligible_sources uses a SQL subquery rather than binding logged IDs.
+    """
+    from sqlalchemy import event
+
+    from ditto.api_server.unreleased_copy import evaluate
+    from ditto.db.queries.unreleased_copy import eligible_sources
+
+    signer = FirstSeenSigner.from_seeds(_SEED_HEX)
+    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)
+    t_mid = t0 + timedelta(hours=1)
+    t_live = t0 + timedelta(hours=2)
+
+    shared_sha = "a" * 64
+    live_cand_id = uuid.uuid4()
+    other_source_id = uuid.uuid4()
+    own_historical_id = uuid.uuid4()
+    shared_keys = [(i << 3) for i in range(1, 50)]
+
+    async with session_maker() as session, session.begin():
+        for aid, hk, name, created in (
+            (
+                own_historical_id,
+                "5SyntheticOwnHistoryHK0000000000000000000000000001",
+                "own-v1",
+                t0,
+            ),
+            (
+                other_source_id,
+                "5SyntheticOtherSrcHK000000000000000000000000000002",
+                "other-v1",
+                t_mid,
+            ),
+            (
+                live_cand_id,
+                "5SyntheticOwnHistoryHK0000000000000000000000000001",
+                "own-v2",
+                t_live,
+            ),
+        ):
+            session.add(
+                Agent(
+                    agent_id=aid,
+                    miner_hotkey=hk,
+                    name=name,
+                    version=1,
+                    sha256=shared_sha,
+                    size_bytes=200,
+                    created_at=created,
+                )
+            )
+        await session.flush()
+        for aid in (own_historical_id, other_source_id, live_cand_id):
+            await store_items(session, agent_id=aid, keys=shared_keys)
+
+        # Live upload lands FIRST in the log (seq=1), then historical rows are
+        # backfilled AFTER it (seq=2, seq=3) with backfilled=True.
+        await append_first_seen_entry(
+            session,
+            signer=signer,
+            artifact_id=live_cand_id,
+            lane="agent",
+            source_sha256=shared_sha,
+            tree_sha256="b" * 64,
+            owner_key="5SyntheticOwnCold00000000000000000000000000000001",
+            uploaded_at=t_live,
+            backfilled=False,
+        )
+        await append_first_seen_entry(
+            session,
+            signer=signer,
+            artifact_id=other_source_id,
+            lane="agent",
+            source_sha256=shared_sha,
+            tree_sha256="b" * 64,
+            owner_key="5SyntheticOtherCold000000000000000000000000000002",
+            uploaded_at=t_mid,
+            backfilled=True,
+        )
+        await append_first_seen_entry(
+            session,
+            signer=signer,
+            artifact_id=own_historical_id,
+            lane="agent",
+            source_sha256=shared_sha,
+            tree_sha256="b" * 64,
+            owner_key="5SyntheticOwnCold00000000000000000000000000000001",
+            uploaded_at=t0,
+            backfilled=True,
+        )
+        cp = await publish_first_seen_checkpoint(session, signer=signer, now=t_live)
+        assert cp is not None and cp.tree_size == 3
+
+    # 1. Idle checkpoint poll checks max(seq) and does NOT scan all entries.
+    sql_log: list[str] = []
+
+    def _capture(_conn, _cursor, statement, _params, _ctx, _many):
+        sql_log.append(statement)
+
+    async with session_maker() as session:
+        sync_engine = session.get_bind()
+        event.listen(sync_engine, "before_cursor_execute", _capture)
+        try:
+            async with session.begin():
+                assert (
+                    await publish_first_seen_checkpoint(session, signer=signer) is None
+                )
+        finally:
+            event.remove(sync_engine, "before_cursor_execute", _capture)
+
+    assert not any("first_seen_log_entries.leaf_hash" in q for q in sql_log), (
+        f"idle checkpoint scanned leaf hashes: {sql_log}"
+    )
+
+    # 2. Multi-entry proof lookup scans leaf_hash ONCE for all 3 matching rows.
+    sql_log.clear()
+    app = _make_app(
+        session_maker,
+        first_seen_enabled=True,
+        chain_mock=_make_chain_mock([]),
+    )
+    async with session_maker() as session:
+        sync_engine = session.get_bind()
+        event.listen(sync_engine, "before_cursor_execute", _capture)
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                resp = await client.get(
+                    f"/api/v1/admin/first-seen/proof?source_sha256={shared_sha}",
+                    headers={"Authorization": f"Bearer {_ADMIN_TOKEN}"},
+                )
+        finally:
+            event.remove(sync_engine, "before_cursor_execute", _capture)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total_matches"] == 3
+    assert len(body["matches"]) == 3
+    assert all(m["verified"] is True for m in body["matches"])
+    leaf_scans = [
+        q for q in sql_log if q.startswith("SELECT first_seen_log_entries.leaf_hash ")
+    ]
+    assert len(leaf_scans) == 1
+
+    # 3. Backfilled rows (seq=2, seq=3) do NOT get treated as newer than live
+    #    cand (seq=1): both earlier selection AND own_history suppression still
+    #    respect upload chronology, so own_historical_id (t0) suppresses
+    #    other_source_id (t_mid) for live_cand_id (t_live)!
+    sql_log.clear()
+    async with session_maker() as session:
+        sync_engine = session.get_bind()
+        event.listen(sync_engine, "before_cursor_execute", _capture)
+        try:
+            live_agent = await session.get(Agent, live_cand_id)
+            assert live_agent is not None
+            sources = await eligible_sources(
+                session, live_agent, use_first_seen_authority=True
+            )
+            ctx = await load_context(session, live_agent, use_first_seen_authority=True)
+        finally:
+            event.remove(sync_engine, "before_cursor_execute", _capture)
+
+    assert set(sources) == {own_historical_id, other_source_id}
+    assert ctx is not None
+    # Backfilled rows carry first_seen_seq=None so timestamp order governs them.
+    by_id = {o.agent_id: o for o in ctx.others}
+    assert by_id[own_historical_id].first_seen_seq is None
+    assert by_id[other_source_id].first_seen_seq is None
+    assert ctx.candidate.first_seen_seq == 1
+    full_others = [
+        o.__class__(**{**o.__dict__, "keys": frozenset(ctx.overlaps[o.agent_id])})
+        for o in ctx.others
+    ]
+    signal = evaluate(ctx.candidate, full_others, threshold=40.0)
+    # Own earlier historical agent (t0 < t_mid) suppresses the overlap!
+    assert signal.flagged is False
+    # 4. eligible_sources used a SQL subquery on first_seen_log_entries.
+    assert any(
+        "first_seen_log_entries.artifact_id" in q
+        and "agent_distinctive_items.agent_id IN (SELECT" in q
+        for q in sql_log
+    )

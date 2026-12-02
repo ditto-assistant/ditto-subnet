@@ -4766,6 +4766,7 @@ CREATE TABLE public.first_seen_log_entries (
     leaf_hash text NOT NULL,
     signer_key_id text NOT NULL,
     entry_signature text NOT NULL,
+    backfilled boolean DEFAULT false NOT NULL,
     recorded_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_ent_b1f4 CHECK ((entry_signature ~ '^[0-9a-f]{128}$'::text)),
     CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_entry_hash CHECK ((entry_hash ~ '^[0-9a-f]{64}$'::text)),

@@ -16674,50 +16674,28 @@ class FirstSeenLogEntry(Base):
     leaf_hash: Mapped[str] = mapped_column(Text, nullable=False)
     signer_key_id: Mapped[str] = mapped_column(Text, nullable=False)
     entry_signature: Mapped[str] = mapped_column(Text, nullable=False)
+    backfilled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     recorded_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
 
     __table_args__ = (
-        CheckConstraint("seq >= 1", name="first_seen_log_entries_seq"),
-        CheckConstraint(
-            "schema_version >= 1", name="first_seen_log_entries_schema_version"
-        ),
-        CheckConstraint(
-            "lane IN ('agent', 'generator')", name="first_seen_log_entries_lane"
-        ),
-        CheckConstraint(
-            "source_sha256 ~ '^[0-9a-f]{64}$'",
-            name="first_seen_log_entries_source_sha256",
-        ),
+        CheckConstraint("seq >= 1", name="seq"),
+        CheckConstraint("schema_version >= 1", name="schema_version"),
+        CheckConstraint("lane IN ('agent', 'generator')", name="lane"),
+        CheckConstraint("source_sha256 ~ '^[0-9a-f]{64}$'", name="source_sha256"),
         CheckConstraint(
             "tree_sha256 IS NULL OR tree_sha256 ~ '^[0-9a-f]{64}$'",
-            name="first_seen_log_entries_tree_sha256",
+            name="tree_sha256",
         ),
-        CheckConstraint(
-            "owner_commitment ~ '^[0-9a-f]{64}$'",
-            name="first_seen_log_entries_owner_commitment",
-        ),
-        CheckConstraint(
-            "prev_entry_hash ~ '^[0-9a-f]{64}$'",
-            name="first_seen_log_entries_prev_entry_hash",
-        ),
-        CheckConstraint(
-            "entry_hash ~ '^[0-9a-f]{64}$'",
-            name="first_seen_log_entries_entry_hash",
-        ),
-        CheckConstraint(
-            "leaf_hash ~ '^[0-9a-f]{64}$'",
-            name="first_seen_log_entries_leaf_hash",
-        ),
-        CheckConstraint(
-            "signer_key_id ~ '^[0-9a-f]{64}$'",
-            name="first_seen_log_entries_signer_key_id",
-        ),
-        CheckConstraint(
-            "entry_signature ~ '^[0-9a-f]{128}$'",
-            name="first_seen_log_entries_entry_signature",
-        ),
+        CheckConstraint("owner_commitment ~ '^[0-9a-f]{64}$'", name="owner_commitment"),
+        CheckConstraint("prev_entry_hash ~ '^[0-9a-f]{64}$'", name="prev_entry_hash"),
+        CheckConstraint("entry_hash ~ '^[0-9a-f]{64}$'", name="entry_hash"),
+        CheckConstraint("leaf_hash ~ '^[0-9a-f]{64}$'", name="leaf_hash"),
+        CheckConstraint("signer_key_id ~ '^[0-9a-f]{64}$'", name="signer_key_id"),
+        CheckConstraint("entry_signature ~ '^[0-9a-f]{128}$'", name="entry_signature"),
         UniqueConstraint(
             "lane", "artifact_id", name="uq_first_seen_log_entries_lane_artifact"
         ),
@@ -16753,39 +16731,18 @@ class FirstSeenCheckpoint(Base):
     chain_anchor_tx: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
-        CheckConstraint("checkpoint_id >= 1", name="first_seen_checkpoints_id"),
+        CheckConstraint("checkpoint_id >= 1", name="id"),
+        CheckConstraint("schema_version >= 1", name="schema_version"),
+        CheckConstraint("tree_size >= 1", name="tree_size"),
+        CheckConstraint("first_seq = 1 AND last_seq = tree_size", name="seq_range"),
+        CheckConstraint("head_entry_hash ~ '^[0-9a-f]{64}$'", name="head_entry_hash"),
+        CheckConstraint("merkle_root ~ '^[0-9a-f]{64}$'", name="merkle_root"),
         CheckConstraint(
-            "schema_version >= 1", name="first_seen_checkpoints_schema_version"
+            "prev_checkpoint_hash ~ '^[0-9a-f]{64}$'", name="prev_checkpoint_hash"
         ),
-        CheckConstraint("tree_size >= 1", name="first_seen_checkpoints_tree_size"),
-        CheckConstraint(
-            "first_seq = 1 AND last_seq = tree_size",
-            name="first_seen_checkpoints_seq_range",
-        ),
-        CheckConstraint(
-            "head_entry_hash ~ '^[0-9a-f]{64}$'",
-            name="first_seen_checkpoints_head_entry_hash",
-        ),
-        CheckConstraint(
-            "merkle_root ~ '^[0-9a-f]{64}$'",
-            name="first_seen_checkpoints_merkle_root",
-        ),
-        CheckConstraint(
-            "prev_checkpoint_hash ~ '^[0-9a-f]{64}$'",
-            name="first_seen_checkpoints_prev_checkpoint_hash",
-        ),
-        CheckConstraint(
-            "checkpoint_hash ~ '^[0-9a-f]{64}$'",
-            name="first_seen_checkpoints_checkpoint_hash",
-        ),
-        CheckConstraint(
-            "signer_key_id ~ '^[0-9a-f]{64}$'",
-            name="first_seen_checkpoints_signer_key_id",
-        ),
-        CheckConstraint(
-            "signature ~ '^[0-9a-f]{128}$'",
-            name="first_seen_checkpoints_signature",
-        ),
+        CheckConstraint("checkpoint_hash ~ '^[0-9a-f]{64}$'", name="checkpoint_hash"),
+        CheckConstraint("signer_key_id ~ '^[0-9a-f]{64}$'", name="signer_key_id"),
+        CheckConstraint("signature ~ '^[0-9a-f]{128}$'", name="signature"),
         UniqueConstraint("tree_size", name="uq_first_seen_checkpoints_tree_size"),
         UniqueConstraint(
             "checkpoint_hash", name="uq_first_seen_checkpoints_checkpoint_hash"

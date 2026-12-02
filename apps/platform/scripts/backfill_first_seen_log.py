@@ -162,6 +162,7 @@ async def _run(
                     tree_sha256=tree_sha256,
                     owner_key=owner_key,
                     uploaded_at=uploaded_at,
+                    backfilled=True,
                 )
                 appended += 1
             cp = (

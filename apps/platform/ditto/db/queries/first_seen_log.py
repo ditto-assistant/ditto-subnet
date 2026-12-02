@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
@@ -102,13 +102,16 @@ async def append_first_seen_entry(
     tree_sha256: str | None,
     owner_key: str,
     uploaded_at: datetime,
+    backfilled: bool = False,
 ) -> FirstSeenLogEntry:
     """Append one signed, hash-chained entry inside the caller's transaction.
 
     Idempotent on ``(lane, artifact_id)`` when digests match so retries or
     additive backfills never duplicate or rewrite history. Raises
     :class:`FirstSeenLogConflictError` if an existing row has a different
-    ``source_sha256``.
+    ``source_sha256``. ``backfilled=True`` marks historical entries appended
+    out-of-band so ordering authorities do not treat their append sequence as
+    live upload chronology.
     """
     await lock_first_seen_log(session)
     existing = await session.scalar(
@@ -159,6 +162,7 @@ async def append_first_seen_entry(
         leaf_hash=leaf.leaf_hash,
         signer_key_id=leaf.signer_key_id,
         entry_signature=leaf.entry_signature,
+        backfilled=backfilled,
         recorded_at=datetime.now(UTC),
     )
     session.add(row)
@@ -175,7 +179,8 @@ async def publish_first_seen_checkpoint(
     """Publish a signed Merkle root covering every committed entry ``1..N``.
 
     Returns ``None`` when the log is empty or no new entries have landed since
-    the latest checkpoint. Must run inside a caller-owned transaction.
+    the latest checkpoint, checking the indexed log head before scanning rows.
+    Must run inside a caller-owned transaction.
     """
     await lock_first_seen_checkpoints(session)
     latest_cp = await session.scalar(
@@ -184,6 +189,11 @@ async def publish_first_seen_checkpoint(
         .limit(1)
         .with_for_update()
     )
+    latest_seq = await session.scalar(select(func.max(FirstSeenLogEntry.seq)))
+    if latest_seq is None or (
+        latest_cp is not None and latest_seq <= latest_cp.tree_size
+    ):
+        return None
     rows = (
         await session.execute(
             select(
@@ -306,30 +316,30 @@ async def lookup_first_seen_entries(
     return total, rows
 
 
-async def build_inclusion_proof(
+async def build_inclusion_proofs(
     session: AsyncSession,
     *,
-    entry: FirstSeenLogEntry,
+    entries: Sequence[FirstSeenLogEntry],
     checkpoint_id: int | None = None,
-) -> FirstSeenInclusionProof | None:
-    """Build a verifiable Merkle inclusion proof for ``entry``.
+) -> list[FirstSeenInclusionProof | None]:
+    """Build Merkle inclusion proofs for ``entries`` with a single leaf-hash scan.
 
-    Returns ``None`` when no published checkpoint covers ``entry.seq`` yet (or
-    when the requested ``checkpoint_id`` predates ``entry.seq``).
+    Returns one :class:`FirstSeenInclusionProof` (or ``None`` when no published
+    checkpoint covers that entry's ``seq`` yet) per entry in input order.
     """
+    if not entries:
+        return []
+    checkpoint: FirstSeenCheckpoint | None
     if checkpoint_id is not None:
         checkpoint = await session.get(FirstSeenCheckpoint, checkpoint_id)
-        if checkpoint is None or checkpoint.tree_size < entry.seq:
-            return None
     else:
-        checkpoint = await session.scalar(
-            select(FirstSeenCheckpoint)
-            .where(FirstSeenCheckpoint.tree_size >= entry.seq)
-            .order_by(FirstSeenCheckpoint.checkpoint_id.desc())
-            .limit(1)
-        )
-        if checkpoint is None:
-            return None
+        checkpoint = await get_latest_first_seen_checkpoint(session)
+    if checkpoint is None:
+        return [None for _ in entries]
+
+    covered = [entry for entry in entries if entry.seq <= checkpoint.tree_size]
+    if not covered:
+        return [None for _ in entries]
 
     leaf_hashes = list(
         (
@@ -344,14 +354,37 @@ async def build_inclusion_proof(
         raise RuntimeError(
             "first_seen_log_entries leaf count does not match checkpoint tree_size"
         )
-    leaf_index = entry.seq - 1
-    audit_path = merkle_inclusion_path(leaf_hashes, leaf_index)
-    return FirstSeenInclusionProof(
-        leaf=entry_to_leaf(entry),
-        checkpoint=checkpoint_to_data(checkpoint),
-        leaf_index=leaf_index,
-        audit_path=audit_path,
-    )
+    cp_data = checkpoint_to_data(checkpoint)
+    proofs: list[FirstSeenInclusionProof | None] = []
+    for entry in entries:
+        if entry.seq > checkpoint.tree_size:
+            proofs.append(None)
+            continue
+        leaf_index = entry.seq - 1
+        audit_path = merkle_inclusion_path(leaf_hashes, leaf_index)
+        proofs.append(
+            FirstSeenInclusionProof(
+                leaf=entry_to_leaf(entry),
+                checkpoint=cp_data,
+                leaf_index=leaf_index,
+                audit_path=audit_path,
+            )
+        )
+    return proofs
+
+
+async def build_inclusion_proof(
+    session: AsyncSession,
+    *,
+    entry: FirstSeenLogEntry,
+    checkpoint_id: int | None = None,
+) -> FirstSeenInclusionProof | None:
+    """Build a verifiable Merkle inclusion proof for one ``entry``."""
+    return (
+        await build_inclusion_proofs(
+            session, entries=(entry,), checkpoint_id=checkpoint_id
+        )
+    )[0]
 
 
 async def load_first_seen_seq_map(
@@ -359,35 +392,24 @@ async def load_first_seen_seq_map(
     *,
     lane: Lane,
     artifact_ids: Collection[UUID],
+    include_backfilled: bool = False,
 ) -> dict[UUID, int]:
-    """Return ``artifact_id -> seq`` for logged artifacts in ``lane``."""
+    """Return ``artifact_id -> seq`` for logged artifacts in ``lane``.
+
+    Excludes out-of-band backfilled rows by default so their append sequence
+    cannot reverse upload chronology against live upload commitments.
+    """
     if not artifact_ids:
         return {}
+    where = [
+        FirstSeenLogEntry.lane == lane,
+        FirstSeenLogEntry.artifact_id.in_(list(artifact_ids)),
+    ]
+    if not include_backfilled:
+        where.append(FirstSeenLogEntry.backfilled.is_(False))
     rows = (
         await session.execute(
-            select(FirstSeenLogEntry.artifact_id, FirstSeenLogEntry.seq).where(
-                FirstSeenLogEntry.lane == lane,
-                FirstSeenLogEntry.artifact_id.in_(list(artifact_ids)),
-            )
+            select(FirstSeenLogEntry.artifact_id, FirstSeenLogEntry.seq).where(*where)
         )
     ).all()
     return {artifact_id: int(seq) for artifact_id, seq in rows}
-
-
-async def list_logged_artifact_ids_before_seq(
-    session: AsyncSession,
-    *,
-    lane: Lane,
-    before_seq: int,
-) -> list[UUID]:
-    """Return every artifact in ``lane`` committed strictly before ``before_seq``."""
-    return list(
-        (
-            await session.scalars(
-                select(FirstSeenLogEntry.artifact_id).where(
-                    FirstSeenLogEntry.lane == lane,
-                    FirstSeenLogEntry.seq < before_seq,
-                )
-            )
-        ).all()
-    )

@@ -47,6 +47,12 @@ def upgrade() -> None:
         sa.Column("signer_key_id", sa.Text(), nullable=False),
         sa.Column("entry_signature", sa.Text(), nullable=False),
         sa.Column(
+            "backfilled",
+            sa.Boolean(),
+            nullable=False,
+            server_default=sa.text("false"),
+        ),
+        sa.Column(
             "recorded_at",
             sa.TIMESTAMP(timezone=True),
             nullable=False,

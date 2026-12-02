@@ -25,7 +25,7 @@ from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.db.models import FirstSeenLogEntry
 from ditto.db.queries.first_seen_log import (
-    build_inclusion_proof,
+    build_inclusion_proofs,
     lookup_first_seen_entries,
 )
 from ditto.first_seen_log import verify_inclusion_proof
@@ -99,11 +99,11 @@ async def get_admin_first_seen_proof(
         lane=lane,
         limit=limit,
     )
+    proofs = await build_inclusion_proofs(
+        session, entries=entries, checkpoint_id=checkpoint_id
+    )
     matches: list[FirstSeenInclusionProofModel] = []
-    for entry in entries:
-        proof = await build_inclusion_proof(
-            session, entry=entry, checkpoint_id=checkpoint_id
-        )
+    for entry, proof in zip(entries, proofs, strict=True):
         if proof is None:
             matches.append(
                 FirstSeenInclusionProofModel(
