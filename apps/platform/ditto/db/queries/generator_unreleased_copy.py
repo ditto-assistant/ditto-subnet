@@ -136,24 +136,38 @@ def _unindexed_submissions_filter(up_to: datetime | None) -> list[Any]:
     return clauses
 
 
+async def _eligible_index_counts(
+    session: AsyncSession, *, up_to: datetime | None = None
+) -> tuple[int, int]:
+    """Return ``(total_eligible, unindexed_eligible)`` for completeness checks."""
+    stmt = select(
+        func.count(GeneratorSubmission.submission_id),
+        func.count(GeneratorSubmission.submission_id).filter(
+            GeneratorDistinctiveItems.submission_id.is_(None)
+        ),
+    ).outerjoin(
+        GeneratorDistinctiveItems,
+        and_(
+            GeneratorDistinctiveItems.submission_id
+            == GeneratorSubmission.submission_id,
+            GeneratorDistinctiveItems.items_version == ITEMS_VERSION,
+        ),
+    )
+    if up_to is not None:
+        stmt = stmt.where(
+            (GeneratorSubmission.submitted_at <= up_to)
+            | GeneratorSubmission.public_default.is_(True)
+        )
+    total, missing = (await session.execute(stmt)).one()
+    return int(total or 0), int(missing or 0)
+
+
 async def count_unindexed_generator_items(
     session: AsyncSession, *, up_to: datetime | None = None
 ) -> int:
     """Count eligible generator submissions missing current-version index rows."""
-    stmt = (
-        select(func.count())
-        .select_from(GeneratorSubmission)
-        .outerjoin(
-            GeneratorDistinctiveItems,
-            and_(
-                GeneratorDistinctiveItems.submission_id
-                == GeneratorSubmission.submission_id,
-                GeneratorDistinctiveItems.items_version == ITEMS_VERSION,
-            ),
-        )
-        .where(*_unindexed_submissions_filter(up_to))
-    )
-    return int((await session.scalar(stmt)) or 0)
+    _total, missing = await _eligible_index_counts(session, up_to=up_to)
+    return missing
 
 
 async def ensure_generator_items_indexed(
@@ -690,8 +704,9 @@ async def evaluate_and_record_generator_copy(
     if mode == "off" or submission.public_default:
         return GeneratorCopyCheckOutcome(signal=None, held=False, outcome="off")
     submitted_at = _utc(submission.submitted_at)
+    pre_total: int | None = None
     if not ensure_indexed:
-        missing = await count_unindexed_generator_items(session, up_to=submitted_at)
+        pre_total, missing = await _eligible_index_counts(session, up_to=submitted_at)
         if missing > 0:
             logger.info(
                 "generator unreleased-copy check deferred submission=%s unindexed=%d",
@@ -707,6 +722,22 @@ async def evaluate_and_record_generator_copy(
         threshold=settings.unreleased_copy_threshold,
         ensure_indexed=ensure_indexed,
     )
+    if not ensure_indexed:
+        post_total, post_missing = await _eligible_index_counts(
+            session, up_to=submitted_at
+        )
+        if post_missing > 0 or post_total != pre_total:
+            logger.info(
+                "generator unreleased-copy check deferred after score "
+                "submission=%s unindexed=%d eligible_before=%s eligible_after=%d",
+                submission.submission_id,
+                post_missing,
+                pre_total,
+                post_total,
+            )
+            return GeneratorCopyCheckOutcome(
+                signal=None, held=False, outcome="deferred:index_incomplete"
+            )
     if scored is None:
         return GeneratorCopyCheckOutcome(
             signal=None, held=False, outcome="not_held:unreadable"
@@ -790,6 +821,7 @@ async def list_generator_signals(
             .order_by(
                 GeneratorUnreleasedCopySignal.top_score.desc(),
                 GeneratorSubmission.submitted_at.desc(),
+                GeneratorSubmission.submission_id.desc(),
             )
             .limit(limit)
             .offset(offset)

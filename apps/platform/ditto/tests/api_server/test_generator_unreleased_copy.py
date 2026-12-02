@@ -1956,3 +1956,80 @@ def test_migration_concurrent_index_retry_drops_invalid_leftover(
         s.startswith("DROP INDEX CONCURRENTLY IF EXISTS artifact_fetch_audit_sha_idx")
         for s in bind.statements
     )
+
+
+async def test_evaluate_defers_when_unindexed_submission_commits_mid_scoring(
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ditto.db.queries import generator_unreleased_copy as guc_q
+
+    enforce_settings = GeneratorCompetitionSettings(
+        mode="enforce",
+        unreleased_copy_mode="enforce",
+        unreleased_copy_threshold=40.0,
+    )
+    raw_source = _tar(
+        {
+            "go.mod": _GO_MOD,
+            "main.go": _MAIN_FILE,
+            "synth/pcg.go": _PCG_FILE,
+            "synth/families.go": _FAMILIES_FILE,
+        }
+    )
+    raw_clone = _tar(
+        {
+            "go.mod": "module example.com/raceclone\n\ngo 1.23\n",
+            "main.go": _MAIN_FILE,
+            "synth/pcg.go": _PCG_FILE,
+            "synth/families.go": _FAMILIES_FILE.replace("BX-", "RC-"),
+        }
+    )
+
+    async with session_maker() as session, session.begin():
+        clone = await _seed_submission(
+            session,
+            raw=raw_clone,
+            hotkey="5RaceOwnerB",
+            owner_key="coldkey:RACE-B",
+            submitted_at=_T0 + timedelta(hours=1),
+            index=True,
+        )
+        clone_id = clone.submission_id
+
+    orig_score = guc_q.score_generator_signal
+
+    async def _score_with_concurrent_commit(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        # Commit an eligible earlier unindexed submission on a separate
+        # connection AFTER the initial completeness check passed.
+        async with session_maker() as other_session, other_session.begin():
+            await _seed_submission(
+                other_session,
+                raw=raw_source,
+                hotkey="5RaceOwnerA",
+                owner_key="coldkey:RACE-A",
+                submitted_at=_T0,
+                index=False,
+            )
+        return await orig_score(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(guc_q, "score_generator_signal", _score_with_concurrent_commit)
+
+    async with session_maker() as session, session.begin():
+        clone_row = await session.get(GeneratorSubmission, clone_id)
+        assert clone_row is not None
+        outcome = await evaluate_and_record_generator_copy(
+            session,
+            clone_row,
+            settings=enforce_settings,
+            now=_T0 + timedelta(hours=2),
+            ensure_indexed=False,
+        )
+        assert outcome.outcome == "deferred:index_incomplete"
+        assert outcome.held is False
+        assert (
+            await session.get(
+                GeneratorUnreleasedCopySignal, (clone_id, guc_q.SIGNAL_VERSION)
+            )
+            is None
+        )
