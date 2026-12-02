@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.523.0 (2026-12-02)
+
+### Features
+
+- **platform,backroom**: Add generator copy hold and fetch audit
+  ([#3676](https://github.com/ditto-assistant/ditto-subnet/pull/3676),
+  [`bf18505`](https://github.com/ditto-assistant/ditto-subnet/commit/bf18505469c75ef8a076f8daf7f4d2c3ce368da1))
+
+- **platform,backroom,relay,cli**: Finish live bounty funding and coldkey Ditto OAuth linking
+  ([#3673](https://github.com/ditto-assistant/ditto-subnet/pull/3673),
+  [`9d1bd94`](https://github.com/ditto-assistant/ditto-subnet/commit/9d1bd94bc5890fdabf6334b8d7a3200f54c1b0c4))
+
+
 ## v0.522.0 (2026-12-02)
 
 ### Features
