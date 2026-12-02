@@ -31,7 +31,24 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 ATTEMPT_TTL_SECONDS: Final = 10 * 60
 JWKS_CACHE_SECONDS: Final = 10 * 60
 DEFAULT_SCOPES: Final = "openid email"
+SPEND_SCOPE: Final = "credits:spend"
 CLOCK_SKEW_SECONDS: Final = 60
+
+
+def parse_scopes(raw: str | None) -> tuple[str, ...]:
+    """Parse space-separated OAuth scope tokens in deterministic unique order."""
+    if not raw:
+        return ()
+    seen: list[str] = []
+    for token in raw.split():
+        cleaned = token.strip()
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
+    return tuple(seen)
+
+
+def format_scopes(scopes: tuple[str, ...] | list[str]) -> str:
+    return " ".join(scopes)
 
 
 class DittoLinkRejected(Exception):
@@ -58,6 +75,8 @@ class DittoLinkConfig:
     return_url: str
     """Where the browser lands after linking (the dashboard sign-in page)."""
     scopes: str = DEFAULT_SCOPES
+    allow_spend_scope: bool = False
+    """Whether callers may opt into requesting ``credits:spend`` during OAuth."""
     timeout_seconds: float = 10.0
     # Served verbatim at GET /.well-known/ditto-callback-challenge so Ditto can
     # verify that this deployment owns its origin BEFORE linking is enabled;
@@ -67,11 +86,16 @@ class DittoLinkConfig:
 
 @dataclass(frozen=True)
 class DittoIdentity:
-    """Verified id_token claims the Platform keeps."""
+    """Verified id_token claims and granted OAuth scopes the Platform keeps."""
 
     user_id: str
     email: str | None
     email_verified: bool
+    granted_scopes: tuple[str, ...] = ()
+
+    @property
+    def credits_spend_enabled(self) -> bool:
+        return SPEND_SCOPE in self.granted_scopes
 
 
 def new_state() -> str:
@@ -109,7 +133,12 @@ def _int_from_b64url(raw: str) -> int:
 
 
 def authorize_url(
-    config: DittoLinkConfig, *, state: str, nonce: str, code_challenge: str
+    config: DittoLinkConfig,
+    *,
+    state: str,
+    nonce: str,
+    code_challenge: str,
+    scopes: str | None = None,
 ) -> str:
     if not config.client_id:
         raise DittoLinkRejected("Ditto account linking is not configured")
@@ -118,7 +147,7 @@ def authorize_url(
             "response_type": "code",
             "client_id": config.client_id,
             "redirect_uri": config.redirect_url,
-            "scope": config.scopes,
+            "scope": scopes or config.scopes,
             "state": state,
             "nonce": nonce,
             "code_challenge": code_challenge,
@@ -248,9 +277,32 @@ class DittoLinkClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    def authorize_url(self, *, state: str, nonce: str, code_challenge: str) -> str:
+    def resolve_requested_scopes(self, *, enable_payments: bool) -> tuple[str, ...]:
+        base = list(parse_scopes(self.config.scopes)) or ["openid", "email"]
+        if enable_payments:
+            if not self.config.allow_spend_scope:
+                raise DittoLinkRejected(
+                    "Ditto payment scope (credits:spend) is not enabled "
+                    "on this deployment"
+                )
+            if SPEND_SCOPE not in base:
+                base.append(SPEND_SCOPE)
+        return tuple(base)
+
+    def authorize_url(
+        self,
+        *,
+        state: str,
+        nonce: str,
+        code_challenge: str,
+        scopes: str | None = None,
+    ) -> str:
         return authorize_url(
-            self.config, state=state, nonce=nonce, code_challenge=code_challenge
+            self.config,
+            state=state,
+            nonce=nonce,
+            code_challenge=code_challenge,
+            scopes=scopes,
         )
 
     async def jwks(self, *, force: bool = False) -> dict[str, Any]:
@@ -323,9 +375,18 @@ class DittoLinkClient:
         token = body.get("id_token") if isinstance(body, dict) else None
         if not isinstance(token, str) or not token:
             raise DittoLinkRejected("token response has no id_token")
+        # Trust only the OAuth scopes echoed by the token endpoint; when omitted
+        # by the provider, never infer credits:spend (identity scopes only).
+        raw_scope = body.get("scope") if isinstance(body, dict) else None
+        if isinstance(raw_scope, str) and raw_scope.strip():
+            granted_scopes = parse_scopes(raw_scope)
+        else:
+            granted_scopes = tuple(
+                s for s in parse_scopes(self.config.scopes) if s != SPEND_SCOPE
+            ) or ("openid", "email")
         keys = await self.jwks()
         try:
-            return verify_id_token(
+            verified = verify_id_token(
                 token,
                 jwks=keys,
                 issuer=self.config.issuer,
@@ -336,13 +397,19 @@ class DittoLinkClient:
             # A key rotation between fetch and verify is the one legitimate
             # reason a fresh token fails; retry once with fresh keys.
             keys = await self.jwks(force=True)
-            return verify_id_token(
+            verified = verify_id_token(
                 token,
                 jwks=keys,
                 issuer=self.config.issuer,
                 client_id=self.config.client_id,
                 nonce=nonce,
             )
+        return DittoIdentity(
+            user_id=verified.user_id,
+            email=verified.email,
+            email_verified=verified.email_verified,
+            granted_scopes=granted_scopes,
+        )
 
 
 def _token_error(response: httpx.Response) -> str:

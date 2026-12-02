@@ -52,6 +52,28 @@ the token request to the configured issuer. It is never logged or served.
    `GET /api/v1/me/ditto-link/attempts/{id}` lets the dashboard and CLI poll
    (it carries the parked identity once authenticated).
 
+## Coldkey-signed linking & payment scope (`credits:spend`)
+
+Miners can also link a **coldkey directly** without a hotkey session (aligned with
+Sign in with Bittensor / Pay with TAO):
+
+- `POST /api/v1/coldkey/ditto-link/start` — domain-tagged, nonce-protected
+  sr25519 signature (`ditto-coldkey-ditto-link-start:v1`) creates an attempt
+  and returns `authorize_url` + a single-attempt `poll_token`.
+- The public OIDC callback and `/miner-auth/ditto/accept` page name the exact
+  coldkey (and any `credits:spend` payment permission) for two-sided consent.
+- `POST /api/v1/coldkey/ditto-link/attempts/{id}/confirm` — fresh coldkey
+  signature (`ditto-coldkey-ditto-link-confirm:v1`) writes `coldkey_ditto_links`.
+- `POST /api/v1/coldkey/ditto-link/status` and `POST /api/v1/coldkey/ditto-link/unlink`
+  verify signed coldkey proofs; `GET /api/v1/me/ditto-link` also surfaces any
+  active `coldkey_link` alongside the hotkey link.
+- `DITTO_LINK_ALLOW_SPEND_SCOPE` (default `false`): when enabled, callers may
+  opt in with `enable_payments: true` (`ditto link-ditto --enable-payments`) to
+  request `credits:spend`. Platform records only the scopes echoed by Ditto's
+  token endpoint (`granted_scopes`, `credits_spend_enabled`). `services/model-relay`
+  falls back from `miner_ditto_links` to `coldkey_ditto_links` and supports
+  `DITTO_ROUTER_REQUIRE_SPEND_CONSENT=true` for user-billed endpoints.
+
 ## Configuration
 
 | Env | Default | Meaning |
@@ -62,7 +84,8 @@ the token request to the configured issuer. It is never logged or served.
 | `DITTO_LINK_CLIENT_SECRET` | — | DittoBench app secret. Required when enabled. |
 | `DITTO_LINK_REDIRECT_URL` | — | Exact verified callback, e.g. `https://dittobench.ai/api/v1/miner-auth/ditto/callback`. |
 | `DITTO_LINK_RETURN_URL` | `https://dittobench.ai/#/reviews` | Where the browser lands afterwards. |
-| `DITTO_LINK_SCOPES` | `openid email` | Requested scopes. No memory or spend scope is requested. |
+| `DITTO_LINK_SCOPES` | `openid email` | Base requested scopes. No memory scope is requested. |
+| `DITTO_LINK_ALLOW_SPEND_SCOPE` | `false` | Allows callers to opt into `credits:spend` via `enable_payments: true`. |
 
 Register the callback origin on the app first (`heyditto apps origins verify
 --app <id> https://dittobench.ai`), then set the four `DITTO_LINK_*` values

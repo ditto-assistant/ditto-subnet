@@ -154,6 +154,9 @@ BountyClaimIntegration = Literal["pending", "merged", "deployed", "adopted"]
 # Rehearsal only: what the simulated executor reports. Live transfers have none.
 BountyRehearsalOutcome = Literal["confirmed", "failed", "unknown"]
 BountyReconcileOutcome = Literal["confirmed", "failed", "expired", "unknown"]
+# Live custody/manual reconciliation without a confirmed chain receipt: mark
+# an unsent or abandoned transfer failed/expired so a new approval round can open.
+BountyManualReconcileOutcome = Literal["failed", "expired"]
 BountyReviewDecision = Literal["accept", "changes_requested", "reject"]
 # The public events a claimant can appeal: a rejection or a missed deadline.
 BountyAppealSubjectKind = Literal["rejected", "deadline_missed"]
@@ -679,6 +682,12 @@ class BountyDispatchRequest(WireModel):
 class BountyReconcileRequest(WireModel):
     confirmation: Annotated[str, Field(min_length=1, max_length=400)]
     rehearsal_outcome: BountyReconcileOutcome | None = None
+    # Live manual-chain reconciliation: either a finalized chain receipt
+    # proving the exact payout transfer, or an explicit failed/expired outcome
+    # when the transfer was never sent / abandoned so a fresh approval round
+    # can open. Never set alongside rehearsal_outcome.
+    receipt: BountyFeeReceipt | None = None
+    manual_outcome: BountyManualReconcileOutcome | None = None
 
 
 class BountyFactRequest(WireModel):

@@ -212,34 +212,29 @@ that authorization, not here.
 
 ### Activation authority
 
-Live funding starts only through a reviewed code change, released and
-deployed like any other, made after all of these exist:
+Live funding is implemented behind `DITTO_BOUNTY_LIVE_FUNDING_ENABLED` (default
+`false`, so production remains rehearsal-only until explicit operator sign-off):
 
-1. **A recorded operator authorization**, separate from this runbook, that
-   names the funding source for awards, the fee escrow keys, every cap above,
-   and who may activate the pilot, approved as
-   [maintenance-treasury.md](maintenance-treasury.md#decisions-that-need-approval)
-   requires.
-2. **A live fee verifier.** It does not exist. It must accept only a
-   finalized transfer of the claim's exact fee from its payee coldkey to the
-   revision's escrow, behind the `BountyFeeVerifier` interface.
-3. **A live transfer executor.** It does not exist. It must implement
-   `BountyTransferExecutor` with `simulated = False`, report `uncertain` until
-   an outcome is final, and pay refunds and awards from the accounts the
-   authorization names.
-4. **Proof-backed operator identity.** Every bounty operator write must
-   require `require_operator_proof` (a short-lived HMAC from the signed-in
-   Backroom session over its actor, method, path and body), as the L2 report
-   canary endpoints do, so the distinct-approver and recusal checks name real
-   operators rather than the asserted `X-Admin-Actor`.
-5. **The treasury execution guard (#2331).** `execute_one_leg` in
-   `ditto/treasury/execution.py` blocks every live treasury dispatch until a
-   reviewed change binds finalized receipts, the current policy and burn,
-   authenticated reviewers and a signer-side quote. A pilot paid from treasury
-   funds goes through that guard once it is lifted, never around it.
-
-The same change lifts the `live` refusals in `publication_refusals` and the
-claim's terms check.
+1. **Proof-backed operator identity (`require_operator_proof`).** Every bounty
+   operator write now requires a short-lived body-bound HMAC from the signed-in
+   Backroom session (`X-Backroom-Operator-Proof`) in addition to the admin
+   bearer token, so distinct-approver and recusal checks bind real operators.
+2. **Live Finney fee verifier (`FinneyBountyFeeVerifier`).** Verifies a
+   finalized `SubtensorModule.transfer_stake` extrinsic on Finney matching the
+   exact `netuid`, `payee_coldkey`, `fee_escrow_coldkey`, `fee_escrow_hotkey`,
+   and `entry_fee_alpha_rao`.
+3. **Off-VM custody / manual-reconciled transfer executor
+   (`ManualBountyTransferExecutor`).** Keeps zero hot-wallet keys on the
+   Platform VM. Live `dispatch` records the transfer as `uncertain`; an operator
+   executes the SN118 alpha `transfer_stake` off-VM from custody/escrow and
+   settles the transfer via `reconcile_bounty_transfer` with its finalized chain
+   `receipt` (verified against Finney and protected by a unique partial index so
+   one extrinsic can never settle two payouts) or `manual_outcome` (`failed` /
+   `expired`) to open a fresh approval round.
+4. **Activation switch.** After operator authorization of caps and escrow keys,
+   enable `platform_bounty_live_funding_enabled: true` in `host_vars` and
+   converge. Until then, `funding_mode: "live"` stays refused at preview,
+   publish, and claim time.
 
 ### Stop and roll back
 

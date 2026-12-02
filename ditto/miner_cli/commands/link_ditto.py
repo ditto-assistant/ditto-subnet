@@ -1,17 +1,18 @@
-"""``ditto link-ditto``: attach your Ditto account to this hotkey.
+"""``ditto link-ditto``: attach your Ditto account to a miner hotkey or coldkey.
 
-Signing in with Ditto happens in a browser on dittobench.ai's OpenID flow; the
-CLI only starts the attempt under the miner session ``ditto login`` created
-(that session is the hotkey proof), opens the consent URL, and waits for the
-Platform to confirm the link. No key material, TAO, or Ditto credentials pass
-through this command, and the Ditto user id is whatever the Platform verified
-from Ditto's signed id_token — never something the CLI asserts.
+Signing in with Ditto happens in a browser on dittobench.ai's OpenID flow:
+- Default (hotkey mode): uses the live miner session ``ditto login`` created.
+- ``--coldkey`` mode: signs domain-tagged, nonce-protected sr25519 messages
+  directly with your coldkey (no hotkey session required), aligned with
+  Sign in with Bittensor and Pay with TAO.
+- ``--enable-payments``: opts into requesting ``credits:spend`` so Ditto Router
+  and platform services can bill your linked Ditto account under your daily cap.
 
 Subcommands:
 
 - ``link-ditto``          start a link and wait for the browser round trip
-- ``link-ditto status``   show the current link for this hotkey
-- ``link-ditto unlink``   revoke the link (the Ditto account keeps its own data)
+- ``link-ditto status``   show the current link (hotkey or ``--coldkey``)
+- ``link-ditto unlink``   revoke the link (hotkey or ``--coldkey``)
 
 Exit codes: 0 linked / shown / revoked; 1 not signed in, refused, or timed out.
 """
@@ -24,10 +25,20 @@ import json
 import sys
 import time
 import webbrowser
+from datetime import UTC, datetime
+from uuid import uuid4
 
 from ditto.api_models.miner_ditto_link import (
+    ColdkeyDittoLinkConfirmRequest,
+    ColdkeyDittoLinkSignedRequest,
+    ColdkeyDittoLinkStartRequest,
+    ColdkeyDittoLinkView,
     MinerDittoLinkStartRequest,
     MinerDittoLinkView,
+    coldkey_ditto_link_confirm_message,
+    coldkey_ditto_link_start_message,
+    coldkey_ditto_link_status_message,
+    coldkey_ditto_link_unlink_message,
 )
 from ditto.miner_cli.api_client import ApiClient
 from ditto.miner_cli.errors import ApiResponseError, LoginRequiredError
@@ -38,6 +49,33 @@ POLL_SECONDS = 2.0
 DEFAULT_WAIT_SECONDS = 600
 
 
+def _add_coldkey_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--coldkey",
+        action="store_true",
+        help="Link/inspect/unlink a miner coldkey directly using a coldkey signature.",
+    )
+    parser.add_argument(
+        "--wallet.name",
+        dest="wallet_name",
+        default="default",
+        help="Bittensor wallet name for --coldkey mode (default: default).",
+    )
+    parser.add_argument(
+        "--wallet.path",
+        dest="wallet_path",
+        default="~/.bittensor/wallets",
+        help="Bittensor wallets directory for --coldkey mode.",
+    )
+    parser.add_argument(
+        "--netuid",
+        dest="netuid",
+        type=int,
+        default=118,
+        help="Subnet netuid bound into coldkey signatures (default: 118).",
+    )
+
+
 def add_subparser(
     subparsers: argparse._SubParsersAction,
     *,
@@ -45,16 +83,24 @@ def add_subparser(
 ) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(
         "link-ditto",
-        help="Link your Ditto account to this hotkey with Sign in with Ditto.",
+        help="Link your Ditto account to a hotkey or coldkey with Sign in with Ditto.",
         description=(
-            "Start a Sign in with Ditto round trip for the hotkey of your saved "
-            "miner session, open the consent page in a browser, and wait for the "
-            "Platform to record the verified link. Nothing is signed and no TAO "
-            "moves."
+            "Start a Sign in with Ditto round trip for your hotkey session or "
+            "coldkey (--coldkey), open the consent page in a browser, and confirm "
+            "the verified pairing on Platform."
         ),
         parents=parents or [],
     )
     parser.set_defaults(func=run, link_command="link")
+    _add_coldkey_flags(parser)
+    parser.add_argument(
+        "--enable-payments",
+        action="store_true",
+        help=(
+            "Request credits:spend OAuth scope to pay for Ditto Router / "
+            "platform usage."
+        ),
+    )
     parser.add_argument(
         "--no-browser",
         action="store_true",
@@ -78,14 +124,16 @@ def add_subparser(
     )
     subs = parser.add_subparsers(dest="link_command")
     status = subs.add_parser(
-        "status", help="Show the Ditto account linked to this hotkey."
+        "status", help="Show the Ditto account linked to this hotkey or coldkey."
     )
     status.set_defaults(func=run, link_command="status")
+    _add_coldkey_flags(status)
     status.add_argument("--json", action="store_true", help="Print the link as JSON.")
     unlink = subs.add_parser(
-        "unlink", help="Revoke the Ditto account link for this hotkey."
+        "unlink", help="Revoke the Ditto account link for this hotkey or coldkey."
     )
     unlink.set_defaults(func=run, link_command="unlink")
+    _add_coldkey_flags(unlink)
     return parser
 
 
@@ -94,14 +142,37 @@ def _session_token(args: argparse.Namespace) -> tuple[str, str] | None:
     saved = load_miner_session(network=network)
     if saved is None:
         print(
-            "not signed in: run `ditto login` first (the session proves the hotkey)",
+            "not signed in: run `ditto login` first (the session proves the hotkey), "
+            "or pass `--coldkey --wallet.name <wallet>` to link a coldkey directly",
             file=sys.stderr,
         )
         return None
     return str(saved["token"]), str(saved["hotkey"])
 
 
-def _print_link(link: MinerDittoLinkView | None, *, as_json: bool) -> None:
+def _load_coldkey_keypair(args: argparse.Namespace):
+    import bittensor
+
+    wallet = bittensor.Wallet(
+        name=getattr(args, "wallet_name", "default"),
+        path=getattr(args, "wallet_path", "~/.bittensor/wallets"),
+    )
+    return wallet.coldkey
+
+
+def _sign_hex(keypair, payload: bytes) -> str:
+    sig = keypair.sign(payload)
+    return "0x" + (
+        sig.hex() if isinstance(sig, (bytes, bytearray)) else bytes(sig).hex()
+    )
+
+
+def _print_link(
+    link: MinerDittoLinkView | ColdkeyDittoLinkView | None,
+    *,
+    as_json: bool,
+    subject_label: str = "hotkey",
+) -> None:
     if as_json:
         print(
             json.dumps(
@@ -110,18 +181,32 @@ def _print_link(link: MinerDittoLinkView | None, *, as_json: bool) -> None:
         )
         return
     if link is None:
-        print("no Ditto account is linked to this hotkey")
+        print(f"no Ditto account is linked to this {subject_label}")
         return
     who = link.ditto_email or link.ditto_user_id
-    print(
-        f"{link.miner_hotkey} is linked to Ditto account {who} (via {link.linked_via})"
+    addr = (
+        link.miner_coldkey
+        if isinstance(link, ColdkeyDittoLinkView)
+        else link.miner_hotkey
     )
+    spend = " [credits:spend enabled]" if link.credits_spend_enabled else ""
+    print(f"{addr} is linked to Ditto account {who} (via {link.linked_via}){spend}")
 
 
-def _confirm_pairing(*, hotkey: str, who: str, skip: bool) -> bool:
+def _confirm_pairing(
+    *,
+    subject_label: str,
+    address: str,
+    who: str,
+    credits_spend_enabled: bool,
+    skip: bool,
+) -> bool:
     """Ask before writing the link. ``--yes`` skips the question; a non-TTY
     without ``--yes`` refuses, because silence must never mean consent."""
-    print(f"Ditto signed in as {who}.")
+    spend_note = (
+        " with credits:spend payment permission" if credits_spend_enabled else ""
+    )
+    print(f"Ditto signed in as {who}{spend_note}.")
     if skip:
         return True
     if not sys.stdin.isatty():
@@ -132,25 +217,182 @@ def _confirm_pairing(*, hotkey: str, who: str, skip: bool) -> bool:
         )
         return False
     try:
-        answer = input(f"Link hotkey {hotkey} to {who}? [y/N] ").strip().lower()
+        answer = (
+            input(f"Link {subject_label} {address} to {who}{spend_note}? [y/N] ")
+            .strip()
+            .lower()
+        )
     except EOFError:
         return False
     return answer in ("y", "yes")
 
 
+def _run_coldkey(args: argparse.Namespace, *, command: str, as_json: bool) -> int:
+    network = resolve_network(args.network)
+    netuid = int(getattr(args, "netuid", 118))
+    coldkey = _load_coldkey_keypair(args)
+    address = coldkey.ss58_address
+    with ApiClient(base_url=network.api_url) as client:
+        if command == "status":
+            nonce = uuid4()
+            issued_at = datetime.now(UTC)
+            sig = _sign_hex(
+                coldkey,
+                coldkey_ditto_link_status_message(
+                    netuid=netuid,
+                    miner_coldkey=address,
+                    nonce=nonce,
+                    issued_at=issued_at,
+                ),
+            )
+            current = client.get_coldkey_ditto_link(
+                body=ColdkeyDittoLinkSignedRequest(
+                    miner_coldkey=address,
+                    nonce=nonce,
+                    issued_at=issued_at,
+                    signature=sig,
+                )
+            )
+            _print_link(current.link, as_json=as_json, subject_label="coldkey")
+            if not current.enabled and current.link is None:
+                print(
+                    "Ditto account linking is not enabled on this deployment",
+                    file=sys.stderr,
+                )
+            return 0
+        if command == "unlink":
+            nonce = uuid4()
+            issued_at = datetime.now(UTC)
+            sig = _sign_hex(
+                coldkey,
+                coldkey_ditto_link_unlink_message(
+                    netuid=netuid,
+                    miner_coldkey=address,
+                    nonce=nonce,
+                    issued_at=issued_at,
+                ),
+            )
+            client.delete_coldkey_ditto_link(
+                body=ColdkeyDittoLinkSignedRequest(
+                    miner_coldkey=address,
+                    nonce=nonce,
+                    issued_at=issued_at,
+                    signature=sig,
+                )
+            )
+            print(f"unlinked the Ditto account from coldkey {address}")
+            return 0
+        enable_payments = bool(getattr(args, "enable_payments", False))
+        nonce = uuid4()
+        issued_at = datetime.now(UTC)
+        sig = _sign_hex(
+            coldkey,
+            coldkey_ditto_link_start_message(
+                netuid=netuid,
+                miner_coldkey=address,
+                client="cli",
+                enable_payments=enable_payments,
+                nonce=nonce,
+                issued_at=issued_at,
+            ),
+        )
+        started = client.start_coldkey_ditto_link(
+            body=ColdkeyDittoLinkStartRequest(
+                miner_coldkey=address,
+                client="cli",
+                enable_payments=enable_payments,
+                nonce=nonce,
+                issued_at=issued_at,
+                signature=sig,
+            )
+        )
+        print(f"Sign in with Ditto to link coldkey {address}:")
+        print(started.authorize_url)
+        if not args.no_browser:
+            with contextlib.suppress(Exception):
+                webbrowser.open(started.authorize_url, new=2)
+        deadline = time.monotonic() + max(5, min(args.wait_seconds, started.expires_in))
+        told_accept = False
+        while time.monotonic() < deadline:
+            attempt = client.get_coldkey_ditto_link_attempt(
+                poll_token=started.poll_token, attempt_id=started.attempt_id
+            )
+            if attempt.status == "identity_verified" and not told_accept:
+                print(
+                    "Ditto verified the sign-in. In the browser, approve linking "
+                    f"coldkey {address} to your Ditto account, then return here."
+                )
+                told_accept = True
+            if attempt.status == "authenticated":
+                who = attempt.ditto_email or attempt.ditto_user_id or "unknown account"
+                if not _confirm_pairing(
+                    subject_label="coldkey",
+                    address=address,
+                    who=who,
+                    credits_spend_enabled=attempt.credits_spend_enabled,
+                    skip=args.yes,
+                ):
+                    print(
+                        "not linked (the sign-in expires on its own)",
+                        file=sys.stderr,
+                    )
+                    return 1
+                c_nonce = uuid4()
+                c_issued = datetime.now(UTC)
+                c_sig = _sign_hex(
+                    coldkey,
+                    coldkey_ditto_link_confirm_message(
+                        netuid=netuid,
+                        attempt_id=started.attempt_id,
+                        miner_coldkey=address,
+                        nonce=c_nonce,
+                        issued_at=c_issued,
+                    ),
+                )
+                attempt = client.confirm_coldkey_ditto_link(
+                    attempt_id=started.attempt_id,
+                    body=ColdkeyDittoLinkConfirmRequest(
+                        miner_coldkey=address,
+                        nonce=c_nonce,
+                        issued_at=c_issued,
+                        signature=c_sig,
+                    ),
+                )
+            if attempt.status == "linked":
+                _print_link(
+                    attempt.coldkey_link, as_json=as_json, subject_label="coldkey"
+                )
+                return 0
+            if attempt.status in ("failed", "expired"):
+                print(
+                    f"link {attempt.status}: {attempt.error or 'no detail'}",
+                    file=sys.stderr,
+                )
+                return 1
+            time.sleep(POLL_SECONDS)
+        print("timed out waiting for the browser sign-in", file=sys.stderr)
+        return 1
+
+
 def run(args: argparse.Namespace) -> int:
     command = getattr(args, "link_command", "link") or "link"
-    found = _session_token(args)
-    if found is None:
-        return 1
-    token, hotkey = found
-    network = resolve_network(args.network)
     as_json = bool(getattr(args, "json", False))
     try:
+        if getattr(args, "coldkey", False):
+            return _run_coldkey(args, command=command, as_json=as_json)
+        found = _session_token(args)
+        if found is None:
+            return 1
+        token, hotkey = found
+        network = resolve_network(args.network)
         with ApiClient(base_url=network.api_url) as client:
             if command == "status":
                 current = client.get_ditto_link(token=token)
                 _print_link(current.link, as_json=as_json)
+                if not as_json and current.coldkey_link is not None:
+                    _print_link(
+                        current.coldkey_link, as_json=False, subject_label="coldkey"
+                    )
                 if not current.enabled and current.link is None:
                     print(
                         "Ditto account linking is not enabled on this deployment",
@@ -161,13 +403,16 @@ def run(args: argparse.Namespace) -> int:
                 client.delete_ditto_link(token=token)
                 print(f"unlinked the Ditto account from {hotkey}")
                 return 0
+            enable_payments = bool(getattr(args, "enable_payments", False))
             started = client.start_ditto_link(
-                token=token, body=MinerDittoLinkStartRequest(client="cli")
+                token=token,
+                body=MinerDittoLinkStartRequest(
+                    client="cli", enable_payments=enable_payments
+                ),
             )
             print(f"Sign in with Ditto to link {hotkey}:")
             print(started.authorize_url)
             if not args.no_browser:
-                # A headless box has no browser; the printed URL is the fallback.
                 with contextlib.suppress(Exception):
                     webbrowser.open(started.authorize_url, new=2)
             deadline = time.monotonic() + max(
@@ -179,23 +424,24 @@ def run(args: argparse.Namespace) -> int:
                     token=token, attempt_id=started.attempt_id
                 )
                 if attempt.status == "identity_verified" and not told_accept:
-                    # Ditto verified who signed in; that person now has to accept
-                    # THIS hotkey on the page Ditto sent them to.
                     print(
                         "Ditto verified the sign-in. In the browser, approve linking "
                         f"hotkey {hotkey} to your Ditto account, then return here."
                     )
                     told_accept = True
                 if attempt.status == "authenticated":
-                    # Ditto verified who signed in; nothing is linked until this
-                    # hotkey's owner says so. A sign-in link someone else sent
-                    # can therefore never attach their hotkey to your account.
                     who = (
                         attempt.ditto_email
                         or attempt.ditto_user_id
                         or "unknown account"
                     )
-                    if not _confirm_pairing(hotkey=hotkey, who=who, skip=args.yes):
+                    if not _confirm_pairing(
+                        subject_label="hotkey",
+                        address=hotkey,
+                        who=who,
+                        credits_spend_enabled=attempt.credits_spend_enabled,
+                        skip=args.yes,
+                    ):
                         print(
                             "not linked (the sign-in expires on its own)",
                             file=sys.stderr,

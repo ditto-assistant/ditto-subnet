@@ -41,6 +41,7 @@ from ditto.api_server.bounty_deadlines import (
     effective_slot_status,
     review_overdue,
 )
+from ditto.api_server.operator_proof import operator_proof_configured
 from ditto.db.models import (
     Bounty,
     BountyClaim,
@@ -60,7 +61,9 @@ _PUBLICATION_LOCK = "bounty-publication"
 _TEXT_TERMS = ("title", "scope", "public_interfaces", "acceptance_evidence")
 
 
-def publication_refusals(terms: BountyTerms) -> list[str]:
+def publication_refusals(
+    terms: BountyTerms, *, live_funding_enabled: bool = False
+) -> list[str]:
     """Every reason these terms cannot be published; empty when they can.
 
     Preview and publish share this one check, so an operator never sees a
@@ -76,13 +79,16 @@ def publication_refusals(terms: BountyTerms) -> list[str]:
             f"bounties have exactly {BOUNTY_ATTEMPTS_PER_ROUND} paid slots per round"
         )
     if terms.funding_mode != "rehearsal":
-        # Lifting this also needs every operator write to carry a
-        # proof-backed operator email (require_operator_proof): X-Admin-Actor
-        # alone is asserted, so distinct approvers are not yet proven
-        # (docs/bounty-claims.md).
-        refusals.append(
-            "live funding needs separate operator approval; publish in rehearsal mode"
-        )
+        if not live_funding_enabled:
+            refusals.append(
+                "live funding needs separate operator approval; "
+                "publish in rehearsal mode"
+            )
+        elif not operator_proof_configured():
+            refusals.append(
+                "live funding requires proof-backed operator identity "
+                "(BACKROOM_PLATFORM_OPERATOR_PROOF_SECRET)"
+            )
     if terms.fee_escrow_coldkey == terms.fee_escrow_hotkey:
         refusals.append("the fee escrow coldkey and hotkey must be different keys")
     refusals.extend(
@@ -139,13 +145,18 @@ async def _reviewer_claim_refusal(
 
 
 async def preview_revision(
-    session: AsyncSession, body: BountyPublishPreviewRequest
+    session: AsyncSession,
+    body: BountyPublishPreviewRequest,
+    *,
+    live_funding_enabled: bool = False,
 ) -> BountyPublishPreview:
     """The exact digest and confirmation phrase for publishing ``body``."""
     bounty, current = await _bounty_and_revision(
         session, repo=body.repo, issue=body.issue
     )
-    refusals = publication_refusals(body.terms)
+    refusals = publication_refusals(
+        body.terms, live_funding_enabled=live_funding_enabled
+    )
     if bounty is not None and (
         refusal := await _reviewer_claim_refusal(
             session,
@@ -174,7 +185,11 @@ async def preview_revision(
 
 
 async def publish_revision(
-    session: AsyncSession, body: BountyPublishRequest, *, actor: str
+    session: AsyncSession,
+    body: BountyPublishRequest,
+    *,
+    actor: str,
+    live_funding_enabled: bool = False,
 ) -> BountyRevisionView:
     """Append revision ``expected_revision + 1``; the first one opens round 1."""
     reviewer_actor = body.reviewer_actor.strip()
@@ -182,7 +197,9 @@ async def publish_revision(
         raise HTTPException(400, "reviewer_actor must be printable and not blank")
     if not body.reason.strip():
         raise HTTPException(400, "reason must not be blank")
-    refusals = publication_refusals(body.terms)
+    refusals = publication_refusals(
+        body.terms, live_funding_enabled=live_funding_enabled
+    )
     if refusals:
         raise HTTPException(409, "; ".join(refusals))
     revision = body.expected_revision + 1

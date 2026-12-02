@@ -1,11 +1,30 @@
--- Miner ↔ Ditto account links (apps/platform migration 7a2c91d4e5f0). Read-only
--- here: the Platform owns linking; the relay only asks "does this agent's
--- miner have a consenting Ditto account?" to attribute a Ditto Router call.
+-- Miner ↔ Ditto account links (apps/platform migrations 7a2c91d4e5f0 + e8c4f1a2b930).
+-- Read-only here: the Platform owns linking; the relay resolves the active
+-- consenting Ditto account for an agent's hotkey, falling back to a direct
+-- coldkey link when the hotkey has a recorded payment coldkey.
 -- No lock: the row is advisory attribution, never a budget gate.
 
 -- name: GetActiveMinerDittoLinkForAgent :one
-SELECT l.miner_hotkey, l.ditto_user_id, l.ditto_email, l.linked_via
+SELECT
+    a.miner_hotkey,
+    COALESCE(hl.ditto_user_id, cl.ditto_user_id)::text AS ditto_user_id,
+    COALESCE(hl.ditto_email, cl.ditto_email) AS ditto_email,
+    COALESCE(hl.linked_via, cl.linked_via)::text AS linked_via,
+    COALESCE(hl.credits_spend_enabled, cl.credits_spend_enabled, false)::boolean AS credits_spend_enabled
 FROM agents a
-JOIN miner_ditto_links l ON l.miner_hotkey = a.miner_hotkey
+LEFT JOIN miner_ditto_links hl
+    ON hl.miner_hotkey = a.miner_hotkey
+   AND hl.revoked_at IS NULL
+LEFT JOIN LATERAL (
+    SELECT ep.miner_coldkey
+    FROM evaluation_payments ep
+    JOIN agents a2 ON a2.agent_id = ep.agent_id
+    WHERE a2.miner_hotkey = a.miner_hotkey
+    ORDER BY ep.timestamp DESC
+    LIMIT 1
+) latest_ck ON hl.miner_hotkey IS NULL
+LEFT JOIN coldkey_ditto_links cl
+    ON cl.miner_coldkey = latest_ck.miner_coldkey
+   AND cl.revoked_at IS NULL
 WHERE a.agent_id = sqlc.arg(agent_id)::uuid
-  AND l.revoked_at IS NULL;
+  AND (hl.ditto_user_id IS NOT NULL OR cl.ditto_user_id IS NOT NULL);

@@ -104,6 +104,13 @@ platform_github_link_client_id: "Ov23lilTsAripA4MWrWS"
 platform_github_link_redirect_url: "https://dittobench.ai/api/v1/miner-auth/github/callback"
 secret_github_link_client_secret: "platform-github-link-client-secret"
 
+# Sign in with Ditto (#1807): https://dittobench.ai origin verification runs
+# with `-e platform_ditto_callback_challenge_token=<challenge>` via
+# playbooks/gcp-platform-ditto-link.yml and is cleared once verified (do not
+# commit one-time challenge tokens). Linking stays OFF until
+# platform-ditto-link-client-secret is applied via Terraform and populated via
+# `heyditto apps secret rotate dittobench-0f6392 --gcp-secret platform-ditto-link-client-secret --project ditto-app-dev`.
+
 # Activated 2026-10-23. At bench 13 the LongMem confirmation lane lost 63 of 76
 # bundles (83%): ~1,200 serial calls run with allow_fallbacks false, so one
 # shared-pool 429 on the Azure-pinned judge ends the whole 48-case run, and each

@@ -43,6 +43,53 @@ func TestDittoRouterOnBehalfOfFollowsTheActiveLinkOnly(t *testing.T) {
 	}
 }
 
+func TestDittoRouterFallsBackToColdkeyLinkAndRespectsSpendConsent(t *testing.T) {
+	f := newPGFixture(t, chatTestConfig(t, "https://openrouter.ai/api/v1/chat/completions"))
+	f.deps.Cfg.DittoRouter = config.DittoRouterConfig{
+		Enabled:             true,
+		APIKey:              "dk",
+		Lanes:               []string{config.DittoRouterLaneCompetition},
+		RequireSpendConsent: true,
+	}
+	ctx := context.Background()
+	agent := pgtype.UUID{Bytes: f.agentID, Valid: true}
+
+	// Record a payment coldkey for this agent's hotkey and link that coldkey without spend consent.
+	testutil.SeedSQL(t, f.pool,
+		`INSERT INTO evaluation_payments
+		 (block_hash, extrinsic_index, agent_id, miner_hotkey, miner_coldkey, amount_rao, dest_address, timestamp, accepted_under_legacy_fee_amnesty)
+		 VALUES ($1, 1, $2, 'miner-hotkey', 'coldkey-1', 1000, 'dest-1', now(), false)`,
+		"0x1111111111111111111111111111111111111111111111111111111111111111",
+		f.agentID)
+	testutil.SeedSQL(t, f.pool,
+		`INSERT INTO coldkey_ditto_links
+		 (miner_coldkey, ditto_user_id, ditto_email, granted_scopes, credits_spend_enabled, linked_via)
+		 VALUES ('coldkey-1', 'ditto-cold-1', 'cold@example.com', 'openid email', false, 'cli')`)
+
+	// RequireSpendConsent=true refuses an identity-only coldkey link.
+	if user, ok := f.deps.dittoRouterOnBehalfOf(ctx, agent); ok || user != "" {
+		t.Fatalf("identity-only link must not route when RequireSpendConsent=true: %q %v", user, ok)
+	}
+	// Enabling credits:spend on the coldkey link routes through the coldkey fallback.
+	testutil.SeedSQL(t, f.pool,
+		`UPDATE coldkey_ditto_links
+		 SET granted_scopes = 'openid email credits:spend', credits_spend_enabled = true
+		 WHERE miner_coldkey = 'coldkey-1'`)
+	user, ok := f.deps.dittoRouterOnBehalfOf(ctx, agent)
+	if !ok || user != "ditto-cold-1" {
+		t.Fatalf("expected coldkey fallback with spend consent: %q %v", user, ok)
+	}
+	// A direct active hotkey link takes precedence over the coldkey fallback.
+	testutil.SeedSQL(t, f.pool,
+		`INSERT INTO miner_ditto_links
+		 (miner_hotkey, ditto_user_id, ditto_email, granted_scopes, credits_spend_enabled, linked_via)
+		 VALUES ('miner-hotkey', 'ditto-hot-1', 'hot@example.com', 'openid email credits:spend', true, 'cli')`)
+	user, ok = f.deps.dittoRouterOnBehalfOf(ctx, agent)
+	if !ok || user != "ditto-hot-1" {
+		t.Fatalf("expected direct hotkey link to take precedence: %q %v", user, ok)
+	}
+}
+
 // dittoRouterChatFixture enables the competition Router lane, links the
 // fixture agent's miner to a consenting Ditto account and points the Router at
 // the given upstream. The OpenRouter upstream fails the test if it is called:

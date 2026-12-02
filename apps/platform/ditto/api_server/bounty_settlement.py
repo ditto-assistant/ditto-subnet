@@ -34,7 +34,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -631,12 +631,38 @@ async def approve_obligation(
         return await obligation_view(session, obligation, policy)
 
 
+def _resolve_executor(executor: Any, *, simulated: bool) -> BountyTransferExecutor:
+    """Resolve a single-mode executor from either a direct or hybrid executor."""
+    selector = getattr(executor, "for_mode", None)
+    if callable(selector):
+        return selector(simulated=simulated)
+    return executor
+
+
 def _check_outcome(executor: BountyTransferExecutor, outcome: str | None) -> None:
     """A rehearsal is told its outcome; a live transfer reports its own."""
     if executor.simulated and outcome is None:
         raise HTTPException(400, "a rehearsal transfer needs a rehearsal_outcome")
     if not executor.simulated and outcome is not None:
         raise HTTPException(400, "only a rehearsal executor takes a rehearsal outcome")
+
+
+def _check_reconcile_inputs(
+    executor: BountyTransferExecutor, body: BountyReconcileRequest
+) -> None:
+    """Validate reconciliation inputs for rehearsal vs live manual-chain executors."""
+    _check_outcome(executor, body.rehearsal_outcome)
+    if executor.simulated and (
+        body.receipt is not None or body.manual_outcome is not None
+    ):
+        raise HTTPException(
+            400,
+            "a rehearsal executor does not accept a chain receipt or manual_outcome",
+        )
+    if body.receipt is not None and body.manual_outcome is not None:
+        raise HTTPException(
+            400, "provide either a chain receipt or manual_outcome, not both"
+        )
 
 
 def _rehearsal(executor: BountyTransferExecutor, outcome: str | None) -> str | None:
@@ -696,6 +722,20 @@ async def _record_outcome(
                 outcome,
             )
         if not settled and outcome.state != transfer.state:
+            if outcome.state == "confirmed" and not transfer.simulated:
+                duplicate = await session.scalar(
+                    select(BountyTransfer.transfer_id).where(
+                        BountyTransfer.block_hash == outcome.block_hash,
+                        BountyTransfer.extrinsic_index == outcome.extrinsic_index,
+                        BountyTransfer.simulated.is_(False),
+                        BountyTransfer.transfer_id != transfer_id,
+                    )
+                )
+                if duplicate is not None:
+                    raise HTTPException(
+                        409,
+                        "this transfer receipt already settled another bounty transfer",
+                    )
             transfer.state = outcome.state
             if outcome.state != "uncertain":
                 transfer.settled_at = now
@@ -730,19 +770,20 @@ async def dispatch_obligation(
     maker: async_sessionmaker[AsyncSession],
     *,
     chain: ChainClient,
-    executor: BountyTransferExecutor,
+    executor: Any,
     obligation_id: UUID,
     body: BountyDispatchRequest,
     actor: str,
     clock: Callable[[], datetime] | None = None,
 ) -> BountyObligationView:
     """Dispatch an approved round once; record the outcome, or uncertainty."""
-    _check_outcome(executor, body.rehearsal_outcome)
     now = _now(clock)
     owner = await _award_owner(maker, chain, obligation_id)
     async with maker() as session, session.begin():
         obligation, claim = await _locked_obligation(session, obligation_id)
-        if obligation.simulated != executor.simulated:
+        active_executor = _resolve_executor(executor, simulated=obligation.simulated)
+        _check_outcome(active_executor, body.rehearsal_outcome)
+        if obligation.simulated != active_executor.simulated:
             raise HTTPException(
                 409, "this obligation and the transfer executor differ in funding mode"
             )
@@ -769,8 +810,8 @@ async def dispatch_obligation(
             transfer_id=uuid4(),
             obligation_id=obligation_id,
             round=body.round,
-            executor=executor.name,
-            simulated=executor.simulated,
+            executor=active_executor.name,
+            simulated=active_executor.simulated,
             state="dispatched",
             actor=actor,
             dispatched_at=now,
@@ -783,10 +824,10 @@ async def dispatch_obligation(
     # The dispatch is recorded before anything is sent, so a crash leaves a
     # transfer to reconcile, never one to send twice.
     try:
-        outcome = await executor.execute(
+        outcome = await active_executor.execute(
             transfer_id,
             obligation,
-            rehearsal=_rehearsal(executor, body.rehearsal_outcome),
+            rehearsal=_rehearsal(active_executor, body.rehearsal_outcome),
         )
     except Exception:
         # Whatever failed, the transfer may have been sent: record it uncertain
@@ -801,52 +842,67 @@ async def dispatch_obligation(
 async def reconcile_transfer(
     maker: async_sessionmaker[AsyncSession],
     *,
-    executor: BountyTransferExecutor,
+    executor: Any,
     transfer_id: UUID,
     body: BountyReconcileRequest,
     actor: str,
     clock: Callable[[], datetime] | None = None,
 ) -> BountyObligationView:
     """Settle a dispatched or uncertain transfer from what the chain shows."""
-    _check_outcome(executor, body.rehearsal_outcome)
     async with maker() as session, session.begin():
         transfer = await session.get(BountyTransfer, transfer_id)
         if transfer is None:
             raise HTTPException(404, "bounty transfer not found")
         obligation, _claim = await _locked_obligation(session, transfer.obligation_id)
+        active_executor = _resolve_executor(executor, simulated=transfer.simulated)
+        _check_reconcile_inputs(active_executor, body)
         _confirm(
             body.confirmation, bounty_reconcile_confirmation(transfer_id=transfer_id)
         )
         if transfer.state not in ("dispatched", "uncertain"):
             raise HTTPException(409, f"this transfer is already {transfer.state}")
         # Only the executor that sent a transfer can say what became of it.
-        if transfer.simulated != executor.simulated:
+        if transfer.simulated != active_executor.simulated:
             raise HTTPException(
                 409, "this transfer and the transfer executor differ in funding mode"
             )
-        if transfer.executor != executor.name:
+        if transfer.executor != active_executor.name:
             raise HTTPException(
                 409,
                 f"this transfer was sent by executor {transfer.executor!r}, "
-                f"not {executor.name!r}",
+                f"not {active_executor.name!r}",
             )
         session.expunge(obligation)
     try:
-        outcome = await executor.lookup(
-            transfer_id,
-            obligation,
-            rehearsal=_rehearsal(executor, body.rehearsal_outcome),
-        )
+        if body.receipt is not None or body.manual_outcome is not None:
+            outcome = await active_executor.lookup(  # type: ignore[call-arg]
+                transfer_id,
+                obligation,
+                rehearsal=_rehearsal(active_executor, body.rehearsal_outcome),
+                receipt=body.receipt,
+                manual_outcome=body.manual_outcome,
+            )
+        else:
+            outcome = await active_executor.lookup(
+                transfer_id,
+                obligation,
+                rehearsal=_rehearsal(active_executor, body.rehearsal_outcome),
+            )
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("bounty transfer %s lookup failed; uncertain", transfer_id)
         outcome = TransferOutcome("uncertain")
+    requested_label: str | None = (
+        body.rehearsal_outcome if active_executor.simulated else body.manual_outcome
+    )
     return await _record_outcome(
         maker,
         transfer_id=transfer_id,
         outcome=outcome,
         now=_now(clock),
         reconciled_by=actor,
-        requested=body.rehearsal_outcome if executor.simulated else None,
+        requested=requested_label,
     )
 
 

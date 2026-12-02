@@ -20,9 +20,13 @@ from sqlalchemy import func, select
 from ditto.api_server import create_api_server
 from ditto.api_server.bounty_claims import SimulatedBountyFeeVerifier
 from ditto.api_server.bounty_deadlines import BountyDeadlineSweeper
+from ditto.api_server.bounty_live import (
+    HybridBountyFeeVerifier,
+    HybridBountyTransferExecutor,
+)
 from ditto.api_server.bounty_settlement import SimulatedTransferExecutor
-from ditto.api_server.contributor_identity import admin_actor
 from ditto.api_server.endpoints.admin_quarantine import require_admin
+from ditto.api_server.operator_proof import require_operator_proof
 from ditto.db.models import BountyTransfer
 from ditto.tests.api_server.conftest import make_api_server_config
 from ditto.tests.api_server.endpoints.test_bounty_claims import ALICE, BOB, World
@@ -46,6 +50,16 @@ def test_the_app_wires_only_simulated_bounty_money():
     executor = app.state.bounty_transfer_executor
     assert type(executor) is SimulatedTransferExecutor
     assert (executor.name, executor.simulated) == ("simulated", True)
+
+
+def test_live_bounty_funding_wires_hybrid_chain_and_manual_adapters():
+    app = create_api_server(make_api_server_config(bounty_live_funding_enabled=True))
+    assert type(app.state.bounty_fee_verifier) is HybridBountyFeeVerifier
+    executor = app.state.bounty_transfer_executor
+    assert type(executor) is HybridBountyTransferExecutor
+    assert executor.for_mode(simulated=True).simulated is True
+    live = executor.for_mode(simulated=False)
+    assert (live.name, live.simulated) == ("manual_chain", False)
 
 
 @pytest.mark.asyncio
@@ -117,9 +131,9 @@ def admin_route(endpoint: str) -> APIRoute:
         and route.endpoint.__module__ == "ditto.api_server.endpoints.bounties"
         and route.endpoint.__name__ == endpoint
     ]
-    # An operator write: the admin token and a named actor.
+    # An operator write: the admin token and a proof-backed Backroom operator.
     called = {dependency.call for dependency in route.dependant.dependencies}
-    assert {require_admin, admin_actor} <= called, endpoint
+    assert {require_admin, require_operator_proof} <= called, endpoint
     return route
 
 

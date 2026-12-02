@@ -3345,6 +3345,38 @@ CREATE TABLE public.coding_shadow_tickets (
 
 
 --
+-- Name: coldkey_ditto_link_nonces; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.coldkey_ditto_link_nonces (
+    nonce uuid NOT NULL,
+    miner_coldkey text NOT NULL,
+    action text NOT NULL,
+    used_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_coldkey_ditto_link_nonces_coldkey_ditto_link_nonces__ac32 CHECK ((action = ANY (ARRAY['start'::text, 'confirm'::text, 'unlink'::text, 'status'::text])))
+);
+
+
+--
+-- Name: coldkey_ditto_links; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.coldkey_ditto_links (
+    miner_coldkey text NOT NULL,
+    ditto_user_id text NOT NULL,
+    ditto_email text,
+    granted_scopes text DEFAULT 'openid email'::text NOT NULL,
+    credits_spend_enabled boolean DEFAULT false NOT NULL,
+    linked_via text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    revoked_at timestamp with time zone,
+    CONSTRAINT ck_coldkey_ditto_links_coldkey_ditto_links_linked_via_check CHECK ((linked_via = ANY (ARRAY['dashboard'::text, 'cli'::text]))),
+    CONSTRAINT ck_coldkey_ditto_links_coldkey_ditto_links_user_id_len CHECK (((length(ditto_user_id) >= 1) AND (length(ditto_user_id) <= 128)))
+);
+
+
+--
 -- Name: competition_improvement_daily; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5675,8 +5707,8 @@ CREATE TABLE public.miner_device_grants (
 
 CREATE TABLE public.miner_ditto_link_attempts (
     attempt_id uuid NOT NULL,
-    miner_hotkey text NOT NULL,
-    session_id uuid NOT NULL,
+    miner_hotkey text,
+    session_id uuid,
     state_hash text NOT NULL,
     nonce text NOT NULL,
     code_verifier text NOT NULL,
@@ -5693,8 +5725,16 @@ CREATE TABLE public.miner_ditto_link_attempts (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     expires_at timestamp with time zone NOT NULL,
     completed_at timestamp with time zone,
+    subject_kind text DEFAULT 'hotkey'::text NOT NULL,
+    miner_coldkey text,
+    requested_scopes text DEFAULT 'openid email'::text NOT NULL,
+    granted_scopes text,
+    credits_spend_enabled boolean DEFAULT false NOT NULL,
+    confirm_token_hash text,
+    CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__1764 CHECK ((((subject_kind = 'hotkey'::text) AND (miner_hotkey IS NOT NULL) AND (session_id IS NOT NULL)) OR ((subject_kind = 'coldkey'::text) AND (miner_coldkey IS NOT NULL)))),
     CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__a335 CHECK ((length(state_hash) = 64)),
     CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__dbac CHECK ((status = ANY (ARRAY['pending'::text, 'identity_verified'::text, 'authenticated'::text, 'linked'::text, 'failed'::text, 'expired'::text]))),
+    CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__e8e6 CHECK ((subject_kind = ANY (ARRAY['hotkey'::text, 'coldkey'::text]))),
     CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__f3b8 CHECK ((client = ANY (ARRAY['dashboard'::text, 'cli'::text])))
 );
 
@@ -5713,6 +5753,8 @@ CREATE TABLE public.miner_ditto_links (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     revoked_at timestamp with time zone,
+    granted_scopes text DEFAULT 'openid email'::text NOT NULL,
+    credits_spend_enabled boolean DEFAULT false NOT NULL,
     CONSTRAINT ck_miner_ditto_links_miner_ditto_links_linked_via_check CHECK ((linked_via = ANY (ARRAY['dashboard'::text, 'cli'::text]))),
     CONSTRAINT ck_miner_ditto_links_miner_ditto_links_user_id_len CHECK (((length(ditto_user_id) >= 1) AND (length(ditto_user_id) <= 128)))
 );
@@ -10811,6 +10853,22 @@ ALTER TABLE ONLY public.coding_hosted_terminal_reservations
 
 
 --
+-- Name: coldkey_ditto_link_nonces pk_coldkey_ditto_link_nonces; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.coldkey_ditto_link_nonces
+    ADD CONSTRAINT pk_coldkey_ditto_link_nonces PRIMARY KEY (nonce);
+
+
+--
+-- Name: coldkey_ditto_links pk_coldkey_ditto_links; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.coldkey_ditto_links
+    ADD CONSTRAINT pk_coldkey_ditto_links PRIMARY KEY (miner_coldkey);
+
+
+--
 -- Name: competition_improvement_daily pk_competition_improvement_daily; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -13137,6 +13195,13 @@ CREATE UNIQUE INDEX bounty_transfers_live_idx ON public.bounty_transfers USING b
 
 
 --
+-- Name: bounty_transfers_live_receipt_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX bounty_transfers_live_receipt_idx ON public.bounty_transfers USING btree (block_hash, extrinsic_index) WHERE ((block_hash IS NOT NULL) AND (simulated = false));
+
+
+--
 -- Name: burn_settings_scope_revision_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13323,6 +13388,13 @@ CREATE UNIQUE INDEX coding_shadow_tickets_claim_instance_key ON public.coding_sh
 --
 
 CREATE INDEX coding_shadow_tickets_validator_deadline_idx ON public.coding_shadow_tickets USING btree (validator_hotkey, deadline);
+
+
+--
+-- Name: coldkey_ditto_links_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX coldkey_ditto_links_user_idx ON public.coldkey_ditto_links USING btree (ditto_user_id);
 
 
 --
@@ -13869,6 +13941,13 @@ CREATE INDEX miner_avatar_nonces_hotkey_idx ON public.miner_avatar_nonces USING 
 --
 
 CREATE INDEX miner_device_grants_status_idx ON public.miner_device_grants USING btree (status, expires_at);
+
+
+--
+-- Name: miner_ditto_link_attempts_coldkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX miner_ditto_link_attempts_coldkey_idx ON public.miner_ditto_link_attempts USING btree (miner_coldkey, created_at) WHERE (miner_coldkey IS NOT NULL);
 
 
 --

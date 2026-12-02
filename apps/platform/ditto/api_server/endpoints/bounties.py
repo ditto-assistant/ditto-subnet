@@ -56,14 +56,14 @@ from ditto.api_server import (
     bounty_reviews,
     bounty_settlement,
 )
-from ditto.api_server.contributor_identity import admin_actor
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.no_store import no_store
+from ditto.api_server.operator_proof import require_operator_proof
 
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 AdminDep = Annotated[None, Depends(require_admin)]
-ActorDep = Annotated[str, Depends(admin_actor)]
+ActorDep = Annotated[str, Depends(require_operator_proof)]
 # Board state changes on operator and contributor actions; a short shared
 # cache absorbs polling without hiding a change for long.
 BOARD_CACHE_CONTROL = "public, max-age=15, stale-while-revalidate=60"
@@ -117,21 +117,34 @@ async def bounty_detail(
     responses={status: {"model": HttpErrorEnvelope} for status in (401, 503)},
 )
 async def preview(
-    body: BountyPublishPreviewRequest, _admin: AdminDep, session: SessionDep
+    body: BountyPublishPreviewRequest,
+    request: Request,
+    _admin: AdminDep,
+    session: SessionDep,
 ) -> BountyPublishPreview:
     """The digest, confirmation phrase and refusals for a revision; writes nothing."""
-    return await bounty.preview_revision(session, body)
+    live = bool(getattr(request.app.state.config, "bounty_live_funding_enabled", False))
+    return await bounty.preview_revision(session, body, live_funding_enabled=live)
 
 
 @admin_router.post(
     "/revisions",
     response_model=BountyRevisionView,
-    responses={status: {"model": HttpErrorEnvelope} for status in (400, 401, 409, 503)},
+    responses={
+        status: {"model": HttpErrorEnvelope} for status in (400, 401, 403, 409, 503)
+    },
 )
 async def publish(
-    body: BountyPublishRequest, _admin: AdminDep, actor: ActorDep, session: SessionDep
+    body: BountyPublishRequest,
+    request: Request,
+    _admin: AdminDep,
+    actor: ActorDep,
+    session: SessionDep,
 ) -> BountyRevisionView:
-    return await bounty.publish_revision(session, body, actor=actor)
+    live = bool(getattr(request.app.state.config, "bounty_live_funding_enabled", False))
+    return await bounty.publish_revision(
+        session, body, actor=actor, live_funding_enabled=live
+    )
 
 
 @admin_router.post(
@@ -171,6 +184,9 @@ async def hold(body: BountyClaimRequest, request: Request) -> BountyClaimView:
         github=state.github_link,
         body=body,
         netuid=state.config.chain.netuid,
+        live_funding_enabled=bool(
+            getattr(state.config, "bounty_live_funding_enabled", False)
+        ),
     )
 
 

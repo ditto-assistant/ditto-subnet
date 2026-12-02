@@ -441,6 +441,12 @@ class ApiServerConfig:
     github_link: GithubLinkConfig = field(default_factory=GithubLinkConfig)
     """Server-side GitHub OAuth; disabled until an identity-only app is configured."""
 
+    bounty_live_funding_enabled: bool = False
+    """Allow publishing/claiming live-funded bounties with Finney chain fee
+    verification and custody/manual-reconciled payouts
+    (``DITTO_BOUNTY_LIVE_FUNDING_ENABLED``). Off by default until explicit
+    operator authorization."""
+
     dashboard_enabled: bool = True
     """Serve the public dashboard SPA (``dashboard/index.html``) at ``/``.
 
@@ -930,6 +936,10 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         ),
         ditto_link=parse_ditto_link_config_from_env(),
         github_link=parse_github_link_config_from_env(),
+        bounty_live_funding_enabled=(
+            os.environ.get("DITTO_BOUNTY_LIVE_FUNDING_ENABLED", "false").strip().lower()
+            in _TRUTHY
+        ),
         dashboard_enabled=dashboard_enabled,
         dashboard_wandb_url=dashboard_wandb_url,
         top5_backoff_base=top5_backoff_base,
@@ -1015,6 +1025,10 @@ def parse_ditto_link_config_from_env() -> DittoLinkConfig:
         ).strip(),
         scopes=os.environ.get("DITTO_LINK_SCOPES", "openid email").strip()
         or "openid email",
+        allow_spend_scope=(
+            os.environ.get("DITTO_LINK_ALLOW_SPEND_SCOPE", "false").strip().lower()
+            in _TRUTHY
+        ),
         timeout_seconds=timeout_seconds,
         callback_challenge_token=os.environ.get(
             "DITTO_CALLBACK_CHALLENGE_TOKEN", ""
