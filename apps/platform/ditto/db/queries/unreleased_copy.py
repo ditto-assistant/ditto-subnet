@@ -22,7 +22,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import numpy as np
-from sqlalchemy import and_, func, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,6 +52,10 @@ from ditto.db.queries.artifact_release import list_public_source_releases
 from ditto.db.queries.artifact_release_settings import artifact_release_policy_as_of
 from ditto.db.queries.attestation import list_linked_hotkeys
 from ditto.db.queries.benchmark_rollout import preserve_desired_authority
+from ditto.db.queries.first_seen_log import (
+    list_logged_artifact_ids_before_seq,
+    load_first_seen_seq_map,
+)
 from ditto.db.queries.payments import get_miner_coldkeys_for_agents
 from ditto.db.queries.scores import SCORING_QUORUM
 
@@ -195,8 +199,33 @@ class SignalContext:
 OverlapSource = Callable[[list[int], list[UUID]], Awaitable[dict[UUID, array]]]
 
 
-async def eligible_sources(session: AsyncSession, agent: Agent) -> list[UUID]:
-    """Indexed agents uploaded at or before ``agent`` (candidate excluded)."""
+async def eligible_sources(
+    session: AsyncSession,
+    agent: Agent,
+    *,
+    use_first_seen_authority: bool = False,
+) -> list[UUID]:
+    """Indexed agents uploaded at or before ``agent`` (candidate excluded).
+
+    When ``use_first_seen_authority=True`` and ``agent`` has a signed
+    first-seen commitment entry, also includes any indexed agent committed at
+    a lower log sequence number even if DB timestamps skew across hosts.
+    """
+    earlier_clause = Agent.created_at <= agent.created_at
+    if use_first_seen_authority:
+        candidate_seqs = await load_first_seen_seq_map(
+            session, lane="agent", artifact_ids=(agent.agent_id,)
+        )
+        candidate_seq = candidate_seqs.get(agent.agent_id)
+        if candidate_seq is not None:
+            logged_before = await list_logged_artifact_ids_before_seq(
+                session, lane="agent", before_seq=candidate_seq
+            )
+            if logged_before:
+                earlier_clause = or_(
+                    earlier_clause,
+                    AgentDistinctiveItems.agent_id.in_(logged_before),
+                )
     return list(
         (
             await session.scalars(
@@ -206,7 +235,7 @@ async def eligible_sources(session: AsyncSession, agent: Agent) -> list[UUID]:
                     AgentDistinctiveItems.agent_id != agent.agent_id,
                     AgentDistinctiveItems.items_version == ITEMS_VERSION,
                     AgentDistinctiveItems.error.is_(None),
-                    Agent.created_at <= agent.created_at,
+                    earlier_clause,
                 )
             )
         ).all()
@@ -214,7 +243,11 @@ async def eligible_sources(session: AsyncSession, agent: Agent) -> list[UUID]:
 
 
 async def load_context(
-    session: AsyncSession, agent: Agent, *, overlap: OverlapSource | None = None
+    session: AsyncSession,
+    agent: Agent,
+    *,
+    overlap: OverlapSource | None = None,
+    use_first_seen_authority: bool = False,
 ) -> SignalContext | None:
     """Everything :func:`ditto.api_server.unreleased_copy.evaluate` needs.
 
@@ -237,21 +270,41 @@ async def load_context(
     if keys and overlap is not None:
         # The sentinel's worker holds the whole index in memory, so the overlap
         # is a vectorized pass there instead of a full-index scan in Postgres.
-        shared = await overlap(keys, await eligible_sources(session, agent))
+        shared = await overlap(
+            keys,
+            await eligible_sources(
+                session, agent, use_first_seen_authority=use_first_seen_authority
+            ),
+        )
     elif keys:
         # No worker (tests, one-off reads): the same vectorized membership pass
         # in process, over the eligible rows streamed from Postgres.
         candidate_keys = np.unique(np.asarray(keys, dtype=np.int64))
-        stream = await session.stream(
-            select(AgentDistinctiveItems.agent_id, AgentDistinctiveItems.item_keys)
-            .join(Agent, Agent.agent_id == AgentDistinctiveItems.agent_id)
-            .where(
-                AgentDistinctiveItems.agent_id != agent.agent_id,
+        if use_first_seen_authority:
+            eligible = await eligible_sources(
+                session, agent, use_first_seen_authority=True
+            )
+            stream_stmt = select(
+                AgentDistinctiveItems.agent_id, AgentDistinctiveItems.item_keys
+            ).where(
+                AgentDistinctiveItems.agent_id.in_(eligible)
+                if eligible
+                else text("false"),
                 AgentDistinctiveItems.items_version == ITEMS_VERSION,
                 AgentDistinctiveItems.error.is_(None),
-                Agent.created_at <= agent.created_at,
             )
-        )
+        else:
+            stream_stmt = (
+                select(AgentDistinctiveItems.agent_id, AgentDistinctiveItems.item_keys)
+                .join(Agent, Agent.agent_id == AgentDistinctiveItems.agent_id)
+                .where(
+                    AgentDistinctiveItems.agent_id != agent.agent_id,
+                    AgentDistinctiveItems.items_version == ITEMS_VERSION,
+                    AgentDistinctiveItems.error.is_(None),
+                    Agent.created_at <= agent.created_at,
+                )
+            )
+        stream = await session.stream(stream_stmt)
         async for aid, item_keys in stream:
             hit = np.intersect1d(np.asarray(item_keys, dtype=np.int64), candidate_keys)
             if len(hit):
@@ -284,6 +337,11 @@ async def load_context(
     released = await list_public_source_releases(
         session, agent_ids=list(shared), quorum=SCORING_QUORUM, policy=policy
     )
+    first_seen_seqs = (
+        await load_first_seen_seq_map(session, lane="agent", artifact_ids=set(by_id))
+        if use_first_seen_authority
+        else {}
+    )
 
     def indexed(a: Agent, item_keys: frozenset[int] = frozenset()) -> IndexedAgent:
         return IndexedAgent(
@@ -296,6 +354,7 @@ async def load_context(
             version=a.version,
             hotkey=a.miner_hotkey,
             status=a.status.value,
+            first_seen_seq=first_seen_seqs.get(a.agent_id),
         )
 
     return SignalContext(

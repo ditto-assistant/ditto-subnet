@@ -98,6 +98,9 @@ class IndexedAgent:
     version: int | None = None
     hotkey: str = ""
     status: str = ""
+    first_seen_seq: int | None = None
+    """Optional signed first-seen commitment log sequence number (SN-521).
+    Populated only when ``DITTO_FIRST_SEEN_AUTHORITY_ENABLED=true``."""
 
 
 @dataclass(frozen=True)
@@ -149,7 +152,9 @@ def pair_score(keys: Iterable[int]) -> float:
 
 
 def _before(a: IndexedAgent, b: IndexedAgent) -> bool:
-    """Upload chronology with the UUID as the deterministic tie-break."""
+    """Upload chronology: signed first-seen seq when both carry it, else timestamp."""
+    if a.first_seen_seq is not None and b.first_seen_seq is not None:
+        return a.first_seen_seq < b.first_seen_seq
     return (a.uploaded_at, a.agent_id.int) < (b.uploaded_at, b.agent_id.int)
 
 

@@ -880,6 +880,7 @@ describe('Backroom MCP tools', () => {
         'get_source_release_policy',
         'get_agent_source_release_evidence',
         'get_artifact_fetch_audit',
+        'get_first_seen_proof',
         'get_miner_github_link',
         'get_github_contributor_status',
         'get_github_link_revocation_preflight',
@@ -1239,7 +1240,10 @@ describe('Backroom MCP tools', () => {
     // detail in tool help) add 1,579 bytes; keep about 0.5 KB.
     // The SN-508 seed_lane schema on set_inference_concurrency_settings adds
     // 1,383 bytes: measured 260,558 bytes; keep about 0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(261_100)
+    // The SN-521 get_first_seen_proof read (artifactId/sourceSha256/treeSha256,
+    // lane, checkpointId, limit; one-line summary, detail in tool help) adds
+    // 852 bytes: measured 261,410 bytes; keep about 0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(262_000)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener

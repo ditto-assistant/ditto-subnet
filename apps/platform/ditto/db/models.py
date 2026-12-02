@@ -16647,3 +16647,148 @@ class HarnessMemoryObservation(Base):
         ),
         Index("harness_memory_observations_agent_idx", "agent_id", "recorded_at"),
     )
+
+
+class FirstSeenLogEntry(Base):
+    """Append-only, hash-chained, Ed25519-signed upload commitment (SN-521).
+
+    Carries hashes and an opaque keyed owner commitment only — never source
+    bytes, raw hotkeys, or raw coldkeys. Database triggers reject UPDATE,
+    DELETE, and TRUNCATE.
+    """
+
+    __tablename__ = "first_seen_log_entries"
+
+    seq: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    artifact_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    lane: Mapped[str] = mapped_column(Text, nullable=False)
+    source_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    tree_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    owner_commitment: Mapped[str] = mapped_column(Text, nullable=False)
+    uploaded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    prev_entry_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    entry_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    leaf_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    signer_key_id: Mapped[str] = mapped_column(Text, nullable=False)
+    entry_signature: Mapped[str] = mapped_column(Text, nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("seq >= 1", name="first_seen_log_entries_seq"),
+        CheckConstraint(
+            "schema_version >= 1", name="first_seen_log_entries_schema_version"
+        ),
+        CheckConstraint(
+            "lane IN ('agent', 'generator')", name="first_seen_log_entries_lane"
+        ),
+        CheckConstraint(
+            "source_sha256 ~ '^[0-9a-f]{64}$'",
+            name="first_seen_log_entries_source_sha256",
+        ),
+        CheckConstraint(
+            "tree_sha256 IS NULL OR tree_sha256 ~ '^[0-9a-f]{64}$'",
+            name="first_seen_log_entries_tree_sha256",
+        ),
+        CheckConstraint(
+            "owner_commitment ~ '^[0-9a-f]{64}$'",
+            name="first_seen_log_entries_owner_commitment",
+        ),
+        CheckConstraint(
+            "prev_entry_hash ~ '^[0-9a-f]{64}$'",
+            name="first_seen_log_entries_prev_entry_hash",
+        ),
+        CheckConstraint(
+            "entry_hash ~ '^[0-9a-f]{64}$'",
+            name="first_seen_log_entries_entry_hash",
+        ),
+        CheckConstraint(
+            "leaf_hash ~ '^[0-9a-f]{64}$'",
+            name="first_seen_log_entries_leaf_hash",
+        ),
+        CheckConstraint(
+            "signer_key_id ~ '^[0-9a-f]{64}$'",
+            name="first_seen_log_entries_signer_key_id",
+        ),
+        CheckConstraint(
+            "entry_signature ~ '^[0-9a-f]{128}$'",
+            name="first_seen_log_entries_entry_signature",
+        ),
+        UniqueConstraint(
+            "lane", "artifact_id", name="uq_first_seen_log_entries_lane_artifact"
+        ),
+        UniqueConstraint("entry_hash", name="uq_first_seen_log_entries_entry_hash"),
+        UniqueConstraint("leaf_hash", name="uq_first_seen_log_entries_leaf_hash"),
+        Index("ix_first_seen_log_entries_source_sha256", "source_sha256", "seq"),
+        Index("ix_first_seen_log_entries_tree_sha256", "tree_sha256", "seq"),
+        Index("ix_first_seen_log_entries_artifact_id", "artifact_id"),
+    )
+
+
+class FirstSeenCheckpoint(Base):
+    """Append-only, hash-chained, Ed25519-signed periodic Merkle root (SN-521)."""
+
+    __tablename__ = "first_seen_checkpoints"
+
+    checkpoint_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=False
+    )
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    tree_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    first_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1)
+    last_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    head_entry_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    merkle_root: Mapped[str] = mapped_column(Text, nullable=False)
+    prev_checkpoint_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    checkpoint_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    published_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    signer_key_id: Mapped[str] = mapped_column(Text, nullable=False)
+    signature: Mapped[str] = mapped_column(Text, nullable=False)
+    chain_anchor_tx: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("checkpoint_id >= 1", name="first_seen_checkpoints_id"),
+        CheckConstraint(
+            "schema_version >= 1", name="first_seen_checkpoints_schema_version"
+        ),
+        CheckConstraint("tree_size >= 1", name="first_seen_checkpoints_tree_size"),
+        CheckConstraint(
+            "first_seq = 1 AND last_seq = tree_size",
+            name="first_seen_checkpoints_seq_range",
+        ),
+        CheckConstraint(
+            "head_entry_hash ~ '^[0-9a-f]{64}$'",
+            name="first_seen_checkpoints_head_entry_hash",
+        ),
+        CheckConstraint(
+            "merkle_root ~ '^[0-9a-f]{64}$'",
+            name="first_seen_checkpoints_merkle_root",
+        ),
+        CheckConstraint(
+            "prev_checkpoint_hash ~ '^[0-9a-f]{64}$'",
+            name="first_seen_checkpoints_prev_checkpoint_hash",
+        ),
+        CheckConstraint(
+            "checkpoint_hash ~ '^[0-9a-f]{64}$'",
+            name="first_seen_checkpoints_checkpoint_hash",
+        ),
+        CheckConstraint(
+            "signer_key_id ~ '^[0-9a-f]{64}$'",
+            name="first_seen_checkpoints_signer_key_id",
+        ),
+        CheckConstraint(
+            "signature ~ '^[0-9a-f]{128}$'",
+            name="first_seen_checkpoints_signature",
+        ),
+        UniqueConstraint("tree_size", name="uq_first_seen_checkpoints_tree_size"),
+        UniqueConstraint(
+            "checkpoint_hash", name="uq_first_seen_checkpoints_checkpoint_hash"
+        ),
+        Index("ix_first_seen_checkpoints_published_at", "published_at"),
+    )

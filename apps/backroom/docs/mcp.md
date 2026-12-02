@@ -10,6 +10,17 @@ was private: the audit is fail-open and an earlier shorter release window may
 be omitted. Private operator/validator reads never count. Only `backroom:read`
 is needed; no URL, IP, requester identity or source bytes are returned.
 
+`get_first_seen_proof` (`backroom:read`, SN-521) reads Platform's append-only
+signed first-seen commitment log (`GET /api/v1/admin/first-seen/proof`) for
+exactly one of `artifactId`, `sourceSha256`, or `treeSha256` (optional `lane`
+and `checkpointId`). It returns the signed leaf commitment, RFC-6962 Merkle
+`audit_path`, covering signed checkpoint (`merkle_root`, `signature`),
+`signer_public_keys`, and `first_seen` earliest match so anyone can verify
+upload inclusion and strict upload order offline against the public checkpoint
+feed (`GET /api/v1/public/first-seen/checkpoints`) without trusting Backroom.
+Only hashes and a keyed `owner_commitment` are returned — never source bytes,
+raw coldkeys, or raw hotkeys.
+
 `get_screening_verification_readiness` also reports the existing source-review
 job for that exact agent and attempt, when present. It checks the current
 artifact binding, completion state, canonical finding digest, policy suffix and

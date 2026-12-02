@@ -68,6 +68,9 @@ from ditto.api_server.endpoints.admin_emission_allocation import (
 from ditto.api_server.endpoints.admin_emission_eligibility import (
     router as admin_emission_eligibility_router,
 )
+from ditto.api_server.endpoints.admin_first_seen import (
+    router as admin_first_seen_router,
+)
 from ditto.api_server.endpoints.admin_generator_competition import (
     router as admin_generator_competition_router,
 )
@@ -237,6 +240,9 @@ from ditto.api_server.endpoints.public import router as public_router
 from ditto.api_server.endpoints.public_dueling import (
     router as public_dueling_router,
 )
+from ditto.api_server.endpoints.public_first_seen import (
+    router as public_first_seen_router,
+)
 from ditto.api_server.endpoints.retrieval import router as retrieval_router
 from ditto.api_server.endpoints.scoring import router as scoring_router
 from ditto.api_server.endpoints.screener import router as screener_router
@@ -264,6 +270,7 @@ __all__ = [
     "admin_track_share_settings_router",
     "admin_emission_allocation_router",
     "admin_emission_eligibility_router",
+    "admin_first_seen_router",
     "admin_treasury_settings_router",
     "admin_treasury_receipts_router",
     "admin_treasury_quote_router",
@@ -273,6 +280,7 @@ __all__ = [
     "admin_generator_competition_router",
     "admin_dueling_router",
     "public_dueling_router",
+    "public_first_seen_router",
     "admin_generator_rounds_router",
     "admin_scoring_lease_settings_router",
     "generator_router",
