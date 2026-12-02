@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.523.1 (2026-12-02)
+
+### Bug Fixes
+
+- **platform**: Exempt continuous same-lineage submissions in copy gate
+  ([#3678](https://github.com/ditto-assistant/ditto-subnet/pull/3678),
+  [`2360da4`](https://github.com/ditto-assistant/ditto-subnet/commit/2360da4ec29d8a91c21b3d203e98c731dad87dce))
+
+
 ## v0.523.0 (2026-12-02)
 
 ### Features
