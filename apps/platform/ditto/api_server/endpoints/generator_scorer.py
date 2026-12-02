@@ -81,6 +81,7 @@ from ditto.api_server.generator_competition import (
     load_settings,
     record_result,
     record_scorer_fault,
+    settings_at,
 )
 from ditto.api_server.generator_prescreens import (
     is_prescreen_index,
@@ -103,7 +104,12 @@ from ditto.api_server.generator_scorer_capability import (
     record_heartbeat,
     refusal,
 )
-from ditto.db.models import GeneratorPrescreen, GeneratorProbeEpoch, GeneratorRound
+from ditto.db.models import (
+    GeneratorPrescreen,
+    GeneratorProbeEpoch,
+    GeneratorRound,
+    GeneratorRun,
+)
 from ditto.db.queries.artifact_fetch_audit import (
     ENDPOINT_GENERATOR_SCORER_DUELING_BATTERY,
     ENDPOINT_GENERATOR_SCORER_DUELING_SLICE,
@@ -291,10 +297,16 @@ async def post_results(
 ) -> GeneratorResultResponse:
     """Record one scorer evaluation for the current lease."""
     # Pre-index any unindexed historical archives outside row and advisory locks
-    # so cold backfills commit per archive and never stall concurrent scorers.
-    resolved = await load_settings(session)
-    if resolved.settings.unreleased_copy_mode != "off":
-        await ensure_generator_items_indexed(session, commit_each=True)
+    # whenever the run's leased settings revision runs the copy check (even if
+    # current settings later switched off), so cold backfills commit per archive
+    # and never stall concurrent scorers.
+    pre_run = await session.get(GeneratorRun, payload.run_id)
+    if pre_run is not None:
+        leased_settings = await settings_at(session, pre_run.settings_revision)
+        if leased_settings.unreleased_copy_mode != "off":
+            await ensure_generator_items_indexed(session, commit_each=True)
+        else:
+            await session.rollback()
     row = await get_submission(session, payload.submission_id, for_update=True)
     if row is None:
         raise HTTPException(status_code=404, detail="unknown submission")

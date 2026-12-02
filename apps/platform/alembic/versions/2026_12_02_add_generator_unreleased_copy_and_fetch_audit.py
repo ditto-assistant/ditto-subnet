@@ -158,40 +158,50 @@ def upgrade() -> None:
     # 5. Validate widened check under SHARE UPDATE EXCLUSIVE and build indexes
     # on existing tables CONCURRENTLY so live writes never stall.
     with op.get_context().autocommit_block():
-        op.execute(
-            f"ALTER TABLE {_AUDIT_TABLE} VALIDATE CONSTRAINT {_AUDIT_KIND_CHECK_PG}"
-        )
-        op.create_index(
-            "artifact_fetch_audit_sha_idx",
-            _AUDIT_TABLE,
-            ["artifact_sha256", "fetched_at"],
-            postgresql_concurrently=True,
-            if_not_exists=True,
-        )
-        op.create_index(
-            "generator_submissions_copy_held_idx",
-            "generator_submissions",
-            ["copy_held_at"],
-            postgresql_where=sa.text("status = 'active' AND copy_held_at IS NOT NULL"),
-            postgresql_concurrently=True,
-            if_not_exists=True,
-        )
+        op.execute("SET lock_timeout = '3s'")
+        try:
+            op.execute(
+                f"ALTER TABLE {_AUDIT_TABLE} VALIDATE CONSTRAINT {_AUDIT_KIND_CHECK_PG}"
+            )
+            op.create_index(
+                "artifact_fetch_audit_sha_idx",
+                _AUDIT_TABLE,
+                ["artifact_sha256", "fetched_at"],
+                postgresql_concurrently=True,
+                if_not_exists=True,
+            )
+            op.create_index(
+                "generator_submissions_copy_held_idx",
+                "generator_submissions",
+                ["copy_held_at"],
+                postgresql_where=sa.text(
+                    "status = 'active' AND copy_held_at IS NOT NULL"
+                ),
+                postgresql_concurrently=True,
+                if_not_exists=True,
+            )
+        finally:
+            op.execute("RESET lock_timeout")
 
 
 def downgrade() -> None:
     with op.get_context().autocommit_block():
-        op.drop_index(
-            "artifact_fetch_audit_sha_idx",
-            table_name=_AUDIT_TABLE,
-            postgresql_concurrently=True,
-            if_exists=True,
-        )
-        op.drop_index(
-            "generator_submissions_copy_held_idx",
-            table_name="generator_submissions",
-            postgresql_concurrently=True,
-            if_exists=True,
-        )
+        op.execute("SET lock_timeout = '3s'")
+        try:
+            op.drop_index(
+                "artifact_fetch_audit_sha_idx",
+                table_name=_AUDIT_TABLE,
+                postgresql_concurrently=True,
+                if_exists=True,
+            )
+            op.drop_index(
+                "generator_submissions_copy_held_idx",
+                table_name="generator_submissions",
+                postgresql_concurrently=True,
+                if_exists=True,
+            )
+        finally:
+            op.execute("RESET lock_timeout")
     op.execute("SET LOCAL lock_timeout = '3s'")
     op.drop_index(
         "generator_unreleased_copy_signals_flagged_idx",

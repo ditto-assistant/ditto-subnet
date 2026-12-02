@@ -1623,25 +1623,51 @@ def test_non_go_file_hash_strips_comments_but_keeps_string_literals() -> None:
         "// lead comment\n"
         "export function makePrompt(id: number): string {\n"
         '  const url = "https://example.com//keep/*literal*/";\n'
-        "  const tag = `case-prefix-${id * 7}`;\n"
+        "  const pattern = /https?:\\/\\/[^/]+\\/cases\\//g;\n"
+        "  const tag = `case-${id /* inline expr comment */ + `//inner-${id}`}`;\n"
         "  const suffix = `priority-${id % 5}`;\n"
         "  /* block comment */\n"
-        "  return `${url}?case=${tag}&tier=${suffix}`;\n"
+        "  return `${url}?case=${tag}&tier=${suffix}&ok=${pattern.test(url)}`;\n"
         "}\n"
     )
     ts_comment_edit = (
         "// modified lead comment\n"
         "export function makePrompt(id: number): string {\n"
         '  const url = "https://example.com//keep/*literal*/";\n'
-        "  const tag = `case-prefix-${id * 7}`;\n"
+        "  const pattern = /https?:\\/\\/[^/]+\\/cases\\//g;\n"
+        "  const tag = `case-${id /* changed expr comment */ + `//inner-${id}`}`;\n"
         "  const suffix = `priority-${id % 5}`;\n"
         "  /* rewritten block */\n"
-        "  return `${url}?case=${tag}&tier=${suffix}`;\n"
+        "  return `${url}?case=${tag}&tier=${suffix}&ok=${pattern.test(url)}`;\n"
         "}\n"
     )
     ts_string_edit = ts_base.replace("/*literal*/", "/*edited*/")
+    ts_regex_edit = ts_base.replace("cases", "items")
+    ts_nested_tpl_edit = ts_base.replace("//inner-", "//changed-")
     assert _file_hash("prompt.ts", ts_base) == _file_hash("prompt.ts", ts_comment_edit)
     assert _file_hash("prompt.ts", ts_base) != _file_hash("prompt.ts", ts_string_edit)
+    assert _file_hash("prompt.ts", ts_base) != _file_hash("prompt.ts", ts_regex_edit)
+    assert _file_hash("prompt.ts", ts_base) != _file_hash(
+        "prompt.ts", ts_nested_tpl_edit
+    )
+
+    js_regex_base = (
+        "// js helper\n"
+        "function parseHost(raw) {\n"
+        "  const re = /https?:\\/\\/([^/]+)/i; // match scheme\n"
+        "  const m = raw.match(re);\n"
+        "  const fallback = 'default-host-value';\n"
+        "  return m ? m[1] : fallback;\n"
+        "}\n"
+    )
+    js_regex_comment_edit = js_regex_base.replace("match scheme", "different note")
+    js_regex_body_edit = js_regex_base.replace("([^/]+)", "([^?]+)")
+    assert _file_hash("host.js", js_regex_base) == _file_hash(
+        "host.js", js_regex_comment_edit
+    )
+    assert _file_hash("host.js", js_regex_base) != _file_hash(
+        "host.js", js_regex_body_edit
+    )
 
     sql_base = (
         "-- top sql comment\n"
@@ -1751,3 +1777,144 @@ async def test_locked_copy_check_defers_on_incomplete_index_and_preindexes_outsi
         assert (
             await session.get(GeneratorDistinctiveItems, src.submission_id) is not None
         )
+
+
+async def test_post_results_preindexes_leased_enforce_run_after_settings_turned_off(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(app, session_maker)
+    enforce_settings = GeneratorCompetitionSettings(
+        mode="enforce",
+        unreleased_copy_mode="enforce",
+        unreleased_copy_threshold=40.0,
+    )
+    off_settings = GeneratorCompetitionSettings(
+        mode="enforce",
+        unreleased_copy_mode="off",
+        unreleased_copy_threshold=40.0,
+    )
+    raw_source = _tar(
+        {
+            "go.mod": _GO_MOD,
+            "main.go": _MAIN_FILE,
+            "synth/pcg.go": _PCG_FILE,
+            "synth/families.go": _FAMILIES_FILE,
+        }
+    )
+    raw_clone = _tar(
+        {
+            "go.mod": "module example.com/postresclone\n\ngo 1.23\n",
+            "main.go": _MAIN_FILE,
+            "synth/pcg.go": _PCG_FILE,
+            "synth/families.go": _FAMILIES_FILE.replace("BX-", "PX-"),
+        }
+    )
+
+    now = datetime.now(UTC)
+    async with session_maker() as session, session.begin():
+        rev_enforce = GeneratorCompetitionSettingsRevision(
+            parent_revision=0,
+            scope="*",
+            settings=enforce_settings.model_dump(mode="json"),
+            checksum="3" * 64,
+            reason="lease under enforce",
+            actor="operator@example.com",
+            created_at=now - timedelta(minutes=10),
+        )
+        session.add(rev_enforce)
+        await session.flush()
+        enforce_rev_id = rev_enforce.revision
+
+        # Switch current settings back to unreleased_copy_mode="off" AFTER lease.
+        rev_off = GeneratorCompetitionSettingsRevision(
+            parent_revision=enforce_rev_id,
+            scope="*",
+            settings=off_settings.model_dump(mode="json"),
+            checksum="4" * 64,
+            reason="disable copy check after lease",
+            actor="operator@example.com",
+            created_at=now - timedelta(minutes=1),
+        )
+        session.add(rev_off)
+        await session.flush()
+
+        probe = await current_probe_epoch(session)
+        assert probe is not None
+        probe_seed = probe.seed
+
+        # Unindexed earlier submission.
+        src = await _seed_submission(
+            session,
+            raw=raw_source,
+            hotkey="5SwitchOwnerA",
+            owner_key="coldkey:SW-A",
+            submitted_at=now - timedelta(hours=2),
+            index=False,
+        )
+        clone = await _seed_submission(
+            session,
+            raw=raw_clone,
+            hotkey="5SwitchOwnerB",
+            owner_key="coldkey:SW-B",
+            submitted_at=now - timedelta(hours=1),
+            index=True,
+        )
+        run = GeneratorRun(
+            run_id=uuid4(),
+            submission_id=clone.submission_id,
+            attempt=1,
+            seeds=["1" * 64, "2" * 64],
+            probe_epoch=probe.epoch,
+            cases_per_seed=enforce_settings.cases_per_seed,
+            panel=[],
+            settings_revision=enforce_rev_id,
+            status="leased",
+            leased_at=now - timedelta(minutes=5),
+        )
+        session.add(run)
+        clone.lease_id = uuid4()
+        clone.lease_run_id = run.run_id
+        clone.lease_expires_at = now + timedelta(hours=1)
+        await session.flush()
+        req = _qualify_request(
+            clone, run, probe_seed=probe_seed, probe_prefix="sw-clone"
+        )
+        src_id, clone_id = src.submission_id, clone.submission_id
+
+    # Verify ensure_generator_items_indexed runs BEFORE get_submission(for_update=True).
+    from ditto.api_server.endpoints import generator_scorer as scorer_ep
+
+    call_order: list[str] = []
+    orig_index = scorer_ep.ensure_generator_items_indexed
+    orig_get_sub = scorer_ep.get_submission
+
+    async def _wrapped_index(*args: object, **kwargs: object) -> int:
+        call_order.append("pre_index")
+        return await orig_index(*args, **kwargs)  # type: ignore[arg-type]
+
+    async def _wrapped_get_sub(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if kwargs.get("for_update"):
+            call_order.append("lock_submission")
+        return await orig_get_sub(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(scorer_ep, "ensure_generator_items_indexed", _wrapped_index)
+    monkeypatch.setattr(scorer_ep, "get_submission", _wrapped_get_sub)
+
+    resp = await client.post(
+        "/api/v1/generator-scorer/results",
+        headers=_SCORER_HEADERS,
+        json=req.model_dump(mode="json"),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["outcome"] == "unreleased_copy_hold"
+    assert call_order[:2] == ["pre_index", "lock_submission"]
+
+    async with session_maker() as session:
+        assert await session.get(GeneratorDistinctiveItems, src_id) is not None
+        refreshed = await session.get(GeneratorSubmission, clone_id)
+        assert refreshed is not None
+        assert refreshed.copy_held_at is not None
+        assert refreshed.copy_hold_matched_submission_id == src_id
