@@ -393,6 +393,7 @@ from ditto.db.queries.scores import (
     get_score_for_validator,
     list_anti_copy_history,
     list_eligible_ledger,
+    list_owner_anti_copy_history,
     list_rejected_artifacts,
     list_scores_for_agent,
     quorum_composites,
@@ -8083,6 +8084,19 @@ async def submit_score(
                         netuid=expected_netuid(),
                     )
                 )
+                # This owner's full prior clean lineage across benchmark eras
+                # and statuses (including live champions, earlier-era scored
+                # generations, and earlier in-flight uploads that passed
+                # screening). Same-owner alibi only: never triggers a hold and
+                # never accuses another owner.
+                owner_history = await list_owner_anti_copy_history(
+                    session,
+                    miner_hotkey=agent.miner_hotkey,
+                    miner_coldkey=miner_coldkey,
+                    linked_owner_hotkeys=linked_hotkeys,
+                    before=agent.created_at,
+                    exclude_agent_id=agent_id,
+                )
                 # Which earlier artifacts the subnet had itself published by the
                 # time this one was uploaded. Read against the release policy as
                 # it stood *then*, not as it stands now: judging a past upload
@@ -8153,6 +8167,7 @@ async def submit_score(
                     prompt_fingerprint=agent.prompt_fingerprint,
                     eligible=eligible,
                     eligible_history=eligible_history,
+                    owner_history=owner_history,
                     public_release_candidates=released_kings_outside_pool,
                 )
                 if not decision.held:

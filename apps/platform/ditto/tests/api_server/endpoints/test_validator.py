@@ -8848,6 +8848,153 @@ class TestAntiCopyGate:
             assert entry.payload["source_agent_id"] == str(incumbent)
             assert entry.payload["disclosure"] == "public"
 
+    async def test_same_lineage_exempted_across_eras_while_cross_owner_copy_is_held(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Continuous same-hotkey lineage withdraws while cross-owner true copies hold.
+
+        End-to-end score finalization:
+        - Owner A has an earlier-era ``SCORED`` generation carrying the shared surface
+          (invisible to the single-era ``list_anti_copy_history`` read).
+        - Owner B uploads a near-duplicate on the current era earlier the same day.
+        - Owner A uploads a new version of their continuous lineage later the same day
+          on the same hotkey -> scored cleanly with ``self_lineage`` audit withdrawal.
+        - Owner C (different owner, no predating lineage) uploads the same evolved
+          code -> held in ``ath_pending_review`` naming Owner B's submission.
+        """
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        shared = [f"core{i:012x}" for i in range(80)]
+        own_prior_fp = {
+            "v": 2,
+            "k": 256,
+            "card": 90,
+            "m": sorted(shared + [f"old{i:013x}" for i in range(10)]),
+        }
+        other_fp = {
+            "v": 2,
+            "k": 256,
+            "card": 85,
+            "m": sorted(shared + [f"oth{i:013x}" for i in range(5)]),
+        }
+        evolved_fp = {
+            "v": 2,
+            "k": 256,
+            "card": 86,
+            "m": sorted(shared + [f"new{i:013x}" for i in range(6)]),
+        }
+
+        base_time = datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC)
+        # Owner A's prior generation scored on an earlier benchmark era (not in
+        # the current era's eligible_history).
+        prior_lineage = await _seed_agent(
+            session_maker,
+            status=AgentStatus.SCORED,
+            name="lineage-alpha",
+            miner_hotkey=_MINER_HOTKEY,
+            sha256="11" * 32,
+            content_fingerprint=own_prior_fp,
+            created_at=base_time - timedelta(days=5),
+            dataset_version=None,
+        )
+        # Owner B uploads a near-duplicate earlier the same day and scores on
+        # the active era.
+        other_same_day = await _seed_agent(
+            session_maker,
+            status=AgentStatus.EVALUATING,
+            name="other-same-day",
+            miner_hotkey=_MINER_B,
+            sha256="22" * 32,
+            content_fingerprint=other_fp,
+            created_at=base_time,
+        )
+        resp_other = await self._score(
+            client,
+            other_same_day,
+            maker=session_maker,
+            run_id="run_other_same_day",
+            composite=0.80,
+        )
+        assert resp_other.json()["status"] == AgentStatus.SCORED
+
+        # Owner A uploads a new version of their own continuous lineage later
+        # the same day on the same hotkey: must NOT be put under copy review.
+        same_lineage_next = await _seed_agent(
+            session_maker,
+            status=AgentStatus.EVALUATING,
+            name="lineage-alpha-next",
+            miner_hotkey=_MINER_HOTKEY,
+            sha256="33" * 32,
+            content_fingerprint=evolved_fp,
+            created_at=base_time + timedelta(hours=4),
+        )
+        resp_lineage = await self._score(
+            client,
+            same_lineage_next,
+            maker=session_maker,
+            run_id="run_same_lineage_next",
+            composite=0.82,
+        )
+        assert resp_lineage.status_code == 200
+        assert resp_lineage.json()["status"] == AgentStatus.SCORED
+
+        # Owner C (different hotkey, no predating lineage) uploads the same
+        # evolved code: MUST be held as a near-duplicate.
+        cross_owner_copy = await _seed_agent(
+            session_maker,
+            status=AgentStatus.EVALUATING,
+            name="cross-owner-copy",
+            miner_hotkey="5CrossOwnerTestHotkeyC",
+            sha256="44" * 32,
+            content_fingerprint=evolved_fp,
+            created_at=base_time + timedelta(hours=5),
+        )
+        resp_copy = await self._score(
+            client,
+            cross_owner_copy,
+            maker=session_maker,
+            run_id="run_cross_owner_copy",
+            composite=0.83,
+        )
+        assert resp_copy.status_code == 200
+        assert resp_copy.json()["status"] == AgentStatus.ATH_PENDING_REVIEW
+
+        async with session_maker() as s:
+            cleared = await s.get(Agent, same_lineage_next)
+            cleared_review = await s.scalar(
+                select(AthReview).where(AthReview.agent_id == same_lineage_next)
+            )
+            assert cleared is not None
+            assert cleared.status == AgentStatus.SCORED
+            assert cleared.duplicate_of is None
+            assert cleared.review_reason is None
+            assert cleared_review is None
+
+            entry = await s.scalar(
+                select(ScoreAuditEntry).where(
+                    ScoreAuditEntry.agent_id == same_lineage_next,
+                    ScoreAuditEntry.event == EVENT_COPY_NO_OPPORTUNITY,
+                )
+            )
+            assert entry is not None
+            assert entry.payload["kind"] == "self_lineage"
+            assert entry.payload["signal"] == "lexical"
+            assert entry.payload["matched_agent_id"] == str(other_same_day)
+            assert entry.payload["source_agent_id"] == str(prior_lineage)
+
+            held = await s.get(Agent, cross_owner_copy)
+            held_review = await s.scalar(
+                select(AthReview).where(AthReview.agent_id == cross_owner_copy)
+            )
+            assert held is not None
+            assert held.status == AgentStatus.ATH_PENDING_REVIEW
+            assert held.duplicate_of == other_same_day
+            assert held_review is not None
+
 
 class TestPublicMirror:
     """The finalize hook mirrors the run record to the public bucket."""
