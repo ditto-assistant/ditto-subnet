@@ -92,7 +92,7 @@ def checkpoint_to_data(row: FirstSeenCheckpoint) -> FirstSeenCheckpointData:
     )
 
 
-async def append_first_seen_entry(
+async def append_first_seen_entry_with_status(
     session: AsyncSession,
     *,
     signer: FirstSeenSigner,
@@ -103,15 +103,15 @@ async def append_first_seen_entry(
     owner_key: str,
     uploaded_at: datetime,
     backfilled: bool = False,
-) -> FirstSeenLogEntry:
+) -> tuple[FirstSeenLogEntry, bool]:
     """Append one signed, hash-chained entry inside the caller's transaction.
 
-    Idempotent on ``(lane, artifact_id)`` when digests match so retries or
-    additive backfills never duplicate or rewrite history. Raises
-    :class:`FirstSeenLogConflictError` if an existing row has a different
-    ``source_sha256``. ``backfilled=True`` marks historical entries appended
-    out-of-band so ordering authorities do not treat their append sequence as
-    live upload chronology.
+    Returns ``(entry, inserted)`` where ``inserted`` is ``True`` only when a
+    new row was persisted and ``False`` when an existing matching row was
+    returned idempotently. Raises :class:`FirstSeenLogConflictError` if an
+    existing row has a different ``source_sha256``. ``backfilled=True`` marks
+    historical entries appended out-of-band so ordering authorities do not treat
+    their append sequence as live upload chronology.
     """
     await lock_first_seen_log(session)
     existing = await session.scalar(
@@ -126,7 +126,7 @@ async def append_first_seen_entry(
                 f"first-seen entry for {lane}:{artifact_id} already exists with a "
                 "different source_sha256"
             )
-        return existing
+        return existing, False
 
     head = await session.scalar(
         select(FirstSeenLogEntry)
@@ -167,7 +167,34 @@ async def append_first_seen_entry(
     )
     session.add(row)
     await session.flush()
-    return row
+    return row, True
+
+
+async def append_first_seen_entry(
+    session: AsyncSession,
+    *,
+    signer: FirstSeenSigner,
+    artifact_id: UUID,
+    lane: Lane,
+    source_sha256: str,
+    tree_sha256: str | None,
+    owner_key: str,
+    uploaded_at: datetime,
+    backfilled: bool = False,
+) -> FirstSeenLogEntry:
+    """Append one signed, hash-chained entry and return the persisted row."""
+    entry, _ = await append_first_seen_entry_with_status(
+        session,
+        signer=signer,
+        artifact_id=artifact_id,
+        lane=lane,
+        source_sha256=source_sha256,
+        tree_sha256=tree_sha256,
+        owner_key=owner_key,
+        uploaded_at=uploaded_at,
+        backfilled=backfilled,
+    )
+    return entry
 
 
 async def publish_first_seen_checkpoint(

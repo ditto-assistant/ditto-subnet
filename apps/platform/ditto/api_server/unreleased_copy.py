@@ -152,10 +152,18 @@ def pair_score(keys: Iterable[int]) -> float:
 
 
 def _before(a: IndexedAgent, b: IndexedAgent) -> bool:
-    """Upload chronology: signed first-seen seq when both carry it, else timestamp."""
+    """Strict upload chronology across unlogged and logged agents.
+
+    Unlogged (and backfilled) agents strictly precede live-logged agents;
+    logged pairs compare by signed ``first_seen_seq`` and unlogged pairs by
+    ``(uploaded_at, agent_id.int)``. Using a single total order prevents
+    non-transitive cycles when log coverage is partial.
+    """
     if a.first_seen_seq is not None and b.first_seen_seq is not None:
         return a.first_seen_seq < b.first_seen_seq
-    return (a.uploaded_at, a.agent_id.int) < (b.uploaded_at, b.agent_id.int)
+    if a.first_seen_seq is None and b.first_seen_seq is None:
+        return (a.uploaded_at, a.agent_id.int) < (b.uploaded_at, b.agent_id.int)
+    return a.first_seen_seq is None
 
 
 def _with_keys(match: PairMatch, shared: frozenset[int]) -> PairMatch:

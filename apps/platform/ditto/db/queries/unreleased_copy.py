@@ -22,7 +22,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import numpy as np
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, exists, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -201,19 +201,22 @@ _UNSET_SEQ = object()
 
 
 def _eligible_earlier_clause(agent: Agent, candidate_seq: int | None) -> Any:
-    """SQL predicate for sources eligible as earlier than ``agent``."""
-    earlier_clause: Any = Agent.created_at <= agent.created_at
-    if candidate_seq is not None:
-        logged_before = select(FirstSeenLogEntry.artifact_id).where(
-            FirstSeenLogEntry.lane == "agent",
-            FirstSeenLogEntry.backfilled.is_(False),
-            FirstSeenLogEntry.seq < candidate_seq,
-        )
-        earlier_clause = or_(
-            earlier_clause,
-            AgentDistinctiveItems.agent_id.in_(logged_before),
-        )
-    return earlier_clause
+    """SQL predicate for sources eligible as earlier than ``agent``.
+
+    Mirrors :func:`ditto.api_server.unreleased_copy._before`: when the
+    candidate has a live ``first_seen_seq``, every unlogged (or backfilled)
+    agent and every live-logged agent with ``seq < candidate_seq`` precedes it
+    — equivalently, any agent without a live log entry at ``seq >= candidate_seq``.
+    """
+    if candidate_seq is None:
+        return Agent.created_at <= agent.created_at
+    logged_at_or_after = select(1).where(
+        FirstSeenLogEntry.lane == "agent",
+        FirstSeenLogEntry.backfilled.is_(False),
+        FirstSeenLogEntry.artifact_id == AgentDistinctiveItems.agent_id,
+        FirstSeenLogEntry.seq >= candidate_seq,
+    )
+    return ~exists(logged_at_or_after)
 
 
 async def eligible_sources(

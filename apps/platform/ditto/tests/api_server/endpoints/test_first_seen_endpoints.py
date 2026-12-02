@@ -820,9 +820,51 @@ async def test_idle_checkpoint_batch_proof_and_backfill_chronology(
     signal = evaluate(ctx.candidate, full_others, threshold=40.0)
     # Own earlier historical agent (t0 < t_mid) suppresses the overlap!
     assert signal.flagged is False
-    # 4. eligible_sources used a SQL subquery on first_seen_log_entries.
+    # 4. eligible_sources used a SQL NOT EXISTS subquery on first_seen_log_entries.
     assert any(
-        "first_seen_log_entries.artifact_id" in q
-        and "agent_distinctive_items.agent_id IN (SELECT" in q
+        "first_seen_log_entries.artifact_id" in q and "NOT (EXISTS (SELECT" in q
         for q in sql_log
+    ), f"expected NOT EXISTS subquery in sql_log: {sql_log}"
+
+    # 5. Concurrent backfill no-ops are excluded from the reported appended count.
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).parents[4] / "scripts" / "backfill_first_seen_log.py"
+    spec = importlib.util.spec_from_file_location(
+        "backfill_first_seen_log", script_path
     )
+    assert spec is not None and spec.loader is not None
+    backfill_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(backfill_mod)
+
+    fresh_id = uuid.uuid4()
+    batch = [
+        # Already logged (simulates concurrent live upload / backfill after snapshot).
+        (
+            t_live,
+            "agent",
+            live_cand_id,
+            shared_sha,
+            "b" * 64,
+            "5SyntheticOwnCold00000000000000000000000000000001",
+        ),
+        # Genuinely new historical row.
+        (
+            t0,
+            "agent",
+            fresh_id,
+            "e" * 64,
+            None,
+            "5SyntheticFreshCold000000000000000000000000000003",
+        ),
+    ]
+    async with session_maker() as session, session.begin():
+        appended, cp2 = await backfill_mod.apply_backfill_batch(
+            session,
+            signer=signer,
+            batch=batch,
+            publish_checkpoint=True,
+        )
+    assert appended == 1
+    assert cp2 is not None and cp2.tree_size == 4

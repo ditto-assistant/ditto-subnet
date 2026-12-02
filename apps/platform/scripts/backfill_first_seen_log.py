@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from ditto.api_server.config import (
@@ -33,18 +34,63 @@ from ditto.db import (
     create_session_maker,
     parse_postgres_config_from_env,
 )
-from ditto.db.models import Agent, FirstSeenLogEntry, GeneratorSubmission
+from ditto.db.models import (
+    Agent,
+    FirstSeenCheckpoint,
+    FirstSeenLogEntry,
+    GeneratorSubmission,
+)
 from ditto.db.queries.first_seen_log import (
-    append_first_seen_entry,
+    append_first_seen_entry_with_status,
     publish_first_seen_checkpoint,
 )
 from ditto.db.queries.payments import get_miner_coldkeys_for_agents
 from ditto.db.queries.scores import emission_owner
-from ditto.first_seen_log import Lane
+from ditto.first_seen_log import FirstSeenSigner, Lane
+
+BackfillItem = tuple[datetime, Lane, UUID, str, str | None, str]
 
 
 def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+async def apply_backfill_batch(
+    session: AsyncSession,
+    *,
+    signer: FirstSeenSigner,
+    batch: Sequence[BackfillItem],
+    publish_checkpoint: bool,
+) -> tuple[int, FirstSeenCheckpoint | None]:
+    """Append missing rows from ``batch``; return ``(inserted_count, checkpoint)``."""
+    appended = 0
+    for (
+        uploaded_at,
+        lane,
+        artifact_id,
+        source_sha256,
+        tree_sha256,
+        owner_key,
+    ) in batch:
+        _, inserted = await append_first_seen_entry_with_status(
+            session,
+            signer=signer,
+            artifact_id=artifact_id,
+            lane=lane,
+            source_sha256=source_sha256,
+            tree_sha256=tree_sha256,
+            owner_key=owner_key,
+            uploaded_at=uploaded_at,
+            backfilled=True,
+        )
+        if inserted:
+            appended += 1
+    cp = (
+        await publish_first_seen_checkpoint(session, signer=signer)
+        if publish_checkpoint
+        else None
+    )
+    return appended, cp
 
 
 async def _run(
@@ -143,32 +189,12 @@ async def _run(
         if not apply or not batch:
             return 0
 
-        appended = 0
         async with session_maker() as session, session.begin():
-            for (
-                uploaded_at,
-                lane,
-                artifact_id,
-                source_sha256,
-                tree_sha256,
-                owner_key,
-            ) in batch:
-                await append_first_seen_entry(
-                    session,
-                    signer=signer,
-                    artifact_id=artifact_id,
-                    lane=lane,
-                    source_sha256=source_sha256,
-                    tree_sha256=tree_sha256,
-                    owner_key=owner_key,
-                    uploaded_at=uploaded_at,
-                    backfilled=True,
-                )
-                appended += 1
-            cp = (
-                await publish_first_seen_checkpoint(session, signer=signer)
-                if publish_checkpoint
-                else None
+            appended, cp = await apply_backfill_batch(
+                session,
+                signer=signer,
+                batch=batch,
+                publish_checkpoint=publish_checkpoint,
             )
         print(f"appended={appended} checkpoint_id={cp.checkpoint_id if cp else None}")
         return 0
