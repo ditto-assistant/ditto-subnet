@@ -350,6 +350,7 @@ async def lock_next_runnable_submission(
         .where(
             GeneratorSubmission.status == "active",
             GeneratorSubmission.qualified_at.is_(None),
+            GeneratorSubmission.copy_held_at.is_(None),
             or_(
                 and_(
                     GeneratorSubmission.lease_id.is_(None),

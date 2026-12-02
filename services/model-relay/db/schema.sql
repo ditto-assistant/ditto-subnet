@@ -788,6 +788,18 @@ CREATE FUNCTION public.guard_efficiency_snapshot_curve() RETURNS trigger
 
 
 --
+-- Name: guard_first_seen_log_append_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.guard_first_seen_log_append_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          RAISE EXCEPTION '% is append-only', TG_TABLE_NAME;
+        END $$;
+
+
+--
 -- Name: guard_hosted_authoring_insert(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1531,7 +1543,7 @@ CREATE TABLE public.artifact_fetch_audit (
     detail jsonb,
     fetched_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_bench_vers_dafe CHECK (((bench_version IS NULL) OR (bench_version > 0))),
-    CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_requester__148f CHECK ((requester_kind = ANY (ARRAY['validator'::text, 'screener'::text, 'admin'::text, 'public'::text, 'miner'::text]))),
+    CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_requester__148f CHECK ((requester_kind = ANY (ARRAY['validator'::text, 'screener'::text, 'admin'::text, 'public'::text, 'miner'::text, 'generator_scorer'::text]))),
     CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_requester__901e CHECK (((requester_kind = 'public'::text) = (requester_id IS NULL)))
 );
 
@@ -4738,6 +4750,71 @@ CREATE TABLE public.feedback_track_contributions (
 
 
 --
+-- Name: first_seen_checkpoints; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.first_seen_checkpoints (
+    checkpoint_id bigint NOT NULL,
+    schema_version integer DEFAULT 1 NOT NULL,
+    tree_size bigint NOT NULL,
+    first_seq bigint DEFAULT '1'::bigint NOT NULL,
+    last_seq bigint NOT NULL,
+    head_entry_hash text NOT NULL,
+    merkle_root text NOT NULL,
+    prev_checkpoint_hash text NOT NULL,
+    checkpoint_hash text NOT NULL,
+    published_at timestamp with time zone NOT NULL,
+    signer_key_id text NOT NULL,
+    signature text NOT NULL,
+    chain_anchor_tx text,
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_che_9026 CHECK ((checkpoint_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_hea_1ad5 CHECK ((head_entry_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_id CHECK ((checkpoint_id >= 1)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_merkle_root CHECK ((merkle_root ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_pre_034e CHECK ((prev_checkpoint_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_sch_cd83 CHECK ((schema_version >= 1)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_seq_range CHECK (((first_seq = 1) AND (last_seq = tree_size))),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_sig_52e4 CHECK ((signer_key_id ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_signature CHECK ((signature ~ '^[0-9a-f]{128}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_tree_size CHECK ((tree_size >= 1))
+);
+
+
+--
+-- Name: first_seen_log_entries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.first_seen_log_entries (
+    seq bigint NOT NULL,
+    schema_version integer DEFAULT 1 NOT NULL,
+    artifact_id uuid NOT NULL,
+    lane text NOT NULL,
+    source_sha256 text NOT NULL,
+    tree_sha256 text,
+    owner_commitment text NOT NULL,
+    uploaded_at timestamp with time zone NOT NULL,
+    prev_entry_hash text NOT NULL,
+    entry_hash text NOT NULL,
+    leaf_hash text NOT NULL,
+    signer_key_id text NOT NULL,
+    entry_signature text NOT NULL,
+    backfilled boolean DEFAULT false NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_ent_b1f4 CHECK ((entry_signature ~ '^[0-9a-f]{128}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_entry_hash CHECK ((entry_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_lane CHECK ((lane = ANY (ARRAY['agent'::text, 'generator'::text]))),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_leaf_hash CHECK ((leaf_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_own_e570 CHECK ((owner_commitment ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_pre_e101 CHECK ((prev_entry_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_sch_36df CHECK ((schema_version >= 1)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_seq CHECK ((seq >= 1)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_sig_e3e9 CHECK ((signer_key_id ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_sou_cd27 CHECK ((source_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_tree_sha256 CHECK (((tree_sha256 IS NULL) OR (tree_sha256 ~ '^[0-9a-f]{64}$'::text)))
+);
+
+
+--
 -- Name: generator_case_verdicts; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4798,6 +4875,20 @@ CREATE SEQUENCE public.generator_competition_settings_revisions_revision_seq
 --
 
 ALTER SEQUENCE public.generator_competition_settings_revisions_revision_seq OWNED BY public.generator_competition_settings_revisions.revision;
+
+
+--
+-- Name: generator_distinctive_items; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_distinctive_items (
+    submission_id uuid NOT NULL,
+    items_version text NOT NULL,
+    item_keys bigint[] NOT NULL,
+    item_count integer NOT NULL,
+    error text,
+    indexed_at timestamp with time zone DEFAULT now() NOT NULL
+);
 
 
 --
@@ -5254,12 +5345,37 @@ CREATE TABLE public.generator_submissions (
     name text,
     prescreen_score double precision,
     prescreen_index bigint,
+    copy_held_at timestamp with time zone,
+    copy_hold_reason text,
+    copy_hold_matched_submission_id uuid,
+    copy_hold_cleared_at timestamp with time zone,
+    copy_hold_cleared_by text,
     CONSTRAINT ck_generator_submissions_generator_submissions_attempts_check CHECK ((attempts >= 0)),
     CONSTRAINT ck_generator_submissions_generator_submissions_digest_check CHECK (((source_sha256 ~ '^[0-9a-f]{64}$'::text) AND (tree_sha256 ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_generator_submissions_generator_submissions_lease_check CHECK ((((lease_id IS NULL) = (lease_expires_at IS NULL)) AND ((lease_id IS NULL) = (lease_run_id IS NULL)))),
     CONSTRAINT ck_generator_submissions_generator_submissions_name_check CHECK (((name IS NULL) OR ((char_length(name) >= 1) AND (char_length(name) <= 64)))),
     CONSTRAINT ck_generator_submissions_generator_submissions_size_check CHECK (((size_bytes > 0) AND (size_bytes = octet_length(source_bytes)) AND (size_bytes <= 4194304))),
     CONSTRAINT ck_generator_submissions_generator_submissions_status_check CHECK ((status = ANY (ARRAY['active'::text, 'superseded'::text, 'rejected'::text])))
+);
+
+
+--
+-- Name: generator_unreleased_copy_signals; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_unreleased_copy_signals (
+    submission_id uuid NOT NULL,
+    signal_version text NOT NULL,
+    mode text NOT NULL,
+    threshold double precision NOT NULL,
+    flagged boolean NOT NULL,
+    top_score double precision NOT NULL,
+    top_matched_submission_id uuid,
+    compared_submission_count integer NOT NULL,
+    candidate_item_count integer NOT NULL,
+    evidence jsonb NOT NULL,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT generator_unreleased_copy_signals_mode_check CHECK ((mode = ANY (ARRAY['shadow'::text, 'enforce'::text])))
 );
 
 
@@ -10125,6 +10241,14 @@ ALTER TABLE ONLY public.feedback_track_contributions
 
 
 --
+-- Name: generator_distinctive_items generator_distinctive_items_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_distinctive_items
+    ADD CONSTRAINT generator_distinctive_items_pkey PRIMARY KEY (submission_id);
+
+
+--
 -- Name: generator_competition_settings_revisions generator_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10154,6 +10278,14 @@ ALTER TABLE ONLY public.generator_submission_payments
 
 ALTER TABLE ONLY public.generator_submissions
     ADD CONSTRAINT generator_submissions_sha256_key UNIQUE (source_sha256);
+
+
+--
+-- Name: generator_unreleased_copy_signals generator_unreleased_copy_signals_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_unreleased_copy_signals
+    ADD CONSTRAINT generator_unreleased_copy_signals_pkey PRIMARY KEY (submission_id, signal_version);
 
 
 --
@@ -11162,6 +11294,22 @@ ALTER TABLE ONLY public.emission_eligibility_shadow_records
 
 ALTER TABLE ONLY public.feedback_track_contributions
     ADD CONSTRAINT pk_feedback_track_contributions PRIMARY KEY (contribution_id);
+
+
+--
+-- Name: first_seen_checkpoints pk_first_seen_checkpoints; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_checkpoints
+    ADD CONSTRAINT pk_first_seen_checkpoints PRIMARY KEY (checkpoint_id);
+
+
+--
+-- Name: first_seen_log_entries pk_first_seen_log_entries; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_log_entries
+    ADD CONSTRAINT pk_first_seen_log_entries PRIMARY KEY (seq);
 
 
 --
@@ -12781,6 +12929,46 @@ ALTER TABLE ONLY public.edge_nodes
 
 
 --
+-- Name: first_seen_checkpoints uq_first_seen_checkpoints_checkpoint_hash; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_checkpoints
+    ADD CONSTRAINT uq_first_seen_checkpoints_checkpoint_hash UNIQUE (checkpoint_hash);
+
+
+--
+-- Name: first_seen_checkpoints uq_first_seen_checkpoints_tree_size; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_checkpoints
+    ADD CONSTRAINT uq_first_seen_checkpoints_tree_size UNIQUE (tree_size);
+
+
+--
+-- Name: first_seen_log_entries uq_first_seen_log_entries_entry_hash; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_log_entries
+    ADD CONSTRAINT uq_first_seen_log_entries_entry_hash UNIQUE (entry_hash);
+
+
+--
+-- Name: first_seen_log_entries uq_first_seen_log_entries_lane_artifact; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_log_entries
+    ADD CONSTRAINT uq_first_seen_log_entries_lane_artifact UNIQUE (lane, artifact_id);
+
+
+--
+-- Name: first_seen_log_entries uq_first_seen_log_entries_leaf_hash; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_log_entries
+    ADD CONSTRAINT uq_first_seen_log_entries_leaf_hash UNIQUE (leaf_hash);
+
+
+--
 -- Name: miner_github_link_attempts uq_miner_github_link_attempts_launch_hash; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -13052,6 +13240,20 @@ CREATE INDEX artifact_fetch_audit_fetched_idx ON public.artifact_fetch_audit USI
 --
 
 CREATE INDEX artifact_fetch_audit_requester_idx ON public.artifact_fetch_audit USING btree (requester_kind, requester_id, fetched_at);
+
+
+--
+-- Name: artifact_fetch_audit_sha_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX artifact_fetch_audit_sha_idx ON public.artifact_fetch_audit USING btree (artifact_sha256, fetched_at);
+
+
+--
+-- Name: artifact_fetch_audit_validator_fetched_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX artifact_fetch_audit_validator_fetched_idx ON public.artifact_fetch_audit USING btree (fetched_at) WHERE (requester_kind = 'validator'::text);
 
 
 --
@@ -13720,6 +13922,13 @@ CREATE INDEX generator_case_verdicts_fingerprint_idx ON public.generator_case_ve
 
 
 --
+-- Name: generator_distinctive_items_keys_gin_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_distinctive_items_keys_gin_idx ON public.generator_distinctive_items USING gin (item_keys);
+
+
+--
 -- Name: generator_operator_actions_subject_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13811,6 +14020,13 @@ CREATE INDEX generator_submission_payments_miner_coldkey_idx ON public.generator
 
 
 --
+-- Name: generator_submissions_copy_held_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_submissions_copy_held_idx ON public.generator_submissions USING btree (copy_held_at) WHERE ((status = 'active'::text) AND (copy_held_at IS NOT NULL));
+
+
+--
 -- Name: generator_submissions_hotkey_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13836,6 +14052,13 @@ CREATE INDEX generator_submissions_runnable_idx ON public.generator_submissions 
 --
 
 CREATE INDEX generator_submissions_tree_idx ON public.generator_submissions USING btree (tree_sha256);
+
+
+--
+-- Name: generator_unreleased_copy_signals_flagged_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_unreleased_copy_signals_flagged_idx ON public.generator_unreleased_copy_signals USING btree (signal_version, flagged, top_score);
 
 
 --
@@ -13913,6 +14136,34 @@ CREATE INDEX inference_requests_started_idx ON public.inference_requests USING b
 --
 
 CREATE INDEX inference_routing_audit_history_idx ON public.inference_routing_audit USING btree (recorded_at);
+
+
+--
+-- Name: ix_first_seen_checkpoints_published_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_first_seen_checkpoints_published_at ON public.first_seen_checkpoints USING btree (published_at);
+
+
+--
+-- Name: ix_first_seen_log_entries_artifact_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_first_seen_log_entries_artifact_id ON public.first_seen_log_entries USING btree (artifact_id);
+
+
+--
+-- Name: ix_first_seen_log_entries_source_sha256; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_first_seen_log_entries_source_sha256 ON public.first_seen_log_entries USING btree (source_sha256, seq);
+
+
+--
+-- Name: ix_first_seen_log_entries_tree_sha256; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_first_seen_log_entries_tree_sha256 ON public.first_seen_log_entries USING btree (tree_sha256, seq);
 
 
 --
@@ -15460,6 +15711,34 @@ CREATE TRIGGER efficiency_bonuses_curve_guard BEFORE INSERT OR UPDATE OF agent_i
 --
 
 CREATE TRIGGER efficiency_cohort_snapshots_curve_guard BEFORE INSERT OR UPDATE ON public.efficiency_cohort_snapshots FOR EACH ROW EXECUTE FUNCTION public.guard_efficiency_snapshot_curve();
+
+
+--
+-- Name: first_seen_checkpoints first_seen_checkpoints_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER first_seen_checkpoints_immutable BEFORE DELETE OR UPDATE ON public.first_seen_checkpoints FOR EACH ROW EXECUTE FUNCTION public.guard_first_seen_log_append_only();
+
+
+--
+-- Name: first_seen_checkpoints first_seen_checkpoints_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER first_seen_checkpoints_no_truncate BEFORE TRUNCATE ON public.first_seen_checkpoints FOR EACH STATEMENT EXECUTE FUNCTION public.guard_first_seen_log_append_only();
+
+
+--
+-- Name: first_seen_log_entries first_seen_log_entries_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER first_seen_log_entries_immutable BEFORE DELETE OR UPDATE ON public.first_seen_log_entries FOR EACH ROW EXECUTE FUNCTION public.guard_first_seen_log_append_only();
+
+
+--
+-- Name: first_seen_log_entries first_seen_log_entries_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER first_seen_log_entries_no_truncate BEFORE TRUNCATE ON public.first_seen_log_entries FOR EACH STATEMENT EXECUTE FUNCTION public.guard_first_seen_log_append_only();
 
 
 --
@@ -17480,11 +17759,27 @@ ALTER TABLE ONLY public.v13_replay_private_generation_groups
 
 
 --
+-- Name: generator_distinctive_items generator_distinctive_items_submission_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_distinctive_items
+    ADD CONSTRAINT generator_distinctive_items_submission_id_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
 -- Name: generator_submission_payments generator_submission_payments_submission_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.generator_submission_payments
     ADD CONSTRAINT generator_submission_payments_submission_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: generator_unreleased_copy_signals generator_unreleased_copy_signals_submission_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_unreleased_copy_signals
+    ADD CONSTRAINT generator_unreleased_copy_signals_submission_id_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
 
 
 --

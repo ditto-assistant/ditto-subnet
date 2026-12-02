@@ -13,6 +13,7 @@ artifact-scoped download used to reproduce a round).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 from datetime import UTC, datetime
@@ -134,6 +135,10 @@ from ditto.db.queries.generator import (
     get_submission_by_tree,
     lock_source_tree,
     record_operator_action,
+)
+from ditto.db.queries.generator_unreleased_copy import (
+    prepare_submission_index,
+    store_generator_items,
 )
 from ditto.db.queries.inference import revoke_ticket_inference
 from ditto.db.queries.tickets import finish_generator_round_ticket
@@ -1114,6 +1119,9 @@ async def admin_register_default_generator(
     except UploadRejected as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     info = inspected.info
+    index_keys, index_error = await asyncio.to_thread(
+        prepare_submission_index, inspected.raw
+    )
     # The same tree lock miner uploads take, so a concurrent upload of these
     # files cannot also register them.
     await lock_source_tree(session, info.tree_sha256)
@@ -1168,6 +1176,13 @@ async def admin_register_default_generator(
         public_default=True,
     )
     session.add(row)
+    await session.flush()
+    await store_generator_items(
+        session,
+        submission_id=row.submission_id,
+        keys=index_keys,
+        error=index_error,
+    )
     record_operator_action(
         session,
         action="register_default_generator",

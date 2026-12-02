@@ -327,6 +327,7 @@ async def _qualified_generators(session: AsyncSession) -> list[GeneratorSubmissi
             .where(
                 GeneratorSubmission.status == "active",
                 GeneratorSubmission.qualified_at.is_not(None),
+                GeneratorSubmission.copy_held_at.is_(None),
                 GeneratorSubmission.public_default.is_(False),
             )
             .order_by(
@@ -2843,6 +2844,7 @@ async def build_round_ledger(
                     GeneratorSubmission.status,
                     GeneratorSubmission.submitted_at,
                     GeneratorSubmission.qualified_at,
+                    GeneratorSubmission.copy_held_at,
                 ).where(
                     GeneratorSubmission.submission_id.in_(list(latest)),
                     GeneratorSubmission.public_default.is_(False),
@@ -2899,7 +2901,9 @@ async def build_round_ledger(
                 submission_id=sub.submission_id,
                 round_index=rnd.round_index,
                 weight_eligible=(
-                    settings.mode == "enforce" and sub.qualified_at is not None
+                    settings.mode == "enforce"
+                    and sub.qualified_at is not None
+                    and sub.copy_held_at is None
                 ),
                 score=float(column["pack"]["score"]),
                 discriminating_cases=int(column["pack"]["discriminating"]),

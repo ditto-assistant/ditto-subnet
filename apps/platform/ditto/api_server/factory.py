@@ -83,6 +83,7 @@ from ditto.api_server.endpoints import (
     admin_efficiency_bonus_settings_router,
     admin_emission_allocation_router,
     admin_emission_eligibility_router,
+    admin_first_seen_router,
     admin_generator_competition_router,
     admin_generator_rounds_router,
     admin_harness_memory_router,
@@ -151,6 +152,7 @@ from ditto.api_server.endpoints import (
     model_context_scorer_router,
     name_claims_router,
     public_dueling_router,
+    public_first_seen_router,
     public_router,
     retrieval_router,
     scoring_router,
@@ -195,6 +197,7 @@ from ditto.api_server.endpoints.verification_replay import (
     screener_router as screener_verification_replay_router,
 )
 from ditto.api_server.errors import ApiServerConfigError, ApiServerLifespanError
+from ditto.api_server.first_seen_publisher import FirstSeenCheckpointPublisher
 from ditto.api_server.gc_tuning import apply_gc_tuning, parse_gc_tuning_from_env
 from ditto.api_server.generator_round_reservation import (
     GeneratorRoundReservationResolver,
@@ -569,11 +572,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             unreleased_copy = UnreleasedCopySentinel(
                 session_maker=app.state.session_maker,
                 storage=getattr(app.state, "storage", None),
+                first_seen_authority_enabled=config.first_seen_log.authority_enabled,
             )
             stack.push_async_callback(unreleased_copy.aclose)
             if run_background_tasks:
                 await unreleased_copy.start()
             app.state.unreleased_copy_sentinel = unreleased_copy
+            # Signed periodic Merkle root checkpoints for the first-seen log
+            # (SN-521). Default OFF: inert until DITTO_FIRST_SEEN_LOG_ENABLED=true.
+            first_seen_publisher = FirstSeenCheckpointPublisher(
+                session_maker=app.state.session_maker,
+                config=config.first_seen_log,
+            )
+            stack.push_async_callback(first_seen_publisher.aclose)
+            if run_background_tasks and config.first_seen_log.enabled:
+                await first_seen_publisher.start()
+            app.state.first_seen_checkpoint_publisher = first_seen_publisher
             # Competition improvement metrics: measurement only. Reads every
             # source table and writes only its own competition_* tables.
             improvement = CompetitionImprovementJob(
@@ -911,6 +925,8 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_generator_rounds_router, prefix="/api/v1")
     app.include_router(admin_dueling_router, prefix="/api/v1")
     app.include_router(public_dueling_router, prefix="/api/v1")
+    app.include_router(public_first_seen_router, prefix="/api/v1")
+    app.include_router(admin_first_seen_router, prefix="/api/v1")
     app.include_router(admin_inference_observability_router, prefix="/api/v1")
     app.include_router(admin_traces_router, prefix="/api/v1")
     app.include_router(admin_efficiency_bonus_settings_router, prefix="/api/v1")

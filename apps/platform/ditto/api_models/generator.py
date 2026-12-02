@@ -54,6 +54,7 @@ MIN_DUELING_SEASON_EPOCHS = 2
 SOURCE_SIGNATURE_DOMAIN = "ditto-generator-v1"
 
 GeneratorMode = Literal["off", "shadow", "enforce"]
+GeneratorUnreleasedCopyMode = Literal["off", "shadow", "enforce"]
 SubmissionStatus = Literal["active", "superseded", "rejected"]
 RunStatus = Literal[
     "leased",
@@ -101,6 +102,7 @@ def generator_settings_confirmation(mode: str) -> str:
 PROBE_ROTATION_CONFIRMATION = "ROTATE GENERATOR PROBE SEED"
 REJECT_SUBMISSION_CONFIRMATION = "REJECT GENERATOR SUBMISSION"
 REINSTATE_SUBMISSION_CONFIRMATION = "REINSTATE GENERATOR SUBMISSION"
+CLEAR_COPY_HOLD_CONFIRMATION = "CLEAR GENERATOR COPY HOLD"
 
 
 def source_signature_payload(
@@ -357,6 +359,22 @@ class GeneratorCompetitionSettings(BaseModel):
     """Top runnable ledger owners on a pre-screen panel."""
     prescreen_columns: Annotated[int, Field(ge=1, le=8)] = 4
     """Never-scored generators per pre-screen batch, one per owner."""
+
+    unreleased_copy_mode: GeneratorUnreleasedCopyMode = "off"
+    """Generator unreleased-copy signal at qualification (SN-520 / SN-479):
+    ``off`` skips evaluation (shipped default); ``shadow`` evaluates and
+    records signals without holding; ``enforce`` places an operator review hold
+    (never an auto-reject) on flagged cross-owner copies of earlier unreleased
+    generators. A revision written before this field existed reads as off."""
+    unreleased_copy_threshold: Annotated[float, Field(gt=0.0, le=100_000.0)] = 40.0
+    """Weighted shared-feature threshold for the generator unreleased-copy
+    signal (default 40.0). A revision written before this field existed reads
+    as 40.0."""
+    one_paid_entry_per_operator: bool = False
+    """Policy flag (SN-487 / SN-443): enforce at most one paid board entry /
+    column per operator or shared codebase. Ships OFF by default; mechanism
+    only until operator policy is finalized. A revision written before this
+    field existed reads as off, with no behavior change while off."""
 
     @model_validator(mode="after")
     def _coherent(self) -> GeneratorCompetitionSettings:
@@ -702,6 +720,10 @@ class GeneratorSubmissionSummary(GeneratorModel):
     """Same-origin path of the miner's profile picture, when they set one."""
     version: int | None = None
     """This generator's position among the hotkey's uploads (1 = first)."""
+    copy_held: bool = False
+    """True while an active submission is held for operator copy review."""
+    copy_held_at: datetime | None = None
+    """When the active copy hold was placed, if any."""
 
 
 class GeneratorSubmissionListResponse(GeneratorModel):
@@ -909,6 +931,14 @@ class AdminGeneratorSubmissionDetail(GeneratorModel):
     """Why ``reinstate`` would refuse right now without
     ``override_operator_ruling`` (empty when it would proceed). Only computed
     for a rejected submission; the write re-checks the same predicate."""
+    copy_hold_reason: str | None = None
+    """Miner-visible hold reason while held for operator copy review."""
+    copy_hold_matched_submission_id: UUID | None = None
+    """Operator-only top matched earlier unreleased submission for a copy hold."""
+    copy_hold_cleared_at: datetime | None = None
+    """When an operator cleared a copy hold on this submission."""
+    copy_hold_cleared_by: str | None = None
+    """Operator actor who cleared the copy hold."""
 
 
 class AdminGeneratorSubmissionListResponse(GeneratorModel):
@@ -1041,3 +1071,115 @@ class GeneratorPromotionCandidate(GeneratorModel):
 
 class AdminGeneratorPromotionCandidatesResponse(GeneratorModel):
     candidates: list[GeneratorPromotionCandidate]
+
+
+# --- generator unreleased-copy signals (operator-only) --------------------
+
+
+class GeneratorUnreleasedCopyItem(GeneratorModel):
+    kind: str
+    preview: str
+    candidate: str
+    matched: str
+
+
+class GeneratorUnreleasedCopyMatch(GeneratorModel):
+    submission_id: UUID
+    miner_hotkey: str
+    owner_key: str
+    name: str | None = None
+    status: str
+    submitted_at: datetime
+    released_at: datetime | None = None
+    release_state: Literal["unreleased", "released_after_upload"]
+    score: float
+    shared_count: int
+    shared_by_kind: dict[str, int]
+    items: list[GeneratorUnreleasedCopyItem]
+
+
+class GeneratorUnreleasedCopyEnforcement(GeneratorModel):
+    outcome: str
+    mode: str
+    at: datetime
+
+
+class GeneratorUnreleasedCopyEvaluation(GeneratorModel):
+    signal_version: str
+    items_version: str
+    threshold: float
+    flagged: bool
+    top_score: float
+    candidate_item_count: int
+    compared_submission_count: int
+    excluded: dict[str, int]
+    evidence_status: Literal["attached", "not_needed", "unavailable"]
+    matches: list[GeneratorUnreleasedCopyMatch]
+    enforcement: GeneratorUnreleasedCopyEnforcement | None = None
+
+
+class AdminGeneratorUnreleasedCopyIndex(GeneratorModel):
+    items_version: str
+    item_count: int
+    error: str | None = None
+    indexed_at: datetime
+
+
+class AdminGeneratorUnreleasedCopySignal(GeneratorModel):
+    submission_id: UUID
+    miner_hotkey: str
+    owner_key: str
+    name: str | None = None
+    status: str
+    copy_held: bool = False
+    copy_held_at: datetime | None = None
+    copy_hold_cleared_at: datetime | None = None
+    submitted_at: datetime
+    index: AdminGeneratorUnreleasedCopyIndex | None = None
+    mode: str | None = None
+    computed_at: datetime | None = None
+    recorded: GeneratorUnreleasedCopyEvaluation | None = None
+    live: GeneratorUnreleasedCopyEvaluation | None = None
+    live_unavailable_reason: str | None = None
+    effective_mode: GeneratorUnreleasedCopyMode = "off"
+    effective_threshold: float = 40.0
+
+
+class AdminGeneratorUnreleasedCopySummary(GeneratorModel):
+    submission_id: UUID
+    miner_hotkey: str
+    owner_key: str
+    name: str | None = None
+    status: str
+    copy_held: bool = False
+    submitted_at: datetime
+    mode: str
+    flagged: bool
+    top_score: float
+    top_matched_submission_id: UUID | None = None
+    top_matched_hotkey: str | None = None
+    top_matched_name: str | None = None
+    computed_at: datetime
+    enforcement_outcome: str | None = None
+    excluded: dict[str, int] | None = None
+    candidate_item_count: int | None = None
+    compared_submission_count: int | None = None
+
+
+class AdminGeneratorUnreleasedCopyCoverage(GeneratorModel):
+    submissions: int
+    indexed: int
+    unreadable: int
+    evaluated: int
+    flagged: int
+    held: int
+
+
+class AdminGeneratorUnreleasedCopySignalList(GeneratorModel):
+    items: list[AdminGeneratorUnreleasedCopySummary]
+    total: int
+    limit: int
+    offset: int
+    coverage: AdminGeneratorUnreleasedCopyCoverage
+    effective_mode: GeneratorUnreleasedCopyMode = "off"
+    effective_threshold: float = 40.0

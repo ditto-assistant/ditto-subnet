@@ -151,6 +151,123 @@ describe('generator competition MCP tools', () => {
     }
   })
 
+  it('lists generator unreleased-copy signals on read scope and gates signal detail on artifact scope', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const OTHER = '4a2d6a54-0f4c-4b3e-9a6e-2f2d0c1b9e22'
+    const routes: Record<string, unknown> = {
+      '/api/v1/admin/generator-competition/unreleased-copy/signals?flagged_only=true&min_score=0&limit=50&offset=0': {
+        items: [{
+          submission_id: SUBMISSION,
+          miner_hotkey: submission.miner_hotkey,
+          owner_key: 'coldkey:abc',
+          name: 'synth-clone',
+          status: 'active',
+          copy_held: true,
+          submitted_at: '2026-10-23T09:00:00Z',
+          mode: 'enforce',
+          flagged: true,
+          top_score: 68.5,
+          top_matched_submission_id: OTHER,
+          top_matched_hotkey: '5Source',
+          top_matched_name: 'synth-source',
+          computed_at: '2026-10-23T09:05:00Z',
+          enforcement_outcome: 'held',
+          excluded: { public_default: 0, released_base: 0, common: 0 },
+          candidate_item_count: 80,
+          compared_submission_count: 5,
+        }],
+        total: 1,
+        limit: 50,
+        offset: 0,
+        coverage: { submissions: 6, indexed: 6, unreadable: 0, evaluated: 1, flagged: 1, held: 1 },
+        effective_mode: 'enforce',
+        effective_threshold: 40,
+      },
+      [`/api/v1/admin/generator-competition/unreleased-copy/submissions/${SUBMISSION}?live=true`]: {
+        submission_id: SUBMISSION,
+        miner_hotkey: submission.miner_hotkey,
+        owner_key: 'coldkey:abc',
+        name: 'synth-clone',
+        status: 'active',
+        copy_held: true,
+        copy_held_at: '2026-10-23T09:05:00Z',
+        copy_hold_cleared_at: null,
+        submitted_at: '2026-10-23T09:00:00Z',
+        index: { items_version: 'guc1', item_count: 80, error: null, indexed_at: '2026-10-23T09:00:00Z' },
+        mode: 'enforce',
+        computed_at: '2026-10-23T09:05:00Z',
+        recorded: {
+          signal_version: 'guc1',
+          items_version: 'guc1',
+          threshold: 40,
+          flagged: true,
+          top_score: 68.5,
+          candidate_item_count: 80,
+          compared_submission_count: 5,
+          excluded: { public_default: 0, released_base: 0, common: 0 },
+          evidence_status: 'attached',
+          matches: [{
+            submission_id: OTHER,
+            miner_hotkey: '5Source',
+            owner_key: 'coldkey:src',
+            name: 'synth-source',
+            status: 'active',
+            submitted_at: '2026-10-22T09:00:00Z',
+            released_at: null,
+            release_state: 'unreleased',
+            score: 68.5,
+            shared_count: 50,
+            shared_by_kind: { file_hash: 1, line: 49 },
+            items: [{ kind: 'line', preview: 'x := y', candidate: 'pcg.go:10', matched: 'pcg.go:10' }],
+          }],
+          enforcement: { outcome: 'held', mode: 'enforce', at: '2026-10-23T09:05:00Z' },
+        },
+        live: null,
+        live_unavailable_reason: null,
+        effective_mode: 'enforce',
+        effective_threshold: 40,
+      },
+    }
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const path = url.replace('https://platform-api.heyditto.ai', '')
+      if (!(path in routes)) return new Response('not found', { status: 404 })
+      return Response.json(routes[path])
+    }))
+
+    const readOnly = await connect([BACKROOM_READ_SCOPE])
+    try {
+      const listed = json(await readOnly.client.callTool({
+        name: 'list_generator_unreleased_copy_signals',
+        arguments: {},
+      }))
+      expect(listed).toMatchObject({ total: 1, effective_mode: 'enforce', coverage: { held: 1 } })
+      const refused = await readOnly.client.callTool({
+        name: 'get_generator_unreleased_copy_signal',
+        arguments: { submissionId: SUBMISSION, live: true },
+      })
+      expect(refused.isError).toBe(true)
+    } finally {
+      await readOnly.client.close()
+      await readOnly.server.close()
+    }
+
+    const withArtifact = await connect([BACKROOM_READ_SCOPE, BACKROOM_ARTIFACT_SCOPE])
+    try {
+      const detail = json(await withArtifact.client.callTool({
+        name: 'get_generator_unreleased_copy_signal',
+        arguments: { submissionId: SUBMISSION, live: true },
+      }))
+      expect(detail).toMatchObject({
+        submission_id: SUBMISSION,
+        copy_held: true,
+        recorded: { flagged: true, top_score: 68.5 },
+      })
+    } finally {
+      await withArtifact.client.close()
+      await withArtifact.server.close()
+    }
+  })
+
   it('reads generator source only with the artifact scope, attributed to the operator', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
     const base = `/api/v1/admin/generator-competition/submissions/${SUBMISSION}`

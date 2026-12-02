@@ -175,6 +175,15 @@ export const generatorCompetitionSettingsSchema = z.object({
   prescreen_cases: z.number().int().min(8).max(80).default(16),
   prescreen_panel_size: z.number().int().min(1).max(16).default(3),
   prescreen_columns: z.number().int().min(1).max(8).default(4),
+  // Generator unreleased-copy hold (SN-520 / SN-479): off skips evaluation,
+  // shadow records signals only, enforce places an operator review hold (never
+  // an auto-reject) on flagged cross-owner copies of earlier unreleased
+  // generators. Ships off; a Platform or revision that predates it reads off.
+  unreleased_copy_mode: z.enum(GENERATOR_MODES).default('off'),
+  unreleased_copy_threshold: z.number().gt(0).max(100_000).default(40),
+  // Policy switch (SN-487 / SN-443): enforce at most one paid board entry /
+  // column per operator or shared codebase. Ships off; no behavior change when off.
+  one_paid_entry_per_operator: z.boolean().default(false),
 })
 
 // The shortest safe dueling season in subnet epochs (dueling-bench.md
@@ -314,6 +323,8 @@ const submissionSummarySchema = z.object({
   public_default: z.boolean().optional(),
   round_score: z.number().nullable().optional(),
   round_scored_index: z.number().int().nullable().optional(),
+  copy_held: z.boolean().optional(),
+  copy_held_at: z.string().nullable().optional(),
 })
 
 export const generatorSubmissionListSchema = z.object({
@@ -331,6 +342,123 @@ export const generatorSubmissionDetailSchema = z.object({
   // Older Platforms omit both; a missing field reads as "not computed".
   operator_ruling: z.boolean().optional(),
   reinstate_blockers: z.array(z.string()).optional(),
+  copy_hold_reason: z.string().nullable().optional(),
+  copy_hold_matched_submission_id: uuid.nullable().optional(),
+  copy_hold_cleared_at: z.string().nullable().optional(),
+  copy_hold_cleared_by: z.string().nullable().optional(),
+})
+
+const generatorUnreleasedCopyItemSchema = z.object({
+  kind: z.string(),
+  preview: z.string(),
+  candidate: z.string(),
+  matched: z.string(),
+})
+
+const generatorUnreleasedCopyMatchSchema = z.object({
+  submission_id: uuid,
+  miner_hotkey: z.string(),
+  owner_key: z.string(),
+  name: z.string().nullable().optional(),
+  status: z.string(),
+  submitted_at: z.string(),
+  released_at: z.string().nullable().optional(),
+  release_state: z.enum(['unreleased', 'released_after_upload']),
+  score: z.number(),
+  shared_count: z.number().int(),
+  shared_by_kind: z.record(z.string(), z.number().int()),
+  items: z.array(generatorUnreleasedCopyItemSchema),
+})
+
+const generatorUnreleasedCopyEvaluationSchema = z.object({
+  signal_version: z.string(),
+  items_version: z.string(),
+  threshold: z.number(),
+  flagged: z.boolean(),
+  top_score: z.number(),
+  candidate_item_count: z.number().int(),
+  compared_submission_count: z.number().int(),
+  excluded: z.record(z.string(), z.number().int()),
+  evidence_status: z.enum(['attached', 'not_needed', 'unavailable']),
+  matches: z.array(generatorUnreleasedCopyMatchSchema),
+  enforcement: z.object({
+    outcome: z.string(),
+    mode: z.string(),
+    at: z.string(),
+  }).nullable().optional(),
+})
+
+export const generatorUnreleasedCopySignalsInputSchema = z.object({
+  flaggedOnly: z.boolean().default(true),
+  minScore: z.number().min(0).default(0),
+  limit: z.number().int().min(1).max(200).default(50),
+  offset: z.number().int().min(0).default(0),
+})
+
+export const generatorUnreleasedCopySignalInputSchema = z.object({
+  submissionId: uuid,
+  live: z.boolean().default(false),
+})
+
+export const generatorUnreleasedCopySignalListSchema = z.object({
+  items: z.array(z.object({
+    submission_id: uuid,
+    miner_hotkey: z.string(),
+    owner_key: z.string(),
+    name: z.string().nullable().optional(),
+    status: z.string(),
+    copy_held: z.boolean(),
+    submitted_at: z.string(),
+    mode: z.string(),
+    flagged: z.boolean(),
+    top_score: z.number(),
+    top_matched_submission_id: uuid.nullable().optional(),
+    top_matched_hotkey: z.string().nullable().optional(),
+    top_matched_name: z.string().nullable().optional(),
+    computed_at: z.string(),
+    enforcement_outcome: z.string().nullable().optional(),
+    excluded: z.record(z.string(), z.number().int()).nullable().optional(),
+    candidate_item_count: z.number().int().nullable().optional(),
+    compared_submission_count: z.number().int().nullable().optional(),
+  })),
+  total: z.number().int(),
+  limit: z.number().int(),
+  offset: z.number().int(),
+  coverage: z.object({
+    submissions: z.number().int(),
+    indexed: z.number().int(),
+    unreadable: z.number().int(),
+    evaluated: z.number().int(),
+    flagged: z.number().int(),
+    held: z.number().int(),
+  }),
+  effective_mode: z.enum(GENERATOR_MODES),
+  effective_threshold: z.number(),
+})
+
+export const generatorUnreleasedCopySignalSchema = z.object({
+  submission_id: uuid,
+  miner_hotkey: z.string(),
+  owner_key: z.string(),
+  name: z.string().nullable().optional(),
+  status: z.string(),
+  copy_held: z.boolean(),
+  copy_held_at: z.string().nullable().optional(),
+  copy_hold_cleared_at: z.string().nullable().optional(),
+  submitted_at: z.string(),
+  index: z.object({
+    items_version: z.string(),
+    item_count: z.number().int(),
+    error: z.string().nullable().optional(),
+    indexed_at: z.string(),
+  }).nullable().optional(),
+  mode: z.string().nullable().optional(),
+  computed_at: z.string().nullable().optional(),
+  recorded: generatorUnreleasedCopyEvaluationSchema.nullable().optional(),
+  live: generatorUnreleasedCopyEvaluationSchema.nullable().optional(),
+  live_unavailable_reason: z.string().nullable().optional(),
+  effective_mode: z.enum(GENERATOR_MODES),
+  effective_threshold: z.number(),
 })
 
 const panelSlotSchema = z.object({

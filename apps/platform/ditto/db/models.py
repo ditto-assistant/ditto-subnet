@@ -10910,7 +10910,8 @@ class ArtifactFetchAudit(Base):
     the question this column answers is "which door did they come through"."""
 
     requester_kind: Mapped[str] = mapped_column(Text, nullable=False)
-    """``validator`` | ``screener`` | ``admin`` | ``public`` | ``miner``."""
+    """``validator`` | ``screener`` | ``admin`` | ``public`` | ``miner`` |
+    ``generator_scorer``."""
 
     requester_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     """Hotkey (validator/screener/miner) or admin actor. NULL only for ``public``."""
@@ -10948,7 +10949,9 @@ class ArtifactFetchAudit(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "requester_kind IN ('validator', 'screener', 'admin', 'public', 'miner')",
+            "requester_kind IN ("
+            "'validator', 'screener', 'admin', 'public', 'miner', 'generator_scorer'"
+            ")",
             name="artifact_fetch_audit_requester_kind_check",
         ),
         CheckConstraint(
@@ -10966,6 +10969,13 @@ class ArtifactFetchAudit(Base):
             "agent_id",
             "fetched_at",
         ),
+        # "Everything served for this exact artifact digest" — covers both
+        # agent tarballs and generator source archives by SHA-256.
+        Index(
+            "artifact_fetch_audit_sha_idx",
+            "artifact_sha256",
+            "fetched_at",
+        ),
         # "Everything this requester ever fetched" — the pivot from a suspected
         # agent to the full reach of whoever fetched it.
         Index(
@@ -10979,6 +10989,12 @@ class ArtifactFetchAudit(Base):
             "artifact_fetch_audit_fetched_idx",
             "fetched_at",
             "seq",
+        ),
+        # Fleet-wide validator source-fetch summaries over a bounded window.
+        Index(
+            "artifact_fetch_audit_validator_fetched_idx",
+            "fetched_at",
+            postgresql_where=text("requester_kind = 'validator'"),
         ),
     )
 
@@ -14517,6 +14533,22 @@ class GeneratorSubmission(Base):
     """Optional miner-chosen display name (1-64 characters), shown with the
     miner's profile on the public generator pages. ``None`` renders a short
     submission id."""
+    copy_held_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """When the generator unreleased-copy check placed an operator review hold.
+    While non-null on an active submission, it is never leased, seated, or paid
+    until an operator clears or rejects it."""
+    copy_hold_reason: Mapped[str | None] = mapped_column(Text)
+    """Miner-visible hold reason citing only the candidate's own locations."""
+    copy_hold_matched_submission_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True)
+    )
+    """Top matched earlier unreleased generator submission (operator-only)."""
+    copy_hold_cleared_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    """When an operator cleared a copy hold on this submission."""
+    copy_hold_cleared_by: Mapped[str | None] = mapped_column(Text)
+    """Operator actor who cleared the copy hold."""
 
     __table_args__ = (
         UniqueConstraint("source_sha256", name="generator_submissions_sha256_key"),
@@ -14552,6 +14584,11 @@ class GeneratorSubmission(Base):
             "generator_submissions_runnable_idx",
             "next_run_at",
             postgresql_where=text("status = 'active'"),
+        ),
+        Index(
+            "generator_submissions_copy_held_idx",
+            "copy_held_at",
+            postgresql_where=text("status = 'active' AND copy_held_at IS NOT NULL"),
         ),
         Index("generator_submissions_tree_idx", "tree_sha256"),
         Index(
@@ -15739,6 +15776,83 @@ class UnreleasedCopySignal(Base):
     )
 
 
+class GeneratorDistinctiveItems(Base):
+    """Feature-key index of one generator submission for unreleased-copy checks.
+
+    Mirrors :class:`AgentDistinctiveItems` for ``generator_submissions``:
+    ``item_keys`` holds the sorted 64-bit keys left after removing the packaged
+    generator starter-kit / datagen public corpus.
+    """
+
+    __tablename__ = "generator_distinctive_items"
+
+    submission_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    items_version: Mapped[str] = mapped_column(Text, nullable=False)
+    item_keys: Mapped[list[int]] = mapped_column(ARRAY(BigInteger), nullable=False)
+    item_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    indexed_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["submission_id"],
+            ["generator_submissions.submission_id"],
+            ondelete="CASCADE",
+        ),
+        Index(
+            "generator_distinctive_items_keys_gin_idx",
+            "item_keys",
+            postgresql_using="gin",
+        ),
+    )
+
+
+class GeneratorUnreleasedCopySignal(Base):
+    """One evaluation of the generator unreleased-copy signal (SN-520 / SN-479).
+
+    Recorded in ``shadow`` or ``enforce`` mode. In ``enforce`` mode a flag
+    places an operator review hold on the submission — never an auto-reject.
+    """
+
+    __tablename__ = "generator_unreleased_copy_signals"
+
+    submission_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    signal_version: Mapped[str] = mapped_column(Text, primary_key=True)
+    mode: Mapped[str] = mapped_column(Text, nullable=False)
+    threshold: Mapped[float] = mapped_column(Float, nullable=False)
+    flagged: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    top_score: Mapped[float] = mapped_column(Float, nullable=False)
+    top_matched_submission_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True), nullable=True
+    )
+    compared_submission_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    candidate_item_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    evidence: Mapped[dict] = mapped_column(_JSON_VARIANT, nullable=False)
+    computed_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["submission_id"],
+            ["generator_submissions.submission_id"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "mode IN ('shadow', 'enforce')",
+            name="generator_unreleased_copy_signals_mode_check",
+        ),
+        Index(
+            "generator_unreleased_copy_signals_flagged_idx",
+            "signal_version",
+            "flagged",
+            "top_score",
+        ),
+    )
+
+
 class CompetitionImprovementDaily(Base):
     """One UTC day of one bench version's competition frontier (measurement only).
 
@@ -16749,4 +16863,106 @@ class HarnessMemoryObservation(Base):
             name="nonnegative",
         ),
         Index("harness_memory_observations_agent_idx", "agent_id", "recorded_at"),
+    )
+
+
+class FirstSeenLogEntry(Base):
+    """Append-only, hash-chained, Ed25519-signed upload commitment (SN-521).
+
+    Carries hashes and an opaque keyed owner commitment only — never source
+    bytes, raw hotkeys, or raw coldkeys. Database triggers reject UPDATE,
+    DELETE, and TRUNCATE.
+    """
+
+    __tablename__ = "first_seen_log_entries"
+
+    seq: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    artifact_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    lane: Mapped[str] = mapped_column(Text, nullable=False)
+    source_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    tree_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    owner_commitment: Mapped[str] = mapped_column(Text, nullable=False)
+    uploaded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    prev_entry_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    entry_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    leaf_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    signer_key_id: Mapped[str] = mapped_column(Text, nullable=False)
+    entry_signature: Mapped[str] = mapped_column(Text, nullable=False)
+    backfilled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("seq >= 1", name="seq"),
+        CheckConstraint("schema_version >= 1", name="schema_version"),
+        CheckConstraint("lane IN ('agent', 'generator')", name="lane"),
+        CheckConstraint("source_sha256 ~ '^[0-9a-f]{64}$'", name="source_sha256"),
+        CheckConstraint(
+            "tree_sha256 IS NULL OR tree_sha256 ~ '^[0-9a-f]{64}$'",
+            name="tree_sha256",
+        ),
+        CheckConstraint("owner_commitment ~ '^[0-9a-f]{64}$'", name="owner_commitment"),
+        CheckConstraint("prev_entry_hash ~ '^[0-9a-f]{64}$'", name="prev_entry_hash"),
+        CheckConstraint("entry_hash ~ '^[0-9a-f]{64}$'", name="entry_hash"),
+        CheckConstraint("leaf_hash ~ '^[0-9a-f]{64}$'", name="leaf_hash"),
+        CheckConstraint("signer_key_id ~ '^[0-9a-f]{64}$'", name="signer_key_id"),
+        CheckConstraint("entry_signature ~ '^[0-9a-f]{128}$'", name="entry_signature"),
+        UniqueConstraint(
+            "lane", "artifact_id", name="uq_first_seen_log_entries_lane_artifact"
+        ),
+        UniqueConstraint("entry_hash", name="uq_first_seen_log_entries_entry_hash"),
+        UniqueConstraint("leaf_hash", name="uq_first_seen_log_entries_leaf_hash"),
+        Index("ix_first_seen_log_entries_source_sha256", "source_sha256", "seq"),
+        Index("ix_first_seen_log_entries_tree_sha256", "tree_sha256", "seq"),
+        Index("ix_first_seen_log_entries_artifact_id", "artifact_id"),
+    )
+
+
+class FirstSeenCheckpoint(Base):
+    """Append-only, hash-chained, Ed25519-signed periodic Merkle root (SN-521)."""
+
+    __tablename__ = "first_seen_checkpoints"
+
+    checkpoint_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=False
+    )
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    tree_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    first_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1)
+    last_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    head_entry_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    merkle_root: Mapped[str] = mapped_column(Text, nullable=False)
+    prev_checkpoint_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    checkpoint_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    published_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    signer_key_id: Mapped[str] = mapped_column(Text, nullable=False)
+    signature: Mapped[str] = mapped_column(Text, nullable=False)
+    chain_anchor_tx: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("checkpoint_id >= 1", name="id"),
+        CheckConstraint("schema_version >= 1", name="schema_version"),
+        CheckConstraint("tree_size >= 1", name="tree_size"),
+        CheckConstraint("first_seq = 1 AND last_seq = tree_size", name="seq_range"),
+        CheckConstraint("head_entry_hash ~ '^[0-9a-f]{64}$'", name="head_entry_hash"),
+        CheckConstraint("merkle_root ~ '^[0-9a-f]{64}$'", name="merkle_root"),
+        CheckConstraint(
+            "prev_checkpoint_hash ~ '^[0-9a-f]{64}$'", name="prev_checkpoint_hash"
+        ),
+        CheckConstraint("checkpoint_hash ~ '^[0-9a-f]{64}$'", name="checkpoint_hash"),
+        CheckConstraint("signer_key_id ~ '^[0-9a-f]{64}$'", name="signer_key_id"),
+        CheckConstraint("signature ~ '^[0-9a-f]{128}$'", name="signature"),
+        UniqueConstraint("tree_size", name="uq_first_seen_checkpoints_tree_size"),
+        UniqueConstraint(
+            "checkpoint_hash", name="uq_first_seen_checkpoints_checkpoint_hash"
+        ),
+        Index("ix_first_seen_checkpoints_published_at", "published_at"),
     )

@@ -22,7 +22,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import numpy as np
-from sqlalchemy import and_, func, select, text
+from sqlalchemy import and_, exists, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,6 +44,7 @@ from ditto.db.models import (
     AgentKingship,
     AgentStatus,
     AthReview,
+    FirstSeenLogEntry,
     Score,
     UnreleasedCopySettingsRevision,
     UnreleasedCopySignal,
@@ -52,6 +53,7 @@ from ditto.db.queries.artifact_release import list_public_source_releases
 from ditto.db.queries.artifact_release_settings import artifact_release_policy_as_of
 from ditto.db.queries.attestation import list_linked_hotkeys
 from ditto.db.queries.benchmark_rollout import preserve_desired_authority
+from ditto.db.queries.first_seen_log import load_first_seen_seq_map
 from ditto.db.queries.payments import get_miner_coldkeys_for_agents
 from ditto.db.queries.scores import SCORING_QUORUM
 
@@ -195,8 +197,52 @@ class SignalContext:
 OverlapSource = Callable[[list[int], list[UUID]], Awaitable[dict[UUID, array]]]
 
 
-async def eligible_sources(session: AsyncSession, agent: Agent) -> list[UUID]:
-    """Indexed agents uploaded at or before ``agent`` (candidate excluded)."""
+_UNSET_SEQ = object()
+
+
+def _eligible_earlier_clause(agent: Agent, candidate_seq: int | None) -> Any:
+    """SQL predicate for sources eligible as earlier than ``agent``.
+
+    Mirrors :func:`ditto.api_server.unreleased_copy._before`: when the
+    candidate has a live ``first_seen_seq``, every unlogged (or backfilled)
+    agent and every live-logged agent with ``seq < candidate_seq`` precedes it
+    — equivalently, any agent without a live log entry at ``seq >= candidate_seq``.
+    """
+    if candidate_seq is None:
+        return Agent.created_at <= agent.created_at
+    logged_at_or_after = select(1).where(
+        FirstSeenLogEntry.lane == "agent",
+        FirstSeenLogEntry.backfilled.is_(False),
+        FirstSeenLogEntry.artifact_id == AgentDistinctiveItems.agent_id,
+        FirstSeenLogEntry.seq >= candidate_seq,
+    )
+    return ~exists(logged_at_or_after)
+
+
+async def eligible_sources(
+    session: AsyncSession,
+    agent: Agent,
+    *,
+    use_first_seen_authority: bool = False,
+    candidate_seq: int | None | object = _UNSET_SEQ,
+) -> list[UUID]:
+    """Indexed agents uploaded at or before ``agent`` (candidate excluded).
+
+    When ``use_first_seen_authority=True`` and ``agent`` has a non-backfilled
+    signed first-seen commitment entry, also includes any indexed agent
+    committed at a lower log sequence number via a SQL subquery (never an
+    unbounded Python ``IN`` bind list).
+    """
+    resolved_seq: int | None = None
+    if use_first_seen_authority:
+        if candidate_seq is _UNSET_SEQ:
+            candidate_seqs = await load_first_seen_seq_map(
+                session, lane="agent", artifact_ids=(agent.agent_id,)
+            )
+            resolved_seq = candidate_seqs.get(agent.agent_id)
+        else:
+            resolved_seq = candidate_seq  # type: ignore[assignment]
+    earlier_clause = _eligible_earlier_clause(agent, resolved_seq)
     return list(
         (
             await session.scalars(
@@ -206,7 +252,7 @@ async def eligible_sources(session: AsyncSession, agent: Agent) -> list[UUID]:
                     AgentDistinctiveItems.agent_id != agent.agent_id,
                     AgentDistinctiveItems.items_version == ITEMS_VERSION,
                     AgentDistinctiveItems.error.is_(None),
-                    Agent.created_at <= agent.created_at,
+                    earlier_clause,
                 )
             )
         ).all()
@@ -214,7 +260,11 @@ async def eligible_sources(session: AsyncSession, agent: Agent) -> list[UUID]:
 
 
 async def load_context(
-    session: AsyncSession, agent: Agent, *, overlap: OverlapSource | None = None
+    session: AsyncSession,
+    agent: Agent,
+    *,
+    overlap: OverlapSource | None = None,
+    use_first_seen_authority: bool = False,
 ) -> SignalContext | None:
     """Everything :func:`ditto.api_server.unreleased_copy.evaluate` needs.
 
@@ -229,6 +279,13 @@ async def load_context(
         return None
     keys = list(row.item_keys)
     uploaded_at = _utc(agent.created_at)
+    candidate_seq: int | None = None
+    if use_first_seen_authority:
+        candidate_seq = (
+            await load_first_seen_seq_map(
+                session, lane="agent", artifact_ids=(agent.agent_id,)
+            )
+        ).get(agent.agent_id)
     # Streamed and kept as compact ``array('q')`` (8 bytes a key): a candidate
     # from a heavily shared ecosystem overlaps every earlier member, and Python
     # int sets of that would be gigabytes in the API process. The worker
@@ -237,21 +294,33 @@ async def load_context(
     if keys and overlap is not None:
         # The sentinel's worker holds the whole index in memory, so the overlap
         # is a vectorized pass there instead of a full-index scan in Postgres.
-        shared = await overlap(keys, await eligible_sources(session, agent))
+        shared = await overlap(
+            keys,
+            await eligible_sources(
+                session,
+                agent,
+                use_first_seen_authority=use_first_seen_authority,
+                candidate_seq=candidate_seq,
+            ),
+        )
     elif keys:
         # No worker (tests, one-off reads): the same vectorized membership pass
         # in process, over the eligible rows streamed from Postgres.
         candidate_keys = np.unique(np.asarray(keys, dtype=np.int64))
-        stream = await session.stream(
+        earlier_clause = _eligible_earlier_clause(
+            agent, candidate_seq if use_first_seen_authority else None
+        )
+        stream_stmt = (
             select(AgentDistinctiveItems.agent_id, AgentDistinctiveItems.item_keys)
             .join(Agent, Agent.agent_id == AgentDistinctiveItems.agent_id)
             .where(
                 AgentDistinctiveItems.agent_id != agent.agent_id,
                 AgentDistinctiveItems.items_version == ITEMS_VERSION,
                 AgentDistinctiveItems.error.is_(None),
-                Agent.created_at <= agent.created_at,
+                earlier_clause,
             )
         )
+        stream = await session.stream(stream_stmt)
         async for aid, item_keys in stream:
             hit = np.intersect1d(np.asarray(item_keys, dtype=np.int64), candidate_keys)
             if len(hit):
@@ -284,6 +353,15 @@ async def load_context(
     released = await list_public_source_releases(
         session, agent_ids=list(shared), quorum=SCORING_QUORUM, policy=policy
     )
+    first_seen_seqs: dict[UUID, int] = {}
+    if use_first_seen_authority:
+        other_ids = [aid for aid in by_id if aid != agent.agent_id]
+        if other_ids:
+            first_seen_seqs = await load_first_seen_seq_map(
+                session, lane="agent", artifact_ids=other_ids
+            )
+        if candidate_seq is not None:
+            first_seen_seqs[agent.agent_id] = candidate_seq
 
     def indexed(a: Agent, item_keys: frozenset[int] = frozenset()) -> IndexedAgent:
         return IndexedAgent(
@@ -296,6 +374,7 @@ async def load_context(
             version=a.version,
             hotkey=a.miner_hotkey,
             status=a.status.value,
+            first_seen_seq=first_seen_seqs.get(a.agent_id),
         )
 
     return SignalContext(

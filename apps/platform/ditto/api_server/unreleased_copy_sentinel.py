@@ -146,6 +146,7 @@ class UnreleasedCopySentinel:
         evaluate_batch: int = DEFAULT_EVALUATE_BATCH,
         threshold: float = DEFAULT_THRESHOLD,
         isolate_extraction: bool = True,
+        first_seen_authority_enabled: bool = False,
     ) -> None:
         if interval_seconds <= 0:
             raise ValueError("unreleased-copy sentinel interval must be positive")
@@ -155,6 +156,7 @@ class UnreleasedCopySentinel:
         self._index_batch = index_batch
         self._evaluate_batch = evaluate_batch
         self.threshold = threshold
+        self._first_seen_authority_enabled = first_seen_authority_enabled
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._read_failures: dict[UUID, int] = {}
@@ -376,7 +378,12 @@ class UnreleasedCopySentinel:
                 logger.warning("unreleased-copy warm-up: %s", type(error).__name__)
         for agent in candidates:
             async with self._session_maker() as session:
-                context = await load_context(session, agent, overlap=self.overlap)
+                context = await load_context(
+                    session,
+                    agent,
+                    overlap=self.overlap,
+                    use_first_seen_authority=self._first_seen_authority_enabled,
+                )
             if context is None:
                 continue
             signal, evidence_status = await self.score(

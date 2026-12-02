@@ -289,6 +289,8 @@ async def season_candidates(
             continue
         if sub.status != "active":
             why = f"submission is {sub.status}"
+        elif sub.copy_held_at is not None:
+            why = "submission is held for copy review"
         elif sub.qualified_at is None:
             why = "submission is not qualified"
         if why is None:

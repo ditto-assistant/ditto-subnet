@@ -6,7 +6,11 @@ import {
   githubRevocationReadInputSchema, githubRevocationWriteInputSchema,
 } from '../lib/contributor.schemas'
 import { fetchAgentSourceReleaseEvidence } from './source-release-evidence.service'
-import { fetchArtifactFetchAudit } from './artifact-fetch-audit.service'
+import {
+  fetchArtifactFetchAudit,
+  fetchValidatorArtifactFetchSummary,
+} from './artifact-fetch-audit.service'
+import { fetchFirstSeenProof } from './first-seen-proof.service'
 import { fetchUploadPaymentProof } from './upload-payment-proof.service'
 import { uploadPaymentProofInputSchema } from '../lib/upload-payment-proof.schemas'
 import { fetchInfraVoids, fetchProviderOutages, voidInfraScores } from './infra-voids.service'
@@ -80,6 +84,8 @@ import {
   fetchGeneratorSourceExcerpt,
   fetchGeneratorSourceFiles,
   fetchGeneratorSubmission,
+  fetchGeneratorUnreleasedCopySignal,
+  fetchGeneratorUnreleasedCopySignals,
   listGeneratorSubmissions,
   rejectGenerator,
   reinstateGenerator,
@@ -135,6 +141,7 @@ import {
   generatorRunIdInputSchema,
   generatorSourceSearchInputSchema,
   generatorSubmissionIdInputSchema,
+  generatorUnreleasedCopySignalsInputSchema,
   listGeneratorSubmissionsInputSchema,
   rejectGeneratorInputSchema,
   reinstateGeneratorInputSchema,
@@ -901,6 +908,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   set_generator_competition_settings: 'Write complete generator policy with CAS and APPLY GENERATOR COMPETITION {MODE}.',
   list_generator_submissions: 'Page generator submissions with latest run; filter hotkey/status.',
   get_generator_submission: 'Read one generator submission, lease, runs and reinstate blockers (source via list_generator_source_files).',
+  list_generator_unreleased_copy_signals: 'Page generator unreleased-copy signals and hold coverage.',
+  get_generator_unreleased_copy_signal: 'Generator unreleased-copy evidence, path:line both sides. Artifact scope.',
   get_generator_run: 'Read one qualification run: evaluation and outcome; seeds once finished.',
   list_generator_source_files: 'Generator archive manifest; has_more/truncated means incomplete. Artifact scope.',
   search_generator_source: 'Search generator source: regex/literal, pathGlob, context, has_more paging. Artifact scope.',
@@ -1020,7 +1029,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_validator_slot_settings:
     'Read slot/disk policy, per-validator overrides, round reservation, per-validator fleet sizing and history (default 0). A validator advertising above cap is not an underutilized host.',
   get_validator_fleet:
-    'Read validator heartbeats, stack identity, scorer round/dueling-slice versions, and version histograms.',
+    'Read validator heartbeats, stack identity, scorer source-free/round/dueling-slice status, and version histograms.',
   get_scoring_lease_settings:
     'Read the scoring ticket TTL for new leases, bounds, and history.',
   set_scoring_lease_settings:
@@ -1067,6 +1076,10 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
     'Exact-SHA public handoffs versus candidate upload; derived eligibility is not publication proof. Missing audit is unknown, not private. See tool help.',
   get_artifact_fetch_audit:
     'Who got source/image URLs before a time; agentId or sha. IPs hashed. See help.',
+  get_validator_artifact_fetch_summary:
+    'Fleet-wide validator served_source/screened-image fetch counts over a bounded window (default 30d, max 90d). See help.',
+  get_first_seen_proof:
+    'Signed first-seen leaf, RFC-6962 Merkle path and signed checkpoint for an artifactId, sourceSha256 or treeSha256; hashes only, verifiable offline.',
   set_burn_settings:
     'Set burn/payout curve; an allocation owns burn once set. MOVES TAO. See tool help.',
   get_burn_settings:
@@ -1915,6 +1928,23 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     description: 'One generator submission: its summary, owner key, consecutive lease attempts, the in-flight run and its lease expiry, and every run newest first (abandoned runs are expired leases whose seeds were retired). For a rejected submission, operator_ruling says whether reject_generator_submission rejected it and reinstate_blockers lists every guard reinstate_generator_submission would refuse on (empty: it would proceed). Use get_generator_run for a run\'s evaluation and verdicts. Source is never returned here; read it with list_generator_source_files, search_generator_source and read_generator_source_file (artifact scope). Requires backroom:read.',
     inputSchema: generatorSubmissionIdInputSchema.extend({ submissionId: sourceAgentId() }), annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchGeneratorSubmission(input)))
+
+  registerTool('list_generator_unreleased_copy_signals', {
+    title: 'List generator unreleased copy signals',
+    description: 'Page recorded generator unreleased-copy signals, highest score first: submission identity, owner_key, status, copy_held, flagged, top_score, top matched submission, mode, enforcement outcome and computed_at, plus coverage (submissions, indexed, unreadable, evaluated, flagged, held) and effective_mode/effective_threshold. flaggedOnly=true (default) is the operator review queue; set it false with minScore to inspect near misses. Names no source text; read get_generator_unreleased_copy_signal for path:line evidence. Requires backroom:read.',
+    inputSchema: generatorUnreleasedCopySignalsInputSchema.shape,
+    annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchGeneratorUnreleasedCopySignals(input)))
+
+  registerTool('get_generator_unreleased_copy_signal', {
+    title: 'Get generator unreleased copy signal',
+    description: 'Read one generator submission\'s unreleased-copy evaluation: per-file content hashes, alpha-renamed file shapes, normalized non-trivial lines and 3-line structural windows compared against earlier other-owner unreleased generator submissions (excluding vendor/, the public starter kit, public_default, publicly released generators, own earlier history and common idioms). Returns recorded evaluation with up to five matches and path:line evidence on both sides, plus index info, hold state and effective mode/threshold. live=true recomputes read-only without writing a signal or placing a hold. A flag in enforce mode produces an operator review hold and never auto-rejects. Requires the dedicated backroom:artifact:read scope.',
+    inputSchema: {
+      submissionId: sourceAgentId(),
+      live: z.boolean().default(false),
+    },
+    annotations: toolAnnotations('read'),
+  }, async (input) => artifact(() => fetchGeneratorUnreleasedCopySignal(input)))
 
   registerTool('get_generator_run', {
     title: 'Get generator run',
@@ -2851,6 +2881,31 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchArtifactFetchAudit(input)))
 
+  registerTool('get_validator_artifact_fetch_summary', {
+    title: 'Get fleet-wide validator artifact fetch summary',
+    description: 'Summarize validator artifact fetches (requester_kind=validator) across the fleet for a bounded time window (windowDays defaults to 30, max 90; before defaults to now). Returns totals and counts grouped by endpoint, served_source (true/false), and served_screened_image (true/false/null), plus per-validator counts identified only by a short hotkey prefix and 12-char keyed hash (never full hotkeys). Carries absence_proves_no_fetch=false because the underlying audit is fail-open: missing rows never prove an artifact was not served. Requires backroom:read and changes nothing.',
+    inputSchema: {
+      windowDays: z.number().int().min(1).max(90).optional(),
+      before: z.string().optional(),
+    },
+    annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchValidatorArtifactFetchSummary(input)))
+
+  registerTool('get_first_seen_proof', {
+    title: 'Get signed first-seen commitment and Merkle inclusion proof',
+    description:
+      'Read the signed append-only first-seen commitment and RFC-6962 Merkle inclusion proof for one artifactId, sourceSha256, or treeSha256 (supply exactly one; optional lane agent|generator and optional checkpointId to pin two proofs to one common signed root for offline ordering verification). Returns leaf hashes, opaque keyed owner_commitment, Merkle audit_path, signed checkpoint root, Ed25519 signature, signer_public_keys, and flags state (enabled, authority_enabled, chain_anchor_enabled). Never returns source bytes, raw hotkeys, or raw coldkeys. Anyone can verify inclusion and strict upload ordering offline against the published public checkpoints without trusting Backroom. Requires backroom:read and changes nothing.',
+    inputSchema: {
+      artifactId: sourceAgentId().optional(),
+      sourceSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      treeSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      lane: z.enum(['agent', 'generator']).optional(),
+      checkpointId: z.number().int().min(1).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    },
+    annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchFirstSeenProof(input)))
+
   registerTool(
     'set_source_release_policy',
     {
@@ -3627,7 +3682,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Get validator fleet',
       description:
-        'Read the platform public validator heartbeat view with the identity the slot-cap console drops. Each row keeps software_version, protocol_version, stack component revisions (ditto_subnet, dittobench_api, model_relay, sandbox), scorer probe identity, updater current/candidate versions and updater self-refresh evidence, bench_serviceability, host metrics, host_specs (CPUs, RAM MiB, root disk GiB, architecture; heartbeat v32+, null on older validators), live work counts, and claimed_slots (signed occupancy before ticket confirmation). active_benchmarks includes up to eight ticket-bound aggregate progress entries: agent_id, slot_id, bench_version, started_at, stage, completed_checks, total_checks, percent, stalled, and purpose. Missing progress is unknown, not zero; pair with reported_at and online before judging freshness. Calibration manifests, private run tokens, and per-case data are stripped. The rollout histogram is computed on the whole fleet before any hotkey filter or page, so online_serving_count and version buckets answer "is this SHA on enough validators" without paging. A missing updater_status is heartbeat protocol older than v23, not a failed update; self_refresh_installed is explicit from v26 onward. software_obsolete validators are issued no scoring work. Requires backroom:read; a failed fleet read is an error, never an empty fleet.',
+        'Read the platform public validator heartbeat view with the identity the slot-cap console drops. Each row keeps software_version, protocol_version, stack component revisions (ditto_subnet, dittobench_api, model_relay, sandbox), scorer probe identity, source_free_screened_images and scorer_benchmarks_status (fresh_verified is required for source-free), updater current/candidate versions and updater self-refresh evidence, bench_serviceability, host metrics, host_specs (CPUs, RAM MiB, root disk GiB, architecture; heartbeat v32+, null on older validators), live work counts, and claimed_slots (signed occupancy before ticket confirmation). active_benchmarks includes up to eight ticket-bound aggregate progress entries: agent_id, slot_id, bench_version, started_at, stage, completed_checks, total_checks, percent, stalled, and purpose. Missing progress is unknown, not zero; pair with reported_at and online before judging freshness. Calibration manifests, private run tokens, and per-case data are stripped. The rollout histogram and source-free counts (require_source_free_screened_images, source_free_serving_count, online_source_free_serving_count, source_free_summary, rollout.source_free_screened_images) are computed on the whole fleet before any hotkey filter or page, so online_serving_count, source-free adoption, and version buckets answer rollout readiness without paging. A missing updater_status is heartbeat protocol older than v23, not a failed update; self_refresh_installed is explicit from v26 onward. software_obsolete validators are issued no scoring work. Requires backroom:read; a failed fleet read is an error, never an empty fleet.',
       inputSchema: {
         validatorHotkey: z.string().min(1).max(64).optional(),
         ...MCP_PAGINATION_INPUT,

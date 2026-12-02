@@ -6041,6 +6041,30 @@ class PublicValidatorHeartbeat(BaseModel):
             ),
         ),
     ]
+    source_free_screened_images: Annotated[
+        bool,
+        Field(
+            default=False,
+            description=(
+                "Whether this validator's signed heartbeat advertises "
+                "`scorer_benchmarks.source_free_screened_images=true` with "
+                "status `fresh_verified`, so Platform can withhold source "
+                "tarball URLs and serve only the screened image."
+            ),
+        ),
+    ] = False
+    scorer_benchmarks_status: Annotated[
+        str | None,
+        Field(
+            default=None,
+            description=(
+                "The `capabilities.scorer_benchmarks.status` reported on the "
+                "latest signed heartbeat (e.g. `fresh_verified`), or null when "
+                "absent. `source_free_screened_images` depends on this being "
+                "`fresh_verified`."
+            ),
+        ),
+    ] = None
     system_metrics: PublicSystemMetrics | None = None
     host_specs: Annotated[
         PublicHostSpecs | None,
@@ -6094,6 +6118,37 @@ class PublicValidatorHeartbeatsResponse(BaseModel):
     slot_policy: PublicValidatorSlotPolicy
     reported_count: Annotated[int, Field(ge=0)]
     online_count: Annotated[int, Field(ge=0)]
+    serving_count: Annotated[
+        int,
+        Field(
+            default=0,
+            ge=0,
+            description="Validators with `bench_serviceability == 'serving'`.",
+        ),
+    ] = 0
+    source_free_serving_count: Annotated[
+        int,
+        Field(
+            default=0,
+            ge=0,
+            description=(
+                "Serving validators advertising `fresh_verified` "
+                "`source_free_screened_images=true`."
+            ),
+        ),
+    ] = 0
+    require_source_free_screened_images: Annotated[
+        bool,
+        Field(
+            default=False,
+            description=(
+                "Whether Platform currently refuses scoring tickets to "
+                "validators that do not advertise `fresh_verified` "
+                "`source_free_screened_images=true` and withholds source "
+                "tarballs on validator artifact routes."
+            ),
+        ),
+    ] = False
     sandbox_memory_limit_mib: Annotated[
         int | None,
         Field(

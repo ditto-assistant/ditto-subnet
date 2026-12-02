@@ -610,3 +610,53 @@ def test_public_corpus_resolves_kit_constants_across_files(tmp_path) -> None:
     resolved = "record blocked before execution by the kit until the owner signs it off"
     assert any(resolved in item.text for item in shipped.items.values())
     assert set(shipped.items) <= public
+
+
+def test_before_is_transitive_across_mixed_logged_and_unlogged_agents() -> None:
+    """Mixed first-seen log coverage must still define a strict total order."""
+    from ditto.api_server.unreleased_copy import IndexedAgent, _before, evaluate
+
+    def _agent(
+        name: str,
+        *,
+        owner: str,
+        offset_seconds: int,
+        seq: int | None,
+        keys: frozenset[int],
+    ) -> IndexedAgent:
+        return IndexedAgent(
+            agent_id=uuid4(),
+            owner=owner,
+            hotkey=owner,
+            name=name,
+            version=1,
+            status="scored",
+            uploaded_at=_T0 + timedelta(seconds=offset_seconds),
+            released_at=None,
+            keys=keys,
+            first_seen_seq=seq,
+        )
+
+    shared = frozenset(i << 3 for i in range(1, 51))
+    # Cycle-inducing timestamps: L1(seq=1, t=12), L2(seq=2, t=10), U(unlogged, t=11).
+    # Unlogged U strictly precedes logged agents, and logged agents order by seq:
+    # U < L1 < L2 (transitive, irreflexive, antisymmetric).
+    unlogged = _agent("u", owner="owner-a", offset_seconds=11, seq=None, keys=shared)
+    logged_1 = _agent("l1", owner="owner-b", offset_seconds=12, seq=1, keys=shared)
+    logged_2 = _agent("l2", owner="owner-a", offset_seconds=10, seq=2, keys=shared)
+
+    ordered = [unlogged, logged_1, logged_2]
+    for i, left in enumerate(ordered):
+        assert not _before(left, left)
+        for j, right in enumerate(ordered):
+            if i < j:
+                assert _before(left, right)
+                assert not _before(right, left)
+            elif i > j:
+                assert not _before(left, right)
+
+    # Because unlogged (owner-a) precedes logged_1 (owner-b), owner-a's prior
+    # unlogged history suppresses logged_1 when evaluating logged_2 (owner-a).
+    signal = evaluate(logged_2, [unlogged, logged_1], threshold=40.0)
+    assert not signal.flagged
+    assert signal.matches == ()
