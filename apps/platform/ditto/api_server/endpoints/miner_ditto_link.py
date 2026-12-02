@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import logging
@@ -21,7 +22,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import bittensor
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -124,7 +125,22 @@ def _client(request: Request) -> DittoLinkClient:
     return client
 
 
-def _verify_coldkey_signature(
+def _verify_coldkey_signature_sync(
+    *,
+    coldkey: str,
+    payload: bytes,
+    signature: str,
+) -> bool:
+    raw_sig = signature[2:] if signature.startswith(("0x", "0X")) else signature
+    try:
+        sig_bytes = bytes.fromhex(raw_sig)
+        keypair = bittensor.Keypair(ss58_address=coldkey)
+        return bool(keypair.verify(payload, sig_bytes))
+    except Exception:
+        return False
+
+
+async def _verify_coldkey_signature(
     *,
     coldkey: str,
     payload: bytes,
@@ -139,13 +155,12 @@ def _verify_coldkey_signature(
         )
     if now - issued > MAX_SIGNATURE_AGE:
         raise HTTPException(status_code=400, detail="coldkey signature has expired")
-    raw_sig = signature[2:] if signature.startswith(("0x", "0X")) else signature
-    try:
-        sig_bytes = bytes.fromhex(raw_sig)
-        keypair = bittensor.Keypair(ss58_address=coldkey)
-        valid = bool(keypair.verify(payload, sig_bytes))
-    except Exception:
-        valid = False
+    valid = await asyncio.to_thread(
+        _verify_coldkey_signature_sync,
+        coldkey=coldkey,
+        payload=payload,
+        signature=signature,
+    )
     if not valid:
         raise HTTPException(
             status_code=403, detail="coldkey signature verification failed"
@@ -427,7 +442,7 @@ async def coldkey_link_status(
 ) -> ColdkeyDittoLinkResponse:
     """Return the active Ditto link for a coldkey after verifying its signature."""
     now = datetime.now(UTC)
-    _verify_coldkey_signature(
+    await _verify_coldkey_signature(
         coldkey=body.miner_coldkey,
         payload=coldkey_ditto_link_status_message(
             netuid=_netuid(request),
@@ -469,7 +484,7 @@ async def start_coldkey_link(
     """Begin a two-sided OAuth link proving coldkey control via sr25519 signature."""
     client = _client(request)
     now = datetime.now(UTC)
-    _verify_coldkey_signature(
+    await _verify_coldkey_signature(
         coldkey=body.miner_coldkey,
         payload=coldkey_ditto_link_start_message(
             netuid=_netuid(request),
@@ -547,8 +562,8 @@ async def start_coldkey_link(
     )
 
 
-def _bearer_token(request: Request) -> str:
-    header = request.headers.get("authorization") or ""
+def _bearer_token(authorization: str | None) -> str:
+    header = authorization or ""
     if not header.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="attempt poll token required")
     token = header[7:].strip()
@@ -562,10 +577,12 @@ def _bearer_token(request: Request) -> str:
     response_model=MinerDittoLinkAttemptResponse,
 )
 async def coldkey_link_attempt(
-    attempt_id: UUID, request: Request, session: SessionDep
+    attempt_id: UUID,
+    session: SessionDep,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
 ) -> MinerDittoLinkAttemptResponse:
     """Poll a coldkey link attempt using the poll_token returned by /start."""
-    token = _bearer_token(request)
+    token = _bearer_token(authorization)
     now = datetime.now(UTC)
     async with session.begin():
         attempt = await get_attempt(session, attempt_id=attempt_id)
@@ -597,7 +614,7 @@ async def confirm_coldkey_link(
 ) -> MinerDittoLinkAttemptResponse:
     """Finalize a coldkey ↔ Ditto link with a fresh coldkey confirmation signature."""
     now = datetime.now(UTC)
-    _verify_coldkey_signature(
+    await _verify_coldkey_signature(
         coldkey=body.miner_coldkey,
         payload=coldkey_ditto_link_confirm_message(
             netuid=_netuid(request),
@@ -666,7 +683,7 @@ async def unlink_coldkey(
 ) -> None:
     """Revoke a coldkey's Ditto account link with a coldkey signature."""
     now = datetime.now(UTC)
-    _verify_coldkey_signature(
+    await _verify_coldkey_signature(
         coldkey=body.miner_coldkey,
         payload=coldkey_ditto_link_unlink_message(
             netuid=_netuid(request),
@@ -765,11 +782,17 @@ async def oidc_callback(
         attempt.status = "failed"
         attempt.error = "in progress"
         attempt.completed_at = now
+        code_verifier = attempt.code_verifier
+        attempt_nonce = attempt.nonce
+        requested_scopes = attempt.requested_scopes
         await session.flush()
 
     try:
         identity = await client.exchange_code(
-            code=code, code_verifier=attempt.code_verifier, nonce=attempt.nonce
+            code=code,
+            code_verifier=code_verifier,
+            nonce=attempt_nonce,
+            requested_scopes=requested_scopes,
         )
     except DittoLinkRejected as exc:
         async with session.begin():

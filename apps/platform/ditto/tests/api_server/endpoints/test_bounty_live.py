@@ -9,6 +9,7 @@ import pytest
 
 from ditto.api_models.bounty import (
     BountyFeeReceipt,
+    bounty_abandon_transfer_confirmation,
     bounty_dispatch_confirmation,
     bounty_reconcile_confirmation,
 )
@@ -19,7 +20,7 @@ from ditto.api_server.bounty_live import (
     HybridBountyTransferExecutor,
     ManualBountyTransferExecutor,
 )
-from ditto.chain import ChainConnectionError, ExtrinsicInfo
+from ditto.chain import BlockInfo, ChainConnectionError, ExtrinsicInfo
 from ditto.tests.api_server.conftest import make_api_server_config
 from ditto.tests.api_server.endpoints.test_bounties import (
     _HEADERS,
@@ -54,8 +55,15 @@ from ditto.tests.api_server.endpoints.test_bounty_settlement import (
 pytestmark = pytest.mark.asyncio
 
 LIVE_BLOCK_HASH = "0x" + "aa" * 32
+DISPATCH_BLOCK_HASH = "0x" + "a0" * 32
 PAYOUT_BLOCK_HASH_1 = "0x" + "bb" * 32
 PAYOUT_BLOCK_HASH_2 = "0x" + "cc" * 32
+EARLY_BLOCK_HASH = "0x" + "99" * 32
+AWARD_FUNDING_COLDKEY = "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy"
+SECOND_OPERATOR = {
+    **_HEADERS,
+    "X-Admin-Actor": "second-operator@example.com",
+}
 
 
 def _stake_transfer_extrinsic(
@@ -133,7 +141,12 @@ async def test_live_bounty_requires_flag_and_operator_proof(
 async def test_live_bounty_end_to_end_finney_fee_and_manual_payout_reconciliation(
     session_maker,
 ):
-    app = create_api_server(make_api_server_config(bounty_live_funding_enabled=True))
+    app = create_api_server(
+        make_api_server_config(
+            bounty_live_funding_enabled=True,
+            bounty_award_funding_coldkey=AWARD_FUNDING_COLDKEY,
+        )
+    )
     app.state.admin_activity_session_maker = session_maker
     # Build an httpx client with the same operator proof hook used by bounty tests.
     from ditto.tests.api_server.endpoints.conftest import (
@@ -181,20 +194,30 @@ async def test_live_bounty_end_to_end_finney_fee_and_manual_payout_reconciliatio
         assert claim["simulated_receipt"] is None
         claim_id = claim["claim_id"]
 
-        # Configure chain mocks for fee verification.
+        # Configure chain mocks for fee verification and payout reconciliation.
+        current_head = BlockInfo(number=9_500_009, hash=DISPATCH_BLOCK_HASH)
         block_hashes = {
             9_500_001: LIVE_BLOCK_HASH,
+            9_500_005: EARLY_BLOCK_HASH,
+            9_500_009: DISPATCH_BLOCK_HASH,
             9_500_010: PAYOUT_BLOCK_HASH_1,
             9_500_011: PAYOUT_BLOCK_HASH_2,
         }
         extrinsics: dict[tuple[int, int], ExtrinsicInfo] = {}
+        block_extrinsics: dict[int, list[ExtrinsicInfo]] = {}
         success_map: dict[tuple[str, int], bool] = {}
 
+        app.state.chain.get_finalized_block = AsyncMock(
+            side_effect=lambda: current_head
+        )
         app.state.chain.get_finalized_block_hash = AsyncMock(
             side_effect=lambda num: block_hashes[num]
         )
         app.state.chain.get_extrinsic = AsyncMock(
             side_effect=lambda num, idx: extrinsics[(num, idx)]
+        )
+        app.state.chain.get_block_extrinsics = AsyncMock(
+            side_effect=lambda num, _bh: block_extrinsics.get(num, [])
         )
         app.state.chain.check_extrinsic_success = AsyncMock(
             side_effect=lambda bh, idx: success_map[(bh, idx)]
@@ -291,7 +314,8 @@ async def test_live_bounty_end_to_end_finney_fee_and_manual_payout_reconciliatio
         )
         assert bad_dispatch.status_code == 400, bad_dispatch.text
 
-        # Live dispatch succeeds without hot wallet and records state=uncertain.
+        # Live dispatch succeeds without hot wallet and records state=uncertain
+        # at finalized block 9_500_009.
         dispatched = await client.post(
             f"{ADMIN}/obligations/{refund_ob['obligation_id']}/dispatch",
             headers=_HEADERS,
@@ -307,6 +331,56 @@ async def test_live_bounty_end_to_end_finney_fee_and_manual_payout_reconciliatio
         assert transfer["state"] == "uncertain"
         assert transfer["simulated"] is False
         transfer_id = transfer["transfer_id"]
+
+        # Receipt block BEFORE dispatch (9_500_005 < 9_500_009) is rejected (409).
+        extrinsics[(9_500_005, 1)] = _stake_transfer_extrinsic(
+            signer=TERMS["fee_escrow_coldkey"],
+            destination=ALICE.coldkey.ss58_address,
+            hotkey=TERMS["fee_escrow_hotkey"],
+            amount=refund_ob["amount_alpha_rao"],
+            block_number=9_500_005,
+            extrinsic_index=1,
+        )
+        success_map[(EARLY_BLOCK_HASH, 1)] = True
+        early_rec = await client.post(
+            f"{ADMIN}/transfers/{transfer_id}/reconcile",
+            headers=_HEADERS,
+            json={
+                "receipt": {
+                    "block_hash": EARLY_BLOCK_HASH,
+                    "block_number": 9_500_005,
+                    "extrinsic_index": 1,
+                },
+                "confirmation": bounty_reconcile_confirmation(transfer_id=transfer_id),
+            },
+        )
+        assert early_rec.status_code == 409, early_rec.text
+        assert "predates transfer dispatch block" in early_rec.text
+
+        # Payee-originated self-transfer (wrong source) is rejected (409).
+        extrinsics[(9_500_010, 4)] = _stake_transfer_extrinsic(
+            signer=ALICE.coldkey.ss58_address,
+            destination=ALICE.coldkey.ss58_address,
+            hotkey=TERMS["fee_escrow_hotkey"],
+            amount=refund_ob["amount_alpha_rao"],
+            block_number=9_500_010,
+            extrinsic_index=4,
+        )
+        success_map[(PAYOUT_BLOCK_HASH_1, 4)] = True
+        self_rec = await client.post(
+            f"{ADMIN}/transfers/{transfer_id}/reconcile",
+            headers=_HEADERS,
+            json={
+                "receipt": {
+                    "block_hash": PAYOUT_BLOCK_HASH_1,
+                    "block_number": 9_500_010,
+                    "extrinsic_index": 4,
+                },
+                "confirmation": bounty_reconcile_confirmation(transfer_id=transfer_id),
+            },
+        )
+        assert self_rec.status_code == 409, self_rec.text
+        assert "source" in self_rec.text
 
         # Reconciling with a mismatched receipt (wrong amount) is rejected (409).
         extrinsics[(9_500_010, 5)] = _stake_transfer_extrinsic(
@@ -332,7 +406,8 @@ async def test_live_bounty_end_to_end_finney_fee_and_manual_payout_reconciliatio
         )
         assert bad_rec.status_code == 409, bad_rec.text
 
-        # Reconciling with a finalized Proxy.proxy transfer_stake confirms the payout!
+        # Reconciling with a finalized Proxy.proxy transfer_stake from
+        # fee_escrow_coldkey confirms the refund!
         extrinsics[(9_500_010, 5)] = _stake_transfer_extrinsic(
             signer=TERMS["fee_escrow_coldkey"],
             destination=ALICE.coldkey.ss58_address,
@@ -362,8 +437,7 @@ async def test_live_bounty_end_to_end_finney_fee_and_manual_payout_reconciliatio
             "extrinsic_index": 5,
         }
 
-        # Dispatch award obligation, test manual_outcome='failed' -> fresh round,
-        # and confirm duplicate live receipt reuse is refused.
+        # Dispatch award obligation at block 9_500_009 and test manual_outcome guards.
         award_dispatch = await client.post(
             f"{ADMIN}/obligations/{award_ob['obligation_id']}/dispatch",
             headers=_HEADERS,
@@ -376,19 +450,103 @@ async def test_live_bounty_end_to_end_finney_fee_and_manual_payout_reconciliatio
         )
         assert award_dispatch.status_code == 200, award_dispatch.text
         award_tx1 = award_dispatch.json()["transfers"][0]["transfer_id"]
-        failed_rec = await client.post(
+        abandon_phrase = bounty_abandon_transfer_confirmation(transfer_id=award_tx1)
+
+        # Guard 1: missing reason -> 400.
+        no_reason = await client.post(
+            f"{ADMIN}/transfers/{award_tx1}/reconcile",
+            headers=SECOND_OPERATOR,
+            json={
+                "manual_outcome": "failed",
+                "confirmation": abandon_phrase,
+            },
+        )
+        assert no_reason.status_code == 400, no_reason.text
+
+        # Guard 2: generic reconcile phrase refused for manual_outcome -> 409.
+        wrong_phrase = await client.post(
+            f"{ADMIN}/transfers/{award_tx1}/reconcile",
+            headers=SECOND_OPERATOR,
+            json={
+                "manual_outcome": "failed",
+                "reason": "custody signer never broadcast extrinsic",
+                "confirmation": bounty_reconcile_confirmation(transfer_id=award_tx1),
+            },
+        )
+        assert wrong_phrase.status_code == 409, wrong_phrase.text
+        assert abandon_phrase in wrong_phrase.text
+
+        # Guard 3: dispatching operator cannot abandon their own transfer -> 403.
+        same_op = await client.post(
             f"{ADMIN}/transfers/{award_tx1}/reconcile",
             headers=_HEADERS,
             json={
                 "manual_outcome": "failed",
-                "confirmation": bounty_reconcile_confirmation(transfer_id=award_tx1),
+                "reason": "custody signer never broadcast extrinsic",
+                "confirmation": abandon_phrase,
+            },
+        )
+        assert same_op.status_code == 403, same_op.text
+
+        # Guard 4: finalized block scan detects a matching transfer_stake since
+        # dispatch and refuses abandonment (409), pointing at the receipt.
+        current_head = BlockInfo(number=9_500_010, hash=PAYOUT_BLOCK_HASH_1)
+        matching_award_ext = _stake_transfer_extrinsic(
+            signer=AWARD_FUNDING_COLDKEY,
+            destination=ALICE.coldkey.ss58_address,
+            hotkey=TERMS["fee_escrow_hotkey"],
+            amount=award_ob["amount_alpha_rao"],
+            block_number=9_500_010,
+            extrinsic_index=7,
+            wrapped_in_proxy=True,
+        )
+        block_extrinsics[9_500_010] = [matching_award_ext]
+        success_map[(PAYOUT_BLOCK_HASH_1, 7)] = True
+        found_on_chain = await client.post(
+            f"{ADMIN}/transfers/{award_tx1}/reconcile",
+            headers=SECOND_OPERATOR,
+            json={
+                "manual_outcome": "failed",
+                "reason": "custody signer thought extrinsic dropped",
+                "confirmation": abandon_phrase,
+            },
+        )
+        assert found_on_chain.status_code == 409, found_on_chain.text
+        assert "matching finalized transfer_stake" in found_on_chain.text
+        assert "extrinsic 7" in found_on_chain.text
+
+        # When no matching transfer_stake landed since dispatch, a second
+        # operator with abandon phrase + reason succeeds and opens round 2.
+        block_extrinsics[9_500_010] = []
+        failed_rec = await client.post(
+            f"{ADMIN}/transfers/{award_tx1}/reconcile",
+            headers=SECOND_OPERATOR,
+            json={
+                "manual_outcome": "failed",
+                "reason": "custody signer confirmed tx never broadcast",
+                "confirmation": abandon_phrase,
             },
         )
         assert failed_rec.status_code == 200, failed_rec.text
         assert failed_rec.json()["state"] == "failed"
         assert failed_rec.json()["round"] == 2
 
-        # Re-approve round 2 and settle with a distinct finalized receipt.
+        # Audit records the second operator and the abandon reason.
+        bounty_id = world.detail["summary"]["bounty_id"]
+        op_view = (await client.get(f"{ADMIN}/{bounty_id}", headers=_HEADERS)).json()
+        abandoned_audit = [
+            e
+            for e in op_view["audit"]
+            if e["kind"] == "transfer_reconciled" and award_tx1 in e["detail"]
+        ]
+        assert len(abandoned_audit) == 1
+        assert abandoned_audit[0]["actor"] == "second-operator@example.com"
+        assert (
+            abandoned_audit[0]["reason"]
+            == "custody signer confirmed tx never broadcast"
+        )
+
+        # Re-approve round 2 and dispatch at block 9_500_010.
         assert (await approve(world, failed_rec.json(), headers=ONE)).status_code == 200
         award_dispatch2 = await client.post(
             f"{ADMIN}/obligations/{award_ob['obligation_id']}/dispatch",
@@ -403,9 +561,34 @@ async def test_live_bounty_end_to_end_finney_fee_and_manual_payout_reconciliatio
         assert award_dispatch2.status_code == 200, award_dispatch2.text
         award_tx2 = award_dispatch2.json()["transfers"][-1]["transfer_id"]
 
-        # Reusing PAYOUT_BLOCK_HASH_1/5 (even if amount matched) is rejected!
-        extrinsics[(9_500_010, 5)] = _stake_transfer_extrinsic(
+        # Award signed by fee_escrow_coldkey (wrong source for an award) -> 409.
+        extrinsics[(9_500_011, 1)] = _stake_transfer_extrinsic(
             signer=TERMS["fee_escrow_coldkey"],
+            destination=ALICE.coldkey.ss58_address,
+            hotkey=TERMS["fee_escrow_hotkey"],
+            amount=award_ob["amount_alpha_rao"],
+            block_number=9_500_011,
+            extrinsic_index=1,
+        )
+        success_map[(PAYOUT_BLOCK_HASH_2, 1)] = True
+        wrong_award_source = await client.post(
+            f"{ADMIN}/transfers/{award_tx2}/reconcile",
+            headers=_HEADERS,
+            json={
+                "receipt": {
+                    "block_hash": PAYOUT_BLOCK_HASH_2,
+                    "block_number": 9_500_011,
+                    "extrinsic_index": 1,
+                },
+                "confirmation": bounty_reconcile_confirmation(transfer_id=award_tx2),
+            },
+        )
+        assert wrong_award_source.status_code == 409, wrong_award_source.text
+        assert "source" in wrong_award_source.text
+
+        # Reusing PAYOUT_BLOCK_HASH_1/5 (even if source & amount matched) -> 409!
+        extrinsics[(9_500_010, 5)] = _stake_transfer_extrinsic(
+            signer=AWARD_FUNDING_COLDKEY,
             destination=ALICE.coldkey.ss58_address,
             hotkey=TERMS["fee_escrow_hotkey"],
             amount=award_ob["amount_alpha_rao"],
@@ -426,9 +609,9 @@ async def test_live_bounty_end_to_end_finney_fee_and_manual_payout_reconciliatio
         )
         assert dup_rec.status_code == 409, dup_rec.text
 
-        # Distinct finalized receipt succeeds!
+        # Distinct finalized receipt from AWARD_FUNDING_COLDKEY succeeds!
         extrinsics[(9_500_011, 2)] = _stake_transfer_extrinsic(
-            signer=TERMS["fee_escrow_coldkey"],
+            signer=AWARD_FUNDING_COLDKEY,
             destination=ALICE.coldkey.ss58_address,
             hotkey=TERMS["fee_escrow_hotkey"],
             amount=award_ob["amount_alpha_rao"],
@@ -450,6 +633,37 @@ async def test_live_bounty_end_to_end_finney_fee_and_manual_payout_reconciliatio
         )
         assert final_rec.status_code == 200, final_rec.text
         assert final_rec.json()["state"] == "confirmed"
+
+
+async def test_manual_executor_refuses_award_when_funding_coldkey_unconfigured():
+    from uuid import uuid4
+
+    from fastapi import HTTPException
+
+    chain = AsyncMock()
+    executor = ManualBountyTransferExecutor(
+        chain, netuid=118, award_funding_coldkey=None
+    )
+    ob = AsyncMock(
+        kind="award",
+        payee_coldkey=ALICE.coldkey.ss58_address,
+        amount_alpha_rao=5_000_000_000,
+    )
+    with pytest.raises(HTTPException) as exc:
+        await executor.lookup(
+            uuid4(),
+            ob,
+            rehearsal=None,
+            receipt=BountyFeeReceipt(
+                block_hash=PAYOUT_BLOCK_HASH_2,
+                block_number=9_500_011,
+                extrinsic_index=2,
+            ),
+            fee_escrow_coldkey=TERMS["fee_escrow_coldkey"],
+            dispatched_block_number=9_500_010,
+        )
+    assert exc.value.status_code == 503
+    assert "DITTO_BOUNTY_AWARD_FUNDING_COLDKEY" in str(exc.value.detail)
 
 
 async def test_finney_fee_verifier_propagates_chain_outage():

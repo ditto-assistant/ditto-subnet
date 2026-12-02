@@ -133,6 +133,7 @@ export const bountyReconcileInputSchema = z.object({
   rehearsalOutcome: z.enum(['confirmed', 'failed', 'expired', 'unknown']).optional(),
   receipt: bountyChainReceiptSchema.optional(),
   manualOutcome: z.enum(['failed', 'expired']).optional(),
+  reason: reason.optional(),
   confirmation,
 })
 export const bountyFactInputSchema = z.object({
@@ -315,6 +316,7 @@ export const bountyCatalogInputs = {
     rehearsalOutcome: z.enum(['confirmed', 'failed', 'expired', 'unknown']).optional(),
     receipt: bountyChainReceiptSchema.optional(),
     manualOutcome: z.enum(['failed', 'expired']).optional(),
+    reason: z.string().optional(),
     confirmation: z.string(),
   }),
   fact: z.object({ claimId: catalogId, kind: z.enum(['merged', 'deployed', 'adopted']), reference: z.string(), confirmation: z.string() }),

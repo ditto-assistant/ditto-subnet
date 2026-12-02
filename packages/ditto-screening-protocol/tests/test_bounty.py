@@ -16,6 +16,7 @@ from ditto_screening_protocol.bounty import (
     BountyPublishRequest,
     BountySubmitRequest,
     BountyTerms,
+    bounty_abandon_transfer_confirmation,
     bounty_appeal_decision_confirmation,
     bounty_appeal_message,
     bounty_approval_confirmation,
@@ -474,6 +475,9 @@ def test_settlement_confirmations_and_simulated_transfers():
     )
     assert bounty_reconcile_confirmation(transfer_id=CLAIM) == (
         f"RECONCILE BOUNTY TRANSFER {CLAIM}"
+    )
+    assert bounty_abandon_transfer_confirmation(transfer_id=CLAIM) == (
+        f"ABANDON BOUNTY TRANSFER {CLAIM} NOT SENT"
     )
     assert bounty_payout_policy_confirmation(revision=3) == "SET BOUNTY PAYOUT POLICY 3"
     assert bounty_fact_confirmation(claim_id=CLAIM, kind="merged") == (

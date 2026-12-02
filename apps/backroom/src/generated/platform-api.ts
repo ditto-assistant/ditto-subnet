@@ -21385,6 +21385,8 @@ export interface components {
             confirmation: string;
             /** Manual Outcome */
             manual_outcome?: ("failed" | "expired") | null;
+            /** Reason */
+            reason?: string | null;
             receipt?: components["schemas"]["BountyFeeReceipt"] | null;
             /** Rehearsal Outcome */
             rehearsal_outcome?: ("confirmed" | "failed" | "expired" | "unknown") | null;
@@ -55609,6 +55611,15 @@ export interface operations {
                     "application/json": components["schemas"]["HttpErrorEnvelope"];
                 };
             };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
             /** @description Not Found */
             404: {
                 headers: {
@@ -67219,7 +67230,9 @@ export interface operations {
     coldkey_link_attempt_api_v1_coldkey_ditto_link_attempts__attempt_id__get: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                Authorization?: string | null;
+            };
             path: {
                 attempt_id: string;
             };

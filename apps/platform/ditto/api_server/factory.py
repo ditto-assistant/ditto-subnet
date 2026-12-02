@@ -789,7 +789,9 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
         app.state.bounty_transfer_executor = HybridBountyTransferExecutor(
             simulated=SimulatedTransferExecutor(),
             live=ManualBountyTransferExecutor(
-                lambda: app.state.chain, netuid=config.chain.netuid
+                lambda: app.state.chain,
+                netuid=config.chain.netuid,
+                award_funding_coldkey=config.bounty_award_funding_coldkey,
             ),
         )
     else:

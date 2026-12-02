@@ -35,7 +35,7 @@ pytestmark = pytest.mark.asyncio
 class ScopedFakeProvider(FakeProvider):
     """Fake Ditto OIDC provider that returns a configurable granted ``scope``."""
 
-    def __init__(self, *, granted_scope: str = "openid email") -> None:
+    def __init__(self, *, granted_scope: str | None = "openid email") -> None:
         super().__init__()
         self.granted_scope = granted_scope
 
@@ -65,14 +65,13 @@ class ScopedFakeProvider(FakeProvider):
                         "email_verified": True,
                     },
                 )
-                return httpx.Response(
-                    200,
-                    json={
-                        "access_token": "at",
-                        "id_token": token,
-                        "scope": self.granted_scope,
-                    },
-                )
+                payload: dict[str, object] = {
+                    "access_token": "at",
+                    "id_token": token,
+                }
+                if self.granted_scope is not None:
+                    payload["scope"] = self.granted_scope
+                return httpx.Response(200, json=payload)
             return httpx.Response(404)
 
         return httpx.MockTransport(handler)
@@ -365,3 +364,97 @@ async def test_coldkey_start_rejects_invalid_signature(app, client, session_make
         },
     )
     assert resp.status_code == 403
+
+
+async def test_omitted_token_scope_callback_preserves_requested_scopes(
+    app, client, session_maker
+):
+    _install(app, session_maker)
+    provider = ScopedFakeProvider(granted_scope=None)
+    app.state.ditto_link = DittoLinkClient(
+        _config(allow_spend_scope=True), transport=provider.transport()
+    )
+    hotkey = bittensor.Keypair.create_from_uri("//HotkeyOmittedScope")
+    token = await _sign_in(client, hotkey)
+
+    # 1. Payment-enabled request with omitted token scope grants credits:spend.
+    started_paid = await client.post(
+        "/api/v1/me/ditto-link/start",
+        headers={"authorization": f"Bearer {token}"},
+        json={"client": "cli", "enable_payments": True},
+    )
+    assert started_paid.status_code == 200, started_paid.text
+    sdata_paid = started_paid.json()
+    await _accept_in_browser(client, provider, sdata_paid["authorize_url"])
+    confirmed_paid = await client.post(
+        f"/api/v1/me/ditto-link/attempts/{sdata_paid['attempt_id']}/confirm",
+        headers={"authorization": f"Bearer {token}"},
+    )
+    assert confirmed_paid.status_code == 200, confirmed_paid.text
+    assert confirmed_paid.json()["link"]["credits_spend_enabled"] is True
+    assert confirmed_paid.json()["link"]["granted_scopes"] == [
+        "openid",
+        "email",
+        "credits:spend",
+    ]
+
+    # 2. Identity-only request with omitted token scope does NOT grant credits:spend.
+    started_id = await client.post(
+        "/api/v1/me/ditto-link/start",
+        headers={"authorization": f"Bearer {token}"},
+        json={"client": "cli", "enable_payments": False},
+    )
+    assert started_id.status_code == 200, started_id.text
+    sdata_id = started_id.json()
+    await _accept_in_browser(client, provider, sdata_id["authorize_url"])
+    confirmed_id = await client.post(
+        f"/api/v1/me/ditto-link/attempts/{sdata_id['attempt_id']}/confirm",
+        headers={"authorization": f"Bearer {token}"},
+    )
+    assert confirmed_id.status_code == 200, confirmed_id.text
+    assert confirmed_id.json()["link"]["credits_spend_enabled"] is False
+    assert confirmed_id.json()["link"]["granted_scopes"] == ["openid", "email"]
+
+
+async def test_coldkey_signature_verification_offloads_to_thread(
+    app, client, session_maker, monkeypatch
+):
+    from ditto.api_server.endpoints import miner_ditto_link
+
+    _install(app, session_maker)
+    provider = ScopedFakeProvider()
+    app.state.ditto_link = DittoLinkClient(_config(), transport=provider.transport())
+    coldkey = bittensor.Keypair.create_from_uri("//ColdkeyThread")
+    offloaded: list[object] = []
+
+    async def fake_to_thread(func, /, *args, **kwargs):
+        offloaded.append(func)
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(miner_ditto_link.asyncio, "to_thread", fake_to_thread)
+
+    nonce = uuid4()
+    issued = datetime.now(UTC)
+    resp = await client.post(
+        "/api/v1/coldkey/ditto-link/status",
+        json={
+            "miner_coldkey": coldkey.ss58_address,
+            "nonce": str(nonce),
+            "issued_at": issued.isoformat(),
+            "signature": _sig_hex(
+                coldkey,
+                coldkey_ditto_link_status_message(
+                    netuid=118,
+                    miner_coldkey=coldkey.ss58_address,
+                    nonce=nonce,
+                    issued_at=issued,
+                ),
+            ),
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert offloaded == [miner_ditto_link._verify_coldkey_signature_sync]
+
+    # Missing Authorization header on attempt poll still returns 401.
+    no_auth = await client.get(f"/api/v1/coldkey/ditto-link/attempts/{uuid4()}")
+    assert no_auth.status_code == 401

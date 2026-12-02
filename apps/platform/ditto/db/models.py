@@ -14261,6 +14261,9 @@ class BountyTransfer(Base):
     block_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     block_number: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     extrinsic_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dispatched_block_number: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     dispatched_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False
@@ -14280,6 +14283,10 @@ class BountyTransfer(Base):
             " AND (block_hash IS NULL) = (block_number IS NULL)"
             " AND (state IN ('dispatched','uncertain')) = (settled_at IS NULL)",
             name="transfer",
+        ),
+        CheckConstraint(
+            "dispatched_block_number IS NULL OR dispatched_block_number > 0",
+            name="bounty_transfers_dispatched_block_positive",
         ),
         Index(
             "bounty_transfers_live_idx",
@@ -14311,6 +14318,7 @@ class BountyTransferReconciliation(Base):
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     # The rehearsal outcome requested; None for a live executor's chain lookup.
     requested: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     state: Mapped[str] = mapped_column(Text, nullable=False)
     recorded_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False

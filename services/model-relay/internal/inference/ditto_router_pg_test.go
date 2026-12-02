@@ -79,6 +79,34 @@ func TestDittoRouterFallsBackToColdkeyLinkAndRespectsSpendConsent(t *testing.T) 
 	if !ok || user != "ditto-cold-1" {
 		t.Fatalf("expected coldkey fallback with spend consent: %q %v", user, ok)
 	}
+	// A second agent on the SAME hotkey paid for by a DIFFERENT coldkey must
+	// resolve to its own payer's Ditto account, and must NOT hijack billing for
+	// the earlier agent (e.g. during a retest of agent 1).
+	agent2ID := uuid.New()
+	agent2 := pgtype.UUID{Bytes: agent2ID, Valid: true}
+	testutil.SeedSQL(t, f.pool,
+		`INSERT INTO agents (agent_id, miner_hotkey, name, sha256)
+		 VALUES ($1, 'miner-hotkey', 'a2', repeat('c', 64))`, agent2ID)
+	testutil.SeedSQL(t, f.pool,
+		`INSERT INTO evaluation_payments
+		 (block_hash, extrinsic_index, agent_id, miner_hotkey, miner_coldkey, amount_rao, dest_address, timestamp, accepted_under_legacy_fee_amnesty)
+		 VALUES ($1, 2, $2, 'miner-hotkey', 'coldkey-2', 1000, 'dest-1', now() + interval '5 minutes', false)`,
+		"0x2222222222222222222222222222222222222222222222222222222222222222",
+		agent2ID)
+	testutil.SeedSQL(t, f.pool,
+		`INSERT INTO coldkey_ditto_links
+		 (miner_coldkey, ditto_user_id, ditto_email, granted_scopes, credits_spend_enabled, linked_via)
+		 VALUES ('coldkey-2', 'ditto-cold-2', 'cold2@example.com', 'openid email credits:spend', true, 'cli')`)
+
+	user, ok = f.deps.dittoRouterOnBehalfOf(ctx, agent)
+	if !ok || user != "ditto-cold-1" {
+		t.Fatalf("agent 1 must still bill coldkey-1 even after a newer payment by coldkey-2 on the same hotkey: %q %v", user, ok)
+	}
+	user, ok = f.deps.dittoRouterOnBehalfOf(ctx, agent2)
+	if !ok || user != "ditto-cold-2" {
+		t.Fatalf("agent 2 must bill its own payer coldkey-2: %q %v", user, ok)
+	}
+
 	// A direct active hotkey link takes precedence over the coldkey fallback.
 	testutil.SeedSQL(t, f.pool,
 		`INSERT INTO miner_ditto_links

@@ -46,10 +46,12 @@ from ditto.api_models.bounty import (
     BountyClaimView,
     BountyDispatchRequest,
     BountyFactRequest,
+    BountyFeeReceipt,
     BountyObligationView,
     BountyPayoutPolicyRequest,
     BountyPayoutPolicyView,
     BountyReconcileRequest,
+    bounty_abandon_transfer_confirmation,
     bounty_approval_confirmation,
     bounty_award_confirmation,
     bounty_dispatch_confirmation,
@@ -71,6 +73,7 @@ from ditto.api_server.contributor_identity import (
     finalized_owner,
 )
 from ditto.chain import ChainError
+from ditto.chain.errors import ExtrinsicNotFoundError
 from ditto.db.models import (
     BountyClaim,
     BountyDeliveryFact,
@@ -142,6 +145,11 @@ class BountyTransferExecutor(Protocol):
         /,
         *,
         rehearsal: str | None,
+        receipt: BountyFeeReceipt | None = None,
+        manual_outcome: str | None = None,
+        fee_escrow_coldkey: str | None = None,
+        dispatched_block_number: int | None = None,
+        used_receipts: frozenset[tuple[str, int]] = frozenset(),
     ) -> TransferOutcome: ...
 
 
@@ -178,7 +186,19 @@ class SimulatedTransferExecutor:
         /,
         *,
         rehearsal: str | None,
+        receipt: BountyFeeReceipt | None = None,
+        manual_outcome: str | None = None,
+        fee_escrow_coldkey: str | None = None,
+        dispatched_block_number: int | None = None,
+        used_receipts: frozenset[tuple[str, int]] = frozenset(),
     ) -> TransferOutcome:
+        del (
+            receipt,
+            manual_outcome,
+            fee_escrow_coldkey,
+            dispatched_block_number,
+            used_receipts,
+        )
         return self._outcome(transfer_id, rehearsal)
 
     def _outcome(self, transfer_id: UUID, rehearsal: str | None) -> TransferOutcome:
@@ -663,6 +683,14 @@ def _check_reconcile_inputs(
         raise HTTPException(
             400, "provide either a chain receipt or manual_outcome, not both"
         )
+    if body.manual_outcome is not None:
+        if body.reason is None or not body.reason.strip():
+            raise HTTPException(
+                400,
+                "abandoning a transfer with manual_outcome requires a non-blank reason",
+            )
+    elif body.reason is not None and not body.reason.strip():
+        raise HTTPException(400, "reason must not be blank")
 
 
 def _rehearsal(executor: BountyTransferExecutor, outcome: str | None) -> str | None:
@@ -697,6 +725,7 @@ async def _record_outcome(
     now: datetime,
     reconciled_by: str | None = None,
     requested: str | None = None,
+    reason: str | None = None,
 ) -> BountyObligationView:
     outcome = _recordable(outcome, transfer_id)
     async with maker() as session, session.begin():
@@ -758,12 +787,54 @@ async def _record_outcome(
                     transfer_id=transfer_id,
                     actor=reconciled_by,
                     requested=requested,
+                    reason=reason,
                     state=transfer.state,
                     recorded_at=now,
                 )
             )
         await session.flush()
         return await obligation_view(session, obligation, await current_policy(session))
+
+
+async def _dispatch_chain_context(
+    maker: async_sessionmaker[AsyncSession],
+    chain: ChainClient,
+    obligation_id: UUID,
+) -> tuple[str | None, int | None]:
+    """Read finalized chain owner (for awards) and finalized block (for live payouts).
+
+    Read before the settlement transaction so no DB lock is held across chain RPC.
+    """
+    async with maker() as session:
+        obligation = await session.get(BountyObligation, obligation_id)
+        if obligation is None:
+            raise HTTPException(404, "bounty obligation not found")
+        simulated = obligation.simulated
+        hotkey: str | None = None
+        if obligation.kind == "award":
+            claim = await session.get(BountyClaim, obligation.claim_id)
+            assert claim is not None
+            hotkey = claim.hotkey
+    owner: str | None = None
+    if hotkey is not None:
+        try:
+            owner = (await finalized_owner(chain, hotkey)).coldkey
+        except ContributorProofRejected:
+            owner = None
+        except ChainError:
+            raise HTTPException(503, "finalized ownership unavailable; retry") from None
+    dispatched_block_number: int | None = None
+    if not simulated:
+        try:
+            head = await chain.get_finalized_block()
+        except (ChainError, ExtrinsicNotFoundError):
+            raise HTTPException(
+                503, "finalized chain head unavailable; retry"
+            ) from None
+        if head.number <= 0:
+            raise HTTPException(503, "finalized chain head unavailable; retry")
+        dispatched_block_number = int(head.number)
+    return owner, dispatched_block_number
 
 
 async def dispatch_obligation(
@@ -778,7 +849,9 @@ async def dispatch_obligation(
 ) -> BountyObligationView:
     """Dispatch an approved round once; record the outcome, or uncertainty."""
     now = _now(clock)
-    owner = await _award_owner(maker, chain, obligation_id)
+    owner, dispatched_block_number = await _dispatch_chain_context(
+        maker, chain, obligation_id
+    )
     async with maker() as session, session.begin():
         obligation, claim = await _locked_obligation(session, obligation_id)
         active_executor = _resolve_executor(executor, simulated=obligation.simulated)
@@ -813,6 +886,7 @@ async def dispatch_obligation(
             executor=active_executor.name,
             simulated=active_executor.simulated,
             state="dispatched",
+            dispatched_block_number=dispatched_block_number,
             actor=actor,
             dispatched_at=now,
         )
@@ -849,16 +923,20 @@ async def reconcile_transfer(
     clock: Callable[[], datetime] | None = None,
 ) -> BountyObligationView:
     """Settle a dispatched or uncertain transfer from what the chain shows."""
+    used_receipts: frozenset[tuple[str, int]] = frozenset()
     async with maker() as session, session.begin():
         transfer = await session.get(BountyTransfer, transfer_id)
         if transfer is None:
             raise HTTPException(404, "bounty transfer not found")
-        obligation, _claim = await _locked_obligation(session, transfer.obligation_id)
+        obligation, claim = await _locked_obligation(session, transfer.obligation_id)
         active_executor = _resolve_executor(executor, simulated=transfer.simulated)
         _check_reconcile_inputs(active_executor, body)
-        _confirm(
-            body.confirmation, bounty_reconcile_confirmation(transfer_id=transfer_id)
+        expected_confirmation = (
+            bounty_abandon_transfer_confirmation(transfer_id=transfer_id)
+            if body.manual_outcome is not None
+            else bounty_reconcile_confirmation(transfer_id=transfer_id)
         )
+        _confirm(body.confirmation, expected_confirmation)
         if transfer.state not in ("dispatched", "uncertain"):
             raise HTTPException(409, f"this transfer is already {transfer.state}")
         # Only the executor that sent a transfer can say what became of it.
@@ -872,22 +950,45 @@ async def reconcile_transfer(
                 f"this transfer was sent by executor {transfer.executor!r}, "
                 f"not {active_executor.name!r}",
             )
+        if body.manual_outcome is not None and transfer.actor == actor:
+            raise HTTPException(
+                403,
+                "a different operator must abandon a dispatched transfer "
+                "(the dispatching operator cannot set manual_outcome)",
+            )
+        revision = await session.get(BountyRevision, (claim.bounty_id, claim.revision))
+        assert revision is not None
+        fee_escrow_coldkey = revision.fee_escrow_coldkey
+        dispatched_block_number = transfer.dispatched_block_number
+        if body.manual_outcome is not None and not transfer.simulated:
+            rows = (
+                await session.execute(
+                    select(
+                        BountyTransfer.block_hash, BountyTransfer.extrinsic_index
+                    ).where(
+                        BountyTransfer.simulated.is_(False),
+                        BountyTransfer.block_hash.is_not(None),
+                        BountyTransfer.extrinsic_index.is_not(None),
+                    )
+                )
+            ).all()
+            used_receipts = frozenset(
+                (str(bh).lower(), int(idx))
+                for bh, idx in rows
+                if bh is not None and idx is not None
+            )
         session.expunge(obligation)
     try:
-        if body.receipt is not None or body.manual_outcome is not None:
-            outcome = await active_executor.lookup(  # type: ignore[call-arg]
-                transfer_id,
-                obligation,
-                rehearsal=_rehearsal(active_executor, body.rehearsal_outcome),
-                receipt=body.receipt,
-                manual_outcome=body.manual_outcome,
-            )
-        else:
-            outcome = await active_executor.lookup(
-                transfer_id,
-                obligation,
-                rehearsal=_rehearsal(active_executor, body.rehearsal_outcome),
-            )
+        outcome = await active_executor.lookup(
+            transfer_id,
+            obligation,
+            rehearsal=_rehearsal(active_executor, body.rehearsal_outcome),
+            receipt=body.receipt,
+            manual_outcome=body.manual_outcome,
+            fee_escrow_coldkey=fee_escrow_coldkey,
+            dispatched_block_number=dispatched_block_number,
+            used_receipts=used_receipts,
+        )
     except HTTPException:
         raise
     except Exception:
@@ -903,6 +1004,7 @@ async def reconcile_transfer(
         now=_now(clock),
         reconciled_by=actor,
         requested=requested_label,
+        reason=body.reason,
     )
 
 

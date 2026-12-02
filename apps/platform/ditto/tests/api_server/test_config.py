@@ -622,3 +622,33 @@ def test_ditto_link_config_is_off_by_default_and_fails_closed(
     assert config.ditto_link.issuer == "https://api.heyditto.ai"
     assert config.ditto_link.client_id == "dittobench"
     assert config.ditto_link.return_url == "https://dittobench.ai/#/reviews"
+    assert config.ditto_link.allow_spend_scope is False
+
+
+def test_bounty_live_funding_defaults_off_and_validates_award_coldkey(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_minimum_env(monkeypatch)
+    for name in (
+        "DITTO_BOUNTY_LIVE_FUNDING_ENABLED",
+        "DITTO_BOUNTY_AWARD_FUNDING_COLDKEY",
+        "DITTO_LINK_ALLOW_SPEND_SCOPE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    config = parse_api_server_config_from_env("c")
+    assert config.bounty_live_funding_enabled is False
+    assert config.bounty_award_funding_coldkey is None
+    assert config.ditto_link.allow_spend_scope is False
+    check_config(config)
+
+    monkeypatch.setenv("DITTO_BOUNTY_AWARD_FUNDING_COLDKEY", "not-an-ss58")
+    with pytest.raises(
+        ApiServerConfigError, match="DITTO_BOUNTY_AWARD_FUNDING_COLDKEY"
+    ):
+        check_config(parse_api_server_config_from_env("c"))
+
+    valid_ck = "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy"
+    monkeypatch.setenv("DITTO_BOUNTY_AWARD_FUNDING_COLDKEY", valid_ck)
+    good = parse_api_server_config_from_env("c")
+    check_config(good)
+    assert good.bounty_award_funding_coldkey == valid_ck

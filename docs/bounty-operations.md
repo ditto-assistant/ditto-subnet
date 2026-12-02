@@ -6,13 +6,13 @@ its actor, takes an exact typed confirmation, and is recorded in the bounty's
 private audit. The contributor side is in [bounty-guide.md](bounty-guide.md);
 the rules are in [bounty-claims.md](bounty-claims.md).
 
-v1 is rehearsal only: fees and transfers are simulated and no funds move.
-Live funding needs separate operator authorization (#2944), and every write
-here must first carry a proof-backed operator email: until then the actor each
-write records is the staff email Backroom asserts in `X-Admin-Actor`, not
-proof of a distinct operator (see [Deferred](bounty-claims.md#deferred)).
+v1 is rehearsal-only by default (`DITTO_BOUNTY_LIVE_FUNDING_ENABLED=false`):
+fees and transfers are simulated and no funds move until live funding is
+authorized and explicitly enabled (#2944). Every bounty admin write requires a
+proof-backed operator email (`X-Backroom-Operator-Proof` via
+`require_operator_proof`).
 [Funded pilot (not authorized)](#funded-pilot-not-authorized) lists what a
-capped pilot needs before any of that changes.
+capped pilot still needs before activation.
 
 ## Before publishing
 
@@ -186,16 +186,19 @@ swaps in a verifier that accepts a second.
 
 ## Funded pilot (not authorized)
 
-No funded pilot is authorized, and the code cannot run one. Publication
-refuses a `live` revision ("live funding needs separate operator approval"),
-a claim on one is refused ("live bounty funding is not enabled"), the only
-fee verifier refuses live claims, and the only transfer executor is simulated,
-so dispatching a live obligation through it is refused. Nothing dispatches a
-transfer on its own: only an operator's `dispatch_bounty_obligation` does, and
-`test_bounty_funding_guards.py` fails if any other Platform module or script
-names the dispatch or the transfer executor. This section is the checklist
-for the separate decision (#2944). The values in angle brackets are set by
-that authorization, not here.
+No funded pilot is authorized yet. Live funding is implemented behind
+`DITTO_BOUNTY_LIVE_FUNDING_ENABLED` (default `false`), so production remains
+rehearsal-only until authorization is recorded and the flag is explicitly
+enabled: publication refuses a `live` revision ("live funding needs separate
+operator approval"), a claim on one is refused ("live bounty funding is not
+enabled"), the default fee verifier is `SimulatedBountyFeeVerifier` (which
+refuses live claims), and the default transfer executor is
+`SimulatedTransferExecutor` (which refuses dispatching a live obligation).
+Nothing dispatches a transfer on its own: only an operator's
+`dispatch_bounty_obligation` does, and `test_bounty_funding_guards.py` fails
+if any other Platform module or script names the dispatch or the transfer
+executor. This section is the checklist for the separate decision (#2944). The
+values in angle brackets are set by that authorization, not here.
 
 ### Capped configuration
 
@@ -208,33 +211,51 @@ that authorization, not here.
 | Single-approver limit | `single_approver_max_alpha_rao` of the payout policy (`set_bounty_payout_policy`) | `<SINGLE_APPROVER_MAX_ALPHA_RAO>` |
 | Dual-approver limit | `dual_approver_max_alpha_rao` of the payout policy. Nobody can approve a larger amount (`over_policy_limit`) | `<DUAL_APPROVER_MAX_ALPHA_RAO>` |
 | Fee escrow | `fee_escrow_coldkey` and `fee_escrow_hotkey` in each revision | `<FEE_ESCROW_COLDKEY>`, `<FEE_ESCROW_HOTKEY>` |
-| Award funding | Not modeled by Platform: the account awards are paid from | `<AWARD_FUNDING_SOURCE>` |
+| Award funding | `DITTO_BOUNTY_AWARD_FUNDING_COLDKEY` (verified as the transfer source coldkey or proxy `real` on live award reconciliation) | `<AWARD_FUNDING_SOURCE>` |
 
 ### Activation authority
 
-Live funding is implemented behind `DITTO_BOUNTY_LIVE_FUNDING_ENABLED` (default
-`false`, so production remains rehearsal-only until explicit operator sign-off):
+Live funding stays disabled by default (`DITTO_BOUNTY_LIVE_FUNDING_ENABLED=false`)
+until all prerequisites are satisfied:
 
-1. **Proof-backed operator identity (`require_operator_proof`).** Every bounty
-   operator write now requires a short-lived body-bound HMAC from the signed-in
-   Backroom session (`X-Backroom-Operator-Proof`) in addition to the admin
-   bearer token, so distinct-approver and recusal checks bind real operators.
-2. **Live Finney fee verifier (`FinneyBountyFeeVerifier`).** Verifies a
-   finalized `SubtensorModule.transfer_stake` extrinsic on Finney matching the
-   exact `netuid`, `payee_coldkey`, `fee_escrow_coldkey`, `fee_escrow_hotkey`,
-   and `entry_fee_alpha_rao`.
-3. **Off-VM custody / manual-reconciled transfer executor
-   (`ManualBountyTransferExecutor`).** Keeps zero hot-wallet keys on the
-   Platform VM. Live `dispatch` records the transfer as `uncertain`; an operator
-   executes the SN118 alpha `transfer_stake` off-VM from custody/escrow and
-   settles the transfer via `reconcile_bounty_transfer` with its finalized chain
-   `receipt` (verified against Finney and protected by a unique partial index so
-   one extrinsic can never settle two payouts) or `manual_outcome` (`failed` /
-   `expired`) to open a fresh approval round.
-4. **Activation switch.** After operator authorization of caps and escrow keys,
-   enable `platform_bounty_live_funding_enabled: true` in `host_vars` and
-   converge. Until then, `funding_mode: "live"` stays refused at preview,
-   publish, and claim time.
+1. **A recorded operator authorization**, separate from this runbook, that
+   names the funding source for awards, the fee escrow keys, every cap above,
+   and who may activate the pilot, approved as
+   [maintenance-treasury.md](maintenance-treasury.md#decisions-that-need-approval)
+   requires. *(OPEN: pending Peyton decision on #2331 guard for off-VM payouts)*
+2. **Proof-backed operator identity (`require_operator_proof`).** Implemented:
+   every bounty operator write requires a short-lived body-bound HMAC from the
+   signed-in Backroom session (`X-Backroom-Operator-Proof`) in addition to the
+   admin bearer token, so distinct-approver and recusal checks bind real
+   operators.
+3. **Live Finney fee verifier (`FinneyBountyFeeVerifier`).** Implemented behind
+   `DITTO_BOUNTY_LIVE_FUNDING_ENABLED`: verifies a finalized
+   `SubtensorModule.transfer_stake` extrinsic on Finney matching the exact
+   `netuid`, `payee_coldkey`, `fee_escrow_coldkey`, `fee_escrow_hotkey`, and
+   `entry_fee_alpha_rao`.
+4. **Off-VM custody / manual-reconciled transfer executor
+   (`ManualBountyTransferExecutor`).** Implemented behind
+   `DITTO_BOUNTY_LIVE_FUNDING_ENABLED`: keeps zero hot-wallet keys on the
+   Platform VM. Live `dispatch` records `uncertain` along with the finalized
+   `dispatched_block_number`; an operator executes the SN118 alpha
+   `transfer_stake` off-VM from custody/escrow and settles via
+   `reconcile_bounty_transfer` with either:
+   - a finalized chain `receipt` (verified against Finney for exact amount,
+     subnet, payee, expected source coldkey — the revision's
+     `fee_escrow_coldkey` for refunds or `DITTO_BOUNTY_AWARD_FUNDING_COLDKEY`
+     for awards — receipt block at or after `dispatched_block_number`, and
+     protected by a unique partial index so one extrinsic can never settle two
+     payouts), or
+   - `manual_outcome` (`failed` / `expired`) using the separate confirmation
+     phrase `ABANDON BOUNTY TRANSFER <id> NOT SENT`, a required reason, a
+     different operator than the dispatcher, and a finalized-block scan since
+     dispatch confirming no matching `transfer_stake` landed.
+5. **The treasury execution guard (#2331).** `execute_one_leg` in
+   `ditto/treasury/execution.py` blocks every live treasury dispatch until a
+   reviewed change binds finalized receipts, the current policy and burn,
+   authenticated reviewers and a signer-side quote. A pilot paid from treasury
+   funds goes through that guard once it is lifted, never around it. *(OPEN:
+   pending Peyton decision on #2331 guard for off-VM payouts)*
 
 ### Stop and roll back
 

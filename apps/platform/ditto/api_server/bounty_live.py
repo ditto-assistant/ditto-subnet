@@ -42,6 +42,7 @@ _SUBTENSOR_MODULE = "SubtensorModule"
 _TRANSFER_STAKE_FUNCTION = "transfer_stake"
 _PROXY_MODULE = "Proxy"
 _PROXY_FUNCTION = "proxy"
+DEFAULT_MAX_ABANDON_SCAN_BLOCKS = 720
 
 
 def _int_arg(args: dict[str, Any], name: str) -> int | None:
@@ -228,10 +229,114 @@ class ManualBountyTransferExecutor:
     simulated = False
 
     def __init__(
-        self, chain: ChainClient | Callable[[], ChainClient], *, netuid: int
+        self,
+        chain: ChainClient | Callable[[], ChainClient],
+        *,
+        netuid: int,
+        award_funding_coldkey: str | None = None,
+        max_abandon_scan_blocks: int = DEFAULT_MAX_ABANDON_SCAN_BLOCKS,
     ) -> None:
         self._chain = chain
         self._netuid = netuid
+        self._award_funding_coldkey = award_funding_coldkey
+        self._max_abandon_scan_blocks = max_abandon_scan_blocks
+
+    def _expected_source_coldkey(
+        self, obligation: BountyObligation, fee_escrow_coldkey: str | None
+    ) -> str:
+        if obligation.kind == "fee_refund":
+            if not fee_escrow_coldkey:
+                raise HTTPException(
+                    409,
+                    "fee refund reconciliation requires the revision "
+                    "fee_escrow_coldkey",
+                )
+            return fee_escrow_coldkey
+        if obligation.kind == "award":
+            if not self._award_funding_coldkey:
+                raise HTTPException(
+                    503,
+                    "award payout reconciliation requires "
+                    "DITTO_BOUNTY_AWARD_FUNDING_COLDKEY to be configured",
+                )
+            return self._award_funding_coldkey
+        raise HTTPException(
+            409,
+            f"unsupported bounty obligation kind for live payout: {obligation.kind}",
+        )
+
+    def _matches_payout_transfer(
+        self,
+        ext: ExtrinsicInfo,
+        *,
+        expected_source: str,
+        obligation: BountyObligation,
+    ) -> bool:
+        try:
+            origin, args = _extract_transfer_stake(ext, allow_proxy=True)
+        except ValueError:
+            return False
+        return (
+            origin == expected_source
+            and _to_ss58(args.get("destination_coldkey")) == obligation.payee_coldkey
+            and _int_arg(args, "origin_netuid") == self._netuid
+            and _int_arg(args, "destination_netuid") == self._netuid
+            and _int_arg(args, "alpha_amount") == obligation.amount_alpha_rao
+        )
+
+    async def _ensure_no_finalized_payout_since_dispatch(
+        self,
+        *,
+        obligation: BountyObligation,
+        expected_source: str,
+        dispatched_block_number: int,
+        used_receipts: frozenset[tuple[str, int]],
+    ) -> None:
+        chain = _resolve_chain(self._chain)
+        try:
+            head = await chain.get_finalized_block()
+        except (ChainError, ExtrinsicNotFoundError) as exc:
+            raise HTTPException(503, "finalized chain scan unavailable; retry") from exc
+        if head.number < dispatched_block_number:
+            return
+        span = head.number - dispatched_block_number + 1
+        if span > self._max_abandon_scan_blocks:
+            raise HTTPException(
+                409,
+                f"cannot scan {span} finalized blocks since dispatch "
+                f"(limit {self._max_abandon_scan_blocks}); inspect the chain "
+                "before abandoning",
+            )
+        for block_num in range(dispatched_block_number, head.number + 1):
+            try:
+                block_hash = (await chain.get_finalized_block_hash(block_num)).lower()
+                extrinsics = await chain.get_block_extrinsics(block_num, block_hash)
+            except (ChainError, ExtrinsicNotFoundError) as exc:
+                raise HTTPException(
+                    503, "finalized chain scan unavailable; retry"
+                ) from exc
+            for ext in extrinsics:
+                if (block_hash, ext.extrinsic_index) in used_receipts:
+                    continue
+                if not self._matches_payout_transfer(
+                    ext, expected_source=expected_source, obligation=obligation
+                ):
+                    continue
+                try:
+                    succeeded = await chain.check_extrinsic_success(
+                        block_hash, ext.extrinsic_index
+                    )
+                except (ChainError, ExtrinsicNotFoundError) as exc:
+                    raise HTTPException(
+                        503, "finalized chain scan unavailable; retry"
+                    ) from exc
+                if succeeded:
+                    raise HTTPException(
+                        409,
+                        "cannot abandon transfer: matching finalized transfer_stake "
+                        f"found at block {block_num} ({block_hash}) extrinsic "
+                        f"{ext.extrinsic_index}; reconcile with that receipt instead",
+                    )
 
     async def execute(
         self,
@@ -262,6 +367,9 @@ class ManualBountyTransferExecutor:
         rehearsal: str | None,
         receipt: BountyFeeReceipt | None = None,
         manual_outcome: str | None = None,
+        fee_escrow_coldkey: str | None = None,
+        dispatched_block_number: int | None = None,
+        used_receipts: frozenset[tuple[str, int]] = frozenset(),
     ) -> TransferOutcome:
         if rehearsal is not None:
             raise ValueError("a live executor does not accept a rehearsal outcome")
@@ -272,9 +380,37 @@ class ManualBountyTransferExecutor:
         if manual_outcome is not None:
             if manual_outcome not in ("failed", "expired"):
                 raise HTTPException(400, "manual_outcome must be 'failed' or 'expired'")
+            expected_source = self._expected_source_coldkey(
+                obligation, fee_escrow_coldkey
+            )
+            if dispatched_block_number is None or dispatched_block_number <= 0:
+                raise HTTPException(
+                    409,
+                    "live transfer is missing its dispatched_block_number; "
+                    "cannot scan finalized blocks before abandoning",
+                )
+            await self._ensure_no_finalized_payout_since_dispatch(
+                obligation=obligation,
+                expected_source=expected_source,
+                dispatched_block_number=dispatched_block_number,
+                used_receipts=used_receipts,
+            )
             return TransferOutcome(manual_outcome)
         if receipt is None:
             return TransferOutcome("uncertain")
+        expected_source = self._expected_source_coldkey(obligation, fee_escrow_coldkey)
+        if dispatched_block_number is None or dispatched_block_number <= 0:
+            raise HTTPException(
+                409,
+                "live transfer is missing its dispatched_block_number; "
+                "cannot verify receipt recency",
+            )
+        if receipt.block_number < dispatched_block_number:
+            raise HTTPException(
+                409,
+                f"chain receipt block {receipt.block_number} predates transfer "
+                f"dispatch block {dispatched_block_number}",
+            )
         try:
             canonical, ext = await _fetch_finalized_extrinsic(
                 _resolve_chain(self._chain), receipt
@@ -286,9 +422,15 @@ class ManualBountyTransferExecutor:
                 503, "finalized chain verification unavailable; retry"
             ) from exc
         try:
-            _origin, args = _extract_transfer_stake(ext, allow_proxy=True)
+            origin, args = _extract_transfer_stake(ext, allow_proxy=True)
         except ValueError as exc:
             raise HTTPException(409, f"chain receipt rejected: {exc}") from exc
+        if origin != expected_source:
+            raise HTTPException(
+                409,
+                "chain receipt source does not match the expected payout "
+                "source coldkey",
+            )
         if _to_ss58(args.get("destination_coldkey")) != obligation.payee_coldkey:
             raise HTTPException(
                 409,

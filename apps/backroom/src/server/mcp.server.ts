@@ -2375,7 +2375,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('reconcile_bounty_transfer', {
     title: 'Reconcile bounty transfer',
-    description: 'Settle a dispatched or uncertain transfer from what the executor (chain) shows (RECONCILE BOUNTY TRANSFER {transferId}). Never resend an uncertain transfer; reconcile it. Pass rehearsalOutcome for rehearsal transfers, or a finalized chain receipt ({block_hash, block_number, extrinsic_index}) / manualOutcome (failed|expired) for live manual-chain transfers. Each reconciliation is audited with its operator. Requires backroom:write.',
+    description: 'Settle a dispatched or uncertain transfer from what the executor (chain) shows (RECONCILE BOUNTY TRANSFER {transferId}). Never resend an uncertain transfer; reconcile it. Pass rehearsalOutcome for rehearsal transfers, or a finalized chain receipt ({block_hash, block_number, extrinsic_index}) for live manual-chain transfers. To abandon an unsent live transfer with manualOutcome (failed|expired), a different operator than the dispatcher must pass reason and confirmation ABANDON BOUNTY TRANSFER {transferId} NOT SENT. Each reconciliation is audited with its operator. Requires backroom:write.',
     inputSchema: bountyCatalogInputs.reconcile, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => reconcileBountyTransfer(props.session.email, input)))
 

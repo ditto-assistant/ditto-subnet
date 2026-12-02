@@ -421,6 +421,10 @@ def bounty_reconcile_confirmation(*, transfer_id: UUID) -> str:
     return f"RECONCILE BOUNTY TRANSFER {transfer_id}"
 
 
+def bounty_abandon_transfer_confirmation(*, transfer_id: UUID) -> str:
+    return f"ABANDON BOUNTY TRANSFER {transfer_id} NOT SENT"
+
+
 def bounty_fact_confirmation(*, claim_id: UUID, kind: str) -> str:
     return f"RECORD BOUNTY {kind.upper()} {claim_id}"
 
@@ -688,6 +692,8 @@ class BountyReconcileRequest(WireModel):
     # can open. Never set alongside rehearsal_outcome.
     receipt: BountyFeeReceipt | None = None
     manual_outcome: BountyManualReconcileOutcome | None = None
+    # Required when setting manual_outcome; recorded on the reconciliation audit.
+    reason: Annotated[str, Field(min_length=8)] | None = None
 
 
 class BountyFactRequest(WireModel):

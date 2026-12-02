@@ -506,6 +506,9 @@ export async function reconcileBountyTransfer(actor: string, rawInput: unknown) 
   if (input.receipt !== undefined && input.manualOutcome !== undefined) {
     throw new Error('provide either receipt or manualOutcome, not both')
   }
+  if (input.manualOutcome !== undefined && !input.reason?.trim()) {
+    throw new Error('manualOutcome requires a non-blank reason')
+  }
   const outcome = await platformAdminWrite(`${ADMIN}/transfers/${input.transferId}/reconcile`, {
     actor,
     operatorProof: true,
@@ -513,6 +516,7 @@ export async function reconcileBountyTransfer(actor: string, rawInput: unknown) 
       ...(input.rehearsalOutcome !== undefined ? { rehearsal_outcome: input.rehearsalOutcome } : {}),
       ...(input.receipt !== undefined ? { receipt: input.receipt } : {}),
       ...(input.manualOutcome !== undefined ? { manual_outcome: input.manualOutcome } : {}),
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
       confirmation: input.confirmation,
     },
   }, {
@@ -526,7 +530,8 @@ export async function reconcileBountyTransfer(actor: string, rawInput: unknown) 
       const own = latest(await fetchBounty({ bountyId: claim.bounty_id }), ['transfer_reconciled'], (entry) =>
         entry.actor === actor.trim() &&
         entry.detail.startsWith(`transfer ${input.transferId} `) &&
-        (asked ? entry.detail.endsWith(` (asked ${asked})`) : !entry.detail.includes(' (asked ')))
+        (asked ? entry.detail.endsWith(` (asked ${asked})`) : !entry.detail.includes(' (asked ')) &&
+        (input.reason === undefined || entry.reason === input.reason))
       const left = own?.detail.match(/: (\w+)(?: \(asked .+\))?$/)?.[1]
       if (own && left === transfer.state) return { state: 'applied', value: owed }
       // A later settlement hides whether this write was the entry found.

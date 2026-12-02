@@ -1,7 +1,7 @@
 """Live bounty transfer receipt uniqueness, coldkey Ditto links, and OAuth spend scopes.
 
 Revision ID: e8c4f1a2b930
-Revises: 9a4f2c8e7b13
+Revises: c4e8d2a19f05
 Create Date: 2026-12-02
 """
 
@@ -12,20 +12,35 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "e8c4f1a2b930"
-down_revision = "9a4f2c8e7b13"
+down_revision = "c4e8d2a19f05"
 branch_labels = None
 depends_on = None
 
 
 def upgrade() -> None:
     # 1. One finalized live on-chain transfer receipt can settle at most one
-    # bounty transfer (rehearsal transfers use deterministic per-transfer hashes).
+    # bounty transfer (rehearsal transfers use deterministic per-transfer hashes),
+    # record the finalized block at live dispatch time, and store reconciliation
+    # reasons for manual-abandon auditability.
     op.create_index(
         "bounty_transfers_live_receipt_idx",
         "bounty_transfers",
         ["block_hash", "extrinsic_index"],
         unique=True,
         postgresql_where=sa.text("block_hash IS NOT NULL AND simulated = false"),
+    )
+    op.add_column(
+        "bounty_transfers",
+        sa.Column("dispatched_block_number", sa.BigInteger(), nullable=True),
+    )
+    op.create_check_constraint(
+        "bounty_transfers_dispatched_block_positive",
+        "bounty_transfers",
+        "dispatched_block_number IS NULL OR dispatched_block_number > 0",
+    )
+    op.add_column(
+        "bounty_transfer_reconciliations",
+        sa.Column("reason", sa.Text(), nullable=True),
     )
 
     # 2. Track verified granted OAuth scopes and credits:spend consent on
@@ -234,4 +249,11 @@ def downgrade() -> None:
 
     op.drop_column("miner_ditto_links", "credits_spend_enabled")
     op.drop_column("miner_ditto_links", "granted_scopes")
+    op.drop_column("bounty_transfer_reconciliations", "reason")
+    op.drop_constraint(
+        "bounty_transfers_dispatched_block_positive",
+        "bounty_transfers",
+        type_="check",
+    )
+    op.drop_column("bounty_transfers", "dispatched_block_number")
     op.drop_index("bounty_transfers_live_receipt_idx", table_name="bounty_transfers")

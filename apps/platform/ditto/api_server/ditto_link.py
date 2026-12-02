@@ -335,7 +335,12 @@ class DittoLinkClient:
         return document
 
     async def exchange_code(
-        self, *, code: str, code_verifier: str, nonce: str
+        self,
+        *,
+        code: str,
+        code_verifier: str,
+        nonce: str,
+        requested_scopes: tuple[str, ...] | str | None = None,
     ) -> DittoIdentity:
         """Redeem ``code`` at the token endpoint and verify the id_token.
 
@@ -375,11 +380,19 @@ class DittoLinkClient:
         token = body.get("id_token") if isinstance(body, dict) else None
         if not isinstance(token, str) or not token:
             raise DittoLinkRejected("token response has no id_token")
-        # Trust only the OAuth scopes echoed by the token endpoint; when omitted
-        # by the provider, never infer credits:spend (identity scopes only).
+        # OAuth 2.0 (RFC 6749 §5.1): if the token endpoint returns `scope`,
+        # trust only that echoed scope; if omitted, the granted scope is
+        # identical to the exact scope requested for this authorization.
         raw_scope = body.get("scope") if isinstance(body, dict) else None
         if isinstance(raw_scope, str) and raw_scope.strip():
             granted_scopes = parse_scopes(raw_scope)
+        elif requested_scopes is not None:
+            parsed_requested = (
+                parse_scopes(requested_scopes)
+                if isinstance(requested_scopes, str)
+                else tuple(s.strip() for s in requested_scopes if s and s.strip())
+            )
+            granted_scopes = parsed_requested or ("openid", "email")
         else:
             granted_scopes = tuple(
                 s for s in parse_scopes(self.config.scopes) if s != SPEND_SCOPE

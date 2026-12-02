@@ -2308,6 +2308,7 @@ CREATE TABLE public.bounty_transfer_reconciliations (
     requested text,
     state text NOT NULL,
     recorded_at timestamp with time zone NOT NULL,
+    reason text,
     CONSTRAINT ck_bounty_transfer_reconciliations_reconciliation CHECK (((state = ANY (ARRAY['dispatched'::text, 'confirmed'::text, 'failed'::text, 'expired'::text, 'uncertain'::text])) AND ((requested IS NULL) OR (requested = ANY (ARRAY['confirmed'::text, 'failed'::text, 'expired'::text, 'unknown'::text])))))
 );
 
@@ -2343,6 +2344,8 @@ CREATE TABLE public.bounty_transfers (
     actor text NOT NULL,
     dispatched_at timestamp with time zone NOT NULL,
     settled_at timestamp with time zone,
+    dispatched_block_number bigint,
+    CONSTRAINT ck_bounty_transfers_bounty_transfers_dispatched_block_positive CHECK (((dispatched_block_number IS NULL) OR (dispatched_block_number > 0))),
     CONSTRAINT ck_bounty_transfers_transfer CHECK (((state = ANY (ARRAY['dispatched'::text, 'confirmed'::text, 'failed'::text, 'expired'::text, 'uncertain'::text])) AND (round > 0) AND ((state = 'confirmed'::text) = (block_hash IS NOT NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((block_hash IS NULL) = (block_number IS NULL)) AND ((state = ANY (ARRAY['dispatched'::text, 'uncertain'::text])) = (settled_at IS NULL))))
 );
 

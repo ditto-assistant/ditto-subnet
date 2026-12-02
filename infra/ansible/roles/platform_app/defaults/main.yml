@@ -330,6 +330,7 @@ secret_ditto_link_client_secret: ""
 # Build bounties live funding (Finney chain fee verifier + off-VM manual
 # custody payout reconciliation). Stays false until explicit operator approval.
 platform_bounty_live_funding_enabled: false
+platform_bounty_award_funding_coldkey: ""
 
 # GitHub contributor identity. Values stay empty/off outside activated hosts.
 platform_github_link_enabled: false

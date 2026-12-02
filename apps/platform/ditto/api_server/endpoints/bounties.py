@@ -466,7 +466,7 @@ async def dispatch(
 @admin_router.post(
     "/transfers/{transfer_id}/reconcile",
     response_model=BountyObligationView,
-    responses=_errors(400, 401, 404, 409, 503),
+    responses=_errors(400, 401, 403, 404, 409, 503),
 )
 async def reconcile(
     transfer_id: UUID,
