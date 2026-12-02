@@ -751,6 +751,8 @@ describe('Backroom MCP tools', () => {
         'rule_generator_frontier_audit',
         'settle_generator_round_frontier',
         'rerun_generator_round_frontier',
+        'preview_generator_frontier_affected_datasets',
+        'reselect_generator_frontier_affected_datasets',
         'register_default_generator',
         'create_default_generator_upload',
         'get_model_context_settings',
@@ -1251,8 +1253,13 @@ describe('Backroom MCP tools', () => {
     // The two SN-520 generator unreleased-copy reads
     // (list_generator_unreleased_copy_signals, get_generator_unreleased_copy_signal;
     // one-line summaries, detail in tool help) plus the three generator settings
-    // fields add 1,460 bytes: measured 263,447 bytes; keep about 0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(264_000)
+    // fields add 1,460 bytes: measured 263,447 bytes.
+    // The broken-oracle affected-dataset dry-run read and bounded re-selection
+    // write (preview_generator_frontier_affected_datasets and
+    // reselect_generator_frontier_affected_datasets; one-line summaries,
+    // detail in tool help) add ~1,870 bytes: measured ~265,320 bytes; keep
+    // about 0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(266_000)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener

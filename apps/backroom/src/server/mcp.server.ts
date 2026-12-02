@@ -107,9 +107,11 @@ import {
   republishGeneratorRoundCommitment,
   tickGeneratorRounds,
   voidGeneratorRound,
+  fetchGeneratorFrontierAffectedDatasets,
   fetchGeneratorFrontierAudit,
   fetchGeneratorRoundFrontier,
   listGeneratorFrontierAudits,
+  reselectGeneratorFrontierAffectedDatasets,
   rerunGeneratorRoundFrontier,
   ruleGeneratorFrontierAudit,
   settleGeneratorRoundFrontier,
@@ -133,7 +135,9 @@ import {
   republishRoundCommitmentInputSchema,
   voidGeneratorRoundInputSchema,
   generatorFrontierAuditInputSchema,
+  listGeneratorFrontierAffectedInputSchema,
   listGeneratorFrontierAuditsInputSchema,
+  reselectGeneratorFrontierAffectedInputSchema,
   rerunGeneratorFrontierInputSchema,
   ruleGeneratorFrontierAuditInputSchema,
   settleGeneratorFrontierInputSchema,
@@ -954,6 +958,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   rule_generator_frontier_audit: 'Rule a frontier audit VALID or INVALID; RULE FRONTIER AUDIT {round} {column} ... Write.',
   settle_generator_round_frontier: 'Settle a round\'s frontier now with SETTLE GENERATOR FRONTIER {n}. Write.',
   rerun_generator_round_frontier: 'Re-run a held/zero-credit frontier oracle with RERUN GENERATOR FRONTIER {n}. Write.',
+  preview_generator_frontier_affected_datasets: 'Dry-run report of non-top-N datasets penalized during a broken-oracle window.',
+  reselect_generator_frontier_affected_datasets: 'Bounded dry-run/re-selection of broken-oracle datasets; RESELECT FRONTIER AFFECTED DATASETS. Write.',
   register_default_generator: 'Register the public default generator (uploadKey or sourceBase64) that fills empty counted columns.',
   create_default_generator_upload: 'Presigned five-minute PUT for one default-generator archive under this operator\'s prefix.',
   rescore_generator_submission: 'Re-qualify an active generator now on fresh seeds.',
@@ -2264,6 +2270,18 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     description: 'Re-run the frontier oracle on a held or zero-credit settled round under current oracle settings (oracle -> audit -> settle), or pass replaceSettled=true to revert a settled nonzero-credit round to its pre-frontier base_columns and re-run it. Refuses healthy open rounds and live oracle leases. Audited. Confirmation: RERUN GENERATOR FRONTIER {roundIndex} (or REPLACE SETTLED GENERATOR FRONTIER {roundIndex} with replaceSettled=true). Requires backroom:write.',
     inputSchema: rerunGeneratorFrontierInputSchema, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => rerunGeneratorRoundFrontier(input, props.session.email)))
+
+  registerTool('preview_generator_frontier_affected_datasets', {
+    title: 'Preview frontier affected datasets',
+    description: 'Read-only dry-run report of active qualified non-top-N generator datasets whose latest scored round had unsolved cases in a broken-oracle window (held or zero-credit settled with zero oracle attestations; excludes live oracle leases, operator-failed audits, and rounds with working oracle attestations; pair includeNoFrontierLane with a round window). Reports top_n_cutoff_score, blockers, per-dataset severity and dispositions, and bounded selection up to maxDatasets (1..20, default 5). Writes nothing. Requires backroom:read.',
+    inputSchema: listGeneratorFrontierAffectedInputSchema, annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchGeneratorFrontierAffectedDatasets(input)))
+
+  registerTool('reselect_generator_frontier_affected_datasets', {
+    title: 'Reselect frontier affected datasets',
+    description: 'Dry-run (dryRun=true default) or execute bounded priority exploration re-selection of up to maxDatasets (1..20, default 5) non-top-N generator datasets penalized during a broken-oracle window, keeping round_score intact so genuinely new waiting miners are not overtaken, live ledger verdicts and top-N counted columns stay unchanged, and a late-settling oracle can still restore scores. Audited. Confirmation when dryRun=false: RESELECT FRONTIER AFFECTED DATASETS. Requires backroom:write.',
+    inputSchema: reselectGeneratorFrontierAffectedInputSchema, annotations: toolAnnotations('write', true),
+  }, async (input) => write(() => reselectGeneratorFrontierAffectedDatasets(input, props.session.email)))
 
   registerTool('create_default_generator_upload', {
     title: 'Create default generator upload',

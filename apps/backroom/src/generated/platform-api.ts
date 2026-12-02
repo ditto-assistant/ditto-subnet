@@ -2255,6 +2255,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/generator-competition/frontier/affected-datasets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Frontier Affected Datasets
+         * @description Read-only dry-run report of non-top-N datasets whose latest scored round
+         *     had unsolved cases in a broken-oracle window (held or zero-credit settled).
+         *     Writes nothing.
+         */
+        get: operations["admin_frontier_affected_datasets_api_v1_admin_generator_competition_frontier_affected_datasets_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/frontier/audits": {
         parameters: {
             query?: never;
@@ -2271,6 +2293,37 @@ export interface paths {
         get: operations["admin_frontier_audits_api_v1_admin_generator_competition_frontier_audits_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/frontier/reselect-affected": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Admin Reselect Frontier Affected Datasets
+         * @description Dry-run (default) or execute bounded re-selection of non-top-N datasets
+         *     penalized during a broken-oracle window.
+         *
+         *     When ``dry_run=True`` (the default), returns the candidate report without
+         *     modifying any rows. When ``dry_run=False``, requires exact confirmation
+         *     ``RESELECT FRONTIER AFFECTED DATASETS``, records an audited
+         *     ``broken_oracle_reselect`` operator action for at most ``max_datasets``
+         *     affected submissions so ``select_round_columns`` prioritizes them in
+         *     ``exploration_pool`` for fresh frontier evaluation without clearing
+         *     ``round_score``, overtaking never-scored miners, touching live ledger
+         *     verdicts, or displacing top-N counted columns. Pair
+         *     ``include_no_frontier_lane=True`` with an explicit round window.
+         */
+        post: operations["admin_reselect_frontier_affected_datasets_api_v1_admin_generator_competition_frontier_reselect_affected_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -28705,6 +28758,104 @@ export interface components {
              */
             window_days: number;
         };
+        /**
+         * GeneratorFrontierAffectedDatasetView
+         * @description One non-top-N generator dataset evaluated for broken-oracle recovery.
+         */
+        GeneratorFrontierAffectedDatasetView: {
+            /** Affected Reason */
+            affected_reason?: ("frontier_held" | "zero_credit_settled" | "no_frontier_lane") | null;
+            /**
+             * Column Cases
+             * @default 0
+             */
+            column_cases: number;
+            /** Column Id */
+            column_id?: string | null;
+            /** Current Round Score */
+            current_round_score?: number | null;
+            /** Detail */
+            detail?: string | null;
+            /**
+             * Disposition
+             * @enum {string}
+             */
+            disposition: "ready" | "reselected" | "capped" | "stale_guard" | "in_counted_top_n" | "already_queued" | "in_flight" | "owner_in_counted_top_n" | "owner_in_flight" | "owner_has_pending_submission" | "owner_already_selected" | "round_not_scored" | "outside_round_window" | "no_unsolved_cases" | "audit_failed" | "round_frontier_not_broken" | "not_eligible_submission";
+            /** Frontier Hold Reason */
+            frontier_hold_reason?: string | null;
+            /**
+             * Frontier Rerun Available
+             * @default false
+             */
+            frontier_rerun_available: boolean;
+            /** Frontier Settle Reason */
+            frontier_settle_reason?: string | null;
+            /** Frontier State */
+            frontier_state?: ("oracle_pending" | "audit_pending" | "settled") | null;
+            /** Last Round Index */
+            last_round_index?: number | null;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Unsolved Cases
+             * @default 0
+             */
+            unsolved_cases: number;
+            /** Unsolved Rate */
+            unsolved_rate?: number | null;
+        };
+        /**
+         * GeneratorFrontierAffectedReport
+         * @description Dry-run or executed report of datasets excluded during a broken-oracle window.
+         */
+        GeneratorFrontierAffectedReport: {
+            /**
+             * Affected Count
+             * @default 0
+             */
+            affected_count: number;
+            /** Blockers */
+            blockers?: string[];
+            /**
+             * Capped Count
+             * @default 0
+             */
+            capped_count: number;
+            /** Challenger Columns */
+            challenger_columns: number;
+            /** Counted Columns */
+            counted_columns: number;
+            /** Dry Run */
+            dry_run: boolean;
+            /**
+             * Eligible Count
+             * @default 0
+             */
+            eligible_count: number;
+            /**
+             * Include No Frontier Lane
+             * @default false
+             */
+            include_no_frontier_lane: boolean;
+            /** Items */
+            items?: components["schemas"]["GeneratorFrontierAffectedDatasetView"][];
+            /** Max Datasets */
+            max_datasets: number;
+            /** Max Round Index */
+            max_round_index?: number | null;
+            /** Min Round Index */
+            min_round_index?: number | null;
+            /**
+             * Selected Count
+             * @default 0
+             */
+            selected_count: number;
+            /** Top N Cutoff Score */
+            top_n_cutoff_score?: number | null;
+        };
         /** GeneratorFrontierAuditDetail */
         GeneratorFrontierAuditDetail: {
             audit: components["schemas"]["GeneratorFrontierAuditView"];
@@ -28933,6 +29084,46 @@ export interface components {
              * @default false
              */
             replace_settled: boolean;
+        };
+        /**
+         * GeneratorFrontierReselectRequest
+         * @description Dry-run or bounded re-selection of datasets penalized by a broken oracle.
+         *
+         *     ``dry_run`` defaults to ``True``: without an explicit ``false`` and the
+         *     exact confirmation phrase, nothing is modified and only the report is
+         *     returned.
+         */
+        GeneratorFrontierReselectRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation?: string | null;
+            /**
+             * Dry Run
+             * @default true
+             */
+            dry_run: boolean;
+            /**
+             * Include No Frontier Lane
+             * @default false
+             */
+            include_no_frontier_lane: boolean;
+            /**
+             * Max Datasets
+             * @default 5
+             */
+            max_datasets: number;
+            /** Max Round Index */
+            max_round_index?: number | null;
+            /** Min Round Index */
+            min_round_index?: number | null;
+            /** Reason */
+            reason: string;
+            /** Submission Ids */
+            submission_ids?: string[] | null;
         };
         /**
          * GeneratorFrontierSettleRequest
@@ -58318,6 +58509,42 @@ export interface operations {
             };
         };
     };
+    admin_frontier_affected_datasets_api_v1_admin_generator_competition_frontier_affected_datasets_get: {
+        parameters: {
+            query?: {
+                max_datasets?: number;
+                min_round_index?: number | null;
+                max_round_index?: number | null;
+                include_no_frontier_lane?: boolean;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GeneratorFrontierAffectedReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     admin_frontier_audits_api_v1_admin_generator_competition_frontier_audits_get: {
         parameters: {
             query?: {
@@ -58340,6 +58567,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GeneratorFrontierAuditListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_reselect_frontier_affected_datasets_api_v1_admin_generator_competition_frontier_reselect_affected_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GeneratorFrontierReselectRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GeneratorFrontierAffectedReport"];
                 };
             };
             /** @description Validation Error */
