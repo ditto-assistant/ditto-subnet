@@ -716,4 +716,85 @@ describe('compactValidatorFleet', () => {
       '0.64.0',
     ])
   })
+
+  it('tracks source-free screened image adoption per validator and across serving validators', () => {
+    const payload = validatorFleetObservabilitySchema.parse({
+      generated_at: '2026-12-02T10:00:00Z',
+      active_bench_version: 16,
+      require_source_free_screened_images: true,
+      validators: [
+        {
+          validator_hotkey: '5' + 'A'.repeat(47),
+          software_version: '0.520.0',
+          protocol_version: 36,
+          online: true,
+          health: 'healthy',
+          bench_serviceability: 'serving',
+          source_free_screened_images: true,
+          scorer_benchmarks_status: 'fresh_verified',
+          capabilities: {
+            scorer_benchmarks: {
+              status: 'fresh_verified',
+              source_free_screened_images: true,
+              supported_bench_versions: [16],
+            },
+          },
+        },
+        {
+          validator_hotkey: '5' + 'B'.repeat(47),
+          software_version: '0.520.0',
+          protocol_version: 36,
+          online: true,
+          health: 'critical',
+          health_reasons: [
+            'source-free screened images required (scorer does not advertise fresh_verified source_free_screened_images)',
+          ],
+          bench_serviceability: 'serving',
+          capabilities: {
+            scorer_benchmarks: {
+              status: 'fresh_verified',
+              source_free_screened_images: false,
+              supported_bench_versions: [16],
+            },
+          },
+        },
+        {
+          validator_hotkey: '5' + 'C'.repeat(47),
+          software_version: '0.510.0',
+          protocol_version: 36,
+          online: false,
+          health: 'critical',
+          bench_serviceability: 'serving',
+          capabilities: {
+            scorer_benchmarks: {
+              status: 'unverified',
+              source_free_screened_images: true,
+              supported_bench_versions: [],
+            },
+          },
+        },
+      ],
+    })
+
+    const compact = compactValidatorFleet(payload)
+    expect(compact.require_source_free_screened_images).toBe(true)
+    expect(compact.serving_count).toBe(3)
+    expect(compact.online_serving_count).toBe(2)
+    expect(compact.source_free_serving_count).toBe(1)
+    expect(compact.online_source_free_serving_count).toBe(1)
+    expect(compact.source_free_summary).toBe(
+      '1 of 3 serving validators advertise source-free (1 of 2 online serving)',
+    )
+    expect(compact.validators[0].source_free_screened_images).toBe(true)
+    expect(compact.validators[0].scorer_benchmarks_status).toBe('fresh_verified')
+    expect(compact.validators[0].scorer?.source_free_screened_images).toBe(true)
+    expect(compact.validators[1].source_free_screened_images).toBe(false)
+    // Unverified scorer status never counts as source-free even if the boolean is true.
+    expect(compact.validators[2].source_free_screened_images).toBe(false)
+    expect(compact.validators[2].scorer_benchmarks_status).toBe('unverified')
+    expect(compact.rollout.source_free_screened_images).toEqual([
+      { value: 'false', count: 2, online_count: 1, serving_count: 2 },
+      { value: 'true', count: 1, online_count: 1, serving_count: 1 },
+    ])
+  })
 })

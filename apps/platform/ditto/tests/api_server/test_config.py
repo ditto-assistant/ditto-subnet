@@ -245,6 +245,37 @@ class TestCheckConfig:
         with pytest.raises(ApiServerConfigError, match="stable X.Y.Z"):
             check_config(config)
 
+    def test_require_source_free_screened_images_defaults_off_and_parses_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_minimum_env(monkeypatch)
+        monkeypatch.delenv(
+            "DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES", raising=False
+        )
+        config = parse_api_server_config_from_env(commit_hash="abc")
+        check_config(config)
+        assert (
+            config.validator_compatibility.require_source_free_screened_images is False
+        )
+
+        monkeypatch.setenv(
+            "DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES", "true"
+        )
+        enabled = parse_api_server_config_from_env(commit_hash="abc")
+        check_config(enabled)
+        assert (
+            enabled.validator_compatibility.require_source_free_screened_images is True
+        )
+
+        monkeypatch.setenv(
+            "DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES", "false"
+        )
+        disabled = parse_api_server_config_from_env(commit_hash="abc")
+        assert (
+            disabled.validator_compatibility.require_source_free_screened_images
+            is False
+        )
+
     def test_screener_auth_may_be_disabled(self):
         from ditto.api_server import ScreenerAuthConfig
 

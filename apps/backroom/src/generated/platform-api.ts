@@ -386,6 +386,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/artifact-fetch-audit/validator-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Validator Artifact Fetch Summary
+         * @description Fleet-wide validator artifact fetch counts over a bounded window.
+         *
+         *     Aggregates ``artifact_fetch_audit`` rows where ``requester_kind = 'validator'``
+         *     and ``fetched_at`` falls inside ``[before - window_days, before)``, grouped by
+         *     endpoint, ``served_source``, ``served_screened_image``, and truncated
+         *     validator hotkey prefix/hash. Uses the partial index
+         *     ``artifact_fetch_audit_validator_fetched_idx`` so the read stays bounded.
+         */
+        get: operations["get_validator_artifact_fetch_summary_api_v1_admin_artifact_fetch_audit_validator_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/artifact-release-settings": {
         parameters: {
             query?: never;
@@ -41576,6 +41602,11 @@ export interface components {
              */
             reserved_round_slots: number;
             /**
+             * Scorer Benchmarks Status
+             * @description The `capabilities.scorer_benchmarks.status` reported on the latest signed heartbeat (e.g. `fresh_verified`), or null when absent. `source_free_screened_images` depends on this being `fresh_verified`.
+             */
+            scorer_benchmarks_status?: string | null;
+            /**
              * Scorer Liveness
              * @description Whether the validator's scorer answered its `/v1/capabilities` probe: `serving`, `degraded` (answered, part of the reply rejected), `not_serving` (no usable answer), or `unreported` (no probe evidence on this heartbeat). Requires heartbeat protocol 15; older validators always read `unreported`.
              * @default unreported
@@ -41589,6 +41620,12 @@ export interface components {
             seen_at: string;
             /** Software Version */
             software_version: string;
+            /**
+             * Source Free Screened Images
+             * @description Whether this validator's signed heartbeat advertises `scorer_benchmarks.source_free_screened_images=true` with status `fresh_verified`, so Platform can withhold source tarball URLs and serve only the screened image.
+             * @default false
+             */
+            source_free_screened_images: boolean;
             stack?: components["schemas"]["ValidatorStackIdentity"] | null;
             stack_health?: components["schemas"]["ValidatorStackHealth"] | null;
             /**
@@ -41626,11 +41663,29 @@ export interface components {
             /** Reported Count */
             reported_count: number;
             /**
+             * Require Source Free Screened Images
+             * @description Whether Platform currently refuses scoring tickets to validators that do not advertise `fresh_verified` `source_free_screened_images=true` and withholds source tarballs on validator artifact routes.
+             * @default false
+             */
+            require_source_free_screened_images: boolean;
+            /**
              * Sandbox Memory Limit Mib
              * @description The live per-harness memory cap each validator's `memory_admitted_slots` is judged at.
              */
             sandbox_memory_limit_mib?: number | null;
+            /**
+             * Serving Count
+             * @description Validators with `bench_serviceability == 'serving'`.
+             * @default 0
+             */
+            serving_count: number;
             slot_policy: components["schemas"]["PublicValidatorSlotPolicy"];
+            /**
+             * Source Free Serving Count
+             * @description Serving validators advertising `fresh_verified` `source_free_screened_images=true`.
+             * @default 0
+             */
+            source_free_serving_count: number;
             /** Stale Window Seconds */
             stale_window_seconds: number;
             /** Validators */
@@ -50882,6 +50937,110 @@ export interface components {
             valid: boolean;
         };
         /**
+         * ValidatorArtifactFetchEndpointCount
+         * @description Validator fetch counts grouped by route and served-artifact flags.
+         */
+        ValidatorArtifactFetchEndpointCount: {
+            /** Endpoint */
+            endpoint: string;
+            /** Fetch Count */
+            fetch_count: number;
+            /** Served Screened Image */
+            served_screened_image: boolean | null;
+            /** Served Source */
+            served_source: boolean;
+        };
+        /**
+         * ValidatorArtifactFetchSummary
+         * @description Fleet-wide validator artifact fetch counts for a bounded time window.
+         */
+        ValidatorArtifactFetchSummary: {
+            /**
+             * Absence Proves No Fetch
+             * @default false
+             * @constant
+             */
+            absence_proves_no_fetch: false;
+            /** By Endpoint */
+            by_endpoint: components["schemas"]["ValidatorArtifactFetchEndpointCount"][];
+            /** By Validator */
+            by_validator: components["schemas"]["ValidatorArtifactFetchValidatorCount"][];
+            /** Distinct Validator Count */
+            distinct_validator_count: number;
+            /**
+             * Limitations
+             * @default The fetch audit is fail-open: a dropped audit write leaves no row, so absence never proves an artifact was not served. A row records a served presigned URL, not a completed download. Validator hotkeys are truncated to a short prefix and keyed hash rather than returned in full.
+             */
+            limitations: string;
+            /**
+             * Requester Kind
+             * @default validator
+             * @constant
+             */
+            requester_kind: "validator";
+            /** Served Screened Image False Count */
+            served_screened_image_false_count: number;
+            /** Served Screened Image True Count */
+            served_screened_image_true_count: number;
+            /** Served Screened Image Unknown Count */
+            served_screened_image_unknown_count: number;
+            /** Served Source False Count */
+            served_source_false_count: number;
+            /** Served Source True Count */
+            served_source_true_count: number;
+            /** Total Fetches */
+            total_fetches: number;
+            /**
+             * Validators Truncated
+             * @default false
+             */
+            validators_truncated: boolean;
+            /** Window Days */
+            window_days: number;
+            /**
+             * Window End
+             * Format: date-time
+             */
+            window_end: string;
+            /**
+             * Window Start
+             * Format: date-time
+             */
+            window_start: string;
+        };
+        /**
+         * ValidatorArtifactFetchValidatorCount
+         * @description Per-validator fetch counts identified only by truncated prefix and hash.
+         */
+        ValidatorArtifactFetchValidatorCount: {
+            /**
+             * First Fetched At
+             * Format: date-time
+             */
+            first_fetched_at: string;
+            /**
+             * Last Fetched At
+             * Format: date-time
+             */
+            last_fetched_at: string;
+            /** Served Screened Image False Count */
+            served_screened_image_false_count: number;
+            /** Served Screened Image True Count */
+            served_screened_image_true_count: number;
+            /** Served Screened Image Unknown Count */
+            served_screened_image_unknown_count: number;
+            /** Served Source False Count */
+            served_source_false_count: number;
+            /** Served Source True Count */
+            served_source_true_count: number;
+            /** Total Fetches */
+            total_fetches: number;
+            /** Validator Hotkey Hash */
+            validator_hotkey_hash: string;
+            /** Validator Hotkey Prefix */
+            validator_hotkey_prefix: string;
+        };
+        /**
          * ValidatorCapabilities
          * @description Closed capability set used by the platform to issue compatible work.
          */
@@ -51072,7 +51231,7 @@ export interface components {
          */
         ValidatorCapacitySlot: {
             /** Reason */
-            reason?: ("admission_draining" | "admission_paused" | "admission_resource_constrained" | "host_memory_admission" | "validator_unhealthy" | "bench_scorer_unverified" | "bench_software_obsolete" | "issuance_paused" | "platform_slot_cap") | null;
+            reason?: ("admission_draining" | "admission_paused" | "admission_resource_constrained" | "host_memory_admission" | "validator_unhealthy" | "bench_scorer_unverified" | "bench_software_obsolete" | "source_free_required" | "issuance_paused" | "platform_slot_cap") | null;
             /** Slot Id */
             slot_id: string;
             /**
@@ -52696,6 +52855,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ArtifactFetchAudit"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_validator_artifact_fetch_summary_api_v1_admin_artifact_fetch_audit_validator_summary_get: {
+        parameters: {
+            query?: {
+                window_days?: number;
+                before?: string | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidatorArtifactFetchSummary"];
                 };
             };
             /** @description Validation Error */
