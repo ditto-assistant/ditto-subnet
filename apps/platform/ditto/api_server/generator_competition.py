@@ -61,6 +61,7 @@ from ditto.db.queries.generator import (
     upsert_probe_result,
 )
 from ditto.db.queries.generator_unreleased_copy import (
+    ensure_generator_items_indexed,
     evaluate_and_record_generator_copy,
 )
 from ditto.db.queries.scores import emission_owner, list_eligible_ledger
@@ -447,6 +448,11 @@ async def record_result(
         row.next_run_at = now
         return RecordedResult("abandoned", "probe_rotated", None, row.status)
 
+    # Complete any remaining unreleased-copy indexing BEFORE acquiring the
+    # global scoring advisory lock so a cold backlog never blocks other scorers.
+    if settings.unreleased_copy_mode != "off" and not row.public_default:
+        await ensure_generator_items_indexed(session, up_to=row.submitted_at)
+
     await session.execute(
         text("SELECT pg_advisory_xact_lock(:key)"), {"key": _SCORING_LOCK_KEY}
     )
@@ -484,8 +490,13 @@ async def record_result(
             return RecordedResult("copy", "behavioral_copy", None, row.status)
 
     copy_check = await evaluate_and_record_generator_copy(
-        session, row, settings=settings, now=now
+        session, row, settings=settings, now=now, ensure_indexed=False
     )
+    if copy_check.outcome == "deferred:index_incomplete":
+        # Never score against an incomplete index; retry promptly once indexed.
+        finish_run(run, status="abandoned", outcome="copy_index_incomplete", now=now)
+        row.next_run_at = now
+        return RecordedResult("abandoned", "copy_index_incomplete", None, row.status)
     if copy_check.held:
         run.score_summary = {
             "cases_per_seed": run.cases_per_seed,

@@ -32,10 +32,18 @@ depends_on: str | Sequence[str] | None = None
 
 _AUDIT_TABLE = "artifact_fetch_audit"
 _AUDIT_KIND_CHECK = "artifact_fetch_audit_requester_kind_check"
+# Naming-convention-resolved PostgreSQL identifier for _AUDIT_KIND_CHECK.
+_AUDIT_KIND_CHECK_PG = "ck_artifact_fetch_audit_artifact_fetch_audit_requester__148f"
 
 
 def upgrade() -> None:
-    # 1. Artifact fetch audit: add generator_scorer requester kind.
+    # Bound table lock waits on hot existing tables (artifact_fetch_audit and
+    # generator_submissions) so contention fails fast instead of queueing writers.
+    op.execute("SET LOCAL lock_timeout = '3s'")
+
+    # 1. Artifact fetch audit: add generator_scorer requester kind as NOT VALID
+    # so the exclusive ALTER does not scan existing rows; validated concurrently
+    # below under SHARE UPDATE EXCLUSIVE.
     op.drop_constraint(_AUDIT_KIND_CHECK, _AUDIT_TABLE, type_="check")
     op.create_check_constraint(
         _AUDIT_KIND_CHECK,
@@ -43,6 +51,7 @@ def upgrade() -> None:
         "requester_kind IN ("
         "'validator', 'screener', 'admin', 'public', 'miner', 'generator_scorer'"
         ")",
+        postgresql_not_valid=True,
     )
 
     # 2. Generator submission hold columns (all nullable: metadata-only on PG 11+).
@@ -146,8 +155,12 @@ def upgrade() -> None:
         ["signal_version", "flagged", "top_score"],
     )
 
-    # 5. Build indexes on existing tables CONCURRENTLY so live writes never stall.
+    # 5. Validate widened check under SHARE UPDATE EXCLUSIVE and build indexes
+    # on existing tables CONCURRENTLY so live writes never stall.
     with op.get_context().autocommit_block():
+        op.execute(
+            f"ALTER TABLE {_AUDIT_TABLE} VALIDATE CONSTRAINT {_AUDIT_KIND_CHECK_PG}"
+        )
         op.create_index(
             "artifact_fetch_audit_sha_idx",
             _AUDIT_TABLE,
@@ -179,6 +192,7 @@ def downgrade() -> None:
             postgresql_concurrently=True,
             if_exists=True,
         )
+    op.execute("SET LOCAL lock_timeout = '3s'")
     op.drop_index(
         "generator_unreleased_copy_signals_flagged_idx",
         table_name="generator_unreleased_copy_signals",

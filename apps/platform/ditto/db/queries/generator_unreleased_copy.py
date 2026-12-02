@@ -126,13 +126,49 @@ async def index_submission_bytes(
     return extracted
 
 
-async def ensure_generator_items_indexed(
+def _unindexed_submissions_filter(up_to: datetime | None) -> list[Any]:
+    clauses: list[Any] = [GeneratorDistinctiveItems.submission_id.is_(None)]
+    if up_to is not None:
+        clauses.append(
+            (GeneratorSubmission.submitted_at <= up_to)
+            | GeneratorSubmission.public_default.is_(True)
+        )
+    return clauses
+
+
+async def count_unindexed_generator_items(
     session: AsyncSession, *, up_to: datetime | None = None
+) -> int:
+    """Count eligible generator submissions missing current-version index rows."""
+    stmt = (
+        select(func.count())
+        .select_from(GeneratorSubmission)
+        .outerjoin(
+            GeneratorDistinctiveItems,
+            and_(
+                GeneratorDistinctiveItems.submission_id
+                == GeneratorSubmission.submission_id,
+                GeneratorDistinctiveItems.items_version == ITEMS_VERSION,
+            ),
+        )
+        .where(*_unindexed_submissions_filter(up_to))
+    )
+    return int((await session.scalar(stmt)) or 0)
+
+
+async def ensure_generator_items_indexed(
+    session: AsyncSession,
+    *,
+    up_to: datetime | None = None,
+    commit_each: bool = False,
 ) -> int:
     """Backfill any unindexed/stale generator submissions from ``source_bytes``.
 
     Includes ``public_default`` rows regardless of ``up_to`` so the public
-    default baseline is always present before comparing a candidate.
+    default baseline is always present before comparing a candidate. Callers
+    should invoke this outside any global scoring advisory lock; passing
+    ``commit_each=True`` commits each indexed archive in its own short
+    transaction.
     """
     indexed = 0
     while True:
@@ -146,18 +182,13 @@ async def ensure_generator_items_indexed(
                     GeneratorDistinctiveItems.items_version == ITEMS_VERSION,
                 ),
             )
-            .where(GeneratorDistinctiveItems.submission_id.is_(None))
+            .where(*_unindexed_submissions_filter(up_to))
             .order_by(
                 GeneratorSubmission.submitted_at.asc(),
                 GeneratorSubmission.submission_id.asc(),
             )
             .limit(_BACKFILL_BATCH)
         )
-        if up_to is not None:
-            stmt = stmt.where(
-                (GeneratorSubmission.submitted_at <= up_to)
-                | GeneratorSubmission.public_default.is_(True)
-            )
         rows = (await session.execute(stmt)).all()
         if not rows:
             break
@@ -170,7 +201,10 @@ async def ensure_generator_items_indexed(
                 error=err,
             )
             indexed += 1
-        await session.flush()
+        if commit_each:
+            await session.commit()
+        else:
+            await session.flush()
     return indexed
 
 
@@ -636,6 +670,7 @@ async def evaluate_and_record_generator_copy(
     *,
     settings: GeneratorCompetitionSettings,
     now: datetime,
+    ensure_indexed: bool = False,
 ) -> GeneratorCopyCheckOutcome:
     """Run the generator unreleased-copy check at qualification (caller commits).
 
@@ -645,15 +680,32 @@ async def evaluate_and_record_generator_copy(
       previously cleared by an operator), places a **hold** on ``submission``
       (never rejects) so it stays out of round columns and the paid ledger
       until an operator rules on it.
+
+    When ``ensure_indexed`` is ``False`` (the locked qualification path), the
+    check refuses to score against an incomplete index and returns
+    ``outcome="deferred:index_incomplete"`` so the caller never drains a cold
+    backfill while holding the global scoring advisory lock.
     """
     mode = settings.unreleased_copy_mode
     if mode == "off" or submission.public_default:
         return GeneratorCopyCheckOutcome(signal=None, held=False, outcome="off")
+    submitted_at = _utc(submission.submitted_at)
+    if not ensure_indexed:
+        missing = await count_unindexed_generator_items(session, up_to=submitted_at)
+        if missing > 0:
+            logger.info(
+                "generator unreleased-copy check deferred submission=%s unindexed=%d",
+                submission.submission_id,
+                missing,
+            )
+            return GeneratorCopyCheckOutcome(
+                signal=None, held=False, outcome="deferred:index_incomplete"
+            )
     scored = await score_generator_signal(
         session,
         submission,
         threshold=settings.unreleased_copy_threshold,
-        ensure_indexed=True,
+        ensure_indexed=ensure_indexed,
     )
     if scored is None:
         return GeneratorCopyCheckOutcome(

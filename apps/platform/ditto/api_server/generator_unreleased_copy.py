@@ -44,6 +44,7 @@ import io
 import posixpath
 import re
 import tarfile
+import tokenize
 import zlib
 from array import array
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -557,6 +558,209 @@ def _normalize_literal_text(raw_literal: str) -> str:
     return " ".join(_WORD_RE.findall(inner.lower()))
 
 
+_C_STYLE_COMMENT_SUFFIXES = frozenset(
+    {
+        ".go",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".hpp",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".java",
+        ".rs",
+        ".proto",
+        ".css",
+        ".scss",
+        ".jsonc",
+        ".swift",
+        ".kt",
+    }
+)
+_HASH_COMMENT_SUFFIXES = frozenset(
+    {
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".rb",
+        ".pl",
+        ".r",
+        ".ini",
+        ".cfg",
+        ".conf",
+    }
+)
+
+
+def _strip_hash_comments(source: str) -> list[tuple[int, str]]:
+    """Strip ``#`` comments outside single/double quotes while preserving lines."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    in_dq = False
+    in_sq = False
+    in_comment = False
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                out.append("\n")
+            i += 1
+            continue
+        if in_dq:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if in_sq:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if ch == "#":
+            in_comment = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return list(enumerate("".join(out).splitlines(), start=1))
+
+
+def _strip_python_comments(source: str) -> list[tuple[int, str]]:
+    """Strip Python ``#`` comments via stdlib ``tokenize`` preserving line numbers."""
+    lines = source.splitlines()
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, IndentationError):
+        return _strip_hash_comments(source)
+    comment_starts: dict[int, int] = {}
+    for tok in tokens:
+        if tok.type == tokenize.COMMENT:
+            line_no, col = tok.start
+            if line_no not in comment_starts or col < comment_starts[line_no]:
+                comment_starts[line_no] = col
+    return [
+        (idx, line[: comment_starts[idx]] if idx in comment_starts else line)
+        for idx, line in enumerate(lines, start=1)
+    ]
+
+
+def _strip_sql_comments(source: str) -> list[tuple[int, str]]:
+    """Strip SQL ``--`` and ``/* ... */`` comments outside quotes."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    in_sq = False
+    in_dq = False
+    in_line = False
+    in_block = False
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if in_line:
+            if ch == "\n":
+                in_line = False
+                out.append("\n")
+            i += 1
+            continue
+        if in_block:
+            if ch == "*" and nxt == "/":
+                in_block = False
+                out.append(" ")
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if in_sq:
+            out.append(ch)
+            if ch == "'" and nxt == "'":
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            out.append(ch)
+            if ch == '"' and nxt == '"':
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            in_line = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block = True
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return list(enumerate("".join(out).splitlines(), start=1))
+
+
+def _strip_file_comments(path: str, source: str) -> list[tuple[int, str]]:
+    """Strip comments for supported source/config formats while preserving lines."""
+    p = PurePosixPath(path)
+    suffix = p.suffix.lower()
+    if suffix in _C_STYLE_COMMENT_SUFFIXES:
+        return _strip_go_comments(source)
+    if suffix == ".py":
+        return _strip_python_comments(source)
+    if suffix in _HASH_COMMENT_SUFFIXES or p.name.lower() == "makefile":
+        return _strip_hash_comments(source)
+    if suffix == ".sql":
+        return _strip_sql_comments(source)
+    return list(enumerate(source.splitlines(), start=1))
+
+
 def extract_file_items(path: str, content: bytes) -> list[GeneratorItem]:
     """Extract all generator copy-detection features from one file."""
     if should_skip_path(path) or not content or len(content) > _MAX_FILE_BYTES:
@@ -569,11 +773,7 @@ def extract_file_items(path: str, content: bytes) -> list[GeneratorItem]:
         return []
 
     is_go = PurePosixPath(path).suffix.lower() == ".go"
-    raw_lines = (
-        _strip_go_comments(source)
-        if is_go
-        else list(enumerate(source.splitlines(), start=1))
-    )
+    raw_lines = _strip_file_comments(path, source)
 
     items: list[GeneratorItem] = []
     canonical_body_lines: list[str] = []

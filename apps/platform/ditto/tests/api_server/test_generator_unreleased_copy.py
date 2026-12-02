@@ -36,10 +36,12 @@ from ditto.api_server.generator_competition import (
 from ditto.api_server.generator_rounds import select_round_columns
 from ditto.api_server.generator_unreleased_copy import (
     COMMON_OWNER_FLOOR,
+    KIND_FILE_HASH,
     IndexedGenerator,
     attach_generator_evidence,
     canonical_generator_owners,
     evaluate_generator,
+    extract_file_items,
     extract_generator_items,
     generator_hold_reason,
     should_skip_path,
@@ -68,6 +70,7 @@ from ditto.db.queries.generator import (
 from ditto.db.queries.generator_unreleased_copy import (
     _BACKFILL_BATCH,
     ensure_generator_items_indexed,
+    evaluate_and_record_generator_copy,
     index_generator_keys,
     index_submission_bytes,
     load_generator_signal_context,
@@ -1562,3 +1565,189 @@ async def test_prepare_and_store_submission_index_split(
         assert row.error is None
         assert row.item_count == len(keys)
         assert list(row.item_keys) == keys
+
+
+def test_non_go_file_hash_strips_comments_but_keeps_string_literals() -> None:
+    def _file_hash(path: str, text: str) -> int:
+        keys = [
+            it.key
+            for it in extract_file_items(path, text.encode("utf-8"))
+            if it.kind == KIND_FILE_HASH
+        ]
+        assert len(keys) == 1
+        return keys[0]
+
+    py_base = (
+        "# header comment one\n"
+        "def build_cases(seed: int) -> list[str]:\n"
+        '    marker = "# keep-hash-in-string"\n'
+        "    items = [f'{marker}-{seed + i}' for i in range(4)]\n"
+        "    return items  # trailing comment\n"
+        "RESULT_LIMIT = 128\n"
+    )
+    py_comment_edit = (
+        "# completely rewritten header comment\n"
+        "def build_cases(seed: int) -> list[str]:\n"
+        '    marker = "# keep-hash-in-string"\n'
+        "    items = [f'{marker}-{seed + i}' for i in range(4)]\n"
+        "    return items  # different trailing comment\n"
+        "RESULT_LIMIT = 128\n"
+    )
+    py_string_edit = py_base.replace("# keep-hash-in-string", "# changed-in-string")
+    assert _file_hash("helper.py", py_base) == _file_hash("helper.py", py_comment_edit)
+    assert _file_hash("helper.py", py_base) != _file_hash("helper.py", py_string_edit)
+
+    yaml_base = (
+        "# top comment\n"
+        "generator:\n"
+        '  endpoint: "https://example.com/#frag"\n'
+        "  batch_size: 32  # inline\n"
+        "  retries: 5\n"
+        "  timeout_seconds: 90\n"
+    )
+    yaml_comment_edit = (
+        "# altered yaml comment\n"
+        "generator:\n"
+        '  endpoint: "https://example.com/#frag"\n'
+        "  batch_size: 32  # changed inline\n"
+        "  retries: 5\n"
+        "  timeout_seconds: 90\n"
+    )
+    yaml_string_edit = yaml_base.replace("#frag", "#other")
+    assert _file_hash("cfg.yaml", yaml_base) == _file_hash(
+        "cfg.yaml", yaml_comment_edit
+    )
+    assert _file_hash("cfg.yaml", yaml_base) != _file_hash("cfg.yaml", yaml_string_edit)
+
+    ts_base = (
+        "// lead comment\n"
+        "export function makePrompt(id: number): string {\n"
+        '  const url = "https://example.com//keep/*literal*/";\n'
+        "  const tag = `case-prefix-${id * 7}`;\n"
+        "  const suffix = `priority-${id % 5}`;\n"
+        "  /* block comment */\n"
+        "  return `${url}?case=${tag}&tier=${suffix}`;\n"
+        "}\n"
+    )
+    ts_comment_edit = (
+        "// modified lead comment\n"
+        "export function makePrompt(id: number): string {\n"
+        '  const url = "https://example.com//keep/*literal*/";\n'
+        "  const tag = `case-prefix-${id * 7}`;\n"
+        "  const suffix = `priority-${id % 5}`;\n"
+        "  /* rewritten block */\n"
+        "  return `${url}?case=${tag}&tier=${suffix}`;\n"
+        "}\n"
+    )
+    ts_string_edit = ts_base.replace("/*literal*/", "/*edited*/")
+    assert _file_hash("prompt.ts", ts_base) == _file_hash("prompt.ts", ts_comment_edit)
+    assert _file_hash("prompt.ts", ts_base) != _file_hash("prompt.ts", ts_string_edit)
+
+    sql_base = (
+        "-- top sql comment\n"
+        "SELECT submission_id, owner_key\n"
+        "FROM generator_submissions\n"
+        "WHERE status = 'active--literal'\n"
+        "  AND owner_key <> '/*keep-in-sql*/'\n"
+        "ORDER BY submitted_at DESC; -- end comment\n"
+    )
+    sql_comment_edit = (
+        "-- changed top sql comment\n"
+        "SELECT submission_id, owner_key\n"
+        "FROM generator_submissions\n"
+        "WHERE status = 'active--literal'\n"
+        "  AND owner_key <> '/*keep-in-sql*/'\n"
+        "ORDER BY submitted_at DESC; -- different end\n"
+    )
+    sql_string_edit = sql_base.replace("active--literal", "active--changed")
+    assert _file_hash("query.sql", sql_base) == _file_hash(
+        "query.sql", sql_comment_edit
+    )
+    assert _file_hash("query.sql", sql_base) != _file_hash("query.sql", sql_string_edit)
+
+
+async def test_locked_copy_check_defers_on_incomplete_index_and_preindexes_outside_lock(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    enforce_settings = GeneratorCompetitionSettings(
+        mode="enforce",
+        unreleased_copy_mode="enforce",
+        unreleased_copy_threshold=40.0,
+    )
+    raw_source = _tar(
+        {
+            "go.mod": _GO_MOD,
+            "main.go": _MAIN_FILE,
+            "synth/pcg.go": _PCG_FILE,
+            "synth/families.go": _FAMILIES_FILE,
+        }
+    )
+    raw_clone = _tar(
+        {
+            "go.mod": "module example.com/coldclone\n\ngo 1.23\n",
+            "main.go": _MAIN_FILE,
+            "synth/pcg.go": _PCG_FILE,
+            "synth/families.go": _FAMILIES_FILE.replace("BX-", "ZX-"),
+        }
+    )
+
+    async with session_maker() as session, session.begin():
+        rev = GeneratorCompetitionSettingsRevision(
+            parent_revision=0,
+            scope="*",
+            settings=enforce_settings.model_dump(mode="json"),
+            checksum="2" * 64,
+            reason="cold backlog defer test",
+            actor="operator@example.com",
+        )
+        session.add(rev)
+        await session.flush()
+        rev_id = rev.revision
+
+        # Earlier submission is NOT indexed yet (cold backlog).
+        src = await _seed_submission(
+            session,
+            raw=raw_source,
+            hotkey="5ColdOwnerA",
+            owner_key="coldkey:COLD-A",
+            submitted_at=_T0,
+            index=False,
+        )
+        clone = await _seed_submission(
+            session,
+            raw=raw_clone,
+            hotkey="5ColdOwnerB",
+            owner_key="coldkey:COLD-B",
+            submitted_at=_T0 + timedelta(hours=1),
+            index=True,
+        )
+
+        # Inside the locked path (ensure_indexed=False), refuse to score against
+        # an incomplete index and do not drain the backlog.
+        deferred = await evaluate_and_record_generator_copy(
+            session,
+            clone,
+            settings=enforce_settings,
+            now=_T0 + timedelta(hours=2),
+            ensure_indexed=False,
+        )
+        assert deferred.outcome == "deferred:index_incomplete"
+        assert deferred.held is False
+        assert await session.get(GeneratorDistinctiveItems, src.submission_id) is None
+
+        # Qualification (record_result) pre-indexes before acquiring the scoring
+        # advisory lock, then places the expected copy hold.
+        res = await _qualify_submission(
+            session,
+            clone,
+            settings=enforce_settings,
+            revision=rev_id,
+            probe_prefix="cold-clone",
+            now=_T0 + timedelta(hours=2),
+        )
+        assert res.outcome == "unreleased_copy_hold"
+        assert clone.copy_held_at is not None
+        assert clone.copy_hold_matched_submission_id == src.submission_id
+        assert (
+            await session.get(GeneratorDistinctiveItems, src.submission_id) is not None
+        )

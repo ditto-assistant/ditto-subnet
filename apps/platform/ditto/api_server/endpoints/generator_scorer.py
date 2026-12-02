@@ -113,6 +113,7 @@ from ditto.db.queries.artifact_fetch_audit import (
     record_artifact_fetch,
 )
 from ditto.db.queries.generator import get_run, get_submission
+from ditto.db.queries.generator_unreleased_copy import ensure_generator_items_indexed
 
 logger = logging.getLogger(__name__)
 
@@ -289,6 +290,11 @@ async def post_results(
     payload: GeneratorResultRequest, _scorer: ScorerDep, session: SessionDep
 ) -> GeneratorResultResponse:
     """Record one scorer evaluation for the current lease."""
+    # Pre-index any unindexed historical archives outside row and advisory locks
+    # so cold backfills commit per archive and never stall concurrent scorers.
+    resolved = await load_settings(session)
+    if resolved.settings.unreleased_copy_mode != "off":
+        await ensure_generator_items_indexed(session, commit_each=True)
     row = await get_submission(session, payload.submission_id, for_update=True)
     if row is None:
         raise HTTPException(status_code=404, detail="unknown submission")
