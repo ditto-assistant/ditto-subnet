@@ -13710,6 +13710,13 @@ CREATE INDEX generator_case_verdicts_fingerprint_idx ON public.generator_case_ve
 
 
 --
+-- Name: generator_distinctive_items_keys_gin_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_distinctive_items_keys_gin_idx ON public.generator_distinctive_items USING gin (item_keys);
+
+
+--
 -- Name: generator_operator_actions_subject_idx; Type: INDEX; Schema: public; Owner: -
 --
 

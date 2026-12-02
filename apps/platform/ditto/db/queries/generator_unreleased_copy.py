@@ -9,6 +9,7 @@ placing a hold (never an auto-reject) when ``unreleased_copy_mode == "enforce"``
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import numpy as np
-from sqlalchemy import and_, func, select, text
+from sqlalchemy import Text, and_, cast, exists, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import defer
 
@@ -52,7 +53,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 EVIDENCE_MATCHES = 3
-_BACKFILL_BATCH = 64
+# Fetch one archive per backfill step so a cold backfill never retains multiple
+# 4 MiB source_bytes blobs in memory simultaneously.
+_BACKFILL_BATCH = 1
 
 
 def _utc(value: datetime) -> datetime:
@@ -67,6 +70,16 @@ def index_generator_keys_from(items: Iterable[int]) -> list[int]:
 
 def index_generator_keys(extracted: GeneratorArchiveItems) -> list[int]:
     return index_generator_keys_from(extracted.items)
+
+
+def prepare_submission_index(
+    source_bytes: bytes,
+) -> tuple[list[int] | None, str | None]:
+    """CPU-bound archive extraction and public-corpus filtering for indexing."""
+    extracted = extract_generator_items(source_bytes)
+    if extracted is None:
+        return None, "unreadable archive"
+    return index_generator_keys(extracted), None
 
 
 async def store_generator_items(
@@ -149,8 +162,12 @@ async def ensure_generator_items_indexed(
         if not rows:
             break
         for sid, raw in rows:
-            await index_submission_bytes(
-                session, submission_id=sid, source_bytes=bytes(raw)
+            keys, err = await asyncio.to_thread(prepare_submission_index, bytes(raw))
+            await store_generator_items(
+                session,
+                submission_id=sid,
+                keys=keys,
+                error=err,
             )
             indexed += 1
         await session.flush()
@@ -230,6 +247,7 @@ async def _all_owner_links(
 class GeneratorSignalContext:
     candidate: IndexedGenerator
     others: list[IndexedGenerator]
+    compared_submission_count: int
 
 
 async def load_generator_signal_context(
@@ -238,7 +256,13 @@ async def load_generator_signal_context(
     *,
     ensure_indexed: bool = True,
 ) -> GeneratorSignalContext | None:
-    """Build the comparison context for one generator submission."""
+    """Build the comparison context for one generator submission.
+
+    Uses the GIN index on ``generator_distinctive_items.item_keys`` (``&&``)
+    so only submissions sharing at least one feature key with ``submission``
+    transfer their key arrays, plus a lightweight ``COUNT(*)`` over earlier
+    eligible submissions for ``compared_submission_count``.
+    """
     submitted_at = _utc(submission.submitted_at)
     if ensure_indexed:
         await ensure_generator_items_indexed(session, up_to=submitted_at)
@@ -252,40 +276,66 @@ async def load_generator_signal_context(
         else np.empty(0, dtype=np.int64)
     )
 
-    # Stream eligible earlier submissions + public_default rows (without source_bytes).
-    overlap_keys: dict[UUID, frozenset[int]] = {}
-    pool_rows = (
-        await session.execute(
-            select(
-                GeneratorSubmission.submission_id,
-                GeneratorSubmission.miner_hotkey,
-                GeneratorSubmission.owner_key,
-                GeneratorSubmission.name,
-                GeneratorSubmission.status,
-                GeneratorSubmission.submitted_at,
-                GeneratorSubmission.public_default,
-                GeneratorSubmission.source_sha256,
-                GeneratorDistinctiveItems.item_keys,
-            )
-            .join(
-                GeneratorDistinctiveItems,
-                GeneratorDistinctiveItems.submission_id
-                == GeneratorSubmission.submission_id,
-            )
-            .where(
-                GeneratorSubmission.submission_id != submission.submission_id,
-                GeneratorDistinctiveItems.items_version == ITEMS_VERSION,
-                GeneratorDistinctiveItems.error.is_(None),
-                (GeneratorSubmission.submitted_at <= submission.submitted_at)
-                | GeneratorSubmission.public_default.is_(True),
-            )
+    if submission.public_default:
+        owners = canonical_generator_owners(
+            [(submission.submission_id, submission.miner_hotkey, submission.owner_key)]
         )
-    ).all()
+        candidate_indexed = IndexedGenerator(
+            submission_id=submission.submission_id,
+            owner=owners[submission.submission_id],
+            submitted_at=submitted_at,
+            released_at=None,
+            keys=frozenset(keys),
+            public_default=True,
+            hotkey=submission.miner_hotkey,
+            owner_key=submission.owner_key,
+            status=submission.status,
+            name=submission.name,
+            source_sha256=submission.source_sha256,
+        )
+        return GeneratorSignalContext(
+            candidate=candidate_indexed,
+            others=[],
+            compared_submission_count=0,
+        )
 
-    for entry in pool_rows:
-        if len(candidate_arr) == 0:
-            overlap_keys[entry.submission_id] = frozenset()
-            continue
+    # Indexed array-overlap lookup (GIN on item_keys): only rows sharing at
+    # least one non-public key with the candidate can affect exclusions or scores.
+    overlap_rows = (
+        (
+            await session.execute(
+                select(
+                    GeneratorSubmission.submission_id,
+                    GeneratorSubmission.miner_hotkey,
+                    GeneratorSubmission.owner_key,
+                    GeneratorSubmission.name,
+                    GeneratorSubmission.status,
+                    GeneratorSubmission.submitted_at,
+                    GeneratorSubmission.public_default,
+                    GeneratorSubmission.source_sha256,
+                    GeneratorDistinctiveItems.item_keys,
+                )
+                .join(
+                    GeneratorDistinctiveItems,
+                    GeneratorDistinctiveItems.submission_id
+                    == GeneratorSubmission.submission_id,
+                )
+                .where(
+                    GeneratorSubmission.submission_id != submission.submission_id,
+                    GeneratorDistinctiveItems.items_version == ITEMS_VERSION,
+                    GeneratorDistinctiveItems.error.is_(None),
+                    (GeneratorSubmission.submitted_at <= submission.submitted_at)
+                    | GeneratorSubmission.public_default.is_(True),
+                    GeneratorDistinctiveItems.item_keys.overlap(keys),
+                )
+            )
+        ).all()
+        if keys
+        else []
+    )
+
+    overlap_keys: dict[UUID, frozenset[int]] = {}
+    for entry in overlap_rows:
         other_arr = np.asarray(entry.item_keys, dtype=np.int64)
         hit = np.intersect1d(other_arr, candidate_arr)
         overlap_keys[entry.submission_id] = (
@@ -296,25 +346,122 @@ async def load_generator_signal_context(
         (submission.submission_id, submission.miner_hotkey, submission.owner_key)
     ]
     hotkeys_to_check = [submission.miner_hotkey]
-    for entry in pool_rows:
+    seen_sids = {submission.submission_id}
+    for entry in overlap_rows:
         owner_inputs.append((entry.submission_id, entry.miner_hotkey, entry.owner_key))
+        seen_sids.add(entry.submission_id)
         if overlap_keys.get(entry.submission_id):
             hotkeys_to_check.append(entry.miner_hotkey)
 
     links = await _all_owner_links(session, hotkeys_to_check)
+    # Include distinct (hotkey, owner_key) rows for linked hotkeys so transitive
+    # owner chains through non-overlapping submissions stay unified.
+    linked_hotkeys = {hk for pair in links for hk in pair if hk}
+    if linked_hotkeys:
+        bridge_rows = (
+            await session.execute(
+                select(
+                    GeneratorSubmission.submission_id,
+                    GeneratorSubmission.miner_hotkey,
+                    GeneratorSubmission.owner_key,
+                )
+                .where(GeneratorSubmission.miner_hotkey.in_(linked_hotkeys))
+                .distinct(
+                    GeneratorSubmission.miner_hotkey,
+                    GeneratorSubmission.owner_key,
+                )
+            )
+        ).all()
+        for sid, hk, ok in bridge_rows:
+            if sid not in seen_sids:
+                owner_inputs.append((sid, hk, ok))
+                seen_sids.add(sid)
+
     owners = canonical_generator_owners(owner_inputs, links)
+    candidate_owner = owners[submission.submission_id]
+    own_hotkeys = {submission.miner_hotkey}
+    own_owner_keys: set[str] = set()
+    if submission.owner_key:
+        own_owner_keys.add(submission.owner_key)
+    for sid, hk, ok in owner_inputs:
+        if owners.get(sid) == candidate_owner:
+            if hk:
+                own_hotkeys.add(hk)
+            if ok:
+                own_owner_keys.add(ok)
+    # Include directly linked hotkeys even if they have no overlapping submission.
+    changed = True
+    while changed:
+        changed = False
+        for a, b in links:
+            if a in own_hotkeys and b not in own_hotkeys:
+                own_hotkeys.add(b)
+                changed = True
+            elif b in own_hotkeys and a not in own_hotkeys:
+                own_hotkeys.add(a)
+                changed = True
+
+    earlier_filter = (GeneratorSubmission.submitted_at < submission.submitted_at) | (
+        (GeneratorSubmission.submitted_at == submission.submitted_at)
+        & (
+            cast(GeneratorSubmission.submission_id, Text)
+            < str(submission.submission_id)
+        )
+    )
+    released_before_upload = exists(
+        select(1).where(
+            GeneratorSourceRelease.submission_id == GeneratorSubmission.submission_id,
+            GeneratorSourceRelease.released_at.is_not(None),
+            GeneratorSourceRelease.released_at < submission.submitted_at,
+        )
+    ) | exists(
+        select(1).where(
+            ArtifactFetchAudit.agent_id == GeneratorSubmission.submission_id,
+            ArtifactFetchAudit.endpoint == ENDPOINT_PUBLIC_GENERATOR_ARCHIVE,
+            ArtifactFetchAudit.requester_kind == "public",
+            ArtifactFetchAudit.requester_id.is_(None),
+            ArtifactFetchAudit.fetched_at < submission.submitted_at,
+        )
+    )
+    count_where = [
+        GeneratorSubmission.submission_id != submission.submission_id,
+        GeneratorSubmission.public_default.is_(False),
+        GeneratorDistinctiveItems.items_version == ITEMS_VERSION,
+        GeneratorDistinctiveItems.error.is_(None),
+        earlier_filter,
+        ~GeneratorSubmission.miner_hotkey.in_(own_hotkeys),
+        ~released_before_upload,
+    ]
+    if own_owner_keys:
+        count_where.append(~GeneratorSubmission.owner_key.in_(own_owner_keys))
+    compared_count = int(
+        (
+            await session.scalar(
+                select(func.count())
+                .select_from(GeneratorSubmission)
+                .join(
+                    GeneratorDistinctiveItems,
+                    GeneratorDistinctiveItems.submission_id
+                    == GeneratorSubmission.submission_id,
+                )
+                .where(*count_where)
+            )
+        )
+        or 0
+    )
+
     released = await _generator_release_times(
         session,
-        [entry.submission_id for entry in pool_rows if not entry.public_default],
+        [entry.submission_id for entry in overlap_rows if not entry.public_default],
     )
 
     candidate_indexed = IndexedGenerator(
         submission_id=submission.submission_id,
-        owner=owners[submission.submission_id],
+        owner=candidate_owner,
         submitted_at=submitted_at,
         released_at=None,
         keys=frozenset(keys),
-        public_default=bool(submission.public_default),
+        public_default=False,
         hotkey=submission.miner_hotkey,
         owner_key=submission.owner_key,
         status=submission.status,
@@ -335,9 +482,13 @@ async def load_generator_signal_context(
             name=entry.name,
             source_sha256=entry.source_sha256,
         )
-        for entry in pool_rows
+        for entry in overlap_rows
     ]
-    return GeneratorSignalContext(candidate=candidate_indexed, others=others_indexed)
+    return GeneratorSignalContext(
+        candidate=candidate_indexed,
+        others=others_indexed,
+        compared_submission_count=compared_count,
+    )
 
 
 async def score_generator_signal(
@@ -353,10 +504,17 @@ async def score_generator_signal(
     )
     if context is None:
         return None
-    signal = evaluate_generator(context.candidate, context.others, threshold=threshold)
+    signal = evaluate_generator(
+        context.candidate,
+        context.others,
+        threshold=threshold,
+        compared_submission_count=context.compared_submission_count,
+    )
     if not signal.matches or signal.top_score < threshold / 2:
         return signal, "not_needed"
-    candidate_extracted = extract_generator_items(bytes(submission.source_bytes))
+    candidate_extracted = await asyncio.to_thread(
+        extract_generator_items, bytes(submission.source_bytes)
+    )
     if candidate_extracted is None:
         return signal, "unavailable"
     matched_ids = [m.matched_submission_id for m in signal.matches[:EVIDENCE_MATCHES]]
@@ -369,7 +527,7 @@ async def score_generator_signal(
     ).all()
     matched_items = {}
     for sid, raw in matched_rows:
-        extracted = extract_generator_items(bytes(raw))
+        extracted = await asyncio.to_thread(extract_generator_items, bytes(raw))
         if extracted is not None:
             matched_items[sid] = extracted.items
     evidenced = attach_generator_evidence(

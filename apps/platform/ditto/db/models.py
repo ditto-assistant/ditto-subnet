@@ -15692,6 +15692,11 @@ class GeneratorDistinctiveItems(Base):
             ["generator_submissions.submission_id"],
             ondelete="CASCADE",
         ),
+        Index(
+            "generator_distinctive_items_keys_gin_idx",
+            "item_keys",
+            postgresql_using="gin",
+        ),
     )
 
 

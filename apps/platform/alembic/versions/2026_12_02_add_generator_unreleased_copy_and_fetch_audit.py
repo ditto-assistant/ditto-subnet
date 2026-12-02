@@ -35,7 +35,7 @@ _AUDIT_KIND_CHECK = "artifact_fetch_audit_requester_kind_check"
 
 
 def upgrade() -> None:
-    # 1. Artifact fetch audit: add generator_scorer requester kind and SHA index.
+    # 1. Artifact fetch audit: add generator_scorer requester kind.
     op.drop_constraint(_AUDIT_KIND_CHECK, _AUDIT_TABLE, type_="check")
     op.create_check_constraint(
         _AUDIT_KIND_CHECK,
@@ -43,11 +43,6 @@ def upgrade() -> None:
         "requester_kind IN ("
         "'validator', 'screener', 'admin', 'public', 'miner', 'generator_scorer'"
         ")",
-    )
-    op.create_index(
-        "artifact_fetch_audit_sha_idx",
-        _AUDIT_TABLE,
-        ["artifact_sha256", "fetched_at"],
     )
 
     # 2. Generator submission hold columns (all nullable: metadata-only on PG 11+).
@@ -75,14 +70,8 @@ def upgrade() -> None:
         "generator_submissions",
         sa.Column("copy_hold_cleared_by", sa.Text(), nullable=True),
     )
-    op.create_index(
-        "generator_submissions_copy_held_idx",
-        "generator_submissions",
-        ["copy_held_at"],
-        postgresql_where=sa.text("status = 'active' AND copy_held_at IS NOT NULL"),
-    )
 
-    # 3. Generator distinctive items index table.
+    # 3. Generator distinctive items table (empty table: GIN index is instant).
     op.create_table(
         "generator_distinctive_items",
         sa.Column("submission_id", postgresql.UUID(as_uuid=True), primary_key=True),
@@ -105,6 +94,12 @@ def upgrade() -> None:
             ["generator_submissions.submission_id"],
             ondelete="CASCADE",
         ),
+    )
+    op.create_index(
+        "generator_distinctive_items_keys_gin_idx",
+        "generator_distinctive_items",
+        ["item_keys"],
+        postgresql_using="gin",
     )
 
     # 4. Generator unreleased-copy signals table.
@@ -151,24 +146,54 @@ def upgrade() -> None:
         ["signal_version", "flagged", "top_score"],
     )
 
+    # 5. Build indexes on existing tables CONCURRENTLY so live writes never stall.
+    with op.get_context().autocommit_block():
+        op.create_index(
+            "artifact_fetch_audit_sha_idx",
+            _AUDIT_TABLE,
+            ["artifact_sha256", "fetched_at"],
+            postgresql_concurrently=True,
+            if_not_exists=True,
+        )
+        op.create_index(
+            "generator_submissions_copy_held_idx",
+            "generator_submissions",
+            ["copy_held_at"],
+            postgresql_where=sa.text("status = 'active' AND copy_held_at IS NOT NULL"),
+            postgresql_concurrently=True,
+            if_not_exists=True,
+        )
+
 
 def downgrade() -> None:
+    with op.get_context().autocommit_block():
+        op.drop_index(
+            "artifact_fetch_audit_sha_idx",
+            table_name=_AUDIT_TABLE,
+            postgresql_concurrently=True,
+            if_exists=True,
+        )
+        op.drop_index(
+            "generator_submissions_copy_held_idx",
+            table_name="generator_submissions",
+            postgresql_concurrently=True,
+            if_exists=True,
+        )
     op.drop_index(
         "generator_unreleased_copy_signals_flagged_idx",
         table_name="generator_unreleased_copy_signals",
     )
     op.drop_table("generator_unreleased_copy_signals")
-    op.drop_table("generator_distinctive_items")
     op.drop_index(
-        "generator_submissions_copy_held_idx",
-        table_name="generator_submissions",
+        "generator_distinctive_items_keys_gin_idx",
+        table_name="generator_distinctive_items",
     )
+    op.drop_table("generator_distinctive_items")
     op.drop_column("generator_submissions", "copy_hold_cleared_by")
     op.drop_column("generator_submissions", "copy_hold_cleared_at")
     op.drop_column("generator_submissions", "copy_hold_matched_submission_id")
     op.drop_column("generator_submissions", "copy_hold_reason")
     op.drop_column("generator_submissions", "copy_held_at")
-    op.drop_index("artifact_fetch_audit_sha_idx", table_name=_AUDIT_TABLE)
     op.drop_constraint(_AUDIT_KIND_CHECK, _AUDIT_TABLE, type_="check")
     # Retain historical generator_scorer audit rows while restoring the old check.
     op.create_check_constraint(

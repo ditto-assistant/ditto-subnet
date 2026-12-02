@@ -377,7 +377,10 @@ def public_generator_item_keys() -> frozenset[int]:
 
 def should_skip_path(path: str) -> bool:
     """Whether a generator archive member is excluded from comparison."""
-    clean = path.lstrip("./")
+    clean = path
+    while clean.startswith("./"):
+        clean = clean[2:]
+    clean = clean.lstrip("/")
     if not clean:
         return True
     p = PurePosixPath(clean)
@@ -775,6 +778,7 @@ def evaluate_generator(
     threshold: float = DEFAULT_THRESHOLD,
     common_owner_floor: int = COMMON_OWNER_FLOOR,
     max_matches: int = MAX_MATCHES,
+    compared_submission_count: int | None = None,
 ) -> GeneratorCopySignal:
     """Score ``candidate`` against every eligible earlier other-owner generator."""
     if candidate.public_default:
@@ -869,7 +873,9 @@ def evaluate_generator(
         flagged=top >= threshold,
         top_score=top,
         candidate_item_count=len(base),
-        compared_submission_count=compared,
+        compared_submission_count=(
+            compared if compared_submission_count is None else compared_submission_count
+        ),
         excluded={
             "public_default": len(candidate.keys & public_default_keys),
             "released_base": len(after_default & released),

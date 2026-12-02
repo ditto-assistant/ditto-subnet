@@ -42,10 +42,12 @@ from ditto.api_server.generator_unreleased_copy import (
     evaluate_generator,
     extract_generator_items,
     generator_hold_reason,
+    should_skip_path,
 )
 from ditto.db.models import (
     ArtifactFetchAudit,
     GeneratorCompetitionSettingsRevision,
+    GeneratorDistinctiveItems,
     GeneratorRun,
     GeneratorSourceRelease,
     GeneratorSubmission,
@@ -64,8 +66,14 @@ from ditto.db.queries.generator import (
     lock_next_runnable_submission,
 )
 from ditto.db.queries.generator_unreleased_copy import (
+    _BACKFILL_BATCH,
+    ensure_generator_items_indexed,
     index_generator_keys,
     index_submission_bytes,
+    load_generator_signal_context,
+    prepare_submission_index,
+    score_generator_signal,
+    store_generator_items,
 )
 
 _T0 = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
@@ -588,6 +596,7 @@ async def _seed_submission(
     qualified_at: datetime | None = None,
     public_default: bool = False,
     name: str | None = None,
+    index: bool = True,
 ) -> GeneratorSubmission:
     sub = GeneratorSubmission(
         submission_id=uuid4(),
@@ -611,9 +620,10 @@ async def _seed_submission(
     )
     session.add(sub)
     await session.flush()
-    await index_submission_bytes(
-        session, submission_id=sub.submission_id, source_bytes=raw
-    )
+    if index:
+        await index_submission_bytes(
+            session, submission_id=sub.submission_id, source_bytes=raw
+        )
     return sub
 
 
@@ -1335,3 +1345,220 @@ async def test_artifact_fetch_audit_drop_is_fail_open_and_observable(
     assert ok is False
     assert after == before + 1
     assert any(AUDIT_WRITE_FAILED in rec.getMessage() for rec in caplog.records)
+
+
+def test_should_skip_path_preserves_leading_dot_directories() -> None:
+    assert should_skip_path(".git/config") is True
+    assert should_skip_path("./.git/config") is True
+    assert should_skip_path("/.git/config") is True
+    assert should_skip_path("././.git/hooks/pre-commit") is True
+    assert should_skip_path(".venv/lib/helper.go") is True
+    assert should_skip_path("./pkg/synth.go") is False
+    assert should_skip_path("pkg/synth.go") is False
+
+    # Archive with a dot-directory member (.git/config) must ignore it completely.
+    clean_tar = _tar({"go.mod": _GO_MOD, "main.go": _MAIN_FILE, "a.go": _PCG_FILE})
+    dirty_tar = _tar(
+        {
+            "go.mod": _GO_MOD,
+            "main.go": _MAIN_FILE,
+            "a.go": _PCG_FILE,
+            ".git/config": (
+                "[core]\n\trepositoryformatversion = 0\n"
+                '\turl = "secret-unique-token-xyz"\n'
+            ),
+        }
+    )
+    clean_items = extract_generator_items(clean_tar)
+    dirty_items = extract_generator_items(dirty_tar)
+    assert clean_items is not None
+    assert dirty_items is not None
+    assert set(clean_items.items) == set(dirty_items.items)
+
+
+async def test_backfill_single_row_batch_and_indexed_overlap_counts(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    assert _BACKFILL_BATCH == 1
+    _install(app, session_maker)
+
+    raw_source = _tar(
+        {
+            "go.mod": _GO_MOD,
+            "main.go": _MAIN_FILE,
+            "synth/pcg.go": _PCG_FILE,
+            "synth/families.go": _FAMILIES_FILE,
+        }
+    )
+    raw_unrelated_1 = _tar(
+        {
+            "go.mod": "module example.com/u1\n\ngo 1.23\n",
+            "u1.go": _UNRELATED_FILE,
+        }
+    )
+    raw_unrelated_2 = _tar(
+        {
+            "go.mod": "module example.com/u2\n\ngo 1.23\n",
+            "u2.go": _UNRELATED_FILE.replace("ComputeTelemetryBuckets", "SmoothSignals")
+            .replace("samples", "readings")
+            .replace("0.85", "0.73"),
+        }
+    )
+    raw_clone = _tar(
+        {
+            "go.mod": "module example.com/clonecheck\n\ngo 1.23\n",
+            "main.go": _MAIN_FILE,
+            "synth/pcg.go": _PCG_FILE,
+            "synth/families.go": _FAMILIES_FILE.replace("BX-", "QX-"),
+        }
+    )
+
+    async with session_maker() as session, session.begin():
+        src = await _seed_submission(
+            session,
+            raw=raw_source,
+            hotkey="5ScaleOwnerA",
+            owner_key="coldkey:SC-A",
+            submitted_at=_T0,
+            index=False,
+        )
+        # Two completely unrelated earlier submissions from distinct other owners.
+        u1 = await _seed_submission(
+            session,
+            raw=raw_unrelated_1,
+            hotkey="5ScaleOwnerU1",
+            owner_key="coldkey:SC-U1",
+            submitted_at=_T0 + timedelta(minutes=10),
+            index=False,
+        )
+        u2 = await _seed_submission(
+            session,
+            raw=raw_unrelated_2,
+            hotkey="5ScaleOwnerU2",
+            owner_key="coldkey:SC-U2",
+            submitted_at=_T0 + timedelta(minutes=20),
+            index=False,
+        )
+        # Same-owner earlier submission: must NOT count in compared_submission_count.
+        await _seed_submission(
+            session,
+            raw=_tar(
+                {
+                    "go.mod": "module example.com/u3\n\ngo 1.23\n",
+                    "main.go": _MAIN_FILE,
+                    "u3.go": _UNRELATED_FILE.replace(
+                        "ComputeTelemetryBuckets", "OwnPrior"
+                    ),
+                }
+            ),
+            hotkey="5ScaleOwnerClone",
+            owner_key="coldkey:SC-CLONE",
+            submitted_at=_T0 + timedelta(minutes=25),
+            index=False,
+        )
+        # Unindexed candidate submission for live=true read check.
+        clone = await _seed_submission(
+            session,
+            raw=raw_clone,
+            hotkey="5ScaleOwnerClone",
+            owner_key="coldkey:SC-CLONE",
+            submitted_at=_T0 + timedelta(hours=1),
+            index=False,
+        )
+        src_id, u1_id, u2_id, clone_id = (
+            src.submission_id,
+            u1.submission_id,
+            u2.submission_id,
+            clone.submission_id,
+        )
+
+    # live=true must NOT backfill unindexed rows.
+    live_before = await client.get(
+        f"/api/v1/admin/generator-competition/unreleased-copy/submissions/{clone_id}",
+        params={"live": "true"},
+        headers=_ADMIN_HEADERS,
+    )
+    assert live_before.status_code == 200, live_before.text
+    live_body = live_before.json()
+    assert live_body["live"] is None
+    assert live_body["live_unavailable_reason"] is not None
+
+    async with session_maker() as session:
+        assert await session.get(GeneratorDistinctiveItems, clone_id) is None
+
+    # Backfill processes all 5 unindexed submissions one archive at a time.
+    async with session_maker() as session, session.begin():
+        backfilled = await ensure_generator_items_indexed(
+            session, up_to=_T0 + timedelta(hours=2)
+        )
+        assert backfilled == 5
+
+    # Context loads ONLY overlapping rows (src), while compared_submission_count
+    # still counts all 3 earlier other-owner unreleased submissions (src, u1, u2).
+    async with session_maker() as session:
+        clone_row = await session.get(GeneratorSubmission, clone_id)
+        assert clone_row is not None
+        ctx = await load_generator_signal_context(
+            session, clone_row, ensure_indexed=False
+        )
+        assert ctx is not None
+        loaded_ids = {o.submission_id for o in ctx.others}
+        assert src_id in loaded_ids
+        assert u1_id not in loaded_ids
+        assert u2_id not in loaded_ids
+        assert ctx.compared_submission_count == 3
+
+        scored = await score_generator_signal(
+            session, clone_row, threshold=40.0, ensure_indexed=False
+        )
+        assert scored is not None
+        sig, _status = scored
+        assert sig.flagged is True
+        assert sig.compared_submission_count == 3
+        assert sig.matches[0].matched_submission_id == src_id
+
+    # After indexing, live=true returns the evaluation without mutating DB state.
+    live_after = await client.get(
+        f"/api/v1/admin/generator-competition/unreleased-copy/submissions/{clone_id}",
+        params={"live": "true"},
+        headers=_ADMIN_HEADERS,
+    )
+    assert live_after.status_code == 200, live_after.text
+    after_body = live_after.json()
+    assert after_body["live"] is not None
+    assert after_body["live"]["flagged"] is True
+    assert after_body["live"]["compared_submission_count"] == 3
+
+
+async def test_prepare_and_store_submission_index_split(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    raw = _tar({"go.mod": _GO_MOD, "main.go": _MAIN_FILE, "synth/pcg.go": _PCG_FILE})
+    keys, err = prepare_submission_index(raw)
+    assert err is None
+    assert keys is not None and len(keys) > 0
+
+    bad_keys, bad_err = prepare_submission_index(b"not-a-tarball")
+    assert bad_keys is None
+    assert bad_err == "unreadable archive"
+
+    async with session_maker() as session, session.begin():
+        sub = await _seed_submission(
+            session,
+            raw=raw,
+            hotkey="5PrepMiner",
+            owner_key="coldkey:PREP-1",
+            submitted_at=_T0,
+            index=False,
+        )
+        await store_generator_items(
+            session, submission_id=sub.submission_id, keys=keys, error=err
+        )
+        await session.flush()
+        row = await session.get(GeneratorDistinctiveItems, sub.submission_id)
+        assert row is not None
+        assert row.error is None
+        assert row.item_count == len(keys)
+        assert list(row.item_keys) == keys

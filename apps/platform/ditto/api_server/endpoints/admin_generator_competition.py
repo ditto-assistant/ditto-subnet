@@ -1112,12 +1112,12 @@ async def get_generator_unreleased_copy_signal(
             session,
             sub,
             threshold=settings.unreleased_copy_threshold,
-            ensure_indexed=True,
+            ensure_indexed=False,
         )
-        # Keep live=true strictly read-only on the database.
-        await session.rollback()
         if scored is None:
-            live_reason = "submission archive could not be indexed"
+            live_reason = (
+                "submission archive is not indexed yet or could not be indexed"
+            )
         else:
             sig, evidence_status = scored
             live_eval = GeneratorUnreleasedCopyEvaluation.model_validate(
