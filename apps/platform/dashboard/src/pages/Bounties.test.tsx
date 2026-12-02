@@ -74,6 +74,18 @@ describe("bounty board", () => {
     );
   });
 
+  it("distinguishes live and rehearsal bounties on a mixed board", async () => {
+    const live = { ...detail.summary, title: "Live bounty", funding_mode: "live" as const };
+    vi.mocked(getJSON).mockResolvedValue({ ...board, items: [live, board.items[0]!] });
+    render(() => <BountiesPage />);
+    const row = (await screen.findByRole("button", { name: live.title })).closest("tr")!;
+    expect(within(row).getByText("Live Alpha")).toBeInTheDocument();
+    expect(within(row).queryByText("Rehearsal")).not.toBeInTheDocument();
+    expect(screen.getByText("Rehearsal")).toBeInTheDocument();
+    expect(screen.getByText(/use real SN118 alpha/)).toBeInTheDocument();
+    expect(screen.getByText(/No alpha moves/)).toBeInTheDocument();
+  });
+
   it("states a failure instead of showing a board", async () => {
     vi.mocked(getJSON).mockRejectedValue(new Error("offline"));
     render(() => <BountiesPage />);
@@ -217,6 +229,44 @@ describe("bounty detail", () => {
     expect(screen.getByText(terms.fee_escrow_coldkey)).toBeInTheDocument();
     expect(screen.getByText(detail.summary.spec_digest)).toBeInTheDocument();
     expect(screen.getByRole("note")).toHaveTextContent("Fees and payments are simulated");
+  });
+
+  it("shows live escrow instructions and finalized receipts without rehearsal copy", async () => {
+    const live = structuredClone(detail);
+    const terms = live.revisions.at(-1)!.terms;
+    const coldkey = claimOf("alice-dev").payee_coldkey;
+    live.summary.funding_mode = terms.funding_mode = "live";
+    terms.fee_escrow_coldkey = coldkey;
+    const claim = structuredClone(claimOf("alice-dev"));
+    claim.funding_mode = "live";
+    claim.receipts = [
+      { block_hash: "0x" + "ab".repeat(32), block_number: 98765, extrinsic_index: 3 },
+    ];
+    const refund = claim.obligations.find((entry) => entry.kind === "fee_refund")!;
+    refund.simulated = false;
+    Object.assign(refund.transfers[0]!, {
+      simulated: false,
+      receipt: { block_hash: "0x" + "cd".repeat(32), block_number: 99999, extrinsic_index: 5 },
+    });
+    vi.mocked(getJSON).mockImplementation(((path: string) => {
+      if (path === `/public/bounties/${bountyId}`) return Promise.resolve(live);
+      if (path === `/bounties/claims/${claim.claim_id}`) return Promise.resolve(claim);
+      return serve(path);
+    }) as typeof getJSON);
+
+    await openBounty();
+    expect(screen.getByText("Live Alpha")).toBeInTheDocument();
+    expect(screen.getByRole("note")).toHaveTextContent("Arrange a slot hold");
+    expect(screen.getByRole("note")).toHaveTextContent("settle approved awards and refunds");
+    expect(screen.getByText(coldkey)).toBeInTheDocument();
+    expect(screen.queryByText(/Fees and payments are simulated/)).not.toBeInTheDocument();
+    const row = slotRow(claim.position);
+    fireEvent.click(within(row).getByRole("button", { name: "Claim record" }));
+    expect(await within(row).findByText(/Block 98765, extrinsic 3/)).toHaveTextContent(
+      claim.receipts[0]!.block_hash,
+    );
+    expect(within(row).getByText(/Block 99999, extrinsic 5/)).toBeInTheDocument();
+    expect(row).toHaveTextContent("Fee refund 2 α · Confirmed");
   });
 
   it("links only well-formed dependency references", async () => {

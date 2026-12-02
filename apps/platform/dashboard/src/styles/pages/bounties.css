@@ -187,3 +187,18 @@
     min-width: 120px;
   }
 }
+
+.bounty-badge.live {
+  color: var(--good);
+  border-color: var(--good);
+  font-weight: 600;
+}
+
+.bounty-notice.live {
+  border-inline-start: 3px solid var(--good);
+}
+
+.bounty-receipt {
+  display: block;
+  overflow-wrap: anywhere;
+}
