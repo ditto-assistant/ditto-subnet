@@ -6,6 +6,9 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 from ditto.api_models.miner_ditto_link import (
+    ColdkeyDittoLinkResponse,
+    ColdkeyDittoLinkStartResponse,
+    ColdkeyDittoLinkView,
     MinerDittoLinkAttemptResponse,
     MinerDittoLinkResponse,
     MinerDittoLinkStartResponse,
@@ -217,3 +220,72 @@ def test_expired_session_asks_for_login_again(capsys) -> None:
     ):
         assert run(_args(link_command="status")) == 1
     assert "run `ditto login` again" in capsys.readouterr().err
+
+
+def test_coldkey_link_with_enable_payments_and_status_unlink(capsys) -> None:
+    import bittensor
+
+    coldkey = bittensor.Keypair.create_from_uri("//CliColdkey")
+    attempt_id = uuid4()
+    now = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
+    ck_view = ColdkeyDittoLinkView(
+        miner_coldkey=coldkey.ss58_address,
+        ditto_user_id="ditto-user-99",
+        ditto_email="cold@example.com",
+        granted_scopes=["openid", "email", "credits:spend"],
+        credits_spend_enabled=True,
+        linked_via="cli",
+        created_at=now,
+        updated_at=now,
+    )
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.start_coldkey_ditto_link.return_value = ColdkeyDittoLinkStartResponse(
+        attempt_id=attempt_id,
+        authorize_url="https://api.heyditto.ai/authorize?client_id=dittobench&scope=openid+email+credits%3Aspend",
+        expires_in=600,
+        requested_scopes=["openid", "email", "credits:spend"],
+        poll_token="poll-tok",
+    )
+    client.get_coldkey_ditto_link_attempt.side_effect = [
+        MinerDittoLinkAttemptResponse(
+            attempt_id=attempt_id,
+            subject_kind="coldkey",
+            status="authenticated",
+            ditto_user_id="ditto-user-99",
+            ditto_email="cold@example.com",
+            miner_coldkey=coldkey.ss58_address,
+            granted_scopes=["openid", "email", "credits:spend"],
+            credits_spend_enabled=True,
+        )
+    ]
+    client.confirm_coldkey_ditto_link.return_value = MinerDittoLinkAttemptResponse(
+        attempt_id=attempt_id,
+        subject_kind="coldkey",
+        status="linked",
+        miner_coldkey=coldkey.ss58_address,
+        credits_spend_enabled=True,
+        coldkey_link=ck_view,
+    )
+    client.get_coldkey_ditto_link.return_value = ColdkeyDittoLinkResponse(
+        enabled=True, allow_spend_scope=True, link=ck_view
+    )
+    with (
+        patch(
+            "ditto.miner_cli.commands.link_ditto._load_coldkey_keypair",
+            return_value=coldkey,
+        ),
+        patch("ditto.miner_cli.commands.link_ditto.ApiClient", return_value=client),
+        patch("sys.stdin.isatty", return_value=False),
+    ):
+        assert run(_args(coldkey=True, enable_payments=True, yes=True)) == 0
+        assert run(_args(link_command="status", coldkey=True)) == 0
+        assert run(_args(link_command="unlink", coldkey=True)) == 0
+    out = capsys.readouterr().out
+    assert "[credits:spend enabled]" in out
+    assert f"unlinked the Ditto account from coldkey {coldkey.ss58_address}" in out
+    start_body = client.start_coldkey_ditto_link.call_args.kwargs["body"]
+    assert start_body.miner_coldkey == coldkey.ss58_address
+    assert start_body.enable_payments is True
+    client.confirm_coldkey_ditto_link.assert_called_once()
+    client.delete_coldkey_ditto_link.assert_called_once()

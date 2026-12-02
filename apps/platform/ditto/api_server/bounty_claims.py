@@ -238,6 +238,7 @@ async def hold_claim(
     github: GithubLinkClient,
     body: BountyClaimRequest,
     netuid: int,
+    live_funding_enabled: bool = False,
     clock: Callable[[], datetime] | None = None,
 ) -> BountyClaimView:
     """Verify a signed claim and hold one open slot for its fee payment."""
@@ -295,7 +296,7 @@ async def hold_claim(
         if retry is not None:
             return retry
         current = await _current_revision(session, bounty_id)
-        _check_terms(current, body)
+        _check_terms(current, body, live_funding_enabled=live_funding_enabled)
         _check_not_reviewer(current, body)
         if await claims_paused(session, bounty_id):
             raise HTTPException(409, "new claims are paused for this bounty")
@@ -333,7 +334,7 @@ async def hold_claim(
             # The lock may have waited; the hold starts once it is held.
             now = (clock or utcnow)()
             revision = await _current_revision(session, bounty_id)
-            _check_terms(revision, body)
+            _check_terms(revision, body, live_funding_enabled=live_funding_enabled)
             _check_not_reviewer(revision, body)
             if await claims_paused(session, bounty_id):
                 raise HTTPException(409, "new claims are paused for this bounty")
@@ -451,14 +452,19 @@ async def hold_claim(
         return retry
 
 
-def _check_terms(revision: BountyRevision, body: BountyClaimRequest) -> None:
+def _check_terms(
+    revision: BountyRevision,
+    body: BountyClaimRequest,
+    *,
+    live_funding_enabled: bool = False,
+) -> None:
     if (revision.revision, revision.spec_digest) != (body.revision, body.spec_digest):
         raise HTTPException(
             409,
             f"bounty terms changed: review revision {revision.revision} "
             f"({revision.spec_digest}) and sign a claim for it",
         )
-    if revision.funding_mode != "rehearsal":
+    if revision.funding_mode != "rehearsal" and not live_funding_enabled:
         raise HTTPException(409, "live bounty funding is not enabled")
 
 
@@ -515,6 +521,10 @@ async def confirm_claim(
         fee = await verifier.verify(body.receipt, claim=claim)
     except BountyFeeRejected as exc:
         raise HTTPException(402, str(exc)) from exc
+    except ChainError:
+        raise HTTPException(
+            503, "finalized fee verification unavailable; retry"
+        ) from None
     if fee.payer_coldkey != claim.payee_coldkey or (
         fee.amount_alpha_rao != claim.fee_alpha_rao
     ):

@@ -524,6 +524,18 @@ class ApiServerConfig:
     github_link: GithubLinkConfig = field(default_factory=GithubLinkConfig)
     """Server-side GitHub OAuth; disabled until an identity-only app is configured."""
 
+    bounty_live_funding_enabled: bool = False
+    """Allow publishing/claiming live-funded bounties with Finney chain fee
+    verification and custody/manual-reconciled payouts
+    (``DITTO_BOUNTY_LIVE_FUNDING_ENABLED``). Off by default until explicit
+    operator authorization."""
+
+    bounty_award_funding_coldkey: str | None = None
+    """Configured SS58 coldkey (or proxy ``real``) expected as the source of
+    live bounty award transfers (``DITTO_BOUNTY_AWARD_FUNDING_COLDKEY``).
+    Refunds verify against each revision's ``fee_escrow_coldkey``; awards
+    verify against this coldkey and fail closed when unset."""
+
     dashboard_enabled: bool = True
     """Serve the public dashboard SPA (``dashboard/index.html``) at ``/``.
 
@@ -1023,6 +1035,13 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         ),
         ditto_link=parse_ditto_link_config_from_env(),
         github_link=parse_github_link_config_from_env(),
+        bounty_live_funding_enabled=(
+            os.environ.get("DITTO_BOUNTY_LIVE_FUNDING_ENABLED", "false").strip().lower()
+            in _TRUTHY
+        ),
+        bounty_award_funding_coldkey=(
+            os.environ.get("DITTO_BOUNTY_AWARD_FUNDING_COLDKEY", "").strip() or None
+        ),
         dashboard_enabled=dashboard_enabled,
         dashboard_wandb_url=dashboard_wandb_url,
         top5_backoff_base=top5_backoff_base,
@@ -1109,6 +1128,10 @@ def parse_ditto_link_config_from_env() -> DittoLinkConfig:
         ).strip(),
         scopes=os.environ.get("DITTO_LINK_SCOPES", "openid email").strip()
         or "openid email",
+        allow_spend_scope=(
+            os.environ.get("DITTO_LINK_ALLOW_SPEND_SCOPE", "false").strip().lower()
+            in _TRUTHY
+        ),
         timeout_seconds=timeout_seconds,
         callback_challenge_token=os.environ.get(
             "DITTO_CALLBACK_CHALLENGE_TOKEN", ""
@@ -1170,6 +1193,12 @@ def check_config(config: ApiServerConfig) -> None:
         )
     if auth.hotkey is not None and not _SS58_RE.fullmatch(auth.hotkey):
         raise ApiServerConfigError("SCREENER_HOTKEY is not a valid SS58 address")
+    if config.bounty_award_funding_coldkey is not None and not _SS58_RE.fullmatch(
+        config.bounty_award_funding_coldkey
+    ):
+        raise ApiServerConfigError(
+            "DITTO_BOUNTY_AWARD_FUNDING_COLDKEY is not a valid SS58 address"
+        )
     if auth.api_token is not None and len(auth.api_token) < 32:
         raise ApiServerConfigError("SCREENER_API_TOKEN must be at least 32 characters")
     if auth.controller_api_token is not None and len(auth.controller_api_token) < 32:

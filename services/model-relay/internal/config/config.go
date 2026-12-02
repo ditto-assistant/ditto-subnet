@@ -124,6 +124,10 @@ type DittoRouterConfig struct {
 	APIKey           string   // DITTO_ROUTER_API_KEY; REQUIRED when Enabled (an owner-minted app endpoint key)
 	OnBehalfOfHeader string   // DITTO_ROUTER_ON_BEHALF_OF_HEADER, default X-Ditto-On-Behalf-Of
 	Lanes            []string // DITTO_ROUTER_LANES csv of {screener, competition}; default empty (nothing routed)
+	// RequireSpendConsent gates Ditto Router routing on a link row whose OAuth
+	// grant includes credits:spend (user-billed endpoints). Default false keeps
+	// sponsor-billed attribution working for identity-only links.
+	RequireSpendConsent bool // DITTO_ROUTER_REQUIRE_SPEND_CONSENT, default false
 	// CompetitionAck is DITTO_ROUTER_COMPETITION_ACK and must equal
 	// CompetitionAckValue before "competition" may appear in Lanes.
 	CompetitionAck string
@@ -554,12 +558,13 @@ func loadDittoRouter(r *envReader) DittoRouterConfig {
 		}
 	}
 	cfg := DittoRouterConfig{
-		Enabled:          r.boolval("DITTO_ROUTER_UPSTREAM_ENABLED", false),
-		URL:              r.str("DITTO_ROUTER_UPSTREAM_URL", "https://inference.heyditto.ai/v1/chat/completions"),
-		APIKey:           r.str("DITTO_ROUTER_API_KEY", ""),
-		OnBehalfOfHeader: r.str("DITTO_ROUTER_ON_BEHALF_OF_HEADER", "X-Ditto-On-Behalf-Of"),
-		Lanes:            lanes,
-		CompetitionAck:   r.str("DITTO_ROUTER_COMPETITION_ACK", ""),
+		Enabled:             r.boolval("DITTO_ROUTER_UPSTREAM_ENABLED", false),
+		URL:                 r.str("DITTO_ROUTER_UPSTREAM_URL", "https://inference.heyditto.ai/v1/chat/completions"),
+		APIKey:              r.str("DITTO_ROUTER_API_KEY", ""),
+		OnBehalfOfHeader:    r.str("DITTO_ROUTER_ON_BEHALF_OF_HEADER", "X-Ditto-On-Behalf-Of"),
+		Lanes:               lanes,
+		RequireSpendConsent: r.boolval("DITTO_ROUTER_REQUIRE_SPEND_CONSENT", false),
+		CompetitionAck:      r.str("DITTO_ROUTER_COMPETITION_ACK", ""),
 	}
 	if !cfg.Enabled {
 		return cfg

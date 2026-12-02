@@ -6972,6 +6972,106 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/coldkey/ditto-link/attempts/{attempt_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Coldkey Link Attempt
+         * @description Poll a coldkey link attempt using the poll_token returned by /start.
+         */
+        get: operations["coldkey_link_attempt_api_v1_coldkey_ditto_link_attempts__attempt_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/coldkey/ditto-link/attempts/{attempt_id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Coldkey Link
+         * @description Finalize a coldkey ↔ Ditto link with a fresh coldkey confirmation signature.
+         */
+        post: operations["confirm_coldkey_link_api_v1_coldkey_ditto_link_attempts__attempt_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/coldkey/ditto-link/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Coldkey Link
+         * @description Begin a two-sided OAuth link proving coldkey control via sr25519 signature.
+         */
+        post: operations["start_coldkey_link_api_v1_coldkey_ditto_link_start_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/coldkey/ditto-link/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Coldkey Link Status
+         * @description Return the active Ditto link for a coldkey after verifying its signature.
+         */
+        post: operations["coldkey_link_status_api_v1_coldkey_ditto_link_status_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/coldkey/ditto-link/unlink": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Unlink Coldkey
+         * @description Revoke a coldkey's Ditto account link with a coldkey signature.
+         */
+        post: operations["unlink_coldkey_api_v1_coldkey_ditto_link_unlink_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/edge/ack": {
         parameters: {
             query?: never;
@@ -7717,13 +7817,7 @@ export interface paths {
         put?: never;
         /**
          * Confirm Link
-         * @description Write the link. Only the holder of the miner session that started the
-         *     attempt can do this, and only for an attempt Ditto has authenticated.
-         *
-         *     The callback is reachable by whoever holds the authorize URL, so it must
-         *     never pair an account with a hotkey on its own: an attacker could start an
-         *     attempt for their hotkey and trick a victim into signing in on it. The
-         *     pairing is confirmed here, by the hotkey side, after seeing who signed in.
+         * @description Write the hotkey link after Ditto-side acceptance and miner confirmation.
          */
         post: operations["confirm_link_api_v1_me_ditto_link_attempts__attempt_id__confirm_post"];
         delete?: never;
@@ -7963,16 +8057,13 @@ export interface paths {
         };
         /**
          * Accept Link Page
-         * @description The Ditto-side half of the pairing: show WHICH hotkey wants this account.
+         * @description The Ditto-side half of the pairing: show WHICH key wants this account.
          */
         get: operations["accept_link_page_api_v1_miner_auth_ditto_accept_get"];
         put?: never;
         /**
          * Accept Link Decide
          * @description Consume the single-use accept token: accept → authenticated, else failed.
-         *
-         *     The token is read only from the form body, so the answering request's
-         *     URL (and the history entry it leaves) carries just ``attempt``.
          */
         post: operations["accept_link_decide_api_v1_miner_auth_ditto_accept_post"];
         delete?: never;
@@ -21292,6 +21383,11 @@ export interface components {
         BountyReconcileRequest: {
             /** Confirmation */
             confirmation: string;
+            /** Manual Outcome */
+            manual_outcome?: ("failed" | "expired") | null;
+            /** Reason */
+            reason?: string | null;
+            receipt?: components["schemas"]["BountyFeeReceipt"] | null;
             /** Rehearsal Outcome */
             rehearsal_outcome?: ("confirmed" | "failed" | "expired" | "unknown") | null;
         };
@@ -23077,6 +23173,140 @@ export interface components {
              * @description Sketch-format version.
              */
             v: number;
+        };
+        /**
+         * ColdkeyDittoLinkConfirmRequest
+         * @description Coldkey-signed confirmation finalizing a coldkey ↔ Ditto link.
+         */
+        ColdkeyDittoLinkConfirmRequest: {
+            /**
+             * Issued At
+             * Format: date-time
+             */
+            issued_at: string;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Nonce
+             * Format: uuid
+             */
+            nonce: string;
+            /** Signature */
+            signature: string;
+        };
+        /** ColdkeyDittoLinkResponse */
+        ColdkeyDittoLinkResponse: {
+            /**
+             * Allow Spend Scope
+             * @default false
+             */
+            allow_spend_scope: boolean;
+            /** Enabled */
+            enabled: boolean;
+            link?: components["schemas"]["ColdkeyDittoLinkView"] | null;
+        };
+        /**
+         * ColdkeyDittoLinkSignedRequest
+         * @description Coldkey-signed status or unlink request.
+         */
+        ColdkeyDittoLinkSignedRequest: {
+            /**
+             * Issued At
+             * Format: date-time
+             */
+            issued_at: string;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Nonce
+             * Format: uuid
+             */
+            nonce: string;
+            /** Signature */
+            signature: string;
+        };
+        /**
+         * ColdkeyDittoLinkStartRequest
+         * @description Coldkey-signed request to begin a direct coldkey ↔ Ditto OAuth link.
+         */
+        ColdkeyDittoLinkStartRequest: {
+            /**
+             * Client
+             * @default cli
+             * @enum {string}
+             */
+            client: "dashboard" | "cli";
+            /**
+             * Enable Payments
+             * @default false
+             */
+            enable_payments: boolean;
+            /**
+             * Issued At
+             * Format: date-time
+             */
+            issued_at: string;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Nonce
+             * Format: uuid
+             */
+            nonce: string;
+            /** Return To */
+            return_to?: string | null;
+            /** Signature */
+            signature: string;
+        };
+        /** ColdkeyDittoLinkStartResponse */
+        ColdkeyDittoLinkStartResponse: {
+            /**
+             * Attempt Id
+             * Format: uuid
+             */
+            attempt_id: string;
+            /** Authorize Url */
+            authorize_url: string;
+            /** Expires In */
+            expires_in: number;
+            /** Poll Token */
+            poll_token: string;
+            /** Requested Scopes */
+            requested_scopes?: string[];
+        };
+        /**
+         * ColdkeyDittoLinkView
+         * @description One coldkey's Ditto account link, proved by coldkey signature + OIDC.
+         */
+        ColdkeyDittoLinkView: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
+            /** Ditto Email */
+            ditto_email?: string | null;
+            /** Ditto User Id */
+            ditto_user_id: string;
+            /** Granted Scopes */
+            granted_scopes?: string[];
+            /**
+             * Linked Via
+             * @enum {string}
+             */
+            linked_via: "dashboard" | "cli";
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
         };
         /** CompetitionBench */
         CompetitionBench: {
@@ -33521,23 +33751,47 @@ export interface components {
              * Format: uuid
              */
             attempt_id: string;
+            coldkey_link?: components["schemas"]["ColdkeyDittoLinkView"] | null;
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
             /** Ditto Email */
             ditto_email?: string | null;
             /** Ditto User Id */
             ditto_user_id?: string | null;
             /** Error */
             error?: string | null;
+            /** Granted Scopes */
+            granted_scopes?: string[];
             link?: components["schemas"]["MinerDittoLinkView"] | null;
+            /** Miner Coldkey */
+            miner_coldkey?: string | null;
             /** Miner Hotkey */
             miner_hotkey?: string | null;
+            /** Requested Scopes */
+            requested_scopes?: string[];
             /**
              * Status
              * @enum {string}
              */
             status: "pending" | "identity_verified" | "authenticated" | "linked" | "failed" | "expired";
+            /**
+             * Subject Kind
+             * @default hotkey
+             * @enum {string}
+             */
+            subject_kind: "hotkey" | "coldkey";
         };
         /** MinerDittoLinkResponse */
         MinerDittoLinkResponse: {
+            /**
+             * Allow Spend Scope
+             * @default false
+             */
+            allow_spend_scope: boolean;
+            coldkey_link?: components["schemas"]["ColdkeyDittoLinkView"] | null;
             /** Enabled */
             enabled: boolean;
             link?: components["schemas"]["MinerDittoLinkView"] | null;
@@ -33550,6 +33804,11 @@ export interface components {
              * @enum {string}
              */
             client: "dashboard" | "cli";
+            /**
+             * Enable Payments
+             * @default false
+             */
+            enable_payments: boolean;
             /** Return To */
             return_to?: string | null;
         };
@@ -33564,6 +33823,8 @@ export interface components {
             authorize_url: string;
             /** Expires In */
             expires_in: number;
+            /** Requested Scopes */
+            requested_scopes?: string[];
         };
         /**
          * MinerDittoLinkView
@@ -33578,10 +33839,17 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
             /** Ditto Email */
             ditto_email?: string | null;
             /** Ditto User Id */
             ditto_user_id: string;
+            /** Granted Scopes */
+            granted_scopes?: string[];
             /**
              * Linked Via
              * @enum {string}
@@ -54215,7 +54483,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 appeal_id: string;
@@ -54307,7 +54574,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 claim_id: string;
@@ -54390,7 +54656,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 claim_id: string;
@@ -54473,7 +54738,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 claim_id: string;
@@ -54565,7 +54829,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 obligation_id: string;
@@ -54648,7 +54911,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 obligation_id: string;
@@ -54791,7 +55053,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -55067,7 +55328,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -55098,6 +55358,15 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -55139,7 +55408,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 slot_id: string;
@@ -55222,7 +55490,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 slot_id: string;
@@ -55305,7 +55572,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 transfer_id: string;
@@ -55338,6 +55604,15 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -55448,7 +55723,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 bounty_id: string;
@@ -55531,7 +55805,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 bounty_id: string;
@@ -55614,7 +55887,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 bounty_id: string;
@@ -55697,7 +55969,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 bounty_id: string;
@@ -66952,6 +67223,171 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+        };
+    };
+    coldkey_link_attempt_api_v1_coldkey_ditto_link_attempts__attempt_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                Authorization?: string | null;
+            };
+            path: {
+                attempt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerDittoLinkAttemptResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_coldkey_link_api_v1_coldkey_ditto_link_attempts__attempt_id__confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                attempt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ColdkeyDittoLinkConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerDittoLinkAttemptResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_coldkey_link_api_v1_coldkey_ditto_link_start_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ColdkeyDittoLinkStartRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ColdkeyDittoLinkStartResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    coldkey_link_status_api_v1_coldkey_ditto_link_status_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ColdkeyDittoLinkSignedRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ColdkeyDittoLinkResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unlink_coldkey_api_v1_coldkey_ditto_link_unlink_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ColdkeyDittoLinkSignedRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

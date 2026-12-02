@@ -322,9 +322,15 @@ platform_ditto_link_issuer: "https://api.heyditto.ai"
 platform_ditto_link_client_id: ""
 platform_ditto_link_redirect_url: ""
 platform_ditto_link_return_url: "https://dittobench.ai/#/reviews"
+platform_ditto_link_allow_spend_scope: false
 platform_ditto_callback_challenge_token: ""
 # Secret Manager id holding the DittoBench app's OIDC client secret; empty = not read.
 secret_ditto_link_client_secret: ""
+
+# Build bounties live funding (Finney chain fee verifier + off-VM manual
+# custody payout reconciliation). Stays false until explicit operator approval.
+platform_bounty_live_funding_enabled: false
+platform_bounty_award_funding_coldkey: ""
 
 # GitHub contributor identity. Values stay empty/off outside activated hosts.
 platform_github_link_enabled: false
@@ -339,6 +345,7 @@ platform_ditto_router_upstream_enabled: false
 # (router.heyditto.ai once canonical, inference.heyditto.ai as its compatibility host).
 platform_ditto_router_upstream_url: "https://inference.heyditto.ai/v1/chat/completions"
 platform_ditto_router_lanes: ""
+platform_ditto_router_require_spend_consent: false
 platform_ditto_router_competition_ack: ""
 # Secret Manager id holding the DittoBench endpoint key used by the relay; empty = not read.
 secret_ditto_router_api_key: ""

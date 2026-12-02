@@ -43,6 +43,9 @@ func (d *Deps) dittoRouterOnBehalfOf(ctx context.Context, agentID pgtype.UUID) (
 	if link.DittoUserID == "" {
 		return "", false
 	}
+	if d.Cfg.DittoRouter.RequireSpendConsent && !link.CreditsSpendEnabled {
+		return "", false
+	}
 	return link.DittoUserID, true
 }
 

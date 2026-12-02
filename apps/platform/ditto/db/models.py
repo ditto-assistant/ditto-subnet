@@ -11456,6 +11456,12 @@ class MinerDittoLink(Base):
     ditto_user_id: Mapped[str] = mapped_column(Text, nullable=False)
     ditto_email: Mapped[str | None] = mapped_column(Text, nullable=True)
     miner_coldkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    granted_scopes: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="openid email"
+    )
+    credits_spend_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
     linked_via: Mapped[str] = mapped_column(Text, nullable=False)
     session_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -11481,6 +11487,69 @@ class MinerDittoLink(Base):
     )
 
 
+class ColdkeyDittoLink(Base):
+    """One coldkey's Ditto product account, bound through coldkey-signed OAuth.
+
+    ``ditto_user_id`` is the verified OIDC subject; ``miner_coldkey`` is proved
+    by a domain-tagged, nonce-protected sr25519 signature from that coldkey.
+    """
+
+    __tablename__ = "coldkey_ditto_links"
+
+    miner_coldkey: Mapped[str] = mapped_column(Text, primary_key=True)
+    ditto_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    ditto_email: Mapped[str | None] = mapped_column(Text, nullable=True)
+    granted_scopes: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="openid email"
+    )
+    credits_spend_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    linked_via: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "length(ditto_user_id) BETWEEN 1 AND 128",
+            name="coldkey_ditto_links_user_id_len",
+        ),
+        CheckConstraint(
+            "linked_via IN ('dashboard', 'cli')",
+            name="coldkey_ditto_links_linked_via_check",
+        ),
+        Index("coldkey_ditto_links_user_idx", "ditto_user_id"),
+    )
+
+
+class ColdkeyDittoLinkNonce(Base):
+    """Used nonces for coldkey-signed Ditto OAuth actions (replay protection)."""
+
+    __tablename__ = "coldkey_ditto_link_nonces"
+
+    nonce: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    miner_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    used_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('start', 'confirm', 'unlink', 'status')",
+            name="coldkey_ditto_link_nonces_action_check",
+        ),
+        Index("coldkey_ditto_link_nonces_used_at_idx", "used_at"),
+    )
+
+
 class MinerDittoLinkAttempt(Base):
     """One authorization-code round trip for a Ditto account link."""
 
@@ -11489,13 +11558,24 @@ class MinerDittoLinkAttempt(Base):
     attempt_id: Mapped[UUID] = mapped_column(
         SaUUID(as_uuid=True), primary_key=True, default=uuid4
     )
-    miner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
-    session_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    subject_kind: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="hotkey"
+    )
+    miner_hotkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    miner_coldkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    session_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True), nullable=True)
     state_hash: Mapped[str] = mapped_column(Text, nullable=False)
     nonce: Mapped[str] = mapped_column(Text, nullable=False)
     code_verifier: Mapped[str] = mapped_column(Text, nullable=False)
     client: Mapped[str] = mapped_column(Text, nullable=False)
     return_to: Mapped[str | None] = mapped_column(Text, nullable=True)
+    requested_scopes: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="openid email"
+    )
+    granted_scopes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    credits_spend_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
     status: Mapped[str] = mapped_column(Text, nullable=False)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     ditto_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -11508,6 +11588,7 @@ class MinerDittoLinkAttempt(Base):
         TIMESTAMP(timezone=True), nullable=True
     )
     browser_binding_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confirm_token_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -11537,8 +11618,24 @@ class MinerDittoLinkAttempt(Base):
             "'failed', 'expired')",
             name="miner_ditto_link_attempts_status_check",
         ),
+        CheckConstraint(
+            "subject_kind IN ('hotkey', 'coldkey')",
+            name="miner_ditto_link_attempts_subject_kind_check",
+        ),
+        CheckConstraint(
+            "(subject_kind = 'hotkey' AND miner_hotkey IS NOT NULL "
+            "AND session_id IS NOT NULL) "
+            "OR (subject_kind = 'coldkey' AND miner_coldkey IS NOT NULL)",
+            name="miner_ditto_link_attempts_subject_check",
+        ),
         UniqueConstraint("state_hash", name="miner_ditto_link_attempts_state_key"),
         Index("miner_ditto_link_attempts_hotkey_idx", "miner_hotkey", "created_at"),
+        Index(
+            "miner_ditto_link_attempts_coldkey_idx",
+            "miner_coldkey",
+            "created_at",
+            postgresql_where=text("miner_coldkey IS NOT NULL"),
+        ),
     )
 
 
@@ -14165,6 +14262,12 @@ class BountyTransfer(Base):
     block_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     block_number: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     extrinsic_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dispatched_block_number: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
+    abandon_scan_through_block: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     dispatched_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False
@@ -14185,11 +14288,26 @@ class BountyTransfer(Base):
             " AND (state IN ('dispatched','uncertain')) = (settled_at IS NULL)",
             name="transfer",
         ),
+        CheckConstraint(
+            "dispatched_block_number IS NULL OR dispatched_block_number > 0",
+            name="bounty_transfers_dispatched_block_positive",
+        ),
+        CheckConstraint(
+            "abandon_scan_through_block IS NULL OR abandon_scan_through_block > 0",
+            name="bounty_transfers_abandon_scan_block_positive",
+        ),
         Index(
             "bounty_transfers_live_idx",
             "obligation_id",
             unique=True,
             postgresql_where=text("state IN ('dispatched','uncertain','confirmed')"),
+        ),
+        Index(
+            "bounty_transfers_live_receipt_idx",
+            "block_hash",
+            "extrinsic_index",
+            unique=True,
+            postgresql_where=text("block_hash IS NOT NULL AND simulated = false"),
         ),
     )
 
@@ -14208,6 +14326,7 @@ class BountyTransferReconciliation(Base):
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     # The rehearsal outcome requested; None for a live executor's chain lookup.
     requested: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     state: Mapped[str] = mapped_column(Text, nullable=False)
     recorded_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False
