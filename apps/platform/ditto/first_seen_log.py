@@ -137,7 +137,7 @@ def compute_owner_commitment(owner_key: str, *, hmac_key: bytes) -> str:
 class FirstSeenSigner:
     """Ed25519 signing key + keyed owner-commitment secret for the first-seen log."""
 
-    private_key: Ed25519PrivateKey
+    private: Ed25519PrivateKey
     public_key: bytes
     key_id: str
     owner_hmac_key: bytes
@@ -166,7 +166,7 @@ class FirstSeenSigner:
             if item.strip()
         )
         return cls(
-            private_key=private,
+            private=private,
             public_key=pub,
             key_id=signer_key_id(pub),
             owner_hmac_key=hmac_key,
@@ -192,14 +192,12 @@ class FirstSeenSigner:
     def sign_entry_hash(self, entry_hash: str) -> str:
         if not _is_hex(entry_hash, length=64):
             raise ValueError("entry_hash must be 64 lowercase hex characters")
-        return self.private_key.sign(
-            _ENTRY_SIG_DOMAIN + bytes.fromhex(entry_hash)
-        ).hex()
+        return self.private.sign(_ENTRY_SIG_DOMAIN + bytes.fromhex(entry_hash)).hex()
 
     def sign_checkpoint_hash(self, checkpoint_hash: str) -> str:
         if not _is_hex(checkpoint_hash, length=64):
             raise ValueError("checkpoint_hash must be 64 lowercase hex characters")
-        return self.private_key.sign(
+        return self.private.sign(
             _CHECKPOINT_SIG_DOMAIN + bytes.fromhex(checkpoint_hash)
         ).hex()
 
