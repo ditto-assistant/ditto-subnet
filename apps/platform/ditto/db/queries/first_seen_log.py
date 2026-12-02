@@ -71,6 +71,7 @@ def entry_to_leaf(row: FirstSeenLogEntry) -> FirstSeenLeaf:
         leaf_hash=row.leaf_hash,
         signer_key_id=row.signer_key_id,
         entry_signature=row.entry_signature,
+        backfilled=row.backfilled,
     )
 
 
@@ -147,6 +148,7 @@ async def append_first_seen_entry_with_status(
         owner_key=owner_key,
         uploaded_at=stamped,
         prev_entry_hash=prev_hash,
+        backfilled=backfilled,
     )
     row = FirstSeenLogEntry(
         seq=leaf.seq,

@@ -104,9 +104,13 @@ def decide_strictly_before(
 ) -> OrderingDecision:
     """Pure ordering predicate used by both agent and generator copy checks.
 
-    When ``seq_by_id`` is ``None`` (authority flag off) or either artifact lacks
-    a first-seen log entry (pre-log legacy row), falls back to the exact DB
-    timestamp + UUID tie-break chronology.
+    Matches :func:`ditto.api_server.unreleased_copy._before`:
+    - When ``seq_by_id`` is ``None`` (authority off) or neither artifact has a
+      live log entry, falls back to DB timestamp + UUID tie-break chronology.
+    - When both artifacts have live log entries, compares ``seq``.
+    - Under mixed log coverage (exactly one live-logged artifact), unlogged
+      artifacts strictly precede live-logged artifacts regardless of timestamps
+      so ordering stays transitive.
     """
     if seq_by_id is not None:
         seq_a = seq_by_id.get(earlier_id)
@@ -118,12 +122,19 @@ def decide_strictly_before(
                 earlier_seq=seq_a,
                 later_seq=seq_b,
             )
+        if (seq_a is None) != (seq_b is None):
+            return OrderingDecision(
+                strictly_before=seq_a is None,
+                basis="first_seen_log",
+                earlier_seq=seq_a,
+                later_seq=seq_b,
+            )
     return OrderingDecision(
         strictly_before=(earlier_uploaded_at, earlier_id.int)
         < (later_uploaded_at, later_id.int),
         basis="db_timestamp",
-        earlier_seq=seq_by_id.get(earlier_id) if seq_by_id is not None else None,
-        later_seq=seq_by_id.get(later_id) if seq_by_id is not None else None,
+        earlier_seq=None,
+        later_seq=None,
     )
 
 

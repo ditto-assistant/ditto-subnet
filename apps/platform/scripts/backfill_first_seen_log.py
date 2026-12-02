@@ -77,8 +77,8 @@ async def apply_backfill_batch(
             signer=signer,
             artifact_id=artifact_id,
             lane=lane,
-            source_sha256=source_sha256,
-            tree_sha256=tree_sha256,
+            source_sha256=source_sha256.lower(),
+            tree_sha256=(tree_sha256.lower() if tree_sha256 is not None else None),
             owner_key=owner_key,
             uploaded_at=uploaded_at,
             backfilled=True,
@@ -158,7 +158,7 @@ async def _run(
                     _utc(agent.created_at),
                     "agent",
                     agent.agent_id,
-                    agent.sha256,
+                    agent.sha256.lower(),
                     None,
                     emission_owner(
                         miner_hotkey=agent.miner_hotkey,
@@ -174,8 +174,8 @@ async def _run(
                     _utc(gen.submitted_at),
                     "generator",
                     gen.submission_id,
-                    gen.source_sha256,
-                    gen.tree_sha256,
+                    gen.source_sha256.lower(),
+                    (gen.tree_sha256.lower() if gen.tree_sha256 is not None else None),
                     gen.owner_key,
                 )
             )

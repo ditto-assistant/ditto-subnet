@@ -219,6 +219,7 @@ class FirstSeenLeaf:
     leaf_hash: str
     signer_key_id: str
     entry_signature: str
+    backfilled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -243,6 +244,7 @@ class FirstSeenLeaf:
             leaf_hash=str(data["leaf_hash"]),
             signer_key_id=str(data["signer_key_id"]),
             entry_signature=str(data["entry_signature"]),
+            backfilled=bool(data.get("backfilled", False)),
         )
 
 
@@ -362,6 +364,7 @@ def leaf_hash_preimage(
     owner_commitment: str,
     uploaded_at: str,
     prev_entry_hash: str,
+    backfilled: bool = False,
 ) -> dict[str, Any]:
     return {
         "schema_version": schema_version,
@@ -373,6 +376,7 @@ def leaf_hash_preimage(
         "owner_commitment": owner_commitment,
         "uploaded_at": uploaded_at,
         "prev_entry_hash": prev_entry_hash,
+        "backfilled": backfilled,
     }
 
 
@@ -387,6 +391,7 @@ def compute_entry_hash(
     owner_commitment: str,
     uploaded_at: str,
     prev_entry_hash: str,
+    backfilled: bool = False,
 ) -> str:
     body = leaf_hash_preimage(
         schema_version=schema_version,
@@ -398,6 +403,7 @@ def compute_entry_hash(
         owner_commitment=owner_commitment,
         uploaded_at=uploaded_at,
         prev_entry_hash=prev_entry_hash,
+        backfilled=backfilled,
     )
     return hashlib.sha256(_ENTRY_HASH_DOMAIN + _canonical_json(body)).hexdigest()
 
@@ -428,6 +434,7 @@ def checkpoint_hash_preimage(
     prev_checkpoint_hash: str,
     published_at: str,
     signer_key_id: str,
+    chain_anchor_tx: str | None = None,
 ) -> dict[str, Any]:
     return {
         "schema_version": schema_version,
@@ -440,6 +447,7 @@ def checkpoint_hash_preimage(
         "prev_checkpoint_hash": prev_checkpoint_hash,
         "published_at": published_at,
         "signer_key_id": signer_key_id,
+        "chain_anchor_tx": chain_anchor_tx,
     }
 
 
@@ -455,6 +463,7 @@ def compute_checkpoint_hash(
     prev_checkpoint_hash: str,
     published_at: str,
     signer_key_id: str,
+    chain_anchor_tx: str | None = None,
 ) -> str:
     body = checkpoint_hash_preimage(
         schema_version=schema_version,
@@ -467,6 +476,7 @@ def compute_checkpoint_hash(
         prev_checkpoint_hash=prev_checkpoint_hash,
         published_at=published_at,
         signer_key_id=signer_key_id,
+        chain_anchor_tx=chain_anchor_tx,
     )
     return hashlib.sha256(_CHECKPOINT_HASH_DOMAIN + _canonical_json(body)).hexdigest()
 
@@ -482,6 +492,7 @@ def sign_entry(
     owner_key: str,
     uploaded_at: datetime | str,
     prev_entry_hash: str,
+    backfilled: bool = False,
 ) -> FirstSeenLeaf:
     """Create and sign one append-only first-seen leaf."""
     if seq < 1:
@@ -510,6 +521,7 @@ def sign_entry(
         owner_commitment=owner_commitment,
         uploaded_at=uploaded_iso,
         prev_entry_hash=prev_entry_hash,
+        backfilled=backfilled,
     )
     leaf_hash = compute_leaf_hash(entry_hash)
     signature = signer.sign_entry_hash(entry_hash)
@@ -527,6 +539,7 @@ def sign_entry(
         leaf_hash=leaf_hash,
         signer_key_id=signer.key_id,
         entry_signature=signature,
+        backfilled=backfilled,
     )
 
 
@@ -568,6 +581,7 @@ def sign_checkpoint(
         prev_checkpoint_hash=prev_checkpoint_hash,
         published_at=published_iso,
         signer_key_id=signer.key_id,
+        chain_anchor_tx=chain_anchor_tx,
     )
     sig = signer.sign_checkpoint_hash(cp_hash)
     return FirstSeenCheckpointData(
@@ -774,6 +788,7 @@ def verify_leaf(
         owner_commitment=leaf.owner_commitment,
         uploaded_at=uploaded_iso,
         prev_entry_hash=leaf.prev_entry_hash,
+        backfilled=leaf.backfilled,
     )
     if not hmac.compare_digest(recomputed_entry, leaf.entry_hash):
         return VerificationResult(False, "entry_hash mismatch")
@@ -876,6 +891,7 @@ def verify_checkpoint(
         prev_checkpoint_hash=checkpoint.prev_checkpoint_hash,
         published_at=published_iso,
         signer_key_id=checkpoint.signer_key_id,
+        chain_anchor_tx=checkpoint.chain_anchor_tx,
     )
     if not hmac.compare_digest(recomputed, checkpoint.checkpoint_hash):
         return VerificationResult(False, "checkpoint_hash mismatch")
@@ -1019,6 +1035,17 @@ def verify_ordering(
         )
     seq_a = earlier_proof.leaf.seq
     seq_b = later_proof.leaf.seq
+    if earlier_proof.leaf.backfilled or later_proof.leaf.backfilled:
+        return OrderingVerificationResult(
+            ok=False,
+            strictly_before=False,
+            earlier_seq=seq_a,
+            later_seq=seq_b,
+            reason=(
+                "cannot prove live upload ordering from a backfilled entry "
+                "(append seq reflects backfill time, not live upload order)"
+            ),
+        )
     if (earlier_proof.leaf.lane, earlier_proof.leaf.artifact_id) == (
         later_proof.leaf.lane,
         later_proof.leaf.artifact_id,

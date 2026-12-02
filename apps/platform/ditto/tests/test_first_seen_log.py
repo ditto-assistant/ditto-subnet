@@ -573,3 +573,109 @@ def test_unreleased_copy_and_shared_authority_use_first_seen_seq() -> None:
     )
     assert dec_on.basis == "first_seen_log"
     assert dec_on.strictly_before is True
+
+    # Mixed coverage: unlogged artifact strictly precedes live-logged artifact
+    # regardless of timestamps, matching unreleased_copy._before.
+    unlogged_id = uuid4()
+    dec_mixed_a = decide_strictly_before(
+        earlier_id=unlogged_id,
+        earlier_uploaded_at=t_late,
+        later_id=cand_id,
+        later_uploaded_at=t_early,
+        seq_by_id={cand_id: 1},
+    )
+    assert dec_mixed_a.basis == "first_seen_log"
+    assert dec_mixed_a.strictly_before is True
+    assert dec_mixed_a.earlier_seq is None and dec_mixed_a.later_seq == 1
+
+    dec_mixed_b = decide_strictly_before(
+        earlier_id=cand_id,
+        earlier_uploaded_at=t_early,
+        later_id=unlogged_id,
+        later_uploaded_at=t_late,
+        seq_by_id={cand_id: 1},
+    )
+    assert dec_mixed_b.basis == "first_seen_log"
+    assert dec_mixed_b.strictly_before is False
+
+
+def test_checkpoint_authenticates_chain_anchor_tx_and_ordering_rejects_backfilled() -> (
+    None
+):
+    signer = FirstSeenSigner.from_seeds(_SEED_A)
+    pub = [signer.public_key_hex]
+    t0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+    live = sign_entry(
+        signer,
+        seq=1,
+        artifact_id=str(uuid4()),
+        lane="agent",
+        source_sha256="1" * 64,
+        tree_sha256=None,
+        owner_key="owner_live",
+        uploaded_at=t0,
+        prev_entry_hash=GENESIS_HASH,
+        backfilled=False,
+    )
+    backfilled = sign_entry(
+        signer,
+        seq=2,
+        artifact_id=str(uuid4()),
+        lane="agent",
+        source_sha256="2" * 64,
+        tree_sha256=None,
+        owner_key="owner_hist",
+        uploaded_at=datetime(2026, 11, 1, 12, 0, 0, tzinfo=UTC),
+        prev_entry_hash=live.entry_hash,
+        backfilled=True,
+    )
+    assert verify_leaf(live, trusted_public_keys=pub).ok is True
+    assert verify_leaf(backfilled, trusted_public_keys=pub).ok is True
+    # Flipping backfilled invalidates the signed leaf digest.
+    assert (
+        verify_leaf(replace(backfilled, backfilled=False), trusted_public_keys=pub).ok
+        is False
+    )
+
+    leaves = [live.leaf_hash, backfilled.leaf_hash]
+    cp = sign_checkpoint(
+        signer,
+        checkpoint_id=1,
+        tree_size=2,
+        head_entry_hash=backfilled.entry_hash,
+        root_hash=merkle_root(leaves),
+        prev_checkpoint_hash=GENESIS_HASH,
+        published_at=t0,
+        chain_anchor_tx="0xanchor1234",
+    )
+    assert verify_checkpoint(cp, trusted_public_keys=pub).ok is True
+    # Tampering with chain_anchor_tx (mutating or clearing) fails verification.
+    assert (
+        verify_checkpoint(
+            replace(cp, chain_anchor_tx="0xfabricated"), trusted_public_keys=pub
+        ).ok
+        is False
+    )
+    assert (
+        verify_checkpoint(replace(cp, chain_anchor_tx=None), trusted_public_keys=pub).ok
+        is False
+    )
+
+    # Offline ordering refuses to treat a backfilled entry as live chronology.
+    proof_live = FirstSeenInclusionProof(
+        leaf=live,
+        checkpoint=cp,
+        leaf_index=0,
+        audit_path=merkle_inclusion_path(leaves, 0),
+    )
+    proof_backfilled = FirstSeenInclusionProof(
+        leaf=backfilled,
+        checkpoint=cp,
+        leaf_index=1,
+        audit_path=merkle_inclusion_path(leaves, 1),
+    )
+    assert verify_inclusion_proof(proof_backfilled, trusted_public_keys=pub).ok is True
+    ord_res = verify_ordering(proof_live, proof_backfilled, trusted_public_keys=pub)
+    assert ord_res.ok is False
+    assert ord_res.strictly_before is False
+    assert ord_res.reason is not None and "backfilled" in ord_res.reason

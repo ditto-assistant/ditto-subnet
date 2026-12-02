@@ -52,6 +52,7 @@ def _leaf_model(row: FirstSeenLogEntry) -> FirstSeenLeafModel:
         leaf_hash=row.leaf_hash,
         signer_key_id=row.signer_key_id,
         entry_signature=row.entry_signature,
+        backfilled=row.backfilled,
     )
 
 

@@ -37,6 +37,7 @@ const sampleProofResponse = {
       leaf_hash: 'f'.repeat(64),
       signer_key_id: '1'.repeat(64),
       entry_signature: '2'.repeat(128),
+      backfilled: false,
     },
     checkpoint: {
       schema_version: 1,

@@ -783,6 +783,7 @@ async def test_idle_checkpoint_batch_proof_and_backfill_chronology(
     assert body["total_matches"] == 3
     assert len(body["matches"]) == 3
     assert all(m["verified"] is True for m in body["matches"])
+    assert [m["leaf"]["backfilled"] for m in body["matches"]] == [False, True, True]
     leaf_scans = [
         q for q in sql_log if q.startswith("SELECT first_seen_log_entries.leaf_hash ")
     ]
@@ -839,6 +840,7 @@ async def test_idle_checkpoint_batch_proof_and_backfill_chronology(
     spec.loader.exec_module(backfill_mod)
 
     fresh_id = uuid.uuid4()
+    legacy_upper_id = uuid.uuid4()
     batch = [
         # Already logged (simulates concurrent live upload / backfill after snapshot).
         (
@@ -858,6 +860,15 @@ async def test_idle_checkpoint_batch_proof_and_backfill_chronology(
             None,
             "5SyntheticFreshCold000000000000000000000000000003",
         ),
+        # Legacy row with uppercase SHA-256 hex digest must normalize cleanly.
+        (
+            t0,
+            "agent",
+            legacy_upper_id,
+            "F" * 64,
+            None,
+            "5SyntheticLegacyCold00000000000000000000000000004",
+        ),
     ]
     async with session_maker() as session, session.begin():
         appended, cp2 = await backfill_mod.apply_backfill_batch(
@@ -866,5 +877,5 @@ async def test_idle_checkpoint_batch_proof_and_backfill_chronology(
             batch=batch,
             publish_checkpoint=True,
         )
-    assert appended == 1
-    assert cp2 is not None and cp2.tree_size == 4
+    assert appended == 2
+    assert cp2 is not None and cp2.tree_size == 5

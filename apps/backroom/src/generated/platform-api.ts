@@ -27706,6 +27706,11 @@ export interface components {
              * Format: uuid
              */
             artifact_id: string;
+            /**
+             * Backfilled
+             * @default false
+             */
+            backfilled: boolean;
             /** Entry Hash */
             entry_hash: string;
             /** Entry Signature */

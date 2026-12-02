@@ -52,6 +52,7 @@ export const firstSeenLeafSchema = z.object({
   leaf_hash: z.string().regex(sha256Pattern),
   signer_key_id: z.string().regex(sha256Pattern),
   entry_signature: z.string().regex(ed25519SigPattern),
+  backfilled: z.boolean().default(false),
 })
 
 export const firstSeenMerkleStepSchema = z.object({

@@ -69,6 +69,7 @@ class FirstSeenLeafModel(BaseModel):
     leaf_hash: str = Field(pattern=_SHA256)
     signer_key_id: str = Field(pattern=_SHA256)
     entry_signature: str = Field(pattern=_ED25519_SIG)
+    backfilled: bool = False
 
 
 class FirstSeenMerkleStepModel(BaseModel):
