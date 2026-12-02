@@ -284,30 +284,38 @@ class ManualBountyTransferExecutor:
             and _int_arg(args, "alpha_amount") == obligation.amount_alpha_rao
         )
 
-    async def _ensure_no_finalized_payout_since_dispatch(
+    async def _scan_finalized_payouts_since_dispatch(
         self,
         *,
         obligation: BountyObligation,
         expected_source: str,
         dispatched_block_number: int,
+        scanned_through_block: int | None,
         used_receipts: frozenset[tuple[str, int]],
-    ) -> None:
+    ) -> tuple[bool, int | None]:
+        """Scan up to ``_max_abandon_scan_blocks`` finalized blocks since dispatch.
+
+        Returns ``(complete, new_scanned_through_block)``. If a matching
+        finalized ``transfer_stake`` is found in the scanned chunk, raises
+        HTTP 409 naming the receipt so the operator reconciles instead of
+        abandoning. When the dispatch is older than one chunk, returns
+        ``(False, chunk_end)`` so the caller checkpoints progress and retries
+        until the entire finalized range through head has been verified.
+        """
         chain = _resolve_chain(self._chain)
         try:
             head = await chain.get_finalized_block()
         except (ChainError, ExtrinsicNotFoundError) as exc:
             raise HTTPException(503, "finalized chain scan unavailable; retry") from exc
-        if head.number < dispatched_block_number:
-            return
-        span = head.number - dispatched_block_number + 1
-        if span > self._max_abandon_scan_blocks:
-            raise HTTPException(
-                409,
-                f"cannot scan {span} finalized blocks since dispatch "
-                f"(limit {self._max_abandon_scan_blocks}); inspect the chain "
-                "before abandoning",
-            )
-        for block_num in range(dispatched_block_number, head.number + 1):
+        start_block = (
+            max(dispatched_block_number, scanned_through_block + 1)
+            if scanned_through_block is not None
+            else dispatched_block_number
+        )
+        if head.number < start_block:
+            return True, scanned_through_block
+        chunk_end = min(head.number, start_block + self._max_abandon_scan_blocks - 1)
+        for block_num in range(start_block, chunk_end + 1):
             try:
                 block_hash = (await chain.get_finalized_block_hash(block_num)).lower()
                 extrinsics = await chain.get_block_extrinsics(block_num, block_hash)
@@ -337,6 +345,7 @@ class ManualBountyTransferExecutor:
                         f"found at block {block_num} ({block_hash}) extrinsic "
                         f"{ext.extrinsic_index}; reconcile with that receipt instead",
                     )
+        return chunk_end >= head.number, chunk_end
 
     async def execute(
         self,
@@ -369,6 +378,7 @@ class ManualBountyTransferExecutor:
         manual_outcome: str | None = None,
         fee_escrow_coldkey: str | None = None,
         dispatched_block_number: int | None = None,
+        scanned_through_block: int | None = None,
         used_receipts: frozenset[tuple[str, int]] = frozenset(),
     ) -> TransferOutcome:
         if rehearsal is not None:
@@ -389,13 +399,16 @@ class ManualBountyTransferExecutor:
                     "live transfer is missing its dispatched_block_number; "
                     "cannot scan finalized blocks before abandoning",
                 )
-            await self._ensure_no_finalized_payout_since_dispatch(
+            complete, new_scanned = await self._scan_finalized_payouts_since_dispatch(
                 obligation=obligation,
                 expected_source=expected_source,
                 dispatched_block_number=dispatched_block_number,
+                scanned_through_block=scanned_through_block,
                 used_receipts=used_receipts,
             )
-            return TransferOutcome(manual_outcome)
+            if not complete:
+                return TransferOutcome("uncertain", scanned_through_block=new_scanned)
+            return TransferOutcome(manual_outcome, scanned_through_block=new_scanned)
         if receipt is None:
             return TransferOutcome("uncertain")
         expected_source = self._expected_source_coldkey(obligation, fee_escrow_coldkey)

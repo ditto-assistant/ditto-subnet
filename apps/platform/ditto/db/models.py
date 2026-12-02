@@ -11546,6 +11546,7 @@ class ColdkeyDittoLinkNonce(Base):
             "action IN ('start', 'confirm', 'unlink', 'status')",
             name="coldkey_ditto_link_nonces_action_check",
         ),
+        Index("coldkey_ditto_link_nonces_used_at_idx", "used_at"),
     )
 
 
@@ -14264,6 +14265,9 @@ class BountyTransfer(Base):
     dispatched_block_number: Mapped[int | None] = mapped_column(
         BigInteger, nullable=True
     )
+    abandon_scan_through_block: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     dispatched_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False
@@ -14287,6 +14291,10 @@ class BountyTransfer(Base):
         CheckConstraint(
             "dispatched_block_number IS NULL OR dispatched_block_number > 0",
             name="bounty_transfers_dispatched_block_positive",
+        ),
+        CheckConstraint(
+            "abandon_scan_through_block IS NULL OR abandon_scan_through_block > 0",
+            name="bounty_transfers_abandon_scan_block_positive",
         ),
         Index(
             "bounty_transfers_live_idx",

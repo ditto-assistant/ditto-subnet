@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
 from ditto.db.models import (
@@ -18,6 +18,12 @@ from ditto.db.models import (
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
+
+# Coldkey signatures are accepted up to 24h old + 5m future skew. Keep consumed
+# nonces beyond that full replay window (25h 5m) so pruning can never drop a
+# nonce while its signature would still verify.
+COLDKEY_NONCE_RETENTION = timedelta(hours=25, minutes=5)
+COLDKEY_NONCE_PRUNE_BATCH_SIZE = 100
 
 
 async def get_link(session: AsyncSession, *, hotkey: str) -> MinerDittoLink | None:
@@ -190,6 +196,41 @@ async def revoke_coldkey_link(
     return (await session.execute(stmt)).first() is not None
 
 
+async def prune_expired_coldkey_link_nonces(
+    session: AsyncSession,
+    *,
+    now: datetime,
+    retention: timedelta = COLDKEY_NONCE_RETENTION,
+    limit: int = COLDKEY_NONCE_PRUNE_BATCH_SIZE,
+) -> int:
+    """Delete one bounded batch of expired coldkey replay nonces."""
+    if retention <= timedelta(0):
+        raise ValueError("retention must be positive")
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    cutoff = now - retention
+    result = await session.execute(
+        text(
+            """
+            WITH expired AS (
+                SELECT nonce
+                FROM coldkey_ditto_link_nonces
+                WHERE used_at < :cutoff
+                ORDER BY used_at, nonce
+                LIMIT :limit
+                FOR UPDATE SKIP LOCKED
+            )
+            DELETE FROM coldkey_ditto_link_nonces AS nonces
+            USING expired
+            WHERE nonces.nonce = expired.nonce
+            RETURNING nonces.nonce
+            """
+        ),
+        {"cutoff": cutoff, "limit": limit},
+    )
+    return len(result.all())
+
+
 async def record_coldkey_link_nonce(
     session: AsyncSession,
     *,
@@ -197,15 +238,19 @@ async def record_coldkey_link_nonce(
     coldkey: str,
     action: str,
     now: datetime,
+    retention: timedelta = COLDKEY_NONCE_RETENTION,
 ) -> bool:
-    """Atomically claim ``nonce``; returns ``False`` if already used."""
+    """Atomically claim ``nonce`` and prune one bounded batch of expired nonces."""
     stmt = (
         insert(ColdkeyDittoLinkNonce)
         .values(nonce=nonce, miner_coldkey=coldkey, action=action, used_at=now)
         .on_conflict_do_nothing(index_elements=[ColdkeyDittoLinkNonce.nonce])
         .returning(ColdkeyDittoLinkNonce.nonce)
     )
-    return (await session.execute(stmt)).first() is not None
+    claimed = (await session.execute(stmt)).first() is not None
+    if claimed:
+        await prune_expired_coldkey_link_nonces(session, now=now, retention=retention)
+    return claimed
 
 
 async def create_attempt(

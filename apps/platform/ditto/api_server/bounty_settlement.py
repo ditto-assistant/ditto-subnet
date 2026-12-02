@@ -39,6 +39,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from sqlalchemy import exists, func, select
+from sqlalchemy.exc import IntegrityError
 
 from ditto.api_models.bounty import (
     BountyApprovalRequest,
@@ -110,6 +111,7 @@ class TransferOutcome:
     block_hash: str | None = None
     block_number: int | None = None
     extrinsic_index: int | None = None
+    scanned_through_block: int | None = None
 
 
 class BountyTransferExecutor(Protocol):
@@ -149,6 +151,7 @@ class BountyTransferExecutor(Protocol):
         manual_outcome: str | None = None,
         fee_escrow_coldkey: str | None = None,
         dispatched_block_number: int | None = None,
+        scanned_through_block: int | None = None,
         used_receipts: frozenset[tuple[str, int]] = frozenset(),
     ) -> TransferOutcome: ...
 
@@ -190,6 +193,7 @@ class SimulatedTransferExecutor:
         manual_outcome: str | None = None,
         fee_escrow_coldkey: str | None = None,
         dispatched_block_number: int | None = None,
+        scanned_through_block: int | None = None,
         used_receipts: frozenset[tuple[str, int]] = frozenset(),
     ) -> TransferOutcome:
         del (
@@ -197,6 +201,7 @@ class SimulatedTransferExecutor:
             manual_outcome,
             fee_escrow_coldkey,
             dispatched_block_number,
+            scanned_through_block,
             used_receipts,
         )
         return self._outcome(transfer_id, rehearsal)
@@ -779,6 +784,10 @@ async def _record_outcome(
                 "uncertain": "transfer_uncertain",
             }[outcome.state]
             _event(session, claim, kind, now, obligation_id=obligation.obligation_id)
+        if outcome.scanned_through_block is not None and not settled:
+            previous = transfer.abandon_scan_through_block or 0
+            if outcome.scanned_through_block > previous:
+                transfer.abandon_scan_through_block = outcome.scanned_through_block
         if reconciled_by is not None:
             # Every reconciliation is recorded with its operator, including a
             # check that leaves the transfer uncertain.
@@ -792,28 +801,73 @@ async def _record_outcome(
                     recorded_at=now,
                 )
             )
-        await session.flush()
+        try:
+            await session.flush()
+        except IntegrityError as exc:
+            constraint = getattr(exc.orig, "constraint_name", None)
+            if (
+                outcome.state == "confirmed"
+                and not transfer.simulated
+                and (
+                    constraint == "bounty_transfers_live_receipt_idx"
+                    or "bounty_transfers_live_receipt_idx" in str(exc)
+                )
+            ):
+                raise HTTPException(
+                    409,
+                    "this transfer receipt already settled another bounty transfer",
+                ) from None
+            raise
         return await obligation_view(session, obligation, await current_policy(session))
 
 
 async def _dispatch_chain_context(
     maker: async_sessionmaker[AsyncSession],
     chain: ChainClient,
+    executor: Any,
     obligation_id: UUID,
+    body: BountyDispatchRequest,
 ) -> tuple[str | None, int | None]:
-    """Read finalized chain owner (for awards) and finalized block (for live payouts).
+    """Preflight deterministic checks, then read chain state without holding locks.
 
-    Read before the settlement transaction so no DB lock is held across chain RPC.
+    Deterministic state/round/mode/confirmation conflicts fail immediately before
+    any chain RPC so chain outages never mask a 400/409. All checks are
+    revalidated under the bounty lock inside ``dispatch_obligation``.
     """
     async with maker() as session:
         obligation = await session.get(BountyObligation, obligation_id)
         if obligation is None:
             raise HTTPException(404, "bounty obligation not found")
+        needs_chain_rpc = obligation.kind == "award" or not obligation.simulated
+        if not needs_chain_rpc:
+            return None, None
+        active_executor = _resolve_executor(executor, simulated=obligation.simulated)
+        _check_outcome(active_executor, body.rehearsal_outcome)
+        if obligation.simulated != active_executor.simulated:
+            raise HTTPException(
+                409, "this obligation and the transfer executor differ in funding mode"
+            )
+        state = await obligation_state(
+            session, obligation, await current_policy(session)
+        )
+        if state.state != "approved":
+            raise HTTPException(
+                409, f"only an approved obligation is dispatched; it is {state.state}"
+            )
+        if body.round != state.round:
+            raise HTTPException(409, f"dispatch round {state.round} of this obligation")
+        _confirm(
+            body.confirmation,
+            bounty_dispatch_confirmation(
+                obligation_id=obligation_id, round_number=body.round
+            ),
+        )
         simulated = obligation.simulated
         hotkey: str | None = None
         if obligation.kind == "award":
             claim = await session.get(BountyClaim, obligation.claim_id)
-            assert claim is not None
+            if claim is None:
+                raise HTTPException(409, "award obligation references a missing claim")
             hotkey = claim.hotkey
     owner: str | None = None
     if hotkey is not None:
@@ -850,7 +904,7 @@ async def dispatch_obligation(
     """Dispatch an approved round once; record the outcome, or uncertainty."""
     now = _now(clock)
     owner, dispatched_block_number = await _dispatch_chain_context(
-        maker, chain, obligation_id
+        maker, chain, executor, obligation_id, body
     )
     async with maker() as session, session.begin():
         obligation, claim = await _locked_obligation(session, obligation_id)
@@ -960,6 +1014,7 @@ async def reconcile_transfer(
         assert revision is not None
         fee_escrow_coldkey = revision.fee_escrow_coldkey
         dispatched_block_number = transfer.dispatched_block_number
+        scanned_through_block = transfer.abandon_scan_through_block
         if body.manual_outcome is not None and not transfer.simulated:
             rows = (
                 await session.execute(
@@ -987,6 +1042,7 @@ async def reconcile_transfer(
             manual_outcome=body.manual_outcome,
             fee_escrow_coldkey=fee_escrow_coldkey,
             dispatched_block_number=dispatched_block_number,
+            scanned_through_block=scanned_through_block,
             used_receipts=used_receipts,
         )
     except HTTPException:

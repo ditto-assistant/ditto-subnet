@@ -176,10 +176,17 @@ CREATE FUNCTION public.bounty_transfer_outcome_only() RETURNS trigger
           IF OLD.state = 'uncertain' AND NEW.state = 'dispatched' THEN
             RAISE EXCEPTION 'an uncertain bounty transfer cannot return to dispatched';
           END IF;
+          IF OLD.abandon_scan_through_block IS NOT NULL
+             AND (NEW.abandon_scan_through_block IS NULL
+                  OR NEW.abandon_scan_through_block < OLD.abandon_scan_through_block)
+          THEN
+            RAISE EXCEPTION 'abandon_scan_through_block cannot move backwards';
+          END IF;
           IF to_jsonb(NEW) - 'state' - 'block_hash' - 'block_number'
-               - 'extrinsic_index' - 'settled_at'
+               - 'extrinsic_index' - 'settled_at' - 'abandon_scan_through_block'
              IS DISTINCT FROM to_jsonb(OLD) - 'state' - 'block_hash'
                - 'block_number' - 'extrinsic_index' - 'settled_at'
+               - 'abandon_scan_through_block'
           THEN
             RAISE EXCEPTION 'only a bounty transfer outcome can change';
           END IF;
@@ -2345,6 +2352,8 @@ CREATE TABLE public.bounty_transfers (
     dispatched_at timestamp with time zone NOT NULL,
     settled_at timestamp with time zone,
     dispatched_block_number bigint,
+    abandon_scan_through_block bigint,
+    CONSTRAINT ck_bounty_transfers_bounty_transfers_abandon_scan_block_55bc CHECK (((abandon_scan_through_block IS NULL) OR (abandon_scan_through_block > 0))),
     CONSTRAINT ck_bounty_transfers_bounty_transfers_dispatched_block_positive CHECK (((dispatched_block_number IS NULL) OR (dispatched_block_number > 0))),
     CONSTRAINT ck_bounty_transfers_transfer CHECK (((state = ANY (ARRAY['dispatched'::text, 'confirmed'::text, 'failed'::text, 'expired'::text, 'uncertain'::text])) AND (round > 0) AND ((state = 'confirmed'::text) = (block_hash IS NOT NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((block_hash IS NULL) = (block_number IS NULL)) AND ((state = ANY (ARRAY['dispatched'::text, 'uncertain'::text])) = (settled_at IS NULL))))
 );
@@ -13593,6 +13602,13 @@ CREATE UNIQUE INDEX coding_shadow_tickets_claim_instance_key ON public.coding_sh
 --
 
 CREATE INDEX coding_shadow_tickets_validator_deadline_idx ON public.coding_shadow_tickets USING btree (validator_hotkey, deadline);
+
+
+--
+-- Name: coldkey_ditto_link_nonces_used_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX coldkey_ditto_link_nonces_used_at_idx ON public.coldkey_ditto_link_nonces USING btree (used_at);
 
 
 --

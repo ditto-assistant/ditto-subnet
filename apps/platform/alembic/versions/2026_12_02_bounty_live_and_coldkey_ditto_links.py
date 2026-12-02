@@ -33,11 +33,49 @@ def upgrade() -> None:
         "bounty_transfers",
         sa.Column("dispatched_block_number", sa.BigInteger(), nullable=True),
     )
+    op.add_column(
+        "bounty_transfers",
+        sa.Column("abandon_scan_through_block", sa.BigInteger(), nullable=True),
+    )
     op.create_check_constraint(
         "bounty_transfers_dispatched_block_positive",
         "bounty_transfers",
         "dispatched_block_number IS NULL OR dispatched_block_number > 0",
     )
+    op.create_check_constraint(
+        "bounty_transfers_abandon_scan_block_positive",
+        "bounty_transfers",
+        "abandon_scan_through_block IS NULL OR abandon_scan_through_block > 0",
+    )
+    op.execute("""
+        CREATE OR REPLACE FUNCTION bounty_transfer_outcome_only()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF TG_OP = 'DELETE' THEN
+            RAISE EXCEPTION 'bounty transfers cannot be deleted';
+          END IF;
+          IF OLD.state NOT IN ('dispatched', 'uncertain') THEN
+            RAISE EXCEPTION 'a settled bounty transfer cannot change';
+          END IF;
+          IF OLD.state = 'uncertain' AND NEW.state = 'dispatched' THEN
+            RAISE EXCEPTION 'an uncertain bounty transfer cannot return to dispatched';
+          END IF;
+          IF OLD.abandon_scan_through_block IS NOT NULL
+             AND (NEW.abandon_scan_through_block IS NULL
+                  OR NEW.abandon_scan_through_block < OLD.abandon_scan_through_block)
+          THEN
+            RAISE EXCEPTION 'abandon_scan_through_block cannot move backwards';
+          END IF;
+          IF to_jsonb(NEW) - 'state' - 'block_hash' - 'block_number'
+               - 'extrinsic_index' - 'settled_at' - 'abandon_scan_through_block'
+             IS DISTINCT FROM to_jsonb(OLD) - 'state' - 'block_hash'
+               - 'block_number' - 'extrinsic_index' - 'settled_at'
+               - 'abandon_scan_through_block'
+          THEN
+            RAISE EXCEPTION 'only a bounty transfer outcome can change';
+          END IF;
+          RETURN NEW;
+        END $$""")
     op.add_column(
         "bounty_transfer_reconciliations",
         sa.Column("reason", sa.Text(), nullable=True),
@@ -203,9 +241,18 @@ def upgrade() -> None:
             name="coldkey_ditto_link_nonces_action_check",
         ),
     )
+    op.create_index(
+        "coldkey_ditto_link_nonces_used_at_idx",
+        "coldkey_ditto_link_nonces",
+        ["used_at"],
+    )
 
 
 def downgrade() -> None:
+    op.drop_index(
+        "coldkey_ditto_link_nonces_used_at_idx",
+        table_name="coldkey_ditto_link_nonces",
+    )
     op.drop_table("coldkey_ditto_link_nonces")
     op.drop_index("coldkey_ditto_links_user_idx", table_name="coldkey_ditto_links")
     op.drop_table("coldkey_ditto_links")
@@ -250,10 +297,38 @@ def downgrade() -> None:
     op.drop_column("miner_ditto_links", "credits_spend_enabled")
     op.drop_column("miner_ditto_links", "granted_scopes")
     op.drop_column("bounty_transfer_reconciliations", "reason")
+    op.execute("""
+        CREATE OR REPLACE FUNCTION bounty_transfer_outcome_only()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF TG_OP = 'DELETE' THEN
+            RAISE EXCEPTION 'bounty transfers cannot be deleted';
+          END IF;
+          IF OLD.state NOT IN ('dispatched', 'uncertain') THEN
+            RAISE EXCEPTION 'a settled bounty transfer cannot change';
+          END IF;
+          IF OLD.state = 'uncertain' AND NEW.state = 'dispatched' THEN
+            RAISE EXCEPTION 'an uncertain bounty transfer cannot return to dispatched';
+          END IF;
+          IF to_jsonb(NEW) - 'state' - 'block_hash' - 'block_number'
+               - 'extrinsic_index' - 'settled_at'
+             IS DISTINCT FROM to_jsonb(OLD) - 'state' - 'block_hash'
+               - 'block_number' - 'extrinsic_index' - 'settled_at'
+          THEN
+            RAISE EXCEPTION 'only a bounty transfer outcome can change';
+          END IF;
+          RETURN NEW;
+        END $$""")
+    op.drop_constraint(
+        "bounty_transfers_abandon_scan_block_positive",
+        "bounty_transfers",
+        type_="check",
+    )
     op.drop_constraint(
         "bounty_transfers_dispatched_block_positive",
         "bounty_transfers",
         type_="check",
     )
+    op.drop_column("bounty_transfers", "abandon_scan_through_block")
     op.drop_column("bounty_transfers", "dispatched_block_number")
     op.drop_index("bounty_transfers_live_receipt_idx", table_name="bounty_transfers")

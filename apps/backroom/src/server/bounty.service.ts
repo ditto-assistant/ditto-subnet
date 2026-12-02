@@ -506,8 +506,8 @@ export async function reconcileBountyTransfer(actor: string, rawInput: unknown) 
   if (input.receipt !== undefined && input.manualOutcome !== undefined) {
     throw new Error('provide either receipt or manualOutcome, not both')
   }
-  if (input.manualOutcome !== undefined && !input.reason?.trim()) {
-    throw new Error('manualOutcome requires a non-blank reason')
+  if (input.manualOutcome !== undefined && (!input.reason?.trim() || input.reason.trim().length < 8)) {
+    throw new Error('manualOutcome requires a non-blank reason of at least 8 characters')
   }
   const outcome = await platformAdminWrite(`${ADMIN}/transfers/${input.transferId}/reconcile`, {
     actor,

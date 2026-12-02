@@ -387,6 +387,26 @@ describe('bounty write inputs', () => {
         confirmation: `ABANDON BOUNTY TRANSFER ${TRANSFER} NOT SENT`,
       }),
     ],
+    [
+      'reconcile rejects manualOutcome with reason shorter than 8 characters',
+      () => reconcileBountyTransfer(ACTOR, {
+        claimId: CLAIM,
+        transferId: TRANSFER,
+        manualOutcome: 'failed',
+        reason: 'too_short_trimmed'.slice(0, 5),
+        confirmation: `ABANDON BOUNTY TRANSFER ${TRANSFER} NOT SENT`,
+      }),
+    ],
+    [
+      'reconcile rejects manualOutcome with whitespace-padded short reason',
+      () => reconcileBountyTransfer(ACTOR, {
+        claimId: CLAIM,
+        transferId: TRANSFER,
+        manualOutcome: 'failed',
+        reason: '   abc   ',
+        confirmation: `ABANDON BOUNTY TRANSFER ${TRANSFER} NOT SENT`,
+      }),
+    ],
   ])('%s before any request', async (_name, run) => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)

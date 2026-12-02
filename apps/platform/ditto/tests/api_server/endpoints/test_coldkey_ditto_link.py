@@ -458,3 +458,61 @@ async def test_coldkey_signature_verification_offloads_to_thread(
     # Missing Authorization header on attempt poll still returns 401.
     no_auth = await client.get(f"/api/v1/coldkey/ditto-link/attempts/{uuid4()}")
     assert no_auth.status_code == 401
+
+
+async def test_coldkey_nonce_retention_prunes_expired_and_keeps_active(session_maker):
+    from datetime import timedelta
+
+    from ditto.db.models import ColdkeyDittoLinkNonce
+    from ditto.db.queries.miner_ditto_links import (
+        COLDKEY_NONCE_RETENTION,
+        record_coldkey_link_nonce,
+    )
+
+    now = datetime.now(UTC)
+    expired_nonce = uuid4()
+    active_nonce = uuid4()
+    fresh_nonce = uuid4()
+    coldkey = bittensor.Keypair.create_from_uri("//ColdkeyRetention").ss58_address
+
+    async with session_maker() as session, session.begin():
+        # Seed one expired nonce (past retention) and one still inside the
+        # replay-protection window.
+        assert await record_coldkey_link_nonce(
+            session,
+            nonce=expired_nonce,
+            coldkey=coldkey,
+            action="status",
+            now=now - COLDKEY_NONCE_RETENTION - timedelta(minutes=1),
+        )
+        assert await record_coldkey_link_nonce(
+            session,
+            nonce=active_nonce,
+            coldkey=coldkey,
+            action="status",
+            now=now - timedelta(hours=23),
+        )
+
+    async with session_maker() as session, session.begin():
+        # Recording a fresh nonce prunes expired rows while keeping active ones.
+        assert await record_coldkey_link_nonce(
+            session,
+            nonce=fresh_nonce,
+            coldkey=coldkey,
+            action="status",
+            now=now,
+        )
+        assert await session.get(ColdkeyDittoLinkNonce, expired_nonce) is None
+        assert await session.get(ColdkeyDittoLinkNonce, active_nonce) is not None
+        assert await session.get(ColdkeyDittoLinkNonce, fresh_nonce) is not None
+        # Active nonce still blocks replay.
+        assert (
+            await record_coldkey_link_nonce(
+                session,
+                nonce=active_nonce,
+                coldkey=coldkey,
+                action="status",
+                now=now,
+            )
+            is False
+        )

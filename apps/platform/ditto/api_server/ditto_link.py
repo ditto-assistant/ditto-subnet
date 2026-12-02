@@ -278,7 +278,12 @@ class DittoLinkClient:
         await self._client.aclose()
 
     def resolve_requested_scopes(self, *, enable_payments: bool) -> tuple[str, ...]:
-        base = list(parse_scopes(self.config.scopes)) or ["openid", "email"]
+        # Never let configured base scopes bypass the payment-opt-in gate:
+        # credits:spend is requested only when allow_spend_scope AND enable_payments.
+        base = [s for s in parse_scopes(self.config.scopes) if s != SPEND_SCOPE] or [
+            "openid",
+            "email",
+        ]
         if enable_payments:
             if not self.config.allow_spend_scope:
                 raise DittoLinkRejected(
