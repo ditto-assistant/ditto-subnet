@@ -11,218 +11,265 @@ SN-520:
 2. Add nullable copy-hold columns and partial index to ``generator_submissions``
    so unreleased-copy holds pause qualification without altering the closed
    ``status`` vocabulary or rejecting the submission.
-3. Create ``generator_distinctive_items`` and
-   ``generator_unreleased_copy_signals`` for the generator unreleased-copy
+3. Create ``generator_distinctive_items`` (with a GIN index on ``item_keys``)
+   and ``generator_unreleased_copy_signals`` for the generator unreleased-copy
    signal (mirroring the agent lane).
+
+Every step runs inside an ``autocommit_block`` in its own short, idempotent
+transaction (``IF NOT EXISTS`` / ``IF EXISTS``) under ``run_with_retry``
+(3s ``lock_timeout`` + backoff on lock contention) or ``CONCURRENTLY`` with
+``pg_index.indisvalid`` recovery, so a timeout or interruption at any point
+can be safely retried without stranding partial DDL or invalid indexes.
 """
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Sequence
 
-import sqlalchemy as sa
-from sqlalchemy.dialects import postgresql
+from sqlalchemy import exc, text
 
 from alembic import op
+from ditto.db.migration_lock import (
+    LOCK_TIMEOUT,
+    MAX_ATTEMPTS,
+    backoff_delay,
+    is_retryable,
+    run_with_retry,
+    sqlstate,
+)
 
 revision: str = "c4e8d2a19f05"
 down_revision: str | Sequence[str] | None = "5e2a8f4c1d90"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
+log = logging.getLogger("alembic.lock")
+
 _AUDIT_TABLE = "artifact_fetch_audit"
-_AUDIT_KIND_CHECK = "artifact_fetch_audit_requester_kind_check"
-# Naming-convention-resolved PostgreSQL identifier for _AUDIT_KIND_CHECK.
+# Naming-convention-resolved PostgreSQL identifier for
+# artifact_fetch_audit_requester_kind_check.
 _AUDIT_KIND_CHECK_PG = "ck_artifact_fetch_audit_artifact_fetch_audit_requester__148f"
+_AUDIT_SHA_INDEX = "artifact_fetch_audit_sha_idx"
+_HELD_INDEX = "generator_submissions_copy_held_idx"
+
+_INDEX_STATE_SQL = """
+SELECT i.indisvalid
+  FROM pg_index i
+  JOIN pg_class c ON c.oid = i.indexrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = current_schema()
+   AND c.relname = :name
+"""
+
+
+def _index_state(bind, name: str) -> bool | None:  # noqa: ANN001 -- alembic bind
+    """``True`` valid, ``False`` invalid leftover, ``None`` absent."""
+    row = bind.execute(text(_INDEX_STATE_SQL), {"name": name}).first()
+    return None if row is None else bool(row[0])
+
+
+def _run_concurrently(bind, statement: str, what: str) -> None:  # noqa: ANN001
+    """Run one ``CONCURRENTLY`` statement under ``lock_timeout`` with retry."""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            bind.exec_driver_sql(f"SET lock_timeout = '{LOCK_TIMEOUT}'")
+            try:
+                bind.exec_driver_sql(statement)
+            finally:
+                bind.exec_driver_sql("RESET lock_timeout")
+            return
+        except exc.DBAPIError as error:
+            if not is_retryable(error) or attempt == MAX_ATTEMPTS:
+                raise
+            delay = backoff_delay(attempt)
+            log.warning(
+                "%s: %s on attempt %d/%d; retrying in %.1fs",
+                what,
+                sqlstate(error),
+                attempt,
+                MAX_ATTEMPTS,
+                delay,
+            )
+            time.sleep(delay)
+
+
+def _ensure_concurrent_index(bind, name: str, target: str) -> None:  # noqa: ANN001
+    """Build one index ``CONCURRENTLY``, dropping any INVALID leftover first."""
+    state = _index_state(bind, name)
+    if state is False:
+        log.warning("%s is INVALID from an interrupted build; rebuilding", name)
+        _run_concurrently(
+            bind,
+            f"DROP INDEX CONCURRENTLY IF EXISTS {name}",
+            f"drop invalid {name}",
+        )
+        state = None
+    if state is None:
+        _run_concurrently(
+            bind,
+            f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} {target}",
+            f"create {name}",
+        )
+    if _index_state(bind, name) is not True:
+        raise RuntimeError(f"{name} did not come up valid; re-run the migration")
 
 
 def upgrade() -> None:
-    # Bound table lock waits on hot existing tables (artifact_fetch_audit and
-    # generator_submissions) so contention fails fast instead of queueing writers.
-    op.execute("SET LOCAL lock_timeout = '3s'")
-
-    # 1. Artifact fetch audit: add generator_scorer requester kind as NOT VALID
-    # so the exclusive ALTER does not scan existing rows; validated concurrently
-    # below under SHARE UPDATE EXCLUSIVE.
-    op.drop_constraint(_AUDIT_KIND_CHECK, _AUDIT_TABLE, type_="check")
-    op.create_check_constraint(
-        _AUDIT_KIND_CHECK,
-        _AUDIT_TABLE,
-        "requester_kind IN ("
-        "'validator', 'screener', 'admin', 'public', 'miner', 'generator_scorer'"
-        ")",
-        postgresql_not_valid=True,
-    )
-
-    # 2. Generator submission hold columns (all nullable: metadata-only on PG 11+).
-    op.add_column(
-        "generator_submissions",
-        sa.Column("copy_held_at", sa.TIMESTAMP(timezone=True), nullable=True),
-    )
-    op.add_column(
-        "generator_submissions",
-        sa.Column("copy_hold_reason", sa.Text(), nullable=True),
-    )
-    op.add_column(
-        "generator_submissions",
-        sa.Column(
-            "copy_hold_matched_submission_id",
-            postgresql.UUID(as_uuid=True),
-            nullable=True,
-        ),
-    )
-    op.add_column(
-        "generator_submissions",
-        sa.Column("copy_hold_cleared_at", sa.TIMESTAMP(timezone=True), nullable=True),
-    )
-    op.add_column(
-        "generator_submissions",
-        sa.Column("copy_hold_cleared_by", sa.Text(), nullable=True),
-    )
-
-    # 3. Generator distinctive items table (empty table: GIN index is instant).
-    op.create_table(
-        "generator_distinctive_items",
-        sa.Column("submission_id", postgresql.UUID(as_uuid=True), primary_key=True),
-        sa.Column("items_version", sa.Text(), nullable=False),
-        sa.Column(
-            "item_keys",
-            postgresql.ARRAY(sa.BigInteger()),
-            nullable=False,
-        ),
-        sa.Column("item_count", sa.Integer(), nullable=False),
-        sa.Column("error", sa.Text(), nullable=True),
-        sa.Column(
-            "indexed_at",
-            sa.TIMESTAMP(timezone=True),
-            nullable=False,
-            server_default=sa.func.now(),
-        ),
-        sa.ForeignKeyConstraint(
-            ["submission_id"],
-            ["generator_submissions.submission_id"],
-            ondelete="CASCADE",
-        ),
-    )
-    op.create_index(
-        "generator_distinctive_items_keys_gin_idx",
-        "generator_distinctive_items",
-        ["item_keys"],
-        postgresql_using="gin",
-    )
-
-    # 4. Generator unreleased-copy signals table.
-    op.create_table(
-        "generator_unreleased_copy_signals",
-        sa.Column("submission_id", postgresql.UUID(as_uuid=True), nullable=False),
-        sa.Column("signal_version", sa.Text(), nullable=False),
-        sa.Column("mode", sa.Text(), nullable=False),
-        sa.Column("threshold", sa.Float(), nullable=False),
-        sa.Column("flagged", sa.Boolean(), nullable=False),
-        sa.Column("top_score", sa.Float(), nullable=False),
-        sa.Column(
-            "top_matched_submission_id",
-            postgresql.UUID(as_uuid=True),
-            nullable=True,
-        ),
-        sa.Column("compared_submission_count", sa.Integer(), nullable=False),
-        sa.Column("candidate_item_count", sa.Integer(), nullable=False),
-        sa.Column(
-            "evidence",
-            postgresql.JSONB(astext_type=sa.Text()),
-            nullable=False,
-        ),
-        sa.Column(
-            "computed_at",
-            sa.TIMESTAMP(timezone=True),
-            nullable=False,
-            server_default=sa.func.now(),
-        ),
-        sa.PrimaryKeyConstraint("submission_id", "signal_version"),
-        sa.ForeignKeyConstraint(
-            ["submission_id"],
-            ["generator_submissions.submission_id"],
-            ondelete="CASCADE",
-        ),
-        sa.CheckConstraint(
-            "mode IN ('shadow', 'enforce')",
-            name="generator_unreleased_copy_signals_mode_check",
-        ),
-    )
-    op.create_index(
-        "generator_unreleased_copy_signals_flagged_idx",
-        "generator_unreleased_copy_signals",
-        ["signal_version", "flagged", "top_score"],
-    )
-
-    # 5. Validate widened check under SHARE UPDATE EXCLUSIVE and build indexes
-    # on existing tables CONCURRENTLY so live writes never stall.
+    bind = op.get_bind()
     with op.get_context().autocommit_block():
-        op.execute("SET lock_timeout = '3s'")
-        try:
-            op.execute(
-                f"ALTER TABLE {_AUDIT_TABLE} VALIDATE CONSTRAINT {_AUDIT_KIND_CHECK_PG}"
-            )
-            op.create_index(
-                "artifact_fetch_audit_sha_idx",
-                _AUDIT_TABLE,
-                ["artifact_sha256", "fetched_at"],
-                postgresql_concurrently=True,
-                if_not_exists=True,
-            )
-            op.create_index(
-                "generator_submissions_copy_held_idx",
-                "generator_submissions",
-                ["copy_held_at"],
-                postgresql_where=sa.text(
-                    "status = 'active' AND copy_held_at IS NOT NULL"
-                ),
-                postgresql_concurrently=True,
-                if_not_exists=True,
-            )
-        finally:
-            op.execute("RESET lock_timeout")
+        # 1. Artifact fetch audit: widen requester_kind check as NOT VALID in
+        # its own short transaction, then validate under SHARE UPDATE EXCLUSIVE.
+        run_with_retry(
+            bind,
+            [
+                f"ALTER TABLE {_AUDIT_TABLE} "
+                f"DROP CONSTRAINT IF EXISTS {_AUDIT_KIND_CHECK_PG}, "
+                f"ADD CONSTRAINT {_AUDIT_KIND_CHECK_PG} CHECK ("
+                "requester_kind IN ("
+                "'validator', 'screener', 'admin', 'public', 'miner', "
+                "'generator_scorer'"
+                ")) NOT VALID"
+            ],
+            "widen artifact_fetch_audit.requester_kind check",
+        )
+        run_with_retry(
+            bind,
+            [f"ALTER TABLE {_AUDIT_TABLE} VALIDATE CONSTRAINT {_AUDIT_KIND_CHECK_PG}"],
+            "validate artifact_fetch_audit.requester_kind check",
+        )
+
+        # 2. Generator submission hold columns (all nullable: metadata-only on PG 11+).
+        run_with_retry(
+            bind,
+            [
+                "ALTER TABLE generator_submissions "
+                "ADD COLUMN IF NOT EXISTS copy_held_at TIMESTAMP WITH TIME ZONE, "
+                "ADD COLUMN IF NOT EXISTS copy_hold_reason TEXT, "
+                "ADD COLUMN IF NOT EXISTS copy_hold_matched_submission_id UUID, "
+                "ADD COLUMN IF NOT EXISTS copy_hold_cleared_at "
+                "TIMESTAMP WITH TIME ZONE, "
+                "ADD COLUMN IF NOT EXISTS copy_hold_cleared_by TEXT"
+            ],
+            "add generator_submissions copy-hold columns",
+        )
+
+        # 3. Generator distinctive items table + GIN index on item_keys.
+        run_with_retry(
+            bind,
+            [
+                """
+                CREATE TABLE IF NOT EXISTS generator_distinctive_items (
+                    submission_id UUID NOT NULL,
+                    items_version TEXT NOT NULL,
+                    item_keys BIGINT[] NOT NULL,
+                    item_count INTEGER NOT NULL,
+                    error TEXT,
+                    indexed_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+                    PRIMARY KEY (submission_id),
+                    FOREIGN KEY (submission_id)
+                        REFERENCES generator_submissions (submission_id)
+                        ON DELETE CASCADE
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS generator_distinctive_items_keys_gin_idx "
+                "ON generator_distinctive_items USING gin (item_keys)",
+            ],
+            "create generator_distinctive_items table",
+        )
+
+        # 4. Generator unreleased-copy signals table + flagged index.
+        run_with_retry(
+            bind,
+            [
+                """
+                CREATE TABLE IF NOT EXISTS generator_unreleased_copy_signals (
+                    submission_id UUID NOT NULL,
+                    signal_version TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    threshold DOUBLE PRECISION NOT NULL,
+                    flagged BOOLEAN NOT NULL,
+                    top_score DOUBLE PRECISION NOT NULL,
+                    top_matched_submission_id UUID,
+                    compared_submission_count INTEGER NOT NULL,
+                    candidate_item_count INTEGER NOT NULL,
+                    evidence JSONB NOT NULL,
+                    computed_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+                    PRIMARY KEY (submission_id, signal_version),
+                    FOREIGN KEY (submission_id)
+                        REFERENCES generator_submissions (submission_id)
+                        ON DELETE CASCADE,
+                    CONSTRAINT generator_unreleased_copy_signals_mode_check
+                        CHECK (mode IN ('shadow', 'enforce'))
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS "
+                "generator_unreleased_copy_signals_flagged_idx "
+                "ON generator_unreleased_copy_signals "
+                "(signal_version, flagged, top_score)",
+            ],
+            "create generator_unreleased_copy_signals table",
+        )
+
+        # 5. Build indexes on existing tables CONCURRENTLY with invalid-index
+        # recovery so live writes never stall and retries always converge.
+        _ensure_concurrent_index(
+            bind,
+            _AUDIT_SHA_INDEX,
+            f"ON {_AUDIT_TABLE} (artifact_sha256, fetched_at)",
+        )
+        _ensure_concurrent_index(
+            bind,
+            _HELD_INDEX,
+            "ON generator_submissions (copy_held_at) "
+            "WHERE status = 'active' AND copy_held_at IS NOT NULL",
+        )
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
     with op.get_context().autocommit_block():
-        op.execute("SET lock_timeout = '3s'")
-        try:
-            op.drop_index(
-                "artifact_fetch_audit_sha_idx",
-                table_name=_AUDIT_TABLE,
-                postgresql_concurrently=True,
-                if_exists=True,
-            )
-            op.drop_index(
-                "generator_submissions_copy_held_idx",
-                table_name="generator_submissions",
-                postgresql_concurrently=True,
-                if_exists=True,
-            )
-        finally:
-            op.execute("RESET lock_timeout")
-    op.execute("SET LOCAL lock_timeout = '3s'")
-    op.drop_index(
-        "generator_unreleased_copy_signals_flagged_idx",
-        table_name="generator_unreleased_copy_signals",
-    )
-    op.drop_table("generator_unreleased_copy_signals")
-    op.drop_index(
-        "generator_distinctive_items_keys_gin_idx",
-        table_name="generator_distinctive_items",
-    )
-    op.drop_table("generator_distinctive_items")
-    op.drop_column("generator_submissions", "copy_hold_cleared_by")
-    op.drop_column("generator_submissions", "copy_hold_cleared_at")
-    op.drop_column("generator_submissions", "copy_hold_matched_submission_id")
-    op.drop_column("generator_submissions", "copy_hold_reason")
-    op.drop_column("generator_submissions", "copy_held_at")
-    op.drop_constraint(_AUDIT_KIND_CHECK, _AUDIT_TABLE, type_="check")
-    # Retain historical generator_scorer audit rows while restoring the old check.
-    op.create_check_constraint(
-        _AUDIT_KIND_CHECK,
-        _AUDIT_TABLE,
-        "requester_kind IN ('validator', 'screener', 'admin', 'public', 'miner')",
-        postgresql_not_valid=True,
-    )
+        _run_concurrently(
+            bind,
+            f"DROP INDEX CONCURRENTLY IF EXISTS {_AUDIT_SHA_INDEX}",
+            f"drop {_AUDIT_SHA_INDEX}",
+        )
+        _run_concurrently(
+            bind,
+            f"DROP INDEX CONCURRENTLY IF EXISTS {_HELD_INDEX}",
+            f"drop {_HELD_INDEX}",
+        )
+        run_with_retry(
+            bind,
+            [
+                "DROP TABLE IF EXISTS generator_unreleased_copy_signals",
+                "DROP TABLE IF EXISTS generator_distinctive_items",
+            ],
+            "drop generator unreleased-copy tables",
+        )
+        run_with_retry(
+            bind,
+            [
+                "ALTER TABLE generator_submissions "
+                "DROP COLUMN IF EXISTS copy_hold_cleared_by, "
+                "DROP COLUMN IF EXISTS copy_hold_cleared_at, "
+                "DROP COLUMN IF EXISTS copy_hold_matched_submission_id, "
+                "DROP COLUMN IF EXISTS copy_hold_reason, "
+                "DROP COLUMN IF EXISTS copy_held_at"
+            ],
+            "drop generator_submissions copy-hold columns",
+        )
+        # Retain historical generator_scorer audit rows while restoring the old check.
+        run_with_retry(
+            bind,
+            [
+                f"ALTER TABLE {_AUDIT_TABLE} "
+                f"DROP CONSTRAINT IF EXISTS {_AUDIT_KIND_CHECK_PG}, "
+                f"ADD CONSTRAINT {_AUDIT_KIND_CHECK_PG} CHECK ("
+                "requester_kind IN ("
+                "'validator', 'screener', 'admin', 'public', 'miner'"
+                ")) NOT VALID"
+            ],
+            "narrow artifact_fetch_audit.requester_kind check",
+        )

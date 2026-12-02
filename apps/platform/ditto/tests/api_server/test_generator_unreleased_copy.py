@@ -1653,14 +1653,22 @@ def test_non_go_file_hash_strips_comments_but_keeps_string_literals() -> None:
 
     js_regex_base = (
         "// js helper\n"
-        "function parseHost(raw) {\n"
+        "function parseHost(raw, obj) {\n"
         "  const re = /https?:\\/\\/([^/]+)/i; // match scheme\n"
+        "  const speed = raw.length\n"
+        "    / 2; // ms to s\n"
+        "  const ratio = obj.of / 2; // property of\n"
+        "  const other = obj.in / 4; // property in\n"
         "  const m = raw.match(re);\n"
-        "  const fallback = 'default-host-value';\n"
-        "  return m ? m[1] : fallback;\n"
+        "  return m ? `${m[1]}-${speed}-${ratio}-${other}` : 'default-host';\n"
         "}\n"
     )
-    js_regex_comment_edit = js_regex_base.replace("match scheme", "different note")
+    js_regex_comment_edit = (
+        js_regex_base.replace("match scheme", "different note")
+        .replace("ms to s", "rewritten unit")
+        .replace("property of", "changed of note")
+        .replace("property in", "changed in note")
+    )
     js_regex_body_edit = js_regex_base.replace("([^/]+)", "([^?]+)")
     assert _file_hash("host.js", js_regex_base) == _file_hash(
         "host.js", js_regex_comment_edit

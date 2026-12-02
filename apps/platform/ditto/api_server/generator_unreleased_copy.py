@@ -593,7 +593,7 @@ _JS_REGEX_PREV_WORDS = frozenset(
         "do",
     }
 )
-_JS_REGEX_PREV_CHARS = frozenset("=([{:;,!&|?+-*%~^<>\n")
+_JS_REGEX_PREV_CHARS = frozenset("=([{:;,!&|?+-*%~^<>")
 _HASH_COMMENT_SUFFIXES = frozenset(
     {
         ".sh",
@@ -703,6 +703,9 @@ def _strip_js_comments(source: str) -> list[tuple[int, str]]:
     # Tracks whether a `/` at the current code position starts a regex literal.
     expect_regex = True
     prev_word = ""
+    in_word = False
+    after_dot = False
+    word_is_prop = False
 
     while i < n:
         ch = source[i]
@@ -733,6 +736,9 @@ def _strip_js_comments(source: str) -> list[tuple[int, str]]:
                 in_dq = False
                 expect_regex = False
                 prev_word = ""
+                in_word = False
+                after_dot = False
+                word_is_prop = False
             i += 1
             continue
         if in_sq:
@@ -745,6 +751,9 @@ def _strip_js_comments(source: str) -> list[tuple[int, str]]:
                 in_sq = False
                 expect_regex = False
                 prev_word = ""
+                in_word = False
+                after_dot = False
+                word_is_prop = False
             i += 1
             continue
         if in_regex:
@@ -761,12 +770,18 @@ def _strip_js_comments(source: str) -> list[tuple[int, str]]:
                 in_regex = False
                 expect_regex = False
                 prev_word = ""
+                in_word = False
+                after_dot = False
+                word_is_prop = False
             elif ch == "\n":
                 # Unterminated regex on line: recover cleanly.
                 in_regex = False
                 regex_in_class = False
                 expect_regex = True
                 prev_word = ""
+                in_word = False
+                after_dot = False
+                word_is_prop = False
             i += 1
             continue
         if in_template:
@@ -781,6 +796,9 @@ def _strip_js_comments(source: str) -> list[tuple[int, str]]:
                 expr_braces.append(0)
                 expect_regex = True
                 prev_word = ""
+                in_word = False
+                after_dot = False
+                word_is_prop = False
                 i += 2
                 continue
             out.append(ch)
@@ -788,6 +806,9 @@ def _strip_js_comments(source: str) -> list[tuple[int, str]]:
                 in_template = False
                 expect_regex = False
                 prev_word = ""
+                in_word = False
+                after_dot = False
+                word_is_prop = False
             i += 1
             continue
 
@@ -800,7 +821,9 @@ def _strip_js_comments(source: str) -> list[tuple[int, str]]:
             in_block = True
             i += 2
             continue
-        if ch == "/" and (expect_regex or prev_word in _JS_REGEX_PREV_WORDS):
+        if ch == "/" and (
+            expect_regex or (not word_is_prop and prev_word in _JS_REGEX_PREV_WORDS)
+        ):
             in_regex = True
             regex_in_class = False
             out.append(ch)
@@ -827,6 +850,9 @@ def _strip_js_comments(source: str) -> list[tuple[int, str]]:
             out.append(ch)
             expect_regex = True
             prev_word = ""
+            in_word = False
+            after_dot = False
+            word_is_prop = False
             i += 1
             continue
         if ch == "}":
@@ -839,20 +865,35 @@ def _strip_js_comments(source: str) -> list[tuple[int, str]]:
                     expr_braces[-1] -= 1
                     expect_regex = True
                     prev_word = ""
+                    in_word = False
+                    after_dot = False
+                    word_is_prop = False
             else:
                 expect_regex = True
                 prev_word = ""
+                in_word = False
+                after_dot = False
+                word_is_prop = False
             i += 1
             continue
 
         out.append(ch)
         if ch.isalnum() or ch in ("_", "$"):
-            prev_word = (prev_word + ch) if prev_word else ch
+            if in_word:
+                prev_word += ch
+            else:
+                prev_word = ch
+                in_word = True
+                word_is_prop = after_dot
+                after_dot = False
             expect_regex = False
-        elif ch in (" ", "\t", "\r"):
-            pass
+        elif ch in (" ", "\t", "\r", "\n"):
+            in_word = False
         else:
             prev_word = ""
+            in_word = False
+            word_is_prop = False
+            after_dot = ch == "."
             expect_regex = ch in _JS_REGEX_PREV_CHARS
         i += 1
     return list(enumerate("".join(out).splitlines(), start=1))

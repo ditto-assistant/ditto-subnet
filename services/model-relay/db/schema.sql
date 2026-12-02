@@ -5266,7 +5266,7 @@ CREATE TABLE public.generator_unreleased_copy_signals (
     candidate_item_count integer NOT NULL,
     evidence jsonb NOT NULL,
     computed_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_generator_unreleased_copy_signals_generator_unreleas_cb95 CHECK ((mode = ANY (ARRAY['shadow'::text, 'enforce'::text])))
+    CONSTRAINT generator_unreleased_copy_signals_mode_check CHECK ((mode = ANY (ARRAY['shadow'::text, 'enforce'::text])))
 );
 
 
@@ -10122,6 +10122,14 @@ ALTER TABLE ONLY public.feedback_track_contributions
 
 
 --
+-- Name: generator_distinctive_items generator_distinctive_items_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_distinctive_items
+    ADD CONSTRAINT generator_distinctive_items_pkey PRIMARY KEY (submission_id);
+
+
+--
 -- Name: generator_competition_settings_revisions generator_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10151,6 +10159,14 @@ ALTER TABLE ONLY public.generator_submission_payments
 
 ALTER TABLE ONLY public.generator_submissions
     ADD CONSTRAINT generator_submissions_sha256_key UNIQUE (source_sha256);
+
+
+--
+-- Name: generator_unreleased_copy_signals generator_unreleased_copy_signals_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_unreleased_copy_signals
+    ADD CONSTRAINT generator_unreleased_copy_signals_pkey PRIMARY KEY (submission_id, signal_version);
 
 
 --
@@ -11162,14 +11178,6 @@ ALTER TABLE ONLY public.generator_competition_settings_revisions
 
 
 --
--- Name: generator_distinctive_items pk_generator_distinctive_items; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.generator_distinctive_items
-    ADD CONSTRAINT pk_generator_distinctive_items PRIMARY KEY (submission_id);
-
-
---
 -- Name: generator_operator_actions pk_generator_operator_actions; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11287,14 +11295,6 @@ ALTER TABLE ONLY public.generator_source_releases
 
 ALTER TABLE ONLY public.generator_submissions
     ADD CONSTRAINT pk_generator_submissions PRIMARY KEY (submission_id);
-
-
---
--- Name: generator_unreleased_copy_signals pk_generator_unreleased_copy_signals; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.generator_unreleased_copy_signals
-    ADD CONSTRAINT pk_generator_unreleased_copy_signals PRIMARY KEY (submission_id, signal_version);
 
 
 --
@@ -16931,14 +16931,6 @@ ALTER TABLE ONLY public.generator_case_verdicts
 
 
 --
--- Name: generator_distinctive_items fk_generator_distinctive_items_submission_id_generator__32b3; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.generator_distinctive_items
-    ADD CONSTRAINT fk_generator_distinctive_items_submission_id_generator__32b3 FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
-
-
---
 -- Name: generator_prescreen_attempts fk_generator_prescreen_attempts_prescreen_index_generat_ff7b; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -17032,14 +17024,6 @@ ALTER TABLE ONLY public.generator_runs
 
 ALTER TABLE ONLY public.generator_source_releases
     ADD CONSTRAINT fk_generator_source_releases_submission_id_generator_su_797e FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
-
-
---
--- Name: generator_unreleased_copy_signals fk_generator_unreleased_copy_signals_submission_id_gene_1e0e; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.generator_unreleased_copy_signals
-    ADD CONSTRAINT fk_generator_unreleased_copy_signals_submission_id_gene_1e0e FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
 
 
 --
@@ -17507,11 +17491,27 @@ ALTER TABLE ONLY public.v13_replay_private_generation_groups
 
 
 --
+-- Name: generator_distinctive_items generator_distinctive_items_submission_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_distinctive_items
+    ADD CONSTRAINT generator_distinctive_items_submission_id_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
 -- Name: generator_submission_payments generator_submission_payments_submission_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.generator_submission_payments
     ADD CONSTRAINT generator_submission_payments_submission_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: generator_unreleased_copy_signals generator_unreleased_copy_signals_submission_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_unreleased_copy_signals
+    ADD CONSTRAINT generator_unreleased_copy_signals_submission_id_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
 
 
 --
