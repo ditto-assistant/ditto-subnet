@@ -563,6 +563,34 @@ async def test_default_rootless_probe_waits_for_cold_boot_before_claiming(
     ]
 
 
+async def test_executor_isolation_unavailable_verdict_marks_readiness_unready(
+    make_config: Callable[..., ScreenerConfig],
+) -> None:
+    platform = _FakePlatform([[_item(uuid4())]])
+    gate = _FakeGate(
+        core_decision(
+            ScreeningOutcome.RETRYABLE_INFRA,
+            code="executor-isolation-unavailable",
+            summary="screener executor isolation is unavailable",
+            detail="screener error: rootless Docker isolation remained unavailable",
+        )
+    )
+    readiness = _FakeReadiness()
+    worker = _worker(
+        make_config(require_rootless_docker=True),
+        platform,
+        gate,
+        readiness=readiness,
+        executor_health_probe=lambda: DockerHealth(
+            status="healthy", running_containers=0, unhealthy_containers=0
+        ),
+    )
+
+    assert await worker._sweep(asyncio.Event()) == 1
+    assert not readiness.ready
+    assert platform.verdicts[0]["reason_code"] == "executor-isolation-unavailable"
+
+
 async def test_report_only_canary_emits_active_progress_and_clears_heartbeat(
     make_config: Callable[..., ScreenerConfig], monkeypatch: pytest.MonkeyPatch
 ) -> None:

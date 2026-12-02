@@ -4542,7 +4542,8 @@ class PublicAdmissionRetry(BaseModel):
     failure, a claim the worker released before starting it, missing scorer
     runtime evidence, a screening node whose source-review court could not
     start, Platform briefly unavailable while the screened image was being
-    stored, or (once) a private deep review that ran out of time. ``parked``
+    stored, (once) a private deep review that ran out of time, or (up to three
+    times) unavailable screening executor isolation on a worker node. ``parked``
     names a source-review/provider failure (including OpenRouter
     throttling), while ``stuck`` names another Ditto-owned infrastructure
     failure. Both require a guarded Backroom retry.

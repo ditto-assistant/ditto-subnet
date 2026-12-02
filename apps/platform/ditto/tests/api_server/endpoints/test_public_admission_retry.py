@@ -474,7 +474,8 @@ async def test_running_attempt_reports_only_an_evidenced_lane(
     [
         ("cloudrun-build-unavailable", "build"),
         ("targon-runtime-unavailable", "runtime_smoke"),
-        ("executor-isolation-unavailable", None),
+        ("executor-isolation-unavailable", "build"),
+        ("unexpected-infrastructure", None),
         # Operator-retried and ambiguous about the lane: no evidence, no lane.
     ],
 )
@@ -554,3 +555,60 @@ async def test_queued_submission_reports_no_lane(
     retry = response.json()["admission_retry"]
     assert retry["state"] == "queued"
     assert retry["lane"] is None
+
+
+async def test_executor_isolation_unavailable_retries_then_reports_stuck_at_cap(
+    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
+) -> None:
+    agent_id = await _seed_agent(
+        maker, name="isolation-retry-cap", status=AgentStatus.SCREENING_FAILED
+    )
+    now = datetime.now(UTC)
+    await _seed_failed_attempt(
+        maker,
+        agent_id=agent_id,
+        finished_at=now - timedelta(minutes=1),
+        deadline=now + timedelta(minutes=60),
+        reason_code="executor-isolation-unavailable",
+    )
+    _install(app, maker)
+
+    first = await client.get(f"/api/v1/public/agent/{agent_id}/pipeline")
+    assert first.status_code == 200, first.text
+    retry = first.json()["admission_retry"]
+    assert retry["state"] == "retry_queued"
+    assert retry["next_retry_at"] is not None
+    assert retry["last_failure_infrastructure"] is True
+    assert retry["lane"] == "build"
+
+    from ditto.db.queries.screening_infra_retry import (
+        INFRA_AUTO_RETRY_MAX_RETRIES_BY_CODE,
+    )
+
+    cap = INFRA_AUTO_RETRY_MAX_RETRIES_BY_CODE["executor-isolation-unavailable"]
+    for index in range(1, cap):
+        await _seed_failed_attempt(
+            maker,
+            agent_id=agent_id,
+            finished_at=now - timedelta(seconds=60 - index),
+            deadline=now + timedelta(minutes=60),
+            reason_code="executor-isolation-unavailable",
+        )
+    third = await client.get(f"/api/v1/public/agent/{agent_id}/pipeline")
+    assert third.status_code == 200, third.text
+    assert third.json()["admission_retry"]["state"] == "retry_queued"
+
+    await _seed_failed_attempt(
+        maker,
+        agent_id=agent_id,
+        finished_at=now - timedelta(seconds=10),
+        deadline=now + timedelta(minutes=60),
+        reason_code="executor-isolation-unavailable",
+    )
+    capped = await client.get(f"/api/v1/public/agent/{agent_id}/pipeline")
+    assert capped.status_code == 200, capped.text
+    terminal = capped.json()["admission_retry"]
+    assert terminal["state"] == "stuck"
+    assert terminal["next_retry_at"] is None
+    assert terminal["last_failure_infrastructure"] is True
+    assert terminal["lane"] == "build"

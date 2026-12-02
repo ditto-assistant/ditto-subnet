@@ -4084,6 +4084,7 @@ describe('Backroom MCP tools', () => {
       expect(help.guidance).toContain('image-upload-platform-unavailable')
       expect(help.guidance).toContain('verified screened-image upload')
       expect(help.guidance).toContain('l2-late-result')
+      expect(help.guidance).toContain('executor-isolation-unavailable')
       expect(help.guidance).toContain('auto_retry_max_retries_by_code')
       expect(help.guidance).toContain('screening-lane signature')
       // half_open still holds all but one probe per signature per interval.

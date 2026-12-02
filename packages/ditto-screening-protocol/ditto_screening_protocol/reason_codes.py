@@ -106,6 +106,13 @@ IMAGE_UPLOAD_PLATFORM_UNAVAILABLE: Final = "image-upload-platform-unavailable"
 its object store on a submission-independent step (initiate, part mint, part
 store) after the worker's own retries. A 4xx and any completion failure stay
 ``image-upload-failed`` on the operator retry."""
+EXECUTOR_ISOLATION_UNAVAILABLE: Final = "executor-isolation-unavailable"
+"""The worker's required rootless Docker executor was unreachable or did not
+advertise rootless isolation before any submission build or container started
+(for example, a cold-woken host whose rootless daemon was still initializing,
+or a misconfigured socket). Fleet-owned and independent of the artifact;
+retried automatically up to three times
+(``screening_infra_retry.INFRA_AUTO_RETRY_MAX_RETRIES_BY_CODE``)."""
 L2_LATE_RESULT: Final = "l2-late-result"
 """The L2/L3 deep review ran past its deadline (its own ``timeout_seconds`` or
 the attempt lease); the private failure subcode names which bound fired and
@@ -183,6 +190,11 @@ _REGISTRY: Final[tuple[ScreeningReasonCode, ...]] = (
     # (operator ruling 2026-11-03); a second consecutive late result parks for
     # an operator. A miner never needs a manual retry for our timeout.
     ScreeningReasonCode(L2_LATE_RESULT, _F, _WORKER, "source_review"),
+    # The worker's rootless Docker isolation check failed before any build or
+    # container started (e.g. a cold-woken host whose rootless daemon was still
+    # initializing after bounded local retries). Strictly host-owned and
+    # unreachable from the submitted artifact.
+    ScreeningReasonCode(EXECUTOR_ISOLATION_UNAVAILABLE, _F, _WORKER, "build"),
     # --- PROVIDER_BACKOFF: held on reclaim, counted with peer evidence.
     ScreeningReasonCode(TARGON_BUILD_UNAVAILABLE, _P, _RETIRED, "build"),
     ScreeningReasonCode(TARGON_RUNTIME_UNAVAILABLE, _P, _RETIRED, "runtime_smoke"),
@@ -218,7 +230,6 @@ _REGISTRY: Final[tuple[ScreeningReasonCode, ...]] = (
     # retries the parked attempts once the account is funded.
     ScreeningReasonCode(SOURCE_REVIEW_PROVIDER_CREDITS_EXHAUSTED, _O, _WORKER),
     ScreeningReasonCode("static-preflight-audit-failed", _O, _WORKER),
-    ScreeningReasonCode("executor-isolation-unavailable", _O, _WORKER),
     ScreeningReasonCode("replay-image-identity-mismatch", _O, _WORKER),
     ScreeningReasonCode("replay-image-load-failed", _O, _WORKER),
     ScreeningReasonCode("screened-image-export-failed", _O, _WORKER),

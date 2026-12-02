@@ -279,6 +279,7 @@ from ditto_screening_protocol.private_failure import (
 )
 from ditto_screening_protocol.reason_codes import (
     DOCKER_BUILD_INFRASTRUCTURE,
+    EXECUTOR_ISOLATION_UNAVAILABLE,
     IMAGE_UPLOAD_PLATFORM_UNAVAILABLE,
     L2_LATE_RESULT,
     L2_RUNTIME_EVIDENCE_UNAVAILABLE,
@@ -5287,6 +5288,13 @@ def _public_screening_reason(detail: str, reason_code: str | None = None) -> str
             "This is operator-owned and is retried automatically with backoff for "
             "a limited time, then held for an operator retry."
         )
+    if reason_code == EXECUTOR_ISOLATION_UNAVAILABLE:
+        return (
+            "Screening executor isolation was unavailable before screening "
+            "completed. This is operator-owned and is retried automatically up "
+            "to three times with backoff; if it persists it is held for an "
+            "operator retry."
+        )
     if reason_code == SOURCE_REVIEW_CONFIRMED_VIOLATION:
         return (
             "Rejected under screening policy v13: independent L2 and L3 source "
@@ -5632,7 +5640,12 @@ def _backfill_private_failure_feedback(
         attempt.failure_lane = (
             "buildkit"
             if payload.reason_code
-            in {"docker-build", "docker-build-infrastructure", "docker-build-timeout"}
+            in {
+                "docker-build",
+                "docker-build-infrastructure",
+                "docker-build-timeout",
+                EXECUTOR_ISOLATION_UNAVAILABLE,
+            }
             else "screening"
         )
     attempt.failure_captured_at = datetime.now(UTC)
