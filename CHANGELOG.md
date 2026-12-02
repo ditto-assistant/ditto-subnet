@@ -2,6 +2,77 @@
 
 <!-- version list -->
 
+## v0.520.0 (2026-12-02)
+
+### Bug Fixes
+
+- **infra**: Let the CI role launch the fast executor into its network
+  ([#3664](https://github.com/ditto-assistant/ditto-subnet/pull/3664),
+  [`df1451d`](https://github.com/ditto-assistant/ditto-subnet/commit/df1451dbd74944d3ab4b20f8f9ade3b602589204))
+
+- **infra**: Move the fast executor's ci grants into a managed policy
+  ([#3662](https://github.com/ditto-assistant/ditto-subnet/pull/3662),
+  [`6534727`](https://github.com/ditto-assistant/ditto-subnet/commit/6534727ee9c242d6d532aedd1ef51dea18bb9c7f))
+
+- **screener,platform**: Gate rootless wake and copy-gate direction
+  ([#3670](https://github.com/ditto-assistant/ditto-subnet/pull/3670),
+  [`ffd698e`](https://github.com/ditto-assistant/ditto-subnet/commit/ffd698e5083395174277291011de9dded8e25916))
+
+### Chores
+
+- **infra**: Take the fast executor down for its replacement
+  ([#3667](https://github.com/ditto-assistant/ditto-subnet/pull/3667),
+  [`8a78467`](https://github.com/ditto-assistant/ditto-subnet/commit/8a78467230ccfc332ba41cd08afecac68b5e5c44))
+
+### Documentation
+
+- **research**: CPM scorer on Bittensor compute, and open questions for ML review
+  ([#3583](https://github.com/ditto-assistant/ditto-subnet/pull/3583),
+  [`89c4aaf`](https://github.com/ditto-assistant/ditto-subnet/commit/89c4aaf75f53ce73be35c6d0b7edf0947f07f4ae))
+
+- **research**: Draft CPM v2 span extraction with Mac mini PoCs
+  ([#3607](https://github.com/ditto-assistant/ditto-subnet/pull/3607),
+  [`752fa94`](https://github.com/ditto-assistant/ditto-subnet/commit/752fa94b2ea0def4cbafa8f30834d169f34684f9))
+
+- **research**: Recall decoding for the CPM span model (span-v2.md §14)
+  ([#3657](https://github.com/ditto-assistant/ditto-subnet/pull/3657),
+  [`ba3ce3e`](https://github.com/ditto-assistant/ditto-subnet/commit/ba3ce3e436a79259c3dac23afedddc1a90c83f47))
+
+- **research**: Run the executor, tools head and CPM locally on a Mac
+  ([#3656](https://github.com/ditto-assistant/ditto-subnet/pull/3656),
+  [`763c0d4`](https://github.com/ditto-assistant/ditto-subnet/commit/763c0d44c7c401977768acd0be548b7e4a5a9879))
+
+### Features
+
+- **infra**: Add an inert aws gpu stack that serves the fast executor, tools head and shadow cpm
+  packer over https ([#3647](https://github.com/ditto-assistant/ditto-subnet/pull/3647),
+  [`301b329`](https://github.com/ditto-assistant/ditto-subnet/commit/301b329eb2e1655ff66baaac76a5ef8f2c85aafb))
+
+- **infra**: Bring the fast executor back with prompt-cache reporting
+  ([#3668](https://github.com/ditto-assistant/ditto-subnet/pull/3668),
+  [`36d4388`](https://github.com/ditto-assistant/ditto-subnet/commit/36d4388370db4eb843b8c0384f1de0d04b2490ab))
+
+- **infra**: Create the fast executor's secret containers (phase 1)
+  ([#3661](https://github.com/ditto-assistant/ditto-subnet/pull/3661),
+  [`6c13418`](https://github.com/ditto-assistant/ditto-subnet/commit/6c134181426e0f25c63fbe28596b8e822eb72139))
+
+- **infra**: Give the fast executor a stable Elastic IP
+  ([#3669](https://github.com/ditto-assistant/ditto-subnet/pull/3669),
+  [`374d422`](https://github.com/ditto-assistant/ditto-subnet/commit/374d422ed85602885d9b8b09bfa772136fbcc4f5))
+
+- **infra**: Point fast-executor.heyditto.ai at the executor host
+  ([#3665](https://github.com/ditto-assistant/ditto-subnet/pull/3665),
+  [`7767070`](https://github.com/ditto-assistant/ditto-subnet/commit/7767070c942d2d750e6c67f5f3d42ec4786e2405))
+
+- **infra**: Report prompt-cache hits from the fast executor
+  ([#3666](https://github.com/ditto-assistant/ditto-subnet/pull/3666),
+  [`649fe30`](https://github.com/ditto-assistant/ditto-subnet/commit/649fe3079bc80f1cc91efa6ee9dfb8a8aa2243e0))
+
+- **infra**: Turn on the fast executor host (phase 2)
+  ([#3663](https://github.com/ditto-assistant/ditto-subnet/pull/3663),
+  [`f96f330`](https://github.com/ditto-assistant/ditto-subnet/commit/f96f330569260b78feea933aa192dad3f010b759))
+
+
 ## v0.519.0 (2026-12-01)
 
 ### Features
