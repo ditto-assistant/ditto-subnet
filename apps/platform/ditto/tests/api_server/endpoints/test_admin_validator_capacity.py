@@ -698,3 +698,49 @@ class TestSlotBreakdownRules:
         )
         assert [slot.slot_id for slot in slots] == [f"slot-{i}" for i in range(8)]
         assert {slot.reason for slot in slots} == {"host_memory_admission"}
+
+    async def test_source_free_required_marks_unclaimed_slots_unusable(self) -> None:
+        slots = admin_validator_capacity._slot_breakdown(
+            _validator_view(source_free_screened_images=False),
+            claimed={"slot-0"},
+            memory_admitted=4,
+            require_source_free=True,
+        )
+        assert [(slot.state, slot.reason) for slot in slots] == [
+            ("claimed", None),
+            ("unusable", "source_free_required"),
+            ("unusable", "source_free_required"),
+            ("unusable", "source_free_required"),
+        ]
+
+        entry = admin_validator_capacity._entry(
+            _validator_view(
+                validator_hotkey=_SERVING,
+                seen_at=datetime.now(UTC),
+                source_free_screened_images=False,
+                assigned_benchmarks=[],
+                active_benchmarks=[],
+                claimed_slots=[],
+                orphaned_slots=[],
+            ),
+            now=datetime.now(UTC),
+            require_source_free=True,
+        )
+        assert entry.serviceable_slots == 0
+        assert {slot.reason for slot in entry.slots} == {"source_free_required"}
+
+        source_free_entry = admin_validator_capacity._entry(
+            _validator_view(
+                validator_hotkey=_SERVING,
+                seen_at=datetime.now(UTC),
+                source_free_screened_images=True,
+                assigned_benchmarks=[],
+                active_benchmarks=[],
+                claimed_slots=[],
+                orphaned_slots=[],
+            ),
+            now=datetime.now(UTC),
+            require_source_free=True,
+        )
+        assert source_free_entry.serviceable_slots == 4
+        assert all(slot.state == "free" for slot in source_free_entry.slots)

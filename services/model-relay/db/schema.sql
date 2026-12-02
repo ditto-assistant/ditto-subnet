@@ -12997,6 +12997,13 @@ CREATE INDEX artifact_fetch_audit_requester_idx ON public.artifact_fetch_audit U
 
 
 --
+-- Name: artifact_fetch_audit_validator_fetched_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX artifact_fetch_audit_validator_fetched_idx ON public.artifact_fetch_audit USING btree (fetched_at) WHERE (requester_kind = 'validator'::text);
+
+
+--
 -- Name: ath_copy_court_recommendations_agent_idx; Type: INDEX; Schema: public; Owner: -
 --
 

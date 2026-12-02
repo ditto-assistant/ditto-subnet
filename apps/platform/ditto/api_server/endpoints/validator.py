@@ -485,16 +485,8 @@ def _assert_private_dataset_capability(heartbeat: ValidatorHeartbeat | None) -> 
         raise HTTPException(503, "validator cannot execute private datasets")
 
 
-async def _validator_scores_source_free(
-    session: AsyncSession, *, validator_hotkey: str
-) -> bool:
-    """Whether this validator's scorer runs a screened image without source.
-
-    Read from the signed heartbeat capability. Validators that do not
-    advertise it still receive the source URL so the existing fleet keeps
-    scoring until it updates.
-    """
-    heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
+def heartbeat_scores_source_free(heartbeat: ValidatorHeartbeat | None) -> bool:
+    """Whether a signed heartbeat advertises verified source-free scoring."""
     capabilities = heartbeat.capabilities if heartbeat is not None else None
     scorer = (
         capabilities.get("scorer_benchmarks")
@@ -506,6 +498,55 @@ async def _validator_scores_source_free(
         and scorer.get("source_free_screened_images") is True
         and scorer.get("status") == "fresh_verified"
     )
+
+
+def _assert_validator_source_free(
+    heartbeat: ValidatorHeartbeat | None,
+    *,
+    now: datetime,
+    heartbeat_max_age_seconds: int,
+) -> None:
+    """Refuse work when source-free enforcement is on and the scorer lacks it."""
+    if heartbeat is None:
+        raise HTTPException(
+            status_code=428,
+            detail=(
+                "validator heartbeat required before requesting work; "
+                "update and restart ditto-subnet"
+            ),
+        )
+    seen_at = heartbeat.seen_at
+    if seen_at.tzinfo is None:
+        seen_at = seen_at.replace(tzinfo=UTC)
+    if now - seen_at > timedelta(seconds=heartbeat_max_age_seconds):
+        raise HTTPException(
+            status_code=428,
+            detail=(
+                "validator heartbeat is stale; confirm the current validator "
+                "release is running before requesting work"
+            ),
+        )
+    if not heartbeat_scores_source_free(heartbeat):
+        raise HTTPException(
+            status_code=426,
+            detail=(
+                "validator scorer does not advertise fresh_verified "
+                "source_free_screened_images; update ditto-subnet and dittobench-api"
+            ),
+        )
+
+
+async def _validator_scores_source_free(
+    session: AsyncSession, *, validator_hotkey: str
+) -> bool:
+    """Whether this validator's scorer runs a screened image without source.
+
+    Read from the signed heartbeat capability. Validators that do not
+    advertise it still receive the source URL when enforcement is off so the
+    existing fleet keeps scoring until it updates.
+    """
+    heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
+    return heartbeat_scores_source_free(heartbeat)
 
 
 def _inference_grant_offer(
@@ -7134,46 +7175,56 @@ async def _assert_validator_compatible(
     config: ValidatorCompatibilityConfig,
 ) -> None:
     """Reject scoring work until a fresh, supported heartbeat is observed."""
-    if config.minimum_software_version is None:
+    if (
+        config.minimum_software_version is None
+        and not config.require_source_free_screened_images
+    ):
         return
     heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
-    if heartbeat is None:
-        raise HTTPException(
-            status_code=428,
-            detail=(
-                "validator heartbeat required before requesting work; "
-                "update and restart ditto-subnet"
-            ),
-        )
-    seen_at = heartbeat.seen_at
-    if seen_at.tzinfo is None:
-        seen_at = seen_at.replace(tzinfo=UTC)
-    if now - seen_at > timedelta(seconds=config.heartbeat_max_age_seconds):
-        raise HTTPException(
-            status_code=428,
-            detail=(
-                "validator heartbeat is stale; confirm the current validator "
-                "release is running before requesting work"
-            ),
-        )
-    if heartbeat.protocol_version < config.minimum_protocol_version:
-        raise HTTPException(
-            status_code=426,
-            detail=(
-                f"validator protocol {heartbeat.protocol_version} is below required "
-                f"{config.minimum_protocol_version}; update ditto-subnet"
-            ),
-        )
-    current = _stable_version(heartbeat.software_version)
-    minimum = _stable_version(config.minimum_software_version)
-    assert minimum is not None  # validated at process boot
-    if current is None or current < minimum:
-        raise HTTPException(
-            status_code=426,
-            detail=(
-                f"validator software {heartbeat.software_version!r} is below required "
-                f"{config.minimum_software_version}; update ditto-subnet"
-            ),
+    if config.minimum_software_version is not None:
+        if heartbeat is None:
+            raise HTTPException(
+                status_code=428,
+                detail=(
+                    "validator heartbeat required before requesting work; "
+                    "update and restart ditto-subnet"
+                ),
+            )
+        seen_at = heartbeat.seen_at
+        if seen_at.tzinfo is None:
+            seen_at = seen_at.replace(tzinfo=UTC)
+        if now - seen_at > timedelta(seconds=config.heartbeat_max_age_seconds):
+            raise HTTPException(
+                status_code=428,
+                detail=(
+                    "validator heartbeat is stale; confirm the current validator "
+                    "release is running before requesting work"
+                ),
+            )
+        if heartbeat.protocol_version < config.minimum_protocol_version:
+            raise HTTPException(
+                status_code=426,
+                detail=(
+                    f"validator protocol {heartbeat.protocol_version} is below "
+                    f"required {config.minimum_protocol_version}; update ditto-subnet"
+                ),
+            )
+        current = _stable_version(heartbeat.software_version)
+        minimum = _stable_version(config.minimum_software_version)
+        assert minimum is not None  # validated at process boot
+        if current is None or current < minimum:
+            raise HTTPException(
+                status_code=426,
+                detail=(
+                    f"validator software {heartbeat.software_version!r} is below "
+                    f"required {config.minimum_software_version}; update ditto-subnet"
+                ),
+            )
+    if config.require_source_free_screened_images:
+        _assert_validator_source_free(
+            heartbeat,
+            now=now,
+            heartbeat_max_age_seconds=config.heartbeat_max_age_seconds,
         )
 
 
@@ -7363,12 +7414,20 @@ async def agent_artifact(
             key=_screened_image_key(agent_id, agent.screened_image_upload_id),
             expires_in=int(_ARTIFACT_URL_TTL.total_seconds()),
         )
+    compatibility = request.app.state.config.validator_compatibility
+    require_source_free = compatibility.require_source_free_screened_images
+    if require_source_free and image_url is None:
+        raise HTTPException(
+            status_code=409,
+            detail="screened image required; validator source tarballs are disabled",
+        )
     # The screened image is what runs, and Platform computes the structural
     # fingerprint itself, so a validator whose scorer can run the image alone
-    # never receives miner source.
+    # never receives miner source. When ``require_source_free`` is on, source
+    # URLs are never returned to validators regardless of heartbeat capability.
     url = (
         None
-        if source_free and image_url is not None
+        if require_source_free or (source_free and image_url is not None)
         else await storage.presigned_get_url(
             key=_artifact_key(agent_id),
             expires_in=int(_ARTIFACT_URL_TTL.total_seconds()),
