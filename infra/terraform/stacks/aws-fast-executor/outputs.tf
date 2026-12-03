@@ -20,13 +20,18 @@ output "fast_executor_cpm_model" {
   value       = var.enable_fast_executor ? var.cpm_served_name : ""
 }
 
+output "fast_executor_docpointer_models" {
+  description = "The \"model\" values for POST <base_url>/embeddings that reach the doc pointer server: [base encoder, query encoder] (backend DocPointerBaseModel, DocPointerQueryModel). Empty when disabled."
+  value       = var.enable_fast_executor ? [var.docpointer_base_served_name, var.docpointer_query_served_name] : []
+}
+
 output "fast_executor_api_key_secret_name" {
   description = "Secrets Manager secret whose value the backend's DITTO_EXECUTOR_API_KEY must equal. Empty when phase 1 is off."
   value       = var.enable_fast_executor_secrets ? aws_secretsmanager_secret.executor["api_key"].name : ""
 }
 
 output "fast_executor_hippius_secret_name" {
-  description = "Secrets Manager secret holding the read-only Hippius registry key as JSON {username, password}. Empty when phase 1 is off."
+  description = "Secrets Manager secret that held the read-only Hippius registry key. Kept but no longer read: every model pull is anonymous (Hippius retires its Harbor registry on 2026-12-15). Empty when phase 1 is off."
   value       = var.enable_fast_executor_secrets ? aws_secretsmanager_secret.executor["hippius_registry_read"].name : ""
 }
 

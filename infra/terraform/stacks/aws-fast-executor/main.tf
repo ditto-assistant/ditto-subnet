@@ -1,6 +1,6 @@
 ###############################################################################
-# Ditto fast executor: three small fine-tuned models behind HTTPS on one GPU
-# for a product test.
+# Ditto fast executor: small fine-tuned models behind HTTPS on one GPU for a
+# product test.
 #
 # One g6.xlarge (one NVIDIA L4) runs, from the pinned vLLM image:
 # - the Code Mode executor (Hippius ditto/qwen35-2b-codemode-executor:v3,
@@ -9,18 +9,21 @@
 #   bi-encoder) as vLLM /v1/embeddings;
 # - the shadow CPM span packer (ditto/qwen35-cpm-span:recall-r48-m4-t6 on the
 #   public Qwen/Qwen3.5-0.8B base, recall decoding) as files/cpm_server.py,
-#   POST /v1/cpm/pack.
+#   POST /v1/cpm/pack;
+# - the doc pointer's two Qwen3-Embedding-0.6B encoders (the public base and
+#   ditto/qwen3-emb-docpointer:q1-merged) in one PyTorch process,
+#   files/docpointer_server.py, on /v1/embeddings by served name.
 # Ditto's backend calls them at https://<executor_hostname>/v1/... with one
 # bearer (DITTO_EXECUTOR_BASE_URL / _MODEL / _API_KEY). Inert by default: see
 # variables.tf "activation".
 #
 # First boot (user-data.sh.tftpl) installs NVIDIA's pinned driver and container
-# toolkit, Docker, and a hash-locked hippius-hub venv, then enables five
-# units. On every boot they read two Secrets Manager values through the
-# instance role, pull each model once (files/prepare.py), and run four
-# digest-pinned containers:
+# toolkit, Docker, and a hash-locked huggingface_hub + boto3 venv, then enables
+# six units. On every boot they read the API key from Secrets Manager through
+# the instance role, pull each model once, anonymously, with every file pinned
+# by SHA-256 (files/prepare.py), and run five digest-pinned containers:
 #
-#   :443 Caddy (edge + internal)  ->  vllm:8000 | embed:8000 | cpm:8000 (internal only)
+#   :443 Caddy (edge + internal)  ->  vllm:8000 | embed:8000 | cpm:8000 | docpointer:8000 (internal only)
 #
 # Ingress follows the repo's Platform pattern (gcp-platform/main.tf app_http):
 # Caddy on the host terminates TLS for a DNS-only Cloudflare record and obtains
@@ -36,6 +39,9 @@
 # change who may read the two secrets. This root creates the empty secret
 # containers; their values are set by an operator and never pass through
 # Terraform, its state, or CI (the CI roles are denied every value read).
+# Since the pulls went anonymous (Hippius retires its Harbor registry on
+# 2026-12-15), the boot reads only the API key; the Hippius read-key
+# container stays, unread, so no grant or secret has to move.
 ###############################################################################
 
 locals {
@@ -46,6 +52,9 @@ locals {
   role_name = "ditto-fast-executor"
 
   # Names are part of the aws-bootstrap contract (fast_executor_secret_arns).
+  # The boot no longer reads hippius_registry_read (anonymous pulls). Its
+  # description is left as is: changing it would need secretsmanager:UpdateSecret,
+  # which NeverHandleSecretValues denies every CI role.
   secrets = {
     hippius_registry_read = {
       name        = "ditto-fast-executor/hippius-registry-read"
@@ -70,10 +79,14 @@ locals {
   gpu_probe_image                  = "docker.io/nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5"
   expected_gpu                     = "NVIDIA L4"
   model_pull_requirements          = file("${path.module}/files/model-pull-requirements.txt")
-  # Uploaded to the code bucket; the user data pins each one's SHA-256.
+  # Uploaded to the code bucket; the user data pins each one's SHA-256. The
+  # boot config rides there too: its file pins alone would crowd the user
+  # data toward EC2's 16 KiB limit.
   boot_code = {
-    "prepare.py"    = file("${path.module}/files/prepare.py")
-    "cpm_server.py" = file("${path.module}/files/cpm_server.py")
+    "prepare.py"           = file("${path.module}/files/prepare.py")
+    "cpm_server.py"        = file("${path.module}/files/cpm_server.py")
+    "docpointer_server.py" = file("${path.module}/files/docpointer_server.py")
+    "config.json"          = jsonencode(local.executor_config)
   }
 
   # The CPM adapter's base: public, pulled from Hugging Face at this commit
@@ -94,18 +107,41 @@ locals {
     "vocab.json"                                   = "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003"
   }
 
+  # The doc pointer's base encoder: public, pulled from Hugging Face at this
+  # commit, every file checked against these hashes. The query encoder
+  # (variables.tf docpointer_query_*) is this checkpoint with a LoRA merged,
+  # so the two share every file but model.safetensors.
+  docpointer_base_repository = "Qwen/Qwen3-Embedding-0.6B"
+  docpointer_base_revision   = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+  docpointer_base_sha256 = {
+    "1_Pooling/config.json"             = "37bf193fa101f19101bfad9c31d3eb0f786e247b7b1e5cb7f007d730eed1ddbd"
+    "config.json"                       = "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9"
+    "config_sentence_transformers.json" = "10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961"
+    "generation_config.json"            = "28396d421a2108acce96383f6a7de78008f7f1b17f807958f3c14c51dbfb65fb"
+    "merges.txt"                        = "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+    "model.safetensors"                 = "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd"
+    "modules.json"                      = "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf"
+    "tokenizer.json"                    = "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a"
+    "tokenizer_config.json"             = "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"
+    "vocab.json"                        = "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+  }
+
   # Non-secret runtime contract the boot units read (files/prepare.py). The
-  # model keys name the directories the run-*.sh wrappers mount.
+  # model keys name the directories the run-*.sh wrappers mount. Every source
+  # is an anonymous Hugging Face Hub API pull ("hippius": hub.hippius.com).
   executor_config = {
     region            = var.region
     hostname          = var.executor_hostname
     api_key_secret_id = local.secrets.api_key.name
-    hippius_secret_id = local.secrets.hippius_registry_read.name
+    # Caddy routes POST /v1/embeddings naming one of these to the doc pointer.
+    docpointer_models = [var.docpointer_base_served_name, var.docpointer_query_served_name]
     models = {
-      executor   = { source = "hippius", kind = "qwen35", repository = var.executor_model_repository, revision = var.executor_model_revision }
-      tools_head = { source = "hippius", kind = "qwen35", repository = var.tools_head_repository, revision = var.tools_head_revision }
-      cpm        = { source = "hippius", kind = "span_adapter", repository = var.cpm_repository, revision = var.cpm_revision, base = "cpm_base", sha256 = var.cpm_sha256, rule_sha256 = var.cpm_rule_sha256 }
-      cpm_base   = { source = "huggingface", kind = "qwen35_pinned", repository = local.cpm_base_repository, revision = local.cpm_base_revision, sha256 = local.cpm_base_sha256 }
+      executor         = { source = "hippius", kind = "qwen35_pinned", repository = var.executor_model_repository, revision = var.executor_model_revision, sha256 = var.executor_model_sha256 }
+      tools_head       = { source = "hippius", kind = "qwen35_pinned", repository = var.tools_head_repository, revision = var.tools_head_revision, sha256 = var.tools_head_sha256 }
+      cpm              = { source = "hippius", kind = "span_adapter", repository = var.cpm_repository, revision = var.cpm_revision, base = "cpm_base", sha256 = var.cpm_sha256, rule_sha256 = var.cpm_rule_sha256 }
+      cpm_base         = { source = "huggingface", kind = "qwen35_pinned", repository = local.cpm_base_repository, revision = local.cpm_base_revision, sha256 = local.cpm_base_sha256 }
+      docpointer_base  = { source = "huggingface", kind = "qwen3_embedding", repository = local.docpointer_base_repository, revision = local.docpointer_base_revision, sha256 = local.docpointer_base_sha256 }
+      docpointer_query = { source = "hippius", kind = "qwen3_embedding", repository = var.docpointer_query_repository, revision = var.docpointer_query_revision, sha256 = var.docpointer_query_sha256 }
     }
   }
 }
@@ -160,7 +196,7 @@ data "aws_subnet" "executor" {
   lifecycle {
     precondition {
       condition     = var.enable_fast_executor_secrets
-      error_message = "enable_fast_executor requires enable_fast_executor_secrets (the boot reads both secrets) with both values set."
+      error_message = "enable_fast_executor requires enable_fast_executor_secrets (the boot reads the API key secret) with its value set."
     }
     precondition {
       condition     = var.executor_hostname != ""
@@ -207,8 +243,8 @@ resource "aws_eip_association" "executor" {
 
 # --- boot code (phase 2) --------------------------------------------------------
 
-# prepare.py and cpm_server.py together exceed EC2's 16 KiB user-data limit,
-# so they ride in this bucket. The user data pins each file's SHA-256 from
+# prepare.py, the two Python servers and the boot config together exceed
+# EC2's 16 KiB user-data limit, so they ride in this bucket. The user data pins each file's SHA-256 from
 # the reviewed source, and the host refuses an object that differs. The
 # bucket holds only source from this repository, never a secret.
 resource "aws_s3_bucket" "code" {
@@ -249,7 +285,7 @@ resource "aws_s3_object" "code" {
   bucket       = aws_s3_bucket.code[0].id
   key          = "code/${each.key}"
   content      = each.value
-  content_type = "text/x-python"
+  content_type = endswith(each.key, ".json") ? "application/json" : "text/x-python"
   depends_on = [
     aws_s3_bucket_ownership_controls.code,
     aws_s3_bucket_public_access_block.code,
@@ -282,11 +318,16 @@ locals {
     embed_kv_cache_bytes             = floor(var.embed_kv_cache_gib * 1073741824)
     cpm_gpu_memory_gib               = var.cpm_gpu_memory_gib
     cpm_server_py_sha256             = sha256(local.boot_code["cpm_server.py"])
+    docpointer_server_py_sha256      = sha256(local.boot_code["docpointer_server.py"])
+    docpointer_base_served_name      = var.docpointer_base_served_name
+    docpointer_query_served_name     = var.docpointer_query_served_name
+    docpointer_gpu_memory_gib        = var.docpointer_gpu_memory_gib
+    docpointer_host_memory_mib       = floor(var.docpointer_host_memory_gib * 1024)
     model_pull_requirements          = local.model_pull_requirements
     region                           = var.region
     code_bucket                      = "ditto-fast-executor-files-${var.aws_account_id}"
     prepare_py_sha256                = sha256(local.boot_code["prepare.py"])
-    config_json_b64                  = base64encode(jsonencode(local.executor_config))
+    config_json_sha256               = sha256(local.boot_code["config.json"])
   })
 }
 
