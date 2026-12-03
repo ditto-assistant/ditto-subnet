@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.524.0 (2026-12-03)
+
+### Features
+
+- **platform,backroom**: Bounded re-selection for broken-oracle datasets
+  ([#3679](https://github.com/ditto-assistant/ditto-subnet/pull/3679),
+  [`89116dd`](https://github.com/ditto-assistant/ditto-subnet/commit/89116ddd741ea3b2074949a79097737ecc151fab))
+
+
 ## v0.523.2 (2026-12-03)
 
 ### Bug Fixes
