@@ -14163,6 +14163,10 @@ class TestQuarantineReviewContext:
                 "docker-build-infrastructure",
                 "screener error: Docker build infrastructure: daemon down",
             ),
+            (
+                "executor-isolation-unavailable",
+                "screener error: rootless Docker isolation remained unavailable",
+            ),
         ],
     )
     async def test_fleet_owned_infrastructure_promises_only_the_automatic_retry(
@@ -14189,6 +14193,7 @@ class TestQuarantineReviewContext:
                 outcome="retryable_infra",
                 reason_code=reason_code,
                 detail=detail,
+                private_failure_detail=detail,
             ),
         )
 
@@ -14199,10 +14204,12 @@ class TestQuarantineReviewContext:
             assert refreshed.status == AgentStatus.SCREENING_FAILED
             assert refreshed.screening_reason is not None
             assert "retried automatically" in refreshed.screening_reason
+            assert "manual retry required" not in refreshed.screening_reason
             attempt = await session.get(ScreeningAttempt, attempt_id)
             assert attempt is not None
             assert attempt.status == "failed"
             assert attempt.reason_code == reason_code
+            assert attempt.failure_lane == "buildkit"
             assert attempt.public_reason == refreshed.screening_reason
 
     async def test_withdrawn_agent_is_not_promised_an_automatic_retry(

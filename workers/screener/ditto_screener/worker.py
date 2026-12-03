@@ -92,6 +92,7 @@ from ditto_screening_protocol.private_failure import (
     private_failure_text,
 )
 from ditto_screening_protocol.reason_codes import (
+    EXECUTOR_ISOLATION_UNAVAILABLE,
     SOURCE_REVIEW_PROVIDER_CREDITS_EXHAUSTED,
     WORKER_CLAIM_NOT_STARTED,
 )
@@ -1384,6 +1385,11 @@ class ScreenerWorker:
                 policy_only=item.policy_only,
             )
             result_applied = True
+            if (
+                reason_code == EXECUTOR_ISOLATION_UNAVAILABLE
+                and self._readiness is not None
+            ):
+                self._readiness.set_unready()
             self._observe_credits(reason_code)
             logger.info(
                 "screened agent_id=%s miner=%s outcome=%s passed=%s "

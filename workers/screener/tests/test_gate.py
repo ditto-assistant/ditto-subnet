@@ -3174,6 +3174,172 @@ async def test_rootless_executor_policy_allows_build_and_caches_probe(
     assert sum(call[0] == "info" for call in calls) == 1
 
 
+async def test_rootless_executor_transient_unavailable_retries_and_succeeds(
+    make_config: Callable[..., ScreenerConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tarball = _valid_tar()
+    calls: list[list[str]] = []
+    sleeps: list[float] = []
+    run = _ok_run(calls)
+    info_attempts = 0
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr("ditto_screener.gate.asyncio.sleep", fake_sleep)
+
+    async def waking_rootless(args: list[str], **kwargs: Any) -> tuple[int, str]:
+        nonlocal info_attempts
+        if args[0] == "info":
+            calls.append(args)
+            info_attempts += 1
+            if info_attempts == 1:
+                return (
+                    1,
+                    'template: :1:7: executing "" at <.SecurityOptions>: '
+                    "reflect: indirection through nil pointer to embedded "
+                    "struct field Info",
+                )
+            if info_attempts == 2:
+                return 0, ""
+            return 0, '["name=seccomp,profile=builtin","name=rootless"]'
+        return await run(args, **kwargs)
+
+    gate = _gate_with(
+        make_config(require_rootless_docker=True), waking_rootless, tarball=tarball
+    )
+    async with gate._client:
+        first = await _screen(gate, hashlib.sha256(tarball).hexdigest())
+        second = await _screen(gate, hashlib.sha256(tarball).hexdigest())
+    assert first.passed and second.passed
+    assert info_attempts == 3
+    assert sleeps == [1.0, 2.0]
+
+
+async def test_rootless_executor_persistent_unavailable_reaches_terminal_state(
+    make_config: Callable[..., ScreenerConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tarball = _valid_tar()
+    calls: list[list[str]] = []
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr("ditto_screener.gate.asyncio.sleep", fake_sleep)
+
+    async def down(args: list[str], **_: Any) -> tuple[int, str]:
+        calls.append(args)
+        if args[0] == "info":
+            return 1, "Cannot connect to the Docker daemon"
+        return 0, ""
+
+    gate = _gate_with(make_config(require_rootless_docker=True), down, tarball=tarball)
+    async with gate._client:
+        result = await _screen(gate, hashlib.sha256(tarball).hexdigest())
+    assert result.outcome == ScreeningOutcome.RETRYABLE_INFRA
+    assert result.evidence[-1].code == "executor-isolation-unavailable"
+    assert "after 5 attempts" in result.detail
+    assert "Cannot connect to the Docker daemon" in result.detail
+    assert len(calls) == 5
+    assert sleeps == [1.0, 2.0, 4.0, 8.0]
+    assert not any(call[0] in {"build", "buildx", "run"} for call in calls)
+
+
+async def test_rootless_executor_retry_stops_at_lease_margin(
+    make_config: Callable[..., ScreenerConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tarball = _valid_tar()
+    calls: list[list[str]] = []
+    sleeps: list[float] = []
+    loop = asyncio.get_running_loop()
+    tight_deadline = LeaseDeadline(loop.time() + 10.5)
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        # Advance simulated time against the remaining lease budget.
+        tight_deadline.expires_at -= delay
+
+    monkeypatch.setattr("ditto_screener.gate.asyncio.sleep", fake_sleep)
+
+    async def down(args: list[str], **_: Any) -> tuple[int, str]:
+        calls.append(args)
+        return 1, "daemon still starting"
+
+    gate = _gate_with(make_config(require_rootless_docker=True), down, tarball=tarball)
+    async with gate._client:
+        result = await _screen(
+            gate, hashlib.sha256(tarball).hexdigest(), deadline=tight_deadline
+        )
+    assert result.outcome == ScreeningOutcome.RETRYABLE_INFRA
+    assert result.evidence[-1].code == "lease-budget-exhausted"
+    assert len(calls) < 5
+    assert sleeps[:2] == [1.0, 2.0]
+    assert sleeps[-1] < 4.0
+
+
+async def test_rootless_executor_pre_probe_lease_exhaustion_uses_operator_code(
+    make_config: Callable[..., ScreenerConfig],
+) -> None:
+    tarball = _valid_tar()
+    calls: list[list[str]] = []
+
+    async def down(args: list[str], **_: Any) -> tuple[int, str]:
+        calls.append(args)
+        return 1, "daemon still starting"
+
+    gate = _gate_with(make_config(require_rootless_docker=True), down, tarball=tarball)
+    loop = asyncio.get_running_loop()
+    expired_deadline = LeaseDeadline(loop.time() + 1.0)
+    async with gate._client:
+        result = await _screen(
+            gate, hashlib.sha256(tarball).hexdigest(), deadline=expired_deadline
+        )
+    assert result.outcome == ScreeningOutcome.RETRYABLE_INFRA
+    assert result.evidence[-1].code == "lease-budget-exhausted"
+    assert calls == []
+
+
+async def test_rootless_executor_unavailable_skips_preexecution_source_review(
+    make_config: Callable[..., ScreenerConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Executor isolation is verified before any paid pre-execution lead review."""
+    tarball = _valid_tar()
+    resolve_calls = 0
+
+    async def rootful(args: list[str], **_: Any) -> tuple[int, str]:
+        if args[0] == "info":
+            return 0, '["name=seccomp,profile=builtin","name=cgroupns"]'
+        return 0, ""
+
+    async def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        raise AssertionError("resolve_lead must not run when executor is unavailable")
+
+    gate = _gate_with(
+        make_config(require_rootless_docker=True), rootful, tarball=tarball
+    )
+    monkeypatch.setattr(gate._source_reviewer, "resolve_lead", fail_if_called)
+    monkeypatch.setattr(
+        "ditto_screener.gate.TarSourceRepository.malicious_preflight",
+        lambda *_args, **_kwargs: SourceReviewObservation(
+            outcome="suspicious",
+            summary="static lead",
+            categories=("prompt_injection",),
+        ),
+    )
+    async with gate._client:
+        result = await _screen(gate, hashlib.sha256(tarball).hexdigest())
+    assert result.outcome == ScreeningOutcome.RETRYABLE_INFRA
+    assert result.evidence[-1].code == "executor-isolation-unavailable"
+    assert resolve_calls == 0
+
+
 @pytest.mark.parametrize(
     "files",
     [

@@ -693,14 +693,16 @@ class ScreeningAttempt(Base):
                 "('docker-build-infrastructure', 'worker-claim-not-started', "
                 "'l2-runtime-evidence-unavailable', "
                 "'source-review-adjudicator-key-unavailable', "
-                "'image-upload-platform-unavailable', 'l2-late-result')"
+                "'image-upload-platform-unavailable', 'l2-late-result', "
+                "'executor-isolation-unavailable')"
             ),
             sqlite_where=text(
                 "status = 'failed' AND reason_code IN "
                 "('docker-build-infrastructure', 'worker-claim-not-started', "
                 "'l2-runtime-evidence-unavailable', "
                 "'source-review-adjudicator-key-unavailable', "
-                "'image-upload-platform-unavailable', 'l2-late-result')"
+                "'image-upload-platform-unavailable', 'l2-late-result', "
+                "'executor-isolation-unavailable')"
             ),
         ),
         Index(
