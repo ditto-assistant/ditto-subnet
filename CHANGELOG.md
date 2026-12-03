@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.523.2 (2026-12-03)
+
+### Bug Fixes
+
+- **screener,platform,backroom**: Auto-retry executor isolation failures
+  ([#3677](https://github.com/ditto-assistant/ditto-subnet/pull/3677),
+  [`ae861ef`](https://github.com/ditto-assistant/ditto-subnet/commit/ae861ef0bd377ab4b134bf541dd45fda33172550))
+
+
 ## v0.523.1 (2026-12-02)
 
 ### Bug Fixes
