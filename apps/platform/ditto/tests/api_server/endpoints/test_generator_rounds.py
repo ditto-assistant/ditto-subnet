@@ -1940,6 +1940,133 @@ class TestChallengerQueue:
             str(ids["stale-old"]),
         ]
 
+    async def test_default_challenger_columns_still_reserves_exploration_slot(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Under the shipped default (counted_columns=5, challenger_columns=1),
+        three slots remain below MAX_COLUMNS=8: one exploration slot is still
+        reserved for the stalest non-top-5 owner so datasets dropped during a
+        broken-oracle window are never permanently starved behind fresh uploads.
+        Setting challenger_columns=0 still seats zero challengers."""
+        _install(app, session_maker)
+        await _apply_settings(client, counted_columns=5, challenger_columns=1)
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        now = datetime.now(UTC)
+
+        specs = [
+            ("top-1", "s-top1", 0.55, 200),
+            ("top-2", "s-top2", 0.50, 200),
+            ("top-3", "s-top3", 0.45, 200),
+            ("top-4", "s-top4", 0.40, 200),
+            ("top-5", "s-top5", 0.35, 200),
+            ("dropped-broken", "s-drop1", 0.04, 150),
+            ("dropped-newer", "s-drop2", 0.08, 175),
+            ("fresh-1", "s-fresh1", None, None),
+            ("fresh-2", "s-fresh2", None, None),
+            ("fresh-3", "s-fresh3", None, None),
+        ]
+        ids: dict[str, UUID] = {}
+        for index, (name, owner, _, _) in enumerate(specs):
+            ids[name] = await _seed_generator(
+                session_maker,
+                hotkey=f"5Synth-{name}",
+                owner=f"owner:{owner}",
+                salt=f"synth-default-{name}-{index}",
+            )
+        async with session_maker() as session, session.begin():
+            for index, (name, _, score, scored_index) in enumerate(specs):
+                row = await session.get(GeneratorSubmission, ids[name])
+                assert row is not None
+                row.module = f"example.com/synth-{name}"
+                row.qualified_at = now - timedelta(hours=len(specs) - index)
+                row.round_score = score
+                row.round_scored_index = scored_index
+
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        columns = preview["columns"]
+        assert len(columns) == 8
+        counted_ids = [c["submission_id"] for c in columns if c["counted"]]
+        challenger_ids = [c["submission_id"] for c in columns if not c["counted"]]
+        assert counted_ids == [str(ids[f"top-{i}"]) for i in range(1, 6)]
+        assert challenger_ids == [
+            str(ids["dropped-broken"]),
+            str(ids["fresh-1"]),
+            str(ids["fresh-2"]),
+        ]
+
+        await _apply_settings(client, counted_columns=5, challenger_columns=0)
+        off_preview = (
+            await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)
+        ).json()
+        assert [c["submission_id"] for c in off_preview["columns"]] == counted_ids
+
+    async def test_unchanged_round_not_skipped_when_source_frontier_broken(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A scored round whose frontier lane settled with zero credit and zero
+        oracle attestations (broken-oracle window) must not be carried forward
+        as skipped_unchanged while frontier scoring is enabled."""
+        _install(app, session_maker)
+        oracle = await _seed_agent(session_maker, 9)
+        await _apply_settings(
+            client,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=True,
+            frontier_weight=1.0,
+            frontier_oracle_agent_id=str(oracle),
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        _patch_lane(monkeypatch)
+        await _register_default(client)
+        await _seed_generator(
+            session_maker, hotkey="5SynthUnchanged", owner="owner:su", salt="su-1"
+        )
+        await _qualify_all(session_maker)
+
+        await _advance(session_maker, 3)
+        await _advance(session_maker, 4)
+        await _run_and_score_round(client)
+
+        # Simulate a broken-oracle zero-credit settled frontier lane on round 1.
+        async with session_maker() as session, session.begin():
+            rnd = await get_round(session, 1, for_update=True)
+            assert rnd is not None
+            rnd.frontier = {
+                "version": 1,
+                "state": "settled",
+                "oracle_agent_id": str(oracle),
+                "frontier_weight": 1.0,
+                "audit_cases": 3,
+                "audit_grace_hours": 24,
+                "oracle_timeout_hours": 12,
+                "solve_threshold": 0.5,
+                "candidates": ["c0/case-0"],
+                "created_at": datetime.now(UTC).isoformat(),
+                "oracle_attempts": 1,
+                "oracle": None,
+                "attested": {},
+                "audits": {},
+                "applied": {},
+                "settle_reason": "no audit required",
+                "settled_at": datetime.now(UTC).isoformat(),
+            }
+
+        # Round 2 must run (generating), NOT skip as unchanged.
+        await _advance(session_maker, 8)
+        async with session_maker() as session:
+            row = await get_round(session, 2)
+            assert row is not None and row.status == "generating"
+
     async def test_a_partial_probe_copy_waits_behind_new_cases(
         self,
         app: FastAPI,

@@ -1279,6 +1279,135 @@ describe('generator competition MCP tools', () => {
     }
   })
 
+  it('lists and boundedly reselects broken-oracle affected datasets with dry-run default', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const report = {
+      dry_run: true,
+      counted_columns: 5,
+      challenger_columns: 2,
+      top_n_cutoff_score: 0.25,
+      max_datasets: 3,
+      min_round_index: 100,
+      max_round_index: 120,
+      include_no_frontier_lane: false,
+      blockers: [],
+      affected_count: 1,
+      eligible_count: 1,
+      selected_count: 1,
+      capped_count: 0,
+      items: [{
+        submission_id: SUBMISSION,
+        last_round_index: 105,
+        column_id: 'c0',
+        current_round_score: 0.04,
+        unsolved_cases: 6,
+        column_cases: 8,
+        unsolved_rate: 0.75,
+        frontier_state: 'settled',
+        frontier_hold_reason: null,
+        frontier_settle_reason: 'no audit required',
+        affected_reason: 'zero_credit_settled',
+        frontier_rerun_available: true,
+        disposition: 'ready',
+        detail: 'excluded from top-5 after round 105',
+      }],
+    }
+    const calls: Array<[string, string, unknown]> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = url.replace('https://platform-api.heyditto.ai', '')
+      const method = init?.method ?? 'GET'
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      calls.push([method, path, body])
+      if (path.startsWith('/api/v1/admin/generator-competition/frontier/affected-datasets')) {
+        return Response.json(report)
+      }
+      if (path === '/api/v1/admin/generator-competition/frontier/reselect-affected') {
+        const isDry = (body as { dry_run?: boolean } | null)?.dry_run !== false
+        return Response.json({
+          ...report,
+          dry_run: isDry,
+          items: [{ ...report.items[0], disposition: isDry ? 'ready' : 'reselected' }],
+        })
+      }
+      return Response.json({ detail: 'unexpected' }, { status: 404 })
+    }))
+
+    const reader = await connect([BACKROOM_READ_SCOPE])
+    try {
+      expect(json(await reader.client.callTool({
+        name: 'preview_generator_frontier_affected_datasets',
+        arguments: { maxDatasets: 3, minRoundIndex: 100, maxRoundIndex: 120 },
+      }))).toMatchObject({ dry_run: true, selected_count: 1, items: [{ submission_id: SUBMISSION, disposition: 'ready' }] })
+      expect(calls[0][1]).toBe(
+        '/api/v1/admin/generator-competition/frontier/affected-datasets?max_datasets=3&include_no_frontier_lane=false&min_round_index=100&max_round_index=120',
+      )
+      const noWrite = await reader.client.callTool({
+        name: 'reselect_generator_frontier_affected_datasets',
+        arguments: { reason: 'dry-run check by read-only user' },
+      })
+      expect(noWrite.isError).toBe(true)
+    } finally {
+      await reader.client.close()
+      await reader.server.close()
+    }
+
+    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+    try {
+      calls.length = 0
+      // dryRun defaults to true and requires no confirmation.
+      expect(json(await client.callTool({
+        name: 'reselect_generator_frontier_affected_datasets',
+        arguments: { maxDatasets: 3, reason: 'preview broken oracle recovery batch' },
+      }))).toMatchObject({ dry_run: true, items: [{ disposition: 'ready' }] })
+      expect(calls[0]).toEqual([
+        'POST',
+        '/api/v1/admin/generator-competition/frontier/reselect-affected',
+        {
+          dry_run: true,
+          max_datasets: 3,
+          include_no_frontier_lane: false,
+          reason: 'preview broken oracle recovery batch',
+          actor: session.email,
+        },
+      ])
+
+      // dryRun=false without exact confirmation is rejected client-side before hitting Platform.
+      calls.length = 0
+      const badConfirm = await client.callTool({
+        name: 'reselect_generator_frontier_affected_datasets',
+        arguments: { dryRun: false, reason: 'execute without confirmation', confirmation: 'WRONG' },
+      })
+      expect(badConfirm.isError).toBe(true)
+      expect(calls).toEqual([])
+
+      // dryRun=false with exact confirmation executes bounded re-selection.
+      expect(json(await client.callTool({
+        name: 'reselect_generator_frontier_affected_datasets',
+        arguments: {
+          dryRun: false,
+          maxDatasets: 3,
+          reason: 'recover datasets dropped during broken oracle window',
+          confirmation: 'RESELECT FRONTIER AFFECTED DATASETS',
+        },
+      }))).toMatchObject({ dry_run: false, items: [{ disposition: 'reselected' }] })
+      expect(calls[0]).toEqual([
+        'POST',
+        '/api/v1/admin/generator-competition/frontier/reselect-affected',
+        {
+          dry_run: false,
+          max_datasets: 3,
+          include_no_frontier_lane: false,
+          reason: 'recover datasets dropped during broken oracle window',
+          actor: session.email,
+          confirmation: 'RESELECT FRONTIER AFFECTED DATASETS',
+        },
+      ])
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
   it('describes the frontier audit memory fields without overstating them', async () => {
     const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_ARTIFACT_SCOPE])
     try {

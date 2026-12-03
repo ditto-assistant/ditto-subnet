@@ -120,6 +120,9 @@ from ditto.api_server.generator_competition import scorer_request_error
 from ditto.api_server.generator_frontier import (
     advance_frontier_rounds,
     begin_frontier,
+    live_oracle_lease,
+    pending_broken_oracle_reselections,
+    round_frontier_broken_reason,
 )
 from ditto.api_server.generator_scorer_capability import (
     ScorerCapability,
@@ -429,12 +432,19 @@ async def select_round_columns(
     Challenger columns give non-counted scored generators a path back in and
     measure qualified generators that have never been scored:
 
-    * When ``challenger_columns >= 2``, one exploration column is reserved for
-      the least-recently-scored active owner outside the counted columns (not
-      currently in flight and without a newer unmeasured build waiting), ordered
-      by each owner's latest ``round_scored_index`` ascending so non-top-N
-      generators rotate back in instead of starving behind new uploads or
-      higher-ranked non-counted peers.
+    * When ``challenger_columns >= 2`` (or ``challenger_columns >= 1`` while at
+      least two column slots remain below :data:`MAX_COLUMNS`), one exploration
+      column is reserved for an active scored owner outside the counted columns
+      (not currently in flight and without a newer unmeasured build waiting):
+      submissions with a pending ``broken_oracle_reselect`` request go first
+      (FIFO by request time), followed by the least-recently-scored owners
+      ordered by each owner's latest ``round_scored_index`` ascending so
+      non-top-N generators rotate back in instead of starving behind new
+      uploads or higher-ranked non-counted peers — even under the default
+      ``counted_columns=5, challenger_columns=1`` policy. Because this slot
+      sits inside :data:`MAX_COLUMNS`, the remaining slots go to waiting
+      never-scored template families (at least two under the default 5+1
+      policy).
     * Remaining challenger columns go to qualified generators that have never
       been scored, in challenger queue order (:mod:`generator_challenger_queue`:
       template families interleaved, the most novel probe cases first within a
@@ -442,10 +452,11 @@ async def select_round_columns(
       ``challenger_columns`` is above zero, every template family with a
       generator waiting gets one challenger column (its first in queue order),
       past ``challenger_columns`` up to :data:`MAX_COLUMNS`, so a generator
-      qualified before a round opens is measured in that round unless the round
-      is full.
+      qualified before a round opens is measured in that round unless the
+      round's remaining slots are full.
     * Any spare challenger columns after waiting never-scored generators go to
-      the least-recently-scored active owners (same stalest-owner-first order).
+      the remaining exploration pool (pending broken-oracle re-selections
+      first, then stalest-owner-first order).
     A generator whose column in an earlier round is still in flight is skipped
     as a challenger: that round is already measuring it, and a void round
     returns a never-scored one to its place in the queue.
@@ -494,6 +505,7 @@ async def select_round_columns(
         row.owner_key for row in qualified if row.submission_id in in_flight
     }
     waiting_owners = {entry.row.owner_key for entry in waiting}
+    pending_reselect = await pending_broken_oracle_reselections(session, scored)
     # Measure staleness per owner by their latest scored round so an owner with
     # multiple hotkeys cannot jump the queue using an older hotkey.
     owner_last_round: dict[str, int] = {}
@@ -502,6 +514,7 @@ async def select_round_columns(
         prior = owner_last_round.get(row.owner_key)
         if prior is None or last > prior:
             owner_last_round[row.owner_key] = last
+    sentinel_time = datetime.max.replace(tzinfo=UTC)
     exploration_pool = sorted(
         (
             row
@@ -511,13 +524,15 @@ async def select_round_columns(
             and row.owner_key not in waiting_owners
         ),
         key=lambda row: (
+            0 if row.submission_id in pending_reselect else 1,
+            pending_reselect.get(row.submission_id, sentinel_time),
             owner_last_round[row.owner_key],
             -(row.round_score or 0.0),
             row.qualified_at or row.submitted_at,
             str(row.submission_id),
         ),
     )
-    if challengers >= 2:
+    if challengers >= 2 or (challengers >= 1 and MAX_COLUMNS - before >= 2):
         take(exploration_pool, 1, counted=False)
     if challengers:
         # The next-round guarantee: every template family with a generator
@@ -893,6 +908,32 @@ async def unchanged_round_source(
     tally = await panel_tally(session, source)
     if tally.reported < tally.seated:
         return None
+    if settings.frontier_enabled:
+        oracle_running = (source.frontier or {}).get(
+            "state"
+        ) == "oracle_pending" and await live_oracle_lease(
+            session, source, now=now
+        ) is not None
+        if (
+            round_frontier_broken_reason(source, now=now, oracle_running=oracle_running)
+            is not None
+        ):
+            return None
+    column_ids = [
+        UUID(c["submission_id"])
+        for c in row.columns or ()
+        if not c.get("public_default")
+    ]
+    if column_ids:
+        col_rows = list(
+            await session.scalars(
+                select(GeneratorSubmission)
+                .options(defer(GeneratorSubmission.source_bytes, raiseload=True))
+                .where(GeneratorSubmission.submission_id.in_(column_ids))
+            )
+        )
+        if await pending_broken_oracle_reselections(session, col_rows):
+            return None
     source_settings = await settings_at(session, source.settings_revision)
     before = _round_signature(
         columns=source.columns or (),

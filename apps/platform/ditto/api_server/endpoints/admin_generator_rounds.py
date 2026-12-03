@@ -29,9 +29,12 @@ from sqlalchemy.orm import defer
 from ditto.api_models.generator import MAX_SOURCE_ARCHIVE_BYTES
 from ditto.api_models.generator_round_validator import GENERATOR_ROUND_BENCH_VERSIONS
 from ditto.api_models.generator_rounds import (
+    DEFAULT_FRONTIER_RESELECT_DATASETS,
     DEFAULT_GENERATOR_UPLOAD_CONTENT_TYPE,
     DEFAULT_GENERATOR_UPLOAD_PREFIX,
     DEFAULT_GENERATOR_UPLOAD_TTL_SECONDS,
+    FRONTIER_RESELECT_CONFIRMATION,
+    MAX_FRONTIER_RESELECT_DATASETS,
     REGISTER_DEFAULT_GENERATOR_CONFIRMATION,
     RELEASE_ROUND_LEASE_CONFIRMATION,
     REPUBLISH_COMMITMENT_CONFIRMATION,
@@ -46,10 +49,12 @@ from ditto.api_models.generator_rounds import (
     AdminGeneratorRoundPreview,
     ChallengerQueueStatus,
     GeneratorChallengerQueueEntry,
+    GeneratorFrontierAffectedReport,
     GeneratorFrontierAuditDetail,
     GeneratorFrontierAuditListResponse,
     GeneratorFrontierAuditRuling,
     GeneratorFrontierRerunRequest,
+    GeneratorFrontierReselectRequest,
     GeneratorFrontierSettleRequest,
     GeneratorFrontierView,
     GeneratorPrescreenView,
@@ -83,9 +88,11 @@ from ditto.api_server.generator_frontier import (
     FrontierRejected,
     audit_case_views,
     audit_views,
+    execute_frontier_affected_reselection,
     frontier_view,
     lock_oracle_tickets,
     pending_audits,
+    plan_frontier_affected_reselection,
     rerun_frontier_oracle,
     rule_audit,
     settle_frontier,
@@ -742,6 +749,109 @@ async def admin_rerun_frontier(
     )
     await session.commit()
     return await admin_round_frontier(round_index, _admin, session)
+
+
+@router.get(
+    "/frontier/affected-datasets", response_model=GeneratorFrontierAffectedReport
+)
+async def admin_frontier_affected_datasets(
+    _admin: AdminDep,
+    session: SessionDep,
+    max_datasets: Annotated[
+        int, Query(ge=1, le=MAX_FRONTIER_RESELECT_DATASETS)
+    ] = DEFAULT_FRONTIER_RESELECT_DATASETS,
+    min_round_index: Annotated[int | None, Query(ge=0)] = None,
+    max_round_index: Annotated[int | None, Query(ge=0)] = None,
+    include_no_frontier_lane: bool = False,
+) -> GeneratorFrontierAffectedReport:
+    """Read-only dry-run report of non-top-N datasets whose latest scored round
+    had unsolved cases in a broken-oracle window (held or zero-credit settled).
+    Writes nothing."""
+    if (
+        min_round_index is not None
+        and max_round_index is not None
+        and min_round_index > max_round_index
+    ):
+        raise HTTPException(
+            status_code=422, detail="min_round_index must not exceed max_round_index"
+        )
+    if include_no_frontier_lane and min_round_index is None and max_round_index is None:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "include_no_frontier_lane requires an explicit round window "
+                "(min_round_index or max_round_index)"
+            ),
+        )
+    settings = (await load_settings(session)).settings
+    return await plan_frontier_affected_reselection(
+        session,
+        settings=settings,
+        now=datetime.now(UTC),
+        max_datasets=max_datasets,
+        min_round_index=min_round_index,
+        max_round_index=max_round_index,
+        include_no_frontier_lane=include_no_frontier_lane,
+    )
+
+
+@router.post(
+    "/frontier/reselect-affected", response_model=GeneratorFrontierAffectedReport
+)
+async def admin_reselect_frontier_affected_datasets(
+    payload: GeneratorFrontierReselectRequest,
+    _admin: AdminDep,
+    session: SessionDep,
+) -> GeneratorFrontierAffectedReport:
+    """Dry-run (default) or execute bounded re-selection of non-top-N datasets
+    penalized during a broken-oracle window.
+
+    When ``dry_run=True`` (the default), returns the candidate report without
+    modifying any rows. When ``dry_run=False``, requires exact confirmation
+    ``RESELECT FRONTIER AFFECTED DATASETS``, records an audited
+    ``broken_oracle_reselect`` operator action for at most ``max_datasets``
+    affected submissions so ``select_round_columns`` prioritizes them in
+    ``exploration_pool`` for fresh frontier evaluation without clearing
+    ``round_score``, overtaking never-scored miners, touching live ledger
+    verdicts, or displacing top-N counted columns. Pair
+    ``include_no_frontier_lane=True`` with an explicit round window.
+    """
+    reason, actor = _check_reason(payload.reason, payload.actor)
+    settings = (await load_settings(session)).settings
+    now = datetime.now(UTC)
+    if payload.dry_run:
+        return await plan_frontier_affected_reselection(
+            session,
+            settings=settings,
+            now=now,
+            max_datasets=payload.max_datasets,
+            min_round_index=payload.min_round_index,
+            max_round_index=payload.max_round_index,
+            include_no_frontier_lane=payload.include_no_frontier_lane,
+            submission_ids=payload.submission_ids,
+        )
+    if payload.confirmation != FRONTIER_RESELECT_CONFIRMATION:
+        raise HTTPException(
+            status_code=409,
+            detail=f"confirmation must be exactly {FRONTIER_RESELECT_CONFIRMATION}",
+        )
+    try:
+        report = await execute_frontier_affected_reselection(
+            session,
+            settings=settings,
+            reason=reason,
+            actor=actor,
+            now=now,
+            max_datasets=payload.max_datasets,
+            min_round_index=payload.min_round_index,
+            max_round_index=payload.max_round_index,
+            include_no_frontier_lane=payload.include_no_frontier_lane,
+            submission_ids=payload.submission_ids,
+        )
+    except FrontierRejected as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await session.commit()
+    return report
 
 
 @router.get(

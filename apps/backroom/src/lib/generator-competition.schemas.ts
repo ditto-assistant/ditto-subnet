@@ -57,6 +57,10 @@ export function frontierReplaceSettledConfirmation(roundIndex: number) {
   return `REPLACE SETTLED GENERATOR FRONTIER ${roundIndex}`
 }
 
+export const FRONTIER_RESELECT_CONFIRMATION = 'RESELECT FRONTIER AFFECTED DATASETS'
+export const MAX_FRONTIER_RESELECT_DATASETS = 20
+export const DEFAULT_FRONTIER_RESELECT_DATASETS = 5
+
 export function generatorSettingsConfirmation(mode: string) {
   return `APPLY GENERATOR COMPETITION ${mode.toUpperCase()}`
 }
@@ -1257,6 +1261,151 @@ export const rerunGeneratorFrontierInputSchema = z
       context.addIssue({
         code: 'custom',
         message: `confirmation must be exactly ${expected}`,
+        path: ['confirmation'],
+      })
+    }
+  })
+
+const frontierAffectedReasonSchema = z.enum([
+  'frontier_held',
+  'zero_credit_settled',
+  'no_frontier_lane',
+])
+
+const frontierReselectDispositionSchema = z.enum([
+  'ready',
+  'reselected',
+  'capped',
+  'stale_guard',
+  'in_counted_top_n',
+  'already_queued',
+  'in_flight',
+  'owner_in_counted_top_n',
+  'owner_in_flight',
+  'owner_has_pending_submission',
+  'owner_already_selected',
+  'round_not_scored',
+  'outside_round_window',
+  'no_unsolved_cases',
+  'audit_failed',
+  'round_frontier_not_broken',
+  'not_eligible_submission',
+])
+
+const frontierAffectedDatasetSchema = z.object({
+  submission_id: uuid,
+  last_round_index: z.number().int().nullable().optional().default(null),
+  column_id: z.string().nullable().optional().default(null),
+  current_round_score: z.number().nullable().optional().default(null),
+  unsolved_cases: z.number().int().nonnegative().default(0),
+  column_cases: z.number().int().nonnegative().default(0),
+  unsolved_rate: z.number().nullable().optional().default(null),
+  frontier_state: frontierState.nullable().optional().default(null),
+  frontier_hold_reason: z.string().nullable().optional().default(null),
+  frontier_settle_reason: z.string().nullable().optional().default(null),
+  affected_reason: frontierAffectedReasonSchema.nullable().optional().default(null),
+  frontier_rerun_available: z.boolean().default(false),
+  disposition: frontierReselectDispositionSchema,
+  detail: z.string().nullable().optional().default(null),
+})
+
+export const generatorFrontierAffectedReportSchema = z.object({
+  dry_run: z.boolean(),
+  counted_columns: z.number().int(),
+  challenger_columns: z.number().int(),
+  top_n_cutoff_score: z.number().nullable().optional().default(null),
+  max_datasets: z.number().int(),
+  min_round_index: z.number().int().nullable().optional().default(null),
+  max_round_index: z.number().int().nullable().optional().default(null),
+  include_no_frontier_lane: z.boolean().default(false),
+  blockers: z.array(z.string()).default([]),
+  affected_count: z.number().int().nonnegative(),
+  eligible_count: z.number().int().nonnegative(),
+  selected_count: z.number().int().nonnegative(),
+  capped_count: z.number().int().nonnegative(),
+  items: z.array(frontierAffectedDatasetSchema),
+})
+
+export const listGeneratorFrontierAffectedInputSchema = z
+  .object({
+    maxDatasets: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_FRONTIER_RESELECT_DATASETS)
+      .default(DEFAULT_FRONTIER_RESELECT_DATASETS),
+    minRoundIndex: z.number().int().nonnegative().optional(),
+    maxRoundIndex: z.number().int().nonnegative().optional(),
+    includeNoFrontierLane: z.boolean().default(false),
+  })
+  .superRefine((input, context) => {
+    if (
+      input.minRoundIndex !== undefined &&
+      input.maxRoundIndex !== undefined &&
+      input.minRoundIndex > input.maxRoundIndex
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'minRoundIndex must not exceed maxRoundIndex',
+        path: ['minRoundIndex'],
+      })
+    }
+    if (
+      input.includeNoFrontierLane &&
+      input.minRoundIndex === undefined &&
+      input.maxRoundIndex === undefined
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'includeNoFrontierLane requires minRoundIndex or maxRoundIndex',
+        path: ['includeNoFrontierLane'],
+      })
+    }
+  })
+
+export const reselectGeneratorFrontierAffectedInputSchema = z
+  .object({
+    dryRun: z.boolean().default(true),
+    maxDatasets: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_FRONTIER_RESELECT_DATASETS)
+      .default(DEFAULT_FRONTIER_RESELECT_DATASETS),
+    minRoundIndex: z.number().int().nonnegative().optional(),
+    maxRoundIndex: z.number().int().nonnegative().optional(),
+    includeNoFrontierLane: z.boolean().default(false),
+    submissionIds: z.array(uuid).min(1).max(50).optional(),
+    reason: auditReasonSchema(8),
+    confirmation: z.string().optional(),
+  })
+  .superRefine((input, context) => {
+    if (
+      input.minRoundIndex !== undefined &&
+      input.maxRoundIndex !== undefined &&
+      input.minRoundIndex > input.maxRoundIndex
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'minRoundIndex must not exceed maxRoundIndex',
+        path: ['minRoundIndex'],
+      })
+    }
+    if (
+      input.includeNoFrontierLane &&
+      input.minRoundIndex === undefined &&
+      input.maxRoundIndex === undefined
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'includeNoFrontierLane requires minRoundIndex or maxRoundIndex',
+        path: ['includeNoFrontierLane'],
+      })
+    }
+    if (!input.dryRun && input.confirmation !== FRONTIER_RESELECT_CONFIRMATION) {
+      context.addIssue({
+        code: 'custom',
+        message: `confirmation must be exactly ${FRONTIER_RESELECT_CONFIRMATION}`,
         path: ['confirmation'],
       })
     }

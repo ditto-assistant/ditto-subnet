@@ -421,7 +421,18 @@ opens, once it is scored or void.
     round's oracle through the full oracle -> audit -> settle lifecycle, or
     with `replaceSettled: true` (`REPLACE SETTLED GENERATOR FRONTIER {round}`)
     reverts a settled nonzero-credit round to its pre-frontier `base_columns`
-    snapshot and re-runs it. Until a round settles it pays its unattested score.
+    snapshot and re-runs it. `preview_generator_frontier_affected_datasets`
+    (`backroom:read`) produces a dry-run report of active qualified non-top-N
+    datasets whose latest scored round had unsolved cases in a broken-oracle
+    window (held or zero-credit settled; pair `includeNoFrontierLane: true`
+    with an explicit `minRoundIndex`/`maxRoundIndex` window);
+    `reselect_generator_frontier_affected_datasets` (`dryRun: true` by default;
+    `RESELECT FRONTIER AFFECTED DATASETS` when `dryRun: false`) records an
+    audited priority re-selection request for a bounded batch (`maxDatasets`
+    1..20, default 5) so they run first in the exploration slot without
+    clearing `round_score`, overtaking genuinely new waiting miners, or
+    altering live ledger verdicts or top-N counted columns. Until a round
+    settles it pays its unattested score.
     With `frontier_escalation_agent_id` set (off by default), the oracle's
     report does not open the audits yet: a stronger escalation agent
     re-checks a capped, secret-seed sample of the cases the oracle failed,

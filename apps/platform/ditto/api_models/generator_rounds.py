@@ -966,3 +966,120 @@ class GeneratorFrontierRerunRequest(BaseModel):
     replace_settled: bool = False
     """Explicit opt-in to revert a settled nonzero-credit round back to its
     pre-frontier ``base_columns`` snapshot before re-running the oracle."""
+
+
+FRONTIER_RESELECT_CONFIRMATION = "RESELECT FRONTIER AFFECTED DATASETS"
+MAX_FRONTIER_RESELECT_DATASETS = 20
+DEFAULT_FRONTIER_RESELECT_DATASETS = 5
+
+FrontierAffectedReason = Literal[
+    "frontier_held",
+    "zero_credit_settled",
+    "no_frontier_lane",
+]
+FrontierReselectDisposition = Literal[
+    "ready",
+    "reselected",
+    "capped",
+    "stale_guard",
+    "in_counted_top_n",
+    "already_queued",
+    "in_flight",
+    "owner_in_counted_top_n",
+    "owner_in_flight",
+    "owner_has_pending_submission",
+    "owner_already_selected",
+    "round_not_scored",
+    "outside_round_window",
+    "no_unsolved_cases",
+    "audit_failed",
+    "round_frontier_not_broken",
+    "not_eligible_submission",
+]
+
+
+class GeneratorFrontierAffectedDatasetView(RoundModel):
+    """One non-top-N generator dataset evaluated for broken-oracle recovery."""
+
+    submission_id: UUID
+    last_round_index: int | None = None
+    column_id: str | None = None
+    current_round_score: float | None = None
+    unsolved_cases: int = 0
+    column_cases: int = 0
+    unsolved_rate: float | None = None
+    frontier_state: FrontierState | None = None
+    frontier_hold_reason: str | None = None
+    frontier_settle_reason: str | None = None
+    affected_reason: FrontierAffectedReason | None = None
+    frontier_rerun_available: bool = False
+    disposition: FrontierReselectDisposition
+    detail: str | None = None
+
+
+class GeneratorFrontierAffectedReport(RoundModel):
+    """Dry-run or executed report of datasets excluded during a broken-oracle window."""
+
+    dry_run: bool
+    counted_columns: int
+    challenger_columns: int
+    top_n_cutoff_score: float | None = None
+    max_datasets: int
+    min_round_index: int | None = None
+    max_round_index: int | None = None
+    include_no_frontier_lane: bool = False
+    blockers: list[str] = Field(default_factory=list)
+    affected_count: int = 0
+    eligible_count: int = 0
+    selected_count: int = 0
+    capped_count: int = 0
+    items: list[GeneratorFrontierAffectedDatasetView] = Field(default_factory=list)
+
+
+class GeneratorFrontierReselectRequest(BaseModel):
+    """Dry-run or bounded re-selection of datasets penalized by a broken oracle.
+
+    ``dry_run`` defaults to ``True``: without an explicit ``false`` and the
+    exact confirmation phrase, nothing is modified and only the report is
+    returned.
+    """
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    dry_run: bool = True
+    max_datasets: Annotated[int, Field(ge=1, le=MAX_FRONTIER_RESELECT_DATASETS)] = (
+        DEFAULT_FRONTIER_RESELECT_DATASETS
+    )
+    min_round_index: Annotated[int, Field(ge=0)] | None = None
+    max_round_index: Annotated[int, Field(ge=0)] | None = None
+    include_no_frontier_lane: bool = False
+    submission_ids: (
+        Annotated[
+            list[Annotated[UUID, Field(strict=False)]],
+            Field(min_length=1, max_length=50),
+        ]
+        | None
+    ) = None
+    reason: Annotated[str, Field(min_length=8)]
+    actor: Annotated[str, Field(min_length=1, max_length=120)] = "admin_api"
+    confirmation: str | None = None
+    """Must equal ``RESELECT FRONTIER AFFECTED DATASETS`` when ``dry_run`` is false."""
+
+    @model_validator(mode="after")
+    def _valid_round_window(self) -> GeneratorFrontierReselectRequest:
+        if (
+            self.min_round_index is not None
+            and self.max_round_index is not None
+            and self.min_round_index > self.max_round_index
+        ):
+            raise ValueError("min_round_index must not exceed max_round_index")
+        if (
+            self.include_no_frontier_lane
+            and self.min_round_index is None
+            and self.max_round_index is None
+        ):
+            raise ValueError(
+                "include_no_frontier_lane requires an explicit round window "
+                "(min_round_index or max_round_index)"
+            )
+        return self
