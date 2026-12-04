@@ -753,8 +753,8 @@ def test_every_model_is_pinned_by_sha256_in_terraform() -> None:
         assert "config.json" in names and len(names) == 10, variable
     base = re.search(r"docpointer_base_sha256 = \{(.*?)\n  \}", MAIN, re.S)
     assert base
-    names = set(re.findall(r'"([\w./-]+)"\s+= "[0-9a-f]{64}"', base.group(1)))
-    assert set(prepare.EMBEDDING_FILES) <= names and len(names) == 10
+    base_names = set(re.findall(r'"([\w./-]+)"\s+= "[0-9a-f]{64}"', base.group(1)))
+    assert set(prepare.EMBEDDING_FILES) <= base_names and len(base_names) == 10
     assert (
         '"model.safetensors"                 = '
         '"0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd"' in MAIN
