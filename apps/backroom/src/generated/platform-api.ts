@@ -52463,6 +52463,8 @@ export interface components {
              * @default 0
              */
             reserved_round_slots: number;
+            /** @description Run time and dropped leases against peers on the same agents over the summary's `run_health_window_hours`. Null when the validator has no counted lease in the window. */
+            run_health?: components["schemas"]["ValidatorRunHealth"] | null;
             /**
              * Seen At
              * Format: date-time
@@ -52556,6 +52558,18 @@ export interface components {
             online_window_seconds: number;
             /** Relay */
             relay: components["schemas"]["RelayLaneSaturation"][];
+            /**
+             * Run Health Flagged Validator Count
+             * @description Live validators whose `run_health.reasons` is not empty, counted over every live validator, not only the listed rows.
+             * @default 0
+             */
+            run_health_flagged_validator_count: number;
+            /**
+             * Run Health Window Hours
+             * @description The window every validator's `run_health` covers.
+             * @default 48
+             */
+            run_health_window_hours: number;
             /**
              * Sandbox Memory Limit Mib
              * @description The live per-harness memory cap `memory_admitted_slots` uses.
@@ -52789,6 +52803,53 @@ export interface components {
             outcomes: components["schemas"]["RequestOutcomeCount"][];
             /** Validator Hotkey */
             validator_hotkey: string;
+        };
+        /**
+         * ValidatorRunHealth
+         * @description One validator's run time and dropped leases against its peers (#2921).
+         *
+         *     Telemetry only: no reason here changes dispatch, slots or scoring. A host
+         *     can heartbeat healthy and serving while running every benchmark twice as
+         *     slowly as its peers; this is the platform's own record of its leases.
+         */
+        ValidatorRunHealth: {
+            /**
+             * Drop Rate
+             * @description `dropped_leases / (scored_runs + dropped_leases)`; null when both are zero.
+             */
+            drop_rate: number | null;
+            /**
+             * Dropped Leases
+             * @description Canonical leases left expired inside the window on an agent another validator scored, excluding causes the host does not own (a provider outage park, a saturated relay lane, the agent's own OOM or allowance). A ticket keeps only its latest lease, so this understates, never inflates.
+             */
+            dropped_leases: number;
+            /**
+             * Median Peer Run Ratio
+             * @description Median over shared runs of this validator's run divided by the other validators' median run on the same agent. Null below five shared runs, so one slow submission never reads as a slow host.
+             */
+            median_peer_run_ratio: number | null;
+            /**
+             * Median Run Seconds
+             * @description Median seconds from ticket issue to score write. Null without a scored run.
+             */
+            median_run_seconds: number | null;
+            /** Reasons */
+            reasons: ("slow_runs" | "peer_scored_expiries" | "seed_deadline_expiries")[];
+            /**
+             * Scored Runs
+             * @description Canonical-quorum runs this validator scored on the active benchmark inside the window.
+             */
+            scored_runs: number;
+            /**
+             * Seed Deadline Expiries
+             * @description Of `dropped_leases`, those the scorer stopped at its `/seed` deadline in `starting_harness` (`seed_deadline_exceeded`). Validators older than that code report the same stall as `scoring_error`, counted only in `dropped_leases`.
+             */
+            seed_deadline_expiries: number;
+            /**
+             * Shared Agent Runs
+             * @description Of those, runs on an agent at least one other validator also scored: the sample `median_peer_run_ratio` is taken over.
+             */
+            shared_agent_runs: number;
         };
         /**
          * ValidatorSlotAllocation

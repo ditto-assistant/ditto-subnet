@@ -10970,6 +10970,7 @@ type GeneratedValidatorRequestOutcomeSummary =
 type GeneratedRelayLaneSaturation = PlatformComponents['schemas']['RelayLaneSaturation']
 type GeneratedValidatorCapacitySummary =
   PlatformComponents['schemas']['ValidatorCapacitySummary']
+type GeneratedValidatorRunHealth = PlatformComponents['schemas']['ValidatorRunHealth']
 
 const validatorCapacityAssignmentSchema = z.object({
   agent_id: z.string().uuid(),
@@ -11034,6 +11035,19 @@ const validatorCapacitySlotSchema = z.object({
     .default(null),
 } satisfies PlatformResponseShape<GeneratedValidatorCapacitySlot>)
 
+// Run time and dropped leases against peers on the same agents (#2921).
+// Telemetry only; reasons mirror Platform's ValidatorRunHealthReason.
+const validatorRunHealthSchema = z.object({
+  scored_runs: z.number().int().nonnegative(),
+  shared_agent_runs: z.number().int().nonnegative(),
+  median_run_seconds: z.number().nonnegative().nullable(),
+  median_peer_run_ratio: z.number().nonnegative().nullable(),
+  dropped_leases: z.number().int().nonnegative(),
+  drop_rate: z.number().min(0).max(1).nullable(),
+  seed_deadline_expiries: z.number().int().nonnegative(),
+  reasons: z.array(z.enum(['slow_runs', 'peer_scored_expiries', 'seed_deadline_expiries'])),
+} satisfies PlatformResponseShape<GeneratedValidatorRunHealth>)
+
 export const validatorCapacityEntrySchema = z.object({
   validator_hotkey: z.string(),
   seen_at: z.string(),
@@ -11056,6 +11070,8 @@ export const validatorCapacityEntrySchema = z.object({
   memory_note: z.string().nullable().default(null),
   unusable_slots: z.number().int().nonnegative().default(0),
   slots: z.array(validatorCapacitySlotSchema).default([]),
+  // Defaulted so a Backroom deployed ahead of Platform still reads capacity.
+  run_health: validatorRunHealthSchema.nullable().default(null),
 } satisfies PlatformResponseShape<GeneratedValidatorCapacityEntry>)
 
 const relayLaneSaturationSchema = z.object({
@@ -11084,6 +11100,8 @@ export const validatorCapacitySummarySchema = z.object({
   eligible_unleased_count: z.number().int().nonnegative(),
   oldest_eligible_unleased_age_seconds: z.number().int().nonnegative().nullable(),
   relay: z.array(relayLaneSaturationSchema),
+  run_health_window_hours: z.number().int().positive().default(48),
+  run_health_flagged_validator_count: z.number().int().nonnegative().default(0),
   validators: z.array(validatorCapacityEntrySchema),
   validators_truncated: z.boolean(),
 } satisfies PlatformResponseShape<GeneratedValidatorCapacitySummary>)
