@@ -188,26 +188,19 @@ async def evaluate_gamma_route(
     remaining = sum(balance.remaining_usd for balance in balances)
     used = sum(balance.used_usd for balance in balances)
     reserve = chain_reserve + remaining
+    spend: float | None
     try:
         async with session_maker() as session:
             history = await gamma_route_usage_since(session, now - SPEND_LOOKBACK)
     except Exception as error:  # noqa: BLE001 - recorded, never raised
+        # Spend is unknown, so decide() holds, except that an emergency stop
+        # or a reserve above the high watermark still lowers the share.
         reasons.append(f"usage_history_unavailable:{type(error).__name__}")
-        return await _store(
-            session_maker,
-            {
-                **record,
-                "action": "hold",
-                "target_bps": current_bps,
-                "reasons": reasons,
-                "reserve_usd": reserve,
-                "everyframe_remaining_usd": remaining,
-                "everyframe_used_usd": used,
-            },
-        )
-    samples = [UsageSample(at=at, used_usd=value) for at, value in history]
-    samples.append(UsageSample(at=now, used_usd=used))
-    spend = estimate_spend_usd_per_hour(samples, now=now)
+        spend = None
+    else:
+        samples = [UsageSample(at=at, used_usd=value) for at, value in history]
+        samples.append(UsageSample(at=now, used_usd=used))
+        spend = estimate_spend_usd_per_hour(samples, now=now)
 
     decision = decide(
         controller_params(settings),

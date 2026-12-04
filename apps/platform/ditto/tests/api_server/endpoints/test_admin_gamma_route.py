@@ -291,7 +291,33 @@ async def test_history_read_failure_is_an_audited_hold(
         read_balance=read_balance,
     )
     assert row.action == "hold"
-    assert row.reasons == ["usage_history_unavailable:TimeoutError"]
+    assert row.reasons == ["usage_history_unavailable:TimeoutError", "spend_unknown"]
+
+    # An emergency stop is still honoured without spend history.
+    read_chain, read_balance = _readers(
+        _chain(
+            # 10% to SN117 taken from the 18% owner slot, so the split still sums.
+            emission_weights=(
+                0,
+                0,
+                3320413933267719290 - 1844674407370955161,
+                9038904596117680291,
+                6087425544324152034,
+            ),
+            gamma_shares=((117, 1844674407370955161),),
+        ),
+        remaining=0.0,
+        used=0.0,
+    )
+    stopped = await evaluate_gamma_route(
+        session_maker,
+        settings=GammaRouteSettings(mode="dry_run", emergency_stop=True),
+        settings_revision=1,
+        read_chain=read_chain,
+        read_balance=read_balance,
+    )
+    assert stopped.action == "would_set"
+    assert stopped.current_bps == 1000 and stopped.target_bps == 0
 
 
 async def test_chain_failure_is_an_audited_error_without_detail(session_maker) -> None:
