@@ -47694,11 +47694,8 @@ export interface components {
             evidence_sha256: string;
             /** Image Sha256 */
             image_sha256?: string | null;
-            /**
-             * Policy Version
-             * @constant
-             */
-            policy_version: 13;
+            /** Policy Version */
+            policy_version: number;
         };
         /**
          * SeedLaneSettings
