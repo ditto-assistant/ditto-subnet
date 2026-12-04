@@ -274,6 +274,7 @@ import {
   ownerFootprintLookupInputSchema,
   agentEmissionEligibilityInputSchema,
   setBurnSettingsInputSchema,
+  setGammaRouteSettingsInputSchema,
   setCleanBoardSettingsInputSchema,
   setTrackShareSettingsInputSchema,
   setEmissionAllocationInputSchema,
@@ -503,6 +504,8 @@ import {
   fetchAgentEmissionEligibility,
   setValidatorIssuancePause,
   fetchBurnSettings,
+  fetchGammaRoute,
+  setGammaRouteSettings,
   fetchCleanBoardSettings,
   fetchEmissionEligibility,
   setBurnSettings,
@@ -1088,6 +1091,10 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
     'Signed first-seen leaf, RFC-6962 Merkle path and signed checkpoint for an artifactId, sourceSha256 or treeSha256; hashes only, verifiable offline.',
   set_burn_settings:
     'Set burn/payout curve; an allocation owns burn once set. MOVES TAO. See tool help.',
+  get_gamma_route:
+    'SN118->SN117 gamma route: dry-run reserve, spend, share and unsigned signing requests.',
+  set_gamma_route_settings:
+    'Set gamma-route policy (off|dry_run, watermarks, cap, stop). Never signs. See help.',
   get_burn_settings:
     'Read burn, miner remainder, revision and fleet fold. Optional history, default 0.',
   get_clean_board_policy:
@@ -4269,6 +4276,27 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
 
   registerTool(
+    'get_gamma_route',
+    {
+      title: 'Get SN117 gamma route',
+      description:
+        'Read the controller that sizes the SN118 emission share routed into SN117 (EveryFrame) gamma so Ditto video spend stays funded without overpaying. Returns the effective policy (mode off|dry_run, low/high watermarks in USD, horizon_hours, cap_bps, step_bps, min_change_blocks, emergency_stop, reserve_hotkeys) and source, apply_path (always "none": Platform holds no key), the loop state, and the newest decisions (decisionLimit, default 5, max 50). Each decision records the finalized block, current_bps on chain, target_bps, reasons, reserve_usd (SN117 deposits plus EveryFrame remaining_usd), spend_usd_per_hour, accrual per bps and the forecast; a would_set decision carries signing_request: the exact unsigned AdminUtils.sudo_set_subnet_emission_weights_v2 call (whole split, gamma taken from the owner slot), its sha256 digest and the preconditions a human signer must re-check. Revision history is newest-first and opt-in with historyLimit (default 0). Requires backroom:read and changes nothing.',
+      inputSchema: {
+        ...MCP_SETTINGS_HISTORY_INPUT,
+        decisionLimit: z.number().int().min(0).max(50).default(5),
+      },
+      annotations: toolAnnotations('read'),
+    },
+    async ({ historyLimit, historyOffset, decisionLimit }) =>
+      result(
+        compacted(
+          pageRevisionHistory(await fetchGammaRoute(decisionLimit), historyLimit, historyOffset),
+          REVISION_LISTS,
+        ),
+      ),
+  )
+
+  registerTool(
     'get_burn_settings',
     {
       title: 'Get emission burn settings',
@@ -4658,6 +4686,18 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('write', true),
     },
     async (input) => write(() => setBurnSettings(input, props.session.email)),
+  )
+
+  registerTool(
+    'set_gamma_route_settings',
+    {
+      title: 'Set SN117 gamma route policy',
+      description:
+        'Append one revision of the SN118->SN117 gamma-route policy. settings may be partial: omitted fields keep the effective value, mode is required. mode off reads nothing; dry_run reads the finalized chain and EveryFrame balances every interval_seconds and records what it would sign. There is no apply mode: this tool never signs, never submits and never changes the chain split. emergency_stop=true makes the next decision a signing request to 0%, which a human still signs. Bounds: watermarks 0..1e6 USD (low < high), horizon_hours <= 1440, cap_bps <= 1000 (chain max 10%), step_bps divides cap_bps, min_change_blocks >= 360 (chain rate limit). Supply expectedRevision exactly as get_gamma_route reports it (0 before the first write), an operator reason, and the confirmation "APPLY GAMMA ROUTE SETTINGS". Requires backroom:write.',
+      inputSchema: setGammaRouteSettingsInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => setGammaRouteSettings(input, props.session.email)),
   )
 
   registerTool(

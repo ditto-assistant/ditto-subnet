@@ -2062,6 +2062,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/gamma-route": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Gamma Route */
+        get: operations["get_gamma_route_api_v1_admin_gamma_route_get"];
+        put?: never;
+        /** Create Gamma Route Settings Revision */
+        post: operations["create_gamma_route_settings_revision_api_v1_admin_gamma_route_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/default-generator": {
         parameters: {
             query?: never;
@@ -14386,6 +14404,44 @@ export interface components {
             signer_public_keys: string[];
             /** Total Matches */
             total_matches: number;
+        };
+        /** AdminGammaRouteResponse */
+        AdminGammaRouteResponse: {
+            /**
+             * Apply Path
+             * @default none
+             * @constant
+             */
+            apply_path: "none";
+            /** Current */
+            current: components["schemas"]["GammaRouteSettingsRevision"][];
+            /** Decisions */
+            decisions: components["schemas"]["GammaRouteDecisionRecord"][];
+            default: components["schemas"]["GammaRouteSettings"];
+            effective: components["schemas"]["GammaRouteSettings"];
+            /** History */
+            history: components["schemas"]["GammaRouteSettingsRevision"][];
+            loop: components["schemas"]["GammaRouteLoopStatus"];
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "revision" | "default";
+        };
+        /** AdminGammaRouteSettingsRequest */
+        AdminGammaRouteSettingsRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Reason */
+            reason: string;
+            settings: components["schemas"]["GammaRouteSettings"];
         };
         /** AdminGeneratorPrescreenListResponse */
         AdminGeneratorPrescreenListResponse: {
@@ -28392,6 +28448,178 @@ export interface components {
             confirmation: string;
             /** Confirmation Digest */
             confirmation_digest: string;
+        };
+        /**
+         * GammaRouteDecisionRecord
+         * @description One audited controller evaluation (append-only).
+         */
+        GammaRouteDecisionRecord: {
+            /** Accrual Usd Per Hour Per Bps */
+            accrual_usd_per_hour_per_bps: number | null;
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "hold" | "would_set" | "error";
+            /** Block Hash */
+            block_hash: string | null;
+            /** Block Number */
+            block_number: number | null;
+            /** Chain Reserve Usd */
+            chain_reserve_usd: number | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Current Bps */
+            current_bps: number | null;
+            /** Desired Bps */
+            desired_bps: number | null;
+            /** Earliest Change Block */
+            earliest_change_block: number | null;
+            /** Error */
+            error: string | null;
+            /** Everyframe Remaining Usd */
+            everyframe_remaining_usd: number | null;
+            /** Everyframe Used Usd */
+            everyframe_used_usd: number | null;
+            /** Evidence */
+            evidence: {
+                [key: string]: unknown;
+            };
+            /** Forecast Usd */
+            forecast_usd: number | null;
+            /** Id */
+            id: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "dry_run";
+            /** Reasons */
+            reasons: string[];
+            /** Reserve Usd */
+            reserve_usd: number | null;
+            /** Settings Revision */
+            settings_revision: number;
+            /** Signing Request */
+            signing_request: {
+                [key: string]: unknown;
+            } | null;
+            /** Spec Version */
+            spec_version: number | null;
+            /** Spend Usd Per Hour */
+            spend_usd_per_hour: number | null;
+            /** Target Bps */
+            target_bps: number | null;
+        };
+        /** GammaRouteLoopStatus */
+        GammaRouteLoopStatus: {
+            /** Last Error */
+            last_error: string | null;
+            /** Last Run At */
+            last_run_at: string | null;
+            /** Running */
+            running: boolean;
+            /** State */
+            state: string;
+        };
+        /**
+         * GammaRouteSettings
+         * @description The complete controller policy stored per revision.
+         */
+        GammaRouteSettings: {
+            /**
+             * Balance Url
+             * @default https://app.everyframe.studio/api/v1/gamma/balance
+             */
+            balance_url: string;
+            /**
+             * Cap Bps
+             * @default 500
+             */
+            cap_bps: number;
+            /**
+             * Conversion Efficiency
+             * @default 0.95
+             */
+            conversion_efficiency: number;
+            /**
+             * Emergency Stop
+             * @default false
+             */
+            emergency_stop: boolean;
+            /**
+             * High Watermark Usd
+             * @default 600
+             */
+            high_watermark_usd: number;
+            /**
+             * Horizon Hours
+             * @default 72
+             */
+            horizon_hours: number;
+            /**
+             * Interval Seconds
+             * @default 900
+             */
+            interval_seconds: number;
+            /**
+             * Low Watermark Usd
+             * @default 150
+             */
+            low_watermark_usd: number;
+            /**
+             * Min Change Blocks
+             * @default 7200
+             */
+            min_change_blocks: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "dry_run";
+            /**
+             * Reserve Hotkeys
+             * @default []
+             */
+            reserve_hotkeys: string[];
+            /**
+             * Service Hotkey
+             * @default 5G9K4zDrdcAE8F1MaaZNxLGXuhMApR5ENZGTs2wAEhiptHEf
+             */
+            service_hotkey: string;
+            /**
+             * Step Bps
+             * @default 25
+             */
+            step_bps: number;
+            /**
+             * Target Netuid
+             * @default 117
+             */
+            target_netuid: number;
+        };
+        /** GammaRouteSettingsRevision */
+        GammaRouteSettingsRevision: {
+            /** Actor */
+            actor: string;
+            /** Checksum */
+            checksum: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Parent Revision */
+            parent_revision: number;
+            /** Reason */
+            reason: string;
+            /** Revision */
+            revision: number;
+            settings: components["schemas"]["GammaRouteSettings"];
         };
         /**
          * GeneratorBuildResult
@@ -58182,6 +58410,74 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminFirstSeenProofResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_gamma_route_api_v1_admin_gamma_route_get: {
+        parameters: {
+            query?: {
+                decision_limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGammaRouteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_gamma_route_settings_revision_api_v1_admin_gamma_route_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminGammaRouteSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GammaRouteSettingsRevision"];
                 };
             };
             /** @description Validation Error */

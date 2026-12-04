@@ -2003,6 +2003,95 @@ export const setCleanBoardSettingsInputSchema = z.object({
 
 export type CleanBoardSettingsControl = z.infer<typeof cleanBoardSettingsControlSchema>
 
+// ─── SN118 -> SN117 gamma route (EveryFrame video reserve) ──────────────────
+// Platform observes and records only: mode is off or dry_run, and a would_set
+// decision carries an unsigned signing request that a human signs offline.
+
+export const GAMMA_ROUTE_CONFIRMATION = 'APPLY GAMMA ROUTE SETTINGS'
+
+const gammaRouteSettingsBaseSchema = z.object({
+  mode: z.enum(['off', 'dry_run']),
+  target_netuid: z.number().int().min(1).max(65535),
+  service_hotkey: z.string().min(47).max(48),
+  balance_url: z.string().regex(/^https:\/\//),
+  reserve_hotkeys: z.array(z.string().min(47).max(48)).max(8),
+  low_watermark_usd: z.number().min(0).max(1_000_000),
+  high_watermark_usd: z.number().positive().max(1_000_000),
+  horizon_hours: z.number().positive().max(1440),
+  cap_bps: z.number().int().min(0).max(1000),
+  step_bps: z.number().int().min(1).max(1000),
+  min_change_blocks: z.number().int().min(360).max(216_000),
+  conversion_efficiency: z.number().positive().max(1),
+  interval_seconds: z.number().int().min(60).max(86_400),
+  emergency_stop: z.boolean(),
+})
+
+export const gammaRouteSettingsSchema = gammaRouteSettingsBaseSchema
+export const gammaRouteSettingsWriteSchema = gammaRouteSettingsBaseSchema
+  .partial()
+  .extend({ mode: z.enum(['off', 'dry_run']) })
+
+export const gammaRouteSettingsRevisionSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  parent_revision: z.number().int().nonnegative(),
+  settings: gammaRouteSettingsSchema,
+  reason: z.string(),
+  actor: z.string(),
+  created_at: z.string(),
+  checksum: z.string().regex(/^[0-9a-f]{64}$/),
+})
+
+export const gammaRouteDecisionSchema = z.object({
+  id: z.number().int().positive(),
+  created_at: z.string(),
+  settings_revision: z.number().int().nonnegative(),
+  mode: z.enum(['off', 'dry_run']),
+  action: z.enum(['hold', 'would_set', 'error']),
+  block_number: z.number().int().nullable(),
+  block_hash: z.string().nullable(),
+  spec_version: z.number().int().nullable(),
+  current_bps: z.number().int().nullable(),
+  target_bps: z.number().int().nullable(),
+  desired_bps: z.number().int().nullable(),
+  reasons: z.array(z.string()),
+  reserve_usd: z.number().nullable(),
+  chain_reserve_usd: z.number().nullable(),
+  everyframe_remaining_usd: z.number().nullable(),
+  everyframe_used_usd: z.number().nullable(),
+  spend_usd_per_hour: z.number().nullable(),
+  accrual_usd_per_hour_per_bps: z.number().nullable(),
+  forecast_usd: z.number().nullable(),
+  earliest_change_block: z.number().int().nullable(),
+  signing_request: z.record(z.string(), z.unknown()).nullable(),
+  evidence: z.record(z.string(), z.unknown()),
+  error: z.string().nullable(),
+})
+
+export const gammaRouteControlSchema = z.object({
+  current: z.array(gammaRouteSettingsRevisionSchema),
+  history: z.array(gammaRouteSettingsRevisionSchema),
+  default: gammaRouteSettingsSchema,
+  effective: gammaRouteSettingsSchema,
+  source: z.enum(['revision', 'default']),
+  apply_path: z.literal('none'),
+  loop: z.object({
+    running: z.boolean(),
+    state: z.string(),
+    last_run_at: z.string().nullable(),
+    last_error: z.string().nullable(),
+  }),
+  decisions: z.array(gammaRouteDecisionSchema),
+})
+
+export const setGammaRouteSettingsInputSchema = z.object({
+  expectedRevision: z.number().int().nonnegative(),
+  settings: gammaRouteSettingsWriteSchema,
+  reason: auditReasonSchema(8),
+  confirmation: z.literal(GAMMA_ROUTE_CONFIRMATION),
+})
+
+export type GammaRouteControl = z.infer<typeof gammaRouteControlSchema>
+
 export type BurnSettings = z.infer<typeof burnSettingsSchema>
 export type BurnSettingsWrite = z.infer<typeof burnSettingsWriteSchema>
 export type BurnSettingsControl = z.infer<typeof burnSettingsControlSchema>

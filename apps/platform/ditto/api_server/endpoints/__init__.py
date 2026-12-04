@@ -71,6 +71,9 @@ from ditto.api_server.endpoints.admin_emission_eligibility import (
 from ditto.api_server.endpoints.admin_first_seen import (
     router as admin_first_seen_router,
 )
+from ditto.api_server.endpoints.admin_gamma_route import (
+    router as admin_gamma_route_router,
+)
 from ditto.api_server.endpoints.admin_generator_competition import (
     router as admin_generator_competition_router,
 )
@@ -265,6 +268,7 @@ __all__ = [
     "admin_attestation_router",
     "admin_benchmark_rollout_router",
     "admin_burn_settings_router",
+    "admin_gamma_route_router",
     "admin_clean_board_settings_router",
     "admin_edge_lane_settings_router",
     "admin_track_share_settings_router",
