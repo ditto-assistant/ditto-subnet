@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/ditto-assistant/dittobench-api/internal/scorer"
 	"github.com/ditto-assistant/dittobench-datagen/gen"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
@@ -205,5 +207,35 @@ func TestValidatorOwnedProjectionBugsRemainFailClosed(t *testing.T) {
 	}
 	if _, err := projection.InternalUserID("validator-unknown-user"); err == nil {
 		t.Fatal("unknown validator-owned user capability did not fail closed")
+	}
+}
+
+// TestInvalidV9IdentityLeavesTheOverCallGateFromV20 is the #2961 repro through
+// the real projection: the validator observed one search_memories call and the
+// harness also self-reported fetch_memories for an id it was never issued. The
+// case is zeroed either way; from the v20 scoring floor its placeholder no
+// longer also counts as a non-memory over-call.
+func TestInvalidV9IdentityLeavesTheOverCallGateFromV20(t *testing.T) {
+	projection := testV9HarnessProjection(t)
+	mc := protocol.MemoryCase{BenchVersion: protocol.BenchVersionV9, ID: "case-1", QuestionType: "single-session-user", ExpectedAnswer: "Portland"}
+	observed := []protocol.ObservedToolCall{{Name: "search_memories", Args: json.RawMessage(`{"query":"city"}`)}}
+	response := protocol.RunResponse{
+		FinalText: "Portland",
+		ToolCalls: append(slices.Clone(observed), protocol.ObservedToolCall{
+			Name: "fetch_memories", Args: json.RawMessage(`{"pairIds":["local-123"]}`),
+		}),
+	}
+	projected := projectHarnessCase(projection, response, observed)
+	score := gradeProjectedMemoryCase(mc, response, projected, true)
+	if !projected.Invalid || score.Score != 0 || !score.Observed || !slices.Equal(score.Called, []string{invalidV9IdentityCapabilityTool}) {
+		t.Fatalf("repro precondition: projected=%+v score=%+v", projected, score)
+	}
+	score.Kind = protocol.KindMemory
+	score.Category = mc.QuestionType
+	if got, _ := scorer.MemoryOverCallFactorForVersion([]protocol.CaseScore{score}, scorer.V20ScoringFloor-1); got != 0.75 {
+		t.Fatalf("v19 gate changed: %.6f", got)
+	}
+	if got, _ := scorer.MemoryOverCallFactorForVersion([]protocol.CaseScore{score}, scorer.V20ScoringFloor); got != 1.0 {
+		t.Fatalf("v20 gate still charges the placeholder: %.6f", got)
 	}
 }
