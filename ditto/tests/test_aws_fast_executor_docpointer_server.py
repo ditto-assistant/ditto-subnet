@@ -422,7 +422,7 @@ def test_a_blank_api_key_refuses_to_start(tmp_path: Path, monkeypatch) -> None:
     key = tmp_path / "key"
     key.write_text(" \n\t", encoding="utf-8")
 
-    def no_engine(*args, **kwargs):
+    def no_engine(*_args, **_kwargs):
         raise AssertionError("models loaded before the key was checked")
 
     monkeypatch.setattr(ds, "Engine", no_engine)
@@ -446,7 +446,7 @@ def test_a_failed_success_write_closes_instead_of_answering_twice() -> None:
         def __init__(self) -> None:  # no socket: only _send_quietly is exercised
             self.close_connection = False
 
-        def _send(self, status: int, payload: dict, close: bool = False) -> None:
+        def _send(self, status: int, *_: object, **__: object) -> None:
             sent.append(status)
             raise BrokenPipeError
 
