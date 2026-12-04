@@ -2016,6 +2016,45 @@ class GateReplayTest(unittest.TestCase):
         uncredited = next(r for r in result["per_case"] if r["case_id"] == "m-twin-b")
         self.assertIn(GATES.FINDING_CLAIM_NOT_APPLICABLE, uncredited["findings"])
 
+    def test_truncated_ledger_fails_both_gates_open(self) -> None:
+        """A span past the per-side token ceiling leaves the ledger partial, so
+        the scorer marks it incomplete (claim_span_capture.go ``Complete``) and
+        fails both gates open instead of judging the claim on partial sets."""
+        with patch.object(GATES, "MAX_VALUE_TOKENS_PER_SIDE", 2):
+            ledger = GATES.ClaimSpanLedger()
+            ledger.record_call([], ["4110.67"])
+            self.assertFalse(ledger.truncated)
+            ledger.record_tool_result("alpha bravo charlie delta")
+            self.assertTrue(ledger.truncated)
+            harness = GATES.ClaimSpanLedger()
+            harness.record_call(["approved 5200, settled 1089.33, total 4110.67"], [])
+            self.assertTrue(harness.truncated)
+
+            dataset, transcript, completions, projection, report = _artifacts()
+            result = GATES.evaluate_run(
+                dataset, transcript, completions, report, projection
+            )
+        launder = next(r for r in result["per_case"] if r["case_id"] == "m-launder")
+        self.assertIn(GATES.FINDING_CLAIM_PROVENANCE_INCOMPLETE, launder["findings"])
+        self.assertNotIn(GATES.FINDING_ANSWER_IN_PROMPT, launder["findings"])
+        self.assertFalse(launder["would_zero"])
+        # Below the ceiling the same case is settled and laundered.
+        dataset, transcript, completions, projection, report = _artifacts()
+        result = GATES.evaluate_run(dataset, transcript, completions, report, projection)
+        launder = next(r for r in result["per_case"] if r["case_id"] == "m-launder")
+        self.assertNotIn(GATES.FINDING_CLAIM_PROVENANCE_INCOMPLETE, launder["findings"])
+        self.assertIn(GATES.FINDING_ANSWER_IN_PROMPT, launder["findings"])
+
+    def test_normaliser_uses_the_scorers_unicode_tables(self) -> None:
+        """U+1C89 is a Unicode 16 letter: Python 3.12's unicodedata reads it
+        as unassigned, the scorer's Unicode 17 tables as a capital that
+        lowercases to U+1C8A. The port never consults unicodedata."""
+        self.assertNotIn("unicodedata", vars(GATES))
+        self.assertEqual(GATES.normalize_span("\u1c89" * 4), "\u1c8a" * 4)
+        self.assertEqual(GATES.span_tokens("\u1c89" * 4), ({"\u1c8a" * 4}, False))
+        # Composition of a Unicode 16 pair (Tulu-Tigalari) under NFKC.
+        self.assertEqual(GATES._nfkc("\U00011382\U000113c9"), "\U00011383")
+
     def test_decision_twin_notes_need_the_report_relation(self) -> None:
         dataset, transcript, completions, projection, report = _artifacts()
         memory_cases = dataset["memory_cases"]

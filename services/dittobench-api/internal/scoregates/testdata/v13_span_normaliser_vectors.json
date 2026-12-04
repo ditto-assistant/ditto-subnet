@@ -382,6 +382,40 @@
         "-0.5",
         "-1000"
       ]
+    },
+    {
+      "in": "ᲉᲉᲉᲉ report",
+      "normalized": "ᲊᲊᲊᲊ report",
+      "tokens": [
+        "report",
+        "ᲊᲊᲊᲊ"
+      ]
+    },
+    {
+      "in": "ꟋꟋnotes",
+      "normalized": "ɤɤnotes",
+      "tokens": [
+        "ɤɤnotes"
+      ]
+    },
+    {
+      "in": "𐵀𐵁𐵂𐵃",
+      "normalized": "𐵀𐵁𐵂𐵃",
+      "tokens": [
+        "𐵀𐵁𐵂𐵃"
+      ]
+    },
+    {
+      "in": "pepeࢗrmint",
+      "normalized": "pepermint",
+      "tokens": [
+        "pepermint"
+      ]
+    },
+    {
+      "in": "𑎃𑎅",
+      "normalized": "𑎃𑎄",
+      "tokens": []
     }
   ]
 }

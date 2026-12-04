@@ -16,8 +16,10 @@ import (
 // testdata/v13_span_normaliser_vectors.json, and the starter kit's local gate
 // replay (miners/dittobench-starter-kit/scripts/rehearsal_gates.py) replays the
 // same file in scripts/test_local_rehearsal.py, so a miner's `rehearse --gates`
-// tokenizes exactly as the validator does. Use long-assigned code points only:
-// the kit runs on the interpreter's own Unicode database.
+// tokenizes exactly as the validator does. The kit normalises with the
+// scorer's own Unicode tables (span_unicode_tables_test.go), not the
+// interpreter's, so the list also carries code points assigned after the
+// Unicode 15 database Python 3.12 ships.
 var spanNormaliserVectorInputs = []string{
 	// TestNormalizeSpanVectors.
 	"$4,110.67",
@@ -75,6 +77,12 @@ var spanNormaliserVectorInputs = []string{
 	"서울특별시",                  // Hangul decomposes and recomposes
 	"Достопримечательностьдостопримечательность", // 42 runes, 84 bytes: over MaxValueTokenLen
 	"-0.50 and -$1,000.00",
+	// Assigned after Unicode 15: Python 3.12's unicodedata reads each as Cn.
+	"\u1C89\u1C89\u1C89\u1C89 report",          // Unicode 16 Cyrillic letter, lowercases to U+1C8A
+	"\uA7CB\uA7CBnotes",                        // Unicode 16 Latin letter, lowercases to U+0264
+	"\U00010D40\U00010D41\U00010D42\U00010D43", // Garay digits (Nd): a token, not a number
+	"pepe\u0897rmint",                          // Unicode 16 Mn strips like any mark
+	"\U00011382\U000113C9\U00011384\U000113BB", // Tulu-Tigalari pairs compose under NFC
 }
 
 type spanNormaliserVector struct {
