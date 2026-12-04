@@ -55,7 +55,7 @@ from ditto.api_server.fingerprint import content_similarity, line_similarity
 if TYPE_CHECKING:
     from uuid import UUID
 
-    from ditto.db.queries.scores import LedgerRow, RejectedArtifact
+    from ditto.db.queries.scores import LedgerRow, OwnerHistoryRow, RejectedArtifact
 
 # Score-proximity tolerance for the two rules that still use one: the
 # *inconclusive* branch of rule 2 and the legacy size fallback (rule 3). It is
@@ -167,6 +167,15 @@ _DEFAULT_STRUCTURAL_CONTAINMENT_TOL = 0.98
 # its per-agent sketch is stored for calibration, but the active fusion hold waits
 # on an orthogonal signal (the code-embedding or behavioral channel).
 _PROMPT_ADVISORY_TOL = 0.5
+# Self-lineage overlap coverage bounds: used as a same-owner backstop when
+# normal lineage evolution makes the candidate's pairwise Jaccard/containment
+# against a third party slightly stronger than against its own predating
+# generation, even though that predating generation already carried the shared
+# surface. Mirrors the 8-shingle residual floor in ``fingerprint``.
+_MIN_COVERAGE_SHARED_SHINGLES = 8
+_SELF_LINEAGE_OVERLAP_COVERAGE = 0.95
+_SELF_LINEAGE_MAX_UNEXPLAINED_SHINGLES = 7
+_SELF_LINEAGE_MAX_NOVEL_SHARE = 0.25
 
 
 @dataclass(frozen=True)
@@ -534,9 +543,109 @@ def _size_proximity(a: int | None, b: int | None, *, size_tol: int) -> float:
     return size_tol / max(abs(a - b), 1)
 
 
+def _kmv_bound(sketch: dict, members: set[str]) -> str | None:
+    """Upper hash bound where ``members`` is exact for ``sketch``, or ``None``."""
+    k = int(sketch.get("k", 256))
+    card = sketch.get("card")
+    if card is not None and int(card) <= k:
+        return None
+    return max(members)
+
+
+def _channel_overlap_covered(
+    candidate: dict | None,
+    reference: dict | None,
+    prior: dict | None,
+) -> bool:
+    """Whether ``prior`` already carried the observable ``candidate ∩ reference``.
+
+    Evaluated strictly on the common KMV observability window ``<= tau`` where
+    bottom-k membership in all three sketches is exact (zero false positives
+    and zero false negatives). Returns ``True`` only when:
+
+    * at least ``_MIN_COVERAGE_SHARED_SHINGLES`` shared shingles are observable;
+    * at least ``_SELF_LINEAGE_OVERLAP_COVERAGE`` of those shared shingles
+      already appear in ``prior``; and
+    * any unexplained shared shingles (at most
+      ``_SELF_LINEAGE_MAX_UNEXPLAINED_SHINGLES``) represent strictly less than
+      ``_SELF_LINEAGE_MAX_NOVEL_SHARE`` of ``reference``'s own novel surface
+      relative to ``prior`` — ensuring a candidate that stole even a small
+      private addition from ``reference`` cannot be excused by an earlier shared
+      base.
+    """
+    if not candidate or not reference or not prior:
+        return False
+    version = candidate.get("v")
+    if version is None or reference.get("v") != version or prior.get("v") != version:
+        return False
+    corpus = candidate.get("corpus")
+    if reference.get("corpus") != corpus or prior.get("corpus") != corpus:
+        return False
+    m_c = set(candidate.get("m", ()))
+    m_r = set(reference.get("m", ()))
+    m_p = set(prior.get("m", ()))
+    if not m_c or not m_r or not m_p:
+        return False
+    bounds = [
+        bound
+        for bound in (
+            _kmv_bound(candidate, m_c),
+            _kmv_bound(reference, m_r),
+            _kmv_bound(prior, m_p),
+        )
+        if bound is not None
+    ]
+    tau = min(bounds) if bounds else None
+    obs_c = m_c if tau is None else {h for h in m_c if h <= tau}
+    obs_r = m_r if tau is None else {h for h in m_r if h <= tau}
+    obs_p = m_p if tau is None else {h for h in m_p if h <= tau}
+    shared = obs_c & obs_r
+    if len(shared) < _MIN_COVERAGE_SHARED_SHINGLES:
+        return False
+    unexplained = shared - obs_p
+    if not unexplained:
+        return True
+    explained_ratio = (len(shared) - len(unexplained)) / len(shared)
+    ref_novel = obs_r - obs_p
+    novel_share = len(unexplained) / len(ref_novel)
+    return (
+        explained_ratio >= _SELF_LINEAGE_OVERLAP_COVERAGE
+        and len(unexplained) <= _SELF_LINEAGE_MAX_UNEXPLAINED_SHINGLES
+        and novel_share < _SELF_LINEAGE_MAX_NOVEL_SHARE
+    )
+
+
+def _own_prior_covers_lexical_match(
+    candidate_fp: dict | None,
+    reference_fp: dict | None,
+    prior_fp: dict | None,
+    *,
+    jaccard_tol: float,
+    containment_tol: float,
+) -> bool:
+    """Whether ``prior_fp`` accounts for every lexical channel that fired."""
+    window_j, window_c = content_similarity(candidate_fp, reference_fp)
+    window_fired = window_j >= jaccard_tol or (
+        _copy_residual_is_padded(candidate_fp, reference_fp)
+        and window_c >= containment_tol
+    )
+    line_fired = _line_strength(candidate_fp, reference_fp) >= 1.0
+    if not window_fired and not line_fired:
+        return False
+    if window_fired and not _channel_overlap_covered(
+        candidate_fp, reference_fp, prior_fp
+    ):
+        return False
+    return not line_fired or _channel_overlap_covered(
+        _line_sketch(candidate_fp),
+        _line_sketch(reference_fp),
+        _line_sketch(prior_fp),
+    )
+
+
 def _lexical_scorer(
     sketch: dict | None, *, jaccard_tol: float, containment_tol: float
-) -> Callable[[LedgerRow], float]:
+) -> Callable[[LedgerRow | OwnerHistoryRow], float]:
     """Bind one lexical sketch, scoring any ledger row against it.
 
     A factory rather than an inline closure because the bound sketch changes per
@@ -544,7 +653,7 @@ def _lexical_scorer(
     waiting for a refactor to reorder the calls.
     """
 
-    def score(row: LedgerRow) -> float:
+    def score(row: LedgerRow | OwnerHistoryRow) -> float:
         return _lexical_strength(
             sketch,
             row.content_fingerprint,
@@ -555,12 +664,36 @@ def _lexical_scorer(
     return score
 
 
+def _lexical_scorer_covering(
+    reference: dict | None, *, jaccard_tol: float, containment_tol: float
+) -> Callable[[LedgerRow | OwnerHistoryRow], float]:
+    """Bind one reference sketch, scoring how well a row covers it.
+
+    ``_lexical_strength(a, b)`` is directional whenever containment fires: its
+    padding guard checks ``card(a) >= ceil(card(b) * 1.15)`` so ``a`` contains
+    ``b``. Testing whether a prior generation or public base ``row`` covers
+    ``reference`` at least as well as the candidate does must keep ``row`` in
+    the covering (first) slot and ``reference`` in the covered (second) slot,
+    matching ``_lexical_strength(candidate, reference)``.
+    """
+
+    def score(row: LedgerRow | OwnerHistoryRow) -> float:
+        return _lexical_strength(
+            row.content_fingerprint,
+            reference,
+            jaccard_tol=jaccard_tol,
+            containment_tol=containment_tol,
+        )
+
+    return score
+
+
 def _size_scorer(
     size_bytes: int | None, *, size_tol: int
-) -> Callable[[LedgerRow], float]:
+) -> Callable[[LedgerRow | OwnerHistoryRow], float]:
     """Bind one tarball size, scoring any ledger row's size against it."""
 
-    def score(row: LedgerRow) -> float:
+    def score(row: LedgerRow | OwnerHistoryRow) -> float:
         return _size_proximity(size_bytes, row.size_bytes, size_tol=size_tol)
 
     return score
@@ -576,6 +709,7 @@ def evaluate_duplicate_signals(
     size_bytes: int | None,
     eligible: Sequence[LedgerRow],
     eligible_history: Sequence[LedgerRow] = (),
+    owner_history: Sequence[LedgerRow | OwnerHistoryRow] = (),
     normalized_source_hash: str | None = None,
     content_fingerprint: dict | None = None,
     structural_fingerprint: dict | None = None,
@@ -583,6 +717,7 @@ def evaluate_duplicate_signals(
     miner_coldkey: str | None = None,
     linked_owner_hotkeys: frozenset[str] = frozenset(),
     public_source_releases: Sequence[PublicSourceRelease] = (),
+    public_release_candidates: Sequence[LedgerRow] = (),
     score_tol: float = _DEFAULT_SCORE_TOL,
     size_tol: int = _DEFAULT_SIZE_TOL,
     jaccard_tol: float = _DEFAULT_JACCARD_TOL,
@@ -722,6 +857,15 @@ def evaluate_duplicate_signals(
       in the cluster can be the source and the signal is withdrawn as
       ``self_origin`` instead.
 
+    ``public_release_candidates`` widens only the public-release alibi. It
+    carries released kings that the scored, same-era ``eligible`` and
+    ``eligible_history`` pools miss: a king that is ``live`` now, was banned
+    after its source went public, or reigned on an earlier bench version.
+    Public is public. These rows can
+    withdraw a hold through :func:`_withdraw_ranked`'s two-way test. They never
+    trigger a rule, never join attribution or self-lineage, and count only when
+    ``public_source_releases`` dates them at or before this upload.
+
     Callers that pass only ``eligible`` get exactly the pre-existing behaviour:
     the cluster is then the representative rows alone, whose earliest member is
     the row the rule already selected.
@@ -766,37 +910,37 @@ def evaluate_duplicate_signals(
     #
     # Deliberately NOT restricted to other owners: the question is whether the
     # content was public, and public is public whoever published it.
+    #
+    # Drawn from the full generation history, not only the owner-reduced
+    # ``eligible`` rows. Publication is an alibi, and an alibi must see every
+    # artifact the subnet put on the public route: an owner's representative row
+    # is usually a later, still-embargoed generation, so restricting the pool to
+    # it hid the released sibling that actually accounts for the match. Nine of
+    # eleven copy holds pending on 2026-11-16 named an unreleased dan0l or
+    # beast-d41 generation while a released one of the same owner (dan0l v59,
+    # beast-d41 v10/v11/v12/v19) explained every shared file. History rows only
+    # ever withdraw here; no rule triggers on them. ``public_release_candidates``
+    # adds released kings that are live, banned, or from an earlier bench era,
+    # which neither scored, same-era pool contains.
     released_at: dict[UUID, datetime] = {
         release.agent_id: _utc(release.available_at)
         for release in public_source_releases
     }
+    release_pool: dict[UUID, LedgerRow] = {}
+    for row in (*eligible, *eligible_history, *public_release_candidates):
+        if row.agent_id != agent_id:
+            release_pool.setdefault(row.agent_id, row)
     published_before = sorted(
         (
             e
-            for e in eligible
-            if e.agent_id != agent_id
-            and (available := released_at.get(e.agent_id)) is not None
+            for e in release_pool.values()
+            if (available := released_at.get(e.agent_id)) is not None
             and available <= _utc(submitted_at)
         ),
         key=lambda e: (released_at[e.agent_id], e.agent_id.int),
     )
-    # Every earlier finalized generation the caller could show us, deduplicated
-    # by agent id: the owner-reduced ledger plus, when the caller loaded it, the
-    # full per-generation history. Attribution and alibi read this; no rule
-    # triggers on it, so a caller that passes no history keeps today's decisions
-    # exactly.
-    history_by_id: dict[UUID, LedgerRow] = {}
-    for row in (*eligible, *eligible_history):
-        if row.agent_id == agent_id:
-            continue
-        if (_utc(row.first_seen), row.agent_id.int) >= submitted_key:
-            continue
-        history_by_id.setdefault(row.agent_id, row)
-    earlier_history = sorted(
-        history_by_id.values(), key=lambda e: (_utc(e.first_seen), e.agent_id.int)
-    )
 
-    def _same_owner(e: LedgerRow) -> bool:
+    def _same_owner(e: LedgerRow | OwnerHistoryRow) -> bool:
         """Whether ``e`` belongs to the operator that submitted the candidate.
 
         The same three linkage facts the copy rules use to drop a row from the
@@ -822,6 +966,34 @@ def evaluate_duplicate_signals(
             or (miner_coldkey is not None and e.miner_coldkey == miner_coldkey)
             or e.miner_hotkey in linked_owner_hotkeys
         )
+
+    # Every earlier finalized generation the caller could show us, deduplicated
+    # by agent id: the owner-reduced ledger plus, when the caller loaded it, the
+    # full per-generation history and this owner's cross-era/in-flight lineage
+    # history. Attribution and alibi read this; no rule triggers on it, so a
+    # caller that passes no history keeps today's decisions exactly.
+    # ``owner_history`` is filtered through ``_same_owner`` defensively so it
+    # can never inject another owner's row into attribution.
+    ledger_by_id: dict[UUID, LedgerRow] = {}
+    history_by_id: dict[UUID, LedgerRow | OwnerHistoryRow] = {}
+    for row in (*eligible, *eligible_history):
+        if row.agent_id == agent_id:
+            continue
+        if (_utc(row.first_seen), row.agent_id.int) >= submitted_key:
+            continue
+        ledger_by_id.setdefault(row.agent_id, row)
+        history_by_id.setdefault(row.agent_id, row)
+    for owner_row in owner_history:
+        if owner_row.agent_id == agent_id:
+            continue
+        if (_utc(owner_row.first_seen), owner_row.agent_id.int) >= submitted_key:
+            continue
+        if not _same_owner(owner_row):
+            continue
+        history_by_id.setdefault(owner_row.agent_id, owner_row)
+    earlier_history = sorted(
+        history_by_id.values(), key=lambda e: (_utc(e.first_seen), e.agent_id.int)
+    )
 
     # This owner's earlier generations. These are the rows the copy rules
     # exclude from `other_miners`. Excluded as *suspects*, they are still
@@ -871,8 +1043,8 @@ def evaluate_duplicate_signals(
         e: LedgerRow,
         *,
         signal: str,
-        strength_to_candidate: Callable[[LedgerRow], float],
-        strength_to_reference: Callable[[LedgerRow], float],
+        strength_to_candidate: Callable[[LedgerRow | OwnerHistoryRow], float],
+        strength_to_reference: Callable[[LedgerRow | OwnerHistoryRow], float],
         reference_strength: float,
     ) -> NoCopyOpportunity | None:
         """Withdraw a graded match some other row accounts for at least as well.
@@ -950,13 +1122,68 @@ def evaluate_duplicate_signals(
             )
         return None
 
+    def _withdraw_self_lineage_overlap(
+        e: LedgerRow,
+        *,
+        attributed: LedgerRow,
+    ) -> NoCopyOpportunity | None:
+        """Withdraw a lexical hold when an earlier same-owner row covers the overlap.
+
+        Runs only after :func:`_attribute` has resolved ``e`` to the earliest
+        cluster member ``attributed`` (so an intermediate recipient can never
+        launder an earlier third-party origin). When a continuous lineage
+        evolves away from its prior version, pairwise Jaccard or padded
+        containment against a smaller third-party submission can exceed the
+        pairwise score against the owner's own prior generation even though
+        that predating generation already carried the entire shared surface.
+        Checking the observable overlap directly exempts that lineage while
+        still holding any candidate carrying the third party's novel shingles.
+        """
+        attributed_key = (_utc(attributed.first_seen), attributed.agent_id.int)
+        for own in own_earlier:
+            if (_utc(own.first_seen), own.agent_id.int) >= attributed_key:
+                continue
+            if not _own_prior_covers_lexical_match(
+                content_fingerprint,
+                attributed.content_fingerprint,
+                own.content_fingerprint,
+                jaccard_tol=jaccard_tol,
+                containment_tol=containment_tol,
+            ):
+                continue
+            if (
+                attributed.agent_id != e.agent_id
+                and not _own_prior_covers_lexical_match(
+                    content_fingerprint,
+                    e.content_fingerprint,
+                    own.content_fingerprint,
+                    jaccard_tol=jaccard_tol,
+                    containment_tol=containment_tol,
+                )
+            ):
+                continue
+            return NoCopyOpportunity(
+                kind="self_lineage",
+                matched_agent_id=e.agent_id,
+                source_agent_id=own.agent_id,
+                source_available_at=None,
+                signal="lexical",
+                detail=(
+                    f"matched agent {e.agent_id}, but this owner's own earlier "
+                    f"agent {own.agent_id} predates the match and already "
+                    "carried the shared lexical surface, so the shared surface "
+                    "originates in this owner's lineage"
+                ),
+            )
+        return None
+
     def _attribute(
         e: LedgerRow,
         *,
         signal: str,
-        in_cluster: Callable[[LedgerRow], bool],
+        in_cluster: Callable[[LedgerRow | OwnerHistoryRow], bool],
         reason_for: Callable[[LedgerRow], str],
-    ) -> ReviewDecision | NoCopyOpportunity:
+    ) -> tuple[ReviewDecision, LedgerRow] | NoCopyOpportunity:
         """Point a surviving hold at the earliest artifact that carries the match.
 
         ``e`` is the row the rule fired on: the nearest earlier match among the
@@ -977,12 +1204,12 @@ def evaluate_duplicate_signals(
         which shares nothing with it. That would both accuse the wrong operator
         and launder the finding into a lawful one.
 
-        Returns the hold naming that earliest member, or — when the earliest
-        member is this owner's own — a ``self_origin`` withdrawal: if nobody in
-        the cluster predates this operator, no member of it can be where the
-        operator got the code.
+        Returns ``(hold, earliest)`` naming that earliest member, or — when the
+        earliest member is this owner's own — a ``self_origin`` withdrawal: if
+        nobody in the cluster predates this operator, no member of it can be
+        where the operator got the code.
         """
-        earliest = e
+        earliest: LedgerRow | OwnerHistoryRow = e
         for row in earlier_history:
             if row.agent_id == e.agent_id or in_cluster(row):
                 earliest = row
@@ -1001,17 +1228,21 @@ def evaluate_duplicate_signals(
                     "can be its source"
                 ),
             )
-        reason = reason_for(earliest)
-        if earliest.agent_id != e.agent_id:
+        attributed = ledger_by_id[earliest.agent_id]
+        reason = reason_for(attributed)
+        if attributed.agent_id != e.agent_id:
             reason += (
                 f"; earliest artifact in the matching cluster "
                 f"(nearest earlier match was agent {e.agent_id})"
             )
-        return ReviewDecision(held=True, duplicate_of=earliest.agent_id, reason=reason)
+        return (
+            ReviewDecision(held=True, duplicate_of=attributed.agent_id, reason=reason),
+            attributed,
+        )
 
     def _lexical_cluster_for(
         reference: LedgerRow, *, reference_strength: float
-    ) -> Callable[[LedgerRow], bool]:
+    ) -> Callable[[LedgerRow | OwnerHistoryRow], bool]:
         """Bind one reference, testing membership of *its* lexical cluster.
 
         A factory rather than an inline closure for the reason
@@ -1019,7 +1250,7 @@ def evaluate_duplicate_signals(
         of the rule loop.
         """
 
-        def member(row: LedgerRow) -> bool:
+        def member(row: LedgerRow | OwnerHistoryRow) -> bool:
             if _fingerprint_corpora_incompatible(
                 content_fingerprint, row.content_fingerprint
             ) or _fingerprint_versions_incompatible(
@@ -1038,8 +1269,8 @@ def evaluate_duplicate_signals(
                 return False
             return (
                 _lexical_strength(
-                    reference.content_fingerprint,
                     row.content_fingerprint,
+                    reference.content_fingerprint,
                     jaccard_tol=jaccard_tol,
                     containment_tol=containment_tol,
                 )
@@ -1080,8 +1311,8 @@ def evaluate_duplicate_signals(
                     in_cluster=lambda row: row.sha256 == sha256,
                     reason_for=lambda t: f"exact sha256 match of agent {t.agent_id}",
                 )
-                if isinstance(outcome, ReviewDecision):
-                    return outcome
+                if isinstance(outcome, tuple):
+                    return outcome[0]
                 released = outcome
             withdrawn = withdrawn or released
 
@@ -1108,8 +1339,8 @@ def evaluate_duplicate_signals(
                             f"normalized-source (repack) match of agent {t.agent_id}"
                         ),
                     )
-                    if isinstance(outcome, ReviewDecision):
-                        return outcome
+                    if isinstance(outcome, tuple):
+                        return outcome[0]
                     released = outcome
                 withdrawn = withdrawn or released
 
@@ -1177,7 +1408,7 @@ def evaluate_duplicate_signals(
                     jaccard_tol=jaccard_tol,
                     containment_tol=containment_tol,
                 ),
-                strength_to_reference=_lexical_scorer(
+                strength_to_reference=_lexical_scorer_covering(
                     e.content_fingerprint,
                     jaccard_tol=jaccard_tol,
                     containment_tol=containment_tol,
@@ -1195,8 +1426,13 @@ def evaluate_duplicate_signals(
                 ),
                 reason_for=_lexical_reason,
             )
-            if isinstance(outcome, ReviewDecision):
-                return outcome
+            if isinstance(outcome, tuple):
+                decision, attributed = outcome
+                overlap_alibi = _withdraw_self_lineage_overlap(e, attributed=attributed)
+                if overlap_alibi is not None:
+                    withdrawn = withdrawn or overlap_alibi
+                    continue
+                return decision
             withdrawn = withdrawn or outcome
 
     # 3. Size near-dup of another miner: a legacy fallback only when both rows
@@ -1206,10 +1442,11 @@ def evaluate_duplicate_signals(
     if size_bytes is not None:
         candidate_size = size_bytes
 
-        def _size_cluster(row: LedgerRow) -> bool:
+        def _size_cluster(row: LedgerRow | OwnerHistoryRow) -> bool:
             """Whether ``row`` trips the same legacy size test as the trigger."""
             return (
                 row.size_bytes is not None
+                and row.composite is not None
                 and abs(composite - row.composite) <= score_tol
                 and abs(candidate_size - row.size_bytes) <= size_tol
                 and content_fingerprint is None
@@ -1220,10 +1457,10 @@ def evaluate_duplicate_signals(
 
         def _size_cluster_for(
             reference: LedgerRow, *, reference_strength: float
-        ) -> Callable[[LedgerRow], bool]:
+        ) -> Callable[[LedgerRow | OwnerHistoryRow], bool]:
             """Bind one reference, testing membership of *its* size cluster."""
 
-            def member(row: LedgerRow) -> bool:
+            def member(row: LedgerRow | OwnerHistoryRow) -> bool:
                 return (
                     _size_cluster(row)
                     and _size_proximity(
@@ -1267,8 +1504,8 @@ def evaluate_duplicate_signals(
                     ),
                     reason_for=_size_reason,
                 )
-                if isinstance(outcome, ReviewDecision):
-                    return outcome
+                if isinstance(outcome, tuple):
+                    return outcome[0]
                 withdrawn = withdrawn or outcome
 
     if withdrawn is not None:

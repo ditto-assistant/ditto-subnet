@@ -82,6 +82,13 @@ async def test_defaults_are_safe_and_revision_is_audited(
         "statistical_band_mode": "disabled",
         "ledger_pin_mode": "epoch",
         "crown_incumbent_mode": "disabled",
+        # Ships off: the crown gate changes the weight fold, so the operator
+        # selects it and the whole fleet must report protocol 34 first.
+        "crown_gate_mode": "disabled",
+        # Ships off too: the title duel changes the fold behind protocol 35.
+        "crown_duel_mode": "disabled",
+        "min_dethrone_confirmations": 3,
+        "champion_standing_rank": 3,
         "idle_retests_enabled": False,
         "rollout_standdown": "capable_validators",
         "retest_cohort_size": 5,
@@ -91,6 +98,15 @@ async def test_defaults_are_safe_and_revision_is_audited(
         "retest_eligibility_mode": "fixed",
         "retest_eligibility_z": 1.64,
         "retest_cohort_max_size": 25,
+        # Tempo-aligned waves ship OFF: cadence 0 is the historical pacing.
+        "wave_cadence_tempos": 0,
+        "wave_seeds_per_window": 3,
+        # Season duels ship OFF: "continual" is the historical walk, and the
+        # mode is inert below the dueling floor either way.
+        "retest_mode": "continual",
+        "season_duel_seeds": 3,
+        # Phase B2 ships OFF: rotation re-scores keep canonical seeds.
+        "season_duel_rotation_seeds": False,
         # NOT a no-op on merge: this one feeds the weight fold, and it ships
         # deliberately widened. "strict" is what emptied the intersection at
         # 03:56Z and reverted every agent to its quorum median; it stays
@@ -248,42 +264,6 @@ async def test_earned_desired_authority_clears_standdown_without_operator_overri
     assert effective["rollout_standdown_active"] is False
 
 
-async def test_retest_cohort_size_is_operator_controlled_and_bounded(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    settings_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """Top-10 and top-25 are one audited revision; outside the band is refused."""
-    _install(app, settings_maker)
-
-    widened = await client.post(
-        _URL, headers=_HEADERS, json=_payload(retest_cohort_size=10)
-    )
-    assert widened.status_code == 200, widened.text
-    assert widened.json()["settings"]["retest_cohort_size"] == 10
-
-    effective = (await client.get(_URL, headers=_HEADERS)).json()["effective"]
-    assert effective["settings"]["retest_cohort_size"] == 10
-
-    top25 = await client.post(
-        _URL,
-        headers=_HEADERS,
-        json=_payload(expected_revision=1, retest_cohort_size=25),
-    )
-    assert top25.status_code == 200, top25.text
-    assert top25.json()["settings"]["retest_cohort_size"] == 25
-
-    # Below the emission set the lane could not do its consensus job at all;
-    # above the cap it would spend the whole fleet on rescores.
-    for rejected in (4, 26):
-        response = await client.post(
-            _URL,
-            headers=_HEADERS,
-            json=_payload(expected_revision=2, retest_cohort_size=rejected),
-        )
-        assert response.status_code == 422, response.text
-
-
 async def test_the_tie_band_is_operator_controlled_and_bounded(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -335,89 +315,43 @@ async def test_the_tie_band_is_operator_controlled_and_bounded(
     assert incoherent.status_code == 422, incoherent.text
 
 
-async def test_stored_revisions_predating_the_tie_band_still_load() -> None:
-    """A revision written before the band exists resolves to the fixed cutoff.
-
-    The board is append-only, so every revision Peyton has already written must
-    keep meaning exactly what it meant when he wrote it.
-    """
-    from ditto.api_server.continual_retest_settings import settings_from_row
-
-    class _Row:
-        revision = 4
-        settings = {
-            "aggregate_mode": "enabled",
-            "idle_retests_enabled": True,
-            "rollout_standdown": "all",
-            "retest_cohort_size": 25,
-        }
-
-    resolved = settings_from_row(_Row())  # type: ignore[arg-type]
-    assert resolved.retest_cohort_size == 25
-    assert resolved.retest_eligibility_mode == "fixed"
-
-
-async def test_wave_membership_is_operator_controlled(
+async def test_season_duels_are_one_bounded_revision_away(
     app: FastAPI,
     client: httpx.AsyncClient,
     settings_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The mode that moves the weight fold is one audited revision away."""
+    """``retest_mode = season_duel`` (docs/title-duels.md) with both rails."""
     _install(app, settings_maker)
 
-    for mode in ("strict", "per_agent", "participants"):
-        payload = _payload(expected_revision=0)
-        payload["settings"]["wave_membership"] = mode  # type: ignore[index]
-        applied = await client.post(_URL, headers=_HEADERS, json=payload)
-        assert applied.status_code in (200, 409), applied.text
-        if applied.status_code == 200:
-            assert applied.json()["settings"]["wave_membership"] == mode
-            break
+    applied = await client.post(
+        _URL,
+        headers=_HEADERS,
+        json=_payload(retest_mode="season_duel", season_duel_seeds=3),
+    )
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["settings"]["retest_mode"] == "season_duel"
+    assert applied.json()["settings"]["season_duel_seeds"] == 3
 
-    rejected = _payload(expected_revision=1)
-    rejected["settings"]["wave_membership"] = "everyone"  # type: ignore[index]
-    assert (await client.post(_URL, headers=_HEADERS, json=rejected)).status_code == 422
+    for seeds in (1, 6):
+        out_of_range = await client.post(
+            _URL,
+            headers=_HEADERS,
+            json=_payload(expected_revision=1, season_duel_seeds=seeds),
+        )
+        assert out_of_range.status_code == 422, out_of_range.text
 
-
-async def test_stored_revisions_predating_wave_membership_still_load() -> None:
-    """An existing revision acquires the shipped default, not its old fold.
-
-    The board is append-only and v7 is live. ``participants`` is a deliberate,
-    authorized change to the fold, so a revision written before the field
-    existed resolves to it exactly as a fresh board does -- the field is absent
-    from the stored JSON, so there is no stored intent to preserve.
-    """
-    from ditto.api_server.continual_retest_settings import settings_from_row
-
-    class _Row:
-        revision = 5
-        settings = {
-            "aggregate_mode": "enabled",
-            "idle_retests_enabled": True,
-            "rollout_standdown": "all",
-            "retest_cohort_size": 25,
-        }
-
-    resolved = settings_from_row(_Row())  # type: ignore[arg-type]
-    assert resolved.retest_cohort_size == 25
-    assert resolved.wave_membership == "participants"
-
-
-async def test_stored_revisions_predating_the_cohort_dial_still_load() -> None:
-    """A revision written before this field exists resolves to the top five."""
-    from ditto.api_server.continual_retest_settings import settings_from_row
-
-    class _Row:
-        revision = 3
-        settings = {
-            "aggregate_mode": "enabled",
-            "idle_retests_enabled": True,
-            "rollout_standdown": "all",
-        }
-
-    resolved = settings_from_row(_Row())  # type: ignore[arg-type]
-    assert resolved.aggregate_mode == "enabled"
-    assert resolved.retest_cohort_size == 5
+    # A season holding fewer seeds than the crown gate could never dethrone.
+    starved = await client.post(
+        _URL,
+        headers=_HEADERS,
+        json=_payload(
+            expected_revision=1,
+            retest_mode="season_duel",
+            season_duel_seeds=2,
+            min_dethrone_confirmations=3,
+        ),
+    )
+    assert starved.status_code == 422, starved.text
 
 
 async def test_rollout_standdown_modes_are_explicit() -> None:

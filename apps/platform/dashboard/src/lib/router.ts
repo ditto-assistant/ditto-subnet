@@ -19,6 +19,9 @@ export type PageName =
   | "submissions"
   | "reviews"
   | "ath"
+  | "bounties"
+  | "generators"
+  | "context-models"
   | "benchmark";
 
 export type OperationsView = "validators" | "screeners" | "builds";
@@ -36,11 +39,11 @@ export const PAGES: Record<PageName, { title: string; sub: string }> = {
   },
   overview: {
     title: "Overview",
-    sub: "Subnet snapshot and the full leaderboard · ranked by composite",
+    sub: "Subnet snapshot and the full leaderboard · ranked by official score",
   },
   leaderboard: {
     title: "Leaderboard",
-    sub: "Every scored miner · canonical ranks · sortable by any metric",
+    sub: "Every scored miner · ranked by official score · sortable by any metric",
   },
   pipeline: {
     title: "Submission pipeline",
@@ -61,6 +64,18 @@ export const PAGES: Record<PageName, { title: string; sub: string }> = {
   ath: {
     title: "ATH reviews",
     sub: "Public queue of held high-score submissions · scores preserved, emissions paused",
+  },
+  bounties: {
+    title: "Bounties",
+    sub: "Paid build bounties · open slots, claims, reviews, awards, and payments",
+  },
+  generators: {
+    title: "Generator competition",
+    sub: "Case-generator rounds · committed seeds, case outcomes, and projected payouts",
+  },
+  "context-models": {
+    title: "Context models",
+    sub: "Open-weight context-packet models · season seeds, base floors, and the board",
   },
   benchmark: {
     title: "Benchmark",
@@ -153,6 +168,12 @@ export const PAGE_SCOPED_PARAMS: string[] = [
   "ditto",
   "reason",
   "attempt",
+  // The bounty a bounties-page reader opened.
+  "bounty",
+  // The generator submission a generators-page reader opened.
+  "generator",
+  // The generator round whose results a generators-page reader opened.
+  "round",
 ];
 
 // The config knobs allowed to appear in the real query string.

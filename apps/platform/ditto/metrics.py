@@ -34,6 +34,7 @@ DispatchDeclineReason = Literal[
     "slot_ceiling",
     "disk_breaker",
     "slot_cap",
+    "round_reservation",
     "validator_paused",
     "v13_scorer_cohort_pin",
     "inference_slot_cap",
@@ -60,6 +61,18 @@ VALIDATOR_DISPATCH_DECLINED = Counter(
     "ditto_validator_dispatch_declined_total",
     "Validator job polls that were answered 204, by the gate that declined them.",
     ("reason",),
+)
+
+VALIDATOR_DISPATCH_FENCE_HOLD_SECONDS = Histogram(
+    "ditto_validator_dispatch_fence_hold_seconds",
+    "How long one validator job transaction held the allocator dispatch fence.",
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
+)
+VALIDATOR_DISPATCH_FENCE_BUSY = Counter(
+    "ditto_validator_dispatch_fence_busy_total",
+    "Job polls answered allocator_busy, by whom the fence holder was: the same "
+    "validator (a sibling slot), another validator, or an untracked holder.",
+    ("collision",),
 )
 
 VALIDATOR_NONCE_JANITOR_RUNS = Counter(
@@ -128,10 +141,21 @@ INFERENCE_ADMISSION_AT_CAPACITY = Counter(
     ("lane", "scope"),
 )
 
+# Shadow-mode cost ceiling (#3271): admissions ``enforce`` would have declined
+# with 4110 because settled ledger cost already met the grant's stamped
+# ceiling. The grant row keeps the per-run count
+# (``inference_grants.cost_ceiling_would_decline``); this is the fleet rate the
+# operator watches before switching to ``enforce``.
+INFERENCE_COST_CEILING_WOULD_DECLINE = Counter(
+    "ditto_inference_cost_ceiling_would_decline_total",
+    "Hosted-inference admissions a shadow cost ceiling would have declined, by lane.",
+    ("lane",),
+)
+
 # Fires on every 429 from the opt-in per-client-IP limit on unauthenticated
 # routes (``DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE``). ``route`` is the limited
-# router -- ``upload``, ``retrieval``, or ``public`` -- a closed set; the client
-# address stays off the label so a flood cannot inflate cardinality. A steady
+# router -- ``upload``, ``retrieval``, ``public``, or ``cla`` -- a closed set.
+# The client address stays off the label so a flood cannot inflate cardinality. A steady
 # non-zero rate on ``upload`` is worth a look: miners share that path.
 PUBLIC_RATE_LIMITED = Counter(
     "ditto_public_rate_limited_total",

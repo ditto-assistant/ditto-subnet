@@ -1,5 +1,37 @@
 # SN118 Backroom MCP
 
+`get_agent_source_release_evidence` reads exact-artifact publication evidence
+without downloading source. With `candidateAgentId`, its reference time is
+that submission's upload, and its policy revision is the one effective then.
+The result distinguishes conservative eligibility/publication timing from
+actual exact-SHA anonymous public handoffs, which remain evidence after a
+longer embargo or status change. Missing fetch rows do not prove that source
+was private: the audit is fail-open and an earlier shorter release window may
+be omitted. Private operator/validator reads never count. Only `backroom:read`
+is needed; no URL, IP, requester identity or source bytes are returned.
+
+`get_first_seen_proof` (`backroom:read`, SN-521) reads Platform's append-only
+signed first-seen commitment log (`GET /api/v1/admin/first-seen/proof`) for
+exactly one of `artifactId`, `sourceSha256`, or `treeSha256` (optional `lane`
+and `checkpointId`). It returns the signed leaf commitment, RFC-6962 Merkle
+`audit_path`, covering signed checkpoint (`merkle_root`, `signature`),
+`signer_public_keys`, and `first_seen` earliest match so anyone can verify
+upload inclusion and strict upload order offline against the public checkpoint
+feed (`GET /api/v1/public/first-seen/checkpoints`) without trusting Backroom.
+Only hashes and a keyed `owner_commitment` are returned — never source bytes,
+raw coldkeys, or raw hotkeys.
+
+`get_screening_verification_readiness` also reports the existing source-review
+job for that exact agent and attempt, when present. It checks the current
+artifact binding, completion state, canonical finding digest, policy suffix and
+assessment schema before returning a retained finding. `not_recorded` means
+the row has no observation; `finding_not_recorded` means a valid stored
+observation has no finding; `invalid` means its finding or bindings did not
+validate. These states do not establish misconduct or prove a review never ran.
+The stored `clearance_certified` flag remains a reviewer assertion;
+`source_admission_accepted` stays false. This read does not verify health,
+authorize CLEAR or make private challenges universal admission requirements.
+
 `get_validator_weight_diagnostics` reads revealed weights, last Yuma vTrust,
 consensus, epoch counters, and pending timelock rounds at one chain block/hash.
 It requires `backroom:read`, accepts an optional `validatorUid`, and never submits
@@ -24,12 +56,42 @@ was unreadable on the node, not a healthy result.
 `get_validator_capacity` reads `GET /api/v1/admin/validator-capacity`, a
 bounded roll-up of the same heartbeat, slot-policy, and lease reconciliation
 `get_validator_fleet` serves, limited to validators inside its online window.
+When Platform enforces `DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES=true`,
+a validator that does not advertise `fresh_verified`
+`source_free_screened_images=true` reports `serviceable_slots = 0` with slot
+reason `source_free_required` here, and `health = "critical"` with an explicit
+`health_reasons` entry in `get_validator_fleet`.
+
+`get_validator_fleet` exposes per-validator `source_free_screened_images` and
+`scorer_benchmarks_status` (alongside `scorer.status` and
+`scorer.source_free_screened_images`), plus whole-fleet
+`require_source_free_screened_images`, `source_free_serving_count`,
+`online_source_free_serving_count`, `source_free_summary` ("N of M serving
+validators advertise source-free"), and `rollout.source_free_screened_images`.
+
+`get_validator_artifact_fetch_summary` reads
+`GET /api/v1/admin/artifact-fetch-audit/validator-summary` for a bounded window
+(`windowDays` 1–90, default 30; optional `before` timestamp, default now). It
+summarizes `requester_kind=validator` fetches grouped by endpoint,
+`served_source`, and `served_screened_image`, plus per-validator counts
+identified only by a short hotkey prefix and 12-character keyed hash (never full
+hotkeys). Like `get_artifact_fetch_audit`, it carries
+`absence_proves_no_fetch: false` because the underlying audit is fail-open.
+Requires `backroom:read` and changes nothing.
 It reports serviceable against claimed ordinary slots, each live lease's age and
 check progress, the oldest active-era submission that passes the fleet-wide
 queue filter and holds no lease, and live chat and embedding load against the
 global concurrency limit. `checks_per_minute` and
 `estimated_remaining_slot_minutes` are estimates measured from ticket issue to
-the latest heartbeat, and they are null, never zero, until a check completes. The
+the latest heartbeat, and they are null, never zero, until a check completes.
+Each lease also carries its live hosted-inference grant's
+`inference_chat_requests`, `inference_embedding_requests`,
+`inference_last_activity_at` and `inference_idle_seconds`. A lease whose grant
+served a request inside the 15-minute stall grace is executing cases, whatever
+`stage` says, and is never flagged `stalled`; a grant idle past the grace lets
+the clock rules decide again. This is how to tell a prepare-stage wedge (no
+requests, or idle) from a generator-round run on a validator that does not yet
+forward scorer progress (a steady request count with `stage: preparing`). The
 tool is read-only and schedules nothing.
 
 `list_validator_assignments` reads live leases from
@@ -43,6 +105,17 @@ match before either is accepted, without copying the seed into a manual run.
 the field. It is a seed id only. Dataset contents never leave Platform, and the
 confirmation plan's pending seeds stay server-side
 (`get_continual_retest_diagnostic` reports only `pending_seed_count`).
+
+`get_screening_review_budget` reads one screening attempt's review spend from
+`GET /api/v1/admin/screening-attempts/{attempt_id}/review-budget`: tokens, cost
+and wall time per (stage, model), the budgets of the review settings revision
+pinned on the attempt, which limit tripped (worker-reported `budget_stop` and
+the re-derived `exceeded_limits`), and the lineage parent, scope, full-review
+reasons and diff size. Use it for an `l3-adjudicator-model-total-budget` or any
+other `*budget*` stop; `list_screening_adjudication_attempts` covers only L4
+`adjudicated-source-review-*` outcomes, so it is empty for those. A gateway
+`reported_cost_usd` of 0.0 is what the gateway said, not proof of no spend:
+compare `estimated_cost_usd`. Requires `backroom:read`.
 
 `get_outlier_escalation` reads the anomalous-score escalation that can open ATH
 holds (`review_kind` `anomalous_score`) through
@@ -104,7 +177,21 @@ cohort is owner suppression, not a score it failed to reach;
 emission slot. `claim` runs the issuance lane's own gates for an empty validator
 hotkey, so no lease, event or slot is attributed. It gives the scheduled round,
 catch-up set, spare-capacity window, idle-retest gate, route priority and
-`decision`, the first gate a polling validator would hit now. A
+`decision`, the first gate a polling validator would hit now. With
+tempo-aligned waves on (`wave_cadence_tempos` > 0 on the continual retest
+settings) it also gives the pacing window: `wave_window_epoch`,
+`wave_next_window_epoch`, `wave_window_start`, the fresh seeds already opened
+in it (`wave_window_opened_seed_count`, a count) and `wave_growth_paused`, true
+when the window's `wave_seeds_per_window` budget is spent. A paused window
+withholds only fresh shared seeds; catch-up and open waves still lease. Null
+window fields at a positive cadence mean no ledger pin anchors a window, and
+pacing fails open. `retest_mode` names the lane's mode. Under `season_duel`
+(bench v16+, `docs/title-duels.md`) `season_duel_seed_count` is the season's
+K, `season_duel_anchor_champion_id` the champion the season's family is
+anchored on (the season opener, which a mid-season crown change does not
+move) and `season_duel_held_seed_count` how many of the K duel seeds this
+agent already ran; all three are null under `continual` or below the dueling
+floor. A
 `chain_unavailable` decision means the block read failed, not that the lane is
 idle. The tool also returns ticket counts and the latest ticket and accepted
 result. Outstanding work is only a count, `pending_seed_count`. Pending seed
@@ -113,11 +200,362 @@ unknown upstream fields are stripped. The raw and folded seed IDs it returns
 are already-scored confirmation seeds, as exact decimal strings. The snapshot
 grants no work and changes nothing.
 
+`retest_samples` pairs each of the newest (at most 30) accepted confirmation
+samples with the inference grant that served it (the newest grant for that
+validator created at or before acceptance) and counts its chat requests:
+`chat_requests`, `failed_requests` and `failure_codes` by relay
+`terminal_error_code`. It is counts only. A low sample whose grant failed many
+calls (for example `upstream_http_402`, gateway credit exhaustion) measured the
+inference path rather than the agent; this is the first read for a "my retest
+looks like an infra failure" report.
+
+`void_infra_scores` (`backroom:write`) sets aside continual-retest samples
+that measured an inference outage. Each item names the exact sample from
+`retest_samples` (validator, seed, `expectedRunId`, `expectedComposite`) and is
+gated on its grant's outage-class failures (`upstream_http_402`,
+`upstream_http_429`, `upstream_http_503`: at least 5, and at least 20 or 5% of
+chat calls). `dryRun` defaults to true. A real write needs `VOID INFRA SCORES`
+and is all-or-nothing. The append-only void (`confirmation_score_voids`) keeps
+the score row unchanged. Every fold read skips the voided row from the next
+epoch pin, and the seed re-runs at the next `void_generation`. Validators fold
+the served `confirmation_history`, so no protocol change is involved.
+`list_infra_voids` reads them back with the re-run composite once it lands.
+
+The same tool voids a canonical quorum score (SN-489). Copy the validator,
+seed, `run_id` and composite from `get_agent_scores` or a `canonical_flagged`
+row; `sampleKind: auto` resolves a key's canonical run by its run id. The
+guards and evidence gate are the same, read off the score's own serving grant.
+A canonical score is one signed, upserted row per validator, so it cannot be
+set aside in place: `applied` queues a same-validator replacement re-test
+(basis `provider_outage_void`, `retest_request_id` derived from the voided
+run) on the same seed. It is leased ahead of ordinary quorum work on any free
+slot and does not spend the miner's retry budget. The score stays canonical
+until the replacement lands; then the score path appends `score_invalidated`
+(with the contaminated score) and swaps the row, and every median read
+recomputes. An agent still accumulating its quorum cannot finalize on the
+outage run, because its ticket is live again. A replacement that fails or
+expires closes (`retest_closed` on a repeat) and leaves the score as it was;
+retry with `replace_validator_score`. `get_validator_score_replacement` shows
+the pending request.
+
+`get_provider_outages` (`backroom:read`) reads the relay-owned
+`provider_outage_circuits` rows and the post-outage sweep. The circuit closes
+on any successful call, so in a low-balance flap a retest can still finish with
+many refused calls. Every 5 minutes the platform role examines up to 200
+un-voided continual-retest samples of the active version accepted after the
+last run's watermark (the first run reads the active bench version's whole
+confirmation history as a backfill, or 6 hours when it has none; rows from the last
+2 minutes wait for the next run). It voids each sample whose grant meets the
+same evidence gate as `void_infra_scores`, with source `outage_sweep` and the
+grant's first and last outage-class failure as the outage window. Each
+append-only run (`outage_sweep_runs`) records its watermark range, counts,
+voids, outage windows, per-row errors, and `canonical_flagged`. Those are
+canonical scores accepted in the same range whose grant shows the same
+evidence. The sweep voids each one through the canonical path above (source
+`outage_sweep`, at most 2 automatic re-tests per agent, version and validator)
+and records `void_disposition`, `void_request_id` and `void_detail` on the flag.
+Anything other than `applied` or `already_queued` needs operator review. A row
+that errors is listed and skipped, not retried. `withFindings` keeps only runs that voided, flagged or errored.
+
+The shadow DittoBench generator competition has its own operator surface.
+Miners submit CPU-only Go generator source. The scorer qualifies each upload:
+it builds the source, checks that every pack on fresh secret seeds is valid,
+re-runs to check determinism, and runs the probe copy check. Qualified
+generators then compete in rounds keyed on the chain epoch counter: each
+round opens at a recorded subnet epoch and spans `epochs_per_round` epochs,
+and indexes keep increasing across a cadence change.
+
+Each round runs these steps:
+
+1. Platform commits the round's secret one round ahead, on Platform and
+   on-chain.
+2. When the round opens, Platform derives the seed from that secret and the
+   block the round opened at.
+3. Platform freezes the round's generator columns and agent panel.
+4. The scorer generates the round dataset.
+5. Validators run every panel agent on the dataset.
+6. The scorer scores the matrix: generators get column scores, agents get
+   pairwise-neutral standings.
+
+Each round's secret is revealed `privacy_window_rounds` subnet epochs after it
+opens, once it is scored or void.
+
+- **Reads (`backroom:read`):**
+  - `get_generator_competition_settings` returns the policy, including the
+    round knobs (`epochs_per_round`, columns, reference agents, privacy
+    window, on-chain commitment and `validator_rounds_enabled`) and
+    `upload_fee_required`. A Platform that predates the fee field reads as
+    `false`.
+  - `list_generator_submissions` and `get_generator_submission` return
+    identity, status, qualification and latest round score, never source.
+  - `list_generator_source_files`, `search_generator_source` and
+    `read_generator_source_file` (`backroom:artifact:read`) read one
+    generator's stored source archive, the exact upload the miner signed:
+    the manifest, a regex or literal search, and a bounded excerpt. They work
+    for any status, so a hand-built case file (for example `data/world1.json`)
+    can be audited before a round runs it. Platform re-checks the archive
+    against `source_sha256` and records every read in the artifact fetch
+    audit under the operator's actor, keyed on the generator submission id
+    (`get_artifact_fetch_audit`). See "Reading miner source".
+  - `get_generator_run` returns a qualification run's evaluation. Seeds appear
+    only after the run finished, so an operator can regenerate its packs.
+  - `get_generator_probe` returns probe epochs. The probe seed is never served.
+  - `list_generator_prescreens` pages pre-screen batches, newest first, with
+    counts by status. A pre-screen runs up to `prescreen_columns`
+    never-scored generators from the head of the challenger queue (one per
+    owner, each never pre-screened), `prescreen_cases` cases each on a fresh
+    secret seed, on the top `prescreen_panel_size` runnable ledger owners. It
+    opens only while no round and no other batch is in flight and the next
+    round opens more than an hour later, and a batch not scored within an hour
+    is void with its generators re-queued, so a batch always closes before the
+    next round opens. A panel agent banned or held mid-batch is dropped
+    (`dropped_reason` on its slot) and its results are not scored; with fewer
+    eligible agents than the batch's scoring `min_panel` left, the batch is
+    void at once. Its index
+    is at or above 2**40, apart from round indexes. A pre-screen is never paid
+    and never on the ledger: it only orders the challenger queue. The lane
+    ships off (`prescreen_enabled`) because it spends inference; enable it only
+    with explicit approval.
+  - `get_generator_scorer` returns what each generator scorer advertised on
+    its last work poll (version, min/max cases, grading versions, build
+    revision, last seen) and whether the live one accepts the governing
+    `cases_per_seed` and grades the active round contract
+    (`supports_round_contract`). A scorer that advertises no grading versions
+    is matched as v13-only. Platform refuses a settings write outside the case
+    bounds unless `overrideScorerCapability` is set.
+  - `preview_generator_round` `bench_contract` also reports `previous_version`,
+    `min_round_validators` (the switch quorum, default 3) and the live
+    scorer's `scorer_grading_versions`; `reason` names a quorum or scorer
+    shortfall that keeps rounds on the previous version.
+  - `preview_generator_round` `challenger_queue` lists every never-scored
+    qualified miner generator in pick order, with its template `family`,
+    `family_position` and `status` (what a round opened now would do with
+    it: `challenger` or `counted` column, `in_flight`, `owner_has_column`
+    or `waiting`). A family is one owner key, joined with builds of one
+    template under other owners (same Go module and file count, archive size
+    within 1%). Families are interleaved: a family's next unmeasured build
+    waits until every other family has been measured as often, so one
+    coldkey's batch of near-identical builds no longer holds a challenger
+    column every round. Within a family position a pre-screen result comes
+    first (`prescreen_score`: a positive score, best first, then generators
+    not pre-screened yet, then a zero), which is how pre-screens promote the
+    best mini-scorers into challenger columns. Then the queue takes the
+    highest `novelty`: the share of a generator's probe cases (its case
+    fingerprints on the epoch's shared probe seed) that no measured generator
+    and no generator ahead of it emitted. A partial or mosaic copy of measured
+    cases, or a twin of a build already ahead, waits behind new cases.
+    Novelty is computed on emitted cases, not source, so padding an archive
+    cannot raise it. A generator whose column in an earlier round is
+    still in flight is skipped as a challenger. While `challenger_columns` is
+    above zero, every family with a build waiting gets one challenger column,
+    past `challenger_columns` up to the round's 8 columns, so a generator
+    qualified before a round opens is measured in that round unless the round
+    is full; queue order decides who waits then. Spare challenger columns go
+    on down the queue, then re-measure scored generators. The grouping only orders the
+    queue; it never rejects a generator. The public default generator is
+    never in the queue.
+  - `list_generator_rounds`, `get_generator_round`, `preview_generator_round`
+    and `get_generator_round_loop` expose the following:
+    - the schedule;
+    - each round's commitment and which elected validators published it
+      on chain (claim, status, block);
+    - columns, panel and per-column generation;
+    - every validator lease and result;
+    - pending agents;
+    - the scored matrix;
+    - what a round opened now would freeze, and every blocker;
+    - the round driver's last tick.
+  - `get_generator_round_dataset` (`backroom:artifact:read`) downloads a
+    closed round's exact dataset to reproduce it.
+  - `get_dueling_season` reads the dueling bench (bench v16+) seasons: the
+    target version (shadow while only rolling out) and why no season can
+    open; the open, committed and recent seasons; or one season by id with
+    its commitment, anchor, frozen columns, battery results, per-column means
+    across in-season scores (below the 0.15 floor is flagged) and slice
+    counts. The secret and season seed appear only once a season is revealed.
+  - `list_dueling_slices` lists slice preparations (one per season and run
+    seed) with status, attempts, latency and digests, never the bytes.
+  - `list_generator_promotion_candidates` returns discriminating round cases.
+  - `get_generator_board` returns the ledger validators fold.
+- **Writes (`backroom:write`, actor recorded):**
+  - `set_generator_competition_settings` stores a whole-object revision with
+    `expectedRevision` and the confirmation `APPLY GENERATOR COMPETITION {MODE}`.
+    `upload_fee_required=true` charges every generator upload the generator
+    competition's fee (`get_submission_cooldown`
+    `effective_competition_fees`), which inherits the default `feeAmountRao`
+    until `set_submission_cooldown` `competitionFees` gives generator its own
+    price; one payment funds one upload across both lanes. It ships `false`.
+  - `register_default_generator` (`REGISTER DEFAULT GENERATOR`) registers the
+    public generator that fills empty counted columns.
+  - `tick_generator_rounds` runs one idempotent round-driver tick now.
+  - `void_generator_round` (`VOID GENERATOR ROUND {n}`) voids a round.
+    `close_generator_round` (`CLOSE GENERATOR ROUND {n}`) scores a running
+    round with the results it already has.
+  - `republish_generator_round_commitment`
+    (`REPUBLISH GENERATOR ROUND COMMITMENT`) re-elects validators to
+    publish the on-chain commitment of a round that has not opened.
+  - `release_generator_round_lease` (`RELEASE GENERATOR ROUND LEASE`) frees a
+    quiet validator's round lease.
+  - Frontier cases. A round case no two independent panel owners solved is
+    `unsolved`, but every agent failing a case does not prove it broken.
+    With `frontier_weight > 0` and `frontier_oracle_agent_id` set, a scored
+    round's unsolved miner-column cases go to the frontier oracle (that
+    reference agent, answering each case from a bounded context derived from
+    its answer key) on a validator whose scorer runs
+    `generator-frontier-oracle-v1`. Cases it passes are attested, and each
+    column's secret-seed audit sample waits for a ruling.
+    `list_generator_frontier_audits` is the queue and
+    `get_generator_round_frontier` the round's lane (candidates, oracle
+    results, attestations, audits, applied credit, pre-frontier scores).
+    `get_generator_frontier_audit` (`backroom:artifact:read`, private case
+    content) shows each sampled case's question, gold, declared competitors,
+    cited evidence, panel and oracle scores, and the user's visible memory
+    with a `q` search for a contradicting fact. `rule_generator_frontier_audit`
+    (`RULE FRONTIER AUDIT {round} {column} VALID|INVALID`) keeps the
+    column's attestations or, naming the invalid sampled cases, voids all of
+    its frontier credit for the round; the round settles once every audit is
+    ruled, after `frontier_audit_grace_hours`, or when the oracle times out.
+    `settle_generator_round_frontier` (`SETTLE GENERATOR FRONTIER {round}`)
+    settles it now. `rerun_generator_round_frontier`
+    (`RERUN GENERATOR FRONTIER {round}`) re-runs a held or zero-credit settled
+    round's oracle through the full oracle -> audit -> settle lifecycle, or
+    with `replaceSettled: true` (`REPLACE SETTLED GENERATOR FRONTIER {round}`)
+    reverts a settled nonzero-credit round to its pre-frontier `base_columns`
+    snapshot and re-runs it. `preview_generator_frontier_affected_datasets`
+    (`backroom:read`) produces a dry-run report of active qualified non-top-N
+    datasets whose latest scored round had unsolved cases in a broken-oracle
+    window (held or zero-credit settled; pair `includeNoFrontierLane: true`
+    with an explicit `minRoundIndex`/`maxRoundIndex` window);
+    `reselect_generator_frontier_affected_datasets` (`dryRun: true` by default;
+    `RESELECT FRONTIER AFFECTED DATASETS` when `dryRun: false`) records an
+    audited priority re-selection request for a bounded batch (`maxDatasets`
+    1..20, default 5) so they run first in the exploration slot without
+    clearing `round_score`, overtaking genuinely new waiting miners, or
+    altering live ledger verdicts or top-N counted columns. Until a round
+    settles it pays its unattested score.
+    With `frontier_escalation_agent_id` set (off by default), the oracle's
+    report does not open the audits yet: a stronger escalation agent
+    re-checks a capped, secret-seed sample of the cases the oracle failed,
+    and its passes join the attestations and the same audit.
+    `get_generator_round_frontier` shows it as `escalation` (selected cases,
+    skipped columns and why, outcome, results); the knobs are in
+    `get_generator_competition_settings`.
+  - `rotate_dueling_season` (`ROTATE DUELING SEASON`, audited reason) closes
+    the open dueling season at the next round boundary, or on the next
+    round-driver tick with `immediate: true`; the next season opens at the
+    following boundary on a fresh battery. Columns are never swapped in place.
+  - `retry_dueling_slice_preparation` (`RETRY DUELING SLICE {id}`, audited
+    reason, `expectedStatus: failed` plus the exact `expectedError`) re-queues
+    one failed slice preparation of an open season (attempts kept, error
+    cleared). A scorer-refused request (`infra: unsupported_request`, such as
+    a digest mismatch on the pinned source) needs a rotation instead unless
+    `force: true`. `list_dueling_slices` shows `retryable`, `retry_refusal`
+    and the last retry.
+  - `set_generator_competition_settings` also carries `dueling_enabled`
+    (ships `false`) and `rounds_per_season` (default 1); Platform refuses to
+    enable dueling with `rounds_per_season x epochs_per_round < 2`.
+  - `rotate_generator_probe_seed` needs the confirmation
+    `ROTATE GENERATOR PROBE SEED`. Every active generator re-qualifies.
+  - `rescore_generator_submission` re-qualifies an active generator now.
+  - `reject_generator_submission` needs the confirmation
+    `REJECT GENERATOR SUBMISSION` and `expectedStatus`. It abandons an
+    in-flight qualification run and drops the generator from the ledger at
+    once.
+  - `reinstate_generator_submission` needs the confirmation
+    `REINSTATE GENERATOR SUBMISSION`, `expectedStatus: rejected`, and the
+    exact `expectedStatusReason` from `get_generator_submission`. It returns
+    a rejection that was not the generator's fault (for example a stale
+    scorer) to `active` for a fresh qualification run. It refuses while the
+    hotkey has another active or a newer submission, and it refuses an
+    operator ruling unless `overrideOperatorRuling` is true.
+    `get_generator_submission` lists the same guards as `reinstate_blockers`.
+
+Activating the lane in shadow takes four steps:
+
+1. Set `mode=shadow`.
+2. Register the default generator, and wait for it to qualify.
+3. Check `preview_generator_round`.
+4. Set `validator_rounds_enabled=true`.
+
+There is no enforcing mode: ledger entries stay `weight_eligible=false`.
+
+The model_context (CPM) competition (contract
+`docs/research/cpm/competition-v1.md`, section 8) has its own operator
+surface. Miners submit small open-weight models pinned at a Hugging Face
+revision; Platform screens them, opens seasons whose three seeds come from the
+season-open block hash, and leases runs to the CPM scorer. Weights and season
+seeds are public by contract, so every read is `backroom:read`.
+
+- **Reads (`backroom:read`):**
+  - `get_model_context_settings` returns the policy (`mode`, base allowlist,
+    LoRA rank and size caps, cooldown, season length, `floor_margin`, the
+    scorer task, `rank_shares`, `bench_version`, lease TTL and attempts).
+  - `list_model_context_submissions` pages every hotkey's submissions with
+    `counts_by_status`; `get_model_context_submission` adds the committed
+    manifest, the screening detail, every run and the operator audit (each
+    rescore and rejection with actor and reason).
+  - `get_model_context_run` reads one submission or reference run (score,
+    components, per-seed results with exact uint64 seeds, fault) with its
+    season and base floor. The run lease id is never served.
+  - `get_model_context_board` returns the public board and the open season it
+    ranks (open block and hash, seeds, floors, close time).
+  - `get_model_context_scorer` returns scorer heartbeats, the run and
+    screening backlog, and this process's season loop with its last error.
+- **Writes (`backroom:write`, audited under the operator's email):**
+  - `set_model_context_settings` stores a whole-object revision with
+    `expectedRevision` and `APPLY MODEL CONTEXT COMPETITION <MODE>`.
+    `upload_fee_required` must stay `false` in v1.
+  - `rescore_model_context_submission` (`RESCORE MODEL CONTEXT SUBMISSION`,
+    `expectedStatus` queued or scored) queues one more run in the open
+    season; the standing score stays until it lands.
+  - `reject_model_context_submission` (`REJECT MODEL CONTEXT SUBMISSION`,
+    `expectedStatus`) removes a submission from the board and ledger and
+    abandons its open runs.
+  - `rotate_model_context_season` (`ROTATE MODEL CONTEXT SEASON`) opens the
+    next season on the finalized head now.
+
+Platform appends every rescore, rejection and forced rotation to
+`model_context_operator_actions`. The track is known but not payable: no mode
+moves emission until a validator release pays model_context.
+
+### Which Backroom is this connection?
+
+There are two Backroom MCP servers, and an agent connected to the wrong one
+sees no SN118 tools at all:
+
+| Server | URL | What `get_backroom_access` shows |
+|---|---|---|
+| SN118 (this one) | `https://backroom.dittobench.ai/mcp` | `scopes` from `backroom:read`, `backroom:artifact:read` and `backroom:write`, plus `grant` and `grantedScopes` |
+| Private Ditto product Backroom | `backroom.heyditto.ai`, which the Ditto Assistant router also proxies as `ditto-backroom` | `backroom:email:*`, `backroom:credits:write` and `backroom:rewards:write` scopes, and `toolGroups` such as `apps`, `campaigns`, `credits`, `email` and `flags` |
+
+If `get_backroom_access` returns `toolGroups` or email and credit scopes, the
+client is connected to the private product Backroom. That server has no
+generator, screening, review or artifact tools, and no grant there can add
+them. Add `https://backroom.dittobench.ai/mcp` as its own MCP server, for
+example `claude mcp add --transport http ditto-sn118-backroom
+https://backroom.dittobench.ai/mcp`. Then sign in with Google and choose the
+artifact level on consent.
+
 `https://backroom.dittobench.ai/mcp` is an OAuth-protected Streamable HTTP MCP
 server exposing the same operations as the console: screening quarantines and
 disputes, validator queue/slot/inference policy, the scoring lease TTL,
 benchmark rollouts, scoring policy, scores and leaderboards, and the emission
 burn.
+
+`get_source_release_policy` reads the public source policy and completed-payout
+gate diagnostics. `release_gate.archive_provider`, when present, reports the
+running Platform's configured archive host, authentication mode (`none`,
+`query`, or `path`), and credential presence. It never returns the
+provider URL or key. This is configuration evidence, not a provider health or
+authentication result; older responses without the field mean unknown.
+`release_gate.collector_stalled` is true once the collector cursor has not
+committed a block for `collector_stall_after_seconds` (one hour), whether or
+not `collector_blocked_reason` says why; `collector_cursor_advanced_at` is when
+it last did. A blocked sweep never moves that time, so a stall reads the same
+on every call rather than flickering with the reason. It is an age signal and
+reads no chain state, so a paused chain reads as a stall too. Null means
+unknown, not current. Use the durable collector cursor and exact-agent payout receipts to
+verify source release recovery. Requires `backroom:read` and changes nothing.
 
 `get_scoring_lease_settings` / `set_scoring_lease_settings` (#1156) read and
 revise the deadline stamped on new canonical and score-retest replacement
@@ -142,62 +580,6 @@ request ID, elapsed time, fixed stage, step and category after a later success.
 Provider messages and URLs are omitted. These observations grant no weight or
 spending authority and do not replace fresh chain permission checks.
 
-`get_coding_private_v2_releases` reads native private-v2 registration digests and
-quarantine/retirement audit state through Platform's existing admin endpoint.
-It is distinct from the older `get_coding_catalog_releases` surface. A result
-from one cannot establish the state of the other. Its bounded `limit` defaults
-to 50 (maximum 100); `total` remains the full registry count, so an omitted row
-outside the returned window is not evidence of absence.
-
-The read tool strips unknown response fields, including nested ones, and exposes
-no full publication receipts, private source, storage coordinates, wrapped keys
-or credentials. The registered publication/probe/key digests are historical
-commitments, not fresh connectivity or custody checks. Registration remains
-non-selectable and weight-ineligible; it does not approve native execution, a
-canary or a rollout.
-
-`get_coding_control_plane` reads the contract-v1 catalog, native private-v2
-registry, safe feature-gate posture, and redacted native assignment progress
-together while preserving them as separate nested authorities. It is a bounded
-convenience read, not a new source of truth, process-liveness proof, or
-activation check.
-
-`get_coding_control_plane` reads that registry together with the distinct
-contract-v1 catalog in one bounded response. It keeps the two collections
-separate and does not infer provider, host, canary or rollout readiness from a
-stored registration.
-
-Write-scoped operators can use three exact private-v2 lifecycle tools:
-
-- `register_coding_private_v2_release` forwards a complete publication receipt,
-  registration authority, curator public key and confirmation to Platform for
-  full digest and Ed25519 verification. It never accepts a private key or
-  provider credential.
-- `quarantine_coding_private_v2_release` appends a quarantine event bound to the
-  exact registration digest.
-- `retire_coding_private_v2_release` appends the terminal retirement event while
-  preserving the registration and publication audit.
-
-The same control surface exposes the already implemented contract-v1 shadow
-launch boundary without pretending it activates private v2:
-
-- `reconcile_coding_shadow_artifact` prepares one exact qualified artifact and
-  future-height run. It does not issue tickets or execute work.
-- `issue_coding_shadow_ticket_set` issues one sorted, unique, fixed k=3 validator
-  set for an already-issued run. Validators still claim and execute their own
-  tickets.
-
-Both launch tools retain Platform's default-off feature gates, exact confirmation
-phrases, idempotent database authority and permanent `weight_eligible=false`.
-The MCP calls carry the signed-in operator email in `X-Admin-Actor`; no shared
-operator identity is used.
-
-Shadow admission score floors remain the existing append-only
-`get_core_qualification_policy` / `set_core_qualification_policy` controls.
-They determine qualification only; they never rewrite validator scores. Coding
-also reuses the existing screener-review, inference-admission, validator-slot and
-benchmark-rollout authorities instead of creating divergent copies.
-
 The MCP endpoint is a full OAuth 2.1 resource. `@cloudflare/workers-oauth-provider`
 owns `/authorize`, `/token`, and `/register`; discovery lives at
 `/.well-known/oauth-authorization-server/mcp` and `/.well-known/mcp/server.json`.
@@ -209,8 +591,8 @@ Three scopes, in ascending sensitivity:
 | Scope | Grants |
 |---|---|
 | `backroom:read` | Every read. Required for any connection. |
-| `backroom:artifact:read` | Miner-submitted source and sensitive diagnostics: tarball URLs, file listings, source search, copy/baseline diffs, and sanitized private screening failure details. |
-| `backroom:write` | Mutations, including `set_burn_settings`, which moves TAO. |
+| `backroom:artifact:read` | Miner-submitted source and sensitive diagnostics: tarball URLs, whole-archive downloads (agent tarballs and generator source), file listings, source search, copy/lineage/baseline diffs, and sanitized private screening failure details. |
+| `backroom:write` | Mutations, including `set_emission_allocation` and `set_burn_settings`, which move TAO, `queue_treasury_manual_transfer`, which moves SN118 alpha, and `execute_airdrop`, which settles an airdrop run (rehearsal-only today). |
 
 Two independent gates apply to every privileged call. The grant must carry the
 scope, **and** the operator's account must still resolve to `write` through
@@ -226,6 +608,10 @@ operator selected on consent, and the account's live level. Consent can narrow
 a request but never widen it: a `scope=backroom:read` request yields a
 read-only grant whatever is selected, and a client that needs more must
 reconnect and request the broader scope (the step-up challenge above names it).
+A client that ignores the step-up challenge gets a tool-level refusal instead.
+That refusal says "Reauthorize with backroom:artifact:read" when the token
+lacks the scope. When the token holds the scope but the account is not a
+write-level administrator, the refusal says that reauthorizing will not help.
 The unauthenticated `/mcp` 401 challenge advertises all three ordinary scopes, because
 MCP clients request exactly the challenged scope: a first connection asks for
 everything, and the operator narrows it on consent. The consent screen always
@@ -286,6 +672,104 @@ separately approve and obtain the dedicated grant through ordinary browser
 consent. No desktop credential copying, mint/refresh helper, secret provisioning
 or observer activation is included.
 
+### Manual Gamma collector transfers
+
+`preview_treasury_manual_transfer` and `queue_treasury_manual_transfer` are the
+MCP form of the **Transfer once** panel under Emissions & treasury and call the
+same Platform routes with the signed-in operator as the audit actor. Both need
+`backroom:write`, because the panel's server functions need a write-level
+session.
+
+Preview takes `bucket_id`, exactly one of integer `amount_rao` or decimal
+`amount_alpha`, `retained_alpha_rao`, an 8-240 character `reason` and an
+optional `request_id` (generated when omitted). It returns Platform's envelope,
+`confirmation_digest`, `spending_authority: "not_queued"` and `confirmation`,
+the exact `TRANSFER <amount> ALPHA TO <BUCKET> <destination>` phrase the panel
+asks the operator to type. Nothing is queued, signed or moved.
+
+Queue is destructive: it queues a real on-chain transfer of SN118 alpha from the
+Gamma collector to that bucket's holding coldkey. Pass the preview's envelope
+and digest unchanged with that exact `confirmation`; any other text is refused
+before Platform is called, and Backroom supplies Platform's own wire
+confirmation. Custody re-verifies balances, reserve, destination and the
+previous claim before signing. One unresolved claim blocks another, and an
+unresolved request is never resent automatically.
+
+### Airdrop runs (SN-490)
+
+`preview_airdrop`, `execute_airdrop`, `get_airdrop_run` and `list_airdrop_runs`
+drive Platform's airdrop run ledger (`/api/v1/admin/airdrops`). Preview and
+execute need `backroom:write`; the reads need `backroom:read`. The signed-in
+operator is the audit actor on every call.
+
+A run pays one `asset` to 1-1000 recipients `{kind, address, amount}`.
+Amounts are integers in the asset's base unit:
+
+| Asset | Recipient kind | Unit | Payee |
+|---|---|---|---|
+| `alpha` | `wallet` (SS58 coldkey) | rao | the coldkey |
+| `ditto_credits` | `account` (SN118 miner hotkey) | credit | the Ditto account bound by that hotkey's active Sign in with Ditto link |
+
+Preview writes nothing. It refuses bad rows: the wrong kind for the asset, an
+invalid SS58 address, a duplicate recipient, an unlinked hotkey, or two hotkeys
+that resolve to one Ditto account. It also applies the per-run cap (200
+recipients, plus a per-asset total pinned in Platform code) and reports the
+funding balance check. Each row carries `prior_amount`, what that payee
+already received or is being paid for this asset and mode under other keys,
+and `warnings` names any such rows, so a retry under a new key is visible.
+Preview returns `blockers`, `ready`,
+`confirmation_digest` and the exact `confirmation` phrase, for example
+`AIRDROP 1.5 ALPHA TO 2 RECIPIENTS AS REHEARSAL`.
+
+`execute_airdrop` is a dry run unless `dry_run: false` is passed with the
+preview's digest and phrase. Platform re-derives the preview and refuses any
+difference. It then records the run and every recipient as `pending` before
+settling anything, and claims each row (`dispatching`) before its executor
+runs. The `idempotency_key` names the run forever:
+
+- The same key with the same inputs resumes the run and only settles rows
+  still `pending`.
+- A row that has left `pending` is never sent again. A crash mid-send leaves
+  it `dispatching`, and an executor error leaves it `uncertain`; both wait for
+  reconciliation. A row still `dispatching` after ten minutes is counted in
+  `stale_dispatching` and puts the run in `needs_attention`. Reconciling a row
+  needs evidence from the asset's settlement system, so the reconcile tool
+  ships with the first live executor (SN-490).
+- The same key with different inputs is refused.
+
+After a timeout, retry with the same key, never a new one.
+
+Only simulated rehearsal executors exist, so every run is a rehearsal and
+nothing moves. A `live` run is refused for every asset until SN-490 decides
+what an airdrop pays and a reviewed live executor and funding source are
+wired in. `list_airdrop_runs` reports the caps, executors and funding source
+in force.
+
+### SN117 gamma route (EveryFrame video reserve)
+
+`get_gamma_route` (`backroom:read`) and `set_gamma_route_settings`
+(`backroom:write`) drive Platform's gamma-route controller
+(`/api/v1/admin/gamma-route`). It sizes the share of SN118 emission routed into
+SN117 gamma, which pays EveryFrame for Ditto's video, so the reserve stays
+between two USD watermarks without overpaying. Design and runbook:
+`docs/design/sn117-gamma-route.md`.
+
+The read returns the effective policy, `apply_path` (always `none`), the loop
+state and the newest decisions (`decisionLimit`, default 5). Each decision
+records the finalized block, the on-chain share (`current_bps`), `target_bps`,
+`reasons`, the reserve (SN117 deposits plus EveryFrame `remaining_usd`), the
+spend rate and the forecast. A `would_set` decision carries
+`signing_request`: the exact unsigned
+`AdminUtils.sudo_set_subnet_emission_weights_v2` call, its sha256 `digest` and
+the preconditions a signer re-checks.
+
+The write appends one policy revision. `settings` may be partial, and omitted
+fields keep their effective values. `mode` is `off` (reads nothing) or
+`dry_run` (records decisions). No mode signs or submits. `emergency_stop`
+makes the next decision a request to 0%, which a human still signs. It needs
+`expectedRevision`, a reason, and the confirmation
+`APPLY GAMMA ROUTE SETTINGS`.
+
 ## Bindings
 
 Beyond the console's own secrets (`docs/oauth.md`), the MCP needs:
@@ -312,7 +796,9 @@ call, so a new capability is one `registerTool` entry:
    pass `props.session.email` so the platform records the real operator as the
    audit actor; artifact reads go through `artifact(() => …)`.
 3. Add the name to `WRITE_TOOL_NAMES` (or `TOOL_SCOPE_REQUIREMENTS` for artifact
-   scope) so the pre-flight scope challenge covers it.
+   scope) in `mcp-contract.server.ts` so the pre-flight scope challenge covers it.
+   This lightweight contract keeps OAuth and rejected requests independent of
+   the SDK and registry; authorized MCP calls load those modules on demand.
 4. Add it to the expected catalog list in `mcp.server.test.ts`. That list is
    exhaustive on purpose: a tool that is not named there fails the suite.
 
@@ -322,7 +808,7 @@ a fresh connect, while the server's `tools/list` and `get_backroom_tool_help`
 still show it. Do not use `z.tuple`: it serializes to draft-07 array-form
 `items`, which is what kept `activate_v13_scorer_cohort` and
 `rotate_v13_scorer_cohort` out of refreshed Codex catalogs (#2490, #2559). Use
-a bounded array such as `z.array(z.string()).length(3)` instead. The catalog
+a bounded array such as `z.array(z.string()).min(3).max(16)` instead. The catalog
 test fails on any array-form `items`, `prefixItems`, or `additionalItems`.
 The catalog itself does not depend on scope: a read-only connection lists the
 write tools too, and the scope check refuses the call.
@@ -342,16 +828,18 @@ a scan that hit its own match cap — so no later offset recovers what it covers
 and any total it accompanies is a lower bound. The two are not interchangeable,
 and neither one substitutes for the other.
 
-Where the window is resolved differs by tool. `search_screening_source` pages on
-the platform, which holds the whole ordered match list, so the Worker must not
-re-slice a window it never had. A collection the platform returns whole is paged
-here by `paginateLocalCollection`, which is what emits `returned` and `has_more`.
+Where the window is resolved differs by tool. `search_screening_source` and
+`search_generator_source` page on the platform, which holds the whole ordered
+match list, so the Worker must not re-slice a window it never had. A collection
+the platform returns whole is paged here by `paginateLocalCollection`, which is
+what emits `returned` and `has_more`.
 
 Default page sizes are bounded so one call cannot flood model context, but a
 manifest an operator reads to decide *what exists* — today
-`list_screening_source_files` — defaults to the platform's whole listing rather
-than a page, because a row silently missing from page one is evidence the
-reviewer never learns to ask for. `mcp.server.test.ts` pins each tool's bound.
+`list_screening_source_files` and `list_generator_source_files` — defaults to
+the platform's whole listing rather than a page, because a row silently missing
+from page one is evidence the reviewer never learns to ask for.
+`mcp.server.test.ts` pins each tool's bound.
 
 ## Independent V13 replay process identity
 
@@ -419,11 +907,23 @@ once took eight 200-row pages and about 1.4 MB of JSON.
 
 ## The review queue
 
-`get_screening_review_queue` is the operator queue: unresolved `ath_reviews`
-rows, oldest hold first. It is **not** `list_screening_quarantines` — active
-quarantines are auto-resolved by the platform within milliseconds and that list
-is effectively always empty, which is what made the queue look empty when this
-tool pointed at it.
+`get_screening_review_queue` is the ATH operator queue: unresolved
+`ath_reviews` rows, oldest hold first. It is **not**
+`list_screening_quarantines`, which is the separate pre-score hold queue.
+Pointing this tool at the quarantine list made the ATH queue look empty.
+
+`list_screening_quarantines status=active` lists real operator holds:
+anti-cheat `quarantine` outcomes, the platform's `repeatedly-inconclusive`
+park, and reviewer-inconclusive screenings held for operator review (public
+reason "Screening was inconclusive; held for operator review"). Nothing
+resolves them automatically; settle each with `resolve_screening_quarantine`
+or `preview_screening_quarantine_batch` and
+`execute_screening_quarantine_batch` (`release`, `rescreen`, or `reject`).
+The evidence-only rows Platform writes next to an outcome that did not hold
+are recorded already resolved by `platform:deferred-source-review` and never
+appear as active. An inconclusive outcome whose reason code names a provider
+or transport fault is not held; it parks in `screening_failed` for
+`retry_failed_screening_now` (see `apps/platform/docs/screener-protocol.md`).
 
 Two platform parameters are deliberately not exposed. `status`, because a queue
 is unresolved work by definition. `generation`, because it filters on whether
@@ -454,7 +954,11 @@ Nothing releases automatically.
 
 ## Hotkey-level upload bans
 
-An ATH rejection bans one agent UUID. The separate `banned_hotkeys` gate is a
+An ATH rejection bans one agent UUID. A withdrawn rejection is reversed
+through the rulings court, not here: a `clear` ruling on that banned agent
+previews `["open","clear"]`, reopening the rejected review and restoring its
+pre-reject status with the reject kept in the history
+(`apps/platform/docs/ath-review-queue.md`). The separate `banned_hotkeys` gate is a
 rare miner-wide control that refuses every future upload from one hotkey. Use
 `list_hotkey_bans` to enumerate the active rows and retain the exact `hotkey`,
 stored `reason`, and `banned_at` timestamp.
@@ -466,6 +970,158 @@ the signed-in operator identity plus the previous ban evidence to
 `hotkey_ban_audit`. Existing agent UUID statuses are never changed. The tool
 returns the post-write state so a successful call proves `banned=false` and
 surfaces the new audit entry.
+
+## Submission terms and per-competition fees
+
+`get_competition_submission_terms` reads `GET /api/v1/public/submission-terms`:
+for every competition with an upload lane (memory agent uploads, generator
+uploads) it returns the deliverable (artifact kind, format, contract version,
+required files, each upload-time limit with its source), the cooldown and its
+scope, and the competition's own fee. `competitions=null` means the Platform
+predates the endpoint. The miner CLI prints the same terms before upload.
+This is the miner submission contract only; build bounties are separate.
+
+Fees live in the submission settings. `get_submission_cooldown` returns the
+default fee (`fee_amount_rao`, what agent uploads pay and what every other
+competition inherits), the overrides as written (`competition_fees`), and
+every lane's resolved fee (`effective_competition_fees`). To give the
+generator competition its own price, read `get_submission_cooldown` and call
+`set_submission_cooldown` with the current cooldown and default fee plus the
+whole override map:
+
+```json
+{
+  "expectedRevision": 7,
+  "cooldownSeconds": 3600,
+  "feeAmountRao": 200000000,
+  "competitionFees": { "generator": { "fee_amount_rao": 500000000, "fee_required": null } },
+  "reason": "price generator uploads separately from agent uploads",
+  "confirmation": "SET SUBMISSION COOLDOWN 3600 SECONDS FEE 200000000 RAO; GENERATOR FEE 500000000 RAO REQUIRED INHERIT"
+}
+```
+
+A null `fee_amount_rao` inherits `feeAmountRao`; `fee_required` true charges,
+false makes uploads free, null leaves it to the generator
+`upload_fee_required` switch. `{}` clears every override, and omitting
+`competitionFees` carries the current map forward with the original phrase
+(the Backroom panel does this). An upload must pay its competition's fee
+exactly, and one transfer funds one upload across both lanes.
+
+### Readmission activation (SN-485, read-only)
+
+A readmission is the owner re-entering an existing agent lineage: opting it
+into a new benchmark era, or re-running it unchanged after one of its
+evaluations completed. `get_submission_cooldown` reports each revision's
+`readmission_announced_at` (null by default) and `readmission`, the computed
+activation state. It is `active` only when the announcement is set, the active
+benchmark is at least `min_bench_version` (19), and `effective_at` (the
+announcement plus a seven-day `notice_period_seconds`) has passed.
+`inactive_reasons` names every unmet condition: `announcement_unset`,
+`bench_version_below_minimum`, `notice_period`. The price is always the upload
+default fee (`fee_source: upload_default`). The memory entry of
+`get_competition_submission_terms` carries the same state plus the rules
+miners read.
+
+Backroom cannot write the announcement. It is an operator write through the
+Platform admin API (`POST /api/v1/admin/submission-settings` with
+`readmission_announced_at`, which appends `; READMISSION ANNOUNCED
+<UTC>Z` to the phrase). Omitting it or sending `null` carries it forward, so
+`set_submission_cooldown` never changes it. Clearing it
+(`clear_readmission_announcement: true`, `; READMISSION ANNOUNCEMENT CLEARED`)
+is the kill switch.
+
+### Readmission records (`list_readmissions`)
+
+`list_readmissions` reads every SN-485 readmission, newest first:
+
+- `paid`: the readmission payment lane. `outcome: admitted` is a paid
+  readmission of one stranded agent into the active era (`funding` `fresh`,
+  or `credit` with the spent credit's history in `credit_audit`).
+  `outcome: credited` is a readmission refused after payment and banked as a
+  30-day upload credit (`refusal_reason`, `credit_spent`,
+  `credit_expires_at`). Ditto never refunds on chain.
+- `uploads`: accepted uploads classified as readmissions of the owner's own
+  lineage: `identical_rescore` or `near_duplicate`, with `lineage_agent_id`.
+  They paid the ordinary upload fee.
+- `totals`, `free_admissions_by_category` (the active era's stranded
+  admissions by audited category: free `ditto_fault`, `owner_policy`,
+  `unspecified`, against `paid`), `activation` and `cost_basis`.
+
+Platform-caused re-tests (`dueling_season_rotation`: rotation, catch-up, ATH
+clear) never pass through `/upload` or a payment, so they are never
+readmissions and never appear here. `get_stranded_admissions` shows each
+admission's `origin` (`operator_stranded_admission` or `paid_readmission`),
+`category` and `payment_ref`; `admit_stranded_submission` takes an optional
+`category`. The miner-fee panel and `/admin/miner-fees` report the readmission
+lane beside the upload totals, counting each proof once.
+
+## Upload payment proofs
+
+When a miner reports a 3201, 3207 or 3208 after paying, call
+`get_upload_payment_proof` with the block hash and extrinsic index the CLI
+printed. It reads Platform's payment records only and answers in one `state`:
+`funded_agent` (the upload it paid for), `reusable_credit` (left by a
+byte-identical upload, or by a readmission refused after payment; spendable by
+the same hotkey until `recovery_expires_at`, 24 hours or 30 days for a
+readmission credit), `funded_generator`, `funded_readmission` (it paid the
+SN-485 readmission in `readmission`), or `unrecorded` (no upload consumed
+it). `readmission` carries the readmission lane's record (outcome, funding,
+refusal reason, and `credit_audit` when a credit paid). A funded proof is spent: do not grant a second credit for it. The tool
+never re-reads the chain, so check an unrecorded proof's block, signer,
+destination, amount and `ExtrinsicSuccess` on chain before advising a retry.
+
+## Per-owner submission cooldown overrides
+
+The global cooldown (`get_submission_cooldown`) is one interval per payment
+coldkey for every miner. An operator override requires a longer minimum
+interval for one owner identity until it expires or is revoked:
+`scope` `coldkey` names a payment coldkey and `hotkey` names an uploading
+hotkey. Revisions are append-only per identity, so the history is the audit
+trail (reason, actor, created_at, expiry).
+
+`get_owner_submission_cooldowns(scope?, ownerKey?, includeInactive?)` lists
+the current revision of every overridden identity (active only unless
+`includeInactive`). With `scope` and `ownerKey` it adds `lookup`: the
+identity's history, the global cooldown, its newest submission (under this
+identity or any identity a payment record links to it: the coldkeys that paid
+for the hotkey, or the hotkeys the coldkey paid for) and `next_allowed_at`
+under the override.
+`lookup.current=null` means never overridden.
+
+`set_owner_submission_cooldown` installs or replaces one identity's override.
+`expectedRevision` is `lookup.current.revision`, or 0 when `current` is null.
+A 24-hour interval for 14 days on one hotkey:
+
+```json
+{
+  "scope": "hotkey",
+  "ownerKey": "<SS58 hotkey>",
+  "cooldownSeconds": 86400,
+  "expiresInDays": 14,
+  "expectedRevision": 0,
+  "reason": "repeated copy rejects",
+  "confirmation": "SET OWNER SUBMISSION COOLDOWN HOTKEY <SS58 hotkey> 86400 SECONDS FOR 14 DAYS"
+}
+```
+
+`cooldownSeconds` is 60..2592000 and `expiresInDays` 1..90 from the write.
+`revoke_owner_submission_cooldown(scope, ownerKey, expectedRevision, reason,
+confirmation)` ends an active override early with the phrase
+`REVOKE OWNER SUBMISSION COOLDOWN <SCOPE> <ownerKey>`.
+
+Upload check, slot reservation and legacy uploads enforce the longer of the
+global cooldown and every active override naming the uploading hotkey or the
+payment coldkey. The interval is measured from the owner's newest submission
+under either identity, so a hotkey override still holds an owner who pays from
+a fresh coldkey, and a coldkey override holds an owner who rotates hotkeys.
+While a hotkey override is active, a live admission another coldkey reserved
+for that hotkey counts as a submission, and admissions under one hotkey are
+serialized, so two coldkeys reserving in parallel cannot both pass it. An
+override never shortens the global cooldown and never holds past its own
+expiry. An admission already reserved before the write is honored. The miner
+gets the existing cooldown error (1105, HTTP 429 on upload) with the interval
+and expiry; the operator's reason is never shown. To cover an owner who pays
+from several coldkeys, set the hotkey and each coldkey separately.
 
 ## Reading miner source
 
@@ -486,3 +1142,456 @@ hitting its own match cap, and the manifest returns whole by default so no path
 hides behind an offset. `opaque_skipped` counts the members no search can
 reach — a `.onnx` or `.bin` weights file is never searched, and a search that
 never opened one cannot clear it.
+
+Generator source has the same three tools, keyed on a generator submission id:
+`list_generator_source_files`, `search_generator_source` (a case id, a
+question phrase, or where the generator builds its pack) and
+`read_generator_source_file`. They follow the same order and paging rules.
+
+### Downloading a whole archive
+
+When the audit has to cover the whole tree (a generator judged end to end, a
+copy case, a miner dispute), download the exact stored bytes instead of
+stitching 400-line windows together. Both tools need `backroom:artifact:read`
+and work for every status and version:
+
+| Tool | Archive | Digest |
+|---|---|---|
+| `download_generator_source_archive(submissionId)` | the generator `.tar.gz` the miner signed, released or not | `sha256` (= `source_sha256`), plus `tree_sha256` and `tree_sha256_verified` |
+| `download_screening_artifact(agentId)` | the stored agent tarball, any status (screening, quarantined, rejected, scored, superseded) | `sha256` (= the agent's recorded digest) |
+
+Each call returns one byte range: `data_base64`, `offset`, `chunk_bytes`,
+`chunk_sha256` and `next_offset`. `maxBytes` defaults to 1 MiB and caps at
+4 MiB. A generator archive is at most 4 MiB, so one call usually returns the
+whole of it. To reassemble, decode each chunk in order from offset 0, follow
+`next_offset` until it is null, write the result to `filename`, and check that
+`sha256sum` equals `sha256`.
+
+Every chunk is cut from the whole stored archive after it matched its
+recorded digest. A mismatch is a 502 and nothing is served, so
+`digest_verified` is always true on a response. A generator archive is
+re-hashed on every call. An agent tarball is verified on its first read and
+then held for up to ten minutes in a bounded in-process cache keyed on that
+digest, so paging does not re-download the object for each chunk. For generators it also
+re-derives the tree digest. `tree_sha256_verified` is null only when today's
+upload inspector no longer accepts the archive; the bytes are still
+digest-verified. Every chunk served writes one `artifact_fetch_audit` row under
+the operator's actor, with endpoint `admin.download_generator_source_archive`
+or `admin.download_screening_artifact` and the byte range in `detail`. Read the
+rows back with `get_artifact_fetch_audit`. No route bypasses that audit, and
+no one needs production database access to obtain source.
+
+`get_screening_artifact` remains as an alternative for agent tarballs. It
+issues a five-minute signed object-store URL (also audited) and suits large
+tarballs, up to 64 MiB, when the client has network egress. Each inline
+chunk is one tool result, so a large tarball takes many calls.
+
+The public `/api/v1/public/dueling/generator-sources/{id}/archive` route is not
+an operator path. It serves only sources that a revealed dueling season
+released.
+
+## Unreleased-copy signal (shadow)
+
+`list_unreleased_copy_signals` pages the Platform sentinel's recorded scores,
+highest first, with index coverage (`indexed`, `unreadable`,
+`oldest_unindexed_at`, `evaluated`, `flagged`) and the sentinel runtime. It
+names no source text and needs `backroom:read`.
+
+`get_unreleased_copy_signal(agentId, live?)` returns one agent's evaluation:
+the shared distinctive items (normalized literal, prompt, cue-list and long
+identifier text, in any language) as `candidate` and `matched` `path:line`
+pairs, and each matched agent's identity, status, upload time and release
+state. Same-owner history, the public corpus, every agent released before the
+upload, and items four or more other owners hold are excluded before scoring.
+`live=true` recomputes read-only. The evidence quotes source text from two
+submissions, so it needs `backroom:artifact:read`.
+
+`get_unreleased_copy_settings` and `apply_unreleased_copy_settings` read and
+write the audited mode (`off` | `shadow` | `enforce`) and threshold
+(confirmation `APPLY UNRELEASED COPY {MODE}`). In enforce mode a flag on an
+agent uploaded after enforcement began opens a copy-kind ATH hold that the
+copy court always escalates to an operator; nothing rejects automatically,
+and earlier flags stay on the review list. `get_copy_court_settings` also
+returns the posture, coverage and top flags under `unreleased_copy`. Design and calibration live in
+`apps/platform/docs/unreleased-copy-signal.md`.
+
+For the generator competition (SN-520 / SN-479), `list_generator_unreleased_copy_signals` (`backroom:read`)
+pages recorded generator unreleased-copy signals with coverage and effective mode/threshold without returning
+source text, and `get_generator_unreleased_copy_signal(submissionId, live?)` (`backroom:artifact:read`)
+returns one submission's recorded or live read-only evaluation with `path:line` evidence on both sides.
+In `enforce` mode (configured via `unreleased_copy_mode` on generator competition settings, default `off`),
+flagged cross-owner copies of earlier unreleased generators are placed on an operator review hold and never
+auto-rejected.
+
+## Ditto Edge shadow lane (SN-481)
+
+Opt-in Mac nodes hold content-addressed public objects and answer Platform's
+challenges, measured into a ledger that pays nothing. Four tools read it; all
+need `backroom:read` and none writes:
+
+- `get_edge_lane_settings` returns the policy (`mode` is `off` or `shadow`),
+  the governing revision and the default, with opt-in history. Opening the lane
+  is a Platform settings write that Backroom does not offer.
+- `get_edge_lane_overview` returns node and object counts, assignments and the
+  recently scored windows.
+- `list_edge_lane_nodes` pages Platform's capped read of up to 1000 nodes,
+  most recent poll first. `may_be_truncated` is true when that read came back
+  full, so more nodes may exist beyond it.
+- `get_edge_lane_ledger(windowIndex?, nodeId?)` returns one row per node and
+  window. Platform first scores any window that has closed since the last poll,
+  the same insert-once scoring a node poll runs; `closed_now` lists them.
+
+Every response pins `weight_eligible` to `false`. A row claiming otherwise is
+a tool error, never data.
+
+## Competition improvement metrics
+
+`get_competition_improvement_metrics(benchVersion?, since?)` reads the hourly
+Platform job's measurement tables (bench v13 onward): one row per UTC day with
+the frontier, epoch-pinned champion and owner-deduplicated top 5; every new
+high with its delta, gap and driver (`released_fork`, `same_owner_iteration`
+or `original`); each exact-SHA source release with its detected forks (lag,
+containment, novel fraction, thin flag, delta and shared-seed delta); the same
+facts grouped by release-policy window; and a live noise floor for each
+bench's top 10. Closed days are frozen as recorded. It changes nothing and
+needs `backroom:read`. Definitions and thresholds come back in the payload;
+the design lives in `apps/platform/docs/competition-improvement-metrics.md`.
+
+## Stranded previous-era submissions
+
+`list_stranded_previous_era_submissions(limit?, offset?, ownerBestOnly?)`
+lists every `scored` or `live` submission that has accepted scores on the
+previous benchmark (the admission rollout's `from_version`), no active-version
+score, and no admission path into the active era: it is not a frozen cohort
+member, not adopted carryover, not first queued after the rollout opened, and
+has no audited contract refresh. This is the designed era boundary. The
+active era pins no dataset and issues no ticket for these rows, so they are
+missing from the active leaderboard. For one agent,
+`get_benchmark_contract_refresh` reports `benchmark dataset is missing` and
+`agent_scoring_readiness` reports `historical submission is not admitted`.
+
+Each row carries the previous-era score count and median, `previous_finalized`,
+`has_active_dataset`, `queue_withdrawn`, `cohort_sibling_agent_id`, and
+`owner_best_stranded`, the owner's highest-median stranded row. The `reason`
+field is `owner_in_cohort` when a frozen sibling already represents the owner
+on the active board, and `owner_outside_cohort` otherwise. `ownerBestOnly`
+keeps one row per owner. The payload also names the admission rollout and
+whether `prev_gen_carryover` is enabled. The tool changes nothing and needs
+`backroom:read`.
+
+Miners see every listed row as public status `era_changed` with
+`era_change.next_step: "resubmit"` and `scored_bench_version` naming the
+previous era, whose scores stay visible (SN-485). The same status covers
+earlier-era work still waiting for scores that the active bench never
+admitted. `list_stuck_submissions(generation=all)` and
+`agent_scoring_readiness` return the same `era_change` object, and their
+blocking reason quotes the miner's label (`Era changed · resubmit for vN`)
+rather than "not enough expired tickets" or "operator-authorized validator
+retry is queued". A stuck row whose retry era is older than the active bench
+also reads `serves_active_bench: false` and a blocking reason that starts with
+`bench vN is no longer served`. The status is computed when it is read, so
+admitting the row clears it.
+
+### Admitting one stranded submission
+
+`admit_stranded_submission(agentId, expectedActiveVersion, expectedSha256,
+expectedPreviousScoreCount, reason, confirmation)` is the guarded operator
+backfill for one row of that list, after activation. It renders and pins the
+agent's active-version dataset, appends the agent to the activated rollout
+after the frozen cohort, and writes a `stranded_admitted` rollout audit event
+with the actor, reason, artifact SHA and previous-era evidence, all in one
+transaction under the rollout row lock. The cohort size and activation gates
+do not move. The agent stays `scored` or `live`, and its previous-era scores
+and status history are not changed. Membership is an existing admission
+disjunct, and the post-activation top-up lane (`issue_rollout_topup_ticket`)
+leases activated-rollout members below the active-version quorum straight out
+of `scored`. That lane keeps its rails: distinct validators, retry budget,
+queue withdrawal and retirement.
+
+Each guard is checked before the dataset is rendered and again before
+commit:
+
+- `expectedActiveVersion` is the active bench, and no rollout is open;
+- `expectedSha256` is the agent's exact artifact SHA;
+- the agent is in the stranded list. That means `scored` or `live`, with
+  previous-era scores, no active-version score and no admission path. Banned
+  and rejected agents are never in it;
+- `expectedPreviousScoreCount` equals its previous-era score count;
+- it is not withdrawn from the active queue;
+- its screened image and screening policy satisfy the active contract.
+
+The confirmation is `ADMIT STRANDED {agentId} TO BENCHMARK
+V{expectedActiveVersion}`, with the lowercase UUID. Each call admits one
+agent. A second call for the same agent returns 409 because the agent is no
+longer stranded. The tool needs `backroom:write`.
+
+`get_stranded_admissions(agentId?)` reads each audited admission and its live
+effect:
+
+- `admitted` is the live admission predicate. It turns false if the agent is
+  later withdrawn;
+- `is_member`, actor, reason, the previous-era score count and median, and the
+  pinned dataset SHA;
+- active-version score count and median;
+- `first_lease_at`, the earliest active-version lease, and `live_lease_count`;
+- `ticket_state`: `awaiting_first_lease`, `leased`, `awaiting_next_lease` or
+  `quorum_complete`;
+- every active-version ticket.
+
+It changes nothing and needs `backroom:read`. `agent_scoring_readiness` also
+reports an admitted agent as a cohort-lane member.
+
+## Diffing two submissions
+
+`get_copy_review_source_diff` pairs a held agent only with the reference its
+copy review names, and `get_screening_baseline_diff` only with the starter kit.
+To check whether a resubmission really removed a rejected mechanism, diff it
+against the rejected ancestor directly with
+`get_lineage_source_diff(agentId, referenceAgentId, path?)`. It works for any
+two stored agents, reference -> agent, with no hold on either:
+
+- Without `path` it returns the per-file manifest in the copy-review shape:
+  `added` / `removed` / `modified` / `identical` / `renamed` (with `from_path` /
+  `to_path`), line counts, `normalized_identical`, and `omitted_paths` the
+  bounded read skipped (not compared, so never read as a removal).
+- With `path` (taken from that manifest) it returns that one file's bounded
+  unified diff instead.
+
+One tool covers both modes to keep the catalog inside its byte budget. It needs
+`backroom:artifact:read`, and the two ids must differ. Platform writes one
+artifact-fetch audit row per agent read (`admin.get_lineage_source_diff` or
+`admin.get_lineage_source_diff_file`, each tagged candidate or reference), so
+"who read this source" answers for the ancestor too.
+
+## Lineage-scoped review packets
+
+A same-hotkey resubmission (same agent name, a higher version) is screened
+against its prior version. At claim Platform names that prior version as the
+attempt's lineage parent; the worker then fetches one bound packet carrying the
+parent and earlier versions, every operator ruling on them, the parent's
+automated findings, and the bounded source diff from the parent. The model
+review always runs: `scope: diff` focuses it on the changed files and the open
+leads in the history, and `scope: full` names why the prior review could not
+carry (`build-surface-changed`, `diff-too-large`, `too-many-files-changed`,
+`opaque-file-changed`, `source-not-compared`, `parent-policy-differs`,
+`no-review-history`). History is context, never a verdict.
+
+`get_screening_submission` attempts carry `lineage_parent_agent_id`,
+`lineage_scope`, `lineage_packet_sha256`, `lineage_reference_kind`
+(`same_owner_version`, `same_owner` or `released_base`) and
+`lineage_full_review_reasons` (why a bound packet went full; empty for diff).
+A parent with a null scope means the worker never fetched the packet and
+reviewed in full. The queue policy's `lineage_reference_mode` decides whether
+same-coldkey uploads and declared released bases may be references
+(`set_queue_policy_settings` help has the rules; default off).
+`get_screening_review_lineage(attemptId)` rebuilds the exact packet (artifact
+scope, audited as `admin.get_screening_review_lineage` for both agents) and
+answers 409 when the history has moved since the packet was bound.
+
+The source readers publish their agent ids as plain `format: uuid` rather than
+zod's long uuid regex, also for the byte budget. Each service function still
+parses its input with the strict uuid schema before calling Platform.
+
+
+## Build bounties
+
+The build-bounty tools (#2942) operate the v1 workflow: signed revisions, paid
+slots, exact-commit review, appeals, and settlement records. v1 runs in
+rehearsal funding only: fees and transfers are simulated, and no funds move.
+
+**Reads** (`backroom:read`, change nothing):
+
+- `get_bounty_board`: each bounty's current terms, effective slot counts, claims
+  pause, overdue reviews and recorded awards. Filter by `repo` and `issue`.
+- `get_bounty`: one bounty with everything public views hide: the reviewer in
+  force, each revision's operator and reason, every claim, appeal statements,
+  every `evaluation` record with its operator, and a chronological `audit` of
+  every operator record with its actor and reason. Its `report` is a
+  source-safe account of the bounty's fees, awards, transfers, reviews,
+  appeals, each accepted claim's delivery, integration and receipts, and the
+  current evaluation, with settlement checks that should all pass; the
+  [operator runbook](../../../docs/bounty-operations.md#read-the-report)
+  explains each field. Read it before a write and to verify one after.
+- `get_bounty_claim`: one claim's hold, receipts, submissions and decisions,
+  appeals, obligations (with derived settlement state and transfers) and facts.
+- `get_bounty_queue`: `queue=reviews` lists submissions awaiting a decision,
+  most overdue first; `queue=settlement` lists obligations still needing an
+  operator, with who approved the current round; `queue=appeals` lists
+  undecided appeals, the longest waiting first, each with its bounty, claim,
+  the event it appeals and the appellant's private statement.
+- `get_bounty_payout_policy`: the approval thresholds in force, or `null`. Pass
+  `revision` to read that exact revision; a write's read-back uses it to find
+  its own revision however many followed it.
+- `preview_bounty_revision`: the exact digest, the confirmation phrase and every
+  refusal for proposed terms. It is a POST but writes nothing.
+
+**Writes** (`backroom:write`, each with its exact confirmation phrase):
+
+| Tool | What it records |
+|---|---|
+| `publish_bounty_revision` | revision `expectedRevision + 1`; revision 1 opens three slots |
+| `set_bounty_claims_paused` | pause or resume new holds; paid holds still complete |
+| `review_bounty_submission` | the reviewer in force decides one exact submission |
+| `reassign_bounty_reviewer` | a new reviewer; overdue reviews get one more window |
+| `control_bounty_slot` | cancel (refunds a paid fee) or reopen (retains a final one; a rejected or expired slot after its 3-day appeal window) |
+| `decide_bounty_appeal` | uphold (fresh delivery window) or deny; never by its reviewer |
+| `award_bounty_claim` | an award on accepted work, within the pool its claim signed |
+| `set_bounty_payout_policy` | a new revision of the approval thresholds |
+| `approve_bounty_obligation` | one approval binding payee, amount and policy revision |
+| `dispatch_bounty_obligation` | one dispatch of an approved round |
+| `reconcile_bounty_transfer` | the settled outcome of a dispatched or uncertain transfer |
+| `record_bounty_fact` | a public merge, deployment or adoption fact |
+| `record_bounty_evaluation` | an estimate or actual of one evaluation metric, superseding the entry `expectedEntryId` names |
+| `decide_bounty_evaluation` | expand, revise or stop the pilot, with integration status and reasons, superseding `expectedDecisionId` |
+
+Every write follows the outcome rule below (`src/server/platform-write.ts`).
+Each read-back recognises the exact record its write creates (your revision,
+review, award, approval, transfer round, fact, the evaluation record after the
+one you named, or your audit entry), so an unknown outcome is safe to retry
+with the same input. Never resend a dispatch
+whose transfer is recorded: reconcile it. Money moves only through approved,
+dispatched transfers; awards, refunds and facts record facts and move nothing.
+An award's approval and dispatch are refused with `payout held` while the claim
+hotkey's finalized owner is not the payee of record; the refusal names both
+coldkeys. Fee refunds return to the coldkey that paid and are never held. An
+amount above the payout policy's limit reads `over_policy_limit` until a policy
+revision raises it. Dispatch and reconcile require an explicit
+`rehearsalOutcome` in rehearsal, and every reconciliation is recorded in the
+audit (`transfer_reconciled`) with its operator.
+
+The catalog publishes compact input schemas (ids as `format: uuid`, terms as an
+object) for its byte budget; each service function parses its input strictly.
+
+## Contributor identity and CLA
+
+`get_miner_github_link` reads an active OAuth-verified numeric GitHub id and its
+signed hotkey link. `get_github_contributor_status` resolves a numeric PR author
+id to its linked hotkey and current CLA status; logins alone are not identity.
+If only the CLA read fails, it still returns the identity with `cla: null` and
+a `cla_error` naming the failure, which never means unsigned.
+`get_miner_cla_status` reads the effective version and exact consent receipt.
+These are identity/consent evidence, never payment routing or bounty awards.
+
+`get_cla_policy` reads the audited off/shadow/enforce mode, paged history,
+effective version and signed/unsigned adoption. Its active-hotkey basis is
+non-rejected, non-banned, non-retired submissions, not chain registrations. All reads use
+`backroom:read`. `set_cla_policy` and `publish_cla_version` require
+`backroom:write`, the account's live write level, exact confirmation and the
+signed-in operator's audit identity. Publication preserves exact UTF-8 text and
+SHA-256 and never activates enforcement. Maintain approved versioned text in
+`docs/legal`; never publish a test fixture or draft legal wording.
+### Write outcomes
+
+`set_cla_policy`, `publish_cla_version` and `revoke_miner_github_link` share
+one outcome rule (`src/server/platform-write.ts`), so none of them reports a
+possible commit as a failure or a definite refusal as a possible commit:
+
+- **Applied:** Platform answered 2xx, or the write was found by reading its
+  target back. The tool returns the committed result.
+- **Nothing applied:** the request never reached Platform (configuration,
+  invalid URL or header, or no connection), Platform refused it (auth or
+  4xx), Platform refused it before
+  writing (the 503 "CLA policy is busy with in-flight uploads"), or the read-
+  back shows a different write already holds the target (another operator's
+  revision `expectedRevision + 1`, a different text for the version, or a link
+  revoked by someone else). The error says so.
+- **Unknown:** a timeout, 5xx, lost connection or redirect after sending
+  (writes never follow one), and the write is not visible yet (Platform may still commit it) or could not be read
+  back. `set_cla_policy` returns `applied: null`, the observed `policy` and a
+  `refresh_error`; the other two fail with "may have committed".
+
+In every unknown case, retry with the same input. Each write is recognisable
+on read-back (the revision that follows `expectedRevision` with your actor,
+mode and reason; the version with your digest and effective date; your
+revocation audit), so a retry that meets its own earlier commit returns it
+instead of failing, including when Platform answers that retry with 409.
+
+When enforcement is on, new versions require at least 24 hours notice.
+`get_cla_policy` returns `minimum_enforced_notice_seconds` and
+`earliest_enforced_effective_at`; the publication transaction rechecks that
+deadline under the policy lock. Turning enforcement on requires the same notice:
+the current version must have been published at least 24 hours earlier, and
+each scheduled version at least 24 hours before its effective date.
+`earliest_enforcement_at` reports the earliest allowed switch (null while
+enforcing or before an effective version exists), and `set_cla_policy` rechecks
+it under the policy lock.
+
+For a hostile or compromised identity link, read
+`get_github_link_revocation_preflight` with the exact `linkId`. It returns the
+original proof, current blocker, confirmation and any operator recovery audit.
+`revoke_miner_github_link` requires `backroom:write`, an operator reason and
+`REVOKE GITHUB LINK {linkId}`. It records the signed-in operator in append-only
+history, preserves the miner's original signature, and frees the account for a
+fresh OAuth-verified link. Stale targets cannot revoke a replacement link.
+Revocation does not change payments or previously accepted submissions.
+
+Manual source approval of a parked `screening_failed` submission uses the existing
+`preview_screening_quarantine_batch` / `execute_screening_quarantine_batch` flow:
+select its latest resolved `rescreen` quarantine, `resolution: release`, and supply
+`expectedAttemptId` and `expectedScoreCount` from its current quarantine context
+(`agent.score_count`). Agent UUID and artifact SHA guards remain mandatory. Preview
+and the locked write share the same checks: the quarantine belongs to the latest
+failed/expired attempt for the artifact, its start time is unambiguous, counts
+match, and no pending retry grant, screening, source
+review or image/runtime build is active. The actor-bound preview signs both new
+guards. Approval appends a manual release ruling and preserves failed attempts,
+prior resolutions, scores and dataset pins. It enters ordinary build, health and
+validation gates without rerunning deep source review or granting a paid retry.
+The review console exposes this release action on the resolved quarantine when its
+submission is still `screening_failed`; older Platform contexts without score
+counts fail closed. Inconclusive reviews alone do not establish a policy violation.
+
+## Decision lane (dark)
+
+`get_decision_lane` reads the decision-model lane: TypeSafe Jev through
+OpenRouter System One, served by the relay at
+`POST /api/v1/inference/decisions`. It is backed by
+`GET /api/v1/admin/inference-concurrency-settings/decision-lane`. The read
+returns:
+
+- whether the lane is enabled;
+- the one pinned model version;
+- the stamped price, the per-run walls and the live rails;
+- 1h/24h/7d ledger usage: calls, receipted input tokens, ledger cost in
+  micro-USD, served-model mismatches, provider failures and provider
+  rejections;
+- the top terminal error codes.
+
+The lane ships disabled and carries no score. To enable it, send
+`set_inference_concurrency_settings` with `settings.decision_lane` set to
+`{enabled: true, model: "typesafe/jev-1.14", ...}`, always an exact version.
+Omitting `decision_lane` keeps the current value. The lane authenticates with
+the relay's existing OpenRouter key, and it needs no other credential.
+
+## Inference cost attribution
+
+`get_inference_runtime_metrics` accepts optional `costWindowHours` (1–744).
+Ordinary calls retain their existing response and do not scan the cost ledger.
+An explicit window adds `grant_costs`, backed by the admin-only
+`GET /api/v1/admin/inference-grant-costs?hours=24` endpoint.
+
+This groups **full recorded lifetime counters of grants created in the window**.
+It is not request-time spend, settled provider billing, account-wide usage or a
+complete screening/review cost report. Active grants continue accumulating cost.
+`aggregation_basis` and `provider_bill_reconciled=false` make that distinction
+machine-readable. Costs are integer micro-USD; chat and embeddings are separate.
+
+Historical ticket rows are reused. A current ticket purpose is admissible only
+for the exact agent/version/validator/deadline and a purpose-aware revision.
+Immutable round attempts, canary leases and accepted score receipts can also
+identify their exact leases. Everything else remains `historical_unclassified`;
+the result includes unknown grants and dollars explicitly. Accepted score
+receipts do not distinguish initial quorum from every repair/rollout path.
+Historical timestamp encodings not matching the canonical signed representation
+remain unknown. No prompt, answer, API key or actor credential is returned.
+
+`get_benchmark_canary` also returns the v18 `run_budget` aggregate when the
+signed diagnostic report contains a valid budget block. It distinguishes an
+exhausted budget from a lost meter and reports admitted and unrun case counts
+by phase. It never returns the raw case report or prompt content.
+
+Reconcile this operational view to provider key/model exports with matching
+service periods before claiming realized savings. Do not reduce seeds, panel
+coverage or independent executions solely because a grant's purpose is unknown.
+Immutable purpose capture at issuance is still needed for complete future
+attribution after ticket reuse; this read does not reconstruct missing history.

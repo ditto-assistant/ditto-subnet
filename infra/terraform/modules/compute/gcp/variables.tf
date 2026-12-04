@@ -10,6 +10,13 @@ variable "name" {
 variable "size" {
   description = "Logical size (see ./locals.tf for native machine-type mapping)."
   type        = string
+
+  # AWS-only sizes (../interface.md) are not mapped here. Fail the plan: the
+  # size_supported check in ./locals.tf would only warn.
+  validation {
+    condition     = !contains(["gpu-l4"], var.size)
+    error_message = "Logical size '${var.size}' is AWS-only (modules/compute/interface.md, AWS-only sizes). Place this host with modules/compute/aws."
+  }
 }
 
 variable "image" {
@@ -152,4 +159,14 @@ variable "enable_integrity_monitoring" {
   description = "Enable Shielded VM boot integrity monitoring."
   type        = bool
   default     = true
+}
+
+variable "desired_status" {
+  description = "RUNNING, or TERMINATED to stop the VM while keeping its disks, identity and address of record. Stopped VMs bill only for disk."
+  type        = string
+  default     = "RUNNING"
+  validation {
+    condition     = contains(["RUNNING", "TERMINATED"], var.desired_status)
+    error_message = "desired_status must be RUNNING or TERMINATED."
+  }
 }

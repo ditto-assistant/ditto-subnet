@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -157,6 +158,13 @@ type Handle struct {
 	// deliberately or accidentally. Unexported: it is redaction state, not part
 	// of the handle's contract.
 	injectedSecrets []string
+	// memoryLimitBytes is the --memory cap this container runs under, the
+	// denominator of the harness_oom rule. Zero when it could not be parsed.
+	memoryLimitBytes uint64
+	// watch samples cgroup and host memory while the container lives, so a
+	// harness the kernel kills -- taking its cgroup with it -- still leaves
+	// the evidence that decides whose fault the kill was.
+	watch *memoryWatch
 }
 
 // RuntimeDiagnostics is bounded, source-free evidence captured before teardown.
@@ -171,20 +179,147 @@ type RuntimeDiagnostics struct {
 	MemoryEvents       map[string]uint64 `json:"memory_events,omitempty"`
 	TmpfsUsedBytes     *uint64           `json:"tmpfs_used_bytes,omitempty"`
 	TmpfsCapacityBytes *uint64           `json:"tmpfs_capacity_bytes,omitempty"`
+	// MemoryLimitBytes is the harness's own --memory cap.
+	MemoryLimitBytes *uint64 `json:"memory_limit_bytes,omitempty"`
+	// HostMemAvailableMinBytes is the lowest host MemAvailable sampled in the
+	// window that ended when the container stopped (or now, if it is alive).
+	HostMemAvailableMinBytes *uint64 `json:"host_mem_available_min_bytes,omitempty"`
+	// MemoryCurrentBytes is the cgroup's memory.current at this sample: the
+	// usage the SN-500 percentiles are built from. Not part of the failure wire.
+	MemoryCurrentBytes *uint64 `json:"-"`
 }
 
-// InfrastructureCode returns a stable retry classification only for evidence
-// that the validator-owned resource envelope was exhausted. An ordinary
-// non-zero process exit remains a miner/runtime failure.
-func (d RuntimeDiagnostics) InfrastructureCode() string {
+// Stable resource failure codes. docs/RUNTIME-ENVELOPE.md publishes each rule.
+const (
+	// CodeHarnessOOM is the miner's: the harness's own cgroup hit its memory
+	// cap (proven by memory.events "oom"), or its peak reached the cap while
+	// the host still had headroom. A failed agent run, never an infra retry.
+	CodeHarnessOOM = "harness_oom"
+	// CodeHostMemoryPressure is the validator's: a kill the evidence cannot
+	// pin on the harness's own cap. Genuine infrastructure; retried.
+	CodeHostMemoryPressure = "host_memory_pressure"
+	// CodeHarnessKilled137 is a SIGKILL with no OOM flag. Nothing proves who
+	// sent it, so it is infrastructure; Platform treats a repeat on a second
+	// validator as the harness's.
+	CodeHarnessKilled137 = "harness_killed_137"
+	// CodeTmpfsExhausted is unchanged: /tmp filled to its declared size.
+	CodeTmpfsExhausted = "sandbox_tmpfs_exhausted"
+)
+
+// ResourceFailure is one deterministic verdict from sandbox evidence.
+type ResourceFailure struct {
+	Code       string
+	MinerFault bool
+}
+
+// ResourceFailure classifies a failed run from physical evidence alone.
+//
+// An OOM kill is the miner's -- a failed agent run, not an infra retry -- on
+// either of two kinds of proof:
+//
+//   - Proven: memory.events counted an "oom" in the harness's own cgroup. The
+//     kernel records that only when this cgroup reached its own memory.max;
+//     a host-wide OOM kill increments "oom_kill" without it. The harness's
+//     own cap killed it, so how much memory the host had left is irrelevant.
+//   - Inferred: memory.peak reached the cap within the published tolerance
+//     and host MemAvailable stayed above the published floor up to the kill.
+//     A host-wide kill of a harness near its cap looks the same, so the host
+//     must have had headroom.
+//
+// Every other OOM kill is host_memory_pressure, genuine validator
+// infrastructure. Missing evidence never charges the miner.
+func (d RuntimeDiagnostics) ResourceFailure() (ResourceFailure, bool) {
 	if d.OOMKilled || d.MemoryEvents["oom_kill"] > 0 {
-		return "sandbox_oom"
+		if d.ownCgroupLimitReached() || (d.peakAtCap() && d.hostHadHeadroom()) {
+			return ResourceFailure{Code: CodeHarnessOOM, MinerFault: true}, true
+		}
+		return ResourceFailure{Code: CodeHostMemoryPressure}, true
 	}
 	if d.TmpfsUsedBytes != nil && d.TmpfsCapacityBytes != nil &&
 		*d.TmpfsCapacityBytes > 0 && *d.TmpfsUsedBytes >= *d.TmpfsCapacityBytes {
-		return "sandbox_tmpfs_exhausted"
+		return ResourceFailure{Code: CodeTmpfsExhausted}, true
 	}
-	return ""
+	if d.StateKnown && !d.Running && d.ExitCode == 128+9 {
+		return ResourceFailure{Code: CodeHarnessKilled137}, true
+	}
+	return ResourceFailure{}, false
+}
+
+// ownCgroupLimitReached is direct proof the harness hit its own cap:
+// memory.events "oom" counts only this cgroup reaching its own memory.max.
+func (d RuntimeDiagnostics) ownCgroupLimitReached() bool {
+	return d.MemoryEvents["oom"] > 0
+}
+
+// peakAtCap is the inferred form: the sampled peak came within the published
+// tolerance of the harness's limit.
+func (d RuntimeDiagnostics) peakAtCap() bool {
+	if d.MemoryLimitBytes == nil || *d.MemoryLimitBytes == 0 {
+		return false
+	}
+	tolerance := uint64(PublishedEnvelope.OOM.PeakToleranceMiB) * mib
+	return d.MemoryPeakBytes != nil && *d.MemoryPeakBytes+tolerance >= *d.MemoryLimitBytes
+}
+
+func (d RuntimeDiagnostics) hostHadHeadroom() bool {
+	floor := uint64(PublishedEnvelope.OOM.HostAvailableFloorMiB) * mib
+	return d.HostMemAvailableMinBytes != nil && *d.HostMemAvailableMinBytes > floor
+}
+
+// MemoryProfile is this run's memory summary (SN-500), or nil when the
+// sampler never ran. Read it before Stop: stopping freezes the sampler.
+func (h *Handle) MemoryProfile() *MemoryProfile {
+	if h == nil {
+		return nil
+	}
+	return h.watch.profile(h.memoryLimitBytes)
+}
+
+type memoryLimitKey struct{}
+
+// WithMemoryLimitMiB returns ctx carrying a per-run sandbox memory cap. A
+// Platform-issued ticket cap is the same on every validator, so it replaces
+// the host's DITTOBENCH_SANDBOX_MEMORY_LIMIT default for that run only.
+func WithMemoryLimitMiB(ctx context.Context, mib int) context.Context {
+	if mib <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, memoryLimitKey{}, strconv.Itoa(mib)+"m")
+}
+
+func memoryLimitFromContext(ctx context.Context) (string, bool) {
+	limit, ok := ctx.Value(memoryLimitKey{}).(string)
+	return limit, ok && limit != ""
+}
+
+// illegalInstructionPattern matches a harness process killed by SIGILL: the
+// supervisord exit line, the shell's report, or a bare Go/Rust runtime trace.
+var illegalInstructionPattern = regexp.MustCompile(
+	`terminated by SIGILL|Illegal instruction|signal: illegal instruction|SIGILL: illegal instruction`,
+)
+
+// SIGILL evidence sources, recorded on the failure so an operator can tell the
+// runtime's own report from a match in miner-controlled output.
+const (
+	IllegalInstructionEvidenceExitCode = "exit_code"
+	IllegalInstructionEvidenceLogTail  = "log_tail"
+)
+
+// StartupIllegalInstruction reports a harness that died on an instruction the
+// validator host's CPU does not implement before it ever became healthy, and
+// which evidence showed it. Exit code 132 is the container runtime's own report
+// for PID 1. A supervisord-managed harness never exits, so its SIGILL appears
+// only in the log tail, which is miner output and therefore unauthenticated. A
+// forged line can only move a failed attempt into validator-owned parking that
+// needs an operator grant to retry; it never produces a score.
+func StartupIllegalInstruction(exitCode int, logTail string) (bool, string) {
+	if exitCode == 128+4 {
+		return true, IllegalInstructionEvidenceExitCode
+	}
+	if illegalInstructionPattern.MatchString(logTail) {
+		return true, IllegalInstructionEvidenceLogTail
+	}
+	return false, ""
 }
 
 // LocalDocker runs submissions on the host Docker daemon via the `docker` CLI.
@@ -257,8 +392,13 @@ type LocalDocker struct {
 	// validator-local certificate mounted from this path. The corresponding TLS
 	// listener remains source-bound by the inference broker.
 	OpenRouterShimCABundleHostPath string
+	// MemoryWatchInterval paces the per-run cgroup/host memory sampler. Zero
+	// disables it (a directly constructed LocalDocker in tests).
+	MemoryWatchInterval time.Duration
 	// dockerCommand is injectable only for deterministic command/parse tests.
 	dockerCommand func(context.Context, ...string) ([]byte, error)
+	// hostMemAvailable is injectable only for tests; nil reads /proc/meminfo.
+	hostMemAvailable func() (uint64, bool)
 }
 
 // NewLocalDocker returns a LocalDocker with sensible defaults.
@@ -271,18 +411,22 @@ func NewLocalDocker() *LocalDocker {
 		// embedding working set) should raise these via
 		// DITTOBENCH_SANDBOX_MEMORY_LIMIT / DITTOBENCH_SANDBOX_TMPFS_LIMIT
 		// (docker --memory / tmpfs size syntax, e.g. "6g" / "2g").
-		MemoryLimit:     envStrDefault("DITTOBENCH_SANDBOX_MEMORY_LIMIT", "3g"),
-		TmpfsLimit:      envStrDefault("DITTOBENCH_SANDBOX_TMPFS_LIMIT", "512m"),
-		CPULimit:        "2",
-		BuildTimeout:    25 * time.Minute,
-		StartTimeout:    time.Duration(envIntDefault("DITTOBENCH_SANDBOX_START_TIMEOUT_SECONDS", 120)) * time.Second,
-		GitHubTokenFile: os.Getenv("GITHUB_TOKEN_FILE"),
-		AllowPrivate:    envBool("DITTOBENCH_ALLOW_PRIVATE_HARNESS"),
-		PidsLimit:       envIntDefault("DITTOBENCH_SANDBOX_PIDS_LIMIT", 512),
-		Harden:          envBoolDefault("DITTOBENCH_SANDBOX_HARDEN", true),
-		SeccompProfile:  strings.TrimSpace(os.Getenv("DITTOBENCH_SANDBOX_SECCOMP_PROFILE")),
-		AppArmorProfile: strings.TrimSpace(os.Getenv("DITTOBENCH_SANDBOX_APPARMOR_PROFILE")),
-		RequireRootless: envBool("DITTOBENCH_REQUIRE_ROOTLESS_DOCKER"),
+		MemoryLimit: envStrDefault("DITTOBENCH_SANDBOX_MEMORY_LIMIT", "3g"),
+		TmpfsLimit: envStrDefault(
+			"DITTOBENCH_SANDBOX_TMPFS_LIMIT",
+			strconv.Itoa(PublishedEnvelope.Harness.TmpfsMiB)+"m",
+		),
+		CPULimit:            strconv.Itoa(PublishedEnvelope.Harness.CPUs),
+		MemoryWatchInterval: defaultMemoryWatchInterval,
+		BuildTimeout:        25 * time.Minute,
+		StartTimeout:        time.Duration(envIntDefault("DITTOBENCH_SANDBOX_START_TIMEOUT_SECONDS", PublishedEnvelope.Timing.ContainerStartSeconds)) * time.Second,
+		GitHubTokenFile:     os.Getenv("GITHUB_TOKEN_FILE"),
+		AllowPrivate:        envBool("DITTOBENCH_ALLOW_PRIVATE_HARNESS"),
+		PidsLimit:           envIntDefault("DITTOBENCH_SANDBOX_PIDS_LIMIT", PublishedEnvelope.Harness.PidsLimit),
+		Harden:              envBoolDefault("DITTOBENCH_SANDBOX_HARDEN", true),
+		SeccompProfile:      strings.TrimSpace(os.Getenv("DITTOBENCH_SANDBOX_SECCOMP_PROFILE")),
+		AppArmorProfile:     strings.TrimSpace(os.Getenv("DITTOBENCH_SANDBOX_APPARMOR_PROFILE")),
+		RequireRootless:     envBool("DITTOBENCH_REQUIRE_ROOTLESS_DOCKER"),
 		RequireIsolatedDaemon: envBool(
 			"DITTOBENCH_REQUIRE_ISOLATED_DOCKER_DAEMON",
 		),
@@ -400,8 +544,18 @@ func (d *LocalDocker) V8IsolationReady(ctx context.Context) error {
 // A private source repository may use host-side askpass authentication, but no
 // credential enters the build context, image, Dockerfile, or command line.
 func (d *LocalDocker) Build(ctx context.Context, src Source) (string, string, *protocol.CodeFingerprint, error) {
+	if src.GitURL == "" && src.TarballURL == "" && src.ScreenedImageURL == "" {
+		return "", "", nil, fmt.Errorf("sandbox: one of git_url, tarball_url, or screened_image_url is required")
+	}
 	if src.GitURL == "" && src.TarballURL == "" {
-		return "", "", nil, fmt.Errorf("sandbox: one of git_url or tarball_url is required")
+		// Source-free validator path: only the screened image is fetched.
+		// Platform computes the structural fingerprint from the trusted upload.
+		image, loadLog, err := d.LoadScreenedImage(ctx, Source{
+			ScreenedImageURL: src.ScreenedImageURL, ScreenedImageSHA256: src.ScreenedImageSHA256,
+			ScreenedImageID: src.ScreenedImageID, ScreenedImageRef: src.ScreenedImageRef,
+			ScreenedImageSize: src.ScreenedImageSize,
+		})
+		return image, loadLog, nil, err
 	}
 	if src.GitURL != "" && !ValidGitCommitSHA(src.GitRef) {
 		return "", "", nil, errors.New("git_ref must be a full 40-character lowercase commit SHA")
@@ -656,6 +810,10 @@ func (d *LocalDocker) runArgsForNetwork(image string, env map[string]string, net
 		"--ipc", "none",
 		"--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=" + d.tmpfsLimit(),
 		"--memory", d.MemoryLimit,
+		// Published envelope: no swap. Without this a host with swap lets one
+		// validator absorb what another OOM-kills, so the same harness would
+		// score on one host and be charged on the next.
+		"--memory-swap", d.MemoryLimit,
 		"--cpus", d.CPULimit,
 		"--pids-limit", strconv.Itoa(d.pidsLimit()),
 		"--ulimit", "nofile=1024:1024",
@@ -887,23 +1045,34 @@ func (d *LocalDocker) Diagnostics(ctx context.Context, h *Handle) RuntimeDiagnos
 			diagnostics.ExitCode = state.ExitCode
 		}
 	}
-	if !diagnostics.Running {
-		return diagnostics
+	if h.memoryLimitBytes > 0 {
+		limit := h.memoryLimitBytes
+		diagnostics.MemoryLimitBytes = &limit
 	}
-
-	const script = `
+	if diagnostics.Running {
+		const script = `
 printf '%s\n' __memory_events__
 cat /sys/fs/cgroup/memory.events 2>/dev/null || true
 printf '%s\n' __memory_peak__
 cat /sys/fs/cgroup/memory.peak 2>/dev/null || true
+printf '%s\n' __memory_current__
+cat /sys/fs/cgroup/memory.current 2>/dev/null || true
 printf '%s\n' __tmpfs__
 df -Pk /tmp 2>/dev/null | tail -n 1 || true
 `
-	out, err := d.dockerOutput(ctx, "exec", h.ContainerID, "/bin/sh", "-c", script)
-	if err != nil {
-		return diagnostics
+		if out, err := d.dockerOutput(ctx, "exec", h.ContainerID, "/bin/sh", "-c", script); err == nil {
+			parseRuntimeMetrics(&diagnostics, string(out))
+		}
+		// The container is alive, so the host reading is current evidence.
+		if h.watch != nil {
+			h.watch.sampleHost(d.readHostMemAvailable)
+		} else if available, ok := d.readHostMemAvailable(); ok {
+			diagnostics.HostMemAvailableMinBytes = &available
+		}
 	}
-	parseRuntimeMetrics(&diagnostics, string(out))
+	// A container the kernel killed took its cgroup with it; the sampler's
+	// last pre-kill snapshot is the evidence that remains.
+	h.watch.mergeInto(&diagnostics)
 	return diagnostics
 }
 
@@ -1008,7 +1177,7 @@ func parseRuntimeMetrics(diagnostics *RuntimeDiagnostics, output string) {
 	for _, raw := range strings.Split(output, "\n") {
 		line := strings.TrimSpace(raw)
 		switch line {
-		case "__memory_events__", "__memory_peak__", "__tmpfs__":
+		case "__memory_events__", "__memory_peak__", "__memory_current__", "__tmpfs__":
 			section = line
 			continue
 		}
@@ -1029,10 +1198,16 @@ func parseRuntimeMetrics(diagnostics *RuntimeDiagnostics, output string) {
 				diagnostics.MemoryEvents = make(map[string]uint64)
 			}
 			diagnostics.MemoryEvents[fields[0]] = value
-		case "__memory_peak__":
+		case "__memory_peak__", "__memory_current__":
+			// memory.peak is the high-water mark; memory.current is a floor
+			// for it on kernels older than 5.19 that lack memory.peak.
 			value, err := strconv.ParseUint(line, 10, 64)
-			if err == nil {
+			if err == nil && (diagnostics.MemoryPeakBytes == nil || value > *diagnostics.MemoryPeakBytes) {
 				diagnostics.MemoryPeakBytes = &value
+			}
+			if err == nil && section == "__memory_current__" {
+				current := value
+				diagnostics.MemoryCurrentBytes = &current
 			}
 		case "__tmpfs__":
 			fields := strings.Fields(line)
@@ -1092,7 +1267,13 @@ func (d *LocalDocker) run(ctx context.Context, image string, env map[string]stri
 			_, _ = d.dockerOutput(context.Background(), "network", "rm", network)
 		}
 	}
-	out, err := d.dockerOutput(runCtx, d.runArgsForNetwork(image, env, network, identity)...)
+	args := d.runArgsForNetwork(image, env, network, identity)
+	if limit, ok := memoryLimitFromContext(ctx); ok {
+		scoped := *d
+		scoped.MemoryLimit = limit
+		args = scoped.runArgsForNetwork(image, env, network, identity)
+	}
+	out, err := d.dockerOutput(runCtx, args...)
 	if err != nil {
 		if retainFailure {
 			return &Handle{ContainerID: containerName, ImageRef: image, NetworkName: network}, fmt.Errorf("sandbox start requires cleanup: %w", err)
@@ -1106,6 +1287,11 @@ func (d *LocalDocker) run(ctx context.Context, image string, env map[string]stri
 		return nil, fmt.Errorf("docker run failed: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 	containerID := strings.TrimSpace(string(out))
+	memoryLimit := d.MemoryLimit
+	if limit, ok := memoryLimitFromContext(ctx); ok {
+		memoryLimit = limit
+	}
+	limitBytes, _ := parseDockerMemory(memoryLimit)
 
 	hostPort, err := d.mappedPort(runCtx, containerID)
 	if err != nil {
@@ -1124,12 +1310,14 @@ func (d *LocalDocker) run(ctx context.Context, image string, env map[string]stri
 		return nil, err
 	}
 	return &Handle{
-		ContainerID:     containerID,
-		BaseURL:         "http://127.0.0.1:" + hostPort,
-		ImageRef:        image,
-		NetworkName:     network,
-		SourceIP:        sourceIP,
-		injectedSecrets: credentialEnvValues(env),
+		ContainerID:      containerID,
+		BaseURL:          "http://127.0.0.1:" + hostPort,
+		ImageRef:         image,
+		NetworkName:      network,
+		SourceIP:         sourceIP,
+		injectedSecrets:  credentialEnvValues(env),
+		memoryLimitBytes: limitBytes,
+		watch:            d.startMemoryWatch(containerID, limitBytes),
 	}, nil
 }
 
@@ -1160,14 +1348,28 @@ func (d *LocalDocker) mappedPort(ctx context.Context, containerID string) (strin
 	return strings.TrimSpace(first[idx+1:]), nil
 }
 
+func isDockerContainerMissing(output []byte) bool {
+	lower := strings.ToLower(string(output))
+	return strings.Contains(lower, "no such object") ||
+		strings.Contains(lower, "no such container")
+}
+
+func isDockerNetworkMissing(output []byte) bool {
+	lower := strings.ToLower(string(output))
+	return strings.Contains(lower, "no such network") ||
+		strings.Contains(lower, "not found")
+}
+
 // Stop force-removes the container and its request-scoped image tag. Errors are
-// ignored (best-effort cleanup); removing the container first lets Docker reclaim
+// logged (best-effort cleanup); removing the container first lets Docker reclaim
 // the image layers when no concurrent run still references them.
 func (d *LocalDocker) Stop(ctx context.Context, h *Handle) {
 	if h == nil {
 		return
 	}
-	_ = d.StopRetainingImage(ctx, h)
+	if err := d.StopRetainingImage(ctx, h); err != nil {
+		log.Printf("sandbox stop cleanup failed container=%s network=%s: %v", h.ContainerID, h.NetworkName, err)
+	}
 	d.Release(ctx, h.ImageRef)
 }
 
@@ -1175,19 +1377,18 @@ func (d *LocalDocker) StopRetainingImage(ctx context.Context, h *Handle) error {
 	if h == nil || strings.TrimSpace(h.ContainerID) == "" {
 		return fmt.Errorf("sandbox container identity is unavailable")
 	}
+	h.watch.stop()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	removeOutput, removeErr := exec.CommandContext(ctx, "docker", "rm", "-f", h.ContainerID).CombinedOutput()
-	inspectOutput, inspectErr := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.Id}}", h.ContainerID).CombinedOutput()
+	removeOutput, removeErr := d.dockerOutput(ctx, "rm", "-f", h.ContainerID)
+	inspectOutput, inspectErr := d.dockerOutput(ctx, "inspect", "--format", "{{.Id}}", h.ContainerID)
 	if inspectErr == nil {
 		return fmt.Errorf("sandbox container removal was not confirmed")
 	}
-	missing := strings.Contains(string(inspectOutput), "No such object") ||
-		strings.Contains(string(inspectOutput), "No such container")
-	if !missing {
+	if !isDockerContainerMissing(inspectOutput) {
 		return fmt.Errorf("verify sandbox container removal: %w", inspectErr)
 	}
-	if removeErr != nil && !strings.Contains(string(removeOutput), "No such container") {
+	if removeErr != nil && !isDockerContainerMissing(removeOutput) {
 		return fmt.Errorf("remove sandbox container: %w", removeErr)
 	}
 	if h.NetworkName != "" {
@@ -1199,12 +1400,10 @@ func (d *LocalDocker) StopRetainingImage(ctx context.Context, h *Handle) error {
 		if networkInspectErr == nil {
 			return fmt.Errorf("sandbox network removal was not confirmed")
 		}
-		networkMissing := strings.Contains(string(networkInspectOutput), "No such network") ||
-			strings.Contains(string(networkInspectOutput), "not found")
-		if !networkMissing {
+		if !isDockerNetworkMissing(networkInspectOutput) {
 			return fmt.Errorf("verify sandbox network removal: %w", networkInspectErr)
 		}
-		if networkRemoveErr != nil && !strings.Contains(string(networkRemoveOutput), "No such network") {
+		if networkRemoveErr != nil && !isDockerNetworkMissing(networkRemoveOutput) {
 			return fmt.Errorf("remove sandbox network: %w", networkRemoveErr)
 		}
 	}

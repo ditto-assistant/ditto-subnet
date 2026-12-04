@@ -40,10 +40,31 @@ const (
 	PinnedEmbeddingDimensions = 768
 )
 
+// MaxInferenceTimeoutSeconds caps DITTO_INFERENCE_TIMEOUT_SECONDS below the
+// scorer broker's fixed 100 s client timeout
+// (services/dittobench-api/cmd/dittobench-api/inference_broker.go). The relay
+// bounds a request's whole provider ladder by this one budget; the 5 s margin
+// covers admission, settlement and the broker-to-relay hop, so a reply the
+// relay charges for is still inside the window the broker waits for it.
+const MaxInferenceTimeoutSeconds = 95
+
 // Routing modes accepted by DITTO_INFERENCE_ROUTING_MODE.
 const (
 	RoutingModeAggregateThroughput = "aggregate_throughput"
 	RoutingModeAdaptive            = "adaptive"
+)
+
+// Scored aggregate provider routing, selected live from the operator's
+// scored_provider_routing board field (never from the environment).
+//
+//   - throughput: OpenRouter sorts the eligible ZDR providers by throughput.
+//   - bf16_price_order_canary: benchmark_canary tickets use the bf16 price
+//     order; every other ticket keeps throughput.
+//   - bf16_price_order: every scored chat call uses the bf16 price order.
+const (
+	ScoredProviderRoutingThroughput     = "throughput"
+	ScoredProviderRoutingBF16PriceOrder = "bf16_price_order"
+	ScoredProviderRoutingBF16Canary     = "bf16_price_order_canary"
 )
 
 // Lookup resolves one environment variable, reporting presence. It matches
@@ -103,6 +124,10 @@ type DittoRouterConfig struct {
 	APIKey           string   // DITTO_ROUTER_API_KEY; REQUIRED when Enabled (an owner-minted app endpoint key)
 	OnBehalfOfHeader string   // DITTO_ROUTER_ON_BEHALF_OF_HEADER, default X-Ditto-On-Behalf-Of
 	Lanes            []string // DITTO_ROUTER_LANES csv of {screener, competition}; default empty (nothing routed)
+	// RequireSpendConsent gates Ditto Router routing on a link row whose OAuth
+	// grant includes credits:spend (user-billed endpoints). Default false keeps
+	// sponsor-billed attribution working for identity-only links.
+	RequireSpendConsent bool // DITTO_ROUTER_REQUIRE_SPEND_CONSENT, default false
 	// CompetitionAck is DITTO_ROUTER_COMPETITION_ACK and must equal
 	// CompetitionAckValue before "competition" may appear in Lanes.
 	CompetitionAck string
@@ -226,6 +251,10 @@ type ChainConfig struct {
 	DevAllowUnpermittedValidator bool
 }
 
+// NetuidInt32 is NETUID as a Postgres int4. Load rejects any value outside
+// [0, 2147483647], so the conversion never truncates.
+func (c ChainConfig) NetuidInt32() int32 { return int32(c.Netuid) }
+
 // InferenceProxyConfig mirrors the Python InferenceProxyConfig (section 10 of
 // the DB contract / section 9 of the API contract). All limits validated with
 // the same bounds; non-numeric numerics fail boot.
@@ -234,8 +263,12 @@ type InferenceProxyConfig struct {
 	Required      bool   // DITTO_INFERENCE_PROXY_REQUIRED, default false
 	PublicBaseURL string // DITTO_INFERENCE_PUBLIC_BASE_URL, default http://localhost:8000
 
-	OpenRouterAPIKey string // OPENROUTER_API_KEY; REQUIRED when Enabled
-	PerplexityAPIKey string // PERPLEXITY_API_KEY; optional
+	OpenRouterAPIKey   string // OPENROUTER_API_KEY; REQUIRED when Enabled
+	PerplexityAPIKey   string // PERPLEXITY_API_KEY; optional
+	DaniLabsAPIKey     string // DANILABS_API_KEY; optional, server-only
+	DaniLabsTrialUntil string // DANILABS_FREE_TRIAL_UNTIL; RFC3339, required to route
+	DaniLabsTrialScope string // DANILABS_TRIAL_SCOPE: canary or fleet
+	DaniLabsPercent    int    // live board selection percentage; defaults to zero
 
 	UpstreamURL          string // DITTO_INFERENCE_UPSTREAM_URL
 	EmbeddingUpstreamURL string // DITTO_EMBEDDING_UPSTREAM_URL
@@ -244,6 +277,8 @@ type InferenceProxyConfig struct {
 	AllowedModels []string // DITTO_INFERENCE_ALLOWED_MODELS csv, 1..4 entries
 	Provider      string   // DITTO_INFERENCE_PROVIDER, default nebius
 	RoutingMode   string   // DITTO_INFERENCE_ROUTING_MODE
+	// Optional provider cache affinity; independent generations remain separate.
+	OpenRouterSessionAffinity bool // DITTO_INFERENCE_OPENROUTER_SESSION_AFFINITY, default false
 
 	RequestBudget int   // DB-policy fallback default 16384, max 32768
 	TokenBudget   int64 // DB-policy fallback default 25_000_000, max 200_000_000
@@ -251,14 +286,26 @@ type InferenceProxyConfig struct {
 	TicketConcurrency    int // DB-policy fallback default 16
 	ValidatorConcurrency int // DB-policy fallback default 48
 	GlobalConcurrency    int // DB-policy fallback default 96, cap 128
-	TicketRPM            int // DITTO_INFERENCE_TICKET_RPM, default 240
-	ValidatorRPM         int // DITTO_INFERENCE_VALIDATOR_RPM, default 960
-	GlobalRPM            int // DITTO_INFERENCE_GLOBAL_RPM, default 2880, cap 100000
+	TicketRPM            int // DITTO_INFERENCE_TICKET_RPM, default 1920
+	ValidatorRPM         int // DITTO_INFERENCE_VALIDATOR_RPM, default 7680
+	GlobalRPM            int // DITTO_INFERENCE_GLOBAL_RPM, default 23040, cap 100000
 
 	RequestBodyBytes  int64 // DITTO_INFERENCE_REQUEST_BODY_BYTES, default 4 MiB, max 8 MiB
 	ResponseBodyBytes int64 // DITTO_INFERENCE_RESPONSE_BODY_BYTES, default 2 MiB, max 8 MiB
-	TimeoutSeconds    int   // DITTO_INFERENCE_TIMEOUT_SECONDS, default 90, range [1,120]
+	TimeoutSeconds    int   // DITTO_INFERENCE_TIMEOUT_SECONDS, default 90, range [1,MaxInferenceTimeoutSeconds]
 	MaxOutputTokens   int   // DITTO_INFERENCE_MAX_OUTPUT_TOKENS, default 32768, max 65536
+
+	// ConfirmationBackpressureRetry lets a confirmation lane re-dispatch a
+	// provably receipt-free provider rejection once, instead of parking the
+	// whole bundle for an operator retry.
+	//
+	// It is default-off and deliberately a gate rather than a fix: the
+	// confirmation lane is single-shot by design, because re-dispatching a
+	// frozen scored request changes what the shadow evidence attests. The
+	// retry cannot duplicate provider work or billing -- that is enforced by
+	// the receipt-free proof -- but whether a scored run may silently absorb a
+	// provider 429 at all is an owner decision, not a relay default.
+	ConfirmationBackpressureRetry bool
 
 	// Coding inference is a separate, shadow-only capability. It never
 	// inherits ordinary aggregate routing merely because the normal proxy is
@@ -286,6 +333,36 @@ type InferenceProxyConfig struct {
 
 	EmbeddingRequestBodyBytes  int64 // DITTO_EMBEDDING_REQUEST_BODY_BYTES, default+max 1 MiB
 	EmbeddingResponseBodyBytes int64 // DITTO_EMBEDDING_RESPONSE_BODY_BYTES, default+max 16 MiB
+
+	// Decision lane (TypeSafe Jev via OpenRouter System One). Authenticated
+	// with OPENROUTER_API_KEY; no separate credential exists. The URL is a
+	// credential boundary like the other OpenRouter pins. Whether the lane is
+	// on, and its rails, come from the operator's decision_lane board
+	// (applySettings); these are the off-by-default fallbacks.
+	DecisionUpstreamURL          string // DITTO_DECISION_UPSTREAM_URL
+	DecisionEnabled              bool   // DB-policy only, default false
+	DecisionTicketConcurrency    int    // DB-policy fallback default 8
+	DecisionValidatorConcurrency int    // DB-policy fallback default 32
+	DecisionGlobalConcurrency    int    // DB-policy fallback default 64
+	DecisionTicketRPM            int    // DB-policy fallback default 600
+	DecisionValidatorRPM         int    // DB-policy fallback default 2400
+	DecisionGlobalRPM            int    // DB-policy fallback default 6000
+
+	// Dedicated POST /seed chat lane (SN-508). Live rails overlaid from the
+	// operator's seed_lane board (applySettings); defaults match SeedLaneSettings.
+	SeedEnabled              bool // DB-policy only, default true (SN-508 Part 2)
+	SeedTicketConcurrency    int  // DB-policy fallback default 16
+	SeedValidatorConcurrency int  // DB-policy fallback default 64
+	SeedGlobalConcurrency    int  // DB-policy fallback default 256
+	SeedTicketRPM            int  // DB-policy fallback default 960
+	SeedValidatorRPM         int  // DB-policy fallback default 3840
+	SeedGlobalRPM            int  // DB-policy fallback default 15360
+
+	// ScoredProviderRouting is the board's scored_provider_routing value
+	// (applySettings). The chat handler resolves the canary mode against the
+	// ticket purpose before the provider call, so completeChatWithRecovery
+	// only ever sees throughput or bf16_price_order. Empty means throughput.
+	ScoredProviderRouting string
 }
 
 type envReader struct {
@@ -437,6 +514,9 @@ func Load(lookup Lookup) (*Config, error) {
 		IdentityToken:                r.str("PYLON_IDENTITY_TOKEN", ""),
 		DevAllowUnpermittedValidator: r.boolval("DITTO_DEV_ALLOW_UNPERMITTED_VALIDATOR", false),
 	}
+	if cfg.Chain.Netuid < 0 || cfg.Chain.Netuid > 2147483647 {
+		r.fail("NETUID must be between 0 and 2147483647, got %d", cfg.Chain.Netuid)
+	}
 	if (cfg.Chain.IdentityName == "") != (cfg.Chain.IdentityToken == "") {
 		r.fail("PYLON_IDENTITY_NAME and PYLON_IDENTITY_TOKEN must be provided together")
 	}
@@ -478,12 +558,13 @@ func loadDittoRouter(r *envReader) DittoRouterConfig {
 		}
 	}
 	cfg := DittoRouterConfig{
-		Enabled:          r.boolval("DITTO_ROUTER_UPSTREAM_ENABLED", false),
-		URL:              r.str("DITTO_ROUTER_UPSTREAM_URL", "https://inference.heyditto.ai/v1/chat/completions"),
-		APIKey:           r.str("DITTO_ROUTER_API_KEY", ""),
-		OnBehalfOfHeader: r.str("DITTO_ROUTER_ON_BEHALF_OF_HEADER", "X-Ditto-On-Behalf-Of"),
-		Lanes:            lanes,
-		CompetitionAck:   r.str("DITTO_ROUTER_COMPETITION_ACK", ""),
+		Enabled:             r.boolval("DITTO_ROUTER_UPSTREAM_ENABLED", false),
+		URL:                 r.str("DITTO_ROUTER_UPSTREAM_URL", "https://inference.heyditto.ai/v1/chat/completions"),
+		APIKey:              r.str("DITTO_ROUTER_API_KEY", ""),
+		OnBehalfOfHeader:    r.str("DITTO_ROUTER_ON_BEHALF_OF_HEADER", "X-Ditto-On-Behalf-Of"),
+		Lanes:               lanes,
+		RequireSpendConsent: r.boolval("DITTO_ROUTER_REQUIRE_SPEND_CONSENT", false),
+		CompetitionAck:      r.str("DITTO_ROUTER_COMPETITION_ACK", ""),
 	}
 	if !cfg.Enabled {
 		return cfg
@@ -529,15 +610,19 @@ func loadInferenceProxy(r *envReader) InferenceProxyConfig {
 		Required:      r.boolval("DITTO_INFERENCE_PROXY_REQUIRED", false),
 		PublicBaseURL: strings.TrimRight(r.str("DITTO_INFERENCE_PUBLIC_BASE_URL", "http://localhost:8000"), "/"),
 
-		OpenRouterAPIKey: r.str("OPENROUTER_API_KEY", ""),
-		PerplexityAPIKey: r.str("PERPLEXITY_API_KEY", ""),
+		OpenRouterAPIKey:   r.str("OPENROUTER_API_KEY", ""),
+		PerplexityAPIKey:   r.str("PERPLEXITY_API_KEY", ""),
+		DaniLabsAPIKey:     r.str("DANILABS_API_KEY", ""),
+		DaniLabsTrialUntil: r.str("DANILABS_FREE_TRIAL_UNTIL", ""),
+		DaniLabsTrialScope: r.str("DANILABS_TRIAL_SCOPE", ""),
 
 		UpstreamURL:          r.str("DITTO_INFERENCE_UPSTREAM_URL", "https://openrouter.ai/api/v1/chat/completions"),
 		EmbeddingUpstreamURL: r.str("DITTO_EMBEDDING_UPSTREAM_URL", "https://openrouter.ai/api/v1/embeddings"),
 		EmbeddingFallbackURL: r.str("DITTO_EMBEDDING_FALLBACK_URL", "https://api.perplexity.ai/v1/embeddings"),
 
-		Provider:    r.str("DITTO_INFERENCE_PROVIDER", "nebius"),
-		RoutingMode: r.str("DITTO_INFERENCE_ROUTING_MODE", RoutingModeAggregateThroughput),
+		Provider:                  r.str("DITTO_INFERENCE_PROVIDER", "nebius"),
+		RoutingMode:               r.str("DITTO_INFERENCE_ROUTING_MODE", RoutingModeAggregateThroughput),
+		OpenRouterSessionAffinity: r.boolval("DITTO_INFERENCE_OPENROUTER_SESSION_AFFINITY", false),
 
 		RequestBudget: 16384,
 		TokenBudget:   25_000_000,
@@ -545,14 +630,16 @@ func loadInferenceProxy(r *envReader) InferenceProxyConfig {
 		TicketConcurrency:    16,
 		ValidatorConcurrency: 48,
 		GlobalConcurrency:    96,
-		TicketRPM:            r.intval("DITTO_INFERENCE_TICKET_RPM", 240),
-		ValidatorRPM:         r.intval("DITTO_INFERENCE_VALIDATOR_RPM", 960),
-		GlobalRPM:            r.intval("DITTO_INFERENCE_GLOBAL_RPM", 2880),
+		TicketRPM:            r.intval("DITTO_INFERENCE_TICKET_RPM", 1920),
+		ValidatorRPM:         r.intval("DITTO_INFERENCE_VALIDATOR_RPM", 7680),
+		GlobalRPM:            r.intval("DITTO_INFERENCE_GLOBAL_RPM", 23040),
 
 		RequestBodyBytes:  r.int64val("DITTO_INFERENCE_REQUEST_BODY_BYTES", 4*1024*1024),
 		ResponseBodyBytes: r.int64val("DITTO_INFERENCE_RESPONSE_BODY_BYTES", 2*1024*1024),
 		TimeoutSeconds:    r.intval("DITTO_INFERENCE_TIMEOUT_SECONDS", 90),
 		MaxOutputTokens:   r.intval("DITTO_INFERENCE_MAX_OUTPUT_TOKENS", 32768),
+
+		ConfirmationBackpressureRetry: r.boolval("DITTO_CONFIRMATION_BACKPRESSURE_RETRY", false),
 
 		CodingEnabled: r.boolval("DITTO_CODING_INFERENCE_ENABLED", false),
 		CodingAccountGuardrail: r.str(
@@ -579,9 +666,25 @@ func loadInferenceProxy(r *envReader) InferenceProxyConfig {
 
 		EmbeddingRequestBodyBytes:  r.int64val("DITTO_EMBEDDING_REQUEST_BODY_BYTES", 1*1024*1024),
 		EmbeddingResponseBodyBytes: r.int64val("DITTO_EMBEDDING_RESPONSE_BODY_BYTES", 16*1024*1024),
+
+		DecisionUpstreamURL:          r.str("DITTO_DECISION_UPSTREAM_URL", "https://openrouter.ai/api/v1/systemone"),
+		DecisionTicketConcurrency:    8,
+		DecisionValidatorConcurrency: 32,
+		DecisionGlobalConcurrency:    64,
+		DecisionTicketRPM:            600,
+		DecisionValidatorRPM:         2400,
+		DecisionGlobalRPM:            6000,
+
+		SeedEnabled:              true,
+		SeedTicketConcurrency:    16,
+		SeedValidatorConcurrency: 64,
+		SeedGlobalConcurrency:    256,
+		SeedTicketRPM:            960,
+		SeedValidatorRPM:         3840,
+		SeedGlobalRPM:            15360,
 	}
 
-	models := strings.Split(r.str("DITTO_INFERENCE_ALLOWED_MODELS", "qwen/qwen3-32b,openai/gpt-oss-20b"), ",")
+	models := strings.Split(r.str("DITTO_INFERENCE_ALLOWED_MODELS", "qwen/qwen3-32b,openai/gpt-oss-20b,z-ai/glm-5.3-flash"), ",")
 	for _, m := range models {
 		if m = strings.TrimSpace(m); m != "" {
 			ip.AllowedModels = append(ip.AllowedModels, m)
@@ -636,6 +739,8 @@ func validateInferenceProxy(r *envReader, ip *InferenceProxyConfig) {
 		"openrouter.ai", "/api/v1/embeddings", "OpenRouter embeddings")
 	validateProviderURL("DITTO_EMBEDDING_FALLBACK_URL", ip.EmbeddingFallbackURL,
 		"api.perplexity.ai", "/v1/embeddings", "Perplexity embeddings")
+	validateProviderURL("DITTO_DECISION_UPSTREAM_URL", ip.DecisionUpstreamURL,
+		"openrouter.ai", "/api/v1/systemone", "OpenRouter System One")
 	if ip.RoutingMode != RoutingModeAggregateThroughput && ip.RoutingMode != RoutingModeAdaptive {
 		r.fail("DITTO_INFERENCE_ROUTING_MODE must be %q or %q, got %q",
 			RoutingModeAggregateThroughput, RoutingModeAdaptive, ip.RoutingMode)
@@ -654,8 +759,9 @@ func validateInferenceProxy(r *envReader, ip *InferenceProxyConfig) {
 	pos("DITTO_INFERENCE_REQUEST_BODY_BYTES", ip.RequestBodyBytes, 8*1024*1024)
 	pos("DITTO_INFERENCE_RESPONSE_BODY_BYTES", ip.ResponseBodyBytes, 8*1024*1024)
 	pos("DITTO_INFERENCE_MAX_OUTPUT_TOKENS", int64(ip.MaxOutputTokens), 65536)
-	if ip.TimeoutSeconds < 1 || ip.TimeoutSeconds > 120 {
-		r.fail("DITTO_INFERENCE_TIMEOUT_SECONDS out of range: %d (must be 1..120)", ip.TimeoutSeconds)
+	if ip.TimeoutSeconds < 1 || ip.TimeoutSeconds > MaxInferenceTimeoutSeconds {
+		r.fail("DITTO_INFERENCE_TIMEOUT_SECONDS out of range: %d (must be 1..%d)",
+			ip.TimeoutSeconds, MaxInferenceTimeoutSeconds)
 	}
 
 	hierarchy := func(names [3]string, a, b, c, cap int) {

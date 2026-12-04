@@ -40,9 +40,14 @@ func TestValidateScreenedImage(t *testing.T) {
 			}
 		})
 	}
+	// Source-free validators send the image and the artifact digest only.
 	valid.TarballURL = ""
+	if msg := validateScreenedImage(valid); msg != "" {
+		t.Fatalf("source-free screened image rejected: %s", msg)
+	}
+	valid.GitURL = "https://example.com/repo.git"
 	if msg := validateScreenedImage(valid); msg == "" {
-		t.Fatal("screened image without source tarball was accepted")
+		t.Fatal("screened image combined with git_url was accepted")
 	}
 }
 
@@ -85,6 +90,28 @@ func TestSandboxStartInfraFailure(t *testing.T) {
 	if failure.Kind != "validator_infrastructure" || !failure.Retryable || failure.Code != "sandbox_network_unavailable" {
 		t.Fatalf("unexpected infra classification: %+v", failure)
 	}
+	// Per-run isolated bridge creation runs before `docker run`, so an IPAM
+	// address-pool exhaustion error is strictly validator infrastructure and
+	// must never consume the miner's retry budget as a scoring_error.
+	poolErr := errors.New("create isolated network: Error response from daemon: all predefined address pools have been fully subnetted: exit status 1")
+	failure = sandboxStartInfraFailure(poolErr)
+	if failure == nil {
+		t.Fatal("isolated network pool exhaustion was not classified as infrastructure")
+	}
+	if failure.Kind != "validator_infrastructure" || !failure.Retryable || failure.Code != "sandbox_network_unavailable" {
+		t.Fatalf("unexpected pool-exhaustion classification: %+v", failure)
+	}
+	if failure.Diagnostics["sandbox_cause"] != "isolated_network_create_failed" {
+		t.Fatalf("isolated network cause was not kept in diagnostics: %+v", failure.Diagnostics)
+	}
+	singularPoolErr := errors.New("docker run failed: could not find an available, non-overlapping IPv4 address pool among the defaults to assign to the network")
+	failure = sandboxStartInfraFailure(singularPoolErr)
+	if failure == nil {
+		t.Fatal("singular address-pool exhaustion was not classified as infrastructure")
+	}
+	if failure.Kind != "validator_infrastructure" || !failure.Retryable || failure.Code != "sandbox_network_unavailable" {
+		t.Fatalf("unexpected singular pool-exhaustion classification: %+v", failure)
+	}
 	// The scorer creates dittobench-sub tags itself. If one disappears before a
 	// compatibility restart, that is likewise validator infrastructure and must
 	// never consume the miner's retry budget as a scoring error.
@@ -93,8 +120,14 @@ func TestSandboxStartInfraFailure(t *testing.T) {
 	if failure == nil {
 		t.Fatal("missing request-scoped image was not classified as infrastructure")
 	}
-	if failure.Kind != "validator_infrastructure" || !failure.Retryable || failure.Code != "sandbox_image_unavailable" {
+	// It rides the fleet-recognized screened_image_unavailable code, because a
+	// validator that predates a dedicated code would charge the miner
+	// (ditto-subnet#2959); the precise cause stays in diagnostics.
+	if failure.Kind != "validator_infrastructure" || !failure.Retryable || failure.Code != "screened_image_unavailable" {
 		t.Fatalf("unexpected missing-image classification: %+v", failure)
+	}
+	if failure.Diagnostics["sandbox_cause"] != "request_image_tag_missing" {
+		t.Fatalf("missing-image cause was not kept in diagnostics: %+v", failure.Diagnostics)
 	}
 	// An ordinary harness crash stays a submission failure (nil classifier).
 	if got := sandboxStartInfraFailure(errors.New("exit status 1: panic in harness")); got != nil {

@@ -42,6 +42,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -96,6 +97,7 @@ from ditto.api_models import (
 )
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.screener import (
+    ProbeBatteryObservationRequest,
     ScreeningVerificationReceiptRequest,
     ShadowReviewObservationRequest,
     ShadowReviewObservationResponse,
@@ -157,11 +159,24 @@ from ditto.api_server.endpoints.validator import (
 )
 from ditto.api_server.onchain_seed import derive_seed
 from ditto.api_server.queue_policy_settings import resolve_queue_policy_settings
+from ditto.api_server.review_lineage import (
+    ReviewLineageContext,
+    ReviewLineageUnavailableError,
+    assemble_review_lineage_packet,
+    choose_reference_packet,
+    load_review_lineage,
+    read_declared_references,
+)
 from ditto.api_server.scored_runtime_evidence import scored_runtime_evidence_for_lease
 from ditto.api_server.screener_node_identity import is_enrolled_node_heartbeat_instance
 from ditto.api_server.screener_policy_activation import (
     EffectiveScreenerPolicy,
     resolve_screener_policy_activation,
+)
+from ditto.api_server.screening_inconclusive import (
+    INCONCLUSIVE_OPERATOR_REVIEW_PUBLIC_REASON,
+    INCONCLUSIVE_RETRY_PUBLIC_REASON,
+    inconclusive_requires_operator_review,
 )
 from ditto.api_server.storage import (
     ObjectDownloadFailedError,
@@ -187,10 +202,12 @@ from ditto.db.models import (
     ScreenerNode,
     ScreenerNodeBootstrapGrant,
     ScreenerPolicyActivation,
+    ScreenerProbeBattery,
     ScreenerReviewSettingsRevision,
     ScreenerShadowReview,
     ScreeningAttempt,
     ScreeningQuarantine,
+    ScreeningReviewUsage,
     ScreeningVerificationReceipt,
     SubmissionImageBuild,
     SubmissionSourceReview,
@@ -199,6 +216,10 @@ from ditto.db.models import (
 from ditto.db.queries.agents import get_agent_by_id
 from ditto.db.queries.artifact_fetch_audit import (
     ENDPOINT_SCREENER_ARTIFACT,
+    ENDPOINT_SCREENER_FANOUT_SHADOW,
+    ENDPOINT_SCREENER_REVIEW_LINEAGE,
+    ENDPOINT_SCREENER_RUNTIME_SMOKE,
+    ENDPOINT_SCREENER_SOURCE_REVIEW,
     record_artifact_fetch,
 )
 from ditto.db.queries.benchmark_rollout import arrival_bench_version
@@ -210,6 +231,7 @@ from ditto.db.queries.moderation_audit import (
     ACTION_ARTIFACT_SUPERSESSION,
     record_moderation_audit_if_enabled,
 )
+from ditto.db.queries.review_lineage import resolve_declared_references
 from ditto.db.queries.screener_capacity import (
     screener_fallback_active,
     screener_gcp_fallback_allowed,
@@ -221,10 +243,8 @@ from ditto.db.queries.screener_provider_settings import (
     resolve_screener_provider_settings,
 )
 from ditto.db.queries.screening import (
-    L2_MODEL_INCONCLUSIVE_REASON_CODE,
     POLICY_ONLY_RESCREEN_REASON,
     claim_screening_attempts,
-    complete_static_inconclusive_count,
     get_screening_attempt,
     infra_retry_agent_admitted,
     prerequisite_screening_predicates,
@@ -234,14 +254,14 @@ from ditto.db.queries.screening import (
     try_acquire_screening_claim_lock,
 )
 from ditto.db.queries.screening_infra_retry import INFRA_AUTO_RETRY_REASON_CODES
-from ditto.db.queries.screening_retry import (
-    authorize_automatic_review_retry,
-)
 from ditto.db.queries.screening_review_events import append_automated_review_event
 from ditto_screening_protocol import (
     SCREENING_POLICY_VERSION,
     AdjudicationCompletionReceipt,
+    ReviewLineagePacket,
     ScoredRuntimeEvidenceLease,
+    ScreeningReviewUsageRequest,
+    ScreeningReviewUsageResponse,
     ScreenResultOutcome,
     SourceReviewFinding,
     completion_receipt_signing_message,
@@ -259,21 +279,29 @@ from ditto_screening_protocol.private_failure import (
 )
 from ditto_screening_protocol.reason_codes import (
     DOCKER_BUILD_INFRASTRUCTURE,
+    EXECUTOR_ISOLATION_UNAVAILABLE,
+    IMAGE_UPLOAD_PLATFORM_UNAVAILABLE,
+    L2_LATE_RESULT,
     L2_RUNTIME_EVIDENCE_UNAVAILABLE,
     SOURCE_REVIEW_ADJUDICATOR_KEY_UNAVAILABLE,
     SOURCE_REVIEW_CONFIRMED_VIOLATION,
-    V2_COMPLETE_STATIC_REVIEWS,
-    VERIFICATION_INCOMPLETE_UNREVIEWABLE,
+    STATIC_MALICIOUS_SOURCE,
+    TOOL_CATALOG_CONTEXT_OVERFLOW,
     WORKER_CLAIM_NOT_STARTED,
 )
 
 if TYPE_CHECKING:
     from ditto.chain import ChainClient
 
-AUTO_REVIEW_RETRY_PUBLIC_REASON = (
-    "Screening ended without a verdict; retrying automatically"
-)
+
 logger = logging.getLogger(__name__)
+
+# Public text for a legacy mechanical-admission pass. Source review is retired
+# (owner decision, 2026-11-07): build and safety checks are the whole screen,
+# so nothing is deferred and no later review can hold the submission.
+MECHANICAL_ADMISSION_PUBLIC_REASON = (
+    "Build and safety checks passed; admitted for scoring"
+)
 
 router = APIRouter(prefix="/screener", tags=["screener"])
 
@@ -380,8 +408,10 @@ _SOURCE_REVIEW_PROGRESS_STAGES = frozenset(
 # legitimately follow a source-review stage within one job.
 _POST_PREFLIGHT_PROGRESS_STAGES = frozenset({"building", "starting", "health_check"})
 _HEARTBEAT_MAX_SKEW_SECONDS = 300
-_HEARTBEAT_MAX_BYTES = 4096
+HEARTBEAT_MAX_BYTES = 4096
 _INSTANCE_ID_PATTERN = r"^[a-zA-Z0-9._-]{1,63}$"
+# Declared released bases diffed per lineage packet, at most.
+_MAX_DECLARED_BASES = 3
 
 
 def _effective_provider_settings(
@@ -427,16 +457,6 @@ def _screened_image_key(agent_id: UUID, image_upload_id: UUID) -> str:
 # Agents a verdict may act on. ``screening`` is included for forward-compat with
 # a future claim step; the terminal targets are handled separately (idempotency).
 _SCREENABLE_STATUSES = (AgentStatus.UPLOADED, AgentStatus.SCREENING)
-# Miner-visible text for policy v13 V2.platform_verification_failed. It must
-# say no violation was found: V2 records ``violation_proven: false``.
-V2_UNREVIEWABLE_PUBLIC_REASON = (
-    "Rejected as unreviewable (policy v13 V2, platform verification not "
-    "completed): repeated complete source reviews could not settle the served "
-    "decision path. No violation was found. A simpler, more traceable version "
-    "may be resubmitted."
-)
-
-
 _INVARIANT_LABELS = {
     "i1_model_invocation": "I1 model invocation",
     "i2_evidence_retention": "I2 evidence retention",
@@ -499,21 +519,28 @@ def _confirmed_violation_reason(
     )
 
 
-def _completes_static_review(payload: ScreenResultRequest) -> bool:
-    """Whether a verdict is a finished review that stayed statically unsettled.
+def _appends_automated_review_event(
+    *,
+    records_review_evidence: bool,
+    deferred_deep_hold: bool,
+    outcome_value: str | None,
+    build_only: bool,
+) -> bool:
+    """Whether an accepted verdict appends its immutable automated review event.
 
-    Budget, time, provider and infrastructure stops carry other reason codes or
-    a ``budget_stop_reason``; only a model-chosen inconclusive over a complete
-    review counts toward V2.
+    Outcomes that carry review evidence and deferred deep reviews that keep the
+    reward hold always record one. A clean ``pass`` records one whenever its
+    attempt ran source review. That includes a policy-only rescreen, which
+    reuses the retained image but reruns L1/L2 source review under the new
+    policy. Without its event, a scored agent cleared by a v13 rescreen and
+    later rejected on the ATH board left no trace of which review passed it
+    (#2672). Only the mechanical build-only lane skips the event: it runs no
+    source review, so there is nothing to snapshot.
     """
-    audit = payload.review_audit
     return (
-        payload.outcome == ScreenResultOutcome.INCONCLUSIVE
-        and payload.reason_code == L2_MODEL_INCONCLUSIVE_REASON_CODE
-        and payload.adjudication is None
-        and audit is not None
-        and audit.resolution_basis == "insufficient_static_evidence"
-        and audit.budget_stop_reason in (None, "none")
+        records_review_evidence
+        or deferred_deep_hold
+        or (outcome_value == "pass" and not build_only)
     )
 
 
@@ -823,6 +850,11 @@ async def require_screener_controller(
 ControllerDep = Annotated[None, Depends(require_screener_controller)]
 _CONTROLLER_HEARTBEAT_READY_SECONDS = 180
 _NODE_TOKEN_ROTATION_GRACE_SECONDS = 120
+# On-demand providers power their node off between bursts, often for longer
+# than one bearer lifetime. Their expired bearer still proves possession of
+# node.json, so with a fresh hotkey signature it may rotate within the
+# configured dormancy bound. Always-on providers keep the strict expiry.
+_ON_DEMAND_NODE_PROVIDERS = frozenset({"aws"})
 _TRUSTED_BUILD_LEASE_TTL = timedelta(minutes=45)
 _SUBMISSION_BUILD_LEASE_TTL = timedelta(minutes=50)
 _SUBMISSION_BUILD_JOB_TTL = timedelta(minutes=45)
@@ -866,7 +898,7 @@ def _trusted_build_view(row: TrustedImageBuild) -> TrustedImageBuildView:
         dockerfile_path=row.dockerfile_path,
         destination=row.destination,
         status=cast(TrustedImageBuildStatus, row.status),
-        provider=cast(Literal["targon", "gcp", "hetzner"] | None, row.provider),
+        provider=cast(Literal["targon", "gcp", "hetzner", "aws"] | None, row.provider),
         provider_resource_id=row.provider_resource_id,
         image_digest=row.image_digest,
         error_code=row.error_code,
@@ -1165,7 +1197,11 @@ async def refresh_screener_node(
     session: SessionDep,
     authorization: Annotated[str | None, Header()] = None,
 ) -> ScreenerNodeCredentialResponse:
-    """Rotate a node bearer while it still owns valid signed authority."""
+    """Rotate a node bearer while it still owns valid signed authority.
+
+    An on-demand (AWS) node may also rotate an expired bearer after a bounded
+    dormancy; every other node must rotate before expiry or re-enroll.
+    """
     prefix = "Bearer "
     if authorization is None or not authorization.startswith(prefix):
         raise ScreenerAuthError("missing screener bearer token")
@@ -1209,20 +1245,57 @@ async def refresh_screener_node(
             and secrets.compare_digest(node.previous_token_hash, presented_hash)
         )
         same_request = node.last_refresh_id == payload.refresh_id
-        if node.status == "revoked" or not (
-            current_matches or (same_request and previous_matches)
-        ):
-            raise ScreenerAuthError("invalid screener node authority")
         prior_expiry = node.token_expires_at
         if prior_expiry.tzinfo is None:
             prior_expiry = prior_expiry.replace(tzinfo=UTC)
-        if now >= prior_expiry:
-            raise ScreenerAuthError("screener bearer token has expired")
+        dormant = now >= prior_expiry
+        if dormant:
+            # A woken on-demand node presents the bearer it held when it
+            # stopped. That is the current one, or, when the stop interrupted a
+            # rotation whose response was lost, the previous one for the same
+            # request even though its short overlap grace has lapsed.
+            max_dormancy = timedelta(
+                seconds=request.app.state.config.screener_auth.node_reauth_max_dormancy_seconds
+            )
+            previous_held = bool(
+                same_request
+                and node.previous_token_hash is not None
+                and secrets.compare_digest(node.previous_token_hash, presented_hash)
+            )
+            if (
+                node.provider not in _ON_DEMAND_NODE_PROVIDERS
+                or node.status not in ("active", "draining")
+                or not (current_matches or previous_held)
+                # Zero disables dormant rotation, even at the expiry instant.
+                or max_dormancy <= timedelta(0)
+                or now - prior_expiry > max_dormancy
+            ):
+                raise ScreenerAuthError("screener bearer token has expired")
+        elif node.status == "revoked" or not (
+            current_matches or (same_request and previous_matches)
+        ):
+            raise ScreenerAuthError("invalid screener node authority")
         derived_hash = hashlib.sha256(api_token.encode()).hexdigest()
         if same_request:
             if not secrets.compare_digest(node.token_hash, derived_hash):
                 raise ScreenerAuthError("refresh request identity is inconsistent")
-            expires_at = node.token_expires_at
+            if dormant:
+                # The derived bearer is retry-stable; only its lifetime renews.
+                node.token_expires_at = expires_at
+                if current_matches:
+                    # The node already holds the rotated bearer: retire the old.
+                    node.previous_token_hash = None
+                    node.previous_token_expires_at = None
+                else:
+                    # It woke with the old bearer. Keep that one usable for this
+                    # same request, as an ordinary rotation does, so a lost
+                    # response can be retried instead of forcing re-enrollment.
+                    node.previous_token_expires_at = now + timedelta(
+                        seconds=_NODE_TOKEN_ROTATION_GRACE_SECONDS
+                    )
+                node.rotated_at = now
+            else:
+                expires_at = node.token_expires_at
         else:
             # Keep the prior bearer usable only for an identical request. This
             # closes the response-loss window without granting general overlap.
@@ -1536,19 +1609,39 @@ async def update_trusted_image_build(
     return _trusted_build_view(row)
 
 
-async def _locked_active_node(
+async def _authorized_node(
     request: Request,
     session: AsyncSession,
     *,
     environment: str,
     require_active: bool = True,
+    lock: bool,
 ) -> ScreenerNode:
+    """Load the caller's enrolled node, optionally taking its row lock.
+
+    The row lock serializes capacity accounting for one node, so only the
+    claim endpoints take it, and only around the count-then-claim section.
+    Job status updates lock their own job row instead: on 2026-09-07 the
+    shared node row was the single hottest lock in production (23,501 waits
+    over 500 ms, up to 12 s) because every update and every claim on
+    subnet-screener-1 queued behind whichever transaction held it.
+    """
     node_id = getattr(request.state, "screener_node_id", None)
     if node_id is None:
         raise ScreenerAuthError("node-scoped job claims require enrolled-node auth")
-    node = await session.scalar(
-        select(ScreenerNode).where(ScreenerNode.node_id == node_id).with_for_update()
-    )
+    if lock:
+        # ``populate_existing`` matters: the claim endpoints first read the
+        # node unlocked, so it is already in the identity map, and without it
+        # SQLAlchemy takes the lock but hands back that pre-lock snapshot. A
+        # node drained, disabled or re-scoped in between would still claim.
+        node = await session.scalar(
+            select(ScreenerNode)
+            .where(ScreenerNode.node_id == node_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    else:
+        node = await session.get(ScreenerNode, node_id)
     if node is None or node.environment != environment:
         raise ScreenerAuthError("screener node is not authorized for this environment")
     if require_active and node.status != "active":
@@ -1556,6 +1649,40 @@ async def _locked_active_node(
     if not require_active and node.status not in {"active", "draining"}:
         raise HTTPException(status_code=409, detail="screener node cannot update jobs")
     return node
+
+
+async def _locked_active_node(
+    request: Request,
+    session: AsyncSession,
+    *,
+    environment: str,
+    require_active: bool = True,
+) -> ScreenerNode:
+    """Row-locked variant for the claim critical section."""
+    return await _authorized_node(
+        request,
+        session,
+        environment=environment,
+        require_active=require_active,
+        lock=True,
+    )
+
+
+async def _active_node(
+    request: Request,
+    session: AsyncSession,
+    *,
+    environment: str,
+    require_active: bool = True,
+) -> ScreenerNode:
+    """Unlocked variant for reads and for job-row updates."""
+    return await _authorized_node(
+        request,
+        session,
+        environment=environment,
+        require_active=require_active,
+        lock=False,
+    )
 
 
 async def _node_sandbox_usage(session: AsyncSession, *, node_id: str) -> int:
@@ -1617,9 +1744,7 @@ async def claim_node_submission_image_build(
     """Atomically enforce node and shared-VM limits before minting a job token."""
     now = datetime.now(UTC)
     async with session.begin():
-        node = await _locked_active_node(
-            request, session, environment=payload.environment
-        )
+        node = await _active_node(request, session, environment=payload.environment)
         _, provider_settings = await resolve_screener_provider_settings(
             session, environment=payload.environment
         )
@@ -1629,6 +1754,11 @@ async def claim_node_submission_image_build(
             return SubmissionImageBuildClaimResponse(build=None)
         _, limits = await resolve_screener_node_channel_settings(
             session, node_id=node.node_id
+        )
+        # Re-read under the row lock: capacity accounting for this node must be
+        # serialized, but the settings reads above need no lock.
+        node = await _locked_active_node(
+            request, session, environment=payload.environment
         )
         active_builds = await session.scalar(
             select(func.count())
@@ -1719,7 +1849,7 @@ async def update_node_submission_image_build(
 ) -> None:
     now = datetime.now(UTC)
     async with session.begin():
-        node = await _locked_active_node(
+        node = await _active_node(
             request, session, environment="prod", require_active=False
         )
         row = await session.scalar(
@@ -1798,9 +1928,7 @@ async def claim_node_submission_runtime_smoke(
 ) -> SubmissionRuntimeArtifactClaimResponse:
     now = datetime.now(UTC)
     async with session.begin():
-        node = await _locked_active_node(
-            request, session, environment=payload.environment
-        )
+        node = await _active_node(request, session, environment=payload.environment)
         _, provider_settings = await resolve_screener_provider_settings(
             session, environment=payload.environment
         )
@@ -1810,6 +1938,11 @@ async def claim_node_submission_runtime_smoke(
             return SubmissionRuntimeArtifactClaimResponse(artifact=None)
         _, limits = await resolve_screener_node_channel_settings(
             session, node_id=node.node_id
+        )
+        # Re-read under the row lock: capacity accounting for this node must be
+        # serialized, but the settings reads above need no lock.
+        node = await _locked_active_node(
+            request, session, environment=payload.environment
         )
         active_runtime = await session.scalar(
             select(func.count())
@@ -1847,9 +1980,28 @@ async def claim_node_submission_runtime_smoke(
         output_size_bytes = cast(int, row.output_size_bytes)
         output_key = row.output_key
         build_id = row.build_id
+        agent_id = row.agent_id
+        attempt_id = row.attempt_id
+        node_id = node.node_id
     url = await storage.presigned_get_url(
         key=output_key,
         expires_in=int(_SUBMISSION_BUILD_URL_TTL.total_seconds()),
+    )
+    await record_artifact_fetch(
+        session,
+        agent_id=agent_id,
+        endpoint=ENDPOINT_SCREENER_RUNTIME_SMOKE,
+        requester_kind="screener",
+        requester_id=node_id,
+        lease_id=attempt_id,
+        source_ip=client_ip(request),
+        detail=request_detail(
+            request,
+            served_source=False,
+            served_screened_image=True,
+            build_id=str(build_id),
+            image_sha256=output_sha256,
+        ),
     )
     return SubmissionRuntimeArtifactClaimResponse(
         artifact=SubmissionRuntimeArtifactResponse(
@@ -1876,7 +2028,7 @@ async def complete_node_submission_runtime_smoke(
     storage: StorageDep,
 ) -> None:
     async with session.begin():
-        node = await _locked_active_node(
+        node = await _active_node(
             request, session, environment="prod", require_active=False
         )
         row = await session.scalar(
@@ -1941,9 +2093,7 @@ async def claim_node_submission_source_review(
 ) -> SubmissionSourceReviewClaimResponse:
     now = datetime.now(UTC)
     async with session.begin():
-        node = await _locked_active_node(
-            request, session, environment=payload.environment
-        )
+        node = await _active_node(request, session, environment=payload.environment)
         _, provider_settings = await resolve_screener_provider_settings(
             session, environment=payload.environment
         )
@@ -1953,6 +2103,11 @@ async def claim_node_submission_source_review(
             return SubmissionSourceReviewClaimResponse(review=None)
         _, limits = await resolve_screener_node_channel_settings(
             session, node_id=node.node_id
+        )
+        # Re-read under the row lock: capacity accounting for this node must be
+        # serialized, but the settings reads above need no lock.
+        node = await _locked_active_node(
+            request, session, environment=payload.environment
         )
         active_reviews = await session.scalar(
             select(func.count())
@@ -2066,7 +2221,7 @@ async def update_node_submission_source_review(
 ) -> None:
     now = datetime.now(UTC)
     async with session.begin():
-        node = await _locked_active_node(
+        node = await _active_node(
             request, session, environment="prod", require_active=False
         )
         row = await session.scalar(
@@ -2116,6 +2271,7 @@ async def get_node_submission_source_review(
 )
 async def get_submission_source_review_source(
     review_id: UUID,
+    request: Request,
     session: SessionDep,
     storage: StorageDep,
     authorization: Annotated[str | None, Header()] = None,
@@ -2132,6 +2288,9 @@ async def get_submission_source_review_source(
         agent_id = row.agent_id
         artifact_sha256 = row.artifact_sha256
         policy_version = attempt.policy_version
+        requester_id = row.node_id or row.provider or "source-review-job"
+        requester_instance_id = row.provider_resource_id
+        attempt_id = row.attempt_id
         agent = await session.get(Agent, agent_id)
         if agent is None:
             raise HTTPException(
@@ -2148,6 +2307,19 @@ async def get_submission_source_review_source(
     url = await storage.presigned_get_url(
         key=_artifact_key(agent_id),
         expires_in=int(_SOURCE_REVIEW_URL_TTL.total_seconds()),
+    )
+    await record_artifact_fetch(
+        session,
+        agent_id=agent_id,
+        endpoint=ENDPOINT_SCREENER_SOURCE_REVIEW,
+        requester_kind="screener",
+        requester_id=requester_id,
+        requester_instance_id=requester_instance_id,
+        lease_id=attempt_id,
+        bench_version=bench_version,
+        artifact_sha256=artifact_sha256,
+        source_ip=client_ip(request),
+        detail=request_detail(request, served_source=True, review_id=str(review_id)),
     )
     return SubmissionSourceReviewSourceResponse(
         source_url_b64=base64.b64encode(url.encode()).decode(),
@@ -2417,16 +2589,21 @@ async def _resolve_effective_review_settings(
         scopes.append(enrolled_node_id)
     scopes = [scope for scope in scopes if not is_l2_report_canary_scope(scope)]
     scopes.append("*")
-    rows = list(
-        await session.scalars(
+    # Only each scope's newest revision is used. Workers resolve this on every
+    # claim, so read one row per scope rather than the whole append-only
+    # history (192 KB a call on prod in 2026-11).
+    latest_by_scope: dict[str, ScreenerReviewSettingsRevision] = {
+        revision.scope: revision
+        for revision in await session.scalars(
             select(ScreenerReviewSettingsRevision)
             .where(ScreenerReviewSettingsRevision.scope.in_(scopes))
-            .order_by(ScreenerReviewSettingsRevision.revision.desc())
+            .distinct(ScreenerReviewSettingsRevision.scope)
+            .order_by(
+                ScreenerReviewSettingsRevision.scope,
+                ScreenerReviewSettingsRevision.revision.desc(),
+            )
         )
-    )
-    latest_by_scope: dict[str, ScreenerReviewSettingsRevision] = {}
-    for revision in rows:
-        latest_by_scope.setdefault(revision.scope, revision)
+    }
     row: ScreenerReviewSettingsRevision | None = None
     for scope in scopes:
         scoped_revision = latest_by_scope.get(scope)
@@ -2500,6 +2677,109 @@ async def review_settings_revision(
         settings=ScreenerReviewSettings.model_validate(row.settings),
         checksum=row.checksum,
     )
+
+
+@router.post(
+    "/agent/{agent_id}/probe-battery",
+    response_model=ShadowReviewObservationResponse,
+)
+async def submit_probe_battery(
+    agent_id: UUID,
+    payload: ProbeBatteryObservationRequest,
+    screener_hotkey: ScreenerDep,
+    session: SessionDep,
+) -> ShadowReviewObservationResponse:
+    """Persist report-only probe battery leads without mutating submission state.
+
+    A lead is an unverified black-box observation from dictated model replies;
+    it never participates in the signed decision or any queue transition.
+    """
+    async with session.begin():
+        attempt = await get_screening_attempt(
+            session, attempt_id=payload.attempt_id, for_update=True
+        )
+        if (
+            attempt is None
+            or attempt.agent_id != agent_id
+            or attempt.screener_hotkey != screener_hotkey
+            or attempt.status != "running"
+            or attempt.build_only
+        ):
+            raise AgentNotScreenableError(
+                "probe battery does not match an active screening attempt"
+            )
+        if (
+            attempt.review_settings_revision != payload.settings_revision
+            or attempt.review_settings_scope != payload.settings_scope
+            or attempt.review_settings_checksum != payload.settings_checksum
+        ):
+            raise AgentNotScreenableError(
+                "probe battery settings differ from the attempt's claimed revision"
+            )
+        deadline = attempt.deadline
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=UTC)
+        if datetime.now(UTC) > deadline:
+            raise AgentNotScreenableError("probe battery arrived after lease expiry")
+        agent = await get_agent_by_id(session, agent_id=agent_id, for_update=True)
+        if agent is None:
+            raise AgentNotFoundError(f"no agent with id={agent_id}")
+        if agent.sha256.lower() != payload.artifact_sha256:
+            raise AgentNotScreenableError(
+                "probe battery artifact does not match the claimed submission"
+            )
+        settings = await session.get(
+            ScreenerReviewSettingsRevision, payload.settings_revision
+        )
+        if (
+            settings is None
+            or settings.scope != payload.settings_scope
+            or settings.checksum != payload.settings_checksum
+            or settings.settings.get("probe_battery_mode") != "shadow"
+        ):
+            raise AgentNotScreenableError(
+                "probe battery does not match a revision that enables it"
+            )
+        review: dict[str, Any] | None = (
+            payload.review.model_dump(mode="json")
+            if payload.review is not None
+            else None
+        )
+        values = {
+            "agent_id": agent_id,
+            "screener_hotkey": screener_hotkey,
+            "artifact_sha256": payload.artifact_sha256,
+            "settings_revision": payload.settings_revision,
+            "settings_scope": payload.settings_scope,
+            "settings_checksum": payload.settings_checksum,
+            "status": payload.status,
+            "encoding": payload.encoding,
+            "seed_first": payload.seed_first,
+            "items_run": payload.items_run,
+            "probe_count": payload.probe_count,
+            "leads": [lead.model_dump(mode="json") for lead in payload.leads],
+            "battery_ms": payload.battery_ms,
+            "review": review,
+        }
+        existing = await session.get(ScreenerProbeBattery, payload.attempt_id)
+        if existing is not None:
+            battery_values = {k: v for k, v in values.items() if k != "review"}
+            if any(
+                getattr(existing, key) != value for key, value in battery_values.items()
+            ):
+                raise AgentNotScreenableError(
+                    "probe battery conflicts with the stored attempt observation"
+                )
+            if existing.review is None and review is not None:
+                # A retry may attach the report-only review to its battery.
+                existing.review = review
+            elif review is not None and existing.review != review:
+                raise AgentNotScreenableError(
+                    "probe review conflicts with the stored attempt observation"
+                )
+            return ShadowReviewObservationResponse(accepted=True)
+        session.add(ScreenerProbeBattery(attempt_id=payload.attempt_id, **values))
+    return ShadowReviewObservationResponse(accepted=True)
 
 
 @router.post(
@@ -2581,12 +2861,86 @@ async def submit_shadow_review(
     return ShadowReviewObservationResponse(accepted=True)
 
 
+@router.post(
+    "/agent/{agent_id}/review-usage",
+    response_model=ScreeningReviewUsageResponse,
+)
+async def submit_review_usage(
+    agent_id: UUID,
+    payload: ScreeningReviewUsageRequest,
+    screener_hotkey: ScreenerDep,
+    session: SessionDep,
+) -> ScreeningReviewUsageResponse:
+    """Persist one attempt's review model usage without mutating its state.
+
+    Same ownership rules as the shadow-review telemetry: the caller must hold
+    the running, non-build-only attempt for this exact artifact, inside its
+    lease. A retry with identical content is accepted; a different second
+    report for the same attempt is refused rather than overwriting the first.
+    """
+    async with session.begin():
+        attempt = await get_screening_attempt(
+            session, attempt_id=payload.attempt_id, for_update=True
+        )
+        if (
+            attempt is None
+            or attempt.agent_id != agent_id
+            or attempt.screener_hotkey != screener_hotkey
+            or attempt.status != "running"
+            or attempt.build_only
+        ):
+            raise AgentNotScreenableError(
+                "review usage does not match an active screening attempt"
+            )
+        deadline = attempt.deadline
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=UTC)
+        if datetime.now(UTC) > deadline:
+            raise AgentNotScreenableError("review usage arrived after lease expiry")
+        agent = await get_agent_by_id(session, agent_id=agent_id)
+        if agent is None:
+            raise AgentNotFoundError(f"no agent with id={agent_id}")
+        if agent.sha256.lower() != payload.artifact_sha256 or (
+            attempt.artifact_sha256 is not None
+            and attempt.artifact_sha256.lower() != payload.artifact_sha256
+        ):
+            raise AgentNotScreenableError(
+                "review usage artifact does not match the claimed submission"
+            )
+        values = {
+            "agent_id": agent_id,
+            "screener_hotkey": screener_hotkey,
+            "artifact_sha256": payload.artifact_sha256,
+            "stages": [entry.model_dump(mode="json") for entry in payload.stages],
+            "total_input_tokens": payload.total_input_tokens,
+            "total_output_tokens": payload.total_output_tokens,
+            "total_cost_usd": Decimal(str(round(payload.total_cost_usd, 6))),
+            "elapsed_ms": payload.elapsed_ms,
+            "lineage_scope": payload.lineage_scope,
+            "budget_stop": (
+                payload.budget_stop.model_dump(mode="json")
+                if payload.budget_stop is not None
+                else None
+            ),
+        }
+        existing = await session.get(ScreeningReviewUsage, payload.attempt_id)
+        if existing is not None:
+            if any(getattr(existing, key) != value for key, value in values.items()):
+                raise AgentNotScreenableError(
+                    "review usage conflicts with the stored attempt telemetry"
+                )
+            return ScreeningReviewUsageResponse(accepted=True)
+        session.add(ScreeningReviewUsage(attempt_id=payload.attempt_id, **values))
+    return ScreeningReviewUsageResponse(accepted=True)
+
+
 @router.get(
     "/fanout-shadow-reviews/{shadow_id}/source",
     response_model=FanoutShadowSourceResponse,
 )
 async def get_fanout_shadow_source(
     shadow_id: UUID,
+    request: Request,
     session: SessionDep,
     storage: StorageDep,
     authorization: Annotated[str | None, Header()] = None,
@@ -2602,9 +2956,24 @@ async def get_fanout_shadow_source(
         policy_manifest_profile = row.policy_manifest_profile
         policy_manifest_rotation_id = row.policy_manifest_rotation_id
         policy_manifest_digest_value = row.policy_manifest_digest
+        requester_id = row.provider or "fanout-shadow-job"
+        requester_instance_id = row.provider_resource_id
+        attempt_id = row.attempt_id
     url = await storage.presigned_get_url(
         key=_artifact_key(agent_id),
         expires_in=int(_SOURCE_REVIEW_URL_TTL.total_seconds()),
+    )
+    await record_artifact_fetch(
+        session,
+        agent_id=agent_id,
+        endpoint=ENDPOINT_SCREENER_FANOUT_SHADOW,
+        requester_kind="screener",
+        requester_id=requester_id,
+        requester_instance_id=requester_instance_id,
+        lease_id=attempt_id,
+        artifact_sha256=artifact_sha256,
+        source_ip=client_ip(request),
+        detail=request_detail(request, served_source=True, shadow_id=str(shadow_id)),
     )
     return FanoutShadowSourceResponse(
         source_url_b64=base64.b64encode(url.encode()).decode(),
@@ -3153,8 +3522,8 @@ async def heartbeat(
     except ValueError as error:
         raise HTTPException(status_code=400, detail="invalid Content-Length") from error
     if (
-        claimed_bytes > _HEARTBEAT_MAX_BYTES
-        or len(await request.body()) > _HEARTBEAT_MAX_BYTES
+        claimed_bytes > HEARTBEAT_MAX_BYTES
+        or len(await request.body()) > HEARTBEAT_MAX_BYTES
     ):
         raise HTTPException(status_code=413, detail="heartbeat payload too large")
     if request_body.screener_hotkey != screener_hotkey:
@@ -3415,11 +3784,22 @@ async def queue(
     screener_hotkey: ScreenerDep,
     session: SessionDep,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    policy_only: Annotated[bool, Query()] = False,
 ) -> ScreenerQueueResponse:
-    """List completion-lane contenders, then least-scored pending agents."""
+    """List completion-lane contenders, then least-scored pending agents.
+
+    ``policy_only=true`` answers just ``required_policy_version`` with no items.
+    Workers read the policy before every claim, and running the full priority
+    query (with its per-agent score aggregates) only to discard the rows was a
+    standing load on the API at a two-second poll interval.
+    """
     response.headers["Cache-Control"] = "no-store"
     screener_policy = await _required_policy(session)
     required_policy = screener_policy.required_policy_version
+    if policy_only:
+        return ScreenerQueueResponse(
+            items=[], count=0, required_policy_version=required_policy
+        )
     rolling_qualified = exists(
         select(BenchmarkRolloutMember.agent_id)
         .join(BenchmarkRollout)
@@ -3661,7 +4041,9 @@ async def claim(
     screener_hotkey: ScreenerDep,
     session: SessionDep,
     policy_version: Annotated[int, Query(ge=1)],
-    canary_policy_version: Annotated[
+    # Accepted for wire compatibility with workers that still send it. Policy
+    # canaries and scored-policy rescreens are retired, so it selects nothing.
+    canary_policy_version: Annotated[  # noqa: ARG001
         int | None, Query(ge=1, le=SCREENING_POLICY_VERSION)
     ] = None,
     limit: Annotated[int, Query(ge=1, le=20)] = 1,
@@ -3770,7 +4152,6 @@ async def claim(
                     return _empty_claim(
                         response, reason=empty_reason, required_policy=required_policy
                     )
-                queue_settings = await resolve_queue_policy_settings(session)
                 binding = await resolve_claim_binding()
                 claimed = await claim_screening_attempts(
                     session,
@@ -3779,13 +4160,7 @@ async def claim(
                     ttl=lease_ttl,
                     limit=limit,
                     netuid=expected_netuid(),
-                    deferred_review_mode=queue_settings.deferred_source_review.mode,
-                    integrity_double_check_mode=(
-                        queue_settings.deferred_source_review.integrity_double_check_mode
-                    ),
                     review_settings_binding=binding,
-                    review_settings_enrolled_node_id=node_id,
-                    canary_policy_version=canary_policy_version,
                     claim_lock_held=True,
                 )
                 bound = await _bind_claim_runtime_leases(session, claimed)
@@ -3806,7 +4181,6 @@ async def claim(
                     return _empty_claim(
                         response, reason=empty_reason, required_policy=required_policy
                     )
-                queue_settings = await resolve_queue_policy_settings(session)
                 binding = await resolve_claim_binding()
                 claimed = await claim_screening_attempts(
                     session,
@@ -3815,13 +4189,7 @@ async def claim(
                     ttl=lease_ttl,
                     limit=limit,
                     netuid=expected_netuid(),
-                    deferred_review_mode=queue_settings.deferred_source_review.mode,
-                    integrity_double_check_mode=(
-                        queue_settings.deferred_source_review.integrity_double_check_mode
-                    ),
                     review_settings_binding=binding,
-                    review_settings_enrolled_node_id=node_id,
-                    canary_policy_version=canary_policy_version,
                 )
                 bound = await _bind_claim_runtime_leases(session, claimed)
     except _ScorerCohortUnavailableError:
@@ -3832,6 +4200,14 @@ async def claim(
             reason="scorer_cohort_unavailable",
             required_policy=required_policy,
         )
+    # The runtime probe must run at the harness cap scored leases carry, read
+    # from the same live board, so a screening OOM and a scored OOM mean the
+    # same thing (docs/RUNTIME-ENVELOPE.md).
+    sandbox_memory_limit_mib = (
+        await request.app.state.inference_concurrency_settings.resolve(
+            getattr(request.app.state, "session_maker", None)
+        )
+    ).benchmark_runtime.sandbox_memory_limit_mib
     items = [
         ScreenerQueueItem(
             agent_id=agent.agent_id,
@@ -3885,6 +4261,8 @@ async def claim(
                 )
                 else None
             ),
+            lineage_parent_agent_id=attempt.lineage_parent_agent_id,
+            sandbox_memory_limit_mib=sandbox_memory_limit_mib,
         )
         for agent, attempt, duplicate_of in claimed
     ]
@@ -3992,6 +4370,228 @@ async def agent_artifact(
         download_url=url,
         expires_at=datetime.now(UTC) + _ARTIFACT_URL_TTL,
     )
+
+
+@router.post(
+    "/agent/{agent_id}/review-lineage",
+    response_model=ReviewLineagePacket,
+    responses={
+        401: {"description": "Missing/invalid screener auth."},
+        404: {"description": "No agent with the given id."},
+        409: {
+            "description": (
+                "No active attempt, no lineage parent, an unreadable parent "
+                "artifact, or a packet that changed after it was bound."
+            )
+        },
+    },
+)
+async def agent_review_lineage(
+    agent_id: UUID,
+    request: Request,
+    response: Response,
+    screener_hotkey: ScreenerDep,
+    session: SessionDep,
+    storage: StorageDep,
+    attempt_id: Annotated[UUID, Query()],
+    instance_id: Annotated[str | None, Query(pattern=_INSTANCE_ID_PATTERN)] = None,
+) -> ReviewLineagePacket:
+    """Bind and return the lineage-scoped review packet for one leased attempt.
+
+    The packet is the diff from the attempt's lineage parent plus the prior
+    rulings and the parent's automated findings. The first fetch binds its
+    scope and digest to the attempt; a later fetch that would produce a
+    different packet (a ruling landed mid-attempt) is refused, so the worker
+    falls back to an ordinary full review rather than mixing two histories.
+    """
+    response.headers["Cache-Control"] = "no-store"
+
+    def _active(attempt: ScreeningAttempt | None) -> ScreeningAttempt:
+        if (
+            attempt is None
+            or attempt.agent_id != agent_id
+            or attempt.screener_hotkey != screener_hotkey
+            or attempt.status != "running"
+        ):
+            raise AgentNotScreenableError(
+                "lineage packet does not match an active screening attempt"
+            )
+        deadline = attempt.deadline
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=UTC)
+        if datetime.now(UTC) > deadline:
+            raise AgentNotScreenableError("screening attempt lease has expired")
+        return attempt
+
+    async with session.begin():
+        agent = await get_agent_by_id(session, agent_id=agent_id)
+        if agent is None:
+            raise AgentNotFoundError(f"no agent with id={agent_id}")
+        attempt = _active(await get_screening_attempt(session, attempt_id=attempt_id))
+        reference_mode = (
+            await resolve_queue_policy_settings(session)
+        ).lineage_reference_mode
+        already_bound = attempt.lineage_packet_sha256 is not None
+        # Released bases are considered only before the first bind; a bound
+        # attempt already names the reference it was reviewed against.
+        consider_bases = reference_mode == "released_base" and not already_bound
+        if attempt.lineage_parent_agent_id is None and not consider_bases:
+            raise AgentNotScreenableError("screening attempt has no lineage parent")
+        claimed_context: ReviewLineageContext | None = None
+        if attempt.lineage_parent_agent_id is not None:
+            try:
+                claimed_context = await load_review_lineage(
+                    session, agent=agent, attempt=attempt
+                )
+            except ReviewLineageUnavailableError as error:
+                raise AgentNotScreenableError(
+                    f"lineage packet unavailable: {error}"
+                ) from error
+        agent_sha256 = agent.sha256
+    # Artifact reads and the diff run with no transaction open: storage and
+    # archive parsing must not hold a database connection.
+    contexts: dict[str, ReviewLineageContext] = {}
+    claimed_packet: ReviewLineagePacket | None = None
+    try:
+        if claimed_context is not None:
+            claimed_packet = await assemble_review_lineage_packet(
+                claimed_context, storage
+            )
+            contexts[claimed_packet.packet_sha256] = claimed_context
+        alternates: list[ReviewLineagePacket] = []
+        if consider_bases and (
+            claimed_packet is None or claimed_packet.scope.value == "full"
+        ):
+            declared = await read_declared_references(agent_id, agent_sha256, storage)
+            base_contexts: list[ReviewLineageContext] = []
+            if not declared.empty:
+                async with session.begin():
+                    locked = await get_agent_by_id(session, agent_id=agent_id)
+                    current = _active(
+                        await get_screening_attempt(session, attempt_id=attempt_id)
+                    )
+                    if locked is None:
+                        raise AgentNotFoundError(f"no agent with id={agent_id}")
+                    for base in await resolve_declared_references(
+                        session,
+                        agent=locked,
+                        shas=set(declared.shas),
+                        agent_ids=set(declared.agent_ids),
+                        name_versions=set(declared.name_versions),
+                        limit=_MAX_DECLARED_BASES,
+                    ):
+                        if len(base_contexts) >= _MAX_DECLARED_BASES:
+                            break
+                        if (
+                            claimed_context is not None
+                            and base.agent_id == claimed_context.parent_agent_id
+                        ):
+                            continue
+                        try:
+                            base_contexts.append(
+                                await load_review_lineage(
+                                    session,
+                                    agent=locked,
+                                    attempt=current,
+                                    parent_id=base.agent_id,
+                                )
+                            )
+                        except ReviewLineageUnavailableError:
+                            continue
+            for base_context in base_contexts:
+                try:
+                    candidate = await assemble_review_lineage_packet(
+                        base_context, storage
+                    )
+                except ReviewLineageUnavailableError:
+                    continue
+                contexts[candidate.packet_sha256] = base_context
+                alternates.append(candidate)
+        packet = choose_reference_packet(claimed_packet, alternates)
+    except ReviewLineageUnavailableError as error:
+        raise AgentNotScreenableError(f"lineage packet unavailable: {error}") from error
+    if packet is None:
+        raise AgentNotScreenableError("no lineage reference narrows this review")
+    context = contexts[packet.packet_sha256]
+    async with session.begin():
+        attempt = _active(
+            await get_screening_attempt(session, attempt_id=attempt_id, for_update=True)
+        )
+        if attempt.lineage_packet_sha256 is None:
+            # A ruling can land between building the packet and taking this
+            # lock; re-read the history under the lock and refuse to bind a
+            # packet that no longer matches it (the worker retries or falls
+            # back to a full review).
+            locked_agent = await get_agent_by_id(
+                session, agent_id=agent_id, for_update=True
+            )
+            if locked_agent is None:
+                raise AgentNotFoundError(f"no agent with id={agent_id}")
+            # The packet was diffed against the candidate read before the
+            # artifact work; bind only if that is still the candidate.
+            if (
+                locked_agent.sha256 != agent_sha256
+                or packet.artifact_sha256 != agent_sha256
+            ):
+                raise AgentNotScreenableError(
+                    "lineage candidate changed while the packet was built"
+                )
+            try:
+                fresh = await load_review_lineage(
+                    session,
+                    agent=locked_agent,
+                    attempt=attempt,
+                    parent_id=context.parent_agent_id,
+                )
+            except ReviewLineageUnavailableError as error:
+                raise AgentNotScreenableError(
+                    f"lineage packet unavailable: {error}"
+                ) from error
+            if fresh.history_digest() != context.history_digest():
+                raise AgentNotScreenableError(
+                    "lineage history moved while the packet was built"
+                )
+            attempt.lineage_parent_agent_id = context.parent_agent_id
+            attempt.lineage_scope = packet.scope.value
+            attempt.lineage_packet_sha256 = packet.packet_sha256
+            attempt.lineage_full_review_reasons = [
+                reason.value for reason in packet.full_review_reasons
+            ]
+            attempt.lineage_reference_kind = context.reference_kind
+            attempt.lineage_changed_file_count = packet.changed_file_count
+            attempt.lineage_changed_line_count = packet.changed_line_count
+        elif attempt.lineage_packet_sha256 != packet.packet_sha256:
+            raise AgentNotScreenableError(
+                "lineage packet changed after it was bound to this attempt"
+            )
+    logger.info(
+        "screener=%s bound lineage packet agent_id=%s attempt_id=%s parent=%s "
+        "scope=%s changed_files=%d rulings=%d findings=%d",
+        screener_hotkey,
+        agent_id,
+        attempt_id,
+        packet.parent.agent_id,
+        packet.scope.value,
+        packet.changed_file_count,
+        len(packet.rulings),
+        len(packet.findings),
+    )
+    for audited in (agent_id, packet.parent.agent_id):
+        await record_artifact_fetch(
+            session,
+            agent_id=audited,
+            endpoint=ENDPOINT_SCREENER_REVIEW_LINEAGE,
+            requester_kind="screener",
+            requester_id=screener_hotkey,
+            requester_instance_id=instance_id,
+            lease_id=attempt_id,
+            artifact_sha256=(
+                agent_sha256 if audited == agent_id else packet.parent.artifact_sha256
+            ),
+            source_ip=client_ip(request),
+            detail=request_detail(request),
+        )
+    return packet
 
 
 @router.post(
@@ -4525,6 +5125,65 @@ _SEED_PROBE_PUBLIC_REASONS: Final[dict[str, str]] = {
 }
 
 
+# Tool-catalog probe rejections. From bench v18 a scored case offers up to
+# the contract's maximum tool catalog; a harness that copies all of it into
+# each model request overflows the scoring model's context window on every
+# such case (DITTO-2564). The guidance names the limit, not the probe payload.
+_TOOL_CATALOG_PROBE_PUBLIC_REASONS: Final[dict[str, str]] = {
+    TOOL_CATALOG_CONTEXT_OVERFLOW: (
+        "Given a full-size benchmark tool catalog, the application sent a model "
+        "request longer than the scoring model's 131,072-token context window. "
+        "Scored cases can offer thousands of tools; send the model only the "
+        "tools a turn needs (search or defer the rest) instead of the whole "
+        "catalog."
+    ),
+}
+
+
+_STATIC_CATEGORY_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
+_STATIC_LOCATION_RE = re.compile(
+    r"[A-Za-z0-9_.][A-Za-z0-9_./ -]{0,159}(?::[0-9]{1,10})?"
+)
+
+
+def _static_malicious_source_public_reason(detail: str) -> str:
+    """Public text for a static safety reject, with only well-formed locations.
+
+    The worker detail is ``static safety check matched categories=[a, b]
+    locations=[path:line, ...]; ...`` (``static_malicious_source_detail`` in
+    the screener). Paths come from the miner's own archive and the check runs
+    before any build, so they can carry no build secret. Still, only a strict
+    ``path:line`` shape and lowercase category slugs pass through, and no
+    other worker text is echoed.
+    """
+    match = re.match(
+        # A truncated detail keeps its complete tokens; the per-token checks
+        # below drop a partial final location.
+        r"static safety check matched categories=\[([^\]]{0,400})\] "
+        r"locations=\[([^\]]{0,1400})(?:\]|$)",
+        detail.strip(),
+    )
+    categories: list[str] = []
+    locations: list[str] = []
+    if match is not None:
+        categories = [
+            item.strip()
+            for item in match.group(1).split(",")
+            if _STATIC_CATEGORY_RE.fullmatch(item.strip())
+        ][:8]
+        locations = [
+            item.strip()
+            for item in match.group(2).split(",")
+            if _STATIC_LOCATION_RE.fullmatch(item.strip()) and ".." not in item
+        ][:8]
+    reason = "Static safety check found malicious-source patterns before execution"
+    if categories:
+        reason += f" ({', '.join(categories)})"
+    if locations:
+        reason += f" at {', '.join(locations)}"
+    return reason + ". Remove the flagged code or make it unreachable, then resubmit."
+
+
 def _public_screening_reason(detail: str, reason_code: str | None = None) -> str:
     """Map untrusted screener detail to a stable, public-safe failure category.
 
@@ -4534,8 +5193,12 @@ def _public_screening_reason(detail: str, reason_code: str | None = None) -> str
     """
     if reason_code is not None and reason_code in _SEED_PROBE_PUBLIC_REASONS:
         return _SEED_PROBE_PUBLIC_REASONS[reason_code]
+    if reason_code is not None and reason_code in _TOOL_CATALOG_PROBE_PUBLIC_REASONS:
+        return _TOOL_CATALOG_PROBE_PUBLIC_REASONS[reason_code]
     if reason_code == "exact-cross-miner-duplicate":
         return "Artifact is an exact duplicate of another miner submission"
+    if reason_code == STATIC_MALICIOUS_SOURCE:
+        return _static_malicious_source_public_reason(detail)
     if reason_code == "container-harness-contract":
         match = _CONTAINER_CONTRACT_DIAGNOSTIC_RE.match(detail.strip())
         if match is not None:
@@ -4606,11 +5269,31 @@ def _public_screening_reason(detail: str, reason_code: str | None = None) -> str
             "automatically with backoff for a limited time, then held for an "
             "operator retry."
         )
+    if reason_code == L2_LATE_RESULT:
+        return (
+            "Ditto's private source review ran out of time before it finished. "
+            "This is operator-owned and is retried automatically once; if it "
+            "runs out of time again it is held for an operator retry."
+        )
+    if reason_code == IMAGE_UPLOAD_PLATFORM_UNAVAILABLE:
+        return (
+            "Ditto's platform was briefly unavailable while the screened image "
+            "was being stored. This is operator-owned and is retried "
+            "automatically with backoff for a limited time, then held for an "
+            "operator retry."
+        )
     if reason_code == WORKER_CLAIM_NOT_STARTED:
         return (
             "The screening worker released this submission before starting it. "
             "This is operator-owned and is retried automatically with backoff for "
             "a limited time, then held for an operator retry."
+        )
+    if reason_code == EXECUTOR_ISOLATION_UNAVAILABLE:
+        return (
+            "Screening executor isolation was unavailable before screening "
+            "completed. This is operator-owned and is retried automatically up "
+            "to three times with backoff; if it persists it is held for an "
+            "operator retry."
         )
     if reason_code == SOURCE_REVIEW_CONFIRMED_VIOLATION:
         return (
@@ -4957,7 +5640,12 @@ def _backfill_private_failure_feedback(
         attempt.failure_lane = (
             "buildkit"
             if payload.reason_code
-            in {"docker-build", "docker-build-infrastructure", "docker-build-timeout"}
+            in {
+                "docker-build",
+                "docker-build-infrastructure",
+                "docker-build-timeout",
+                EXECUTOR_ISOLATION_UNAVAILABLE,
+            }
             else "screening"
         )
     attempt.failure_captured_at = datetime.now(UTC)
@@ -5277,6 +5965,11 @@ async def submit_result(
         ):
             raise ScreenerAuthError("completion receipt signature did not verify")
 
+    # Every attempt is build-only once source review is retired; the legacy
+    # deferred marker only distinguishes the signed execution mode below.
+    mechanical_attempt = bool(
+        reported_attempt is not None and reported_attempt.build_only
+    )
     deferred_mechanical_admission = bool(
         reported_attempt is not None
         and reported_attempt.build_only
@@ -5361,17 +6054,31 @@ async def submit_result(
     elif outcome_value == "pass_inconclusive":
         target = AgentStatus.EVALUATING
         public_reason = (
-            "Mechanical admission passed; deep source review deferred until score "
-            "qualification"
-            if deferred_mechanical_admission
+            MECHANICAL_ADMISSION_PUBLIC_REASON
+            if mechanical_attempt
             else "Bounded source review exhausted; admitted for scoring"
         )
+    elif (
+        payload.outcome == ScreenResultOutcome.INCONCLUSIVE
+        and inconclusive_requires_operator_review(payload.reason_code)
+        and not (reported_attempt is not None and reported_attempt.build_only)
+    ):
+        # A reviewer non-verdict: the source review ran and could not decide.
+        # It neither passes nor rejects the submission, and retrying the same
+        # artifact under the same policy has no reason to conclude otherwise,
+        # so hold it as an active screening quarantine. Nothing resolves that
+        # row automatically; an operator releases, rejects, or rescreens it.
+        # (A build-only attempt, deferred mechanical admission included, ran no
+        # source review and cannot hold.)
+        target = AgentStatus.QUARANTINED
+        public_reason = INCONCLUSIVE_OPERATOR_REVIEW_PUBLIC_REASON
     elif payload.outcome == ScreenResultOutcome.INCONCLUSIVE:
-        # Inconclusive remains a NON-verdict: it neither passes nor rejects the
-        # submission. Persist the completed attempt and park it for an exact
-        # operator-issued retry.
+        # An infrastructure fault the worker carried as ``inconclusive`` (a
+        # provider or transport failure after an earlier finding, or the
+        # signed-runtime preflight). Persist the completed attempt and park it
+        # for an exact operator-issued retry.
         target = AgentStatus.SCREENING_FAILED
-        public_reason = "Screening was inconclusive; manual retry required"
+        public_reason = INCONCLUSIVE_RETRY_PUBLIC_REASON
     elif payload.outcome == ScreenResultOutcome.QUARANTINE:
         # A build-only attempt rebuilds an already-adjudicated submission's
         # prerequisites and runs no source review, so it must not be able to
@@ -5481,6 +6188,7 @@ async def submit_result(
             and outcome_value in {"pass", "pass_inconclusive", "inconclusive"}
             else "expired"
             if payload.outcome == ScreenResultOutcome.INCONCLUSIVE
+            and target != AgentStatus.QUARANTINED
             else "quarantined"
             if target == AgentStatus.QUARANTINED or outcome_value == "quarantine"
             else "passed"
@@ -5607,33 +6315,9 @@ async def submit_result(
             target = AgentStatus.REJECTED
             public_reason = payload.adjudication.reason
             attempt_status = "rejected"
-        if (
-            payload.policy_version >= 13
-            and not deferred_attempt_lifecycle
-            and _completes_static_review(payload)
-            and (
-                attempt.reason_code == VERIFICATION_INCOMPLETE_UNREVIEWABLE
-                or (
-                    agent.status in _SCREENABLE_STATUSES
-                    and await complete_static_inconclusive_count(
-                        session,
-                        agent_id=agent_id,
-                        policy_version=payload.policy_version,
-                    )
-                    + 1
-                    >= V2_COMPLETE_STATIC_REVIEWS
-                )
-            )
-        ):
-            # Policy v13 has no indefinite INCONCLUSIVE outcome: a mandatory
-            # verification still incomplete after the published retries is
-            # V2, a terminal REJECT with violation_proven false. The worker's
-            # signed inconclusive evidence is kept below; only the outcome
-            # and its code change.
-            target = AgentStatus.REJECTED
-            public_reason = V2_UNREVIEWABLE_PUBLIC_REASON
-            attempt_status = "rejected"
-            stored_reason_code = VERIFICATION_INCOMPLETE_UNREVIEWABLE
+        # An inconclusive source review is a failed verification attempt, not
+        # evidence against the artifact. Repeated failures stay parked for an
+        # operator; they never acquire rejection authority by being counted.
         confirmed_reason = _confirmed_violation_reason(
             payload, artifact_sha256=agent.sha256
         )
@@ -5770,6 +6454,19 @@ async def submit_result(
                 )
             )
         ) and agent.status in (AgentStatus.SCORED, AgentStatus.LIVE)
+        if (
+            payload.outcome == ScreenResultOutcome.INCONCLUSIVE
+            and target == AgentStatus.QUARANTINED
+            and retain_scored_policy_rescreen
+        ):
+            # A released scored policy canary keeps its board position until
+            # L4 clears or rejects it, so a reviewer non-verdict here cannot
+            # move the agent into the quarantine court (whose resolvers need
+            # a ``quarantined`` agent). Keep the one-row rollout's existing
+            # contract: record the evidence and pause for an operator retry.
+            target = AgentStatus.SCREENING_FAILED
+            public_reason = INCONCLUSIVE_RETRY_PUBLIC_REASON
+            attempt_status = "expired"
         if late_deferred_result:
             # An operator resolution is authoritative. A screener response that
             # was already in flight may finish after clear/reject; retain its
@@ -5937,9 +6634,14 @@ async def submit_result(
                 else "paused"
             )
         if target == AgentStatus.QUARANTINED or records_review_evidence:
-            if target == AgentStatus.QUARANTINED and (
-                payload.manifest_digest is None or payload.reason_code is None
+            if (
+                target == AgentStatus.QUARANTINED
+                and payload.outcome != ScreenResultOutcome.INCONCLUSIVE
+                and (payload.manifest_digest is None or payload.reason_code is None)
             ):
+                # An inconclusive hold may arrive without a review binding
+                # (no audit); it falls back to the inconclusive sentinels
+                # below instead of being refused.
                 raise AgentNotScreenableError(
                     "quarantine result is missing bounded evidence"
                 )
@@ -5954,9 +6656,6 @@ async def submit_result(
             if existing_quarantine is None:
                 evidence_deferred = target != AgentStatus.QUARANTINED or (
                     deferred_attempt_lifecycle
-                )
-                v2_unreviewable = (
-                    stored_reason_code == VERIFICATION_INCOMPLETE_UNREVIEWABLE
                 )
                 confirmed_violation = (
                     target == AgentStatus.REJECTED
@@ -6000,9 +6699,7 @@ async def submit_result(
                         status="resolved" if evidence_deferred else "active",
                         resolved_at=resolved_at,
                         resolved_by=(
-                            "platform:v13-v2-unreviewable"
-                            if v2_unreviewable
-                            else "platform:v13-confirmed-violation"
+                            "platform:v13-confirmed-violation"
                             if confirmed_violation
                             else "platform:deferred-source-review"
                             if evidence_deferred
@@ -6010,15 +6707,13 @@ async def submit_result(
                         ),
                         resolution=(
                             "reject"
-                            if v2_unreviewable or confirmed_violation
+                            if confirmed_violation
                             else "rescreen"
                             if evidence_deferred
                             else None
                         ),
                         resolution_reason=(
-                            V2_UNREVIEWABLE_PUBLIC_REASON
-                            if v2_unreviewable
-                            else public_reason
+                            public_reason
                             if confirmed_violation
                             else payload.adjudication.reason
                             if payload.adjudication is not None
@@ -6029,14 +6724,19 @@ async def submit_result(
                             if late_deferred_result
                             else "Evidence retained on the score-qualified ATH review"
                             if deferred_attempt_lifecycle
-                            else "Deep source review deferred until score qualification"
-                            if deferred_mechanical_admission
+                            else MECHANICAL_ADMISSION_PUBLIC_REASON
+                            if mechanical_attempt
                             else (
                                 "Source-review evidence retained on an admitted "
                                 "submission"
                             )
                             if payload.review_notes is not None
                             and outcome_value == "pass"
+                            else (
+                                "Screening did not complete; manual review or retry "
+                                "required"
+                            )
+                            if target == AgentStatus.SCREENING_FAILED
                             else "Bounded source review exhausted; admitted for scoring"
                         )
                         if evidence_deferred
@@ -6148,16 +6848,13 @@ async def submit_result(
                 agent.dataset_run_size = dataset_run_size
                 agent.dataset_seed_block = seed_block
                 agent.dataset_seed_block_hash = seed_block_hash
-        if attempt is not None and (
-            records_review_evidence
-            or (
+        if attempt is not None and _appends_automated_review_event(
+            records_review_evidence=records_review_evidence,
+            deferred_deep_hold=(
                 deferred_deep_attempt and agent.status == AgentStatus.ATH_PENDING_REVIEW
-            )
-            or (
-                outcome_value == "pass"
-                and not attempt.build_only
-                and not payload.policy_only
-            )
+            ),
+            outcome_value=outcome_value,
+            build_only=attempt.build_only,
         ):
             review_quarantine = await session.scalar(
                 select(ScreeningQuarantine).where(
@@ -6191,24 +6888,8 @@ async def submit_result(
                 reason_code=stored_reason_code,
                 reason=public_reason,
             )
-        if (
-            not late_deferred_result
-            and not deferred_attempt_lifecycle
-            and agent.status == AgentStatus.SCREENING_FAILED
-            and attempt.status in {"expired", "failed"}
-            and await authorize_automatic_review_retry(
-                session,
-                agent=agent,
-                attempt=attempt,
-                reason_code=attempt.reason_code,
-                now=datetime.now(UTC),
-            )
-            is not None
-        ):
-            # Same pairing as the operator retry: the failed attempt keeps its
-            # code; the agent no longer advertises it.
-            agent.screening_reason = AUTO_REVIEW_RETRY_PUBLIC_REASON
-            agent.screening_reason_code = None
+        # Failed and inconclusive reviews consume their one dispatch. Only
+        # Backroom's guarded manual retry may mint a latest-attempt override.
         result_status = agent.status
 
     try:

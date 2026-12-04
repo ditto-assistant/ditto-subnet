@@ -129,10 +129,14 @@ dashboard surfaces separately, so neither surface reruns for an unrelated
 Platform component.
 
 The later DittoBench scorer build publishes one native child on each of the
-organization-configured GitHub-hosted `ubuntu-24.04-release-8core` and
-`ubuntu-24.04-release-arm64-8core` runners. Both are in the
-`release-larger-runners` group, which is limited to this repository and
-`release.yml` on `main`; each architecture is capped at one concurrent runner.
+standard GitHub-hosted `ubuntu-24.04` and `ubuntu-24.04-arm` runners. It
+previously used the organization-configured `ubuntu-24.04-release-8core` and
+`ubuntu-24.04-release-arm64-8core` larger runners in the
+`release-larger-runners` group (limited to this repository and `release.yml`
+on `main`, one concurrent runner per architecture). On 2026-11-29 that pool
+stopped serving jobs and the v0.508.2 release queued indefinitely, so both
+children moved to the standard runners per the fallback rule below. Moving
+them back requires an organization admin to confirm the pool and its billing.
 The fan-in job combines those immutable digests into the canonical
 multi-platform index. This avoids running the cgo/tree-sitter arm64 compile
 through QEMU: it took 2m38s under emulation in v0.62.2 versus 19.4s in a
@@ -260,3 +264,20 @@ Merging application source performs semantic release and automatic runtime
 deployment. Infrastructure remains separate: Terraform apply, first-boot
 Ansible convergence, and initial secret population are explicit operator
 actions backed by a reviewed plan.
+
+
+## Generator scorer pull updates
+
+`publish-generator-scorer` publishes a signed native scorer bundle after the
+exact-source release gates. The generator scorer VM polls its own protocol-1
+channel every minute; it verifies the digest and release identity, prepares the
+sandbox images, drains its current lease and activates with rollback. See
+`services/dittobench-api/docs/challenge-scorer.md` for adoption and recovery.
+
+Datagen publication reuses the successful exact-source gate SHA instead of
+running the full suite a second time. The publication script verifies ancestry
+and an unchanged module tree, permitting only the literal semantic-release
+version stamp. Any other source change refuses reuse. Standalone invocation
+still runs the full suite, and publication always reruns the known vector and
+builds the image from the tagged source. This removes the second ~20-minute
+suite observed in the October 27 release without removing the merge gate.

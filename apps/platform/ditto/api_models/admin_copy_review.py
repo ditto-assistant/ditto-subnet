@@ -32,6 +32,20 @@ class AdminDeferredReviewEvidence(BaseModel):
     review_audit: ScreenReviewAudit | None = None
 
 
+class AdminCopyReviewReferenceRelease(BaseModel):
+    """Publication of a copy hold's reference, relative to the held upload."""
+
+    reference_agent_id: UUID
+    published_at: datetime | None = None
+    """Earliest public release of the reference's exact artifact. It can
+    postdate the held upload."""
+    public_before_upload: bool
+    """``published_at`` is at or before the held agent's upload."""
+    source: Literal["recorded", "derived"]
+    """``recorded`` at hold open, or ``derived`` at read time for a hold
+    opened before the fact was recorded."""
+
+
 class AdminCopyReviewEvidence(BaseModel):
     review_kind: Literal[
         "copy", "benchmark_overfit", "deferred_source_review", "anomalous_score"
@@ -90,6 +104,11 @@ class AdminCopyReviewEvidence(BaseModel):
     Same caveat as ``AdminCopyReviewItem.miner_coldkey``: one signal, not proof."""
     duplicate_of_submitted_at: datetime | None = None
     deferred_review: AdminDeferredReviewEvidence | None = None
+    reference_public_release: AdminCopyReviewReferenceRelease | None = None
+    """Whether ``duplicate_of`` was publicly released when the held agent
+    uploaded (SN-499). ``None`` when the hold names no reference. Evidence
+    for queue priority only; the copy gate's alibi test still decides whether
+    the release explains the match."""
 
 
 class AdminCopySimilarityEvidence(BaseModel):
@@ -103,6 +122,28 @@ class AdminCopySimilarityEvidence(BaseModel):
     containment: float | None
     above_threshold: bool
     decision_role: str
+
+
+class AdminCopyLanguageInventory(BaseModel):
+    """Private per-artifact language mix of the fingerprinted members.
+
+    Counts are keyed by a fixed language label (``rust``, ``python``,
+    ``typescript``, ``go``, ``unknown``, ...) detected from file extension,
+    file name, or a ``#!`` line; never a path or any content. Members dropped
+    as stock starter-kit content or generated lockfiles are counted only in
+    ``excluded_*``. The normalized-source and prompt channels canonicalize
+    Rust/C-style syntax, so an artifact that is mostly another language gets
+    weaker evidence from them: a miss there is not exculpatory. Provenance
+    only; it never changes a decision.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    version: str
+    files: dict[str, int]
+    bytes: dict[str, int]
+    excluded_files: int | None = None
+    excluded_bytes: int | None = None
 
 
 class AdminCopyReviewCurrentComparison(BaseModel):
@@ -130,6 +171,10 @@ class AdminCopyReviewCurrentComparison(BaseModel):
     triggered: bool
     triggered_signal: str | None
     current_decision: str
+    candidate_languages: AdminCopyLanguageInventory | None = None
+    """Held agent's language inventory; null when not recorded for the row."""
+    reference_languages: AdminCopyLanguageInventory | None = None
+    """Matched agent's language inventory; null when not recorded for the row."""
 
 
 class AdminCopyReviewComparisonUnavailable(BaseModel):
@@ -196,6 +241,11 @@ class AdminCopyReviewList(BaseModel):
         | None
     ) = None
     """Echo of the applied ``review_kind`` filter; ``None`` means every kind."""
+
+    order: Literal["oldest", "public_reference_first"] = "oldest"
+    """Echo of the applied order. ``public_reference_first`` lists holds whose
+    reference was public before the held upload first, each tier oldest first
+    (SN-499)."""
 
     generation: Literal["active", "rollout", "history", "all"]
     active_bench_version: int = Field(ge=1)
@@ -306,6 +356,28 @@ class AdminCopyReviewOpenResponse(BaseModel):
     reopened: bool
 
 
+class AdminSeasonRetestOutcome(BaseModel):
+    """What a clear queued so the hold cannot expire the agent's scores.
+
+    Bench v16+ scores count for two dueling seasons. A clear that leaves the
+    agent scored with less than a full quorum in the open season queues one
+    platform re-test per accepted score on that season (free to the miner).
+    """
+
+    queued: int = 0
+    already_current: int = 0
+    busy: int = 0
+    """Scores with a re-test of another basis already open (left alone)."""
+    replaced: int = 0
+    bench_version: int | None = None
+    dueling_season_id: UUID | None = None
+    catch_up_source: Literal["ath_clear"] | None = None
+    skipped: str | None = None
+    """Why nothing was queued (no open season, quorum already current, ...)."""
+    error: str | None = None
+    """The re-test write failed; the clear itself still landed."""
+
+
 class AdminCopyReviewResolveResponse(BaseModel):
     review: AdminCopyReviewItem
     agent_status: str
@@ -313,6 +385,9 @@ class AdminCopyReviewResolveResponse(BaseModel):
     reconciled_quarantine_ids: list[UUID] = Field(default_factory=list)
     """Active screening quarantines a terminal reject closed atomically with
     the ruling; each keeps its own resolution and review-event audit rows."""
+    season_retest: AdminSeasonRetestOutcome | None = None
+    """A non-idempotent ``clear`` only: the dueling-season re-test it queued
+    (:func:`ditto.api_server.dueling_seasons.queue_cleared_hold_retest`)."""
 
 
 class AdminCopyReviewPrecedent(BaseModel):

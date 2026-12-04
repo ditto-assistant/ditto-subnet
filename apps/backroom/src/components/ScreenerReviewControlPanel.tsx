@@ -1,16 +1,13 @@
 import { useServerFn } from '@tanstack/react-start'
-import { AlertTriangle, Bot, CheckCircle2, Clock3, LockKeyhole, RefreshCw } from 'lucide-react'
+import { AlertTriangle, Bot, CheckCircle2, Clock3, RefreshCw } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import type {
-  QueuePolicySettingsControl,
   ScreenerReviewControl,
   ScreenerReviewSettings,
 } from '../lib/admin.schemas'
-import { INTEGRITY_DOUBLE_CHECK_SCOPE, QUEUE_POLICY_CONFIRMATION } from '../lib/admin.schemas'
+import { INTEGRITY_DOUBLE_CHECK_SCOPE } from '../lib/admin.schemas'
 import {
   getScreenerReviewControl,
-  getQueuePolicyControl,
-  updateQueuePolicySettings,
   updateScreenerReviewSettings,
 } from '../server/admin.functions'
 
@@ -45,6 +42,11 @@ const defaults: ScreenerReviewSettings = {
   fanout_shadow_daily_cost_usd: 20,
   fanout_shadow_global_concurrency: 1,
   fanout_shadow_reserved_targon_slots: 1,
+  probe_battery_mode: 'off',
+  probe_battery_timeout_seconds: 120,
+  probe_review_mode: 'off',
+  probe_review_timeout_seconds: 420,
+  probe_review_max_cost_usd: 1,
   source_review_reasoning_effort: 'high',
   source_review_model: 'openai/gpt-5.6-luna',
   source_review_timeout_seconds: 1_800,
@@ -103,341 +105,11 @@ function NumericField({
   )
 }
 
-const DEFERRED_MODE_DESCRIPTION = {
-  off: 'Legacy full source review runs before scoring.',
-  observe:
-    'Full source review still runs before scoring while the platform records which submissions would qualify for deferred review.',
-  enforce:
-    'Cheap admission and prescoring run first; top-five entrants and configured score anomalies then receive deep source review.',
-  bypass:
-    'No source review at all: cheap admission only, no post-score qualification, no holds. Copy/plagiarism enforcement is a separate path and stays armed.',
-} as const
-
-const INTEGRITY_DOUBLE_CHECK_DESCRIPTION = {
-  off: 'No second review. Top-five rows keep the review they were admitted on.',
-  observe: 'Records which top-five rows would be double-checked, once per agent, without holding them.',
-  enforce: `Holds each new top-five row once for a deep review pinned to the ${INTEGRITY_DOUBLE_CHECK_SCOPE} reviewer posture. A clean pass restores it; anything else is an operator hold.`,
-} as const
-
-function DeferredSourceReviewPolicy({
-  initialState,
-  readOnly,
-}: {
-  initialState: QueuePolicySettingsControl
-  readOnly: boolean
-}) {
-  const fetchPolicy = useServerFn(getQueuePolicyControl)
-  const applyPolicy = useServerFn(updateQueuePolicySettings)
-  const [state, setState] = useState(initialState)
-  const [settings, setSettings] = useState(initialState.effective.settings)
-  const [reason, setReason] = useState('')
-  const [confirmation, setConfirmation] = useState('')
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
-  const deferred = settings.deferred_source_review
-  const deferredValid = Number.isInteger(deferred.min_cohort_size)
-    && deferred.min_cohort_size >= 5
-    && deferred.min_cohort_size <= 100
-    && deferred.composite_mad_multiplier >= 1
-    && deferred.composite_mad_multiplier <= 20
-    && deferred.axis_mad_multiplier >= 1
-    && deferred.axis_mad_multiplier <= 20
-    && deferred.min_composite_delta >= 0
-    && deferred.min_composite_delta <= 1
-    && deferred.min_axis_delta >= 0
-    && deferred.min_axis_delta <= 1
-  const ready = deferredValid
-    && reason.trim().length >= 8
-    && confirmation === QUEUE_POLICY_CONFIRMATION
-
-  const changeDeferred = (
-    patch: Partial<typeof settings.deferred_source_review>,
-  ) => {
-    setSettings((current) => ({
-      ...current,
-      deferred_source_review: { ...current.deferred_source_review, ...patch },
-    }))
-  }
-
-  const refresh = async () => {
-    setLoading(true)
-    setError('')
-    try {
-      const next = await fetchPolicy()
-      setState(next)
-      setSettings(next.effective.settings)
-      setReason('')
-      setConfirmation('')
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Unable to refresh deferred review policy')
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const submit = async () => {
-    if (!ready || readOnly) return
-    setLoading(true)
-    setError('')
-    try {
-      const next = await applyPolicy({
-        data: {
-          expectedRevision: state.effective.revision,
-          settings,
-          reason,
-          confirmation,
-        },
-      })
-      setState(next)
-      setSettings(next.effective.settings)
-      setReason('')
-      setConfirmation('')
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Unable to apply deferred review policy')
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  return (
-    <section className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--panel)]">
-      <div className="flex flex-col gap-4 border-b border-[var(--line)] p-4 sm:flex-row sm:items-start sm:justify-between sm:p-5">
-        <div className="flex items-start gap-3">
-          <div className="grid h-9 w-9 place-items-center rounded-lg bg-[var(--amber-dim)] text-[var(--amber)]">
-            <LockKeyhole className="h-4 w-4" />
-          </div>
-          <div>
-            <h2 className="text-sm font-semibold">Deferred deep source review</h2>
-            <p className="mt-1 max-w-[78ch] text-xs leading-5 text-[var(--muted)]">
-              Choose when expensive source review runs. The policy is stored with the complete
-              validator queue policy, so this control preserves every unrelated queue setting.
-            </p>
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={() => void refresh()}
-          disabled={loading}
-          className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-[var(--line)] px-3 text-xs font-medium text-[var(--muted-strong)] hover:bg-white/5 disabled:opacity-40"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
-      </div>
-
-      <div className="space-y-5 p-4 sm:p-5">
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4" aria-label="Deferred review mode">
-          {(['off', 'observe', 'enforce', 'bypass'] as const).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              aria-label={mode}
-              disabled={readOnly || loading}
-              aria-pressed={deferred.mode === mode}
-              onClick={() => changeDeferred({ mode })}
-              className={`min-h-11 rounded-lg border p-3 text-left text-xs disabled:cursor-not-allowed disabled:opacity-40 ${
-                deferred.mode === mode
-                  ? 'border-[var(--acid)] bg-[var(--acid-dim)] text-[var(--acid)]'
-                  : 'border-[var(--line)] text-[var(--muted-strong)] hover:bg-white/5'
-              }`}
-            >
-              <span className="block font-semibold capitalize">{mode}</span>
-              <span className="mt-1 block font-normal leading-4 text-[var(--muted)]">
-                {DEFERRED_MODE_DESCRIPTION[mode]}
-              </span>
-            </button>
-          ))}
-        </div>
-
-        <div className="flex items-start gap-3 rounded-lg border border-[var(--amber)]/25 bg-[var(--amber-dim)]/35 p-4">
-          <LockKeyhole className="mt-0.5 h-4 w-4 shrink-0 text-[var(--amber)]" />
-          <div>
-            <p className="text-xs font-semibold text-[var(--amber)]">Top-five integrity rail</p>
-            <p className="mt-1 text-xs leading-5 text-[var(--muted-strong)]">
-              In enforce mode, every top-five entrant receives deferred deep review. This rail has
-              no operator switch; the thresholds below tune only the additional anomaly trigger.
-            </p>
-          </div>
-        </div>
-
-        <div>
-          <p className="text-xs font-semibold">Top-five integrity double-check</p>
-          <p className="mt-1 max-w-[80ch] text-xs leading-5 text-[var(--muted)]">
-            A second, stronger review for top-five rows that already passed the full pre-score
-            screen, independent of the mode above. Platform refuses enforce until the
-            {' '}<code>{INTEGRITY_DOUBLE_CHECK_SCOPE}</code> screener review scope holds an enforce
-            posture with L3 and the l1_l2 manifest.
-          </p>
-          <div className="mt-3 grid gap-3 sm:grid-cols-3" aria-label="Integrity double-check mode">
-            {(['off', 'observe', 'enforce'] as const).map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                aria-label={`double-check ${mode}`}
-                disabled={readOnly || loading}
-                aria-pressed={deferred.integrity_double_check_mode === mode}
-                onClick={() => changeDeferred({ integrity_double_check_mode: mode })}
-                className={`min-h-11 rounded-lg border p-3 text-left text-xs disabled:cursor-not-allowed disabled:opacity-40 ${
-                  deferred.integrity_double_check_mode === mode
-                    ? 'border-[var(--acid)] bg-[var(--acid-dim)] text-[var(--acid)]'
-                    : 'border-[var(--line)] text-[var(--muted-strong)] hover:bg-white/5'
-                }`}
-              >
-                <span className="block font-semibold capitalize">{mode}</span>
-                <span className="mt-1 block font-normal leading-4 text-[var(--muted)]">
-                  {INTEGRITY_DOUBLE_CHECK_DESCRIPTION[mode]}
-                </span>
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <fieldset className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3" disabled={readOnly || loading}>
-          <NumericField
-            label="Minimum scored cohort"
-            value={deferred.min_cohort_size}
-            min={5}
-            max={100}
-            hint="Whole number from 5 to 100."
-            onChange={(value) => changeDeferred({ min_cohort_size: value })}
-          />
-          <NumericField
-            label="Composite MAD multiplier"
-            value={deferred.composite_mad_multiplier}
-            step={0.1}
-            min={1}
-            max={20}
-            hint="Number from 1 to 20."
-            onChange={(value) => changeDeferred({ composite_mad_multiplier: value })}
-          />
-          <NumericField
-            label="Axis MAD multiplier"
-            value={deferred.axis_mad_multiplier}
-            step={0.1}
-            min={1}
-            max={20}
-            hint="Number from 1 to 20."
-            onChange={(value) => changeDeferred({ axis_mad_multiplier: value })}
-          />
-          <NumericField
-            label="Minimum composite delta"
-            value={deferred.min_composite_delta}
-            step={0.01}
-            min={0}
-            max={1}
-            hint="Score delta from 0 to 1."
-            onChange={(value) => changeDeferred({ min_composite_delta: value })}
-          />
-          <NumericField
-            label="Minimum axis delta"
-            value={deferred.min_axis_delta}
-            step={0.01}
-            min={0}
-            max={1}
-            hint="Score delta from 0 to 1."
-            onChange={(value) => changeDeferred({ min_axis_delta: value })}
-          />
-        </fieldset>
-        <p className="text-xs leading-5 text-[var(--muted)]">
-          MAD thresholds compare the submission with the scored cohort robustly. Minimum deltas
-          prevent a tiny but statistically narrow spread from escalating ordinary variance.
-        </p>
-        {!deferredValid ? (
-          <p className="flex items-start gap-2 text-xs text-[var(--red)]" role="alert">
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            Use a whole-number cohort from 5 to 100, MAD multipliers from 1 to 20,
-            and score deltas from 0 to 1.
-          </p>
-        ) : null}
-
-        <div className="grid gap-3 sm:grid-cols-2">
-          <label className="block text-xs text-[var(--muted)]">
-            Audit reason
-            <textarea
-              value={reason}
-              onChange={(event) => setReason(event.target.value)}
-              disabled={readOnly || loading}
-              rows={3}
-              className="mt-1.5 w-full rounded-lg border border-[var(--line)] bg-[var(--panel-soft)] px-3 py-2 text-sm text-white disabled:opacity-50"
-            />
-          </label>
-          <label className="block text-xs text-[var(--muted)]">
-            Type to confirm
-            <input
-              value={confirmation}
-              onChange={(event) => setConfirmation(event.target.value)}
-              disabled={readOnly || loading}
-              placeholder={QUEUE_POLICY_CONFIRMATION}
-              className="mt-1.5 min-h-11 w-full rounded-lg border border-[var(--line)] bg-[var(--panel-soft)] px-3 text-sm text-white disabled:opacity-50"
-            />
-            <span className="mt-2 block font-mono text-[10px] text-[var(--muted)]">
-              {QUEUE_POLICY_CONFIRMATION}
-            </span>
-          </label>
-        </div>
-        {error ? (
-          <p className="flex items-start gap-2 text-xs text-[var(--red)]">
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" /> {error}
-          </p>
-        ) : null}
-        <button
-          type="button"
-          onClick={() => void submit()}
-          disabled={!ready || loading || readOnly}
-          className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-[var(--acid)] px-4 text-xs font-semibold text-[var(--ink)] hover:bg-[var(--acid-hover)] disabled:opacity-35"
-        >
-          <CheckCircle2 className="h-3.5 w-3.5" />
-          Append queue-policy revision
-        </button>
-
-        <div className="border-t border-[var(--line)] pt-5">
-          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
-            <span className="text-[var(--muted)]">Effective revision <strong className="text-white">{state.effective.revision}</strong></span>
-            <span className="text-[var(--muted)]">Source <strong className="capitalize text-white">{state.effective.source}</strong></span>
-            <span className="text-[var(--muted)]">Mode <strong className="capitalize text-white">{state.effective.settings.deferred_source_review.mode}</strong></span>
-            <span className="text-[var(--muted)]">Double-check <strong className="capitalize text-white">{state.effective.settings.deferred_source_review.integrity_double_check_mode}</strong></span>
-          </div>
-          {state.history.length > 0 ? (
-            <div className="mt-4 overflow-x-auto">
-              <table className="w-full min-w-[42rem] text-left text-xs">
-                <thead className="text-[var(--muted)]">
-                  <tr className="border-b border-[var(--line)]">
-                    <th className="py-2 pr-3 font-medium">Revision</th>
-                    <th className="px-3 py-2 font-medium">Mode</th>
-                    <th className="px-3 py-2 font-medium">Actor</th>
-                    <th className="px-3 py-2 font-medium">Reason</th>
-                    <th className="py-2 pl-3 font-medium">Created</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {state.history.slice(0, 8).map((revision) => (
-                    <tr key={`${revision.scope}:${revision.revision}`} className="border-b border-[var(--line)] last:border-0">
-                      <td className="py-2 pr-3 font-mono">{revision.revision}</td>
-                      <td className="px-3 py-2 capitalize">{revision.settings.deferred_source_review.mode}</td>
-                      <td className="px-3 py-2 text-[var(--muted-strong)]">{revision.actor}</td>
-                      <td className="max-w-[24rem] px-3 py-2 text-[var(--muted-strong)]">{revision.reason}</td>
-                      <td className="py-2 pl-3 text-[var(--muted)]">{new Date(revision.created_at).toLocaleString()}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <p className="mt-3 text-xs text-[var(--muted)]">No queue-policy revision has been written yet.</p>
-          )}
-        </div>
-      </div>
-    </section>
-  )
-}
-
 export function ScreenerReviewControlPanel({
   initialState,
-  initialQueuePolicy,
   readOnly,
 }: {
   initialState: ScreenerReviewControl
-  initialQueuePolicy: QueuePolicySettingsControl
   readOnly: boolean
 }) {
   const fetchControl = useServerFn(getScreenerReviewControl)
@@ -516,7 +188,6 @@ export function ScreenerReviewControlPanel({
 
   return (
     <div className="mt-6 space-y-5">
-      <DeferredSourceReviewPolicy initialState={initialQueuePolicy} readOnly={readOnly} />
       <section className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--panel)]">
         <div className="flex flex-col gap-4 border-b border-[var(--line)] p-4 sm:flex-row sm:items-start sm:justify-between sm:p-5">
           <div className="flex items-start gap-3">
@@ -619,6 +290,8 @@ export function ScreenerReviewControlPanel({
                 >
                   <option value="openai/gpt-5.6-terra">GPT-5.6 Terra</option>
                   <option value="openai/gpt-6-sol">GPT-6 Sol</option>
+                  <option value="openai/gpt-6.1-terra">GPT-6.1 Terra</option>
+                  <option value="openai/gpt-6.1-sol">GPT-6.1 Sol</option>
                   <option value="moonshotai/kimi-k3">Kimi K3</option>
                   <option value="z-ai/glm-5.2">GLM 5.2</option>
                   <option value="openai/gpt-5.6-sol">GPT-5.6 SOL</option>
@@ -638,6 +311,8 @@ export function ScreenerReviewControlPanel({
                   >
                     <option value="openai/gpt-5.6-terra">GPT-5.6 Terra</option>
                     <option value="openai/gpt-6-sol">GPT-6 Sol</option>
+                    <option value="openai/gpt-6.1-terra">GPT-6.1 Terra</option>
+                    <option value="openai/gpt-6.1-sol">GPT-6.1 Sol</option>
                     <option value="moonshotai/kimi-k3">Kimi K3</option>
                     <option value="z-ai/glm-5.2">GLM 5.2</option>
                     <option value="openai/gpt-5.6-sol">GPT-5.6 SOL</option>
@@ -685,6 +360,41 @@ export function ScreenerReviewControlPanel({
                   <option value="enforce">enforce</option>
                 </select>
               </label>
+              <label className="block text-xs text-[var(--muted)]">
+                Probe battery (zero-token, report-only)
+                <select
+                  value={settings.probe_battery_mode}
+                  onChange={(event) =>
+                    setSettings((current) => ({
+                      ...current,
+                      probe_battery_mode: event.target.value as ScreenerReviewSettings['probe_battery_mode'],
+                    }))
+                  }
+                  className="mt-1.5 min-h-11 w-full rounded-lg border border-[var(--line)] bg-[var(--panel-soft)] px-3 text-sm text-white"
+                >
+                  <option value="off">off</option>
+                  <option value="shadow">shadow (record leads only)</option>
+                </select>
+              </label>
+              <NumericField label="Probe battery timeout (s)" value={settings.probe_battery_timeout_seconds} onChange={(value) => setSettings((current) => ({ ...current, probe_battery_timeout_seconds: value }))} />
+              <label className="block text-xs text-[var(--muted)]">
+                Probe reviewer agent (report-only, spends Router tokens)
+                <select
+                  value={settings.probe_review_mode}
+                  onChange={(event) =>
+                    setSettings((current) => ({
+                      ...current,
+                      probe_review_mode: event.target.value as ScreenerReviewSettings['probe_review_mode'],
+                    }))
+                  }
+                  className="mt-1.5 min-h-11 w-full rounded-lg border border-[var(--line)] bg-[var(--panel-soft)] px-3 text-sm text-white"
+                >
+                  <option value="off">off</option>
+                  <option value="shadow">shadow (record verdicts only)</option>
+                </select>
+              </label>
+              <NumericField label="Probe reviewer timeout (s)" value={settings.probe_review_timeout_seconds} onChange={(value) => setSettings((current) => ({ ...current, probe_review_timeout_seconds: value }))} />
+              <NumericField label="Probe reviewer max $ per artifact" step={0.05} value={settings.probe_review_max_cost_usd} onChange={(value) => setSettings((current) => ({ ...current, probe_review_max_cost_usd: value }))} />
               <NumericField label="Adjudicator steps" value={settings.adjudicator_max_steps} onChange={(value) => setSettings((current) => ({ ...current, adjudicator_max_steps: value }))} />
               <NumericField label="Adjudicator timeout (s)" value={settings.adjudicator_timeout_seconds} onChange={(value) => setSettings((current) => ({ ...current, adjudicator_timeout_seconds: value }))} />
               <label className="block text-xs text-[var(--muted)]">
@@ -758,6 +468,8 @@ export function ScreenerReviewControlPanel({
                 >
                   <option value="openai/gpt-5.6-sol">GPT-5.6 Sol</option>
                   <option value="openai/gpt-6-sol">GPT-6 Sol</option>
+                  <option value="openai/gpt-6.1-terra">GPT-6.1 Terra</option>
+                  <option value="openai/gpt-6.1-sol">GPT-6.1 Sol</option>
                 </select>
               </label>
               <button
@@ -914,6 +626,41 @@ export function ScreenerReviewControlPanel({
             </tbody>
           </table>
           {state.shadow_observations.length === 0 ? <p className="px-5 py-8 text-xs text-[var(--muted)]">No shadow observations yet. Enable shadow on one exact worker to begin calibration.</p> : null}
+        </div>
+      </section>
+
+      <section className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--panel)]">
+        <div className="border-b border-[var(--line)] px-4 py-4 sm:px-5">
+          <h2 className="text-sm font-semibold">Recent probe batteries</h2>
+          <p className="mt-1 max-w-[72ch] text-xs leading-5 text-[var(--muted)]">
+            Zero-token black-box probes run on the screened image after the decision. A lead is unverified and never changes a submission outcome.
+          </p>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[48rem] text-left text-xs">
+            <thead className="text-[var(--muted)]">
+              <tr className="border-b border-[var(--line)]">
+                <th className="px-5 py-3 font-medium">Observed</th><th className="px-3 py-3 font-medium">Agent</th><th className="px-3 py-3 font-medium">Status</th><th className="px-3 py-3 font-medium">Leads</th><th className="px-3 py-3 font-medium">Reviewer</th><th className="px-5 py-3 font-medium">Probes / time</th>
+              </tr>
+            </thead>
+            <tbody>
+              {state.probe_battery_observations.map((item) => (
+                <tr key={item.attempt_id} className="border-b border-[var(--line)] align-top last:border-0">
+                  <td className="px-5 py-3 text-[var(--muted)]">{new Date(item.created_at).toLocaleString()}</td>
+                  <td className="px-3 py-3 font-mono" title={item.agent_id}>{item.agent_id.slice(0, 8)}…</td>
+                  <td className="px-3 py-3 font-medium">{item.status.replace('_', ' ')}</td>
+                  <td className="px-3 py-3 text-[var(--muted-strong)]">{item.leads.map((lead) => `${lead.invariant} ${lead.item_id}`).join(', ') || 'None'}</td>
+                  <td className="px-3 py-3 text-[var(--muted-strong)]">
+                    {item.review
+                      ? `${item.review.verified ? `verified ${item.review.invariants.join('/')}` : item.review.status.replace('_', ' ')}${item.review.error ? ` (${item.review.error})` : ''} · $${item.review.cost_usd.toFixed(2)}`
+                      : 'Off'}
+                  </td>
+                  <td className="px-5 py-3 text-[var(--muted)]">{item.probe_count} · {(item.battery_ms / 1000).toFixed(0)}s</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {state.probe_battery_observations.length === 0 ? <p className="px-5 py-8 text-xs text-[var(--muted)]">No probe batteries yet. Set the battery to shadow on one exact worker to begin.</p> : null}
         </div>
       </section>
     </div>

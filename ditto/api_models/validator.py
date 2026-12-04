@@ -31,6 +31,8 @@ from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
     StringConstraints,
+    TypeAdapter,
+    ValidationError,
     field_validator,
     model_serializer,
     model_validator,
@@ -48,7 +50,7 @@ from ditto.api_models.private_dataset import (
     PrivateDatasetRequest as PrivateDatasetRequest,
 )
 from ditto.api_models.stack_health import ValidatorStackHealth
-from ditto.api_models.system_health import SystemMetrics
+from ditto.api_models.system_health import HostSpecs, SystemMetrics
 from ditto.api_models.upload import (
     _SIGNATURE_HEX_PATTERN,
     _SS58_PATTERN,
@@ -111,11 +113,15 @@ from ditto_screening_protocol.confirmation import (
 from ditto_screening_protocol.confirmation import (
     V9ConfirmationEvidenceRoot,
 )
+from ditto_screening_protocol.dueling import DuelingReport
 from ditto_screening_protocol.treasury_enforcement import TreasuryPin
 
 _CODE_DIGEST_PATTERN = r"^[0-9a-f]{64}$"
 _SOFTWARE_VERSION_PATTERN = r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$"
 _SHA256_PATTERN = r"^[0-9a-f]{64}$"
+_DUELING_IDENT_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+# Base64 of at most ``challenge.MaxRoundDatasetBytes`` (32 MiB) slice bytes.
+DUELING_SLICE_MAX_BASE64_CHARS = 4 * (((32 << 20) + 2) // 3)
 ValidatorRuntimeState = Literal[
     "polling",
     "running_benchmark",
@@ -330,6 +336,14 @@ class BenchmarkRuntimeSettings(BaseModel):
     relay_delay_fingerprint_mode: Literal["off", "shadow"] = "off"
     relay_delay_fingerprint_min_ms: Annotated[int, Field(ge=0, le=5_000)] = 25
     relay_delay_fingerprint_max_ms: Annotated[int, Field(ge=0, le=5_000)] = 250
+    # Platform-issued harness memory cap, applied identically by every scorer.
+    sandbox_memory_limit_mib: Annotated[int, Field(ge=512, le=32_768)] = 6_144
+    # SN-500 step 2: the P95 harness-memory factor policy, forwarded verbatim
+    # to the scorer. Defaults match Platform's: shadow, 512 MiB free, x0.90 at
+    # the cap. A validator that drops these leaves its scorer on shadow.
+    memory_factor_posture: Literal["off", "shadow", "enforce"] = "shadow"
+    memory_factor_free_mib: Annotated[int, Field(ge=0, le=32_768)] = 512
+    memory_factor_floor_bps: Annotated[int, Field(ge=5_000, le=10_000)] = 9_000
 
     @model_validator(mode="after")
     def _delay_range_is_ordered(self) -> BenchmarkRuntimeSettings:
@@ -370,11 +384,31 @@ class JobResponse(BaseModel):
         int | None,
         Field(default=None, description="Platform-pinned dataset seed (regenerable)."),
     ] = None
-    seed_scope: Literal["agent", "validator"] = Field(
+    seed_scope: Literal["agent", "validator", "season"] = Field(
         default="agent",
         description="Inputs used by the on-chain seed derivation. Validator "
-        "scope additionally binds the ticket holder's hotkey.",
+        "scope additionally binds the ticket holder's hotkey. Season scope "
+        "(protocol 35, title duels) is a dueling season's shared seed: "
+        "``crn_seed([seed_anchor_agent_id], bench_version, seed_index, "
+        "dataset_seed_block_hash)``.",
     )
+    seed_anchor_agent_id: Annotated[
+        UUID | None,
+        Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            description="Season scope: champion the season's family is anchored on.",
+        ),
+    ] = None
+    seed_index: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            exclude_if=lambda value: value is None,
+            description="Season scope: replicate index of the shared seed.",
+        ),
+    ] = None
     dataset_sha256: Annotated[
         str | None,
         Field(default=None, description="SHA-256 of the pinned dataset (tamper pin)."),
@@ -424,6 +458,70 @@ class JobResponse(BaseModel):
             "(ditto/validator/onchain_seed.py).",
         ),
     ] = None
+    # Bench >= 16 (dueling) generator slice, served in the lease body. All five
+    # fields arrive together on a dueling ticket and are absent otherwise, so a
+    # pre-16 lease serializes exactly as before. The validator forwards the
+    # slice to ``/v2/score`` and refuses a >= 16 lease that lacks them or whose
+    # bytes do not hash to ``expected_slice_sha256``.
+    dueling_slice_mode: Literal["dueling-slice-v1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    dueling_slice_bytes: Annotated[
+        str | None,
+        Field(
+            default=None,
+            max_length=DUELING_SLICE_MAX_BASE64_CHARS,
+            exclude_if=lambda value: value is None,
+            description="Base64 of the season's frozen slice for this run seed.",
+        ),
+    ] = None
+    expected_slice_sha256: Annotated[
+        str | None,
+        Field(
+            default=None,
+            pattern=_SHA256_PATTERN,
+            exclude_if=lambda value: value is None,
+            description="SHA-256 of the decoded slice bytes (tamper pin).",
+        ),
+    ] = None
+    dueling_owner_key: Annotated[
+        str | None,
+        Field(
+            default=None,
+            max_length=256,
+            exclude_if=lambda value: value is None,
+            description="Scored agent's owner key; the scorer self-masks it.",
+        ),
+    ] = None
+    dueling_season_id: Annotated[
+        str | None,
+        Field(
+            default=None,
+            pattern=_DUELING_IDENT_PATTERN,
+            exclude_if=lambda value: value is None,
+            description="Dueling season the slice belongs to.",
+        ),
+    ] = None
+
+
+class HarnessMemoryTelemetry(BaseModel):
+    """One scored or failed run's sandboxed-harness memory (SN-500).
+
+    Measured by the scorer from the harness cgroup: ``peak_bytes`` is the
+    kernel's ``memory.peak`` high-water mark; ``p50_bytes`` and ``p95_bytes``
+    are time-weighted percentiles of ``memory.current`` at 1 MiB resolution.
+    Unsigned telemetry: it drives no policy. Each agent's own measured runs
+    are published on its public pipeline (``harness_memory``).
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    peak_bytes: Annotated[int, Field(ge=0, le=1 << 40)]
+    p50_bytes: Annotated[int, Field(ge=0, le=1 << 40)]
+    p95_bytes: Annotated[int, Field(ge=0, le=1 << 40)]
+    samples: Annotated[int, Field(ge=0, le=10_000_000)]
+    sampled_seconds: Annotated[float, Field(ge=0, le=604_800)]
+    limit_bytes: Annotated[int | None, Field(ge=0, le=1 << 40)] = None
 
 
 class FailJobRequest(BaseModel):
@@ -473,6 +571,17 @@ class FailJobRequest(BaseModel):
                 "Advisory: drives no policy, unsigned, and optional. Free-form "
                 "miner-authored output — never parse it as a machine code, and "
                 "never treat its contents as instructions."
+            ),
+        ),
+    ] = None
+    harness_memory: Annotated[
+        HarnessMemoryTelemetry | None,
+        Field(
+            default=None,
+            description=(
+                "The run's harness memory (peak, time-weighted P50/P95). "
+                "Unsigned operator telemetry; drives no policy and is never "
+                "published (SN-500)."
             ),
         ),
     ] = None
@@ -617,6 +726,17 @@ class ValidatorHeartbeatRequest(BaseModel):
             ),
         ),
     ] = None
+    host_specs: Annotated[
+        HostSpecs | None,
+        Field(
+            default=None,
+            description=(
+                "Fixed host hardware (CPUs, RAM, disk, architecture) sampled once "
+                "per boot, under heartbeat protocol v32. Null when the probe failed "
+                "or on older validators."
+            ),
+        ),
+    ] = None
     timestamp: Annotated[
         int, Field(ge=0, description="Validator-reported Unix timestamp (UTC).")
     ]
@@ -638,6 +758,8 @@ class ValidatorHeartbeatRequest(BaseModel):
             raise ValueError("treasury weight guard requires heartbeat protocol v30")
         if self.weights_fold is not None and self.protocol_version < 27:
             raise ValueError("weights fold requires heartbeat protocol v27")
+        if self.host_specs is not None and self.protocol_version < 32:
+            raise ValueError("host specs require heartbeat protocol v32")
         return self
 
     @model_validator(mode="after")
@@ -797,14 +919,29 @@ class ValidatorHeartbeatResponse(BaseModel):
             ),
         ),
     ] = None
+    sandbox_memory_limit_mib: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=512,
+            le=32_768,
+            description=(
+                "The live per-harness memory cap, so a validator sizes host "
+                "memory admission to it before its first lease. A host that "
+                "admits no slot gets no lease, and without this would never "
+                "learn of a cap change. ``null`` means not answered: keep the "
+                "cap last seen."
+            ),
+        ),
+    ] = None
 
 
 class ArtifactResponse(BaseModel):
     """Returned by ``GET /validator/agent/{agent_id}/artifact``.
 
-    ``download_url`` is a short-lived pre-signed object-store URL the
-    daemon GETs to stream the tarball. ``sha256`` lets the daemon verify
-    the bytes it pulls against what the miner registered.
+    ``download_url`` is a short-lived pre-signed object-store URL to the
+    source tarball. It is ``None`` for a validator whose scorer runs the
+    screened image without source; ``sha256`` still names the artifact.
     """
 
     agent_id: Annotated[UUID, Field(description="Echoes the path-param id.")]
@@ -812,8 +949,14 @@ class ArtifactResponse(BaseModel):
         str, Field(description="Expected SHA-256 of the tarball, lowercase hex.")
     ]
     download_url: Annotated[
-        str, Field(description="Pre-signed URL to GET the tarball bytes.")
-    ]
+        str | None,
+        Field(
+            description=(
+                "Pre-signed source tarball URL; null when the validator scores "
+                "the screened image without source."
+            )
+        ),
+    ] = None
     expires_at: Annotated[
         datetime, Field(description="When ``download_url`` stops being valid (UTC).")
     ]
@@ -1147,6 +1290,18 @@ class CaseScore(BaseModel):
             description="True when an undelivered case was the validator's fault.",
         ),
     ] = False
+    budget_exhausted: Annotated[
+        bool | None,
+        Field(
+            default=None,
+            description=(
+                "True when the run's priced-cost budget was spent before this "
+                "case started (bench v18+): the case never ran and scores 0. "
+                "The harness's own spend, never an infrastructure failure. "
+                "Absent when the case ran, so pre-v18 rows keep their shape."
+            ),
+        ),
+    ] = None
     allow_extra_tools: Annotated[
         bool,
         Field(
@@ -1209,6 +1364,14 @@ class CaseScore(BaseModel):
         # The Go scorer omits or nulls these on cases that have none (memory
         # cases carry no expected tools); coerce null/absent to an empty list.
         return v if v is not None else []
+
+    @field_validator("budget_exhausted", mode="before")
+    @classmethod
+    def _budget_false_is_absent(cls, v: object) -> object:
+        # Only a refused case carries the flag. An explicit false means the
+        # same as absent; store it as absent so exact retries of reports
+        # accepted before the field existed rebuild identical details.
+        return None if v is False else v
 
 
 class CategoryStat(BaseModel):
@@ -1486,6 +1649,17 @@ class SubmitScoreRequest(BaseModel):
         ),
     ]
     report: Annotated[ScoreReport, Field(description="The DittoBench score report.")]
+    harness_memory: Annotated[
+        HarnessMemoryTelemetry | None,
+        Field(
+            default=None,
+            description=(
+                "The run's harness memory (peak, time-weighted P50/P95). "
+                "Unsigned operator telemetry; drives no policy and is never "
+                "published (SN-500)."
+            ),
+        ),
+    ] = None
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -1531,6 +1705,16 @@ class ConfirmationScoreRecord(BaseModel):
             default=None, description="Validator's hex sr25519 signature, if stored."
         ),
     ] = None
+    dueling: DuelingReport | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Bench >= 16 only: this seed's signed ``details.dueling`` "
+            "aggregates. The KOTH fold recomputes the seed's composite with "
+            "both compared agents' owners masked; a v16 record without them "
+            "carries no paired evidence."
+        ),
+    )
 
 
 class LedgerScoreProof(BaseModel):
@@ -1777,6 +1961,20 @@ class LedgerEntry(BaseModel):
             ),
         ),
     ] = None
+    duel_history: Annotated[
+        list[ConfirmationScoreRecord] | None,
+        Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Protocol-35 title duel evidence: this agent's bench >= 16 "
+                "confirmation records from the newest dueling seasons, each "
+                "with its signed details.dueling. Served only with "
+                "crown_gate.duel_window_pairs; the dethrone test pairs them "
+                "by (season, seed). Levels never read it."
+            ),
+        ),
+    ] = None
     continual_aggregate_method: Literal["mean_after_quorum"] | None = Field(
         default=None,
         description=(
@@ -1859,9 +2057,81 @@ class LedgerEntry(BaseModel):
             ),
         ),
     ] = None
+    dueling_season_id: Annotated[
+        str | None,
+        Field(
+            default=None,
+            pattern=_DUELING_IDENT_PATTERN,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Bench >= 16 only: the dueling season this row was scored in. "
+                "The fold compares v16 rows only within one "
+                "``(bench_version, dueling_season_id)``; a v16 row without it "
+                "never ranks or pays."
+            ),
+        ),
+    ] = None
+    dueling: DuelingReport | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Bench >= 16 only: the authoritative score's signed "
+            "``details.dueling`` aggregates (owner key, datagen half, slice "
+            "columns). A v16 row without them never ranks or pays."
+        ),
+    )
     status: Annotated[
         AgentStatus, Field(description="Agent lifecycle state (always ``scored``).")
     ]
+
+
+class CrownGateMarker(BaseModel):
+    """Protocol-34 crown rules a validator applies to the KOTH walk."""
+
+    model_config = ConfigDict(frozen=True)
+
+    min_dethrone_confirmations: Annotated[
+        int,
+        Field(
+            ge=2,
+            le=15,
+            description=(
+                "Shared-seed confirmations a challenger must hold against the "
+                "champion before the paired comparison may move the crown."
+            ),
+        ),
+    ]
+    champion_standing_rank: Annotated[
+        int,
+        Field(
+            ge=1,
+            le=5,
+            description=(
+                "Only an entry inside this many places of the fold's official "
+                "ranking may hold or take the crown."
+            ),
+        ),
+    ]
+    duel_window_pairs: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=2,
+            le=15,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Protocol-35 title duel. When present, two bench >= 16 rows are "
+                "compared on the newest this-many pair-masked (season, seed) "
+                "pairs of duel_history across dueling seasons, and the "
+                "challenger dethrones only past the frozen sequential boundary "
+                "(docs/title-duels.md). Absent is the protocol-34 gate."
+            ),
+        ),
+    ] = None
+
+
+# The parser ``LedgerResponse.unpaid_fractions`` applies to its keys.
+_UUID_KEY: TypeAdapter[UUID] = TypeAdapter(UUID)
 
 
 class LedgerResponse(BaseModel):
@@ -1955,6 +2225,33 @@ class LedgerResponse(BaseModel):
                 "Protocol-29 consensus marker. When capped, paired tie and "
                 "unpaired dethrone statistics are limited to twice the KOTH "
                 "margin before decay. Absent preserves the legacy fold."
+            ),
+        ),
+    ] = None
+    crown_gate: Annotated[
+        CrownGateMarker | None,
+        Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Protocol-34 consensus marker. When present, a challenger "
+                "dethrones only on the paired shared-seed statistic with at "
+                "least min_dethrone_confirmations shared seeds, and the crown "
+                "must sit inside the top champion_standing_rank official "
+                "places. Absent preserves the pre-34 walk."
+            ),
+        ),
+    ] = None
+    rank_shares: Annotated[
+        list[float] | None,
+        Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Protocol-31 operator payout curve: the champion's share, then "
+                "each tail slot's, summing to 1. Served only once every "
+                "recently-live weight setter reports v31. Absent keeps the "
+                "frozen 65/14/10/7/4 curve."
             ),
         ),
     ] = None
@@ -2053,7 +2350,8 @@ class LedgerResponse(BaseModel):
         default_factory=dict,
         description=(
             "Optional per-track emission share in basis points (0-10000), "
-            "keyed by track id (``memory``/``coding``/``router``). The "
+            "keyed by track id (``memory``/``coding``/``router``/"
+            "``generator``). The "
             "operator-owned governance knob for the multi-competition split, "
             "served already-resolved like ``burn_share`` so the whole fleet "
             "folds one decided allocation. Absent (an older platform) or "
@@ -2166,6 +2464,50 @@ class LedgerResponse(BaseModel):
             ),
         ),
     ] = None
+    unpaid_fractions: dict[UUID, float] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description=(
+            "Protocol 36 (#2911). The unpaid fraction of each named entry's "
+            "paid slot: ``agent_id -> f`` with ``0 < f <= 1``, every key one of "
+            "entries. A recipient pays ``share * (1 - f)`` to its hotkey and "
+            "burns ``share * f``; crown, rank, tie pooling and the score-ceiling "
+            "cohort are unchanged. Served only once every recently-live weight "
+            "setter reports v36. Absent or empty folds exactly as protocol 35; "
+            "a map the fold cannot use is ignored whole."
+        ),
+    )
+
+    @field_validator("unpaid_fractions", mode="before")
+    @classmethod
+    def _an_unusable_map_is_empty(cls, value: Any) -> Any:
+        """Drop the whole map before lax coercion can rewrite a malformed one.
+
+        Lax parsing would read ``true`` as ``1.0`` (a whole slot burned) and
+        ``"0.5"`` as ``0.5``, and an unparseable key would fail the entire
+        ledger. Any of those makes the map unusable as a whole, which folds
+        every slot paid in full, as protocol 35 does: the same all-or-nothing
+        rule the fold applies to keys and ranges.
+        """
+        if value is None or not isinstance(value, dict):
+            return {}
+        for key, fraction in value.items():
+            if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+                return {}
+            # The contract is 0 < f <= 1. Checking the raw number also keeps an
+            # integer too large for a float from failing the ledger, and a NaN
+            # fails the comparison, so it is dropped too.
+            if not 0 < fraction <= 1:
+                return {}
+            # The key is checked with the parser the field itself uses: the
+            # stdlib ``UUID(str(key))`` also accepts forms pydantic refuses
+            # (misplaced hyphens, a ``uuid:`` prefix), which would pass here and
+            # then fail the whole ledger.
+            try:
+                _UUID_KEY.validate_python(key)
+            except ValidationError:
+                return {}
+        return value
 
     model_config = ConfigDict(
         json_schema_extra={

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import func, select
@@ -13,7 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ditto.api_models.artifact_release_settings import (
     AdminArtifactReleaseSettingsRequest,
     AdminArtifactReleaseSettingsResponse,
+    CatchUpStatus,
     ReceiptDiagnosticRow,
+    RevealPlanShadowStatus,
+    SourceArchiveProviderStatus,
     SourceReleaseEligibilityRow,
     SourceReleaseGateStatus,
 )
@@ -24,6 +28,9 @@ from ditto.api_models.receipt_diagnostics import ReceiptDiagnosticReport
 from ditto.api_models.source_disclosure import SourceDisclosure, release_confirmation
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
+from ditto.api_server.source_emission_collector import (
+    SOURCE_EMISSION_CURSOR_STALL_SECONDS,
+)
 from ditto.db.models import (
     Agent,
     AgentKingship,
@@ -70,6 +77,44 @@ def _default_revision() -> RevisionModel:
     )
 
 
+def _reveal_plan_shadow(cursor: Any) -> RevealPlanShadowStatus | None:
+    """The collector's shadow summary, or None before the first comparison."""
+    from ditto.api_server.source_emission_collector import _REVEAL_PLAN_MODE
+
+    summary = getattr(cursor, "reveal_plan_shadow", None) if cursor else None
+    if not summary:
+        # No comparison has run: zero counters would read as zero misses.
+        return None
+    return RevealPlanShadowStatus.model_validate({**summary, "mode": _REVEAL_PLAN_MODE})
+
+
+def _catch_up(cursor: Any) -> CatchUpStatus | None:
+    """The collector's catch-up summary, or None before the first planned range."""
+    from ditto.api_server.source_emission_collector import _REVEAL_PLAN_MODE
+
+    summary = getattr(cursor, "catch_up", None) if cursor else None
+    if not summary:
+        return None
+    # A summary names the planner it counts; one written before it did is
+    # labelled with the planner running now.
+    planner = "reveal" if _REVEAL_PLAN_MODE == "primary" else "event"
+    return CatchUpStatus.model_validate({"planner": planner, **summary})
+
+
+def _cursor_stalled(cursor: Any, now: datetime) -> bool | None:
+    """Whether the collector cursor has gone the stall window without moving.
+
+    Only a committed block moves ``updated_at``; a blocked sweep records its
+    reason and leaves it alone, so the age holds whatever the reason says, or
+    when there is none. It is age alone and reads no chain state: a paused
+    finalization reads as a stall too, which is still worth an operator's look.
+    """
+    if cursor is None:
+        return None
+    age = (now - cursor.updated_at).total_seconds()
+    return age > SOURCE_EMISSION_CURSOR_STALL_SECONDS
+
+
 @router.get("", response_model=AdminArtifactReleaseSettingsResponse)
 async def get_settings(
     request: Request,
@@ -103,7 +148,14 @@ async def get_settings(
             .limit(25)
         )
     ).all()
-    netuid = request.app.state.config.chain.netuid
+    chain = request.app.state.config.chain
+    netuid = chain.netuid
+    # Only expose the host. A configured URL can contain sensitive path/query
+    # data; a malformed URL must not hide the collector's other diagnostics.
+    try:
+        archive_host = urlsplit(chain.archive_rpc_url or "").hostname
+    except ValueError:
+        archive_host = None
     cursor = await session.get(SourceEmissionCollectorCursor, netuid)
     last_payout = await session.scalar(
         select(SourceEmissionPayout)
@@ -169,16 +221,28 @@ async def get_settings(
             .limit(65)
         )
     )
+    now = datetime.now(UTC)
     return AdminArtifactReleaseSettingsResponse(
         current=_revision(rows[0]) if rows else _default_revision(),
         history=[_revision(row) for row in rows],
         release_gate=SourceReleaseGateStatus(
             version=SOURCE_RELEASE_GATE_VERSION,
             automatic_confirmation_enabled=request.app.state.config.source_emission_confirmation_enabled,
+            archive_provider=SourceArchiveProviderStatus(
+                configured=bool(chain.archive_rpc_url),
+                host=archive_host,
+                auth_mode=chain.archive_rpc_auth_mode,
+                credential_configured=bool(chain.archive_rpc_api_key),
+            ),
             collector_cursor_block=cursor.block if cursor else None,
             collector_cursor_hash=cursor.block_hash if cursor else None,
             collector_runtime_code_hash=cursor.runtime_code_hash if cursor else None,
             collector_blocked_reason=cursor.last_blocked_reason if cursor else None,
+            collector_cursor_advanced_at=cursor.updated_at if cursor else None,
+            collector_stalled=_cursor_stalled(cursor, now),
+            collector_stall_after_seconds=SOURCE_EMISSION_CURSOR_STALL_SECONDS,
+            reveal_plan_shadow=_reveal_plan_shadow(cursor),
+            catch_up=_catch_up(cursor),
             last_payout_block=last_payout.block if last_payout else None,
             last_payout_blocked_reason=last_payout.blocked_reason
             if last_payout
@@ -190,7 +254,7 @@ async def get_settings(
                 ReceiptDiagnosticRow(
                     report=ReceiptDiagnosticReport.model_validate(row.report),
                     received_at=row.received_at,
-                    stale=(datetime.now(UTC) - row.received_at).total_seconds() > 300,
+                    stale=(now - row.received_at).total_seconds() > 300,
                 )
                 for row in diagnostic_rows[:64]
             ],

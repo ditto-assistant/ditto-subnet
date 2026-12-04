@@ -24,6 +24,8 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,7 +33,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from ditto.api_models import LedgerEntry, LedgerResponse
@@ -43,7 +45,13 @@ from ditto.api_models.treasury_readiness import (
     LedgerPinStage,
 )
 from ditto.api_models.validator import ConfirmationSeedAnchorPin
-from ditto.api_server.koth import koth_entries_from_ledger, project_koth
+from ditto.api_server.koth import (
+    CONFIRMATION_SEED_CEILING,
+    CrownGate,
+    crown_gate_marker,
+    koth_entries_from_ledger,
+    project_koth,
+)
 from ditto.api_server.treasury_read_diagnostics import record_treasury_read
 from ditto.api_server.treasury_shadow import observe_shadow_treasury
 from ditto.chain.errors import (
@@ -53,6 +61,7 @@ from ditto.chain.errors import (
     ChainTreasuryActivationReadError,
     ChainTreasuryReadTimeoutError,
 )
+from ditto.db.queries.emission_allocation import latest_emission_allocation_number
 from ditto.db.queries.ledger_epochs import (
     LedgerPinDraft,
     get_pin,
@@ -193,6 +202,164 @@ def ledger_digest(entries_json: list[dict], served_context: dict[str, Any]) -> s
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def served_rank_shares(served: dict[str, Any]) -> list[float] | None:
+    """The protocol-31 payout curve frozen with a pin, or ``None`` for the frozen one.
+
+    Anything other than five positive shares summing to one is treated as
+    absent, exactly as validators do, so the board never projects a curve the
+    fleet would refuse.
+    """
+    raw = served.get("rank_shares")
+    if not isinstance(raw, list) or len(raw) != 5:
+        return None
+    try:
+        shares = [float(share) for share in raw]
+    except (TypeError, ValueError):
+        return None
+    if any(not math.isfinite(share) or share <= 0.0 for share in shares):
+        return None
+    if not math.isclose(sum(shares), 1.0, rel_tol=0.0, abs_tol=1e-12):
+        return None
+    return shares
+
+
+def served_crown_gate(served: dict[str, Any]) -> CrownGate | None:
+    """The protocol-34 crown rules frozen with a pin, or ``None`` for none.
+
+    Validated exactly as validators validate ``LedgerResponse.crown_gate``:
+    anything malformed folds the pre-34 walk on every side.
+    """
+    raw = served.get("crown_gate")
+    if not isinstance(raw, dict):
+        return None
+    min_seeds = raw.get("min_dethrone_confirmations")
+    standing = raw.get("champion_standing_rank")
+    if (
+        isinstance(min_seeds, bool)
+        or isinstance(standing, bool)
+        or not isinstance(min_seeds, int)
+        or not isinstance(standing, int)
+        or not 2 <= min_seeds <= CONFIRMATION_SEED_CEILING
+        or not 1 <= standing <= 5
+    ):
+        return None
+    # Protocol 35: out of range reads as absent, as the validator reads it.
+    window = raw.get("duel_window_pairs")
+    duel_window = (
+        window
+        if isinstance(window, int)
+        and not isinstance(window, bool)
+        and 2 <= window <= CONFIRMATION_SEED_CEILING
+        else None
+    )
+    return CrownGate(
+        min_shared_seeds=min_seeds, standing_rank=standing, duel_window=duel_window
+    )
+
+
+def served_track_shares(served: dict[str, Any]) -> dict[str, int]:
+    """The protocol-33 track split frozen with a pin, or ``{}`` for none.
+
+    Anything validators would refuse (non-integer or out-of-range bps, an
+    over-cap sum) reads as absent, exactly as ``resolve_track_shares`` folds it.
+    """
+    raw = served.get("track_shares_bps")
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    shares: dict[str, int] = {}
+    for track, bps in raw.items():
+        if (
+            not isinstance(track, str)
+            or not track
+            or isinstance(bps, bool)
+            or not isinstance(bps, int)
+            or not 0 <= bps <= 10_000
+        ):
+            return {}
+        shares[track] = bps
+    if sum(shares.values()) > 10_000:
+        return {}
+    # A validator reads a missing memory share as the full pool, so any other
+    # positive share is over the cap and folds the compiled split instead.
+    if "memory" not in shares and any(bps > 0 for bps in shares.values()):
+        return {}
+    return shares
+
+
+def pin_generator_fraction(served: dict[str, Any]) -> float:
+    """The share of the paid miner pool a pin's split can route to generators.
+
+    ``0.0`` without a served generator share. Otherwise the generator's bps
+    over the bps memory and generator claim together: a validator folds memory
+    at exactly that complement when generators are paid, and at the full pool
+    when none is eligible (the generator share falls back to memory).
+    """
+    shares = served_track_shares(served)
+    generator = shares.get("generator", 0)
+    memory = shares.get("memory", 10_000)
+    if generator <= 0 or generator + memory <= 0:
+        return 0.0
+    return generator / (generator + memory)
+
+
+# The parser ``LedgerResponse.unpaid_fractions`` applies to its keys.
+_UUID_KEY: TypeAdapter[UUID] = TypeAdapter(UUID)
+
+
+def served_unpaid_fractions(
+    served: dict[str, Any], *, entry_ids: Collection[UUID] | None = None
+) -> dict[UUID, float]:
+    """The protocol-36 clean-board fractions frozen with a pin, or ``{}``.
+
+    Keyed into ``served`` only when non-empty, so it is part of the digest and
+    every pin without one keeps its digest. A malformed map reads as absent
+    whole, the way validators refuse it, so the board never projects a burn
+    the fleet would not fold. With ``entry_ids`` (the pin's payable entries) a
+    key outside them also voids the map, as ``_ledger_unpaid_fractions`` does
+    on every validator.
+    """
+    raw = served.get("unpaid_fractions")
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    fractions: dict[UUID, float] = {}
+    for key, value in raw.items():
+        try:
+            agent_id = _UUID_KEY.validate_python(key)
+        except ValidationError:
+            return {}
+        if entry_ids is not None and agent_id not in entry_ids:
+            return {}
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not 0.0 < value <= 1.0
+        ):
+            return {}
+        fractions[agent_id] = float(value)
+    return fractions
+
+
+def clean_board_shadow_fractions(context: dict[str, Any]) -> dict[UUID, float]:
+    """What the clean-board policy computed at pin time, served or not.
+
+    Frozen in the pin's context (outside the digest) as the audit record of the
+    rehearsal for exactly the pool the fleet folded that epoch. The public
+    board does not read it: like every other emission field there, its
+    clean-board numbers are the live projection of the next pin.
+    """
+    raw = context.get("clean_board_fractions")
+    if not isinstance(raw, dict):
+        return {}
+    fractions: dict[UUID, float] = {}
+    for key, value in raw.items():
+        try:
+            fractions[UUID(str(key))] = float(value)
+        except (TypeError, ValueError):
+            continue
+    return fractions
+
+
 def pin_provisional_incumbent(served: dict[str, Any]) -> LedgerEntry | None:
     """The crown-only incumbent a pin froze (protocol 28), or ``None``.
 
@@ -230,11 +397,14 @@ def response_from_pin(pin: LedgerPin, *, stale: bool, now: datetime) -> LedgerRe
         tie_weighting_mode=served.get("tie_weighting_mode"),
         dethrone_band_mode=served.get("dethrone_band_mode"),
         statistical_band_mode=served.get("statistical_band_mode"),
+        crown_gate=crown_gate_marker(served_crown_gate(served)),
+        rank_shares=served_rank_shares(served),
         count=len(pin.entries),
         generated_at=pin.pinned_at,
         stale=stale,
         age_seconds=age,
         burn_share=float(served.get("burn_share", 0.0)),
+        track_shares_bps=served_track_shares(served),
         continual_retest_cohort_size=int(served.get("continual_retest_cohort_size", 5)),
         ledger_snapshot_id=pin.snapshot_id,
         epoch_index=pin.epoch_index,
@@ -246,6 +416,7 @@ def response_from_pin(pin: LedgerPin, *, stale: bool, now: datetime) -> LedgerRe
             pin.incumbent_agent_id if served.get("crown_mode") == "incumbent" else None
         ),
         provisional_incumbent=pin_provisional_incumbent(served),
+        unpaid_fractions=served_unpaid_fractions(served),
         # Bench v13+ finalized-block anchors are chain facts frozen with the
         # pin; a pin taken before any reign was anchored carries none.
         confirmation_seed_anchors=[
@@ -350,12 +521,77 @@ def pin_expected_treasury_vector(pin: Any, *, burn_hotkey: str) -> dict[str, flo
     shares = _pin_competitive_shares(pin)
     return service_first_weights(
         shares or {},
-        service_bps=treasury.policy.service_bps,
+        service_bps=treasury.service_bps,
         burn_share=pin.context["served"]["burn_share"],
         paid_miner_fraction=sum(shares.values()) if shares else 0,
         collector_hotkey=treasury.policy.collector_hotkey,
         collector_verified=True,
         burn_hotkey=burn_hotkey,
+    )
+
+
+def treasury_vector_matches_pin(
+    weights: dict[str, int | float],
+    pin: Any,
+    *,
+    burn_hotkey: str,
+    generator_fraction: float = 0.0,
+    tolerance: float = PIN_SHARE_TOLERANCE,
+) -> bool:
+    """Whether a V2 (enforcing treasury) vector is the one the pin prescribes.
+
+    The memory-only service-first projection must match recipient by
+    recipient. With a served generator share (``generator_fraction``, see
+    :func:`pin_generator_fraction`) validators fold the generator ledger the
+    pin does not freeze, so the exact projection cannot name those
+    recipients. The vector then also matches when the collector holds exactly
+    the service share, the burn holds exactly the generator-paid residual, and
+    the miner part matches the pin's memory shares with the generator slice on
+    top, as :func:`classify_vector_against_pins` checks for legacy vectors.
+    """
+    total = sum(weights.values())
+    if total <= 0:
+        return False
+    normalized = {hotkey: value / total for hotkey, value in weights.items()}
+    prescribed = pin_expected_treasury_vector(pin, burn_hotkey=burn_hotkey)
+    if all(
+        abs(normalized.get(hotkey, 0) - prescribed.get(hotkey, 0)) <= tolerance
+        for hotkey in set(normalized) | set(prescribed)
+    ):
+        return True
+    if not 0.0 < generator_fraction < 1.0:
+        return False
+    projection = pin if isinstance(pin, LedgerPin) else LedgerPin.from_row(pin)
+    treasury = treasury_pin_from_context(projection)
+    if not isinstance(treasury, EnforcingTreasuryPin):
+        return False
+    collector = treasury.policy.collector_hotkey
+    shares = _pin_competitive_shares(pin)
+    # A treasury role holding a memory share has no generator-paid reading
+    # here; only the exact projection above may accept it.
+    if not shares or {collector, burn_hotkey} & set(shares):
+        return False
+    service = treasury.service_bps / 10_000
+    burn_share = projection.context["served"]["burn_share"]
+    paid = (1.0 - generator_fraction) * sum(shares.values()) + generator_fraction
+    miner = (1.0 - service) * (1.0 - burn_share) * paid
+    if abs(normalized.get(collector, 0) - service) > tolerance:
+        return False
+    if abs(normalized.get(burn_hotkey, 0) - (1.0 - service - miner)) > tolerance:
+        return False
+    miners = {
+        hotkey: value for hotkey, value in normalized.items() if hotkey != collector
+    }
+    return (
+        classify_vector_against_pins(
+            miners,
+            expected_current=shares,
+            expected_previous=None,
+            burn_hotkey=burn_hotkey,
+            tolerance=tolerance,
+            generator_current=generator_fraction,
+        )
+        == "current"
     )
 
 
@@ -369,7 +605,9 @@ def _pin_competitive_shares(pin: Any) -> dict[str, float] | None:
 
     A provisional incumbent folds like any entry but is never paid, so its
     shares are left out and the result sums below one: the remainder is what
-    the validator burns (protocol 28).
+    the validator burns (protocol 28). A clean-board fraction (protocol 36)
+    pays ``1 - f`` of the recipient's share, and the validator burns the rest
+    the same way.
     """
     from ditto.api_server.koth import emission_allocation
 
@@ -393,6 +631,7 @@ def _pin_competitive_shares(pin: Any) -> dict[str, float] | None:
         incumbent_agent_id=(
             pin.incumbent_agent_id if served.get("crown_mode") == "incumbent" else None
         ),
+        crown_gate=served_crown_gate(served),
     )
     if projection is None:
         return None
@@ -402,29 +641,48 @@ def _pin_competitive_shares(pin: Any) -> dict[str, float] | None:
         tie_pooling=tie_pooling,
         ceiling_band_clamp=clamp,
         statistical_band_cap=statistical_cap,
+        rank_shares=served_rank_shares(served),
     )
     total = sum(allocation.shares)
     if total <= 0.0:
         return None
+    unpaid = served_unpaid_fractions(
+        served, entry_ids={entry.agent_id for entry in entries}
+    )
     shares: dict[str, float] = {}
     for member, share in zip(allocation.members, allocation.shares, strict=True):
         if provisional is not None and member.agent_id == provisional.agent_id:
             continue
+        paid = 1.0 - unpaid.get(member.agent_id, 0.0)
+        if paid <= 0.0:
+            continue
         shares[member.miner_hotkey] = (
-            shares.get(member.miner_hotkey, 0.0) + share / total
+            shares.get(member.miner_hotkey, 0.0) + paid * share / total
         )
     return shares
 
 
-def pin_expected_burn(burn_share: float, expected: dict[str, float] | None) -> float:
+def pin_expected_burn(
+    burn_share: float,
+    expected: dict[str, float] | None,
+    *,
+    generator_fraction: float = 0.0,
+) -> float:
     """The owner-burn fraction a pin's fold puts on chain.
 
     ``burn_share`` of the vector, plus -- under a provisional incumbent
     (protocol 28) -- every miner-pool share the pin leaves unpaid, which
     :func:`pin_expected_shares` reports as paid shares summing below one. For
     any other pin the paid shares sum to one and this is ``burn_share``.
+
+    ``generator_fraction`` (:func:`pin_generator_fraction`) is the slice of the
+    pool a served track split pays generators. Only memory carries an unpaid
+    incumbent share, so a paid generator slice shrinks the burned remainder.
+    ``0.0`` is the memory-only fold, which is also what validators fold when no
+    generator is eligible.
     """
-    paid = sum(expected.values()) if expected else 1.0
+    paid = sum(expected.values()) if expected is not None else 1.0
+    paid = (1.0 - generator_fraction) * paid + generator_fraction
     return 1.0 - (1.0 - burn_share) * paid
 
 
@@ -435,6 +693,8 @@ def classify_vector_against_pins(
     expected_previous: dict[str, float] | None,
     burn_hotkey: str | None,
     tolerance: float = PIN_SHARE_TOLERANCE,
+    generator_current: float = 0.0,
+    generator_previous: float = 0.0,
 ) -> str:
     """Whether a revealed on-chain vector matches the current or previous pin.
 
@@ -443,6 +703,14 @@ def classify_vector_against_pins(
     validator on an older burn setting would otherwise read as diverged on
     every miner. Remaining shares are renormalized and compared recipient by
     recipient within ``tolerance``.
+
+    ``generator_current``/``generator_previous`` are each pin's
+    :func:`pin_generator_fraction`. The pin does not freeze the generator
+    ledger, so with a served generator share a vector also matches when its
+    memory recipients hold at least their memory slice (``1 - fraction`` of the
+    pin's shares) and everything above that, on them or on other hotkeys, sums
+    to the generator slice. A vector that pays memory alone (no eligible
+    generator, so the share fell back to memory) still matches exactly.
     """
     miners = {
         hotkey: float(value)
@@ -465,9 +733,30 @@ def classify_vector_against_pins(
         scale = paid if 1.0 - paid > tolerance else 1.0
         return all(abs(actual[h] - expected[h] / scale) <= tolerance for h in expected)
 
-    if matches(expected_current):
+    def matches_with_generators(expected: dict[str, float], fraction: float) -> bool:
+        if fraction <= 0.0 or not set(expected) <= set(actual):
+            return False
+        memory = 1.0 - fraction
+        paid = sum(expected.values())
+        # Paid fraction of the miner vector: memory's paid slice plus the
+        # generator slice (only memory can carry an unpaid incumbent share).
+        denominator = memory * paid + fraction
+        if denominator <= 0.0:
+            return False
+        floor = {h: memory * expected[h] / denominator for h in expected}
+        if any(actual[h] < floor[h] - tolerance for h in expected):
+            return False
+        extra = sum(actual.values()) - sum(floor.values())
+        return abs(extra - fraction / denominator) <= tolerance * max(1, len(actual))
+
+    if matches(expected_current) or matches_with_generators(
+        expected_current, generator_current
+    ):
         return "current"
-    if expected_previous is not None and matches(expected_previous):
+    if expected_previous is not None and (
+        matches(expected_previous)
+        or matches_with_generators(expected_previous, generator_previous)
+    ):
         return "previous"
     return "diverged"
 
@@ -671,7 +960,11 @@ class LedgerPinMaterializer:
         now: datetime,
     ) -> LedgerPin | None:
         netuid = schedule.netuid
-        from ditto.api_server.treasury_runtime import lock_runtime, treasury_runtime
+        from ditto.api_server.treasury_runtime import (
+            lock_runtime,
+            pinned_allocations,
+            treasury_runtime,
+        )
 
         self._stage("runtime")
         async with session_maker() as session:
@@ -761,6 +1054,23 @@ class LedgerPinMaterializer:
                         raise ValueError(
                             "Gamma control changed during epoch materialization"
                         )
+                    if isinstance(
+                        treasury, EnforcingTreasuryPin
+                    ) and treasury.allocations != await pinned_allocations(
+                        session, treasury.policy
+                    ):
+                        raise ValueError(
+                            "Gamma allocation changed during epoch materialization"
+                        )
+                    if await latest_emission_allocation_number(session) != getattr(
+                        context.policy, "allocation_revision", 0
+                    ):
+                        # Serialized with the allocation writer by the lock
+                        # above: the burn share and track map in this draft
+                        # must come from the allocation in force at insert.
+                        raise ValueError(
+                            "emission allocation changed during epoch materialization"
+                        )
                     row = await insert_pin(session, draft)
                 await session.refresh(row)
                 LEDGER_PIN_MATERIALIZATIONS.labels(outcome="pinned").inc()
@@ -783,6 +1093,86 @@ class LedgerPinMaterializer:
                 )
                 LEDGER_PIN_MATERIALIZATIONS.labels(outcome="raced").inc()
                 return LedgerPin.from_row(winner) if winner is not None else None
+
+
+def pin_champion_hotkey(pin: LedgerPin) -> str | None:
+    """The hotkey of the agent ``pin`` crowned, read from the pin's own bytes.
+
+    The champion is either one of the pin's entries or, under protocol 28, the
+    crown-only provisional incumbent it froze into ``served``.
+    """
+    if pin.champion_agent_id is None:
+        return None
+    candidates: list[LedgerEntry] = list(pin.entries)
+    try:
+        provisional = pin_provisional_incumbent(pin.context.get("served") or {})
+    except (AttributeError, KeyError, TypeError, ValueError):
+        provisional = None
+    if provisional is not None:
+        candidates.append(provisional)
+    return next(
+        (
+            entry.miner_hotkey
+            for entry in candidates
+            if str(entry.agent_id) == str(pin.champion_agent_id)
+        ),
+        None,
+    )
+
+
+def pin_row_champion_hotkey(row: LedgerEpochSnapshot) -> str | None:
+    """Resolve the crowned champion hotkey from a persisted pin row.
+
+    Falls back to ``None`` when stored pin JSON fails validation so read-only
+    projections retain the stored-root fallback instead of raising.
+    """
+    try:
+        return pin_champion_hotkey(LedgerPin.from_row(row))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def crown_family_root(
+    *,
+    stored_root: str | None,
+    champion_agent_id: Any | None,
+    champion_hotkey: str | None,
+    members: Iterable[tuple[Any, str, str | None]],
+) -> str | None:
+    """The previous champion's owner family as it is named in this read.
+
+    An owner root is not an identity: it is the smallest node of the owner
+    component, recomputed on every read, so an owner-link attestation or a
+    linked hotkey's first payment can rename the family between two pins
+    (#2991). Matching the stored string alone would then drop incumbency and
+    open a first-seen walk the champion never lost on score.
+
+    ``members`` is every ``(agent_id, miner_hotkey, current_root)`` the read
+    can crown. The champion's family is found, in order, through:
+
+    1. the previous champion agent itself, still present;
+    2. any generation uploaded by the previous champion's hotkey -- a hotkey is
+       a node of its own owner component, so all its uploads share one root;
+    3. the stored root string, for a family the read reaches only by name.
+
+    The first two follow the champion's own identity, so a family split by a
+    revoked link keeps the crown on the champion's side even when the stored
+    string now names the other half. A legacy pin without a stored root
+    returns ``None`` and keeps its exact-agent fallback unchanged.
+    """
+    if stored_root is None:
+        return None
+    members = tuple(members)
+    if champion_agent_id is not None:
+        champion_id = str(champion_agent_id)
+        for agent_id, _hotkey, root in members:
+            if root is not None and str(agent_id) == champion_id:
+                return root
+    if champion_hotkey is not None:
+        for _agent_id, hotkey, root in members:
+            if root is not None and hotkey == champion_hotkey:
+                return root
+    return stored_root
 
 
 def build_pin_draft(
@@ -820,6 +1210,30 @@ def build_pin_draft(
         served["treasury_pin"] = treasury.model_dump(mode="json")
     if getattr(snapshot, "statistical_band_mode", None) == "capped":
         served["statistical_band_mode"] = "capped"
+    # Keyed only when the protocol-34 crown gate is served, so every pin taken
+    # without it keeps its digest byte for byte.
+    crown_gate = getattr(snapshot, "crown_gate", None)
+    if crown_gate is not None:
+        served["crown_gate"] = {
+            "min_dethrone_confirmations": crown_gate.min_shared_seeds,
+            "champion_standing_rank": crown_gate.standing_rank,
+        }
+        # Keyed only when the protocol-35 title duel rides the gate, so a
+        # protocol-34 pin keeps its digest byte for byte.
+        if crown_gate.duel_window is not None:
+            served["crown_gate"]["duel_window_pairs"] = crown_gate.duel_window
+    # Keyed only when a fleet-ready operator curve is served, so every pin taken
+    # on the frozen curve keeps its digest byte for byte.
+    rank_shares = getattr(snapshot, "rank_shares", None)
+    if rank_shares is not None:
+        served["rank_shares"] = [float(share) for share in rank_shares]
+    # Keyed only when a fleet-ready split is served, so every pin taken without
+    # one keeps its digest byte for byte.
+    track_shares = getattr(snapshot, "track_shares_bps", None)
+    if track_shares:
+        served["track_shares_bps"] = {
+            str(track): int(bps) for track, bps in track_shares.items()
+        }
     # Bench v13+: freeze the pinned confirmation seed anchors with the pin so a
     # validator re-deriving the champion-anchored family from a pin sees the
     # same binding a live read would have served. Keyed only when present, so
@@ -829,6 +1243,16 @@ def build_pin_draft(
     reward_eligibility_mode = getattr(snapshot, "reward_eligibility_mode", None)
     if reward_eligibility_mode is not None:
         served["reward_eligibility_mode"] = reward_eligibility_mode
+    # Protocol 36: keyed only when the clean-board burn is served, so every pin
+    # taken without it keeps its digest byte for byte.
+    unpaid_fractions = getattr(snapshot, "unpaid_fractions", None)
+    if unpaid_fractions:
+        served["unpaid_fractions"] = {
+            str(agent_id): float(fraction)
+            for agent_id, fraction in sorted(
+                unpaid_fractions.items(), key=lambda item: str(item[0])
+            )
+        }
     seed_anchors = getattr(snapshot, "confirmation_seed_anchors", None) or ()
     if seed_anchors:
         served["confirmation_seed_anchors"] = [
@@ -836,13 +1260,27 @@ def build_pin_draft(
         ]
     entries_json = canonical_entries(snapshot.entries)
     owner_roots: dict = getattr(snapshot, "owner_roots", None) or {}
+    withheld_entries = tuple(getattr(snapshot, "withheld_entries", None) or ())
+    champion_root = crown_family_root(
+        stored_root=previous_champion_owner_root,
+        champion_agent_id=(
+            previous_pin.champion_agent_id if previous_pin is not None else None
+        ),
+        champion_hotkey=(
+            pin_champion_hotkey(previous_pin) if previous_pin is not None else None
+        ),
+        members=(
+            (entry.agent_id, entry.miner_hotkey, owner_roots.get(entry.agent_id))
+            for entry in (*snapshot.entries, *withheld_entries)
+        ),
+    )
     incumbent = None
-    if previous_champion_owner_root is not None:
+    if champion_root is not None:
         incumbent = next(
             (
                 entry.agent_id
                 for entry in snapshot.entries
-                if owner_roots.get(entry.agent_id) == previous_champion_owner_root
+                if owner_roots.get(entry.agent_id) == champion_root
             ),
             None,
         )
@@ -863,15 +1301,15 @@ def build_pin_draft(
     provisional = None
     if (
         incumbent is None
-        and previous_champion_owner_root is not None
+        and champion_root is not None
         and snapshot.crown_mode == "incumbent"
         and reward_eligibility_mode == "enforce"
     ):
         provisional = next(
             (
                 entry
-                for entry in getattr(snapshot, "withheld_entries", None) or ()
-                if owner_roots.get(entry.agent_id) == previous_champion_owner_root
+                for entry in withheld_entries
+                if owner_roots.get(entry.agent_id) == champion_root
             ),
             None,
         )
@@ -889,6 +1327,7 @@ def build_pin_draft(
         statistical_band_cap=getattr(snapshot, "statistical_band_mode", None)
         == "capped",
         incumbent_agent_id=(incumbent if snapshot.crown_mode == "incumbent" else None),
+        crown_gate=crown_gate,
     )
     champion_id = projection.champion.agent_id if projection is not None else None
     context = {
@@ -903,6 +1342,16 @@ def build_pin_draft(
             "block_timestamp": schedule.block_timestamp,
         },
     }
+    shadow_fractions = getattr(snapshot, "clean_board_fractions", None)
+    if shadow_fractions:
+        # The clean-board rehearsal, frozen with the pool for public reads. It
+        # is outside the digest: validators fold only ``served``.
+        context["clean_board_fractions"] = {
+            str(agent_id): float(fraction)
+            for agent_id, fraction in sorted(
+                shadow_fractions.items(), key=lambda item: str(item[0])
+            )
+        }
     records = getattr(snapshot, "reward_eligibility_records", None)
     if records is not None:
         # Explanations are frozen with the pool, but do not alter the fold
@@ -1045,7 +1494,13 @@ __all__ = [
     "classify_vector_against_pins",
     "pin_expected_burn",
     "pin_expected_shares",
+    "pin_generator_fraction",
     "pin_provisional_incumbent",
+    "served_crown_gate",
+    "served_rank_shares",
+    "served_unpaid_fractions",
+    "clean_board_shadow_fractions",
+    "served_track_shares",
     "ledger_digest",
     "response_from_pin",
 ]

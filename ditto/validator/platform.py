@@ -9,8 +9,10 @@ signature. It never touches the platform DB directly.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import logging
+import math
 import re
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
@@ -69,10 +71,31 @@ from ditto.api_models.coding_inference_grants import (
     CodingInferenceRevokeRequest,
     CodingInferenceRevokeResponse,
 )
+from ditto.api_models.generator_ledger import GeneratorLedgerResponse
+from ditto.api_models.generator_round_validator import (
+    DuelingSeasonCommitmentJobRequest,
+    DuelingSeasonCommitmentJobResponse,
+    DuelingSeasonCommitmentReportRequest,
+    DuelingSeasonCommitmentReportResponse,
+    GeneratorRoundCaseResult,
+    GeneratorRoundCommitmentJobRequest,
+    GeneratorRoundCommitmentJobResponse,
+    GeneratorRoundCommitmentOutcome,
+    GeneratorRoundCommitmentReportRequest,
+    GeneratorRoundCommitmentReportResponse,
+    GeneratorRoundFailReason,
+    GeneratorRoundFailRequest,
+    GeneratorRoundFailResponse,
+    GeneratorRoundJobRequest,
+    GeneratorRoundJobResponse,
+    GeneratorRoundScoreRequest,
+    GeneratorRoundScoreResponse,
+)
 from ditto.api_models.inference import (
     InferenceExchangeRequest,
     InferenceExchangeResponse,
 )
+from ditto.api_models.model_context_ledger import ModelContextLedgerResponse
 from ditto.api_models.private_dataset import PrivateDatasetRequest
 from ditto.api_models.receipt_diagnostics import (
     ReceiptDiagnosticObservation,
@@ -86,6 +109,7 @@ from ditto.api_models.validator import (
     FailJobReason,
     FailJobRequest,
     FailJobResponse,
+    HarnessMemoryTelemetry,
     JobRequest,
     JobResponse,
     LedgerResponse,
@@ -121,7 +145,9 @@ from ditto.validator.coding_publication import (
 )
 from ditto.validator.errors import (
     PlatformError,
+    PlatformHeartbeatRequiredError,
     PlatformInfrastructureError,
+    PlatformRetryLaterError,
     WeightReceiptConflictError,
 )
 from ditto.validator.signing import (
@@ -170,6 +196,16 @@ _SCORING_PREFIX = "/api/v1/scoring"
 # deadline. Back off long enough to ride out a Platform rollout's 502 window.
 _SCORE_SUBMIT_RETRY_DELAYS = (2.0, 8.0, 20.0, 45.0, 90.0)
 _SCORE_SUBMIT_DEADLINE_MARGIN = timedelta(seconds=30)
+# An artifact fetch is a read with a fresh signed nonce per attempt, so it is
+# safe to repeat. A Platform deploy refuses connections for ~6s (SN-426); these
+# delays outlast that before the ticket is handed back as infrastructure.
+_ARTIFACT_FETCH_RETRY_DELAYS = (1.0, 3.0, 8.0)
+# A job claim Platform answers with 503 + delta-seconds ``Retry-After`` (e.g. a
+# bench v16+ dueling slice still being prepared) is retried by the same slot.
+# Bound the wait so a misconfigured or hostile header cannot park a slot, and
+# floor it so ``Retry-After: 0`` cannot turn the retry into a hot loop.
+JOB_RETRY_AFTER_MIN_SECONDS = 1.0
+JOB_RETRY_AFTER_MAX_SECONDS = 120.0
 # Exchange is idempotent for one signed nonce. Keep fast recovery for ordinary
 # blips, but survive a full relay handover window without throwing away a
 # benchmark ticket. This does not spend inference budget: no model request can
@@ -182,6 +218,11 @@ _INFERENCE_BUDGET_EVIDENCE_HEADERS = {
     "max_output_tokens": "X-Ditto-Max-Output-Tokens",
 }
 _INFERENCE_BUDGET_EVIDENCE_FIELDS = tuple(_INFERENCE_BUDGET_EVIDENCE_HEADERS)
+_COST_CEILING_HEADER = "X-Ditto-Cost-Ceiling-Microusd"
+_COST_CEILING_MODE_HEADER = "X-Ditto-Cost-Ceiling-Mode"
+_COST_CEILING_MODES = frozenset({"off", "shadow", "enforce"})
+# The broker decodes the ceiling as a uint64; anything larger cannot arm it.
+_COST_CEILING_MAX = (1 << 64) - 1
 _CODING_AUTHORING_LEASE_MAX_BYTES = 2 << 20
 _CODING_AUTHORING_FREEZE_MAX_BYTES = 64 << 10
 _CODING_GRADING_LEASE_MAX_BYTES = 2 << 20
@@ -297,6 +338,101 @@ def _inference_budget_evidence(response: httpx.Response) -> dict[str, int]:
     return evidence
 
 
+def _cost_ceiling_evidence(response: httpx.Response) -> dict[str, object]:
+    """Read the cost ceiling from exchange headers when the body omitted it.
+
+    Both headers or neither. Unlike the request/token budgets, a missing or
+    malformed ceiling is not a broken exchange: without it the broker simply
+    never confirms a 4110 as the agent's, which is the safe default.
+    """
+    raw_ceiling = response.headers.get(_COST_CEILING_HEADER)
+    mode = response.headers.get(_COST_CEILING_MODE_HEADER)
+    if raw_ceiling is None or mode not in _COST_CEILING_MODES:
+        return {}
+    # Plain ASCII digits only, as strict as a JSON integer in the body: int()
+    # alone would also take " +1000 ", "1_000" and non-ASCII digits.
+    if not (raw_ceiling.isascii() and raw_ceiling.isdigit()):
+        return {}
+    ceiling = int(raw_ceiling)
+    if not _usable_cost_ceiling(ceiling):
+        return {}
+    return {"cost_ceiling_microusd": ceiling, "cost_ceiling_mode": mode}
+
+
+def _usable_cost_ceiling(value: object) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= _COST_CEILING_MAX
+    )
+
+
+def _without_unusable_cost_ceiling(raw: object) -> object:
+    """Drop a malformed body ceiling field before the exchange is validated.
+
+    A bad ceiling or mode must not fail the whole exchange: the pair is then
+    healed from the headers or dropped, as for a body that omitted it.
+    """
+    if not isinstance(raw, dict):
+        return raw
+    cleaned = dict(raw)
+    ceiling = cleaned.get("cost_ceiling_microusd")
+    if ceiling is not None and not _usable_cost_ceiling(ceiling):
+        del cleaned["cost_ceiling_microusd"]
+    mode = cleaned.get("cost_ceiling_mode")
+    # A JSON array or object is unhashable, so check the type first.
+    if mode is not None and (
+        not isinstance(mode, str) or mode not in _COST_CEILING_MODES
+    ):
+        del cleaned["cost_ceiling_mode"]
+    return cleaned
+
+
+# Platform names the gate behind each lease-lane 204 in this header. Set in
+# the awaiting task's own context, so concurrent slots never read each other's.
+JOB_DECLINE_REASON_HEADER = "X-Ditto-Decline-Reason"
+_JOB_DECLINE_REASON: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "validator_job_decline_reason", default=None
+)
+_DECLINE_REASON_PATTERN = re.compile(r"[a-z0-9_]{1,64}")
+
+
+def last_job_decline_reason() -> str | None:
+    """Why this task's most recent ``request_job`` 204 was declined, if known.
+
+    ``None`` when the last call was not a 204, or Platform predates the header.
+    """
+    return _JOB_DECLINE_REASON.get()
+
+
+def _decline_reason(resp: httpx.Response) -> str | None:
+    raw = resp.headers.get(JOB_DECLINE_REASON_HEADER, "").strip()
+    return raw if _DECLINE_REASON_PATTERN.fullmatch(raw) else None
+
+
+def _job_retry_after_seconds(response: httpx.Response) -> float | None:
+    """A 503's delta-seconds ``Retry-After``, clamped; ``None`` if unusable.
+
+    HTTP-date values and anything non-numeric, negative, or non-finite are
+    ignored so the caller keeps treating the refusal as a plain failure.
+    """
+    raw = response.headers.get("Retry-After", "").strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return min(max(seconds, JOB_RETRY_AFTER_MIN_SECONDS), JOB_RETRY_AFTER_MAX_SECONDS)
+
+
+def _is_transient_platform_status(status_code: int) -> bool:
+    """Request timeout, rate limit, or server error: retry later, blame nobody."""
+    return status_code in (408, 429) or status_code >= 500
+
+
 def _weight_receipt_conflict_code(response: httpx.Response) -> str:
     """Platform's bounded ``<code>: ...`` 409 category; never echo the rest."""
     try:
@@ -406,8 +542,10 @@ class PlatformClient:
         POST /validator/job issues at most :data:`SCORING_QUORUM` tickets per
         agent to distinct validators, so most calls return 204. A returned ticket
         carries the pinned dataset (``seed`` + ``dataset_sha256`` + ``run_size``)
-        and the ``deadline`` to score by.
+        and the ``deadline`` to score by. After a 204, :func:`last_job_decline_reason`
+        names the gate Platform declined it at, when Platform said.
         """
+        _JOB_DECLINE_REASON.set(None)
         url = f"{self._base}{_PREFIX}/job"
         requested_at = datetime.now(UTC)
         nonce = uuid4()
@@ -431,7 +569,25 @@ class PlatformClient:
         except httpx.HTTPError as e:
             raise PlatformError(f"job request failed: {e}") from e
         if resp.status_code == 204:
+            _JOB_DECLINE_REASON.set(_decline_reason(resp))
             return None
+        if resp.status_code == 428:
+            # The compatibility gate wants a fresh signed heartbeat. Typed so the
+            # worker can refresh once and retry instead of isolating the slot.
+            raise PlatformHeartbeatRequiredError(
+                f"job request rejected (428): {resp.text[:200]}"
+            )
+        if resp.status_code == 503:
+            # Platform is preparing something this claim needs (a v16+ dueling
+            # slice) and said when to ask again. Typed so the slot waits and
+            # re-polls instead of isolating itself for the rest of the sweep.
+            retry_after = _job_retry_after_seconds(resp)
+            if retry_after is not None:
+                raise PlatformRetryLaterError(
+                    f"job request deferred (503, retry after {retry_after:g}s): "
+                    f"{resp.text[:200]}",
+                    retry_after_seconds=retry_after,
+                )
         if resp.status_code != 200:
             raise PlatformError(
                 f"job request rejected ({resp.status_code}): {resp.text[:200]}"
@@ -1736,6 +1892,7 @@ class PlatformClient:
         reason: Literal["execution_failed", "deadline", "cancelled", "infrastructure"],
         failure_class: str | None = None,
         failure_stage: str | None = None,
+        failure_status: int | None = None,
     ) -> V9ConfirmationFailResponse:
         """Close one private v9 lease without touching canonical fail routes."""
         url = f"{self._base}{_PREFIX}/v9-confirmation/bundle/{job.bundle_id}/fail"
@@ -1747,6 +1904,7 @@ class PlatformClient:
             reason=reason,
             failure_class=failure_class,
             failure_stage=failure_stage,
+            failure_status=failure_status,
             nonce=nonce,
             requested_at=requested_at,
             signature=sign_v9_confirmation_fail(
@@ -1757,6 +1915,7 @@ class PlatformClient:
                 reason=reason,
                 failure_class=failure_class,
                 failure_stage=failure_stage,
+                failure_status=failure_status,
                 nonce=nonce,
                 requested_at=requested_at,
             ),
@@ -1834,9 +1993,25 @@ class PlatformClient:
                 f"inference exchange failed: {error}"
             ) from error
         if response.status_code == 200:
-            exchange = InferenceExchangeResponse.model_validate(response.json())
+            exchange = InferenceExchangeResponse.model_validate(
+                _without_unusable_cost_ceiling(response.json())
+            )
             # JSON is authoritative. Prefer it when complete so a Cloudflare
             # hop that drops X-Ditto-* headers cannot disarm the broker.
+            if (
+                exchange.cost_ceiling_mode is None
+                or exchange.cost_ceiling_microusd is None
+            ):
+                # The ceiling travels as a pair. A body with half of it is
+                # healed from the paired headers, or dropped whole, so the
+                # broker never receives a ceiling it can neither arm nor check.
+                exchange = exchange.model_copy(
+                    update={
+                        "cost_ceiling_microusd": None,
+                        "cost_ceiling_mode": None,
+                        **_cost_ceiling_evidence(response),
+                    }
+                )
             json_evidence = _json_budget_evidence(exchange)
             if json_evidence is not None:
                 return exchange
@@ -1855,6 +2030,7 @@ class PlatformClient:
         reason: FailJobReason,
         failure_detail: str | None = None,
         container_log_tail: str | None = None,
+        harness_memory: HarnessMemoryTelemetry | None = None,
     ) -> FailJobResponse:
         """Report one failed ticket so Platform can park the attempt.
 
@@ -1897,6 +2073,7 @@ class PlatformClient:
             reason=reason,
             failure_detail=failure_detail,
             container_log_tail=container_log_tail,
+            harness_memory=harness_memory,
             nonce=nonce,
             requested_at=requested_at,
             signature=sign_job_fail_request(
@@ -1921,10 +2098,11 @@ class PlatformClient:
             return await self._client.post(
                 f"{self._base}{_PREFIX}/job/fail",
                 headers=self._headers,
-                # exclude_none drops only failure_detail — every other field on
-                # this model is required and non-None — so a report with no
-                # detail is byte-identical to what this client sent before the
-                # field existed, and an older platform sees no new key at all.
+                # exclude_none drops only the optional fields (failure_detail,
+                # container_log_tail, harness_memory) — every other field is
+                # required and non-None — so a report without them is
+                # byte-identical to what this client sent before they existed,
+                # and an older platform sees no new key at all.
                 json=payload.model_dump(mode="json", exclude_none=True),
             )
         except httpx.HTTPError as e:
@@ -1964,12 +2142,260 @@ class PlatformClient:
             raise PlatformError(f"top-5 confirmation job request failed: {e}") from e
         if resp.status_code == 204:
             return None
+        if resp.status_code == 503:
+            # Same deferral as ``request_job``: a v16+ confirmation lease also
+            # waits on the season's dueling slice for its seed.
+            retry_after = _job_retry_after_seconds(resp)
+            if retry_after is not None:
+                raise PlatformRetryLaterError(
+                    f"top-5 confirmation job deferred (503, retry after "
+                    f"{retry_after:g}s): {resp.text[:200]}",
+                    retry_after_seconds=retry_after,
+                )
         if resp.status_code != 200:
             raise PlatformError(
                 f"top-5 confirmation job rejected "
                 f"({resp.status_code}): {resp.text[:200]}"
             )
         return JobResponse.model_validate(resp.json())
+
+    async def request_generator_round_job(
+        self, *, slot_id: str
+    ) -> GeneratorRoundJobResponse | None:
+        """Ask Platform for one generator-round panel run on ``slot_id``.
+
+        ``None`` (HTTP 204) means no round panel run is claimable: no round is
+        running, every panel agent is done or leased, or this validator's
+        scorer lacks the ``generator_rounds`` capability.
+        """
+        payload = GeneratorRoundJobRequest(
+            validator_hotkey=self._config.validator_hotkey,
+            slot_id=slot_id,
+            nonce=uuid4(),
+            requested_at=datetime.now(UTC),
+        )
+        payload.signature = self._keypair.sign(payload.signing_message()).hex()
+        url = f"{self._base}{_PREFIX}/generator-round-job"
+        try:
+            resp = await self._client.post(
+                url, headers=self._headers, json=payload.model_dump(mode="json")
+            )
+        except httpx.HTTPError as exc:
+            raise PlatformError(f"generator round job request failed: {exc}") from exc
+        if resp.status_code == 204:
+            return None
+        if resp.status_code != 200:
+            raise PlatformError(
+                f"generator round job rejected ({resp.status_code}): {resp.text[:200]}"
+            )
+        return GeneratorRoundJobResponse.model_validate(resp.json())
+
+    async def submit_generator_round_score(
+        self,
+        job: GeneratorRoundJobResponse,
+        *,
+        run_id: str,
+        results: list[GeneratorRoundCaseResult],
+    ) -> GeneratorRoundScoreResponse:
+        """Post one panel agent's signed per-case round results."""
+        payload = GeneratorRoundScoreRequest(
+            validator_hotkey=self._config.validator_hotkey,
+            round_index=job.round_index,
+            ticket_deadline=job.deadline,
+            dataset_sha256=job.dataset_sha256,
+            run_id=run_id,
+            results=results,
+        )
+        payload.signature = self._keypair.sign(
+            payload.signing_message(job.agent_id)
+        ).hex()
+        url = f"{self._base}{_PREFIX}/agent/{job.agent_id}/generator-round-score"
+        try:
+            resp = await self._client.post(
+                url, headers=self._headers, json=payload.model_dump(mode="json")
+            )
+        except httpx.HTTPError as exc:
+            raise PlatformError(f"generator round submit failed: {exc}") from exc
+        if resp.status_code != 200:
+            raise PlatformError(
+                f"generator round results rejected ({resp.status_code}): "
+                f"{resp.text[:200]}"
+            )
+        return GeneratorRoundScoreResponse.model_validate(resp.json())
+
+    async def fail_generator_round_job(
+        self,
+        job: GeneratorRoundJobResponse,
+        *,
+        reason: GeneratorRoundFailReason,
+        detail: str | None = None,
+    ) -> GeneratorRoundFailResponse | None:
+        """Best-effort release of a round lease this host could not finish.
+
+        Never raises: an unreleased round lease simply expires, and a round run
+        never charges the agent an attempt either way.
+        """
+        payload = GeneratorRoundFailRequest(
+            validator_hotkey=self._config.validator_hotkey,
+            round_index=job.round_index,
+            ticket_deadline=job.deadline,
+            reason=reason,
+            detail=(detail or None) and detail[:500],
+            nonce=uuid4(),
+            requested_at=datetime.now(UTC),
+        )
+        payload.signature = self._keypair.sign(
+            payload.signing_message(job.agent_id)
+        ).hex()
+        url = f"{self._base}{_PREFIX}/agent/{job.agent_id}/generator-round-fail"
+        try:
+            async with asyncio.timeout(30):
+                resp = await self._client.post(
+                    url, headers=self._headers, json=payload.model_dump(mode="json")
+                )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            logger.warning("generator round release failed: %s", exc)
+            return None
+        if resp.status_code != 200:
+            logger.warning(
+                "generator round release rejected (%s): %s",
+                resp.status_code,
+                resp.text[:200],
+            )
+            return None
+        return GeneratorRoundFailResponse.model_validate(resp.json())
+
+    async def request_generator_round_commitment_job(
+        self,
+    ) -> GeneratorRoundCommitmentJobResponse | None:
+        """Ask Platform whether this validator should publish a round commitment.
+
+        ``None`` (HTTP 204) means nothing needs this validator: no round is
+        waiting for publication, or another validator is elected for it.
+        """
+        payload = GeneratorRoundCommitmentJobRequest(
+            validator_hotkey=self._config.validator_hotkey,
+            nonce=uuid4(),
+            requested_at=datetime.now(UTC),
+        )
+        payload.signature = self._keypair.sign(payload.signing_message()).hex()
+        url = f"{self._base}{_PREFIX}/generator-round-commitment-job"
+        try:
+            async with asyncio.timeout(30):
+                resp = await self._client.post(
+                    url, headers=self._headers, json=payload.model_dump(mode="json")
+                )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            raise PlatformError(f"commitment job request failed: {exc}") from exc
+        if resp.status_code == 204:
+            return None
+        if resp.status_code != 200:
+            raise PlatformError(
+                f"commitment job rejected ({resp.status_code}): {resp.text[:200]}"
+            )
+        return GeneratorRoundCommitmentJobResponse.model_validate(resp.json())
+
+    async def report_generator_round_commitment(
+        self,
+        job: GeneratorRoundCommitmentJobResponse,
+        *,
+        outcome: GeneratorRoundCommitmentOutcome,
+        block_number: int | None = None,
+        extrinsic_hash: str | None = None,
+        detail: str | None = None,
+    ) -> GeneratorRoundCommitmentReportResponse:
+        """Post the signed outcome of one elected commitment publication."""
+        payload = GeneratorRoundCommitmentReportRequest(
+            validator_hotkey=self._config.validator_hotkey,
+            round_index=job.round_index,
+            commitment=job.commitment,
+            outcome=outcome,
+            block_number=block_number,
+            extrinsic_hash=extrinsic_hash,
+            detail=(detail or None) and detail[:500],
+            nonce=uuid4(),
+            requested_at=datetime.now(UTC),
+        )
+        payload.signature = self._keypair.sign(payload.signing_message()).hex()
+        url = f"{self._base}{_PREFIX}/generator-round-commitment-report"
+        try:
+            async with asyncio.timeout(30):
+                resp = await self._client.post(
+                    url, headers=self._headers, json=payload.model_dump(mode="json")
+                )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            raise PlatformError(f"commitment report failed: {exc}") from exc
+        if resp.status_code != 200:
+            raise PlatformError(
+                f"commitment report rejected ({resp.status_code}): {resp.text[:200]}"
+            )
+        return GeneratorRoundCommitmentReportResponse.model_validate(resp.json())
+
+    async def request_dueling_season_commitment_job(
+        self,
+    ) -> DuelingSeasonCommitmentJobResponse | None:
+        """Ask Platform whether this validator should publish a dueling season
+        commitment (``dds1``). ``None`` (HTTP 204) means nothing needs it."""
+        payload = DuelingSeasonCommitmentJobRequest(
+            validator_hotkey=self._config.validator_hotkey,
+            nonce=uuid4(),
+            requested_at=datetime.now(UTC),
+        )
+        payload.signature = self._keypair.sign(payload.signing_message()).hex()
+        url = f"{self._base}{_PREFIX}/dueling-season-commitment-job"
+        try:
+            async with asyncio.timeout(30):
+                resp = await self._client.post(
+                    url, headers=self._headers, json=payload.model_dump(mode="json")
+                )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            raise PlatformError(f"season commitment job request failed: {exc}") from exc
+        if resp.status_code == 204:
+            return None
+        if resp.status_code != 200:
+            raise PlatformError(
+                f"season commitment job rejected ({resp.status_code}): "
+                f"{resp.text[:200]}"
+            )
+        return DuelingSeasonCommitmentJobResponse.model_validate(resp.json())
+
+    async def report_dueling_season_commitment(
+        self,
+        job: DuelingSeasonCommitmentJobResponse,
+        *,
+        outcome: GeneratorRoundCommitmentOutcome,
+        block_number: int | None = None,
+        extrinsic_hash: str | None = None,
+        detail: str | None = None,
+    ) -> DuelingSeasonCommitmentReportResponse:
+        """Post the signed outcome of one elected season commitment publication."""
+        payload = DuelingSeasonCommitmentReportRequest(
+            validator_hotkey=self._config.validator_hotkey,
+            season_id=job.season_id,
+            season_index=job.season_index,
+            commitment=job.commitment,
+            outcome=outcome,
+            block_number=block_number,
+            extrinsic_hash=extrinsic_hash,
+            detail=(detail or None) and detail[:500],
+            nonce=uuid4(),
+            requested_at=datetime.now(UTC),
+        )
+        payload.signature = self._keypair.sign(payload.signing_message()).hex()
+        url = f"{self._base}{_PREFIX}/dueling-season-commitment-report"
+        try:
+            async with asyncio.timeout(30):
+                resp = await self._client.post(
+                    url, headers=self._headers, json=payload.model_dump(mode="json")
+                )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            raise PlatformError(f"season commitment report failed: {exc}") from exc
+        if resp.status_code != 200:
+            raise PlatformError(
+                f"season commitment report rejected ({resp.status_code}): "
+                f"{resp.text[:200]}"
+            )
+        return DuelingSeasonCommitmentReportResponse.model_validate(resp.json())
 
     async def get_ledger(self) -> LedgerResponse:
         """Pull the best-score-per-payment-coldkey ledger folded into weights.
@@ -2017,12 +2443,17 @@ class PlatformClient:
             if ledger.provisional_incumbent is not None
             else ledger.entries
         )
+        # Enforce is fail-closed for every confirmation-capable version, the
+        # same population Platform's ranked predicate gates on, not only v9
+        # (#2989). A v13 row served under enforce without a receipt would
+        # otherwise be withheld silently by ``filter_weight_confirmed`` instead
+        # of rejecting a ledger that cannot match the Platform pin.
         if ledger.v9_confirmation_mode == "enforce" and any(
-            entry.bench_version == 9 and entry.v9_confirmation is None
+            supports_confirmation(entry.bench_version) and entry.v9_confirmation is None
             for entry in served
         ):
             raise PlatformError(
-                "v9 enforce ledger contained a row without full confirmation"
+                "confirmation enforce ledger contained a row without full confirmation"
             )
         if ledger.v9_confirmation_mode is None and any(
             entry.v9_confirmation is not None for entry in served
@@ -2081,6 +2512,75 @@ class PlatformClient:
         except (ValidationError, ValueError) as e:
             raise PlatformError("router ledger response was invalid") from e
 
+    async def get_generator_ledger(self) -> GeneratorLedgerResponse:
+        """Pull the shadow generator-competition ledger (best-effort).
+
+        Same signed proof-of-possession as :meth:`get_router_ledger`, against
+        ``GET /scoring/generator-ledger``. :class:`PlatformGeneratorLedgerSource`
+        degrades any failure to an empty ledger.
+        """
+        url = f"{self._base}{_SCORING_PREFIX}/generator-ledger"
+        requested_at = datetime.now(UTC)
+        nonce = uuid4()
+        proof_headers = {
+            **self._headers,
+            "X-Validator-Ledger-Nonce": str(nonce),
+            "X-Validator-Ledger-Requested-At": requested_at.isoformat(),
+            "X-Validator-Ledger-Signature": sign_ledger_request(
+                self._keypair,
+                validator_hotkey=self._config.validator_hotkey,
+                nonce=nonce,
+                requested_at=requested_at,
+            ),
+        }
+        try:
+            resp = await self._client.get(url, headers=proof_headers)
+        except httpx.HTTPError as e:
+            raise PlatformError(f"generator ledger fetch failed: {e}") from e
+        if resp.status_code != 200:
+            raise PlatformError(
+                f"generator ledger rejected ({resp.status_code}): {resp.text[:200]}"
+            )
+        try:
+            return GeneratorLedgerResponse.model_validate(resp.json())
+        except (ValidationError, ValueError) as e:
+            raise PlatformError("generator ledger response was invalid") from e
+
+    async def get_model_context_ledger(self) -> ModelContextLedgerResponse:
+        """Pull the model_context (CPM) ledger (shadow, best-effort).
+
+        Same signed proof-of-possession as :meth:`get_router_ledger`, against
+        ``GET /scoring/model-context-ledger``.
+        :class:`~ditto.validator.worker.PlatformModelContextLedgerSource` folds
+        any failure to an empty ledger.
+        """
+        url = f"{self._base}{_SCORING_PREFIX}/model-context-ledger"
+        requested_at = datetime.now(UTC)
+        nonce = uuid4()
+        proof_headers = {
+            **self._headers,
+            "X-Validator-Ledger-Nonce": str(nonce),
+            "X-Validator-Ledger-Requested-At": requested_at.isoformat(),
+            "X-Validator-Ledger-Signature": sign_ledger_request(
+                self._keypair,
+                validator_hotkey=self._config.validator_hotkey,
+                nonce=nonce,
+                requested_at=requested_at,
+            ),
+        }
+        try:
+            resp = await self._client.get(url, headers=proof_headers)
+        except httpx.HTTPError as e:
+            raise PlatformError(f"model_context ledger fetch failed: {e}") from e
+        if resp.status_code != 200:
+            raise PlatformError(
+                f"model_context ledger rejected ({resp.status_code}): {resp.text[:200]}"
+            )
+        try:
+            return ModelContextLedgerResponse.model_validate(resp.json())
+        except (ValidationError, ValueError) as e:
+            raise PlatformError("model_context ledger response was invalid") from e
+
     async def get_private_dataset(
         self, agent_id: UUID, *, dataset_sha256: str, deadline: datetime
     ) -> bytes:
@@ -2098,8 +2598,17 @@ class PlatformClient:
             async with self._client.stream(
                 "POST", url, headers=self._headers, json=payload.model_dump(mode="json")
             ) as response:
+                if _is_transient_platform_status(response.status_code):
+                    # A Platform or database blip says nothing about the agent;
+                    # handing it back as scoring_error would spend the miner's
+                    # base attempt and let this slot fail every lease it claims.
+                    raise PlatformInfrastructureError(
+                        f"private dataset download unavailable ({response.status_code})"
+                    )
                 if response.status_code != 200:
-                    raise PlatformError("private dataset download rejected")
+                    raise PlatformError(
+                        f"private dataset download rejected ({response.status_code})"
+                    )
                 parts = []
                 total = 0
                 async for chunk in response.aiter_bytes(65536):
@@ -2109,13 +2618,43 @@ class PlatformClient:
                     parts.append(chunk)
                 body = b"".join(parts)
         except httpx.HTTPError:
-            raise PlatformError("private dataset transport failed") from None
+            raise PlatformInfrastructureError(
+                "private dataset transport failed"
+            ) from None
         if not body or hashlib.sha256(body).hexdigest() != dataset_sha256:
             raise PlatformError("private dataset digest mismatch")
         return body
 
     async def get_artifact(self, agent_id: UUID) -> ArtifactResponse:
-        """Get a presigned tarball URL with fresh proof of hotkey ownership."""
+        """Get a presigned tarball URL with fresh proof of hotkey ownership.
+
+        A timeout, rate limit, 5xx or transport failure is Platform's fault,
+        not the miner's: it is retried with backoff, and one that outlasts the
+        retries raises :class:`PlatformInfrastructureError` so the ticket is
+        handed back as no-fault ``infrastructure`` rather than ``scoring_error``
+        (SN-426). Any other refusal stays a plain :class:`PlatformError`.
+        """
+        attempts = len(_ARTIFACT_FETCH_RETRY_DELAYS) + 1
+        for attempt in range(attempts):
+            try:
+                return await self._get_artifact_once(agent_id)
+            except PlatformInfrastructureError as failure:
+                if attempt + 1 >= attempts:
+                    raise
+                delay = _ARTIFACT_FETCH_RETRY_DELAYS[attempt]
+                logger.warning(
+                    "artifact fetch for %s hit Platform infrastructure (%s); "
+                    "retrying in %.0fs (attempt %d/%d)",
+                    agent_id,
+                    failure,
+                    delay,
+                    attempt + 1,
+                    attempts,
+                )
+                await asyncio.sleep(delay)
+        raise AssertionError("unreachable")
+
+    async def _get_artifact_once(self, agent_id: UUID) -> ArtifactResponse:
         url = f"{self._base}{_PREFIX}/agent/{agent_id}/artifact"
         requested_at = datetime.now(UTC)
         nonce = uuid4()
@@ -2134,7 +2673,11 @@ class PlatformClient:
         try:
             resp = await self._client.get(url, headers=proof_headers)
         except httpx.HTTPError as e:
-            raise PlatformError(f"artifact fetch failed: {e}") from e
+            raise PlatformInfrastructureError(f"artifact fetch failed: {e}") from e
+        if _is_transient_platform_status(resp.status_code):
+            raise PlatformInfrastructureError(
+                f"artifact unavailable ({resp.status_code}): {resp.text[:200]}"
+            )
         if resp.status_code != 200:
             raise PlatformError(
                 f"artifact rejected ({resp.status_code}): {resp.text[:200]}"
@@ -2154,6 +2697,7 @@ class PlatformClient:
         signature: str,
         report: ScoreReport,
         ticket_deadline: datetime | None = None,
+        harness_memory: HarnessMemoryTelemetry | None = None,
     ) -> SubmitScoreResponse:
         """Report a signed score for ``agent_id``.
 
@@ -2164,13 +2708,24 @@ class PlatformClient:
         that outlasts the retries parks the attempt for Backroom.
         """
         url = f"{self._base}{_PREFIX}/agent/{agent_id}/score"
-        payload = SubmitScoreRequest(
-            validator_hotkey=self._config.validator_hotkey,
-            ticket_deadline=ticket_deadline,
-            signature=signature,
-            report=report,
-        )
+        try:
+            payload = SubmitScoreRequest(
+                validator_hotkey=self._config.validator_hotkey,
+                ticket_deadline=ticket_deadline,
+                signature=signature,
+                report=report,
+                harness_memory=harness_memory,
+            )
+        except ValueError as error:
+            # Nothing was sent: the request itself is invalid, and resending it
+            # can never succeed. A scoring failure, which resolves the ticket,
+            # never ``infrastructure``, which would re-lease it forever.
+            raise PlatformError(f"score request did not validate: {error}") from error
         body = payload.model_dump(mode="json")
+        if harness_memory is None:
+            # SN-500 telemetry is optional and unsigned: without it the body
+            # is byte-identical to what this client sent before the field.
+            body.pop("harness_memory", None)
         attempts = len(_SCORE_SUBMIT_RETRY_DELAYS) + 1
         for attempt in range(attempts):
             try:
@@ -2182,7 +2737,16 @@ class PlatformClient:
                 failure.__cause__ = error
             else:
                 if resp.status_code == 200:
-                    return SubmitScoreResponse.model_validate(resp.json())
+                    try:
+                        return SubmitScoreResponse.model_validate(resp.json())
+                    except ValueError as error:
+                        # A 200 whose body did not parse or validate. Platform
+                        # may still have committed the score, so this is never
+                        # read as a refusal (or, by the worker, a revocation):
+                        # it is handed back as infrastructure.
+                        raise PlatformInfrastructureError(
+                            f"score submission returned an invalid response: {error}"
+                        ) from error
                 message = f"score rejected ({resp.status_code}): {resp.text[:200]}"
                 if resp.status_code not in {408, 429} and resp.status_code < 500:
                     raise PlatformError(message)

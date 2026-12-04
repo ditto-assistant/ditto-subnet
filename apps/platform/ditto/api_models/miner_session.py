@@ -8,6 +8,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ditto.api_models.era_change import PublicEraChange
 from ditto.api_models.name_claim import NameClaimProof, PublicNameHandle
 
 MinerScope = Literal["read", "profile", "download", "upload", "handle", "challenges"]
@@ -123,7 +124,16 @@ class PublicMinerSubmission(BaseModel):
 
     agent_id: UUID
     name: str
+    version: int | None = Field(default=None, ge=1)
     status: str
+    era_change: PublicEraChange | None = Field(
+        default=None,
+        description=(
+            "Set only on an 'era_changed' row: why it does not compete on the "
+            "active bench version and the miner's next step. Same as the "
+            "activity row's era_change."
+        ),
+    )
     created_at: datetime
     avatar_url: str | None = None
     name_handle: PublicNameHandle | None = None
@@ -168,3 +178,15 @@ class MinerMeReviewsResponse(BaseModel):
 
     generated_at: datetime
     reviews: list[PublicMinerReview]
+
+
+class MinerArtifactDownload(BaseModel):
+    """A private download of the signed-in miner's original submission."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    agent_id: UUID
+    version: int | None = Field(default=None, ge=1)
+    sha256: str
+    download_url: str
+    expires_at: datetime

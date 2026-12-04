@@ -1,7 +1,7 @@
 import '@tanstack/react-start/server-only'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
-import type { McpGrantProps } from './mcp.server'
+import type { McpGrantProps } from './mcp-contract.server'
 import { fetchTreasuryObserverSettings, recordTreasuryReceipt } from './admin.service'
 import { treasuryReceiptInputSchema } from '../lib/treasury-receipts.schemas'
 import { observerGrant } from './treasury-observer-access.server'
@@ -12,6 +12,7 @@ export function createTreasuryObserverServer(props: McpGrantProps) {
   }
   const server = new McpServer({ name: 'SN118 treasury observer', version: '1.0.0' }, {
     capabilities: { tools: {} },
+    maxToolInputElements: 10_000,
     instructions: 'Only exact historical treasury settings and verified receipt ingestion. No general read/write, source, spending, signing or provider-credit authority.',
   })
   const result = (value: Record<string, unknown>) => ({

@@ -131,7 +131,56 @@ from ditto import __version__
 # v30 adds signed exact-policy treasury pin/queued-dispatch capability. Only
 # a crypto-approved validator whose actual transport implements both guards
 # advertises it. V1 shadow ledgers retain the historical weight fold.
-HEARTBEAT_PROTOCOL_VERSION = 30
+# v31 consumes ``LedgerResponse.rank_shares``, the operator-set payout curve for
+# the champion and tail (frozen default 65/14/10/7/4). A v30 validator ignores the
+# additive field and folds the frozen curve, so Platform must withhold it until
+# every recently-live weight setter reports v31+. Heartbeat signing bytes are
+# unchanged.
+# v32 announces ``host_specs``: logical/physical CPUs, total RAM, total root
+# disk, and architecture, probed once per boot (the screener v6 block). Like the
+# weights fold, it changes the signed bytes only when present, so a failed probe
+# signs the v23/v27 domain. Platform must accept v32 before validators adopt it.
+# v33 folds the ``generator`` track as a paying track. A governed
+# ``LedgerResponse.track_shares_bps`` such as ``{memory: 9000, generator: 1000}``
+# pays generator ledger entries Platform marked ``weight_eligible``; a generator
+# share with no eligible entry falls back to memory instead of burning. A v32
+# validator folds the generator track in shadow, so it would burn that share
+# instead: Platform must withhold a map naming a nonzero generator share until
+# every recently-live weight setter reports v33+ (``TRACK_SHARES_PROTOCOL`` in
+# apps/platform/ditto/api_models/track_share_settings.py; the scoring ledger
+# serves ``track_shares_bps`` only to a fully-v33 fleet and refuses a sub-33
+# requester while a split is served or pinned). Until that Platform setting
+# exists and is written, no split is served and v33 folds exactly as v32.
+# Heartbeat signing bytes are unchanged.
+# v34 consumes ``LedgerResponse.crown_gate``: a challenger dethrones only on the
+# paired shared-seed statistic with at least ``min_dethrone_confirmations``
+# seeds shared with the champion, and only an entry inside the top
+# ``champion_standing_rank`` official places may hold or take the crown (an
+# incumbent that falls out hands it to the best-qualified standing entry). A
+# v33 validator ignores the additive marker and keeps the ungated walk -- a
+# different champion, and so a different weight vector -- so Platform must
+# withhold it until every recently-live weight setter reports v34+. Heartbeat
+# signing bytes are unchanged.
+# v35 consumes ``crown_gate.duel_window_pairs`` and ``LedgerEntry.duel_history``
+# (docs/title-duels.md): two bench >= 16 rows dethrone on the sequential title
+# duel, the newest pair-masked (season, seed) pairs across dueling seasons
+# against a frozen boundary, instead of one season's capped fixed-z test. A
+# v34 validator ignores both additive fields and keeps the single-season test
+# -- a different champion -- so Platform withholds them until every
+# recently-live weight setter reports v35+. v35 also verifies a
+# ``seed_scope: "season"`` quorum lease (a dueling season's shared seed, so a
+# rotation re-score doubles as duel evidence) by re-deriving its CRN binding;
+# Platform issues those only to v35+ validators. Heartbeat signing bytes are
+# unchanged.
+# v36 consumes ``LedgerResponse.unpaid_fractions`` (#2911): a paid slot whose
+# agent has not passed operator board review past its grace window pays
+# ``share * (1 - f)`` and burns ``share * f`` after the service bucket is
+# reserved, exactly as the protocol-28 provisional incumbent burns its whole
+# slot. Crown, rank and the cohort are unchanged. A v35 validator ignores the
+# additive field and pays every slot in full -- a different vector -- so
+# Platform withholds it until every recently-live weight setter reports v36+.
+# Heartbeat signing bytes are unchanged.
+HEARTBEAT_PROTOCOL_VERSION = 36
 
 
 @dataclass(frozen=True)

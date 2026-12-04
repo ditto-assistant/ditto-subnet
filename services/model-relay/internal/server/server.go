@@ -14,8 +14,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/ditto-assistant/model-relay/internal/chain"
 	"github.com/ditto-assistant/model-relay/internal/config"
@@ -40,7 +38,9 @@ import (
 type InferenceHandlers struct {
 	Exchange                    http.Handler
 	ChatCompletions             http.Handler
+	SeedChatCompletions         http.Handler
 	Embeddings                  http.Handler
+	Decisions                   http.Handler
 	ConfirmationChatCompletions http.Handler
 	ConfirmationEmbeddings      http.Handler
 	SourceReviewProviderEvent   http.Handler
@@ -126,7 +126,7 @@ func (s *Server) Handler() http.Handler {
 		methodByPath[path] = method
 	}
 	register(http.MethodGet, "/health", http.HandlerFunc(s.handleHealth))
-	register(http.MethodGet, "/metrics", promhttp.HandlerFor(prometheus.DefaultGatherer, promhttp.HandlerOpts{}))
+	register(http.MethodGet, "/metrics", s.metricsHandler())
 	s.registerInferenceRoutes(register)
 	s.registerUploadRoutes(register)
 	mux.Handle("/", envelopeFallback(methodByPath))
@@ -163,8 +163,14 @@ func (s *Server) registerInferenceRoutes(register func(method, path string, h ht
 	if s.inference.ChatCompletions != nil {
 		register(http.MethodPost, "/api/v1/inference/chat/completions", s.inference.ChatCompletions)
 	}
+	if s.inference.SeedChatCompletions != nil {
+		register(http.MethodPost, "/api/v1/inference/seed/chat/completions", s.inference.SeedChatCompletions)
+	}
 	if s.inference.Embeddings != nil {
 		register(http.MethodPost, "/api/v1/inference/embeddings", s.inference.Embeddings)
+	}
+	if s.inference.Decisions != nil {
+		register(http.MethodPost, "/api/v1/inference/decisions", s.inference.Decisions)
 	}
 	if s.inference.ConfirmationChatCompletions != nil {
 		register(http.MethodPost, "/api/v1/inference/confirmation/chat/completions", s.inference.ConfirmationChatCompletions)

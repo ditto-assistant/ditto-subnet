@@ -93,6 +93,29 @@ def _snapshot(entries: list[LedgerEntry], **overrides: Any) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
+def _previous_pin(
+    champion: LedgerEntry,
+    *,
+    entries: tuple[LedgerEntry, ...],
+    served: dict[str, Any] | None = None,
+) -> LedgerPin:
+    """The previous epoch's pin, which crowned ``champion``."""
+    return LedgerPin(
+        netuid=118,
+        epoch_index=25_028,
+        last_epoch_block=9_033_109,
+        pinned_block=9_033_111,
+        pinned_block_hash="0x" + "cd" * 32,
+        pinned_at=_NOW - timedelta(hours=1),
+        bench_version=12,
+        entries=entries,
+        context={"served": {"crown_mode": "incumbent", **(served or {})}},
+        ledger_digest="0" * 64,
+        champion_agent_id=champion.agent_id,
+        incumbent_agent_id=champion.agent_id,
+    )
+
+
 class TestDigest:
     def test_is_deterministic_and_covers_served_markers(self) -> None:
         entries = [_entry(_HOTKEY_A, 0.8, first_seen=_NOW)]
@@ -166,6 +189,109 @@ class TestBuildPinDraft:
         assert old_version.agent_id != new_version.agent_id
         assert draft.incumbent_agent_id == new_version.agent_id
         assert draft.context["served"]["crown_mode"] == "incumbent"
+
+    def test_incumbent_survives_an_owner_root_move(self) -> None:
+        """#2991: an owner-link moves the family's root string, not its crown.
+
+        The root is recomputed on every read as the family's smallest node, so
+        linking a hotkey whose coldkey sorts lower renames it. The previous
+        champion is still in the ledger and still the same family.
+        """
+        champion = _entry(_HOTKEY_A, 0.80, first_seen=_NOW - timedelta(days=1))
+        # Senior and inside the band: the classic walk would crown it.
+        senior = _entry(_HOTKEY_B, 0.802, first_seen=_NOW - timedelta(days=2))
+        previous = _previous_pin(champion, entries=(champion, senior))
+        draft = build_pin_draft(
+            _schedule(25_029),
+            snapshot=_snapshot(
+                [senior, champion],
+                crown_mode="incumbent",
+                owner_roots={
+                    champion.agent_id: "coldkey:5Cnewlinked",
+                    senior.agent_id: f"owner:{_HOTKEY_B}",
+                },
+            ),
+            previous_pin=previous,
+            previous_champion_owner_root="coldkey:5Gchampold",
+            now=_NOW,
+        )
+        assert draft.incumbent_agent_id == champion.agent_id
+        assert draft.champion_agent_id == champion.agent_id
+        # The next pin carries the family under its current name.
+        assert draft.champion_owner_root == "coldkey:5Cnewlinked"
+
+    def test_new_generation_inherits_after_the_root_moves(self) -> None:
+        """The champion's generation left the ledger and the root moved.
+
+        A same-hotkey generation is the same family whatever the family is
+        called now, so it inherits the crown.
+        """
+        champion = _entry(_HOTKEY_A, 0.80, first_seen=_NOW - timedelta(days=1))
+        new_version = _entry(_HOTKEY_A, 0.79, first_seen=_NOW - timedelta(hours=1))
+        senior = _entry(_HOTKEY_B, 0.795, first_seen=_NOW - timedelta(days=2))
+        draft = build_pin_draft(
+            _schedule(25_029),
+            snapshot=_snapshot(
+                [senior, new_version],
+                crown_mode="incumbent",
+                owner_roots={
+                    new_version.agent_id: "coldkey:5Cnewlinked",
+                    senior.agent_id: f"owner:{_HOTKEY_B}",
+                },
+            ),
+            previous_pin=_previous_pin(champion, entries=(champion, senior)),
+            previous_champion_owner_root="coldkey:5Gchampold",
+            now=_NOW,
+        )
+        assert draft.incumbent_agent_id == new_version.agent_id
+
+    def test_the_champion_identity_outranks_a_stale_root_string(self) -> None:
+        """A revoked link splits the family: the crown stays with the champion.
+
+        The stored root string now names the other half. The champion's own
+        current root is authoritative, so the stale string cannot hand it over.
+        """
+        champion = _entry(_HOTKEY_A, 0.80, first_seen=_NOW - timedelta(days=1))
+        other_half = _entry(_HOTKEY_B, 0.802, first_seen=_NOW - timedelta(days=2))
+        draft = build_pin_draft(
+            _schedule(25_029),
+            snapshot=_snapshot(
+                [other_half, champion],
+                crown_mode="incumbent",
+                owner_roots={
+                    champion.agent_id: f"owner:{_HOTKEY_A}",
+                    other_half.agent_id: "owner:shared",
+                },
+            ),
+            previous_pin=_previous_pin(champion, entries=(champion, other_half)),
+            previous_champion_owner_root="owner:shared",
+            now=_NOW,
+        )
+        assert draft.incumbent_agent_id == champion.agent_id
+
+    def test_legacy_pin_without_root_carries_only_the_exact_agent(self) -> None:
+        champion = _entry(_HOTKEY_A, 0.80, first_seen=_NOW - timedelta(days=1))
+        new_version = _entry(_HOTKEY_A, 0.79, first_seen=_NOW - timedelta(hours=1))
+        senior = _entry(_HOTKEY_B, 0.795, first_seen=_NOW - timedelta(days=2))
+        previous = _previous_pin(champion, entries=(champion, senior))
+
+        kept = build_pin_draft(
+            _schedule(25_029),
+            snapshot=_snapshot([senior, champion], crown_mode="incumbent"),
+            previous_pin=previous,
+            previous_champion_owner_root=None,
+            now=_NOW,
+        )
+        assert kept.incumbent_agent_id == champion.agent_id
+
+        moved_on = build_pin_draft(
+            _schedule(25_029),
+            snapshot=_snapshot([senior, new_version], crown_mode="incumbent"),
+            previous_pin=previous,
+            previous_champion_owner_root=None,
+            now=_NOW,
+        )
+        assert moved_on.incumbent_agent_id is None
 
     def test_lineage_gone_leaves_no_incumbent(self) -> None:
         rival = _entry(_HOTKEY_B, 0.81, first_seen=_NOW - timedelta(days=1))
@@ -455,6 +581,7 @@ class TestProvisionalIncumbent:
         withheld: list[LedgerEntry],
         *,
         previous_root: str | None = f"owner:{_HOTKEY_A}",
+        previous_pin: LedgerPin | None = None,
         **overrides: Any,
     ) -> Any:
         values: dict[str, Any] = {
@@ -470,7 +597,7 @@ class TestProvisionalIncumbent:
         return build_pin_draft(
             _schedule(25_029),
             snapshot=_snapshot(payable, **values),
-            previous_pin=None,
+            previous_pin=previous_pin,
             previous_champion_owner_root=previous_root,
             now=_NOW,
         )
@@ -580,6 +707,26 @@ class TestProvisionalIncumbent:
             pytest.approx(0.2, abs=1e-12)
         )
         assert pin_expected_burn(0.2, None) == pytest.approx(0.2, abs=1e-12)
+
+    def test_a_held_incumbent_keeps_the_crown_after_its_root_moves(self) -> None:
+        """#2991 on the protocol-28 path: the held family is found by identity."""
+        held, runner_up = self._pair()
+        draft = self._draft(
+            [runner_up],
+            [held],
+            previous_root="coldkey:5Gchampold",
+            previous_pin=_previous_pin(held, entries=(held, runner_up)),
+            owner_roots={
+                held.agent_id: "coldkey:5Cnewlinked",
+                runner_up.agent_id: f"owner:{_HOTKEY_B}",
+            },
+        )
+        assert draft.incumbent_agent_id == held.agent_id
+        assert (
+            draft.context["served"]["provisional_incumbent"]
+            == (canonical_entries([held])[0])
+        )
+        assert draft.champion_owner_root == "coldkey:5Cnewlinked"
 
     def test_only_the_incumbent_owner_can_be_provisional(self) -> None:
         held, runner_up = self._pair()
@@ -806,3 +953,299 @@ class TestShadowTreasuryPin:
         pin.context["served"]["treasury_pin"] = None
         with pytest.raises(ValueError):
             response_from_pin(pin, stale=False, now=_NOW)
+
+
+def test_served_rank_shares_accepts_only_a_curve_the_fleet_would_fold() -> None:
+    from ditto.api_server.ledger_pin import served_rank_shares
+
+    assert served_rank_shares({}) is None
+    assert served_rank_shares({"rank_shares": [0.5, 0.2, 0.13, 0.1, 0.07]}) == [
+        0.5,
+        0.2,
+        0.13,
+        0.1,
+        0.07,
+    ]
+    for bad in (
+        "0.5,0.2",
+        [0.5, 0.5],
+        [0.5, 0.2, 0.13, 0.1, 0.0],
+        [0.5, 0.2, 0.13, 0.1, 0.08],
+        [0.5, 0.2, 0.13, 0.1, "x"],
+    ):
+        assert served_rank_shares({"rank_shares": bad}) is None
+
+
+class TestTrackSharesInPins:
+    _SPLIT = {"memory": 9000, "generator": 1000}
+
+    def _pin(self, draft: Any) -> LedgerPin:
+        return LedgerPin(
+            netuid=draft.netuid,
+            epoch_index=draft.epoch_index,
+            last_epoch_block=draft.last_epoch_block,
+            pinned_block=draft.pinned_block,
+            pinned_block_hash=draft.pinned_block_hash,
+            pinned_at=draft.pinned_at,
+            bench_version=draft.bench_version,
+            entries=(),
+            context=draft.context,
+            ledger_digest=draft.ledger_digest,
+        )
+
+    def test_absent_split_keeps_the_legacy_digest_and_replays_empty(self) -> None:
+        legacy = build_pin_draft(
+            _schedule(),
+            snapshot=_snapshot([]),
+            previous_pin=None,
+            previous_champion_owner_root=None,
+            now=_NOW,
+        )
+        unset = build_pin_draft(
+            _schedule(),
+            snapshot=_snapshot([], track_shares_bps=None),
+            previous_pin=None,
+            previous_champion_owner_root=None,
+            now=_NOW,
+        )
+        assert unset.ledger_digest == legacy.ledger_digest
+        assert "track_shares_bps" not in unset.context["served"]
+        replay = response_from_pin(self._pin(unset), stale=False, now=_NOW)
+        assert replay.track_shares_bps == {}
+
+    def test_a_served_split_is_frozen_in_the_digest_and_replayed(self) -> None:
+        legacy = build_pin_draft(
+            _schedule(),
+            snapshot=_snapshot([]),
+            previous_pin=None,
+            previous_champion_owner_root=None,
+            now=_NOW,
+        )
+        draft = build_pin_draft(
+            _schedule(),
+            snapshot=_snapshot([], track_shares_bps=dict(self._SPLIT)),
+            previous_pin=None,
+            previous_champion_owner_root=None,
+            now=_NOW,
+        )
+        assert draft.context["served"]["track_shares_bps"] == self._SPLIT
+        assert draft.ledger_digest != legacy.ledger_digest
+        replay = response_from_pin(self._pin(draft), stale=True, now=_NOW)
+        assert replay.track_shares_bps == self._SPLIT
+
+
+def test_served_track_shares_accepts_only_a_map_validators_would_fold() -> None:
+    from ditto.api_server.ledger_pin import pin_generator_fraction, served_track_shares
+
+    split = {"memory": 9000, "generator": 1000}
+    assert served_track_shares({}) == {}
+    assert served_track_shares({"track_shares_bps": split}) == split
+    for bad in (
+        {"memory": 9000, "generator": 1001.0},
+        {"memory": 9500, "generator": 1000},
+        {"memory": True},
+        {"memory": -1},
+        {"generator": 1000},
+        [9000, 1000],
+    ):
+        assert served_track_shares({"track_shares_bps": bad}) == {}
+    assert pin_generator_fraction({"track_shares_bps": split}) == pytest.approx(0.1)
+    assert pin_generator_fraction({"track_shares_bps": {"memory": 10000}}) == 0.0
+    assert pin_generator_fraction({}) == 0.0
+
+
+class TestClassifyWithGeneratorShare:
+    _EXPECTED = {_HOTKEY_A: 0.75, _HOTKEY_B: 0.25}
+
+    def test_memory_only_vector_still_matches_exactly(self) -> None:
+        assert (
+            classify_vector_against_pins(
+                {_HOTKEY_A: 75, _HOTKEY_B: 25, "burn": 10},
+                expected_current=self._EXPECTED,
+                expected_previous=None,
+                burn_hotkey="burn",
+                generator_current=0.1,
+            )
+            == "current"
+        )
+
+    def test_generator_paid_vector_matches_its_memory_slice(self) -> None:
+        generator = "5Gen" + "x" * 44
+        vector = {_HOTKEY_A: 0.9 * 0.75, _HOTKEY_B: 0.9 * 0.25, generator: 0.1}
+        assert (
+            classify_vector_against_pins(
+                vector,
+                expected_current=self._EXPECTED,
+                expected_previous=None,
+                burn_hotkey=None,
+                generator_current=0.1,
+            )
+            == "current"
+        )
+        # Without the served share the same vector is a divergence.
+        assert (
+            classify_vector_against_pins(
+                vector,
+                expected_current=self._EXPECTED,
+                expected_previous=None,
+                burn_hotkey=None,
+            )
+            == "diverged"
+        )
+        # A generator slot on a memory hotkey only adds to that hotkey.
+        overlapping = {_HOTKEY_A: 0.9 * 0.75 + 0.1, _HOTKEY_B: 0.9 * 0.25}
+        assert (
+            classify_vector_against_pins(
+                overlapping,
+                expected_current=self._EXPECTED,
+                expected_previous=None,
+                burn_hotkey=None,
+                generator_current=0.1,
+            )
+            == "current"
+        )
+
+    def test_a_swapped_memory_tail_still_diverges(self) -> None:
+        generator = "5Gen" + "x" * 44
+        swapped = {_HOTKEY_A: 0.9 * 0.25, _HOTKEY_B: 0.9 * 0.75, generator: 0.1}
+        assert (
+            classify_vector_against_pins(
+                swapped,
+                expected_current=self._EXPECTED,
+                expected_previous=None,
+                burn_hotkey=None,
+                generator_current=0.1,
+            )
+            == "diverged"
+        )
+
+    def test_expected_burn_accounts_for_a_paid_generator_slice(self) -> None:
+        unpaid = {_HOTKEY_A: 0.35}  # an unpaid incumbent left 65% of memory
+        assert pin_expected_burn(0.2, unpaid) == pytest.approx(1 - 0.8 * 0.35)
+        assert pin_expected_burn(0.2, unpaid, generator_fraction=0.1) == pytest.approx(
+            1 - 0.8 * (0.9 * 0.35 + 0.1)
+        )
+        assert pin_expected_burn(0.2, None, generator_fraction=0.1) == pytest.approx(
+            0.2
+        )
+
+
+class TestPinCrownHeir:
+    """#2991 review guards for public crown-heir resolution."""
+
+    def test_resolves_renamed_family_through_withheld_generation(self) -> None:
+        from ditto.api_server.endpoints.public import _pin_crown_heir
+
+        crowned_id = uuid4()
+        withheld_replacement_id = uuid4()
+        linked_payable_id = uuid4()
+        rival_id = uuid4()
+        pin: Any = SimpleNamespace(
+            snapshot_id=uuid4(),
+            netuid=118,
+            epoch_index=10,
+            last_epoch_block=1000,
+            pinned_block=1001,
+            pinned_block_hash="0xabc",
+            pinned_at=_NOW,
+            bench_version=14,
+            entries=[
+                _entry(
+                    agent_id=crowned_id,
+                    hotkey=_HOTKEY_A,
+                    composite=0.85,
+                    first_seen=_NOW,
+                ).model_dump(mode="json", exclude_none=True)
+            ],
+            context={"served": {}},
+            ledger_digest="digest",
+            champion_agent_id=crowned_id,
+            incumbent_agent_id=crowned_id,
+            champion_owner_root="old-root",
+        )
+        payable_rows: Any = [
+            SimpleNamespace(
+                agent_id=rival_id,
+                miner_hotkey=_HOTKEY_B,
+                emission_owner_root="rival-root",
+            ),
+            SimpleNamespace(
+                agent_id=linked_payable_id,
+                miner_hotkey="5LinkedSibling" + "x" * 34,
+                emission_owner_root="renamed-root",
+            ),
+        ]
+        all_rows: Any = [
+            *payable_rows,
+            SimpleNamespace(
+                agent_id=withheld_replacement_id,
+                miner_hotkey=_HOTKEY_A,
+                emission_owner_root="renamed-root",
+            ),
+        ]
+
+        assert (
+            _pin_crown_heir(pin, payable_rows, family_rows=all_rows)
+            == linked_payable_id
+        )
+
+    def test_malformed_stored_pin_falls_back_to_stored_root(self) -> None:
+        from ditto.api_server.endpoints.public import _pin_crown_heir
+
+        heir_id = uuid4()
+        pin: Any = SimpleNamespace(
+            snapshot_id=uuid4(),
+            netuid=118,
+            epoch_index=10,
+            last_epoch_block=1000,
+            pinned_block=1001,
+            pinned_block_hash="0xabc",
+            pinned_at=_NOW,
+            bench_version=14,
+            entries=[{"corrupt": "entry"}],
+            context={"served": {}},
+            ledger_digest="digest",
+            champion_agent_id=uuid4(),
+            incumbent_agent_id=None,
+            champion_owner_root="stored-root",
+        )
+        rows: Any = [
+            SimpleNamespace(
+                agent_id=heir_id,
+                miner_hotkey=_HOTKEY_B,
+                emission_owner_root="stored-root",
+            )
+        ]
+
+        assert _pin_crown_heir(pin, rows) == heir_id
+
+    def test_pin_champion_hotkey_ignores_malformed_served_context(self) -> None:
+        from ditto.api_server.ledger_pin import pin_champion_hotkey
+
+        crowned_id = uuid4()
+        entry = _entry(
+            agent_id=crowned_id,
+            hotkey=_HOTKEY_A,
+            composite=0.85,
+            first_seen=_NOW,
+        )
+        for bad_served in (
+            "not-a-dict",
+            {"crown_mode": "incumbent", "provisional_incumbent": {"corrupt": True}},
+        ):
+            pin = LedgerPin(
+                snapshot_id=uuid4(),
+                netuid=118,
+                epoch_index=10,
+                last_epoch_block=1000,
+                pinned_block=1001,
+                pinned_block_hash="0xabc",
+                pinned_at=_NOW,
+                bench_version=14,
+                entries=(entry,),
+                context={"served": bad_served},
+                ledger_digest="digest",
+                champion_agent_id=crowned_id,
+                incumbent_agent_id=crowned_id,
+            )
+            assert pin_champion_hotkey(pin) == _HOTKEY_A

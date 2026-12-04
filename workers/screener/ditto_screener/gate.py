@@ -18,7 +18,10 @@ Flow for one agent:
    with one bounded ``POST /seed`` wave (``SCREENER_SEED_PROBE_MODE``:
    ``shadow`` records the signal, ``enforce`` makes it a contract failure,
    ``off`` skips it). The probe is served by the same isolated fake gateway, so
-   it costs no provider call.
+   it costs no provider call. From bench v18 one ``POST /run`` then offers a
+   full-size tool catalog and the gateway measures what the harness forwards
+   (``SCREENER_TOOL_CATALOG_PROBE_MODE``, same three modes): a model request
+   that cannot fit the scoring model's context window fails in ``enforce``.
 5. **Private policy.** The default v8 manifest performs bounded Luna source
    review after health. A rotating
    private manifest may use timing, random-control, fingerprint, and behavioral
@@ -46,6 +49,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import gzip
 import hashlib
 import io
@@ -53,11 +57,13 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -70,7 +76,9 @@ from uuid import UUID
 
 import httpx
 
+from ditto_screener import tool_catalog_probe
 from ditto_screener.adjudicator import build_adjudicator
+from ditto_screener.errors import ScreenedImageUploadUnavailable
 from ditto_screener.fake_gateway import LOCKED_HARNESS_MODEL, tool_capability
 from ditto_screener.heartbeat import (
     ScreenerProgressStage,
@@ -120,15 +128,67 @@ from ditto_screener.source_review import (
 from ditto_screening_protocol import (
     SCREENING_POLICY_VERSION,
     STRICT_TWO_OUTCOME_POLICY_VERSION,
+    ReviewLineagePacket,
     ScoredRuntimeEvidenceLease,
 )
-from ditto_screening_protocol.reason_codes import DOCKER_BUILD_INFRASTRUCTURE
+from ditto_screening_protocol.reason_codes import (
+    DOCKER_BUILD_INFRASTRUCTURE,
+    EXECUTOR_ISOLATION_UNAVAILABLE,
+    IMAGE_UPLOAD_PLATFORM_UNAVAILABLE,
+)
+from ditto_screening_protocol.reason_codes import (
+    STATIC_MALICIOUS_SOURCE as STATIC_MALICIOUS_SOURCE_REASON_CODE,
+)
+from ditto_screening_protocol.runtime_envelope import runtime_envelope
 
 if TYPE_CHECKING:
     from ditto_screener.config import ScreenerConfig
     from ditto_screener.review_settings import EffectiveReviewSettings
 
 logger = logging.getLogger(__name__)
+
+
+_STATIC_REJECT_MAX_LOCATIONS = 8
+
+
+def static_malicious_source_detail(observation: SourceReviewObservation) -> str:
+    """Location-only miner-facing detail for a static safety reject.
+
+    Names the matched categories and up to eight ``path:line`` locations. It
+    never quotes source, so the public reason cannot leak the matched text.
+    """
+    finding = observation.finding or {}
+    raw_evidence = finding.get("evidence") if isinstance(finding, Mapping) else None
+    locations: list[str] = []
+    if isinstance(raw_evidence, Sequence):
+        for item in raw_evidence:
+            if not isinstance(item, Mapping):
+                continue
+            path = str(item.get("path", ""))[:160]
+            line = item.get("line")
+            # The list is comma-separated inside brackets; a path carrying
+            # either delimiter cannot be rendered unambiguously, so omit it.
+            if path and not any(mark in path for mark in ",[]"):
+                locations.append(f"{path}:{line}" if line is not None else path)
+            if len(locations) >= _STATIC_REJECT_MAX_LOCATIONS:
+                break
+    categories = ", ".join(observation.categories[:8])[:400]
+
+    # Platform parses this bracketed shape into the public reason
+    # (``_static_malicious_source_public_reason``); keep the two in step.
+    # Whole trailing locations are dropped to stay within the bound, so the
+    # closing brackets always survive.
+    def render(kept: list[str]) -> str:
+        return (
+            f"static safety check matched categories=[{categories}] "
+            f"locations=[{', '.join(kept)}]; remove or make the flagged code "
+            "unreachable and resubmit"
+        )
+
+    while locations and len(render(locations)) > 1000:
+        locations.pop()
+    return render(locations)
+
 
 # Bytes of a failing build log to attach to the verdict detail.
 _LOG_TAIL_BYTES = 2000
@@ -142,9 +202,11 @@ _PROBE_INTERVAL_SECONDS = 1.0
 _LEASE_MIN_STAGE_SECONDS = 5.0
 _MAX_UNPACKED_BYTES = 64 * 1024 * 1024
 _MAX_ARCHIVE_MEMBERS = 20_000
-_MAX_SCREENED_IMAGE_BYTES = 8 * 1024**3
+_MAX_SCREENED_IMAGE_BYTES = runtime_envelope().screened_image_bytes
 _IMAGE_EXPORT_DISK_RESERVE_BYTES = 256 * 1024**2
 _IMAGE_HASH_CHUNK_BYTES = 8 * 1024**2
+# Hard cap on one ``docker image save``; the renewable lease bounds it too.
+_IMAGE_EXPORT_TIMEOUT_SECONDS = 600.0
 _MAX_CANARY_RESPONSE_BYTES = 64 * 1024
 # Sidecar exit codes. The probe script maps each failure shape to its own code
 # so a caller can tell a harness HTTP status from a transport failure without
@@ -154,7 +216,7 @@ _SIDECAR_OVERSIZED_EXIT = 23
 _SIDECAR_TRANSPORT_EXIT = 24
 _CANARY_IMAGE = (
     "python:3.12-alpine@sha256:"
-    "6d43704baacd1bfbe7c295d7f13079d5d8104ed33568873133f8fc69980419df"
+    "b658b05ce9c4eb97ec6fc19424818a1f31993659c2b505a532f470e83807815d"
 )
 _GATEWAY_ALIAS = "host.docker.internal"
 _CHAT_GATEWAY_PORT = 11435
@@ -173,9 +235,26 @@ _VALIDATOR_SANDBOX_TMPFS_SIZE = "512m"
 _VALIDATOR_SANDBOX_TMPFS = (
     f"/tmp:rw,noexec,nosuid,nodev,size={_VALIDATOR_SANDBOX_TMPFS_SIZE}"
 )
-_VALIDATOR_SANDBOX_MEMORY = "3g"
-_VALIDATOR_SANDBOX_CPUS = "2"
-_VALIDATOR_SANDBOX_PIDS = "512"
+# The runtime probe runs at the harness memory cap validators apply to scored
+# leases. Platform stamps the live cap on each claim; the published runtime
+# envelope (docs/RUNTIME-ENVELOPE.md) is the fallback for an older Platform.
+# Per-screen, so concurrent screens on one gate never see each other's cap.
+_SANDBOX_MEMORY_MIB: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "sandbox_memory_mib", default=runtime_envelope().memory_limit_mib
+)
+_VALIDATOR_SANDBOX_CPUS = str(runtime_envelope().cpus)
+_VALIDATOR_SANDBOX_PIDS = str(runtime_envelope().pids_limit)
+
+
+def _validator_sandbox_memory() -> str:
+    """The docker ``--memory`` value for this screen."""
+    return f"{_SANDBOX_MEMORY_MIB.get()}m"
+
+
+def _validator_sandbox_memory_label() -> str:
+    return f"{_SANDBOX_MEMORY_MIB.get()} MiB"
+
+
 _VALIDATOR_SANDBOX_DB = "/tmp/dittobench.db"
 # Known harness persistence variables, locked to the one writable filesystem the
 # runtime contract offers. A harness that honours either variable then persists
@@ -426,6 +505,43 @@ class _LeaseDeadlineError(TimeoutError):
     """An image export/publication operation exhausted the screening lease."""
 
 
+async def _await_within_lease[T](
+    start: Callable[[], Awaitable[T]], deadline: Deadline, stage: str
+) -> T:
+    """Await ``start()`` until it finishes or the lease expires.
+
+    The expiry is re-read while waiting, so heartbeat renewals of a
+    :class:`LeaseDeadline` extend the stage instead of a budget snapshot taken
+    when it began. Expiry cancels the operation and raises
+    :class:`_LeaseDeadlineError`; an already expired lease never starts it.
+    """
+    if deadline is None:
+        return await start()
+    loop = asyncio.get_running_loop()
+
+    def lease_remaining() -> float:
+        expires_at = (
+            deadline.expires_at if isinstance(deadline, LeaseDeadline) else deadline
+        )
+        return expires_at - loop.time()
+
+    if lease_remaining() <= 0:
+        raise _LeaseDeadlineError(f"lease expired before {stage}")
+    operation = asyncio.ensure_future(start())
+    try:
+        while True:
+            remaining = lease_remaining()
+            if remaining <= 0:
+                raise _LeaseDeadlineError(f"lease expired during {stage}")
+            done, _ = await asyncio.wait({operation}, timeout=min(15.0, remaining))
+            if done:
+                return operation.result()
+    finally:
+        if not operation.done():
+            operation.cancel()
+        await asyncio.gather(operation, return_exceptions=True)
+
+
 @dataclass(frozen=True)
 class _AuditRuntime:
     """Ephemeral values used only while a selected private audit runs."""
@@ -437,6 +553,8 @@ class _AuditRuntime:
     provider: Literal["platform", "chutes"] = _PRIMARY_HARNESS_PROVIDER
     seed_probe: _SeedProbe | None = None
     """Shadow-mode ``/seed`` observation; ``None`` when the probe is off."""
+    tool_catalog_probe: tool_catalog_probe.ProbeVerdict | None = None
+    """Shadow-mode tool-catalog observation; ``None`` when it did not run."""
     tool_route: str = ""
     tool_key: bytes = b""
 
@@ -700,38 +818,76 @@ def _mib(value: int) -> str:
     return f"{value / (1024 * 1024):.0f} MiB"
 
 
-def _with_seed_probe_evidence(
-    decision: ScreeningDecision, probe: _SeedProbe | None
-) -> ScreeningDecision:
-    """Record the ``/seed`` observation without changing the outcome.
+def _seed_probe_records(probe: _SeedProbe | None) -> list[PolicyEvidence]:
+    """The ``/seed`` observation as additive evidence records.
 
-    Two additive records. The failure class is what shadow mode exists for:
-    operators can see how many images would fail the seeding contract, and on
-    which class, before any deployment promotes the probe to ``enforce``. The
+    Two records. The failure class is what shadow mode exists for: operators
+    can see how many images would fail the seeding contract, and on which
+    class, before any deployment promotes the probe to ``enforce``. The
     envelope sample is recorded for passing images too, because the question a
     cap raises -- whether the fleet's images are anywhere near it -- cannot be
     answered from rejections alone.
     """
     if probe is None:
-        return decision
+        return []
     records = []
     if not probe.passed:
         records.append(PolicyEvidence("stable-core", probe.code, probe.detail[:240]))
     summary = probe.usage.summary(
-        _VALIDATOR_SANDBOX_MEMORY, _VALIDATOR_SANDBOX_TMPFS_SIZE
+        _validator_sandbox_memory_label(), _VALIDATOR_SANDBOX_TMPFS_SIZE
     )
     if summary:
         records.append(
             PolicyEvidence("stable-core", "seed-envelope-usage", summary[:240])
         )
+    return records
+
+
+def _tool_catalog_probe_records(
+    probe: tool_catalog_probe.ProbeVerdict | None,
+) -> list[PolicyEvidence]:
+    """The tool-catalog measurement as additive evidence records.
+
+    The measurement is recorded for passing images too: how far the fleet's
+    harnesses sit from the context window is what decides when ``enforce``
+    is safe, and rejections alone cannot show it.
+    """
+    if probe is None:
+        return []
+    records = []
+    if not probe.passed:
+        records.append(PolicyEvidence("stable-core", probe.code, probe.detail[:240]))
+    records.append(
+        PolicyEvidence(
+            "stable-core", tool_catalog_probe.OBSERVATION_CODE, probe.observation
+        )
+    )
+    return records
+
+
+def _with_probe_evidence(
+    decision: ScreeningDecision, records: Sequence[PolicyEvidence]
+) -> ScreeningDecision:
+    """Append probe records without changing the outcome, capping once.
+
+    ScreeningDecision rejects more than _MAX_EVIDENCE records, so reserve the
+    room every probe's records take in a single cut instead of assuming one
+    free slot: a saturated decision plus failure classes plus measurements
+    would otherwise raise before the worker could submit any verdict at all,
+    and capping per probe would let a later probe evict an earlier one's.
+    """
     if not records:
         return decision
-    # ScreeningDecision rejects more than _MAX_EVIDENCE records, so reserve the
-    # room these take instead of assuming one free slot: a saturated decision
-    # plus a failure class plus an envelope sample would otherwise raise before
-    # the worker could submit any verdict at all.
-    keep = max(0, _MAX_EVIDENCE - len(records))
-    return replace(decision, evidence=(*decision.evidence[:keep], *records))
+    tail = tuple(records)[-_MAX_EVIDENCE:]
+    keep = max(0, _MAX_EVIDENCE - len(tail))
+    return replace(decision, evidence=(*decision.evidence[:keep], *tail))
+
+
+def _with_seed_probe_evidence(
+    decision: ScreeningDecision, probe: _SeedProbe | None
+) -> ScreeningDecision:
+    """Record the ``/seed`` observation without changing the outcome."""
+    return _with_probe_evidence(decision, _seed_probe_records(probe))
 
 
 def _gateway_call_count(path: str) -> int:
@@ -773,14 +929,22 @@ def _prepare_gateway_state() -> tuple[str, str]:
         fd = os.open(state_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)
         os.chmod(state_file, 0o622)
-        events_file = Path(state_dir) / "semantic-events"
-        fd = os.open(events_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-        os.chmod(events_file, 0o622)
+        for name in ("semantic-events", _GATEWAY_REQUEST_LOG):
+            appendable = Path(state_dir) / name
+            fd = os.open(appendable, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            os.chmod(appendable, 0o622)
     except Exception:
         shutil.rmtree(state_dir, ignore_errors=True)
         raise
     return state_dir, state_file
+
+
+# The gateway appends one measurement per forwarded model request here; the
+# worker reads the lines the tool-catalog probe added.
+_GATEWAY_REQUEST_LOG = "model-requests"
+_TOOL_CATALOG_RUN_FILE = "tool-catalog-run.json"
+_MAX_REQUEST_LOG_BYTES = 64 * 1024
 
 
 def _set_semantic_probe(state_file: str, probe: Mapping[str, object]) -> bool:
@@ -1082,6 +1246,10 @@ def _format_stage_timings(history: Sequence[tuple[str, float]], *, end: float) -
     return " ".join(f"{name}_ms={ms}" for name, ms in durations.items())
 
 
+# Each post-decision battery cleanup command; the lease reserves both.
+_PROBE_BATTERY_CLEANUP_S = 15.0
+
+
 class BuildGate:
     """Runs the build, serve, and model-call checks for one agent at a time.
 
@@ -1106,8 +1274,19 @@ class BuildGate:
             config.static_preflight_audit_file
         )
         self._review_settings_key: tuple[int, str] | None = None
+        # Report-only probe battery: (mode, timeout) from the applied revision
+        # and per-attempt bounded summaries the worker pops and submits with
+        # the shadow review, before the signed decision closes the attempt.
+        self._probe_battery: tuple[str, int] = ("off", 120)
+        # Report-only reviewer agent: (mode, timeout seconds, max cost USD).
+        self._probe_review: tuple[str, int, float] = ("off", 420, 1.0)
+        # (revision, scope, checksum) of the revision the battery ran under, so
+        # the worker stamps the observation with the settings that produced it.
+        self._probe_battery_settings: tuple[int, str, str] = (0, "", "")
+        self._probe_battery_reports: dict[UUID, dict[str, Any]] = {}
         self._executor_verified = False
         self._capture_enforce_result = capture_enforce_result
+        self._sidecar_auth_tokens: dict[str, str] = {}
         self._configure_source_reviewer(config)
 
     def _configure_source_reviewer(self, config: ScreenerConfig) -> None:
@@ -1192,6 +1371,20 @@ class BuildGate:
             rotation_id=effective.settings.policy_manifest_rotation_id,
         )
         self._configure_source_reviewer(runtime)
+        self._probe_battery = (
+            effective.settings.probe_battery_mode,
+            effective.settings.probe_battery_timeout_seconds,
+        )
+        self._probe_review = (
+            effective.settings.probe_review_mode,
+            effective.settings.probe_review_timeout_seconds,
+            effective.settings.probe_review_max_cost_usd,
+        )
+        self._probe_battery_settings = (
+            effective.revision,
+            effective.scope,
+            effective.checksum,
+        )
         self._review_settings_key = key
         logger.info(
             "applied review settings revision=%d scope=%s mode=%s model=%s "
@@ -1207,6 +1400,10 @@ class BuildGate:
     def pop_shadow_review(self, attempt_id: UUID) -> L2RunResult | None:
         """Return and remove one attempt's non-authoritative shadow result."""
         return self._source_reviewer.pop_shadow_result(attempt_id)
+
+    def pop_probe_battery(self, attempt_id: UUID) -> dict[str, Any] | None:
+        """Return and remove one attempt's report-only probe battery summary."""
+        return self._probe_battery_reports.pop(attempt_id, None)
 
     def pop_preview_l1_review(self, attempt_id: UUID) -> SourceReviewObservation | None:
         """Return the L1 lead paired with an isolated enforce preview."""
@@ -1243,8 +1440,13 @@ class BuildGate:
         scored_runtime_evidence: ScoredRuntimeEvidenceLease | None = None,
         scored_runtime_evidence_received_at: int | None = None,
         execution_namespace: UUID | None = None,
+        review_lineage: ReviewLineagePacket | None = None,
+        sandbox_memory_limit_mib: int | None = None,
     ) -> ScreeningDecision:
         """Screen one agent end-to-end; never raises.
+
+        ``sandbox_memory_limit_mib`` is the live validator harness cap Platform
+        stamped on the claim; the runtime probe runs at exactly that cap.
 
         ``bench_version`` is the exact generation Platform assigned to this
         submission. Private behavioral challenges reuse it so the challenge
@@ -1281,6 +1483,9 @@ class BuildGate:
         loading any private challenge bank. It has no publish callback.
         """
 
+        _SANDBOX_MEMORY_MIB.set(
+            sandbox_memory_limit_mib or runtime_envelope().memory_limit_mib
+        )
         if build_only and policy_only:
             raise ValueError("build-only and policy-only modes are mutually exclusive")
         if source_only_build and (
@@ -1393,11 +1598,72 @@ class BuildGate:
                     detail=contract_error,
                 )
             source_digest, source_paths = self._source_metadata(tmp_path)
-            if policy_version == 13 and record_archive_verification is not None:
+            if policy_version >= 13 and record_archive_verification is not None:
                 # The streamed archive digest and its bounded container
                 # contract have both been verified. Record before a later L4
                 # hold can skip the build/runtime path.
                 await record_archive_verification()
+
+            if build_only:
+                # The mechanical lane is the whole screen now that model source
+                # review is retired (owner decision 2026-11-07). The static
+                # malicious-source preflight is a safety check, not a review: it
+                # still runs before any submission-controlled Dockerfile or
+                # image, deterministically and without a model.
+                #
+                # Fail closed by design. ``malicious_preflight`` returns only
+                # matches it could not prove inert (legacy decisive rules after
+                # the reachability filter, or v2 decisive candidates in
+                # ``enforce``). The full lane below used to route such a lead
+                # to the L2/L3 reviewer, but under policy >= 13 even a court
+                # clear was held as a quarantine pending verification, so a
+                # lead never passed unreviewed. With the reviewer and holds
+                # gone the outcome is pass or reject, and the safety layer
+                # rejects, with file and line locations so the miner can fix
+                # and resubmit; an operator can act on a false positive.
+                try:
+                    static_lead = TarSourceRepository(tmp_path).malicious_preflight(
+                        artifact_sha256=sha256.lower(),
+                        mode=self._config.static_preflight_v2_mode,
+                        policy_version=policy_version,
+                        audit_recorder=lambda payload: (
+                            self._static_preflight_audit.record(
+                                agent_id=agent_id,
+                                attempt_id=attempt_id,
+                                artifact_sha256=sha256.lower(),
+                                payload=payload,
+                            )
+                        ),
+                    )
+                except StaticPreflightAuditError as error:
+                    logger.exception(
+                        "static preflight audit failed agent_id=%s attempt_id=%s",
+                        agent_id,
+                        attempt_id,
+                    )
+                    return core_decision(
+                        ScreeningOutcome.RETRYABLE_INFRA,
+                        code="static-preflight-audit-failed",
+                        summary="static preflight audit journal write failed",
+                        detail=f"screener error: {error}",
+                    )
+                if static_lead is not None:
+                    logger.warning(
+                        "static-source safety reject agent_id=%s attempt_id=%s "
+                        "categories=%s execution_started=false",
+                        agent_id,
+                        attempt_id,
+                        ",".join(static_lead.categories),
+                    )
+                    return core_decision(
+                        ScreeningOutcome.DETERMINISTIC_REJECT,
+                        code=STATIC_MALICIOUS_SOURCE_REASON_CODE,
+                        summary=(
+                            "static safety check found malicious-source patterns; "
+                            "execution was not started"
+                        ),
+                        detail=static_malicious_source_detail(static_lead),
+                    )
 
             # General source review is deliberately deferred until the image
             # has built and passed its runtime contract. Broken Dockerfiles and
@@ -1411,6 +1677,20 @@ class BuildGate:
                     report(source_review_progress_stage(completed, total))
 
             preflight_clearance: SourceReviewObservation | None = None
+
+            # Verify required rootless Docker isolation before any paid
+            # pre-execution source review or build runs (policy-only rescreens
+            # reuse a retained image and never invoke local Docker).
+            if (
+                not policy_only
+                and (
+                    executor_decision := await self._ensure_executor_ready(
+                        deadline=deadline, policy_version=policy_version
+                    )
+                )
+                is not None
+            ):
+                return executor_decision
 
             # The mechanical lane deliberately skips source / pre-execution
             # review (the static lead and agentic reviewer): no lead is
@@ -1544,6 +1824,7 @@ class BuildGate:
                                 scored_runtime_evidence_received_at
                             ),
                             bench_version=bench_version,
+                            review_lineage=review_lineage,
                         )
 
                     review_factory = review_locally
@@ -1643,14 +1924,12 @@ class BuildGate:
             build_detail = ""
             built_image_id: str | None = None
             if preverified_image is not None:
-                executor_error = await self._verify_executor()
-                if executor_error is not None:
-                    return core_decision(
-                        ScreeningOutcome.RETRYABLE_INFRA,
-                        code="executor-isolation-unavailable",
-                        summary="screener executor isolation is unavailable",
-                        detail=f"screener error: {executor_error}",
+                if (
+                    executor_decision := await self._ensure_executor_ready(
+                        deadline=deadline, policy_version=policy_version
                     )
+                ) is not None:
+                    return executor_decision
                 used_local_docker = True
                 image_path, expected_image_id = preverified_image
                 if not self._replay_image_config_matches(image_path, expected_image_id):
@@ -1672,14 +1951,12 @@ class BuildGate:
                     assert record_preverified_image is not None
                     await record_preverified_image()
             if not built and preverified_image is None:
-                executor_error = await self._verify_executor()
-                if executor_error is not None:
-                    return core_decision(
-                        ScreeningOutcome.RETRYABLE_INFRA,
-                        code="executor-isolation-unavailable",
-                        summary="screener executor isolation is unavailable",
-                        detail=f"screener error: {executor_error}",
+                if (
+                    executor_decision := await self._ensure_executor_ready(
+                        deadline=deadline, policy_version=policy_version
                     )
+                ) is not None:
+                    return executor_decision
                 used_local_docker = True
                 built, build_detail, built_image_id = await self._build(
                     tmp_path,
@@ -1792,6 +2069,7 @@ class BuildGate:
                 gateway_container=gateway_container,
                 network=network,
                 gateway_state_dir=gateway_state_dir,
+                bench_version=bench_version,
                 progress=report,
             )
             health_elapsed_ms = round(
@@ -1817,7 +2095,10 @@ class BuildGate:
                     summary="screening runtime infrastructure failed"
                     if serve_result.retryable
                     else (
-                        "container did not satisfy the seeding contract"
+                        "harness model request does not fit the scoring "
+                        "model's context window"
+                        if serve_result.code == tool_catalog_probe.CONTEXT_OVERFLOW_CODE
+                        else "container did not satisfy the seeding contract"
                         if serve_result.code
                         else "container did not satisfy the health contract"
                     ),
@@ -1964,8 +2245,14 @@ class BuildGate:
                 )
             # Shadow mode observes only: the seeding signal is recorded as
             # evidence beside the outcome the policy already reached.
-            decision = _with_seed_probe_evidence(
-                decision, active_audit_runtime.seed_probe
+            decision = _with_probe_evidence(
+                decision,
+                [
+                    *_tool_catalog_probe_records(
+                        active_audit_runtime.tool_catalog_probe
+                    ),
+                    *_seed_probe_records(active_audit_runtime.seed_probe),
+                ],
             )
             self._journal.record(context=context, decision=decision)
             held_source_review = is_held_source_review(decision)
@@ -2033,14 +2320,10 @@ class BuildGate:
                         detail=f"screener error: image export failed: {error}",
                     )
                 try:
-                    remaining = self._lease_remaining(image_deadline)
-                    if remaining is None:
-                        await image_publisher(image)
-                    elif remaining <= 0:
-                        raise _LeaseDeadlineError
-                    else:
-                        async with asyncio.timeout(remaining):
-                            await image_publisher(image)
+                    publisher = image_publisher
+                    await _await_within_lease(
+                        lambda: publisher(image), image_deadline, "image upload"
+                    )
                 except (TimeoutError, _LeaseDeadlineError):
                     if held_source_review:
                         return decision
@@ -2051,6 +2334,19 @@ class BuildGate:
                         detail=(
                             "screener error: lease budget exhausted during image upload"
                         ),
+                    )
+                except ScreenedImageUploadUnavailable as error:
+                    # Transport or 5xx on a submission-independent upload step
+                    # (Platform restarting, its gateway, or object storage):
+                    # Platform's bounded infra retry takes it from here.
+                    if held_source_review:
+                        logger.warning("held image upload failed: %s", error)
+                        return decision
+                    return core_decision(
+                        ScreeningOutcome.RETRYABLE_INFRA,
+                        code=IMAGE_UPLOAD_PLATFORM_UNAVAILABLE,
+                        summary="Platform was unavailable for the screened image",
+                        detail=f"screener error: image upload failed: {error}",
                     )
                 except Exception as error:  # noqa: BLE001 - publish is parked infra
                     if held_source_review:
@@ -2102,6 +2398,86 @@ class BuildGate:
                         logger.info("v13 shadow runtime observation budget expired")
                     except Exception:  # noqa: BLE001 - never change a settled decision
                         logger.exception("v13 shadow runtime observations unavailable")
+            # The probe battery runs last for the same reason: it drives the
+            # screened image with dictated model replies, so it must never
+            # precede the decision it cannot influence. Mode, budget and the
+            # stamped revision are read once, before any await, so a revision
+            # applied mid-battery cannot be attributed to this one.
+            battery_mode, battery_timeout = self._probe_battery
+            review_mode, review_timeout, review_cost = self._probe_review
+            bound = self._probe_battery_settings
+            review_key = self._config.probe_review_key_file
+            run_review = (
+                review_mode == "shadow"
+                and review_key is not None
+                and os.path.isfile(review_key)
+            )
+            if battery_mode == "shadow" and not (
+                policy_version == 13
+                and not build_only
+                and used_local_docker
+                and built_image_id
+            ):
+                logger.info(
+                    "probe battery not applicable agent_id=%s policy=%s "
+                    "build_only=%s local_docker=%s image=%s",
+                    agent_id,
+                    policy_version,
+                    build_only,
+                    used_local_docker,
+                    bool(built_image_id),
+                )
+            if (
+                battery_mode == "shadow"
+                and policy_version == 13
+                and not build_only
+                and used_local_docker
+                and built_image_id
+            ):
+                remaining = self._lease_remaining(deadline)
+                budget = float(battery_timeout) + (
+                    float(review_timeout) if run_review else 0.0
+                )
+                if remaining is not None:
+                    # Reserve the decision's 30 s plus both bounded cleanups.
+                    budget = min(
+                        budget, remaining - 30.0 - 2 * _PROBE_BATTERY_CLEANUP_S
+                    )
+                if budget <= 0:
+                    logger.info(
+                        "probe battery skipped agent_id=%s: no lease budget left",
+                        agent_id,
+                    )
+                if budget > 0:
+                    try:
+                        battery = await self._run_probe_battery(
+                            image_id=built_image_id,
+                            artifact_sha256=sha256.lower(),
+                            bench_version=bench_version,
+                            budget=budget,
+                            battery_budget=float(battery_timeout),
+                            archive_path=tmp_path if run_review else None,
+                            review_timeout=float(review_timeout),
+                            review_max_cost_usd=float(review_cost),
+                        )
+                        battery["settings_revision"] = bound[0]
+                        battery["settings_scope"] = bound[1]
+                        battery["settings_checksum"] = bound[2]
+                        self._probe_battery_reports[attempt_id] = battery
+                        review_summary = battery.get("review") or {}
+                        logger.info(
+                            "probe battery agent_id=%s status=%s leads=%d "
+                            "review=%s verified=%s cost_usd=%s error=%s",
+                            agent_id,
+                            battery.get("status"),
+                            len(battery.get("leads") or []),
+                            review_summary.get("status", "off"),
+                            review_summary.get("verified"),
+                            review_summary.get("cost_usd"),
+                            review_summary.get("error", "-"),
+                        )
+                    except Exception:  # noqa: BLE001 - never change a settled decision
+                        logger.exception("probe battery shadow unavailable")
             return decision
         except Exception as e:  # noqa: BLE001 - the loop must never die on one agent
             logger.exception("gate error for agent_id=%s", agent_id)
@@ -2142,6 +2518,184 @@ class BuildGate:
             )
 
     # --- lease budget -----------------------------------------------------
+
+    async def _run_probe_battery(
+        self,
+        *,
+        image_id: str,
+        artifact_sha256: str,
+        bench_version: int,
+        budget: float,
+        battery_budget: float | None = None,
+        archive_path: str | None = None,
+        review_timeout: float = 420.0,
+        review_max_cost_usd: float = 1.0,
+    ) -> dict[str, Any]:
+        """Run the battery (and optional reviewer) in a killable subprocess.
+
+        The child gets only what the docker CLI needs: no Platform, provider,
+        or node credentials. With ``archive_path`` it also gets the path of the
+        node-local Router key file for the report-only reviewer, and nothing
+        else. It prints lead names, invariants and usage, never probe content.
+        """
+        review_key = self._config.probe_review_key_file if archive_path else None
+        from ditto_screener.probe_review.gate_shadow import container_names
+
+        token = secrets.token_hex(6)
+        shared_root = os.environ.get("SCREENER_GATEWAY_STATE_ROOT")
+        if shared_root:
+            Path(shared_root).mkdir(mode=0o700, parents=True, exist_ok=True)
+        root = tempfile.mkdtemp(prefix="ditto-probe-battery-", dir=shared_root)
+        env = {
+            key: value
+            for key in ("PATH", "HOME", "LANG", "TMPDIR", "XDG_RUNTIME_DIR")
+            if (value := os.environ.get(key))
+        }
+        env["PROBE_REVIEW_DOCKER_BIN"] = self._config.docker_bin
+        if self._config.docker_host is not None:
+            env["DOCKER_HOST"] = self._config.docker_host
+        args = [
+            "--image",
+            image_id,
+            "--root",
+            root,
+            "--artifact-sha256",
+            artifact_sha256,
+            "--bench-version",
+            str(bench_version),
+            "--token",
+            token,
+            "--deadline-seconds",
+            f"{max(budget - 5.0, 1.0):.0f}",
+        ]
+        if review_key is not None and archive_path is not None:
+            # TLS trust and egress proxy settings for the Router call only.
+            for key in ("SSL_CERT_FILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"):
+                if value := os.environ.get(key):
+                    env[key] = value
+            args += [
+                "--archive",
+                archive_path,
+                "--review-key-file",
+                review_key,
+                "--review-base-url",
+                self._config.probe_review_base_url,
+                "--review-model",
+                self._config.probe_review_model,
+                "--review-max-cost-usd",
+                f"{review_max_cost_usd}",
+                "--review-timeout-seconds",
+                f"{review_timeout:.0f}",
+            ]
+        started = time.monotonic()
+        status = "error"
+        summary: dict[str, Any] | None = None
+        review: dict[str, Any] | None = None
+        lines: list[bytes] = []
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "ditto_screener.probe_review",
+                "gate-battery",
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+                limit=65_536,
+            )
+            try:
+                loop = asyncio.get_running_loop()
+                overall = loop.time() + budget
+                # The battery keeps its own cap: its line must arrive within
+                # battery_budget, so a slow battery never spends the review's
+                # allowance. A review killed at the overall budget keeps it.
+                first = min(budget, battery_budget or budget)
+                async with asyncio.timeout(first):
+                    line = await proc.stdout.readline() if proc.stdout else b""
+                if line:
+                    lines.append(line)
+                    async with asyncio.timeout_at(overall):
+                        while proc.stdout is not None and len(lines) < 2:
+                            line = await proc.stdout.readline()
+                            if not line:
+                                break
+                            lines.append(line)
+                        await proc.wait()
+                else:
+                    async with asyncio.timeout_at(overall):
+                        await proc.wait()
+            except asyncio.CancelledError:
+                # A cancelled screen must not leave the battery or the Router
+                # review running.
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+                raise
+            except (TimeoutError, ValueError):
+                status = "timeout"
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+            if proc.returncode not in (0, None):
+                # The child's stderr is discarded (it can carry probe content),
+                # so the exit code is the only failure signal kept.
+                logger.warning(
+                    "probe battery child exited rc=%s lines=%d",
+                    proc.returncode,
+                    len(lines),
+                )
+            for raw in lines:
+                with contextlib.suppress(ValueError):
+                    parsed = json.loads(raw)
+                    if not isinstance(parsed, dict):
+                        continue
+                    if isinstance(parsed.get("review"), dict):
+                        review = parsed["review"]
+                    elif summary is None:
+                        summary = parsed
+        finally:
+            network, gateway, harness = container_names(token)
+            with contextlib.suppress(Exception):
+                await self._run(
+                    ["rm", "-f", harness, gateway], timeout=_PROBE_BATTERY_CLEANUP_S
+                )
+            with contextlib.suppress(Exception):
+                await self._run(
+                    ["network", "rm", network], timeout=_PROBE_BATTERY_CLEANUP_S
+                )
+            shutil.rmtree(root, ignore_errors=True)
+        if summary is None:
+            summary = {
+                "status": status,
+                "encoding": None,
+                "seed_first": False,
+                "items_run": 0,
+                "probe_count": 0,
+                "leads": [],
+            }
+        # The child reports its own battery time; fall back to the wall time.
+        summary.setdefault(
+            "battery_ms", min(int((time.monotonic() - started) * 1000), 3_600_000)
+        )
+        if review_key is not None:
+            from ditto_screener.probe_review.gate_shadow import summarize_review
+
+            # A killed or crashed reviewer still reports, without its output.
+            # No battery line means the review phase was never reached.
+            summary["review"] = review or summarize_review(
+                None,
+                status=(
+                    "skipped"
+                    if not lines
+                    else "timeout"
+                    if status == "timeout"
+                    else "error"
+                ),
+            )
+        return summary
 
     @staticmethod
     def _lease_remaining(deadline: Deadline) -> float | None:
@@ -2485,11 +3039,20 @@ class BuildGate:
                     "insufficient temporary disk for screened image export "
                     f"(need {required_bytes} bytes, have {free_bytes})"
                 )
-            export_timeout = self._lease_timeout(deadline, 600.0, "image export")
+            # The 600s cap is fixed. The lease is re-read while ``docker save``
+            # runs, so heartbeat renewals extend it past the stage-start budget.
+            self._lease_timeout(deadline, _IMAGE_EXPORT_TIMEOUT_SECONDS, "image export")
             code, output = await self._run(
                 ["image", "save", "--output", path, image_id],
-                timeout=export_timeout,
+                timeout=_IMAGE_EXPORT_TIMEOUT_SECONDS,
+                deadline=deadline,
             )
+            lease_remaining = self._lease_remaining(deadline)
+            if code == 124 and (
+                output.startswith("[lease expired after")
+                or (lease_remaining is not None and lease_remaining <= 0)
+            ):
+                raise _LeaseDeadlineError(f"lease expired during image export {output}")
             if code != 0:
                 raise _ScreenedImageExportError(
                     f"docker image export failed: {_log_tail(output)}"
@@ -2739,26 +3302,124 @@ class BuildGate:
                     paths.append(name)
         return digest.hexdigest(), tuple(paths)
 
-    async def _verify_executor(self) -> str | None:
-        """Fail closed when deployment policy requires a rootless daemon."""
+    # Bounded readiness retry when rootless Docker is waking up or restarting
+    # after a claim is already held. A reachable daemon returning valid JSON
+    # without ``rootless`` is a misconfigured socket and fails closed at once.
+    _EXECUTOR_VERIFY_MAX_ATTEMPTS = 5
+    _EXECUTOR_VERIFY_BASE_BACKOFF_SECONDS = 1.0
+    _EXECUTOR_VERIFY_MAX_BACKOFF_SECONDS = 8.0
+    _EXECUTOR_VERIFY_PROBE_TIMEOUT_SECONDS = 15.0
+    _EXECUTOR_VERIFY_LEASE_EXHAUSTED = object()
+
+    async def _ensure_executor_ready(
+        self,
+        *,
+        deadline: Deadline = None,
+        policy_version: int = SCREENING_POLICY_VERSION,
+    ) -> ScreeningDecision | None:
+        """Verify rootless isolation, routing lease exhaustion to operator retry.
+
+        Only genuine Docker isolation failures emit
+        ``EXECUTOR_ISOLATION_UNAVAILABLE`` (``FLEET_INFRA``). Running out of
+        lease budget before or during readiness retries routes through
+        ``lease-budget-exhausted`` (``OPERATOR_RETRY``) so an exhausted lease
+        never enters automatic fleet retries or marks a healthy worker unready.
+        """
+        result = await self._verify_executor(deadline=deadline)
+        if result is None:
+            return None
+        if result is self._EXECUTOR_VERIFY_LEASE_EXHAUSTED:
+            exhausted = self._lease_exhausted(
+                deadline, "executor verification", policy_version=policy_version
+            )
+            if exhausted is not None:
+                return exhausted
+            return make_core_decision(
+                ScreeningOutcome.RETRYABLE_INFRA,
+                code="lease-budget-exhausted",
+                summary="screening lease budget exhausted before completion",
+                detail=(
+                    "screener error: lease budget exhausted during "
+                    "executor verification"
+                ),
+                policy_version=policy_version,
+            )
+        assert isinstance(result, str)
+        return make_core_decision(
+            ScreeningOutcome.RETRYABLE_INFRA,
+            code=EXECUTOR_ISOLATION_UNAVAILABLE,
+            summary="screener executor isolation is unavailable",
+            detail=f"screener error: {result}",
+            policy_version=policy_version,
+        )
+
+    async def _verify_executor(
+        self, *, deadline: Deadline = None
+    ) -> str | object | None:
+        """Wait with bounded backoff for a waking rootless daemon; fail closed."""
         if not self._config.require_rootless_docker or self._executor_verified:
             return None
-        code, output = await self._run(
-            ["info", "--format", "{{json .SecurityOptions}}"], timeout=15.0
+        last_error = "rootless Docker readiness probe did not run"
+        attempts = 0
+        for attempt in range(1, self._EXECUTOR_VERIFY_MAX_ATTEMPTS + 1):
+            remaining = self._lease_remaining(deadline)
+            if remaining is not None and remaining <= _LEASE_MIN_STAGE_SECONDS:
+                return self._EXECUTOR_VERIFY_LEASE_EXHAUSTED
+            probe_timeout = self._EXECUTOR_VERIFY_PROBE_TIMEOUT_SECONDS
+            if remaining is not None:
+                probe_timeout = min(probe_timeout, max(1.0, remaining))
+            attempts = attempt
+            code, output = await self._run(
+                ["info", "--format", "{{json .SecurityOptions}}"],
+                timeout=probe_timeout,
+                deadline=deadline,
+            )
+            if code == 124 and output.startswith("[lease expired after"):
+                return self._EXECUTOR_VERIFY_LEASE_EXHAUSTED
+            if code != 0:
+                last_error = (
+                    f"could not inspect Docker security options: {_log_tail(output)}"
+                )
+            else:
+                try:
+                    options = json.loads(output)
+                except json.JSONDecodeError:
+                    last_error = "Docker returned invalid security options"
+                else:
+                    if not isinstance(options, list):
+                        last_error = "Docker returned invalid security options"
+                    elif any(
+                        isinstance(option, str) and "rootless" in option.casefold()
+                        for option in options
+                    ):
+                        self._executor_verified = True
+                        return None
+                    else:
+                        return "Docker endpoint is not rootless"
+            if attempt < self._EXECUTOR_VERIFY_MAX_ATTEMPTS:
+                delay = min(
+                    self._EXECUTOR_VERIFY_MAX_BACKOFF_SECONDS,
+                    self._EXECUTOR_VERIFY_BASE_BACKOFF_SECONDS * (2 ** (attempt - 1)),
+                )
+                remaining_after = self._lease_remaining(deadline)
+                if remaining_after is not None:
+                    usable = remaining_after - _LEASE_MIN_STAGE_SECONDS
+                    if usable <= 0:
+                        return self._EXECUTOR_VERIFY_LEASE_EXHAUSTED
+                    delay = min(delay, usable)
+                logger.warning(
+                    "rootless Docker isolation unavailable (attempt %d/%d); "
+                    "retrying in %.1fs: %s",
+                    attempt,
+                    self._EXECUTOR_VERIFY_MAX_ATTEMPTS,
+                    delay,
+                    last_error,
+                )
+                await asyncio.sleep(delay)
+        return (
+            f"rootless Docker isolation remained unavailable after "
+            f"{attempts} attempts: {last_error}"
         )
-        if code != 0:
-            return f"could not inspect Docker security options: {_log_tail(output)}"
-        try:
-            options = json.loads(output)
-        except json.JSONDecodeError:
-            return "Docker returned invalid security options"
-        if not isinstance(options, list) or not any(
-            isinstance(option, str) and "rootless" in option.casefold()
-            for option in options
-        ):
-            return "Docker endpoint is not rootless"
-        self._executor_verified = True
-        return None
 
     async def _build(
         self,
@@ -2777,6 +3438,10 @@ class BuildGate:
         os.close(fd)
         os.unlink(iid_path)
         args = [
+            # Debian 12's Docker CLI does not delegate `docker build` to
+            # Buildx, even when the plugin is installed. Select it explicitly
+            # so --load and the other BuildKit options work on both hosts.
+            "buildx",
             "build",
             # The screener immediately inspects, runs, and exports this image
             # through the local daemon. Buildx can otherwise leave a successful
@@ -2986,6 +3651,7 @@ class BuildGate:
         gateway_container: str,
         network: str,
         gateway_state_dir: str,
+        bench_version: int,
         progress: Callable[[ScreenerProgressStage], None] | None = None,
     ) -> tuple[_StageResult, _AuditRuntime | None]:
         """Run the image and await health against the isolated fake gateway."""
@@ -3009,6 +3675,7 @@ class BuildGate:
         if not started:
             return _StageResult(False, detail, retryable=True), None
 
+        self._sidecar_auth_tokens[gateway_container] = secrets.token_hex(32)
         serve_result = await self._start_harness(
             tag,
             container,
@@ -3053,8 +3720,35 @@ class BuildGate:
                     ),
                     None,
                 )
-        # Production v6 intentionally stops here. No synthetic POST /run is
-        # issued unless a private policy selector explicitly chooses an audit.
+        # A v18+ scored case offers up to the contract's maximum catalog. One
+        # discarded /run at that size shows whether the harness's model request
+        # still fits the scoring model's context window (DITTO-2564).
+        catalog_probe: tool_catalog_probe.ProbeVerdict | None = None
+        if self._config.tool_catalog_probe_mode != "off" and (
+            tool_catalog_probe.applies_to(bench_version)
+        ):
+            catalog_probe = await self._probe_tool_catalog(
+                harness_base,
+                probe_container=gateway_container,
+                gateway_state_dir=gateway_state_dir,
+                bench_version=bench_version,
+                tool_route=tool_route,
+                tool_key=tool_key,
+                timeout=min(
+                    self._config.tool_catalog_probe_timeout_seconds,
+                    self._config.run_timeout_seconds,
+                ),
+            )
+            if (
+                not catalog_probe.passed
+                and self._config.tool_catalog_probe_mode == "enforce"
+            ):
+                return (
+                    _StageResult(False, catalog_probe.detail, code=catalog_probe.code),
+                    None,
+                )
+        # Production v6 intentionally stops here. No other synthetic POST /run
+        # is issued unless a private policy selector explicitly chooses an audit.
         return (
             _StageResult(True, ""),
             _AuditRuntime(
@@ -3063,6 +3757,7 @@ class BuildGate:
                 oracle_answer=oracle_answer,
                 gateway_state_file=str(Path(gateway_state_dir) / "model-called"),
                 seed_probe=seed_probe,
+                tool_catalog_probe=catalog_probe,
                 tool_route=tool_route,
                 tool_key=tool_key,
             ),
@@ -3115,7 +3810,9 @@ class BuildGate:
             "--network-alias",
             _HARNESS_ALIAS,
             "--memory",
-            _VALIDATOR_SANDBOX_MEMORY,
+            _validator_sandbox_memory(),
+            "--memory-swap",
+            _validator_sandbox_memory(),
             "--cpus",
             _VALIDATOR_SANDBOX_CPUS,
             "--pids-limit",
@@ -3135,8 +3832,11 @@ class BuildGate:
             "--log-opt",
             "compress=false",
         ]
+        auth_token = getattr(self, "_sidecar_auth_tokens", {}).get(gateway_container)
         for key, value in self._config.smoke_env:
-            if key in gateway_env:
+            if key in gateway_env or (
+                auth_token and key == "DITTOBENCH_ORACLE_AUTH_TOKEN"
+            ):
                 continue
             run_args += ["-e", f"{key}={value}"]
         # Apply the lock last so operator smoke settings cannot route around
@@ -3150,6 +3850,8 @@ class BuildGate:
         ]
         for key, value in gateway_env.items():
             run_args += ["-e", f"{key}={value}"]
+        if auth_token:
+            run_args += ["-e", f"DITTOBENCH_ORACLE_AUTH_TOKEN={auth_token}"]
         run_args.append(tag)
         code, out = await self._run(run_args, timeout=stage_timeout)
         if code != 0:
@@ -3256,6 +3958,8 @@ class BuildGate:
                 "-e",
                 "DITTO_FAKE_GATEWAY_SEMANTIC_EVENTS=/state/semantic-events",
                 "-e",
+                f"DITTO_FAKE_GATEWAY_REQUEST_LOG=/state/{_GATEWAY_REQUEST_LOG}",
+                "-e",
                 "DITTO_FAKE_GATEWAY_TLS_CERT=/state/leaf.crt",
                 "-e",
                 "DITTO_FAKE_GATEWAY_TLS_KEY=/state/leaf.key",
@@ -3354,9 +4058,11 @@ with socket.create_connection(('127.0.0.1', 443), 2) as raw:
             return _SeedProbe(
                 False,
                 "seed-memory-cap",
-                f"the harness exceeded the sandbox memory cap while serving "
-                f"{seed_path} and was terminated. Validators run the same cap; "
-                f"keep the store's working set inside it.",
+                f"the harness exceeded the {_validator_sandbox_memory_label()} "
+                f"sandbox memory cap while serving {seed_path} and was "
+                f"terminated. Scored validator runs apply this same cap (the "
+                f"live Platform setting); keep the store's working set inside "
+                f"it.",
             )
         if lifecycle in {"dead", "exited"}:
             return _SeedProbe(
@@ -3392,10 +4098,72 @@ with socket.create_connection(('127.0.0.1', 443), 2) as raw:
             f"{seed_path} returned no response within {timeout:.0f}s ({tail}).",
         )
 
+    async def _probe_tool_catalog(
+        self,
+        harness_base: str,
+        *,
+        probe_container: str,
+        gateway_state_dir: str,
+        bench_version: int,
+        tool_route: str,
+        tool_key: bytes,
+        timeout: float,
+    ) -> tool_catalog_probe.ProbeVerdict:
+        """Offer a full-size catalog once and measure what reaches the model.
+
+        The request is a scored tool case's envelope with a freshly drawn
+        catalog, so nothing in it marks the screen. Its body is about 1 MiB,
+        past what one ``docker exec`` argument may carry, so it is staged in
+        the gateway's state directory and read there. The verdict comes from
+        the gateway's measurements alone; a failed ``/run`` proves nothing
+        about the request size and passes.
+        """
+        rng = random.SystemRandom()
+        request = _with_tool_endpoint(
+            tool_catalog_probe.run_request(
+                rng,
+                tool_catalog_probe.full_size_catalog(rng),
+                bench_version=bench_version,
+            ),
+            tool_route=tool_route,
+            tool_key=tool_key,
+        )
+        state = Path(gateway_state_dir)
+        log_path = state / _GATEWAY_REQUEST_LOG
+        run_file = state / _TOOL_CATALOG_RUN_FILE
+        try:
+            offset = log_path.stat().st_size
+            run_file.write_bytes(json.dumps(request).encode())
+            os.chmod(run_file, 0o644)
+        except OSError as error:
+            return tool_catalog_probe.ProbeVerdict(
+                True, "tool-catalog-ok", "", f"probe not staged: {error}"[:240]
+            )
+        try:
+            code, out = await self._request_from_sidecar(
+                probe_container,
+                f"{harness_base}/run",
+                payload_file=f"/state/{_TOOL_CATALOG_RUN_FILE}",
+                timeout=timeout,
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                run_file.unlink()
+        run_note = "" if code == 0 else f"/run failed: {_log_tail(out)[:80]}"
+        try:
+            with log_path.open("rb") as log:
+                log.seek(offset)
+                raw = log.read(_MAX_REQUEST_LOG_BYTES)
+        except OSError:
+            raw = b""
+        return tool_catalog_probe.judge(
+            tool_catalog_probe.parse_request_log(raw), run_note=run_note
+        )
+
     def _seed_detail_with_usage(self, probe: _SeedProbe) -> str:
         """The miner-facing reason, with what the container was using."""
         summary = probe.usage.summary(
-            _VALIDATOR_SANDBOX_MEMORY, _VALIDATOR_SANDBOX_TMPFS_SIZE
+            _validator_sandbox_memory_label(), _VALIDATOR_SANDBOX_TMPFS_SIZE
         )
         if not summary:
             return probe.detail
@@ -3455,47 +4223,68 @@ with socket.create_connection(('127.0.0.1', 443), 2) as raw:
         harness_container: str | None = None,
         timeout: float | None = None,
     ) -> tuple[bool, str]:
-        """Poll the submitted container's health endpoint until the deadline."""
+        """Poll the submitted container's health endpoint until the deadline.
+
+        The deadline is wall-clock time on the monotonic loop clock, so probe
+        and inspect time count against it, and each call is capped at what is
+        left. A hung ``/health`` frees the slot after ``timeout`` seconds.
+        """
         url = f"{harness_base}{self._config.health_path}"
         deadline = self._config.run_timeout_seconds if timeout is None else timeout
-        waited = 0.0
+        loop = asyncio.get_running_loop()
+        give_up_at = loop.time() + deadline
         last = "no response"
-        while waited < deadline:
-            if probe_container is not None:
-                code, out = await self._request_from_sidecar(
-                    probe_container, url, timeout=5.0
-                )
-                if code == 0:
-                    return True, ""
-                last = _log_tail(out) or "unreachable"
-                if harness_container is not None:
-                    inspect_code, lifecycle = await self._run(
-                        [
-                            "container",
-                            "inspect",
-                            "--format",
-                            "{{.State.Status}}",
-                            harness_container,
-                        ],
-                        timeout=5.0,
-                    )
-                    lifecycle = lifecycle.strip().lower()
-                    if inspect_code == 0 and lifecycle in {"dead", "exited"}:
-                        return (
-                            False,
-                            "harness exited before its health endpoint became ready "
-                            f"({last})",
+
+        def call_timeout() -> float | None:
+            remaining = give_up_at - loop.time()
+            return min(5.0, remaining) if remaining > 0 else None
+
+        try:
+            async with asyncio.timeout_at(give_up_at) as wall_timeout:
+                while (probe_timeout := call_timeout()) is not None:
+                    if probe_container is not None:
+                        code, out = await self._request_from_sidecar(
+                            probe_container, url, timeout=probe_timeout
                         )
-            else:
-                try:
-                    resp = await self._client.get(url, timeout=5.0)
-                    if 200 <= resp.status_code < 300:
-                        return True, ""
-                    last = f"HTTP {resp.status_code}"
-                except httpx.HTTPError as e:
-                    last = type(e).__name__
-            await asyncio.sleep(_PROBE_INTERVAL_SECONDS)
-            waited += _PROBE_INTERVAL_SECONDS
+                        if code == 0:
+                            return True, ""
+                        last = _log_tail(out) or "unreachable"
+                        inspect_timeout = call_timeout()
+                        if harness_container is not None and inspect_timeout:
+                            inspect_code, lifecycle = await self._run(
+                                [
+                                    "container",
+                                    "inspect",
+                                    "--format",
+                                    "{{.State.Status}}",
+                                    harness_container,
+                                ],
+                                timeout=inspect_timeout,
+                            )
+                            lifecycle = lifecycle.strip().lower()
+                            if inspect_code == 0 and lifecycle in {"dead", "exited"}:
+                                return (
+                                    False,
+                                    "harness exited before its health endpoint "
+                                    f"became ready ({last})",
+                                )
+                    else:
+                        try:
+                            resp = await self._client.get(url, timeout=probe_timeout)
+                            if 200 <= resp.status_code < 300:
+                                return True, ""
+                            last = f"HTTP {resp.status_code}"
+                        except httpx.HTTPError as e:
+                            last = type(e).__name__
+                    sleep = min(_PROBE_INTERVAL_SECONDS, give_up_at - loop.time())
+                    if sleep > 0:
+                        await asyncio.sleep(sleep)
+        except TimeoutError:
+            if not wall_timeout.expired():
+                raise
+            # The wall-clock bound cut a probe short (httpx timeouts are per
+            # phase, so one request can outlive its own timeout).
+            pass
         return False, f"/health never healthy within {deadline:g}s ({last})"
 
     async def _run_v13_runtime_observations(
@@ -4146,24 +4935,42 @@ with socket.create_connection(('127.0.0.1', 443), 2) as raw:
         url: str,
         *,
         payload: Mapping[str, object] | None = None,
+        payload_file: str | None = None,
         timeout: float,
     ) -> tuple[int, str]:
-        """Make an HTTP request from inside the isolated Docker network."""
+        """Make an HTTP request from inside the isolated Docker network.
+
+        ``payload_file`` names a JSON body already staged in the sidecar's
+        filesystem, for a body too large to pass as a process argument.
+        """
         encoded = ""
         method = "GET"
         if payload is not None:
             encoded = base64.b64encode(json.dumps(payload).encode()).decode()
             method = "POST"
+        elif payload_file is not None:
+            # ``@`` is outside the base64 alphabet, so it cannot be misread.
+            encoded = f"@{payload_file}"
+            method = "POST"
         script = f"""\
 import base64
+import os
 import sys
 import urllib.error
 import urllib.request
 
 url, method, data, timeout_raw = sys.argv[1:5]
-body = base64.b64decode(data) if data else None
+if data.startswith("@"):
+    with open(data[1:], "rb") as staged:
+        body = staged.read()
+else:
+    body = base64.b64decode(data) if data else None
+headers = {{"Content-Type": "application/json"}}
+auth_token = os.environ.get("HARNESS_AUTH_TOKEN", "")
+if auth_token:
+    headers["Authorization"] = f"Bearer {{auth_token}}"
 request = urllib.request.Request(
-    url, data=body, method=method, headers={{"Content-Type": "application/json"}}
+    url, data=body, method=method, headers=headers
 )
 try:
     response = urllib.request.urlopen(request, timeout=float(timeout_raw))
@@ -4184,9 +4991,13 @@ if not 200 <= response.status < 300:
     raise SystemExit({_SIDECAR_HTTP_STATUS_EXIT})
 sys.stdout.buffer.write(output)
 """
-        return await self._run(
+        auth_token = getattr(self, "_sidecar_auth_tokens", {}).get(container)
+        exec_args = ["exec"]
+        if auth_token:
+            exec_args += ["-e", f"HARNESS_AUTH_TOKEN={auth_token}"]
+        code, out = await self._run(
             [
-                "exec",
+                *exec_args,
                 container,
                 "python",
                 "-c",
@@ -4198,6 +5009,9 @@ sys.stdout.buffer.write(output)
             ],
             timeout=timeout,
         )
+        if auth_token and auth_token in out:
+            out = out.replace(auth_token, "<redacted>")
+        return code, out
 
     async def _with_container_logs(
         self,
@@ -4215,9 +5029,14 @@ sys.stdout.buffer.write(output)
             _code, output = await self._run(["logs", container], timeout=15.0)
             if output.strip():
                 sections.append(f"{label} logs:\n{_log_tail(output)}")
+        auth_token = getattr(self, "_sidecar_auth_tokens", {}).get(gateway_container)
+        if auth_token:
+            detail = detail.replace(auth_token, "<redacted>")
         if not sections:
             return detail
         diagnostics = _log_tail("\n".join(sections))
+        if auth_token:
+            diagnostics = diagnostics.replace(auth_token, "<redacted>")
         logger.warning("screener container diagnostics: %s", diagnostics)
         return _detail_tail(f"{detail}\n{diagnostics}")
 
@@ -4244,6 +5063,8 @@ sys.stdout.buffer.write(output)
             )
         except Exception:  # noqa: BLE001 - teardown must never mask a result
             logger.warning("teardown issue for %s / %s", container, tag, exc_info=True)
+        finally:
+            getattr(self, "_sidecar_auth_tokens", {}).pop(gateway_container, None)
 
     # --- subprocess -------------------------------------------------------
 

@@ -58,6 +58,143 @@ CREATE TYPE public.ticketstatus AS ENUM (
 
 
 --
+-- Name: airdrop_no_truncate(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.airdrop_no_truncate() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN RAISE EXCEPTION 'airdrop history cannot be truncated'; END $$;
+
+
+--
+-- Name: airdrop_recipient_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.airdrop_recipient_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          IF TG_OP <> 'UPDATE' THEN
+            RAISE EXCEPTION 'airdrop recipients are append-only';
+          END IF;
+          IF to_jsonb(NEW) - 'status' - 'receipt' - 'error'
+               - 'attempted_at' - 'settled_at'
+             IS DISTINCT FROM
+             to_jsonb(OLD) - 'status' - 'receipt' - 'error'
+               - 'attempted_at' - 'settled_at'
+          THEN
+            RAISE EXCEPTION 'airdrop recipient terms are immutable';
+          END IF;
+          IF OLD.status IN ('settled', 'failed') THEN
+            RAISE EXCEPTION 'airdrop recipient % is final', OLD.status;
+          END IF;
+          IF OLD.attempted_at IS NOT NULL
+             AND NEW.attempted_at IS DISTINCT FROM OLD.attempted_at THEN
+            RAISE EXCEPTION 'airdrop recipient attempt time is final';
+          END IF;
+          IF NEW.status IS DISTINCT FROM OLD.status AND NOT (
+               (OLD.status = 'pending' AND NEW.status = 'dispatching')
+            OR (OLD.status = 'dispatching'
+                AND NEW.status IN ('settled', 'failed', 'uncertain'))
+            OR (OLD.status = 'uncertain' AND NEW.status IN ('settled', 'failed'))
+          ) THEN
+            RAISE EXCEPTION 'airdrop recipient cannot move from % to %',
+              OLD.status, NEW.status;
+          END IF;
+          RETURN NEW;
+        END $$;
+
+
+--
+-- Name: airdrop_run_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.airdrop_run_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          IF TG_OP <> 'UPDATE' THEN
+            RAISE EXCEPTION 'airdrop runs are append-only';
+          END IF;
+          IF to_jsonb(NEW) - 'completed_at'
+             IS DISTINCT FROM to_jsonb(OLD) - 'completed_at'
+          THEN
+            RAISE EXCEPTION 'airdrop run terms are immutable';
+          END IF;
+          IF OLD.completed_at IS NOT NULL
+             AND NEW.completed_at IS DISTINCT FROM OLD.completed_at THEN
+            RAISE EXCEPTION 'airdrop run completion is final';
+          END IF;
+          RETURN NEW;
+        END $$;
+
+
+--
+-- Name: bounty_history_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.bounty_history_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN RAISE EXCEPTION 'bounty history is append-only'; END $$;
+
+
+--
+-- Name: bounty_slot_status_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.bounty_slot_status_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          IF TG_OP = 'DELETE' THEN
+            RAISE EXCEPTION 'bounty slots cannot be deleted';
+          END IF;
+          IF to_jsonb(NEW) - 'status' - 'status_changed_at' - 'claim_id' - 'deadline_at' - 'review_due_at' IS DISTINCT FROM to_jsonb(OLD) - 'status' - 'status_changed_at' - 'claim_id' - 'deadline_at' - 'review_due_at'
+          THEN
+            RAISE EXCEPTION 'only a bounty slot status can change';
+          END IF;
+          RETURN NEW;
+        END $$;
+
+
+--
+-- Name: bounty_transfer_outcome_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.bounty_transfer_outcome_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          IF TG_OP = 'DELETE' THEN
+            RAISE EXCEPTION 'bounty transfers cannot be deleted';
+          END IF;
+          IF OLD.state NOT IN ('dispatched', 'uncertain') THEN
+            RAISE EXCEPTION 'a settled bounty transfer cannot change';
+          END IF;
+          IF OLD.state = 'uncertain' AND NEW.state = 'dispatched' THEN
+            RAISE EXCEPTION 'an uncertain bounty transfer cannot return to dispatched';
+          END IF;
+          IF OLD.abandon_scan_through_block IS NOT NULL
+             AND (NEW.abandon_scan_through_block IS NULL
+                  OR NEW.abandon_scan_through_block < OLD.abandon_scan_through_block)
+          THEN
+            RAISE EXCEPTION 'abandon_scan_through_block cannot move backwards';
+          END IF;
+          IF to_jsonb(NEW) - 'state' - 'block_hash' - 'block_number'
+               - 'extrinsic_index' - 'settled_at' - 'abandon_scan_through_block'
+             IS DISTINCT FROM to_jsonb(OLD) - 'state' - 'block_hash'
+               - 'block_number' - 'extrinsic_index' - 'settled_at'
+               - 'abandon_scan_through_block'
+          THEN
+            RAISE EXCEPTION 'only a bounty transfer outcome can change';
+          END IF;
+          RETURN NEW;
+        END $$;
+
+
+--
 -- Name: coding_hosted_assignment_guard(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -282,6 +419,16 @@ CREATE FUNCTION public.coding_hosted_private_task_guard() RETURNS trigger
 
 
 --
+-- Name: contributor_identity_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.contributor_identity_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN RAISE EXCEPTION 'contributor identity history is append-only'; END $$;
+
+
+--
 -- Name: enforce_v13_ticket_cohort(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -301,6 +448,47 @@ CREATE FUNCTION public.enforce_v13_ticket_cohort() RETURNS trigger
             IF pinned IS NOT NULL AND NOT (pinned ? NEW.validator_hotkey) THEN
               RAISE EXCEPTION 'V13 ticket validator is outside pinned scorer cohort';
             END IF;
+          END IF;
+          RETURN NEW;
+        END $$;
+
+
+--
+-- Name: github_link_attempt_linked_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.github_link_attempt_linked_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          IF OLD.status = 'linked' AND (
+            to_jsonb(NEW) - 'session_id' IS DISTINCT FROM to_jsonb(OLD) - 'session_id'
+            OR (NEW.session_id IS NOT NULL
+                AND NEW.session_id IS DISTINCT FROM OLD.session_id)
+          ) THEN
+            RAISE EXCEPTION 'linked GitHub attempts are immutable';
+          END IF;
+          RETURN NEW;
+        END $$;
+
+
+--
+-- Name: github_link_revocation_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.github_link_revocation_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          IF TG_OP = 'DELETE' THEN
+            RAISE EXCEPTION 'GitHub link history cannot be deleted';
+          END IF;
+          IF OLD.revoked_at IS NOT NULL OR NEW.revoked_at IS NULL
+             OR NEW.revoked_at < OLD.linked_at
+             OR (to_jsonb(NEW) - 'revoked_at')
+                IS DISTINCT FROM (to_jsonb(OLD) - 'revoked_at')
+          THEN
+            RAISE EXCEPTION 'GitHub proof is immutable; only revocation is allowed';
           END IF;
           RETURN NEW;
         END $$;
@@ -607,6 +795,32 @@ CREATE FUNCTION public.guard_efficiency_snapshot_curve() RETURNS trigger
 
 
 --
+-- Name: guard_first_seen_log_append_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.guard_first_seen_log_append_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          RAISE EXCEPTION '% is append-only', TG_TABLE_NAME;
+        END $$;
+
+
+--
+-- Name: guard_gamma_route_append_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.guard_gamma_route_append_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+            RAISE EXCEPTION '% is append-only', TG_TABLE_NAME
+                USING ERRCODE = 'check_violation';
+        END;
+        $$;
+
+
+--
 -- Name: guard_hosted_authoring_insert(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -847,6 +1061,40 @@ CREATE FUNCTION public.protect_private_benchmark_preparation_identity() RETURNS 
 
 
 --
+-- Name: protect_v13_official_control_approval(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.protect_v13_official_control_approval() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          RAISE EXCEPTION 'official control approvals are immutable audit evidence';
+        END;
+        $$;
+
+
+--
+-- Name: protect_v13_official_control_image(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.protect_v13_official_control_image() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          IF TG_OP = 'DELETE' THEN
+            RAISE EXCEPTION 'official control images are retained audit evidence';
+          END IF;
+          IF OLD.verified_at IS NOT NULL OR
+             (to_jsonb(NEW) - 'verified_at' - 'verified_storage_key') IS DISTINCT FROM
+             (to_jsonb(OLD) - 'verified_at' - 'verified_storage_key') THEN
+            RAISE EXCEPTION 'official control image identity is immutable';
+          END IF;
+          RETURN NEW;
+        END;
+        $$;
+
+
+--
 -- Name: reject_benchmark_canary_score(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -928,6 +1176,17 @@ CREATE FUNCTION public.reject_screening_attempt_artifact_change() RETURNS trigge
 CREATE FUNCTION public.reject_screening_review_event_mutation() RETURNS trigger
     LANGUAGE plpgsql
     AS $$ BEGIN RAISE EXCEPTION 'screening_review_events is append-only'; END $$;
+
+
+--
+-- Name: reject_treasury_funding_mutation(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.reject_treasury_funding_mutation() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$ BEGIN
+        RAISE EXCEPTION 'operator funding reconciliation history is append only';
+      END $$;
 
 
 --
@@ -1144,6 +1403,30 @@ CREATE TABLE public.admin_activity_outcomes (
 
 
 --
+-- Name: agent_cla_bindings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.agent_cla_bindings (
+    agent_id uuid NOT NULL,
+    signature_id uuid NOT NULL
+);
+
+
+--
+-- Name: agent_distinctive_items; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.agent_distinctive_items (
+    agent_id uuid NOT NULL,
+    items_version text NOT NULL,
+    item_keys bigint[] NOT NULL,
+    item_count integer NOT NULL,
+    error text,
+    indexed_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: agent_kingship; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1202,6 +1485,59 @@ CREATE TABLE public.agents (
 
 
 --
+-- Name: airdrop_recipients; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.airdrop_recipients (
+    run_id uuid NOT NULL,
+    "position" integer NOT NULL,
+    recipient_key text NOT NULL,
+    kind text NOT NULL,
+    address text NOT NULL,
+    payee text NOT NULL,
+    amount bigint NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    receipt text,
+    error text,
+    attempted_at timestamp with time zone,
+    settled_at timestamp with time zone,
+    CONSTRAINT ck_airdrop_recipients_ck_airdrop_recipients_amount CHECK ((amount > 0)),
+    CONSTRAINT ck_airdrop_recipients_ck_airdrop_recipients_attempted CHECK (((status = 'pending'::text) = (attempted_at IS NULL))),
+    CONSTRAINT ck_airdrop_recipients_ck_airdrop_recipients_kind CHECK ((kind = ANY (ARRAY['wallet'::text, 'account'::text]))),
+    CONSTRAINT ck_airdrop_recipients_ck_airdrop_recipients_position CHECK (("position" >= 0)),
+    CONSTRAINT ck_airdrop_recipients_ck_airdrop_recipients_recipient_key CHECK ((recipient_key ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_airdrop_recipients_ck_airdrop_recipients_status CHECK ((status = ANY (ARRAY['pending'::text, 'dispatching'::text, 'settled'::text, 'failed'::text, 'uncertain'::text])))
+);
+
+
+--
+-- Name: airdrop_runs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.airdrop_runs (
+    run_id uuid NOT NULL,
+    idempotency_key text NOT NULL,
+    asset text NOT NULL,
+    mode text NOT NULL,
+    executor text NOT NULL,
+    digest text NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    recipient_count integer NOT NULL,
+    total_amount bigint NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    completed_at timestamp with time zone,
+    CONSTRAINT ck_airdrop_runs_ck_airdrop_runs_actor CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 320))),
+    CONSTRAINT ck_airdrop_runs_ck_airdrop_runs_asset CHECK ((asset = ANY (ARRAY['alpha'::text, 'ditto_credits'::text]))),
+    CONSTRAINT ck_airdrop_runs_ck_airdrop_runs_digest CHECK ((digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_airdrop_runs_ck_airdrop_runs_mode CHECK ((mode = ANY (ARRAY['rehearsal'::text, 'live'::text]))),
+    CONSTRAINT ck_airdrop_runs_ck_airdrop_runs_reason CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_airdrop_runs_ck_airdrop_runs_recipient_count CHECK (((recipient_count >= 1) AND (recipient_count <= 1000))),
+    CONSTRAINT ck_airdrop_runs_ck_airdrop_runs_total_amount CHECK ((total_amount > 0))
+);
+
+
+--
 -- Name: alembic_version; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1228,7 +1564,7 @@ CREATE TABLE public.artifact_fetch_audit (
     detail jsonb,
     fetched_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_bench_vers_dafe CHECK (((bench_version IS NULL) OR (bench_version > 0))),
-    CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_requester__148f CHECK ((requester_kind = ANY (ARRAY['validator'::text, 'screener'::text, 'admin'::text, 'public'::text]))),
+    CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_requester__148f CHECK ((requester_kind = ANY (ARRAY['validator'::text, 'screener'::text, 'admin'::text, 'public'::text, 'miner'::text, 'generator_scorer'::text]))),
     CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_requester__901e CHECK (((requester_kind = 'public'::text) = (requester_id IS NULL)))
 );
 
@@ -1310,8 +1646,12 @@ CREATE TABLE public.ath_copy_court_recommendations (
     model text,
     prompt_revision text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    triage_revision text DEFAULT 'rules-v1'::text NOT NULL,
+    application jsonb,
+    applied_at timestamp with time zone,
     CONSTRAINT ck_ath_copy_court_recommendations_ath_copy_court_recomm_1d59 CHECK ((length(settings_checksum) = 64)),
     CONSTRAINT ck_ath_copy_court_recommendations_ath_copy_court_recomm_23b5 CHECK ((hold_class = ANY (ARRAY['near_duplicate'::text, 'rejected_resubmission_byte_identical'::text, 'rejected_resubmission_repack'::text, 'rejected_resubmission_cross_miner'::text, 'unknown'::text]))),
+    CONSTRAINT ck_ath_copy_court_recommendations_ath_copy_court_recomm_2d55 CHECK (((length(TRIM(BOTH FROM triage_revision)) >= 1) AND (length(TRIM(BOTH FROM triage_revision)) <= 64))),
     CONSTRAINT ck_ath_copy_court_recommendations_ath_copy_court_recomm_66af CHECK ((length(TRIM(BOTH FROM reason)) >= 3)),
     CONSTRAINT ck_ath_copy_court_recommendations_ath_copy_court_recomm_7daa CHECK ((((model IS NULL) AND (prompt_revision IS NULL)) OR ((model IS NOT NULL) AND (prompt_revision IS NOT NULL)))),
     CONSTRAINT ck_ath_copy_court_recommendations_ath_copy_court_recomm_fded CHECK ((verdict = ANY (ARRAY['clear'::text, 'reject'::text, 'escalate'::text])))
@@ -1487,6 +1827,569 @@ CREATE TABLE public.benchmark_rollouts (
 
 
 --
+-- Name: bounties; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounties (
+    bounty_id uuid NOT NULL,
+    repo text NOT NULL,
+    issue_number integer NOT NULL,
+    created_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounties_issue CHECK ((issue_number > 0)),
+    CONSTRAINT ck_bounties_repo CHECK ((repo = lower(repo)))
+);
+
+
+--
+-- Name: bounty_action_nonces; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_action_nonces (
+    nonce uuid NOT NULL,
+    action text NOT NULL,
+    recorded_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_action_nonces_action CHECK ((action = ANY (ARRAY['claim'::text, 'submit'::text, 'withdraw'::text, 'appeal'::text])))
+);
+
+
+--
+-- Name: bounty_appeal_decisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_appeal_decisions (
+    appeal_id uuid NOT NULL,
+    upheld boolean NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    decided_at timestamp with time zone NOT NULL,
+    restored_deadline_at timestamp with time zone,
+    CONSTRAINT ck_bounty_appeal_decisions_restored_deadline CHECK ((upheld = (restored_deadline_at IS NOT NULL)))
+);
+
+
+--
+-- Name: bounty_appeals; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_appeals (
+    appeal_id uuid NOT NULL,
+    claim_id uuid NOT NULL,
+    subject_event_id bigint NOT NULL,
+    reason text NOT NULL,
+    reason_digest text NOT NULL,
+    nonce uuid NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    key_kind text NOT NULL,
+    signer text NOT NULL,
+    signature text NOT NULL,
+    filed_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_appeals_appeal CHECK (((reason_digest ~ '^[0-9a-f]{64}$'::text) AND (key_kind = ANY (ARRAY['hotkey'::text, 'coldkey'::text]))))
+);
+
+
+--
+-- Name: bounty_claim_controls; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_claim_controls (
+    control_id bigint NOT NULL,
+    bounty_id uuid NOT NULL,
+    paused boolean NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    recorded_at timestamp with time zone NOT NULL
+);
+
+
+--
+-- Name: bounty_claim_controls_control_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bounty_claim_controls ALTER COLUMN control_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.bounty_claim_controls_control_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: bounty_claims; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_claims (
+    claim_id uuid NOT NULL,
+    bounty_id uuid NOT NULL,
+    revision integer NOT NULL,
+    spec_digest text NOT NULL,
+    slot_id uuid NOT NULL,
+    netuid integer NOT NULL,
+    hotkey text NOT NULL,
+    payee_coldkey text NOT NULL,
+    github_login text NOT NULL,
+    team_digest text NOT NULL,
+    nonce uuid NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    key_kind text NOT NULL,
+    signer text NOT NULL,
+    signature text NOT NULL,
+    owner_block bigint NOT NULL,
+    owner_block_hash text NOT NULL,
+    github_link_id uuid NOT NULL,
+    github_user_id bigint NOT NULL,
+    cla_signature_id uuid NOT NULL,
+    funding_mode text NOT NULL,
+    fee_alpha_rao bigint NOT NULL,
+    fee_escrow_coldkey text NOT NULL,
+    fee_escrow_hotkey text NOT NULL,
+    held_at timestamp with time zone NOT NULL,
+    hold_expires_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_claims_claim CHECK (((key_kind = ANY (ARRAY['hotkey'::text, 'coldkey'::text])) AND (fee_alpha_rao > 0) AND (hold_expires_at > held_at) AND (github_user_id > 0) AND (funding_mode = ANY (ARRAY['rehearsal'::text, 'live'::text])) AND ((key_kind = 'coldkey'::text) OR (signer = hotkey)) AND ((key_kind = 'hotkey'::text) OR (signer = payee_coldkey)) AND (spec_digest ~ '^[0-9a-f]{64}$'::text) AND (team_digest ~ '^[0-9a-f]{64}$'::text)))
+);
+
+
+--
+-- Name: bounty_delivery_facts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_delivery_facts (
+    fact_id bigint NOT NULL,
+    claim_id uuid NOT NULL,
+    kind text NOT NULL,
+    reference text NOT NULL,
+    actor text NOT NULL,
+    recorded_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_delivery_facts_fact CHECK (((kind = ANY (ARRAY['merged'::text, 'deployed'::text, 'adopted'::text])) AND (length(reference) > 0)))
+);
+
+
+--
+-- Name: bounty_delivery_facts_fact_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bounty_delivery_facts ALTER COLUMN fact_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.bounty_delivery_facts_fact_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: bounty_evaluation_decisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_evaluation_decisions (
+    decision_id bigint NOT NULL,
+    bounty_id uuid NOT NULL,
+    decision text NOT NULL,
+    integration_status text NOT NULL,
+    reasons text NOT NULL,
+    actor text NOT NULL,
+    recorded_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_evaluation_decisions_decision CHECK (((decision = ANY (ARRAY['expand'::text, 'revise'::text, 'stop'::text])) AND (integration_status = ANY (ARRAY['not_integrated'::text, 'integrating'::text, 'integrated'::text, 'adopted'::text, 'not_adopted'::text])) AND (length(btrim(reasons)) > 0)))
+);
+
+
+--
+-- Name: bounty_evaluation_decisions_decision_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bounty_evaluation_decisions ALTER COLUMN decision_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.bounty_evaluation_decisions_decision_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: bounty_evaluation_entries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_evaluation_entries (
+    entry_id bigint NOT NULL,
+    bounty_id uuid NOT NULL,
+    kind text NOT NULL,
+    metric text NOT NULL,
+    value double precision NOT NULL,
+    note text,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    recorded_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_evaluation_entries_entry CHECK (((kind = ANY (ARRAY['estimate'::text, 'actual'::text])) AND (metric = ANY (ARRAY['build_hours'::text, 'reviewer_hours'::text, 'integration_hours'::text, 'operator_hours'::text, 'turnaround_days'::text])) AND (value >= (0)::double precision) AND (value <= (1000000)::double precision) AND ((note IS NULL) OR (length(btrim(note)) > 0)) AND (length(btrim(reason)) > 0)))
+);
+
+
+--
+-- Name: bounty_evaluation_entries_entry_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bounty_evaluation_entries ALTER COLUMN entry_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.bounty_evaluation_entries_entry_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: bounty_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_events (
+    event_id bigint NOT NULL,
+    bounty_id uuid NOT NULL,
+    kind text NOT NULL,
+    revision integer,
+    round integer,
+    slot_id uuid,
+    recorded_at timestamp with time zone NOT NULL,
+    claim_id uuid,
+    submission_id uuid,
+    appeal_id uuid,
+    obligation_id uuid,
+    noticed_at timestamp with time zone,
+    CONSTRAINT ck_bounty_events_claim_scope CHECK (((claim_id IS NOT NULL) OR (kind = ANY (ARRAY['revision_published'::text, 'round_opened'::text, 'claims_paused'::text, 'claims_resumed'::text, 'reviewer_reassigned'::text, 'slot_cancelled'::text, 'slot_reopened'::text])))),
+    CONSTRAINT ck_bounty_events_kind CHECK ((kind = ANY (ARRAY['revision_published'::text, 'round_opened'::text, 'slot_held'::text, 'hold_expired'::text, 'hold_released'::text, 'slot_claimed'::text, 'fee_refund_owed'::text, 'claims_paused'::text, 'claims_resumed'::text, 'submitted'::text, 'withdrawn'::text, 'deadline_missed'::text, 'review_overdue'::text, 'rework_requested'::text, 'accepted'::text, 'rejected'::text, 'reviewer_reassigned'::text, 'appeal_filed'::text, 'appeal_upheld'::text, 'appeal_denied'::text, 'slot_cancelled'::text, 'slot_reopened'::text, 'fee_retained'::text, 'award_recorded'::text, 'obligation_approved'::text, 'transfer_dispatched'::text, 'transfer_confirmed'::text, 'transfer_failed'::text, 'transfer_uncertain'::text, 'fact_recorded'::text]))),
+    CONSTRAINT ck_bounty_events_noticed_after_recorded CHECK (((noticed_at IS NULL) OR (noticed_at >= recorded_at))),
+    CONSTRAINT ck_bounty_events_obligation_ref CHECK (((obligation_id IS NULL) OR (claim_id IS NOT NULL))),
+    CONSTRAINT ck_bounty_events_review_refs CHECK ((((submission_id IS NULL) OR (claim_id IS NOT NULL)) AND ((appeal_id IS NULL) OR (claim_id IS NOT NULL))))
+);
+
+
+--
+-- Name: bounty_events_event_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bounty_events ALTER COLUMN event_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.bounty_events_event_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: bounty_fee_payments; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_fee_payments (
+    block_hash text NOT NULL,
+    extrinsic_index integer NOT NULL,
+    block_number bigint NOT NULL,
+    claim_id uuid NOT NULL,
+    payer_coldkey text NOT NULL,
+    amount_alpha_rao bigint NOT NULL,
+    simulated boolean NOT NULL,
+    outcome text NOT NULL,
+    recorded_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_fee_payments_payment CHECK (((amount_alpha_rao > 0) AND (extrinsic_index >= 0) AND (block_number >= 0) AND (outcome = ANY (ARRAY['allocated'::text, 'refund_owed'::text]))))
+);
+
+
+--
+-- Name: bounty_obligation_approvals; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_obligation_approvals (
+    approval_id uuid NOT NULL,
+    obligation_id uuid NOT NULL,
+    round integer NOT NULL,
+    payee_coldkey text NOT NULL,
+    amount_alpha_rao bigint NOT NULL,
+    policy_revision integer NOT NULL,
+    actor text NOT NULL,
+    approved_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_obligation_approvals_approval CHECK (((round > 0) AND (amount_alpha_rao > 0)))
+);
+
+
+--
+-- Name: bounty_obligations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_obligations (
+    obligation_id uuid NOT NULL,
+    bounty_id uuid NOT NULL,
+    claim_id uuid NOT NULL,
+    kind text NOT NULL,
+    reason text NOT NULL,
+    payee_coldkey text NOT NULL,
+    amount_alpha_rao bigint NOT NULL,
+    block_hash text,
+    extrinsic_index integer,
+    simulated boolean NOT NULL,
+    created_at timestamp with time zone NOT NULL,
+    submission_id uuid,
+    attribution text,
+    actor text,
+    decision_reason text,
+    CONSTRAINT ck_bounty_obligations_obligation CHECK (((kind = ANY (ARRAY['fee_refund'::text, 'fee_retained'::text, 'award'::text])) AND (amount_alpha_rao > 0) AND (reason = ANY (ARRAY['hold_expired'::text, 'slot_lost'::text, 'identity_changed'::text, 'duplicate_payment'::text, 'cancelled'::text, 'system_fault'::text, 'accepted'::text, 'rejected'::text, 'expired'::text, 'withdrawn'::text, 'accepted_work'::text])) AND ((kind = 'award'::text) = (block_hash IS NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((kind = 'award'::text) = (submission_id IS NOT NULL)) AND ((kind = 'award'::text) = (actor IS NOT NULL)) AND ((kind = 'award'::text) = (decision_reason IS NOT NULL)) AND ((kind = 'award'::text) OR (attribution IS NULL))))
+);
+
+
+--
+-- Name: bounty_payout_policies; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_payout_policies (
+    revision integer NOT NULL,
+    single_approver_max_alpha_rao bigint NOT NULL,
+    dual_approver_max_alpha_rao bigint NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    created_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_payout_policies_policy CHECK (((revision > 0) AND (single_approver_max_alpha_rao >= 0) AND (dual_approver_max_alpha_rao >= single_approver_max_alpha_rao)))
+);
+
+
+--
+-- Name: bounty_reviewer_assignments; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_reviewer_assignments (
+    assignment_id bigint NOT NULL,
+    bounty_id uuid NOT NULL,
+    reviewer_actor text NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    assigned_at timestamp with time zone NOT NULL
+);
+
+
+--
+-- Name: bounty_reviewer_assignments_assignment_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bounty_reviewer_assignments ALTER COLUMN assignment_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.bounty_reviewer_assignments_assignment_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: bounty_reviews; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_reviews (
+    submission_id uuid NOT NULL,
+    claim_id uuid NOT NULL,
+    decision text NOT NULL,
+    reason text NOT NULL,
+    attribution text,
+    rework_deadline_at timestamp with time zone,
+    reviewer_actor text NOT NULL,
+    decided_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_reviews_review CHECK (((decision = ANY (ARRAY['accept'::text, 'changes_requested'::text, 'reject'::text])) AND ((decision = 'changes_requested'::text) = (rework_deadline_at IS NOT NULL)) AND ((decision = 'accept'::text) OR (attribution IS NULL))))
+);
+
+
+--
+-- Name: bounty_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_revisions (
+    bounty_id uuid NOT NULL,
+    revision integer NOT NULL,
+    title text NOT NULL,
+    scope text NOT NULL,
+    public_interfaces text NOT NULL,
+    acceptance_evidence text NOT NULL,
+    dependencies jsonb NOT NULL,
+    reviewer_login text NOT NULL,
+    entry_fee_alpha_rao bigint NOT NULL,
+    reward_pool_alpha_rao bigint NOT NULL,
+    attempts_per_round integer NOT NULL,
+    delivery_days integer NOT NULL,
+    review_days integer NOT NULL,
+    hold_minutes integer NOT NULL,
+    funding_mode text NOT NULL,
+    fee_escrow_coldkey text NOT NULL,
+    fee_escrow_hotkey text NOT NULL,
+    spec_digest text NOT NULL,
+    reviewer_actor text NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    published_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_revisions_terms CHECK (((revision > 0) AND (spec_digest ~ '^[0-9a-f]{64}$'::text) AND (entry_fee_alpha_rao >= 0) AND (reward_pool_alpha_rao >= 0) AND ((attempts_per_round >= 1) AND (attempts_per_round <= 10)) AND ((delivery_days >= 1) AND (delivery_days <= 60)) AND ((review_days >= 1) AND (review_days <= 60)) AND ((hold_minutes >= 1) AND (hold_minutes <= 1440)) AND (funding_mode = ANY (ARRAY['rehearsal'::text, 'live'::text]))))
+);
+
+
+--
+-- Name: bounty_rounds; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_rounds (
+    bounty_id uuid NOT NULL,
+    round integer NOT NULL,
+    opened_revision integer NOT NULL,
+    opened_at timestamp with time zone NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    CONSTRAINT ck_bounty_rounds_round CHECK ((round > 0))
+);
+
+
+--
+-- Name: bounty_slot_actions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_slot_actions (
+    action_id bigint NOT NULL,
+    slot_id uuid NOT NULL,
+    claim_id uuid,
+    action text NOT NULL,
+    cancel_kind text,
+    prior_status text NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    recorded_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_slot_actions_slot_action CHECK (((action = ANY (ARRAY['cancel'::text, 'reopen'::text])) AND ((action = 'cancel'::text) = (cancel_kind IS NOT NULL)) AND ((cancel_kind IS NULL) OR (cancel_kind = ANY (ARRAY['team'::text, 'system_fault'::text]))) AND ((action <> 'cancel'::text) OR (prior_status = ANY (ARRAY['open'::text, 'claimed'::text, 'submitted'::text, 'rework'::text]))) AND ((action <> 'reopen'::text) OR (prior_status = ANY (ARRAY['expired'::text, 'withdrawn'::text, 'rejected'::text, 'cancelled'::text])))))
+);
+
+
+--
+-- Name: bounty_slot_actions_action_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bounty_slot_actions ALTER COLUMN action_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.bounty_slot_actions_action_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: bounty_slots; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_slots (
+    slot_id uuid NOT NULL,
+    bounty_id uuid NOT NULL,
+    round integer NOT NULL,
+    "position" integer NOT NULL,
+    status text NOT NULL,
+    status_changed_at timestamp with time zone NOT NULL,
+    created_at timestamp with time zone NOT NULL,
+    claim_id uuid,
+    deadline_at timestamp with time zone,
+    review_due_at timestamp with time zone,
+    CONSTRAINT ck_bounty_slots_claim CHECK ((((status <> 'open'::text) OR (claim_id IS NULL)) AND ((status <> ALL (ARRAY['held'::text, 'claimed'::text, 'submitted'::text, 'rework'::text, 'accepted'::text, 'rejected'::text, 'expired'::text, 'withdrawn'::text])) OR (claim_id IS NOT NULL)) AND ((status <> 'claimed'::text) OR (deadline_at IS NOT NULL)) AND ((status <> 'rework'::text) OR (deadline_at IS NOT NULL)) AND ((status <> 'submitted'::text) OR (review_due_at IS NOT NULL)))),
+    CONSTRAINT ck_bounty_slots_position CHECK (("position" > 0)),
+    CONSTRAINT ck_bounty_slots_status CHECK ((status = ANY (ARRAY['open'::text, 'held'::text, 'claimed'::text, 'submitted'::text, 'rework'::text, 'accepted'::text, 'rejected'::text, 'expired'::text, 'withdrawn'::text, 'cancelled'::text])))
+);
+
+
+--
+-- Name: bounty_submissions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_submissions (
+    submission_id uuid NOT NULL,
+    claim_id uuid NOT NULL,
+    pr_number integer NOT NULL,
+    head_sha text NOT NULL,
+    nonce uuid NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    key_kind text NOT NULL,
+    signer text NOT NULL,
+    signature text NOT NULL,
+    submitted_at timestamp with time zone NOT NULL,
+    review_due_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_submissions_submission CHECK (((pr_number > 0) AND (head_sha ~ '^[0-9a-f]{40}$'::text) AND (key_kind = ANY (ARRAY['hotkey'::text, 'coldkey'::text])) AND (review_due_at > submitted_at)))
+);
+
+
+--
+-- Name: bounty_transfer_reconciliations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_transfer_reconciliations (
+    reconciliation_id bigint NOT NULL,
+    transfer_id uuid NOT NULL,
+    actor text NOT NULL,
+    requested text,
+    state text NOT NULL,
+    recorded_at timestamp with time zone NOT NULL,
+    reason text,
+    CONSTRAINT ck_bounty_transfer_reconciliations_reconciliation CHECK (((state = ANY (ARRAY['dispatched'::text, 'confirmed'::text, 'failed'::text, 'expired'::text, 'uncertain'::text])) AND ((requested IS NULL) OR (requested = ANY (ARRAY['confirmed'::text, 'failed'::text, 'expired'::text, 'unknown'::text])))))
+);
+
+
+--
+-- Name: bounty_transfer_reconciliations_reconciliation_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bounty_transfer_reconciliations ALTER COLUMN reconciliation_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.bounty_transfer_reconciliations_reconciliation_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: bounty_transfers; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_transfers (
+    transfer_id uuid NOT NULL,
+    obligation_id uuid NOT NULL,
+    round integer NOT NULL,
+    executor text NOT NULL,
+    simulated boolean NOT NULL,
+    state text NOT NULL,
+    block_hash text,
+    block_number bigint,
+    extrinsic_index integer,
+    actor text NOT NULL,
+    dispatched_at timestamp with time zone NOT NULL,
+    settled_at timestamp with time zone,
+    dispatched_block_number bigint,
+    abandon_scan_through_block bigint,
+    CONSTRAINT ck_bounty_transfers_bounty_transfers_abandon_scan_block_55bc CHECK (((abandon_scan_through_block IS NULL) OR (abandon_scan_through_block > 0))),
+    CONSTRAINT ck_bounty_transfers_bounty_transfers_dispatched_block_positive CHECK (((dispatched_block_number IS NULL) OR (dispatched_block_number > 0))),
+    CONSTRAINT ck_bounty_transfers_transfer CHECK (((state = ANY (ARRAY['dispatched'::text, 'confirmed'::text, 'failed'::text, 'expired'::text, 'uncertain'::text])) AND (round > 0) AND ((state = 'confirmed'::text) = (block_hash IS NOT NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((block_hash IS NULL) = (block_number IS NULL)) AND ((state = ANY (ARRAY['dispatched'::text, 'uncertain'::text])) = (settled_at IS NULL))))
+);
+
+
+--
+-- Name: bounty_withdrawals; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bounty_withdrawals (
+    claim_id uuid NOT NULL,
+    nonce uuid NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    key_kind text NOT NULL,
+    signer text NOT NULL,
+    signature text NOT NULL,
+    withdrawn_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_bounty_withdrawals_withdrawal CHECK ((key_kind = ANY (ARRAY['hotkey'::text, 'coldkey'::text])))
+);
+
+
+--
 -- Name: burn_settings_revisions; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1525,6 +2428,112 @@ CREATE SEQUENCE public.burn_settings_revisions_revision_seq
 --
 
 ALTER SEQUENCE public.burn_settings_revisions_revision_seq OWNED BY public.burn_settings_revisions.revision;
+
+
+--
+-- Name: cla_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cla_settings_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    mode text NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    created_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_cla_settings_revisions_mode CHECK ((mode = ANY (ARRAY['off'::text, 'shadow'::text, 'enforce'::text])))
+);
+
+
+--
+-- Name: cla_shadow_uploads; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cla_shadow_uploads (
+    observation_id uuid NOT NULL,
+    netuid integer NOT NULL,
+    hotkey text NOT NULL,
+    cla_version integer,
+    created_at timestamp with time zone NOT NULL
+);
+
+
+--
+-- Name: cla_signatures; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cla_signatures (
+    signature_id uuid NOT NULL,
+    netuid integer NOT NULL,
+    hotkey text NOT NULL,
+    coldkey text NOT NULL,
+    cla_version integer NOT NULL,
+    cla_sha256 text NOT NULL,
+    signature text NOT NULL,
+    nonce uuid NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    signed_at timestamp with time zone NOT NULL,
+    owner_block bigint NOT NULL,
+    owner_block_hash text NOT NULL,
+    CONSTRAINT ck_cla_signatures_digest CHECK ((cla_sha256 ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
+-- Name: cla_versions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cla_versions (
+    version integer NOT NULL,
+    sha256 text NOT NULL,
+    text text NOT NULL,
+    published_at timestamp with time zone NOT NULL,
+    effective_at timestamp with time zone NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    CONSTRAINT ck_cla_versions_identity CHECK (((version > 0) AND (sha256 ~ '^[0-9a-f]{64}$'::text)))
+);
+
+
+--
+-- Name: clean_board_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.clean_board_settings_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    scope text NOT NULL,
+    settings jsonb NOT NULL,
+    checksum text NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_clean_board_settings_revisions_clean_board_settings__400d CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_clean_board_settings_revisions_clean_board_settings__8c92 CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_clean_board_settings_revisions_clean_board_settings__8d3c CHECK ((length(checksum) = 64)),
+    CONSTRAINT ck_clean_board_settings_revisions_clean_board_settings__8dda CHECK ((parent_revision >= 0)),
+    CONSTRAINT ck_clean_board_settings_revisions_clean_board_settings__da11 CHECK ((scope = '*'::text))
+);
+
+
+--
+-- Name: clean_board_settings_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.clean_board_settings_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: clean_board_settings_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.clean_board_settings_revisions_revision_seq OWNED BY public.clean_board_settings_revisions.revision;
 
 
 --
@@ -2374,6 +3383,110 @@ CREATE TABLE public.coding_shadow_tickets (
 
 
 --
+-- Name: coldkey_ditto_link_nonces; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.coldkey_ditto_link_nonces (
+    nonce uuid NOT NULL,
+    miner_coldkey text NOT NULL,
+    action text NOT NULL,
+    used_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_coldkey_ditto_link_nonces_coldkey_ditto_link_nonces__ac32 CHECK ((action = ANY (ARRAY['start'::text, 'confirm'::text, 'unlink'::text, 'status'::text])))
+);
+
+
+--
+-- Name: coldkey_ditto_links; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.coldkey_ditto_links (
+    miner_coldkey text NOT NULL,
+    ditto_user_id text NOT NULL,
+    ditto_email text,
+    granted_scopes text DEFAULT 'openid email'::text NOT NULL,
+    credits_spend_enabled boolean DEFAULT false NOT NULL,
+    linked_via text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    revoked_at timestamp with time zone,
+    CONSTRAINT ck_coldkey_ditto_links_coldkey_ditto_links_linked_via_check CHECK ((linked_via = ANY (ARRAY['dashboard'::text, 'cli'::text]))),
+    CONSTRAINT ck_coldkey_ditto_links_coldkey_ditto_links_user_id_len CHECK (((length(ditto_user_id) >= 1) AND (length(ditto_user_id) <= 128)))
+);
+
+
+--
+-- Name: competition_improvement_daily; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.competition_improvement_daily (
+    bench_version integer NOT NULL,
+    day date NOT NULL,
+    metrics_version text NOT NULL,
+    frontier_composite double precision,
+    frontier_agent_id uuid,
+    champion_agent_id uuid,
+    champion_composite double precision,
+    top_n_mean double precision,
+    top_n_min double precision,
+    finalized_agent_count integer NOT NULL,
+    new_high_count integer NOT NULL,
+    releases_on_day integer NOT NULL,
+    releases_to_date integer NOT NULL,
+    forks_on_day integer NOT NULL,
+    forks_to_date integer NOT NULL,
+    thin_forks_to_date integer NOT NULL,
+    embargo_hours integer NOT NULL,
+    disclosure text NOT NULL,
+    detail jsonb NOT NULL,
+    closed boolean NOT NULL,
+    backfilled boolean NOT NULL,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: competition_release_forks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.competition_release_forks (
+    base_agent_id uuid NOT NULL,
+    fork_agent_id uuid NOT NULL,
+    metrics_version text NOT NULL,
+    bench_version integer,
+    released_at timestamp with time zone NOT NULL,
+    fork_uploaded_at timestamp with time zone NOT NULL,
+    lag_hours double precision NOT NULL,
+    containment double precision,
+    novel_fraction double precision,
+    declared boolean NOT NULL,
+    thin boolean NOT NULL,
+    base_composite double precision,
+    fork_composite double precision,
+    delta double precision,
+    shared_seed_count integer NOT NULL,
+    shared_seed_delta double precision,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: competition_source_releases; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.competition_source_releases (
+    agent_id uuid NOT NULL,
+    metrics_version text NOT NULL,
+    bench_version integer,
+    released_at timestamp with time zone NOT NULL,
+    uploaded_at timestamp with time zone NOT NULL,
+    embargo_hours integer NOT NULL,
+    disclosure text NOT NULL,
+    base_composite double precision,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: confirmation_budget_days; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2504,10 +3617,12 @@ CREATE TABLE public.confirmation_bundle_tickets (
     failure_stage text,
     prepare_rejection text,
     prepare_rejected_at timestamp with time zone,
+    failure_status integer,
     CONSTRAINT ck_confirmation_bundle_tickets_confirmation_tickets_att_89d2 CHECK ((attempt > 0)),
     CONSTRAINT ck_confirmation_bundle_tickets_confirmation_tickets_dea_5293 CHECK ((deadline > issued_at)),
-    CONSTRAINT ck_confirmation_bundle_tickets_confirmation_tickets_fai_2246 CHECK (((failure_class IS NULL) OR (failure_class = ANY (ARRAY['sandbox_oom'::text, 'lease_revoked'::text, 'validator_infrastructure'::text, 'platform_infrastructure'::text, 'dittobench'::text, 'platform'::text, 'validator'::text, 'evidence_schema'::text, 'timeout'::text, 'transport'::text, 'unclassified'::text])))),
+    CONSTRAINT ck_confirmation_bundle_tickets_confirmation_tickets_fai_2246 CHECK (((failure_class IS NULL) OR (failure_class = ANY (ARRAY['sandbox_oom'::text, 'lease_revoked'::text, 'validator_infrastructure'::text, 'platform_infrastructure'::text, 'dittobench'::text, 'platform'::text, 'validator'::text, 'evidence_schema'::text, 'timeout'::text, 'transport'::text, 'unclassified'::text, 'longmem_run_http_status'::text, 'longmem_run_malformed_json'::text, 'longmem_run_missing_final_text'::text, 'longmem_run_request'::text, 'longmem_run_response_read'::text, 'longmem_run_response_too_large'::text, 'longmem_run_tool_endpoint'::text, 'longmem_seed_http_status'::text, 'longmem_seed_incomplete_ack'::text, 'longmem_seed_malformed_json'::text, 'longmem_seed_request'::text, 'longmem_seed_response_read'::text, 'longmem_seed_response_too_large'::text, 'longmem_exec_ablation_dataset'::text, 'longmem_exec_broker_session'::text, 'longmem_exec_dimension_execution'::text, 'longmem_exec_embedding_phase'::text, 'longmem_exec_execution'::text, 'longmem_exec_harness_health'::text, 'longmem_exec_installation_validation'::text, 'longmem_exec_longmem_dataset'::text, 'longmem_exec_provider_capabilities'::text, 'longmem_exec_provider_session'::text, 'longmem_exec_runtime_acquire'::text, 'longmem_exec_runtime_close'::text, 'longmem_exec_runtime_material'::text, 'longmem_exec_runtime_validation'::text, 'longmem_exec_sandbox_availability'::text, 'longmem_exec_sandbox_start'::text, 'longmem_exec_sandbox_stop'::text, 'longmem_exec_screened_image'::text, 'longmem_exec_source_validation'::text, 'longmem_dim_ablation_construct'::text, 'longmem_dim_ablation_coordinate'::text, 'longmem_dim_ablation_evaluate'::text, 'longmem_dim_ablation_marshal'::text, 'longmem_dim_ablation_responder'::text, 'longmem_dim_ablation_upstream'::text, 'longmem_dim_budget_unfundable'::text, 'longmem_dim_deadline_missing'::text, 'longmem_dim_longmem_digest'::text, 'longmem_dim_longmem_execute'::text, 'longmem_dim_longmem_marshal'::text, 'longmem_dim_longmem_validate'::text, 'longmem_dim_mode_inactive'::text, 'longmem_dim_wire_digest'::text, 'longmem_eval_accounting_final'::text, 'longmem_eval_accounting_final_cost_source'::text, 'longmem_eval_accounting_final_fallback_used'::text, 'longmem_eval_accounting_final_identity_drift'::text, 'longmem_eval_accounting_final_mixed_zero_lanes'::text, 'longmem_eval_accounting_final_provider_evidence'::text, 'longmem_eval_accounting_final_request_free_accounting'::text, 'longmem_eval_accounting_initial'::text, 'longmem_eval_accounting_initial_cost_source'::text, 'longmem_eval_accounting_initial_fallback_used'::text, 'longmem_eval_accounting_initial_identity_drift'::text, 'longmem_eval_accounting_initial_lane_coverage'::text, 'longmem_eval_accounting_initial_meter_unavailable'::text, 'longmem_eval_accounting_initial_nonzero_start'::text, 'longmem_eval_accounting_initial_provider_evidence'::text, 'longmem_eval_accounting_initial_request_free_accounting'::text, 'longmem_eval_accounting_judge'::text, 'longmem_eval_accounting_judge_cost_source'::text, 'longmem_eval_accounting_judge_fallback_used'::text, 'longmem_eval_accounting_judge_identity_drift'::text, 'longmem_eval_accounting_judge_lane_coverage'::text, 'longmem_eval_accounting_judge_meter_unavailable'::text, 'longmem_eval_accounting_judge_provider_evidence'::text, 'longmem_eval_accounting_judge_receipt_changed'::text, 'longmem_eval_accounting_judge_receipt_uncommitted'::text, 'longmem_eval_accounting_judge_regressed'::text, 'longmem_eval_accounting_judge_request_free_accounting'::text, 'longmem_eval_accounting_run'::text, 'longmem_eval_accounting_run_cost_source'::text, 'longmem_eval_accounting_run_fallback_used'::text, 'longmem_eval_accounting_run_identity_drift'::text, 'longmem_eval_accounting_run_lane_coverage'::text, 'longmem_eval_accounting_run_meter_unavailable'::text, 'longmem_eval_accounting_run_provider_evidence'::text, 'longmem_eval_accounting_run_receipt_changed'::text, 'longmem_eval_accounting_run_receipt_uncommitted'::text, 'longmem_eval_accounting_run_regressed'::text, 'longmem_eval_accounting_run_request_free_accounting'::text, 'longmem_eval_accounting_seed'::text, 'longmem_eval_accounting_seed_cost_source'::text, 'longmem_eval_accounting_seed_fallback_used'::text, 'longmem_eval_accounting_seed_identity_drift'::text, 'longmem_eval_accounting_seed_lane_coverage'::text, 'longmem_eval_accounting_seed_meter_unavailable'::text, 'longmem_eval_accounting_seed_provider_evidence'::text, 'longmem_eval_accounting_seed_receipt_changed'::text, 'longmem_eval_accounting_seed_receipt_uncommitted'::text, 'longmem_eval_accounting_seed_regressed'::text, 'longmem_eval_accounting_seed_request_free_accounting'::text, 'longmem_eval_aggregate'::text, 'longmem_eval_dataset'::text, 'longmem_eval_evidence'::text, 'longmem_eval_judge_budget'::text, 'longmem_eval_judge_opaque'::text, 'longmem_eval_projection'::text, 'longmem_eval_reader_budget'::text, 'longmem_eval_run_opaque'::text, 'longmem_eval_run_unreceipted'::text, 'longmem_eval_seed_incomplete'::text, 'longmem_eval_seed_opaque'::text, 'longmem_eval_setup'::text, 'longmem_eval_time_budget'::text])))),
     CONSTRAINT ck_confirmation_bundle_tickets_confirmation_tickets_fai_3459 CHECK (((failure_reason IS NULL) = (failed_at IS NULL))),
+    CONSTRAINT ck_confirmation_bundle_tickets_confirmation_tickets_fai_723f CHECK (((failure_status IS NULL) OR ((failure_class IS NOT NULL) AND ((failure_status >= 0) AND (failure_status <= 599))))),
     CONSTRAINT ck_confirmation_bundle_tickets_confirmation_tickets_fai_76ea CHECK (((failure_class IS NULL) OR (failure_reason IS NOT NULL))),
     CONSTRAINT ck_confirmation_bundle_tickets_confirmation_tickets_fai_a665 CHECK (((failure_stage IS NULL) OR (failure_stage = ANY (ARRAY['preparing'::text, 'running_confirmation'::text, 'finalizing'::text, 'submitting_result'::text, 'failed_retrying'::text, 'unknown'::text])))),
     CONSTRAINT ck_confirmation_bundle_tickets_confirmation_tickets_fai_aa75 CHECK (((status = 'expired'::text) OR ((failure_reason IS NULL) AND (failed_at IS NULL)))),
@@ -2638,9 +3753,17 @@ CREATE TABLE public.confirmation_inference_requests (
     upstream_provider text,
     started_at timestamp with time zone NOT NULL,
     completed_at timestamp with time zone,
+    failure_kind text,
+    upstream_http_status integer,
+    upstream_attempts integer,
+    receipt_free boolean,
+    upstream_error_code integer,
     CONSTRAINT ck_confirmation_inference_requests_confirmation_inferen_2e68 CHECK (((generation > 0) AND (reserved_tokens > 0) AND (max_chargeable_tokens >= reserved_tokens))),
     CONSTRAINT ck_confirmation_inference_requests_confirmation_inferen_3a48 CHECK ((status = ANY (ARRAY['started'::text, 'completed'::text, 'failed'::text, 'canceled'::text]))),
-    CONSTRAINT ck_confirmation_inference_requests_confirmation_inferen_4e49 CHECK (((prompt_tokens >= 0) AND (completion_tokens >= 0) AND (cost_microusd >= 0)))
+    CONSTRAINT ck_confirmation_inference_requests_confirmation_inferen_4e49 CHECK (((prompt_tokens >= 0) AND (completion_tokens >= 0) AND (cost_microusd >= 0))),
+    CONSTRAINT confirmation_inference_requests_error_code_check CHECK (((upstream_error_code IS NULL) OR ((upstream_error_code >= 400) AND (upstream_error_code <= 599)))),
+    CONSTRAINT confirmation_inference_requests_failure_detail_check CHECK ((((upstream_http_status IS NULL) OR ((upstream_http_status >= 100) AND (upstream_http_status <= 599))) AND ((upstream_attempts IS NULL) OR ((upstream_attempts >= 0) AND (upstream_attempts <= 16))))),
+    CONSTRAINT confirmation_inference_requests_failure_kind_check CHECK (((failure_kind IS NULL) OR (failure_kind = ANY (ARRAY['identity_mismatch'::text, 'receipt_invalid'::text, 'response_invalid'::text, 'response_too_large'::text, 'settle_rejected'::text, 'transport_error'::text, 'transport_timeout'::text, 'upstream_backpressure'::text, 'upstream_status'::text, 'upstream_error_envelope'::text]))))
 );
 
 
@@ -2671,6 +3794,36 @@ CREATE TABLE public.confirmation_retest_authorizations (
 
 
 --
+-- Name: confirmation_score_voids; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.confirmation_score_voids (
+    void_id uuid NOT NULL,
+    agent_id uuid NOT NULL,
+    bench_version integer NOT NULL,
+    validator_hotkey text NOT NULL,
+    seed bigint NOT NULL,
+    void_generation integer NOT NULL,
+    sample_kind text NOT NULL,
+    run_id text NOT NULL,
+    composite double precision NOT NULL,
+    reason text NOT NULL,
+    evidence jsonb NOT NULL,
+    evidence_digest text NOT NULL,
+    actor text NOT NULL,
+    source text NOT NULL,
+    outage_started_at timestamp with time zone,
+    outage_ended_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_confirmation_score_voids_confirmation_score_voids_ev_6ab0 CHECK ((evidence_digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_confirmation_score_voids_confirmation_score_voids_ou_6d73 CHECK (((outage_ended_at IS NULL) OR (outage_started_at IS NOT NULL))),
+    CONSTRAINT ck_confirmation_score_voids_confirmation_score_voids_re_35e4 CHECK ((length(btrim(reason)) >= 8)),
+    CONSTRAINT ck_confirmation_score_voids_confirmation_score_voids_sa_64f4 CHECK ((sample_kind = 'continual_retest'::text)),
+    CONSTRAINT ck_confirmation_score_voids_confirmation_score_voids_so_097a CHECK ((source = ANY (ARRAY['operator'::text, 'outage_sweep'::text])))
+);
+
+
+--
 -- Name: confirmation_scores; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2685,10 +3838,14 @@ CREATE TABLE public.confirmation_scores (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     v9_efficiency_token_total bigint,
     v9_efficiency_cost_eligible boolean,
+    void_generation integer DEFAULT 0 NOT NULL,
+    dueling_season_id uuid,
+    dueling jsonb,
     CONSTRAINT ck_confirmation_scores_confirmation_scores_bench_versio_b860 CHECK ((bench_version > 0)),
     CONSTRAINT ck_confirmation_scores_confirmation_scores_composite_ra_71bb CHECK (((composite >= (0)::double precision) AND (composite <= (1)::double precision))),
     CONSTRAINT ck_confirmation_scores_confirmation_scores_efficiency_c_46c3 CHECK ((((v9_efficiency_cost_eligible IS NULL) AND (v9_efficiency_token_total IS NULL)) OR ((v9_efficiency_cost_eligible = false) AND (v9_efficiency_token_total IS NULL)) OR ((v9_efficiency_cost_eligible = true) AND (bench_version >= 9) AND (v9_efficiency_token_total > 0)))),
-    CONSTRAINT ck_confirmation_scores_confirmation_scores_seed_check CHECK ((seed >= 0))
+    CONSTRAINT ck_confirmation_scores_confirmation_scores_seed_check CHECK ((seed >= 0)),
+    CONSTRAINT ck_confirmation_scores_confirmation_scores_void_generat_010e CHECK ((void_generation >= 0))
 );
 
 
@@ -2704,8 +3861,10 @@ CREATE TABLE public.confirmation_seed_anchors (
     anchor_block_hash text,
     pinned_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    season_key uuid DEFAULT '00000000-0000-0000-0000-000000000000'::uuid NOT NULL,
     CONSTRAINT ck_confirmation_seed_anchors_confirmation_seed_anchors__187e CHECK (((ready_block >= 0) AND (anchor_block > ready_block))),
     CONSTRAINT ck_confirmation_seed_anchors_confirmation_seed_anchors__18b7 CHECK (((anchor_block_hash IS NULL) OR (anchor_block_hash ~ '^0x[0-9a-f]{64}$'::text))),
+    CONSTRAINT ck_confirmation_seed_anchors_confirmation_seed_anchors__63f0 CHECK (((season_key = '00000000-0000-0000-0000-000000000000'::uuid) OR (bench_version >= 16))),
     CONSTRAINT ck_confirmation_seed_anchors_confirmation_seed_anchors__bb97 CHECK ((bench_version > 0)),
     CONSTRAINT ck_confirmation_seed_anchors_confirmation_seed_anchors__c2e5 CHECK (((anchor_block_hash IS NULL) = (pinned_at IS NULL)))
 );
@@ -2773,9 +3932,11 @@ CREATE TABLE public.conversation_assessments (
     worker_hotkey text,
     retry_of uuid,
     retry_authorization jsonb,
+    repeat_index smallint DEFAULT '0'::smallint NOT NULL,
     CONSTRAINT ck_conversation_assessments_conversation_base_quality CHECK (((base_quality_micros >= 0) AND (base_quality_micros <= 1000000))),
     CONSTRAINT ck_conversation_assessments_conversation_bench_version CHECK ((bench_version >= 9)),
-    CONSTRAINT ck_conversation_assessments_conversation_reserved_cost CHECK ((reserved_microusd = 30000000)),
+    CONSTRAINT ck_conversation_assessments_conversation_repeat_index_range CHECK (((repeat_index >= 0) AND (repeat_index <= 8))),
+    CONSTRAINT ck_conversation_assessments_conversation_reserved_cost CHECK ((reserved_microusd = ANY (ARRAY[(30000000)::bigint, (1000000)::bigint]))),
     CONSTRAINT ck_conversation_assessments_conversation_retry_lineage CHECK (((retry_of IS NULL) OR ((retry_of <> assessment_id) AND (retry_authorization IS NULL))))
 );
 
@@ -2962,6 +4123,407 @@ ALTER SEQUENCE public.core_qualification_policy_revisions_revision_seq OWNED BY 
 
 
 --
+-- Name: dueling_season_batteries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.dueling_season_batteries (
+    season_id uuid NOT NULL,
+    submission_id uuid NOT NULL,
+    miner_hotkey text NOT NULL,
+    owner_key text NOT NULL,
+    source_sha256 text NOT NULL,
+    tree_sha256 text NOT NULL,
+    rank integer NOT NULL,
+    evidence jsonb,
+    seeds jsonb NOT NULL,
+    status text NOT NULL,
+    lease_id uuid,
+    lease_expires_at timestamp with time zone,
+    attempts integer DEFAULT 0 NOT NULL,
+    grading_bench_version integer,
+    error text,
+    scorer_version text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    finished_at timestamp with time zone,
+    CONSTRAINT ck_dueling_season_batteries_dueling_season_batteries_at_d825 CHECK ((attempts >= 0)),
+    CONSTRAINT ck_dueling_season_batteries_dueling_season_batteries_le_7164 CHECK ((((lease_id IS NULL) = (lease_expires_at IS NULL)) AND ((status <> 'leased'::text) OR (lease_id IS NOT NULL)))),
+    CONSTRAINT ck_dueling_season_batteries_dueling_season_batteries_po_02bb CHECK (((status <> 'passed'::text) OR (grading_bench_version >= 15))),
+    CONSTRAINT ck_dueling_season_batteries_dueling_season_batteries_st_dedb CHECK ((status = ANY (ARRAY['pending'::text, 'leased'::text, 'passed'::text, 'failed'::text])))
+);
+
+
+--
+-- Name: dueling_season_commitment_publications; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.dueling_season_commitment_publications (
+    season_id uuid NOT NULL,
+    validator_hotkey text NOT NULL,
+    commitment text NOT NULL,
+    status text NOT NULL,
+    claimed_at timestamp with time zone NOT NULL,
+    claim_expires_at timestamp with time zone NOT NULL,
+    reported_at timestamp with time zone,
+    block_number bigint,
+    extrinsic_hash text,
+    detail text,
+    CONSTRAINT ck_dueling_season_commitment_publications_season_public_282a CHECK (((status <> 'confirmed'::text) OR (block_number IS NOT NULL))),
+    CONSTRAINT ck_dueling_season_commitment_publications_season_public_db3a CHECK ((status = ANY (ARRAY['claimed'::text, 'confirmed'::text, 'failed'::text])))
+);
+
+
+--
+-- Name: dueling_seasons; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.dueling_seasons (
+    id uuid NOT NULL,
+    bench_version integer NOT NULL,
+    season_index bigint NOT NULL,
+    shadow boolean NOT NULL,
+    status text NOT NULL,
+    commitment text NOT NULL,
+    secret bytea NOT NULL,
+    committed_at timestamp with time zone NOT NULL,
+    rounds_per_season integer NOT NULL,
+    settings_revision integer,
+    anchor_block bigint,
+    anchor_block_hash text,
+    season_seed text,
+    columns jsonb,
+    opened_at timestamp with time zone,
+    closes_at_round bigint,
+    closed_at timestamp with time zone,
+    close_epoch_index bigint,
+    reveal_at_epoch bigint,
+    revealed_at timestamp with time zone,
+    void_reason text,
+    detail jsonb,
+    rotation_requested_at timestamp with time zone,
+    rotation_immediate boolean,
+    rotation_actor text,
+    rotation_reason text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    commitment_publication text DEFAULT 'disabled'::text NOT NULL,
+    commitment_published_at timestamp with time zone,
+    commitment_block bigint,
+    commitment_extrinsic_hash text,
+    commitment_error text,
+    CONSTRAINT ck_dueling_seasons_dueling_seasons_bench_floor CHECK ((bench_version >= 16)),
+    CONSTRAINT ck_dueling_seasons_dueling_seasons_commitment_check CHECK (((commitment ~ '^[0-9a-f]{64}$'::text) AND (octet_length(secret) = 32))),
+    CONSTRAINT ck_dueling_seasons_dueling_seasons_commitment_publication_check CHECK ((commitment_publication = ANY (ARRAY['pending'::text, 'published'::text, 'failed'::text, 'disabled'::text]))),
+    CONSTRAINT ck_dueling_seasons_dueling_seasons_index_check CHECK (((season_index >= 0) AND ((rounds_per_season >= 1) AND (rounds_per_season <= 48)))),
+    CONSTRAINT ck_dueling_seasons_dueling_seasons_open_check CHECK (((season_seed IS NULL) OR ((season_seed ~ '^[0-9a-f]{64}$'::text) AND (anchor_block_hash IS NOT NULL) AND (columns IS NOT NULL)))),
+    CONSTRAINT ck_dueling_seasons_dueling_seasons_reveal_check CHECK (((status = 'revealed'::text) = (revealed_at IS NOT NULL))),
+    CONSTRAINT ck_dueling_seasons_dueling_seasons_rotation_check CHECK ((((rotation_requested_at IS NULL) = (rotation_reason IS NULL)) AND ((rotation_requested_at IS NULL) = (rotation_actor IS NULL)))),
+    CONSTRAINT ck_dueling_seasons_dueling_seasons_seed_check CHECK ((((status <> 'committed'::text) OR (season_seed IS NULL)) AND ((season_seed IS NOT NULL) OR (status = ANY (ARRAY['committed'::text, 'void'::text]))))),
+    CONSTRAINT ck_dueling_seasons_dueling_seasons_status_check CHECK ((status = ANY (ARRAY['committed'::text, 'open'::text, 'closed'::text, 'revealed'::text, 'void'::text]))),
+    CONSTRAINT ck_dueling_seasons_dueling_seasons_void_check CHECK (((status = 'void'::text) = (void_reason IS NOT NULL)))
+);
+
+
+--
+-- Name: dueling_slice_preparations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.dueling_slice_preparations (
+    id uuid NOT NULL,
+    season_id uuid NOT NULL,
+    run_seed bigint NOT NULL,
+    status text NOT NULL,
+    lease_id uuid,
+    lease_expires_at timestamp with time zone,
+    attempts integer DEFAULT 0 NOT NULL,
+    slice_sha256 text,
+    slice_bytes bytea,
+    columns jsonb,
+    error text,
+    scorer_version text,
+    requested_by text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    first_leased_at timestamp with time zone,
+    ready_at timestamp with time zone,
+    failed_at timestamp with time zone,
+    bytes_pruned_at timestamp with time zone,
+    retries integer DEFAULT 0 NOT NULL,
+    last_retry_at timestamp with time zone,
+    last_retry_actor text,
+    last_retry_reason text,
+    CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_0913 CHECK ((attempts >= 0)),
+    CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_2b2c CHECK (((slice_bytes IS NULL) OR (((octet_length(slice_bytes) >= 1) AND (octet_length(slice_bytes) <= 33554432)) AND (slice_sha256 = encode(sha256(slice_bytes), 'hex'::text))))),
+    CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_4cdf CHECK ((((lease_id IS NULL) = (lease_expires_at IS NULL)) AND ((status <> 'leased'::text) OR (lease_id IS NOT NULL)))),
+    CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_6562 CHECK (((slice_sha256 IS NULL) OR (slice_sha256 ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_7a53 CHECK ((status = ANY (ARRAY['pending'::text, 'leased'::text, 'ready'::text, 'failed'::text]))),
+    CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_8022 CHECK ((((status = 'ready'::text) = (slice_sha256 IS NOT NULL)) AND ((status <> 'ready'::text) OR (slice_bytes IS NOT NULL) OR (bytes_pruned_at IS NOT NULL)))),
+    CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_993c CHECK ((run_seed >= 0)),
+    CONSTRAINT ck_dueling_slice_preparations_dueling_slice_preparation_f2e0 CHECK (((retries >= 0) AND ((retries = 0) = (last_retry_at IS NULL))))
+);
+
+
+--
+-- Name: edge_assignments; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.edge_assignments (
+    id bigint NOT NULL,
+    node_id text NOT NULL,
+    digest text NOT NULL,
+    assigned_at timestamp with time zone NOT NULL,
+    lease_expires_at timestamp with time zone NOT NULL,
+    fill_count integer DEFAULT 0 NOT NULL,
+    last_filled_at timestamp with time zone,
+    acked_at timestamp with time zone,
+    released_at timestamp with time zone,
+    CONSTRAINT ck_edge_assignments_edge_assignments_fill_count_check CHECK ((fill_count >= 0))
+);
+
+
+--
+-- Name: edge_assignments_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.edge_assignments ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.edge_assignments_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: edge_challenge_slots; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.edge_challenge_slots (
+    id bigint NOT NULL,
+    node_id text NOT NULL,
+    window_index bigint NOT NULL,
+    due_at timestamp with time zone NOT NULL,
+    purpose text NOT NULL,
+    state text DEFAULT 'scheduled'::text NOT NULL,
+    challenge_id text,
+    kind text,
+    digest text,
+    range_offset bigint,
+    range_length integer,
+    nonce_hex text,
+    issued_at timestamp with time zone,
+    deadline_at timestamp with time zone,
+    outcome text DEFAULT 'pending'::text NOT NULL,
+    answered_at timestamp with time zone,
+    CONSTRAINT ck_edge_challenge_slots_edge_challenge_slots_issued_check CHECK (((state = 'issued'::text) = (challenge_id IS NOT NULL))),
+    CONSTRAINT ck_edge_challenge_slots_edge_challenge_slots_outcome_check CHECK ((outcome = ANY (ARRAY['pending'::text, 'passed'::text, 'failed'::text, 'missed'::text, 'refilled'::text, 'refused'::text, 'refused_ok'::text, 'violation'::text, 'void'::text]))),
+    CONSTRAINT ck_edge_challenge_slots_edge_challenge_slots_purpose_check CHECK ((purpose = ANY (ARRAY['possession'::text, 'retrieval'::text, 'revoked'::text]))),
+    CONSTRAINT ck_edge_challenge_slots_edge_challenge_slots_state_check CHECK ((state = ANY (ARRAY['scheduled'::text, 'issued'::text, 'missed'::text, 'void'::text])))
+);
+
+
+--
+-- Name: edge_challenge_slots_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.edge_challenge_slots ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.edge_challenge_slots_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: edge_lane_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.edge_lane_settings_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    scope text NOT NULL,
+    settings jsonb NOT NULL,
+    checksum text NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_edge_lane_settings_revisions_edge_lane_settings_actor_check CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_edge_lane_settings_revisions_edge_lane_settings_chec_bfd0 CHECK ((length(checksum) = 64)),
+    CONSTRAINT ck_edge_lane_settings_revisions_edge_lane_settings_pare_4cdb CHECK ((parent_revision >= 0)),
+    CONSTRAINT ck_edge_lane_settings_revisions_edge_lane_settings_reason_check CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_edge_lane_settings_revisions_edge_lane_settings_scope_check CHECK ((scope = '*'::text))
+);
+
+
+--
+-- Name: edge_lane_settings_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.edge_lane_settings_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: edge_lane_settings_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.edge_lane_settings_revisions_revision_seq OWNED BY public.edge_lane_settings_revisions.revision;
+
+
+--
+-- Name: edge_lane_state; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.edge_lane_state (
+    id smallint NOT NULL,
+    placement_salt bytea NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_edge_lane_state_edge_lane_state_salt_length_check CHECK ((length(placement_salt) = 32)),
+    CONSTRAINT ck_edge_lane_state_edge_lane_state_singleton_check CHECK ((id = 1))
+);
+
+
+--
+-- Name: edge_lane_state_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.edge_lane_state_id_seq
+    AS smallint
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: edge_lane_state_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.edge_lane_state_id_seq OWNED BY public.edge_lane_state.id;
+
+
+--
+-- Name: edge_ledger_windows; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.edge_ledger_windows (
+    window_index bigint NOT NULL,
+    node_id text NOT NULL,
+    operator text NOT NULL,
+    scheduled integer NOT NULL,
+    passed integer NOT NULL,
+    failed integer NOT NULL,
+    missed integer NOT NULL,
+    refilled integer NOT NULL,
+    refused integer NOT NULL,
+    revocation_checks integer NOT NULL,
+    revocation_violations integer NOT NULL,
+    held_gib_hours double precision NOT NULL,
+    availability double precision NOT NULL,
+    eligible boolean NOT NULL,
+    verified_units double precision NOT NULL,
+    hypothetical_share double precision NOT NULL,
+    reasons jsonb NOT NULL,
+    settings_revision integer NOT NULL,
+    weight_eligible boolean DEFAULT false NOT NULL,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_edge_ledger_windows_edge_ledger_windows_shadow_only_check CHECK ((weight_eligible = false))
+);
+
+
+--
+-- Name: edge_nodes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.edge_nodes (
+    node_id text NOT NULL,
+    public_key_hex text NOT NULL,
+    operator text NOT NULL,
+    hotkey_ss58 text,
+    client_name text NOT NULL,
+    client_version text NOT NULL,
+    platform jsonb NOT NULL,
+    quota_bytes bigint NOT NULL,
+    status text DEFAULT 'active'::text NOT NULL,
+    strikes integer DEFAULT 0 NOT NULL,
+    enrolled_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_poll_at timestamp with time zone,
+    CONSTRAINT ck_edge_nodes_edge_nodes_id_check CHECK ((node_id ~ '^edn_[0-9a-f]{32}$'::text)),
+    CONSTRAINT ck_edge_nodes_edge_nodes_public_key_check CHECK ((public_key_hex ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_edge_nodes_edge_nodes_quota_check CHECK ((quota_bytes >= 0)),
+    CONSTRAINT ck_edge_nodes_edge_nodes_status_check CHECK ((status = ANY (ARRAY['active'::text, 'suspended'::text, 'retired'::text])))
+);
+
+
+--
+-- Name: edge_objects; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.edge_objects (
+    digest text NOT NULL,
+    size_bytes bigint NOT NULL,
+    media_type text NOT NULL,
+    source text NOT NULL,
+    storage_key text NOT NULL,
+    created_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    revoked_at timestamp with time zone,
+    revoke_reason text,
+    CONSTRAINT ck_edge_objects_edge_objects_digest_check CHECK ((digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_edge_objects_edge_objects_revoke_reason_check CHECK (((revoked_at IS NULL) = (revoke_reason IS NULL))),
+    CONSTRAINT ck_edge_objects_edge_objects_size_check CHECK ((size_bytes > 0))
+);
+
+
+--
+-- Name: edge_request_nonces; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.edge_request_nonces (
+    node_id text NOT NULL,
+    nonce text NOT NULL,
+    seen_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: edge_window_closures; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.edge_window_closures (
+    window_index bigint NOT NULL,
+    settings_revision integer NOT NULL,
+    node_count integer NOT NULL,
+    closed_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: edge_window_closures_window_index_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.edge_window_closures_window_index_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: edge_window_closures_window_index_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.edge_window_closures_window_index_seq OWNED BY public.edge_window_closures.window_index;
+
+
+--
 -- Name: efficiency_bonus_settings_revisions; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3058,6 +4620,50 @@ CREATE TABLE public.efficiency_cohort_snapshots (
 
 
 --
+-- Name: emission_allocation_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.emission_allocation_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    allocation jsonb NOT NULL,
+    served jsonb NOT NULL,
+    burn_settings_revision integer NOT NULL,
+    track_share_settings_revision integer NOT NULL,
+    treasury_settings_revision integer NOT NULL,
+    checksum text NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_emission_allocation_revisions_emission_allocation_ac_6add CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_emission_allocation_revisions_emission_allocation_ch_4c52 CHECK ((length(checksum) = 64)),
+    CONSTRAINT ck_emission_allocation_revisions_emission_allocation_pa_3099 CHECK ((parent_revision >= 0)),
+    CONSTRAINT ck_emission_allocation_revisions_emission_allocation_re_f2f4 CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_emission_allocation_revisions_emission_allocation_se_d33a CHECK (((burn_settings_revision >= 0) AND (track_share_settings_revision >= 0) AND (treasury_settings_revision >= 0)))
+);
+
+
+--
+-- Name: emission_allocation_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.emission_allocation_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: emission_allocation_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.emission_allocation_revisions_revision_seq OWNED BY public.emission_allocation_revisions.revision;
+
+
+--
 -- Name: emission_eligibility_settings_revisions; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3137,7 +4743,9 @@ CREATE TABLE public.evaluation_payments (
     tao_usd_rate numeric(20,8),
     credit_for_agent_id uuid,
     accepted_under_legacy_fee_amnesty boolean NOT NULL,
+    credit_origin text,
     CONSTRAINT ck_evaluation_payments_evaluation_payments_assignment_x_e252 CHECK (((agent_id IS NOT NULL) <> (credit_for_agent_id IS NOT NULL))),
+    CONSTRAINT ck_evaluation_payments_evaluation_payments_credit_origin_check CHECK (((credit_origin IS NULL) OR (credit_origin = 'readmission'::text))),
     CONSTRAINT ck_evaluation_payments_evaluation_payments_tao_usd_rate_8029 CHECK (((tao_usd_rate IS NULL) OR (tao_usd_rate > (0)::numeric))),
     CONSTRAINT evaluation_payments_amount_rao_check CHECK ((amount_rao > 0)),
     CONSTRAINT evaluation_payments_extrinsic_index_check CHECK ((extrinsic_index >= 0))
@@ -3165,6 +4773,768 @@ CREATE TABLE public.feedback_track_contributions (
     CONSTRAINT ck_feedback_track_contributions_feedback_track_user_id_len CHECK (((length(ditto_user_id) >= 1) AND (length(ditto_user_id) <= 128))),
     CONSTRAINT ck_feedback_track_contributions_feedback_track_weight_nonneg CHECK (((weight IS NULL) OR (weight >= (0)::numeric)))
 );
+
+
+--
+-- Name: first_seen_checkpoints; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.first_seen_checkpoints (
+    checkpoint_id bigint NOT NULL,
+    schema_version integer DEFAULT 1 NOT NULL,
+    tree_size bigint NOT NULL,
+    first_seq bigint DEFAULT '1'::bigint NOT NULL,
+    last_seq bigint NOT NULL,
+    head_entry_hash text NOT NULL,
+    merkle_root text NOT NULL,
+    prev_checkpoint_hash text NOT NULL,
+    checkpoint_hash text NOT NULL,
+    published_at timestamp with time zone NOT NULL,
+    signer_key_id text NOT NULL,
+    signature text NOT NULL,
+    chain_anchor_tx text,
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_che_9026 CHECK ((checkpoint_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_hea_1ad5 CHECK ((head_entry_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_id CHECK ((checkpoint_id >= 1)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_merkle_root CHECK ((merkle_root ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_pre_034e CHECK ((prev_checkpoint_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_sch_cd83 CHECK ((schema_version >= 1)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_seq_range CHECK (((first_seq = 1) AND (last_seq = tree_size))),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_sig_52e4 CHECK ((signer_key_id ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_signature CHECK ((signature ~ '^[0-9a-f]{128}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_tree_size CHECK ((tree_size >= 1))
+);
+
+
+--
+-- Name: first_seen_log_entries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.first_seen_log_entries (
+    seq bigint NOT NULL,
+    schema_version integer DEFAULT 1 NOT NULL,
+    artifact_id uuid NOT NULL,
+    lane text NOT NULL,
+    source_sha256 text NOT NULL,
+    tree_sha256 text,
+    owner_commitment text NOT NULL,
+    uploaded_at timestamp with time zone NOT NULL,
+    prev_entry_hash text NOT NULL,
+    entry_hash text NOT NULL,
+    leaf_hash text NOT NULL,
+    signer_key_id text NOT NULL,
+    entry_signature text NOT NULL,
+    backfilled boolean DEFAULT false NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_ent_b1f4 CHECK ((entry_signature ~ '^[0-9a-f]{128}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_entry_hash CHECK ((entry_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_lane CHECK ((lane = ANY (ARRAY['agent'::text, 'generator'::text]))),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_leaf_hash CHECK ((leaf_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_own_e570 CHECK ((owner_commitment ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_pre_e101 CHECK ((prev_entry_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_sch_36df CHECK ((schema_version >= 1)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_seq CHECK ((seq >= 1)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_sig_e3e9 CHECK ((signer_key_id ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_sou_cd27 CHECK ((source_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_tree_sha256 CHECK (((tree_sha256 IS NULL) OR (tree_sha256 ~ '^[0-9a-f]{64}$'::text)))
+);
+
+
+--
+-- Name: gamma_route_decisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.gamma_route_decisions (
+    id bigint NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    settings_revision integer NOT NULL,
+    mode text NOT NULL,
+    action text NOT NULL,
+    block_number bigint,
+    block_hash text,
+    spec_version integer,
+    current_bps integer,
+    target_bps integer,
+    desired_bps integer,
+    reasons jsonb NOT NULL,
+    reserve_usd double precision,
+    chain_reserve_usd double precision,
+    everyframe_remaining_usd double precision,
+    everyframe_used_usd double precision,
+    spend_usd_per_hour double precision,
+    accrual_usd_per_hour_per_bps double precision,
+    forecast_usd double precision,
+    earliest_change_block bigint,
+    signing_request jsonb,
+    evidence jsonb NOT NULL,
+    error text,
+    CONSTRAINT ck_gamma_route_decisions_action CHECK ((action = ANY (ARRAY['hold'::text, 'would_set'::text, 'error'::text]))),
+    CONSTRAINT ck_gamma_route_decisions_error CHECK (((action = 'error'::text) = (error IS NOT NULL))),
+    CONSTRAINT ck_gamma_route_decisions_mode CHECK ((mode = ANY (ARRAY['off'::text, 'dry_run'::text]))),
+    CONSTRAINT ck_gamma_route_decisions_signing_request CHECK (((action = 'would_set'::text) = (signing_request IS NOT NULL)))
+);
+
+
+--
+-- Name: gamma_route_decisions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.gamma_route_decisions ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.gamma_route_decisions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: gamma_route_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.gamma_route_settings_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    settings jsonb NOT NULL,
+    checksum text NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_gamma_route_settings_revisions_actor CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_gamma_route_settings_revisions_checksum CHECK ((length(checksum) = 64)),
+    CONSTRAINT ck_gamma_route_settings_revisions_parent_revision CHECK ((parent_revision >= 0)),
+    CONSTRAINT ck_gamma_route_settings_revisions_reason CHECK ((length(TRIM(BOTH FROM reason)) >= 8))
+);
+
+
+--
+-- Name: gamma_route_settings_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.gamma_route_settings_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: gamma_route_settings_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.gamma_route_settings_revisions_revision_seq OWNED BY public.gamma_route_settings_revisions.revision;
+
+
+--
+-- Name: generator_case_verdicts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_case_verdicts (
+    run_id uuid NOT NULL,
+    seed_index integer NOT NULL,
+    case_id text NOT NULL,
+    "position" integer NOT NULL,
+    fingerprint text NOT NULL,
+    status text NOT NULL,
+    panel_size integer NOT NULL,
+    solvers integer NOT NULL,
+    solver_owners integer NOT NULL,
+    mean_score double precision NOT NULL,
+    champion_failed boolean NOT NULL,
+    credit double precision NOT NULL,
+    CONSTRAINT ck_generator_case_verdicts_generator_case_verdicts_fing_6dd6 CHECK ((fingerprint ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_generator_case_verdicts_generator_case_verdicts_status_check CHECK ((status = ANY (ARRAY['discriminating'::text, 'trivial'::text, 'unsolved'::text, 'duplicate'::text])))
+);
+
+
+--
+-- Name: generator_competition_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_competition_settings_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    scope text NOT NULL,
+    settings jsonb NOT NULL,
+    checksum text NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_generator_competition_settings_revisions_generator_s_10b7 CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_generator_competition_settings_revisions_generator_s_7bff CHECK ((parent_revision >= 0)),
+    CONSTRAINT ck_generator_competition_settings_revisions_generator_s_8b8b CHECK ((scope = '*'::text)),
+    CONSTRAINT ck_generator_competition_settings_revisions_generator_s_950c CHECK ((length(checksum) = 64)),
+    CONSTRAINT ck_generator_competition_settings_revisions_generator_s_9ef0 CHECK ((length(TRIM(BOTH FROM reason)) >= 8))
+);
+
+
+--
+-- Name: generator_competition_settings_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.generator_competition_settings_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: generator_competition_settings_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.generator_competition_settings_revisions_revision_seq OWNED BY public.generator_competition_settings_revisions.revision;
+
+
+--
+-- Name: generator_distinctive_items; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_distinctive_items (
+    submission_id uuid NOT NULL,
+    items_version text NOT NULL,
+    item_keys bigint[] NOT NULL,
+    item_count integer NOT NULL,
+    error text,
+    indexed_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: generator_operator_actions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_operator_actions (
+    id bigint NOT NULL,
+    action text NOT NULL,
+    subject text NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    detail jsonb,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: generator_operator_actions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.generator_operator_actions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: generator_operator_actions_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.generator_operator_actions_id_seq OWNED BY public.generator_operator_actions.id;
+
+
+--
+-- Name: generator_prescreen_attempts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_prescreen_attempts (
+    prescreen_index bigint NOT NULL,
+    agent_id uuid NOT NULL,
+    validator_hotkey text NOT NULL,
+    ticket_deadline timestamp with time zone NOT NULL,
+    slot_id text NOT NULL,
+    status text NOT NULL,
+    detail text,
+    issued_at timestamp with time zone NOT NULL,
+    finished_at timestamp with time zone,
+    CONSTRAINT ck_generator_prescreen_attempts_generator_prescreen_att_4823 CHECK ((status = ANY (ARRAY['leased'::text, 'completed'::text, 'failed'::text])))
+);
+
+
+--
+-- Name: generator_prescreen_results; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_prescreen_results (
+    prescreen_index bigint NOT NULL,
+    agent_id uuid NOT NULL,
+    validator_hotkey text NOT NULL,
+    ticket_deadline timestamp with time zone NOT NULL,
+    run_id text NOT NULL,
+    results jsonb NOT NULL,
+    answered integer NOT NULL,
+    faulted integer NOT NULL,
+    signature text NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: generator_prescreens; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_prescreens (
+    prescreen_index bigint NOT NULL,
+    status text NOT NULL,
+    seed text NOT NULL,
+    settings_revision integer NOT NULL,
+    cases_per_column integer NOT NULL,
+    bench_version integer NOT NULL,
+    columns jsonb NOT NULL,
+    panel jsonb NOT NULL,
+    opened_at timestamp with time zone NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    lease_id uuid,
+    lease_expires_at timestamp with time zone,
+    lease_attempts integer DEFAULT 0 NOT NULL,
+    generation jsonb,
+    dataset_sha256 text,
+    dataset_bytes bytea,
+    column_cases jsonb,
+    score jsonb,
+    scorer_version text,
+    closed_at timestamp with time zone,
+    void_reason text,
+    CONSTRAINT ck_generator_prescreens_generator_prescreens_cases_check CHECK (((cases_per_column >= 8) AND (cases_per_column <= 80))),
+    CONSTRAINT ck_generator_prescreens_generator_prescreens_index_check CHECK ((prescreen_index >= '1099511627776'::bigint)),
+    CONSTRAINT ck_generator_prescreens_generator_prescreens_status_check CHECK ((status = ANY (ARRAY['generating'::text, 'running'::text, 'scoring'::text, 'scored'::text, 'void'::text]))),
+    CONSTRAINT ck_generator_prescreens_generator_prescreens_void_reason_check CHECK (((status = 'void'::text) = (void_reason IS NOT NULL)))
+);
+
+
+--
+-- Name: generator_prescreens_prescreen_index_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.generator_prescreens_prescreen_index_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: generator_prescreens_prescreen_index_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.generator_prescreens_prescreen_index_seq OWNED BY public.generator_prescreens.prescreen_index;
+
+
+--
+-- Name: generator_probe_epochs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_probe_epochs (
+    epoch integer NOT NULL,
+    seed text NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    retired_at timestamp with time zone,
+    CONSTRAINT ck_generator_probe_epochs_generator_probe_epochs_seed_check CHECK ((seed ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
+-- Name: generator_probe_epochs_epoch_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.generator_probe_epochs_epoch_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: generator_probe_epochs_epoch_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.generator_probe_epochs_epoch_seq OWNED BY public.generator_probe_epochs.epoch;
+
+
+--
+-- Name: generator_probe_results; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_probe_results (
+    submission_id uuid NOT NULL,
+    epoch integer NOT NULL,
+    run_id uuid NOT NULL,
+    fingerprints jsonb NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: generator_round_attempts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_round_attempts (
+    round_index bigint NOT NULL,
+    agent_id uuid NOT NULL,
+    validator_hotkey text NOT NULL,
+    ticket_deadline timestamp with time zone NOT NULL,
+    slot_id text NOT NULL,
+    status text NOT NULL,
+    detail text,
+    issued_at timestamp with time zone NOT NULL,
+    finished_at timestamp with time zone,
+    kind text DEFAULT 'panel'::text NOT NULL,
+    CONSTRAINT ck_generator_round_attempts_generator_round_attempts_kind_check CHECK ((kind = ANY (ARRAY['panel'::text, 'oracle'::text]))),
+    CONSTRAINT ck_generator_round_attempts_generator_round_attempts_st_8330 CHECK ((status = ANY (ARRAY['leased'::text, 'completed'::text, 'failed'::text])))
+);
+
+
+--
+-- Name: generator_round_case_verdicts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_round_case_verdicts (
+    round_index bigint NOT NULL,
+    column_id text NOT NULL,
+    case_id text NOT NULL,
+    submission_id uuid NOT NULL,
+    "position" integer NOT NULL,
+    fingerprint text NOT NULL,
+    status text NOT NULL,
+    panel_size integer NOT NULL,
+    solvers integer NOT NULL,
+    solver_owners integer NOT NULL,
+    mean_score double precision NOT NULL,
+    champion_failed boolean NOT NULL,
+    credit double precision NOT NULL,
+    CONSTRAINT ck_generator_round_case_verdicts_generator_round_case_v_b62d CHECK ((status = ANY (ARRAY['discriminating'::text, 'trivial'::text, 'unsolved'::text, 'duplicate'::text, 'insufficient_panel'::text, 'frontier'::text])))
+);
+
+
+--
+-- Name: generator_round_commitment_publications; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_round_commitment_publications (
+    round_index bigint NOT NULL,
+    validator_hotkey text NOT NULL,
+    commitment text NOT NULL,
+    status text NOT NULL,
+    claimed_at timestamp with time zone NOT NULL,
+    claim_expires_at timestamp with time zone NOT NULL,
+    reported_at timestamp with time zone,
+    block_number bigint,
+    extrinsic_hash text,
+    detail text,
+    CONSTRAINT ck_generator_round_commitment_publications_publication__0173 CHECK ((status = ANY (ARRAY['claimed'::text, 'confirmed'::text, 'failed'::text]))),
+    CONSTRAINT ck_generator_round_commitment_publications_publication__b208 CHECK (((status <> 'confirmed'::text) OR (block_number IS NOT NULL)))
+);
+
+
+--
+-- Name: generator_round_results; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_round_results (
+    round_index bigint NOT NULL,
+    agent_id uuid NOT NULL,
+    validator_hotkey text NOT NULL,
+    ticket_deadline timestamp with time zone NOT NULL,
+    run_id text NOT NULL,
+    results jsonb NOT NULL,
+    answered integer NOT NULL,
+    faulted integer NOT NULL,
+    signature text NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: generator_rounds; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_rounds (
+    round_index bigint NOT NULL,
+    status text NOT NULL,
+    epochs_per_round integer NOT NULL,
+    secret bytea NOT NULL,
+    commitment text NOT NULL,
+    committed_at timestamp with time zone NOT NULL,
+    committed_epoch_index bigint NOT NULL,
+    commitment_publication text NOT NULL,
+    commitment_published_at timestamp with time zone,
+    commitment_error text,
+    open_epoch_index bigint,
+    open_block bigint,
+    open_block_hash text,
+    opened_at timestamp with time zone,
+    seed text,
+    settings_revision integer,
+    cases_per_column integer,
+    columns jsonb,
+    panel jsonb,
+    lease_id uuid,
+    lease_expires_at timestamp with time zone,
+    lease_attempts integer DEFAULT 0 NOT NULL,
+    generation jsonb,
+    dataset_sha256 text,
+    dataset_bytes bytea,
+    column_cases jsonb,
+    closed_at timestamp with time zone,
+    score jsonb,
+    scorer_version text,
+    scored_at timestamp with time zone,
+    void_reason text,
+    revealed_at timestamp with time zone,
+    bench_version integer,
+    first_epoch_index bigint NOT NULL,
+    frontier jsonb,
+    CONSTRAINT ck_generator_rounds_generator_rounds_bench_version_check CHECK (((bench_version IS NULL) OR (bench_version >= 13))),
+    CONSTRAINT ck_generator_rounds_generator_rounds_commitment_check CHECK (((commitment ~ '^[0-9a-f]{64}$'::text) AND (octet_length(secret) = 32))),
+    CONSTRAINT ck_generator_rounds_generator_rounds_dataset_check CHECK ((((dataset_sha256 IS NULL) = (dataset_bytes IS NULL)) AND ((dataset_sha256 IS NULL) OR (dataset_sha256 = encode(sha256(dataset_bytes), 'hex'::text))))),
+    CONSTRAINT ck_generator_rounds_generator_rounds_lease_check CHECK (((lease_id IS NULL) = (lease_expires_at IS NULL))),
+    CONSTRAINT ck_generator_rounds_generator_rounds_publication_check CHECK ((commitment_publication = ANY (ARRAY['pending'::text, 'published'::text, 'failed'::text, 'disabled'::text]))),
+    CONSTRAINT ck_generator_rounds_generator_rounds_seed_check CHECK ((((status <> 'committed'::text) OR (seed IS NULL)) AND ((seed IS NOT NULL) OR (status = ANY (ARRAY['committed'::text, 'void'::text]))))),
+    CONSTRAINT ck_generator_rounds_generator_rounds_status_check CHECK ((status = ANY (ARRAY['committed'::text, 'generating'::text, 'running'::text, 'scoring'::text, 'scored'::text, 'skipped'::text, 'void'::text]))),
+    CONSTRAINT ck_generator_rounds_generator_rounds_void_check CHECK (((status = 'void'::text) = (void_reason IS NOT NULL)))
+);
+
+
+--
+-- Name: generator_rounds_round_index_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.generator_rounds_round_index_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: generator_rounds_round_index_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.generator_rounds_round_index_seq OWNED BY public.generator_rounds.round_index;
+
+
+--
+-- Name: generator_runs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_runs (
+    run_id uuid NOT NULL,
+    submission_id uuid NOT NULL,
+    attempt integer NOT NULL,
+    seeds jsonb NOT NULL,
+    probe_epoch integer NOT NULL,
+    cases_per_seed integer NOT NULL,
+    panel jsonb NOT NULL,
+    settings_revision integer NOT NULL,
+    status text NOT NULL,
+    outcome text,
+    score double precision,
+    score_summary jsonb,
+    evaluation jsonb,
+    panel_results jsonb,
+    scorer_version text,
+    leased_at timestamp with time zone DEFAULT now() NOT NULL,
+    finished_at timestamp with time zone,
+    CONSTRAINT ck_generator_runs_generator_runs_cases_check CHECK (((cases_per_seed >= 8) AND (cases_per_seed <= 80))),
+    CONSTRAINT ck_generator_runs_generator_runs_finished_check CHECK (((status = 'leased'::text) = (finished_at IS NULL))),
+    CONSTRAINT ck_generator_runs_generator_runs_score_check CHECK (((status = 'scored'::text) = (score IS NOT NULL))),
+    CONSTRAINT ck_generator_runs_generator_runs_status_check CHECK ((status = ANY (ARRAY['leased'::text, 'scored'::text, 'qualified'::text, 'invalid'::text, 'insufficient_panel'::text, 'copy'::text, 'abandoned'::text])))
+);
+
+
+--
+-- Name: generator_scorer_heartbeats; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_scorer_heartbeats (
+    scorer_id text NOT NULL,
+    scorer_version text NOT NULL,
+    min_cases integer,
+    max_cases integer,
+    sandbox text,
+    build_revision text,
+    last_poll text NOT NULL,
+    first_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    grading_bench_versions jsonb,
+    dueling_work_kinds jsonb,
+    CONSTRAINT ck_generator_scorer_heartbeats_generator_scorer_heartbe_4487 CHECK (((grading_bench_versions IS NULL) OR ((jsonb_typeof(grading_bench_versions) = 'array'::text) AND ((jsonb_array_length(grading_bench_versions) >= 1) AND (jsonb_array_length(grading_bench_versions) <= 16))))),
+    CONSTRAINT ck_generator_scorer_heartbeats_generator_scorer_heartbe_46e0 CHECK (((dueling_work_kinds IS NULL) OR ((jsonb_typeof(dueling_work_kinds) = 'array'::text) AND ((jsonb_array_length(dueling_work_kinds) >= 1) AND (jsonb_array_length(dueling_work_kinds) <= 8))))),
+    CONSTRAINT ck_generator_scorer_heartbeats_generator_scorer_heartbe_8669 CHECK ((last_poll = ANY (ARRAY['qualification'::text, 'round'::text, 'dueling'::text]))),
+    CONSTRAINT ck_generator_scorer_heartbeats_generator_scorer_heartbe_c3f0 CHECK ((((min_cases IS NULL) = (max_cases IS NULL)) AND ((min_cases IS NULL) OR ((min_cases >= 1) AND (max_cases >= min_cases)))))
+);
+
+
+--
+-- Name: generator_source_releases; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_source_releases (
+    submission_id uuid NOT NULL,
+    miner_hotkey text NOT NULL,
+    owner_key text NOT NULL,
+    tree_sha256 text NOT NULL,
+    source_sha256 text NOT NULL,
+    bench_version integer NOT NULL,
+    first_season_id uuid NOT NULL,
+    last_season_id uuid NOT NULL,
+    seasons integer NOT NULL,
+    first_closed_at timestamp with time zone,
+    last_revealed_at timestamp with time zone,
+    embargo_hours integer NOT NULL,
+    disclosure text NOT NULL,
+    release_at timestamp with time zone,
+    released_at timestamp with time zone,
+    scorer_version text,
+    updated_at timestamp with time zone NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_generator_source_releases_generator_source_releases__2ae6 CHECK ((bench_version >= 16)),
+    CONSTRAINT ck_generator_source_releases_generator_source_releases__507b CHECK (((seasons >= 1) AND (embargo_hours >= 0))),
+    CONSTRAINT ck_generator_source_releases_generator_source_releases__5544 CHECK (((released_at IS NULL) OR (release_at IS NOT NULL)))
+);
+
+
+--
+-- Name: generator_submission_payments; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_submission_payments (
+    block_hash text NOT NULL,
+    extrinsic_index integer NOT NULL,
+    submission_id uuid NOT NULL,
+    miner_hotkey text NOT NULL,
+    miner_coldkey text NOT NULL,
+    amount_rao bigint NOT NULL,
+    tao_usd_rate numeric(20,8),
+    dest_address text NOT NULL,
+    "timestamp" timestamp with time zone NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_generator_submission_payments_generator_submission_p_548c CHECK ((amount_rao > 0)),
+    CONSTRAINT ck_generator_submission_payments_generator_submission_p_8849 CHECK ((extrinsic_index >= 0)),
+    CONSTRAINT ck_generator_submission_payments_generator_submission_p_e702 CHECK ((block_hash = lower(block_hash))),
+    CONSTRAINT ck_generator_submission_payments_generator_submission_p_fea8 CHECK (((tao_usd_rate IS NULL) OR (tao_usd_rate > (0)::numeric)))
+);
+
+
+--
+-- Name: generator_submissions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_submissions (
+    submission_id uuid NOT NULL,
+    miner_hotkey text NOT NULL,
+    owner_key text NOT NULL,
+    source_sha256 text NOT NULL,
+    tree_sha256 text NOT NULL,
+    source_bytes bytea NOT NULL,
+    size_bytes integer NOT NULL,
+    module text NOT NULL,
+    go_version text NOT NULL,
+    file_count integer NOT NULL,
+    status text NOT NULL,
+    status_reason text,
+    next_run_at timestamp with time zone NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    lease_id uuid,
+    lease_run_id uuid,
+    lease_expires_at timestamp with time zone,
+    submitted_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    qualified_at timestamp with time zone,
+    public_default boolean DEFAULT false NOT NULL,
+    round_score double precision,
+    round_scored_index bigint,
+    name text,
+    prescreen_score double precision,
+    prescreen_index bigint,
+    copy_held_at timestamp with time zone,
+    copy_hold_reason text,
+    copy_hold_matched_submission_id uuid,
+    copy_hold_cleared_at timestamp with time zone,
+    copy_hold_cleared_by text,
+    CONSTRAINT ck_generator_submissions_generator_submissions_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT ck_generator_submissions_generator_submissions_digest_check CHECK (((source_sha256 ~ '^[0-9a-f]{64}$'::text) AND (tree_sha256 ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT ck_generator_submissions_generator_submissions_lease_check CHECK ((((lease_id IS NULL) = (lease_expires_at IS NULL)) AND ((lease_id IS NULL) = (lease_run_id IS NULL)))),
+    CONSTRAINT ck_generator_submissions_generator_submissions_name_check CHECK (((name IS NULL) OR ((char_length(name) >= 1) AND (char_length(name) <= 64)))),
+    CONSTRAINT ck_generator_submissions_generator_submissions_size_check CHECK (((size_bytes > 0) AND (size_bytes = octet_length(source_bytes)) AND (size_bytes <= 4194304))),
+    CONSTRAINT ck_generator_submissions_generator_submissions_status_check CHECK ((status = ANY (ARRAY['active'::text, 'superseded'::text, 'rejected'::text])))
+);
+
+
+--
+-- Name: generator_unreleased_copy_signals; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_unreleased_copy_signals (
+    submission_id uuid NOT NULL,
+    signal_version text NOT NULL,
+    mode text NOT NULL,
+    threshold double precision NOT NULL,
+    flagged boolean NOT NULL,
+    top_score double precision NOT NULL,
+    top_matched_submission_id uuid,
+    compared_submission_count integer NOT NULL,
+    candidate_item_count integer NOT NULL,
+    evidence jsonb NOT NULL,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT generator_unreleased_copy_signals_mode_check CHECK ((mode = ANY (ARRAY['shadow'::text, 'enforce'::text])))
+);
+
+
+--
+-- Name: harness_memory_observations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.harness_memory_observations (
+    id bigint NOT NULL,
+    agent_id uuid NOT NULL,
+    bench_version integer NOT NULL,
+    validator_hotkey text NOT NULL,
+    lease_issued_at timestamp with time zone NOT NULL,
+    outcome text NOT NULL,
+    failure_reason text,
+    failure_detail text,
+    peak_bytes bigint NOT NULL,
+    p50_bytes bigint NOT NULL,
+    p95_bytes bigint NOT NULL,
+    samples integer NOT NULL,
+    sampled_seconds double precision NOT NULL,
+    limit_bytes bigint,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_harness_memory_observations_nonnegative CHECK (((peak_bytes >= 0) AND (p50_bytes >= 0) AND (p95_bytes >= 0) AND (samples >= 0) AND (sampled_seconds >= (0)::double precision))),
+    CONSTRAINT ck_harness_memory_observations_outcome CHECK ((outcome = ANY (ARRAY['scored'::text, 'failed'::text])))
+);
+
+
+--
+-- Name: harness_memory_observations_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.harness_memory_observations_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: harness_memory_observations_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.harness_memory_observations_id_seq OWNED BY public.harness_memory_observations.id;
 
 
 --
@@ -3312,12 +5682,46 @@ CREATE TABLE public.inference_grants (
     embedding_cost_microusd bigint DEFAULT '0'::bigint NOT NULL,
     embedding_active_requests integer DEFAULT 0 NOT NULL,
     usage_accounting_version integer DEFAULT 1 NOT NULL,
+    decision_model text,
+    decision_input_microusd_per_mtok bigint DEFAULT 0 NOT NULL,
+    decision_request_budget integer DEFAULT 0 NOT NULL,
+    decision_token_budget bigint DEFAULT 0 NOT NULL,
+    decision_request_count integer DEFAULT 0 NOT NULL,
+    decision_tokens bigint DEFAULT 0 NOT NULL,
+    decision_cost_microusd bigint DEFAULT 0 NOT NULL,
+    decision_active_requests integer DEFAULT 0 NOT NULL,
+    inference_mode text DEFAULT 'chat'::text NOT NULL,
+    ledger_cost_microusd bigint DEFAULT 0 NOT NULL,
+    cost_ceiling_microusd bigint,
+    cost_ceiling_mode text DEFAULT 'off'::text NOT NULL,
+    cost_ceiling_would_decline bigint DEFAULT 0 NOT NULL,
+    ledger_prompt_price_per_token double precision,
+    ledger_completion_price_per_token double precision,
+    embedding_price_microusd_per_token double precision DEFAULT 0.004 NOT NULL,
+    seed_model text,
+    seed_prompt_microusd_per_mtok bigint DEFAULT 0 NOT NULL,
+    seed_completion_microusd_per_mtok bigint DEFAULT 0 NOT NULL,
+    seed_cost_ceiling_microusd bigint DEFAULT 0 NOT NULL,
+    seed_request_budget integer DEFAULT 0 NOT NULL,
+    seed_token_budget bigint DEFAULT 0 NOT NULL,
+    seed_request_count integer DEFAULT 0 NOT NULL,
+    seed_prompt_tokens bigint DEFAULT 0 NOT NULL,
+    seed_completion_tokens bigint DEFAULT 0 NOT NULL,
+    seed_cost_microusd bigint DEFAULT 0 NOT NULL,
+    seed_active_requests integer DEFAULT 0 NOT NULL,
     CONSTRAINT ck_inference_grants_inference_grants_active_requests CHECK ((active_requests >= 0)),
+    CONSTRAINT ck_inference_grants_inference_grants_cost_ceiling_microusd CHECK (((cost_ceiling_microusd IS NULL) OR (cost_ceiling_microusd > 0))),
+    CONSTRAINT ck_inference_grants_inference_grants_cost_ceiling_mode CHECK ((cost_ceiling_mode = ANY (ARRAY['off'::text, 'shadow'::text, 'enforce'::text]))),
+    CONSTRAINT ck_inference_grants_inference_grants_decision_accounting CHECK (((decision_input_microusd_per_mtok >= 0) AND (decision_request_budget >= 0) AND (decision_token_budget >= 0) AND (decision_request_count >= 0) AND (decision_tokens >= 0) AND (decision_cost_microusd >= 0) AND (decision_active_requests >= 0) AND ((decision_model IS NULL) OR ((decision_request_budget > 0) AND (decision_token_budget > 0))))),
     CONSTRAINT ck_inference_grants_inference_grants_embedding_active_requests CHECK ((embedding_active_requests >= 0)),
     CONSTRAINT ck_inference_grants_inference_grants_embedding_dimensions CHECK ((embedding_dimensions = 768)),
+    CONSTRAINT ck_inference_grants_inference_grants_embedding_price CHECK ((embedding_price_microusd_per_token >= (0)::double precision)),
     CONSTRAINT ck_inference_grants_inference_grants_embedding_request_budget CHECK ((embedding_request_budget > 0)),
     CONSTRAINT ck_inference_grants_inference_grants_embedding_token_budget CHECK ((embedding_token_budget > 0)),
+    CONSTRAINT ck_inference_grants_inference_grants_inference_mode CHECK (((inference_mode = ANY (ARRAY['chat'::text, 'no_chat'::text])) AND ((inference_mode = 'chat'::text) OR (decision_model IS NOT NULL)))),
+    CONSTRAINT ck_inference_grants_inference_grants_ledger_cost_microusd CHECK ((ledger_cost_microusd >= 0)),
     CONSTRAINT ck_inference_grants_inference_grants_request_budget CHECK ((request_budget > 0)),
+    CONSTRAINT ck_inference_grants_inference_grants_seed_accounting CHECK (((seed_prompt_microusd_per_mtok >= 0) AND (seed_completion_microusd_per_mtok >= 0) AND (seed_cost_ceiling_microusd >= 0) AND (seed_request_budget >= 0) AND (seed_token_budget >= 0) AND (seed_request_count >= 0) AND (seed_prompt_tokens >= 0) AND (seed_completion_tokens >= 0) AND (seed_cost_microusd >= 0) AND (seed_active_requests >= 0) AND ((seed_model IS NULL) OR ((seed_cost_ceiling_microusd > 0) AND (seed_request_budget > 0) AND (seed_token_budget > 0))))),
     CONSTRAINT ck_inference_grants_inference_grants_status CHECK ((status = ANY (ARRAY['pending'::text, 'active'::text, 'revoked'::text, 'exhausted'::text]))),
     CONSTRAINT ck_inference_grants_inference_grants_token_budget CHECK ((token_budget > 0))
 );
@@ -3391,9 +5795,11 @@ CREATE TABLE public.inference_requests (
     openrouter_attempts integer DEFAULT 0 NOT NULL,
     fallback_phase integer DEFAULT 0 NOT NULL,
     terminal_error_code text,
+    ledger_cost_microusd bigint DEFAULT 0 NOT NULL,
     CONSTRAINT ck_inference_requests_inference_requests_fallback_phase CHECK (((fallback_phase >= 0) AND (fallback_phase <= 1))),
     CONSTRAINT ck_inference_requests_inference_requests_generation CHECK ((generation > 0)),
-    CONSTRAINT ck_inference_requests_inference_requests_kind CHECK ((request_kind = ANY (ARRAY['chat'::text, 'embedding'::text]))),
+    CONSTRAINT ck_inference_requests_inference_requests_kind CHECK ((request_kind = ANY (ARRAY['chat'::text, 'embedding'::text, 'decision'::text, 'seed_chat'::text]))),
+    CONSTRAINT ck_inference_requests_inference_requests_ledger_cost_microusd CHECK ((ledger_cost_microusd >= 0)),
     CONSTRAINT ck_inference_requests_inference_requests_openrouter_attempts CHECK ((openrouter_attempts >= 0)),
     CONSTRAINT ck_inference_requests_inference_requests_reserved_tokens CHECK ((reserved_tokens > 0)),
     CONSTRAINT ck_inference_requests_inference_requests_status CHECK ((status = ANY (ARRAY['started'::text, 'completed'::text, 'failed'::text, 'canceled'::text]))),
@@ -3531,8 +5937,8 @@ CREATE TABLE public.miner_device_grants (
 
 CREATE TABLE public.miner_ditto_link_attempts (
     attempt_id uuid NOT NULL,
-    miner_hotkey text NOT NULL,
-    session_id uuid NOT NULL,
+    miner_hotkey text,
+    session_id uuid,
     state_hash text NOT NULL,
     nonce text NOT NULL,
     code_verifier text NOT NULL,
@@ -3549,8 +5955,16 @@ CREATE TABLE public.miner_ditto_link_attempts (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     expires_at timestamp with time zone NOT NULL,
     completed_at timestamp with time zone,
+    subject_kind text DEFAULT 'hotkey'::text NOT NULL,
+    miner_coldkey text,
+    requested_scopes text DEFAULT 'openid email'::text NOT NULL,
+    granted_scopes text,
+    credits_spend_enabled boolean DEFAULT false NOT NULL,
+    confirm_token_hash text,
+    CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__1764 CHECK ((((subject_kind = 'hotkey'::text) AND (miner_hotkey IS NOT NULL) AND (session_id IS NOT NULL)) OR ((subject_kind = 'coldkey'::text) AND (miner_coldkey IS NOT NULL)))),
     CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__a335 CHECK ((length(state_hash) = 64)),
     CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__dbac CHECK ((status = ANY (ARRAY['pending'::text, 'identity_verified'::text, 'authenticated'::text, 'linked'::text, 'failed'::text, 'expired'::text]))),
+    CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__e8e6 CHECK ((subject_kind = ANY (ARRAY['hotkey'::text, 'coldkey'::text]))),
     CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__f3b8 CHECK ((client = ANY (ARRAY['dashboard'::text, 'cli'::text])))
 );
 
@@ -3569,8 +5983,90 @@ CREATE TABLE public.miner_ditto_links (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     revoked_at timestamp with time zone,
+    granted_scopes text DEFAULT 'openid email'::text NOT NULL,
+    credits_spend_enabled boolean DEFAULT false NOT NULL,
     CONSTRAINT ck_miner_ditto_links_miner_ditto_links_linked_via_check CHECK ((linked_via = ANY (ARRAY['dashboard'::text, 'cli'::text]))),
     CONSTRAINT ck_miner_ditto_links_miner_ditto_links_user_id_len CHECK (((length(ditto_user_id) >= 1) AND (length(ditto_user_id) <= 128)))
+);
+
+
+--
+-- Name: miner_github_action_nonces; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.miner_github_action_nonces (
+    nonce uuid NOT NULL,
+    netuid integer NOT NULL,
+    hotkey text NOT NULL,
+    action text NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    signature text NOT NULL,
+    signer text NOT NULL,
+    key_kind text NOT NULL,
+    link_id uuid NOT NULL,
+    created_at timestamp with time zone NOT NULL
+);
+
+
+--
+-- Name: miner_github_link_attempts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.miner_github_link_attempts (
+    attempt_id uuid NOT NULL,
+    netuid integer NOT NULL,
+    hotkey text NOT NULL,
+    session_id uuid,
+    launch_hash text NOT NULL,
+    state_hash text,
+    code_verifier text,
+    browser_binding_hash text,
+    accept_token_hash text,
+    status text NOT NULL,
+    github_user_id bigint,
+    github_login text,
+    error text,
+    created_at timestamp with time zone NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_miner_github_link_attempts_status CHECK ((status = ANY (ARRAY['pending'::text, 'identity_verified'::text, 'accepted'::text, 'linked'::text, 'failed'::text, 'expired'::text])))
+);
+
+
+--
+-- Name: miner_github_links; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.miner_github_links (
+    link_id uuid NOT NULL,
+    netuid integer NOT NULL,
+    hotkey text NOT NULL,
+    coldkey text NOT NULL,
+    github_user_id bigint NOT NULL,
+    github_login text NOT NULL,
+    link_attempt_id uuid NOT NULL,
+    nonce uuid NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    key_kind text NOT NULL,
+    signer text NOT NULL,
+    signature text NOT NULL,
+    linked_at timestamp with time zone NOT NULL,
+    revoked_at timestamp with time zone,
+    owner_block bigint NOT NULL,
+    owner_block_hash text NOT NULL,
+    CONSTRAINT ck_miner_github_links_github_id CHECK ((github_user_id > 0)),
+    CONSTRAINT ck_miner_github_links_key_kind CHECK ((key_kind = ANY (ARRAY['hotkey'::text, 'coldkey'::text])))
+);
+
+
+--
+-- Name: miner_github_operator_revocations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.miner_github_operator_revocations (
+    link_id uuid NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    revoked_at timestamp with time zone NOT NULL
 );
 
 
@@ -3664,6 +6160,202 @@ CREATE TABLE public.miner_sessions (
 
 
 --
+-- Name: model_context_operator_actions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_context_operator_actions (
+    id bigint NOT NULL,
+    action text NOT NULL,
+    subject text NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    detail jsonb,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_model_context_operator_actions_model_context_operato_0154 CHECK (((length(subject) >= 1) AND (length(subject) <= 120))),
+    CONSTRAINT ck_model_context_operator_actions_model_context_operato_1df4 CHECK ((action = ANY (ARRAY['rotate_season'::text, 'rescore'::text, 'reject'::text]))),
+    CONSTRAINT ck_model_context_operator_actions_model_context_operato_1df9 CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_model_context_operator_actions_model_context_operato_adde CHECK ((length(TRIM(BOTH FROM reason)) >= 8))
+);
+
+
+--
+-- Name: model_context_operator_actions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.model_context_operator_actions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: model_context_operator_actions_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.model_context_operator_actions_id_seq OWNED BY public.model_context_operator_actions.id;
+
+
+--
+-- Name: model_context_runs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_context_runs (
+    run_id uuid NOT NULL,
+    kind text NOT NULL,
+    submission_id uuid,
+    base_id text NOT NULL,
+    season integer NOT NULL,
+    cpm_score_version integer NOT NULL,
+    status text NOT NULL,
+    score double precision,
+    components jsonb,
+    per_seed jsonb,
+    scorer_id text,
+    scorer_version text,
+    gpu_sku text,
+    attempts integer DEFAULT 0 NOT NULL,
+    lease_id uuid,
+    lease_expires_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    fault text,
+    CONSTRAINT ck_model_context_runs_model_context_runs_counts CHECK (((attempts >= 0) AND (cpm_score_version >= 1))),
+    CONSTRAINT ck_model_context_runs_model_context_runs_finished CHECK (((status = ANY (ARRAY['scored'::text, 'failed'::text, 'abandoned'::text])) = (finished_at IS NOT NULL))),
+    CONSTRAINT ck_model_context_runs_model_context_runs_kind CHECK ((kind = ANY (ARRAY['submission'::text, 'reference'::text]))),
+    CONSTRAINT ck_model_context_runs_model_context_runs_lease CHECK ((((status = 'leased'::text) = (lease_id IS NOT NULL)) AND ((lease_id IS NULL) = (lease_expires_at IS NULL)))),
+    CONSTRAINT ck_model_context_runs_model_context_runs_score CHECK ((((status = 'scored'::text) = (score IS NOT NULL)) AND ((score IS NULL) OR ((score >= (0)::double precision) AND (score <= (1)::double precision))))),
+    CONSTRAINT ck_model_context_runs_model_context_runs_status CHECK ((status = ANY (ARRAY['queued'::text, 'leased'::text, 'scored'::text, 'failed'::text, 'abandoned'::text]))),
+    CONSTRAINT ck_model_context_runs_model_context_runs_subject CHECK (((kind = 'submission'::text) = (submission_id IS NOT NULL))),
+    CONSTRAINT ck_model_context_runs_model_context_runs_text_bounds CHECK ((((fault IS NULL) OR (length(fault) <= 2000)) AND ((scorer_id IS NULL) OR (length(scorer_id) <= 120)) AND ((scorer_version IS NULL) OR (length(scorer_version) <= 64)) AND ((gpu_sku IS NULL) OR (length(gpu_sku) <= 64)) AND ((length(base_id) >= 1) AND (length(base_id) <= 64))))
+);
+
+
+--
+-- Name: model_context_scorer_heartbeats; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_context_scorer_heartbeats (
+    scorer_id text NOT NULL,
+    scorer_version text,
+    gpu_sku text,
+    last_poll text NOT NULL,
+    first_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_model_context_scorer_heartbeats_model_context_scorer_1c79 CHECK ((((length(scorer_id) >= 1) AND (length(scorer_id) <= 120)) AND ((scorer_version IS NULL) OR (length(scorer_version) <= 64)) AND ((gpu_sku IS NULL) OR (length(gpu_sku) <= 64)) AND (length(last_poll) <= 32)))
+);
+
+
+--
+-- Name: model_context_seasons; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_context_seasons (
+    season integer NOT NULL,
+    open_block bigint NOT NULL,
+    open_block_hash text NOT NULL,
+    seeds jsonb NOT NULL,
+    bench_version integer NOT NULL,
+    cpm_score_version integer NOT NULL,
+    base_floors jsonb DEFAULT '{}'::jsonb NOT NULL,
+    gpu_sku text,
+    settings_revision integer NOT NULL,
+    opened_at timestamp with time zone DEFAULT now() NOT NULL,
+    closes_at timestamp with time zone NOT NULL,
+    closed_at timestamp with time zone,
+    CONSTRAINT ck_model_context_seasons_model_context_seasons_base_floors CHECK ((jsonb_typeof(base_floors) = 'object'::text)),
+    CONSTRAINT ck_model_context_seasons_model_context_seasons_block_hash CHECK ((open_block_hash ~ '^0x[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_model_context_seasons_model_context_seasons_gpu_sku CHECK (((gpu_sku IS NULL) OR (length(gpu_sku) <= 64))),
+    CONSTRAINT ck_model_context_seasons_model_context_seasons_season CHECK ((season >= 1)),
+    CONSTRAINT ck_model_context_seasons_model_context_seasons_seeds CHECK (((jsonb_typeof(seeds) = 'array'::text) AND (jsonb_array_length(seeds) = 3))),
+    CONSTRAINT ck_model_context_seasons_model_context_seasons_versions CHECK (((open_block >= 0) AND (bench_version >= 1) AND (cpm_score_version >= 1))),
+    CONSTRAINT ck_model_context_seasons_model_context_seasons_window CHECK ((closes_at > opened_at))
+);
+
+
+--
+-- Name: model_context_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_context_settings_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    scope text NOT NULL,
+    settings jsonb NOT NULL,
+    checksum text NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_model_context_settings_revisions_model_context_setti_0a37 CHECK ((scope = '*'::text)),
+    CONSTRAINT ck_model_context_settings_revisions_model_context_setti_8adb CHECK ((length(checksum) = 64)),
+    CONSTRAINT ck_model_context_settings_revisions_model_context_setti_bd30 CHECK ((parent_revision >= 0)),
+    CONSTRAINT ck_model_context_settings_revisions_model_context_setti_c218 CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_model_context_settings_revisions_model_context_setti_e195 CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120)))
+);
+
+
+--
+-- Name: model_context_settings_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.model_context_settings_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: model_context_settings_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.model_context_settings_revisions_revision_seq OWNED BY public.model_context_settings_revisions.revision;
+
+
+--
+-- Name: model_context_submissions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_context_submissions (
+    submission_id uuid NOT NULL,
+    hotkey text NOT NULL,
+    hf_repo text NOT NULL,
+    revision text NOT NULL,
+    manifest jsonb NOT NULL,
+    manifest_sha256 text NOT NULL,
+    weights_sha256 text,
+    base_id text NOT NULL,
+    kind text NOT NULL,
+    commitment_block bigint NOT NULL,
+    total_bytes bigint NOT NULL,
+    status text NOT NULL,
+    reject_reason text,
+    mirror_repo text,
+    screening_detail jsonb,
+    screening_attempts integer DEFAULT 0 NOT NULL,
+    screening_lease_until timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_model_context_submissions_model_context_submissions__00b4 CHECK (((reject_reason IS NULL) OR (length(reject_reason) <= 1000))),
+    CONSTRAINT ck_model_context_submissions_model_context_submissions__8c10 CHECK (((mirror_repo IS NULL) OR (length(mirror_repo) <= 200))),
+    CONSTRAINT ck_model_context_submissions_model_context_submissions_base CHECK (((length(base_id) >= 1) AND (length(base_id) <= 64))),
+    CONSTRAINT ck_model_context_submissions_model_context_submissions_counts CHECK (((commitment_block >= 0) AND (total_bytes > 0) AND (screening_attempts >= 0))),
+    CONSTRAINT ck_model_context_submissions_model_context_submissions_digests CHECK (((manifest_sha256 ~ '^[0-9a-f]{64}$'::text) AND ((weights_sha256 IS NULL) OR (weights_sha256 ~ '^[0-9a-f]{64}$'::text)))),
+    CONSTRAINT ck_model_context_submissions_model_context_submissions_hf_repo CHECK (((length(hf_repo) >= 3) AND (length(hf_repo) <= 200))),
+    CONSTRAINT ck_model_context_submissions_model_context_submissions_hotkey CHECK (((length(hotkey) >= 1) AND (length(hotkey) <= 64))),
+    CONSTRAINT ck_model_context_submissions_model_context_submissions_kind CHECK ((kind = ANY (ARRAY['lora'::text, 'full'::text]))),
+    CONSTRAINT ck_model_context_submissions_model_context_submissions_rejected CHECK (((status = 'rejected'::text) = (reject_reason IS NOT NULL))),
+    CONSTRAINT ck_model_context_submissions_model_context_submissions_revision CHECK ((revision ~ '^[0-9a-f]{40}$'::text)),
+    CONSTRAINT ck_model_context_submissions_model_context_submissions_screened CHECK (((status = ANY (ARRAY['screening'::text, 'rejected'::text])) OR (weights_sha256 IS NOT NULL))),
+    CONSTRAINT ck_model_context_submissions_model_context_submissions_status CHECK ((status = ANY (ARRAY['screening'::text, 'queued'::text, 'scored'::text, 'rejected'::text, 'superseded'::text])))
+);
+
+
+--
 -- Name: name_claim_endorsements; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3714,6 +6406,31 @@ CREATE TABLE public.name_claims (
 
 
 --
+-- Name: outage_sweep_runs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.outage_sweep_runs (
+    sweep_id uuid NOT NULL,
+    bench_version integer NOT NULL,
+    started_at timestamp with time zone NOT NULL,
+    finished_at timestamp with time zone NOT NULL,
+    watermark_from timestamp with time zone NOT NULL,
+    watermark_to timestamp with time zone NOT NULL,
+    watermark_to_key jsonb,
+    examined_count integer NOT NULL,
+    voided_count integer NOT NULL,
+    error_count integer NOT NULL,
+    voids jsonb NOT NULL,
+    outage_windows jsonb NOT NULL,
+    canonical_flagged jsonb NOT NULL,
+    errors jsonb NOT NULL,
+    CONSTRAINT ck_outage_sweep_runs_outage_sweep_runs_counts_check CHECK (((examined_count >= 0) AND (voided_count >= 0) AND (error_count >= 0) AND ((voided_count + error_count) <= examined_count))),
+    CONSTRAINT ck_outage_sweep_runs_outage_sweep_runs_finished_check CHECK ((finished_at >= started_at)),
+    CONSTRAINT ck_outage_sweep_runs_outage_sweep_runs_watermark_check CHECK ((watermark_to >= watermark_from))
+);
+
+
+--
 -- Name: owner_attestations; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3740,6 +6457,44 @@ CREATE TABLE public.owner_attestations (
     CONSTRAINT ck_owner_attestations_owner_attestations_lo_key_kind_check CHECK ((lo_key_kind = ANY (ARRAY['hotkey'::text, 'coldkey'::text]))),
     CONSTRAINT ck_owner_attestations_owner_attestations_lo_signature_check CHECK ((length(lo_signature) = 128)),
     CONSTRAINT ck_owner_attestations_owner_attestations_revocation_pair CHECK (((revoked_at IS NULL) = (revoked_by IS NULL)))
+);
+
+
+--
+-- Name: owner_submission_cooldown_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.owner_submission_cooldown_revisions (
+    revision_id bigint NOT NULL,
+    scope text NOT NULL,
+    owner_key text NOT NULL,
+    revision integer NOT NULL,
+    action text NOT NULL,
+    cooldown_seconds integer,
+    expires_at timestamp with time zone,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_owner_submission_cooldown_revisions_owner_submission_9024 CHECK ((((action = 'set'::text) AND ((cooldown_seconds >= 60) AND (cooldown_seconds <= 2592000)) AND (expires_at IS NOT NULL) AND (expires_at > created_at)) OR ((action = 'revoke'::text) AND (cooldown_seconds IS NULL) AND (expires_at IS NULL)))),
+    CONSTRAINT ck_owner_submission_cooldown_revisions_owner_submission_b35a CHECK (((length(owner_key) >= 1) AND (length(owner_key) <= 128))),
+    CONSTRAINT ck_owner_submission_cooldown_revisions_owner_submission_c083 CHECK ((scope = ANY (ARRAY['coldkey'::text, 'hotkey'::text]))),
+    CONSTRAINT ck_owner_submission_cooldown_revisions_owner_submission_c5ce CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_owner_submission_cooldown_revisions_owner_submission_d375 CHECK ((revision >= 1)),
+    CONSTRAINT ck_owner_submission_cooldown_revisions_owner_submission_f6d9 CHECK ((length(TRIM(BOTH FROM reason)) >= 8))
+);
+
+
+--
+-- Name: owner_submission_cooldown_revisions_revision_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.owner_submission_cooldown_revisions ALTER COLUMN revision_id ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.owner_submission_cooldown_revisions_revision_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
 );
 
 
@@ -3869,6 +6624,60 @@ ALTER SEQUENCE public.queue_policy_settings_revisions_revision_seq OWNED BY publ
 
 
 --
+-- Name: readmission_payments; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.readmission_payments (
+    block_hash text NOT NULL,
+    extrinsic_index integer NOT NULL,
+    agent_id uuid NOT NULL,
+    bench_version integer NOT NULL,
+    rollout_id uuid,
+    miner_hotkey text NOT NULL,
+    miner_coldkey text NOT NULL,
+    amount_rao bigint NOT NULL,
+    tao_usd_rate numeric(20,8),
+    dest_address text NOT NULL,
+    "timestamp" timestamp with time zone NOT NULL,
+    funding text NOT NULL,
+    outcome text NOT NULL,
+    refusal_reason text,
+    credit_audit jsonb,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_readmission_payments_readmission_payments_amount_rao_check CHECK ((amount_rao > 0)),
+    CONSTRAINT ck_readmission_payments_readmission_payments_bench_vers_82f9 CHECK ((bench_version >= 1)),
+    CONSTRAINT ck_readmission_payments_readmission_payments_credit_audit_check CHECK (((funding = 'credit'::text) = (credit_audit IS NOT NULL))),
+    CONSTRAINT ck_readmission_payments_readmission_payments_extrinsic__4077 CHECK ((extrinsic_index >= 0)),
+    CONSTRAINT ck_readmission_payments_readmission_payments_funding_check CHECK ((funding = ANY (ARRAY['fresh'::text, 'credit'::text]))),
+    CONSTRAINT ck_readmission_payments_readmission_payments_outcome_check CHECK ((((outcome = 'admitted'::text) AND (refusal_reason IS NULL)) OR ((outcome = 'credited'::text) AND (funding = 'fresh'::text) AND (length(TRIM(BOTH FROM refusal_reason)) > 0)))),
+    CONSTRAINT ck_readmission_payments_readmission_payments_tao_usd_ra_26ea CHECK (((tao_usd_rate IS NULL) OR (tao_usd_rate > (0)::numeric)))
+);
+
+
+--
+-- Name: readmission_reservations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.readmission_reservations (
+    agent_id uuid NOT NULL,
+    bench_version integer NOT NULL,
+    token uuid NOT NULL,
+    rollout_id uuid NOT NULL,
+    miner_hotkey text NOT NULL,
+    miner_coldkey text NOT NULL,
+    settings_revision integer NOT NULL,
+    cooldown_seconds integer NOT NULL,
+    fee_amount_rao bigint NOT NULL,
+    payment_send_address text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_readmission_reservations_readmission_reservations_co_8aaf CHECK (((cooldown_seconds >= 60) AND (cooldown_seconds <= 86400))),
+    CONSTRAINT ck_readmission_reservations_readmission_reservations_fe_04a6 CHECK (((fee_amount_rao >= 1) AND (fee_amount_rao <= '1000000000000'::bigint)))
+);
+
+
+--
 -- Name: score_audit_log; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3983,6 +6792,8 @@ CREATE TABLE public.scores (
     model_completion_tokens bigint,
     gate_evidence jsonb,
     stderr_projection jsonb,
+    dueling_season_id uuid,
+    dueling jsonb,
     CONSTRAINT ck_scores_scores_bench_version_positive CHECK ((bench_version > 0)),
     CONSTRAINT ck_scores_scores_gate_evidence_bench_floor CHECK (((gate_evidence IS NULL) OR (bench_version >= 13))),
     CONSTRAINT scores_composite_check CHECK (((composite >= (0)::double precision) AND (composite <= (1)::double precision))),
@@ -4070,7 +6881,7 @@ CREATE TABLE public.screener_capacity_events (
     detail text NOT NULL,
     controller_epoch text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_screener_capacity_events_screener_capacity_events_pr_1b0c CHECK (((provider IS NULL) OR (provider = ANY (ARRAY['gcp'::text, 'targon'::text, 'hetzner'::text, 'home'::text, 'test'::text]))))
+    CONSTRAINT ck_screener_capacity_events_screener_capacity_events_pr_1b0c CHECK (((provider IS NULL) OR (provider = ANY (ARRAY['gcp'::text, 'targon'::text, 'hetzner'::text, 'aws'::text, 'home'::text, 'test'::text]))))
 );
 
 
@@ -4254,7 +7065,7 @@ CREATE TABLE public.screener_node_bootstrap_grants (
     consumed_at timestamp with time zone,
     registration_id uuid,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_screener_node_bootstrap_grants_screener_node_bootstr_17ce CHECK ((provider = ANY (ARRAY['gcp'::text, 'targon'::text, 'hetzner'::text, 'home'::text, 'test'::text]))),
+    CONSTRAINT ck_screener_node_bootstrap_grants_screener_node_bootstr_17ce CHECK ((provider = ANY (ARRAY['gcp'::text, 'targon'::text, 'hetzner'::text, 'aws'::text, 'home'::text, 'test'::text]))),
     CONSTRAINT ck_screener_node_bootstrap_grants_screener_node_bootstr_1f2d CHECK ((length(token_hash) = 64)),
     CONSTRAINT ck_screener_node_bootstrap_grants_screener_node_bootstr_3f9c CHECK (((length(node_id) >= 1) AND (length(node_id) <= 63))),
     CONSTRAINT ck_screener_node_bootstrap_grants_screener_node_bootstr_e547 CHECK ((environment ~ '^[a-z][a-z0-9-]{0,31}$'::text)),
@@ -4330,7 +7141,7 @@ CREATE TABLE public.screener_nodes (
     CONSTRAINT ck_screener_nodes_screener_nodes_image_reference_check CHECK (((image_reference IS NULL) OR (image_reference ~ '^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_screener_nodes_screener_nodes_node_id_length_check CHECK (((length(node_id) >= 1) AND (length(node_id) <= 63))),
     CONSTRAINT ck_screener_nodes_screener_nodes_previous_token_hash_check CHECK (((previous_token_hash IS NULL) OR (length(previous_token_hash) = 64))),
-    CONSTRAINT ck_screener_nodes_screener_nodes_provider_check CHECK ((provider = ANY (ARRAY['gcp'::text, 'targon'::text, 'hetzner'::text, 'home'::text, 'test'::text]))),
+    CONSTRAINT ck_screener_nodes_screener_nodes_provider_check CHECK ((provider = ANY (ARRAY['gcp'::text, 'targon'::text, 'hetzner'::text, 'aws'::text, 'home'::text, 'test'::text]))),
     CONSTRAINT ck_screener_nodes_screener_nodes_replay_capacity_check CHECK (((verification_replay_capacity >= 0) AND (verification_replay_capacity <= 4))),
     CONSTRAINT ck_screener_nodes_screener_nodes_status_check CHECK ((status = ANY (ARRAY['active'::text, 'draining'::text, 'quarantined'::text, 'revoked'::text]))),
     CONSTRAINT ck_screener_nodes_screener_nodes_token_hash_check CHECK ((length(token_hash) = 64))
@@ -4376,6 +7187,32 @@ CREATE SEQUENCE public.screener_policy_activations_revision_seq
 --
 
 ALTER SEQUENCE public.screener_policy_activations_revision_seq OWNED BY public.screener_policy_activations.revision;
+
+
+--
+-- Name: screener_probe_batteries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.screener_probe_batteries (
+    attempt_id uuid NOT NULL,
+    agent_id uuid NOT NULL,
+    screener_hotkey text NOT NULL,
+    artifact_sha256 text NOT NULL,
+    settings_revision integer NOT NULL,
+    settings_scope text NOT NULL,
+    settings_checksum text NOT NULL,
+    status text NOT NULL,
+    encoding text,
+    seed_first boolean NOT NULL,
+    items_run integer NOT NULL,
+    probe_count integer NOT NULL,
+    leads jsonb NOT NULL,
+    battery_ms integer NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    review jsonb,
+    CONSTRAINT ck_screener_probe_batteries_screener_probe_batteries_ar_68c0 CHECK ((length(artifact_sha256) = 64)),
+    CONSTRAINT ck_screener_probe_batteries_screener_probe_batteries_st_2d72 CHECK ((status = ANY (ARRAY['complete'::text, 'calibration_failed'::text, 'timeout'::text, 'error'::text])))
+);
 
 
 --
@@ -4547,7 +7384,17 @@ CREATE TABLE public.screening_attempts (
     private_failure_log_tail text,
     failure_captured_at timestamp with time zone,
     artifact_sha256 text,
+    lineage_parent_agent_id uuid,
+    lineage_scope text,
+    lineage_packet_sha256 text,
+    lineage_full_review_reasons jsonb,
+    lineage_reference_kind text,
+    lineage_changed_file_count integer,
+    lineage_changed_line_count integer,
     CONSTRAINT ck_screening_attempts_screening_attempts_artifact_sha_check CHECK (((artifact_sha256 IS NULL) OR (length(artifact_sha256) = 64))),
+    CONSTRAINT ck_screening_attempts_screening_attempts_lineage_binding_check CHECK ((((lineage_scope IS NULL) AND (lineage_packet_sha256 IS NULL)) OR ((lineage_parent_agent_id IS NOT NULL) AND (lineage_scope = ANY (ARRAY['diff'::text, 'full'::text])) AND (length(lineage_packet_sha256) = 64)))),
+    CONSTRAINT ck_screening_attempts_screening_attempts_lineage_record_check CHECK (((lineage_scope IS NOT NULL) OR ((lineage_full_review_reasons IS NULL) AND (lineage_reference_kind IS NULL)))),
+    CONSTRAINT ck_screening_attempts_screening_attempts_lineage_refere_feae CHECK (((lineage_reference_kind IS NULL) OR (lineage_reference_kind = ANY (ARRAY['same_owner_version'::text, 'same_owner'::text, 'released_base'::text])))),
     CONSTRAINT ck_screening_attempts_screening_attempts_review_setting_b74a CHECK ((((review_settings_revision IS NULL) AND (review_settings_instance_id IS NULL) AND (review_settings_scope IS NULL) AND (review_settings_checksum IS NULL)) OR ((review_settings_revision > 0) AND (review_settings_instance_id IS NOT NULL) AND (review_settings_scope IS NOT NULL) AND (length(review_settings_checksum) = 64)))),
     CONSTRAINT screening_attempts_deadline_check CHECK ((deadline >= started_at)),
     CONSTRAINT screening_attempts_finished_check CHECK (((finished_at IS NULL) OR (finished_at >= started_at))),
@@ -4770,6 +7617,29 @@ CREATE TABLE public.screening_review_events (
 
 
 --
+-- Name: screening_review_usage; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.screening_review_usage (
+    attempt_id uuid NOT NULL,
+    agent_id uuid NOT NULL,
+    screener_hotkey text NOT NULL,
+    artifact_sha256 text NOT NULL,
+    stages jsonb NOT NULL,
+    total_input_tokens bigint NOT NULL,
+    total_output_tokens bigint NOT NULL,
+    total_cost_usd numeric(14,6) NOT NULL,
+    elapsed_ms bigint,
+    lineage_scope text,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    budget_stop jsonb,
+    CONSTRAINT ck_screening_review_usage_screening_review_usage_artifa_6670 CHECK ((length(artifact_sha256) = 64)),
+    CONSTRAINT ck_screening_review_usage_screening_review_usage_lineag_ac7c CHECK (((lineage_scope IS NULL) OR (lineage_scope = ANY (ARRAY['diff'::text, 'full'::text])))),
+    CONSTRAINT ck_screening_review_usage_screening_review_usage_totals_check CHECK (((total_input_tokens >= 0) AND (total_output_tokens >= 0) AND (total_cost_usd >= (0)::numeric) AND ((elapsed_ms IS NULL) OR (elapsed_ms >= 0))))
+);
+
+
+--
 -- Name: screening_review_windows; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4928,7 +7798,9 @@ CREATE TABLE public.source_emission_collector_cursors (
     block_hash text NOT NULL,
     updated_at timestamp with time zone NOT NULL,
     runtime_code_hash text,
-    last_blocked_reason text
+    last_blocked_reason text,
+    reveal_plan_shadow jsonb,
+    catch_up jsonb
 );
 
 
@@ -5079,7 +7951,7 @@ CREATE TABLE public.submission_image_builds (
     CONSTRAINT ck_submission_image_builds_submission_image_builds_outp_270a CHECK (((output_size_bytes IS NULL) OR ((output_size_bytes >= 1) AND (output_size_bytes <= '4294967296'::bigint)))),
     CONSTRAINT ck_submission_image_builds_submission_image_builds_outp_4205 CHECK (((output_sha256 IS NULL) OR (output_sha256 ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_submission_image_builds_submission_image_builds_outp_64a7 CHECK (((output_image_id IS NULL) OR (output_image_id ~ '^sha256:[0-9a-f]{64}$'::text))),
-    CONSTRAINT ck_submission_image_builds_submission_image_builds_prov_dba8 CHECK (((provider IS NULL) OR (provider = ANY (ARRAY['targon'::text, 'gcp'::text, 'hetzner'::text])))),
+    CONSTRAINT ck_submission_image_builds_submission_image_builds_prov_dba8 CHECK (((provider IS NULL) OR (provider = ANY (ARRAY['targon'::text, 'gcp'::text, 'hetzner'::text, 'aws'::text])))),
     CONSTRAINT ck_submission_image_builds_submission_image_builds_runt_165c CHECK ((runtime_status = ANY (ARRAY['pending'::text, 'running'::text, 'succeeded'::text, 'fallback_required'::text, 'skipped'::text]))),
     CONSTRAINT ck_submission_image_builds_submission_image_builds_runt_7180 CHECK (((runtime_image_reference IS NULL) OR (runtime_image_reference ~ '^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_submission_image_builds_submission_image_builds_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'leased'::text, 'running'::text, 'succeeded'::text, 'fallback_required'::text, 'canceled'::text, 'consumed'::text]))),
@@ -5122,8 +7994,11 @@ CREATE TABLE public.submission_settings_revisions (
     actor text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     fee_amount_rao bigint NOT NULL,
+    competition_fees jsonb DEFAULT '{}'::jsonb NOT NULL,
+    readmission_announced_at timestamp with time zone,
     CONSTRAINT ck_submission_settings_revisions_submission_settings_ac_6db4 CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
     CONSTRAINT ck_submission_settings_revisions_submission_settings_co_109c CHECK (((cooldown_seconds >= 60) AND (cooldown_seconds <= 86400))),
+    CONSTRAINT ck_submission_settings_revisions_submission_settings_co_c3f0 CHECK ((jsonb_typeof(competition_fees) = 'object'::text)),
     CONSTRAINT ck_submission_settings_revisions_submission_settings_fe_4fea CHECK (((fee_amount_rao >= 1) AND (fee_amount_rao <= '1000000000000'::bigint))),
     CONSTRAINT ck_submission_settings_revisions_submission_settings_pa_46f1 CHECK ((parent_revision >= 0)),
     CONSTRAINT ck_submission_settings_revisions_submission_settings_re_fa8a CHECK ((length(TRIM(BOTH FROM reason)) >= 8))
@@ -5182,9 +8057,50 @@ CREATE TABLE public.submission_source_reviews (
     CONSTRAINT ck_submission_source_reviews_submission_source_reviews__43cb CHECK ((status = ANY (ARRAY['queued'::text, 'leased'::text, 'running'::text, 'succeeded'::text, 'fallback_required'::text, 'canceled'::text, 'consumed'::text]))),
     CONSTRAINT ck_submission_source_reviews_submission_source_reviews__4bdc CHECK ((environment ~ '^[a-z][a-z0-9-]{0,31}$'::text)),
     CONSTRAINT ck_submission_source_reviews_submission_source_reviews__8b37 CHECK ((artifact_sha256 ~ '^[0-9a-f]{64}$'::text)),
-    CONSTRAINT ck_submission_source_reviews_submission_source_reviews__f22b CHECK (((provider IS NULL) OR (provider = ANY (ARRAY['targon'::text, 'gcp'::text, 'hetzner'::text])))),
+    CONSTRAINT ck_submission_source_reviews_submission_source_reviews__f22b CHECK (((provider IS NULL) OR (provider = ANY (ARRAY['targon'::text, 'gcp'::text, 'hetzner'::text, 'aws'::text])))),
     CONSTRAINT ck_submission_source_reviews_submission_source_reviews__fa74 CHECK (((attempt_count >= 0) AND (attempt_count <= 3)))
 );
+
+
+--
+-- Name: track_share_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.track_share_settings_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    scope text NOT NULL,
+    settings jsonb NOT NULL,
+    checksum text NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_track_share_settings_revisions_track_share_settings__1ff4 CHECK ((parent_revision >= 0)),
+    CONSTRAINT ck_track_share_settings_revisions_track_share_settings__3a5f CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_track_share_settings_revisions_track_share_settings__a93e CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_track_share_settings_revisions_track_share_settings__b1ff CHECK ((length(checksum) = 64)),
+    CONSTRAINT ck_track_share_settings_revisions_track_share_settings__d7e4 CHECK ((scope = '*'::text))
+);
+
+
+--
+-- Name: track_share_settings_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.track_share_settings_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: track_share_settings_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.track_share_settings_revisions_revision_seq OWNED BY public.track_share_settings_revisions.revision;
 
 
 --
@@ -5222,6 +8138,64 @@ CREATE SEQUENCE public.transcript_mirror_settings_revisions_revision_seq
 --
 
 ALTER SEQUENCE public.transcript_mirror_settings_revisions_revision_seq OWNED BY public.transcript_mirror_settings_revisions.revision;
+
+
+--
+-- Name: treasury_funding_reconciliations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.treasury_funding_reconciliations (
+    purchase_id text NOT NULL,
+    payment_reference text NOT NULL,
+    payload jsonb NOT NULL,
+    digest text NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: treasury_ledger_samples; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.treasury_ledger_samples (
+    id bigint NOT NULL,
+    netuid integer NOT NULL,
+    epoch_index bigint NOT NULL,
+    block_number bigint NOT NULL,
+    block_hash text NOT NULL,
+    block_at timestamp with time zone NOT NULL,
+    sampled_at timestamp with time zone DEFAULT now() NOT NULL,
+    collector_hotkey text NOT NULL,
+    collector_coldkey text NOT NULL,
+    collector_uid integer,
+    collector_incentive double precision,
+    collector_emission_rao bigint,
+    collector_total_rao bigint NOT NULL,
+    collector_locked_rao bigint NOT NULL,
+    collector_available_rao bigint NOT NULL,
+    collector_lock_perpetual boolean,
+    owner_hotkey text,
+    owner_conviction_rao bigint,
+    most_convicted_hotkey text,
+    holdings jsonb DEFAULT '[]'::jsonb NOT NULL,
+    CONSTRAINT ck_treasury_ledger_samples_treasury_ledger_samples_nonnegative CHECK (((collector_total_rao >= 0) AND (collector_locked_rao >= 0) AND (collector_available_rao >= 0)))
+);
+
+
+--
+-- Name: treasury_ledger_samples_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.treasury_ledger_samples ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.treasury_ledger_samples_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
 
 
 --
@@ -5481,9 +8455,68 @@ CREATE TABLE public.trusted_image_builds (
     CONSTRAINT ck_trusted_image_builds_trusted_image_builds_component_check CHECK ((component = 'screener'::text)),
     CONSTRAINT ck_trusted_image_builds_trusted_image_builds_digest_check CHECK (((image_digest IS NULL) OR (image_digest ~ '^sha256:[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_trusted_image_builds_trusted_image_builds_environment_check CHECK ((environment ~ '^[a-z][a-z0-9-]{0,31}$'::text)),
-    CONSTRAINT ck_trusted_image_builds_trusted_image_builds_provider_check CHECK (((provider IS NULL) OR (provider = ANY (ARRAY['targon'::text, 'gcp'::text, 'hetzner'::text])))),
+    CONSTRAINT ck_trusted_image_builds_trusted_image_builds_provider_check CHECK (((provider IS NULL) OR (provider = ANY (ARRAY['targon'::text, 'gcp'::text, 'hetzner'::text, 'aws'::text])))),
     CONSTRAINT ck_trusted_image_builds_trusted_image_builds_source_sha_check CHECK ((source_sha ~ '^[0-9a-f]{40}$'::text)),
     CONSTRAINT ck_trusted_image_builds_trusted_image_builds_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'leased'::text, 'running'::text, 'succeeded'::text, 'failed'::text, 'fallback_required'::text, 'canceled'::text])))
+);
+
+
+--
+-- Name: unreleased_copy_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.unreleased_copy_settings_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    mode text NOT NULL,
+    threshold double precision NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_unreleased_copy_settings_revisions_unreleased_copy_s_78b4 CHECK (((threshold > (0)::double precision) AND (threshold <= (100000)::double precision))),
+    CONSTRAINT ck_unreleased_copy_settings_revisions_unreleased_copy_s_7c07 CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_unreleased_copy_settings_revisions_unreleased_copy_s_b508 CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_unreleased_copy_settings_revisions_unreleased_copy_s_e19e CHECK ((mode = ANY (ARRAY['off'::text, 'shadow'::text, 'enforce'::text])))
+);
+
+
+--
+-- Name: unreleased_copy_settings_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.unreleased_copy_settings_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: unreleased_copy_settings_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.unreleased_copy_settings_revisions_revision_seq OWNED BY public.unreleased_copy_settings_revisions.revision;
+
+
+--
+-- Name: unreleased_copy_signals; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.unreleased_copy_signals (
+    agent_id uuid NOT NULL,
+    signal_version text NOT NULL,
+    mode text NOT NULL,
+    threshold double precision NOT NULL,
+    flagged boolean NOT NULL,
+    top_score double precision NOT NULL,
+    top_matched_agent_id uuid,
+    compared_agent_count integer NOT NULL,
+    candidate_item_count integer NOT NULL,
+    evidence jsonb NOT NULL,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_unreleased_copy_signals_unreleased_copy_signals_mode_check CHECK ((mode = ANY (ARRAY['shadow'::text, 'enforce'::text])))
 );
 
 
@@ -5506,6 +8539,23 @@ CREATE TABLE public.upload_admission_reservations (
     CONSTRAINT ck_upload_admission_reservations_upload_admission_coold_e92e CHECK (((cooldown_seconds >= 60) AND (cooldown_seconds <= 86400))),
     CONSTRAINT ck_upload_admission_reservations_upload_admission_fee_a_adb3 CHECK (((fee_amount_rao >= 1) AND (fee_amount_rao <= '1000000000000'::bigint))),
     CONSTRAINT ck_upload_admission_reservations_upload_admission_sha25_c3a3 CHECK ((length(sha256) = 64))
+);
+
+
+--
+-- Name: upload_readmissions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.upload_readmissions (
+    agent_id uuid NOT NULL,
+    kind text NOT NULL,
+    lineage_agent_id uuid NOT NULL,
+    bench_version integer NOT NULL,
+    miner_coldkey text NOT NULL,
+    lineage_evaluation_completed boolean NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_upload_readmissions_upload_readmissions_kind_check CHECK ((kind = ANY (ARRAY['identical_rescore'::text, 'near_duplicate'::text]))),
+    CONSTRAINT ck_upload_readmissions_upload_readmissions_lineage_check CHECK ((agent_id <> lineage_agent_id))
 );
 
 
@@ -5552,6 +8602,53 @@ CREATE TABLE public.v13_known_benign_control_approvals (
     CONSTRAINT ck_v13_known_benign_control_approvals_v13kb_profile_sha_af5d CHECK ((length(profile_sha256) = 64)),
     CONSTRAINT ck_v13_known_benign_control_approvals_v13kb_reason CHECK ((length(reason) >= 8)),
     CONSTRAINT ck_v13_known_benign_control_approvals_v13kb_review_evid_d26b CHECK ((length(review_evidence_sha256) = 64))
+);
+
+
+--
+-- Name: v13_official_control_approvals; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.v13_official_control_approvals (
+    approval_id uuid NOT NULL,
+    control_id uuid NOT NULL,
+    profile_sha256 text NOT NULL,
+    review_evidence_sha256 text NOT NULL,
+    approval_receipt_sha256 text NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    approved_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_v13_official_control_approvals_v13oca_actor CHECK (((length(actor) >= 1) AND (length(actor) <= 320))),
+    CONSTRAINT ck_v13_official_control_approvals_v13oca_approval_recei_048d CHECK ((approval_receipt_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_v13_official_control_approvals_v13oca_profile_sha256 CHECK ((profile_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_v13_official_control_approvals_v13oca_reason CHECK ((length(reason) >= 8)),
+    CONSTRAINT ck_v13_official_control_approvals_v13oca_review_evidence_sha256 CHECK ((review_evidence_sha256 ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
+-- Name: v13_official_control_images; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.v13_official_control_images (
+    control_id uuid NOT NULL,
+    request_id uuid NOT NULL,
+    fixture_id uuid NOT NULL,
+    artifact_sha256 text NOT NULL,
+    image_sha256 text NOT NULL,
+    image_id text NOT NULL,
+    size_bytes bigint NOT NULL,
+    producer text NOT NULL,
+    staging_id uuid NOT NULL,
+    verified_storage_key text,
+    verified_at timestamp with time zone,
+    created_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_v13_official_control_images_v13oci_artifact CHECK ((artifact_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_v13_official_control_images_v13oci_image CHECK ((image_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_v13_official_control_images_v13oci_image_id CHECK ((image_id ~ '^sha256:[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_v13_official_control_images_v13oci_producer CHECK (((length(producer) >= 1) AND (length(producer) <= 320))),
+    CONSTRAINT ck_v13_official_control_images_v13oci_size CHECK (((size_bytes > 0) AND (size_bytes <= '8589934592'::bigint))),
+    CONSTRAINT ck_v13_official_control_images_v13oci_verified_pair CHECK (((verified_at IS NULL) = (verified_storage_key IS NULL)))
 );
 
 
@@ -5658,7 +8755,7 @@ CREATE TABLE public.v13_scorer_cohort_pins (
     actor text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT ck_v13_scorer_cohort_pins_v13_scorer_pin_settings_check_4272 CHECK ((length(slot_settings_checksum) = 64)),
-    CONSTRAINT ck_v13_scorer_cohort_pins_v13_scorer_pin_three_hotkeys_check CHECK (((jsonb_typeof(hotkeys) = 'array'::text) AND (jsonb_array_length(hotkeys) = 3))),
+    CONSTRAINT ck_v13_scorer_cohort_pins_v13_scorer_pin_three_hotkeys_check CHECK (((jsonb_typeof(hotkeys) = 'array'::text) AND ((jsonb_array_length(hotkeys) >= 3) AND (jsonb_array_length(hotkeys) <= 16)))),
     CONSTRAINT ck_v13_scorer_cohort_pins_v13_scorer_pin_version_check CHECK ((bench_version = 13))
 );
 
@@ -5699,7 +8796,7 @@ CREATE TABLE public.v13_scorer_cohort_rotations (
     actor text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT ck_v13_scorer_cohort_rotations_v13_scorer_rotation_sett_c460 CHECK ((length(slot_settings_checksum) = 64)),
-    CONSTRAINT ck_v13_scorer_cohort_rotations_v13_scorer_rotation_thre_54aa CHECK (((jsonb_typeof(hotkeys) = 'array'::text) AND (jsonb_array_length(hotkeys) = 3))),
+    CONSTRAINT ck_v13_scorer_cohort_rotations_v13_scorer_rotation_thre_54aa CHECK (((jsonb_typeof(hotkeys) = 'array'::text) AND ((jsonb_array_length(hotkeys) >= 3) AND (jsonb_array_length(hotkeys) <= 16)))),
     CONSTRAINT ck_v13_scorer_cohort_rotations_v13_scorer_rotation_vers_0d33 CHECK ((bench_version = 13))
 );
 
@@ -5745,6 +8842,7 @@ CREATE TABLE public.validator_heartbeats (
     confirmation_progress jsonb,
     updater_status jsonb,
     weights_fold jsonb,
+    host_specs jsonb,
     CONSTRAINT validator_heartbeats_code_digest_length_check CHECK ((length(code_digest) = 64)),
     CONSTRAINT validator_heartbeats_protocol_version_check CHECK ((protocol_version > 0)),
     CONSTRAINT validator_heartbeats_signature_length_check CHECK ((length(signature) = 128)),
@@ -5825,9 +8923,11 @@ CREATE TABLE public.validator_queue_withdrawals (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     evicted_validator_hotkeys jsonb,
     reinstated_at timestamp with time zone,
+    terminal_failure_code text,
     CONSTRAINT ck_validator_queue_withdrawals_validator_queue_withdraw_089f CHECK ((score_count >= 0)),
     CONSTRAINT ck_validator_queue_withdrawals_validator_queue_withdraw_6794 CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
     CONSTRAINT ck_validator_queue_withdrawals_validator_queue_withdraw_6f52 CHECK ((bench_version > 0)),
+    CONSTRAINT ck_validator_queue_withdrawals_validator_queue_withdraw_778c CHECK (((terminal_failure_code IS NULL) OR ((length(TRIM(BOTH FROM terminal_failure_code)) >= 1) AND (length(TRIM(BOTH FROM terminal_failure_code)) <= 120)))),
     CONSTRAINT ck_validator_queue_withdrawals_validator_queue_withdraw_f0b4 CHECK ((length(TRIM(BOTH FROM reason)) >= 8))
 );
 
@@ -5872,6 +8972,7 @@ CREATE TABLE public.validator_retry_recoveries (
     ticket_snapshot jsonb NOT NULL,
     granted_validator_hotkeys jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    target_validator_hotkey text,
     CONSTRAINT validator_retry_recoveries_actor_length CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
     CONSTRAINT validator_retry_recoveries_bench_version_positive CHECK ((bench_version > 0)),
     CONSTRAINT validator_retry_recoveries_reason_length CHECK ((length(TRIM(BOTH FROM reason)) >= 3)),
@@ -5953,13 +9054,15 @@ CREATE TABLE public.validator_tickets (
     container_log_tail_attempt integer,
     provider_outage_epoch uuid,
     provider_outage_attempted_epoch uuid,
+    dueling_season_id uuid,
+    slice_sha256 text,
     CONSTRAINT ck_validator_tickets_validator_tickets_failure_reason CHECK (((failure_reason IS NULL) OR (failure_reason = ANY (ARRAY['infrastructure'::text, 'scoring_error'::text, 'sandbox_oom'::text])))),
     CONSTRAINT ck_validator_tickets_validator_tickets_infra_retry_gran_aa85 CHECK ((infra_retry_grants >= 0)),
     CONSTRAINT ck_validator_tickets_validator_tickets_purpose_revision_df08 CHECK ((purpose_revision >= 0)),
-    CONSTRAINT ck_validator_tickets_validator_tickets_purpose_valid CHECK ((purpose = ANY (ARRAY['legacy_unclassified'::text, 'canonical_quorum'::text, 'continual_retest'::text, 'benchmark_canary'::text]))),
+    CONSTRAINT ck_validator_tickets_validator_tickets_purpose_valid CHECK ((purpose = ANY (ARRAY['legacy_unclassified'::text, 'canonical_quorum'::text, 'continual_retest'::text, 'benchmark_canary'::text, 'generator_round'::text]))),
     CONSTRAINT ck_validator_tickets_validator_tickets_seed_nonnegative CHECK (((seed IS NULL) OR (seed >= 0))),
     CONSTRAINT ck_validator_tickets_validator_tickets_slot_id CHECK ((slot_id = ANY (ARRAY['slot-0'::text, 'slot-1'::text, 'slot-2'::text, 'slot-3'::text, 'slot-4'::text, 'slot-5'::text, 'slot-6'::text, 'slot-7'::text]))),
-    CONSTRAINT validator_tickets_attempt_count_positive CHECK ((attempt_count > 0)),
+    CONSTRAINT validator_tickets_attempt_count_nonnegative CHECK ((attempt_count >= 0)),
     CONSTRAINT validator_tickets_bench_version_positive CHECK ((bench_version > 0)),
     CONSTRAINT validator_tickets_manual_retry_grants_nonnegative CHECK ((manual_retry_grants >= 0))
 );
@@ -6045,6 +9148,13 @@ ALTER TABLE ONLY public.burn_settings_revisions ALTER COLUMN revision SET DEFAUL
 
 
 --
+-- Name: clean_board_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.clean_board_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.clean_board_settings_revisions_revision_seq'::regclass);
+
+
+--
 -- Name: confirmation_bundle_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -6080,6 +9190,27 @@ ALTER TABLE ONLY public.core_qualification_policy_revisions ALTER COLUMN revisio
 
 
 --
+-- Name: edge_lane_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_lane_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.edge_lane_settings_revisions_revision_seq'::regclass);
+
+
+--
+-- Name: edge_lane_state id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_lane_state ALTER COLUMN id SET DEFAULT nextval('public.edge_lane_state_id_seq'::regclass);
+
+
+--
+-- Name: edge_window_closures window_index; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_window_closures ALTER COLUMN window_index SET DEFAULT nextval('public.edge_window_closures_window_index_seq'::regclass);
+
+
+--
 -- Name: efficiency_bonus_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -6087,10 +9218,66 @@ ALTER TABLE ONLY public.efficiency_bonus_settings_revisions ALTER COLUMN revisio
 
 
 --
+-- Name: emission_allocation_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.emission_allocation_revisions ALTER COLUMN revision SET DEFAULT nextval('public.emission_allocation_revisions_revision_seq'::regclass);
+
+
+--
 -- Name: emission_eligibility_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.emission_eligibility_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.emission_eligibility_settings_revisions_revision_seq'::regclass);
+
+
+--
+-- Name: gamma_route_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.gamma_route_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.gamma_route_settings_revisions_revision_seq'::regclass);
+
+
+--
+-- Name: generator_competition_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_competition_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.generator_competition_settings_revisions_revision_seq'::regclass);
+
+
+--
+-- Name: generator_operator_actions id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_operator_actions ALTER COLUMN id SET DEFAULT nextval('public.generator_operator_actions_id_seq'::regclass);
+
+
+--
+-- Name: generator_prescreens prescreen_index; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_prescreens ALTER COLUMN prescreen_index SET DEFAULT nextval('public.generator_prescreens_prescreen_index_seq'::regclass);
+
+
+--
+-- Name: generator_probe_epochs epoch; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_probe_epochs ALTER COLUMN epoch SET DEFAULT nextval('public.generator_probe_epochs_epoch_seq'::regclass);
+
+
+--
+-- Name: generator_rounds round_index; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_rounds ALTER COLUMN round_index SET DEFAULT nextval('public.generator_rounds_round_index_seq'::regclass);
+
+
+--
+-- Name: harness_memory_observations id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.harness_memory_observations ALTER COLUMN id SET DEFAULT nextval('public.harness_memory_observations_id_seq'::regclass);
 
 
 --
@@ -6105,6 +9292,20 @@ ALTER TABLE ONLY public.hotkey_ban_audit ALTER COLUMN seq SET DEFAULT nextval('p
 --
 
 ALTER TABLE ONLY public.inference_concurrency_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.inference_concurrency_settings_revisions_revision_seq'::regclass);
+
+
+--
+-- Name: model_context_operator_actions id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_context_operator_actions ALTER COLUMN id SET DEFAULT nextval('public.model_context_operator_actions_id_seq'::regclass);
+
+
+--
+-- Name: model_context_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_context_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.model_context_settings_revisions_revision_seq'::regclass);
 
 
 --
@@ -6185,6 +9386,13 @@ ALTER TABLE ONLY public.submission_settings_revisions ALTER COLUMN revision SET 
 
 
 --
+-- Name: track_share_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.track_share_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.track_share_settings_revisions_revision_seq'::regclass);
+
+
+--
 -- Name: transcript_mirror_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -6210,6 +9418,13 @@ ALTER TABLE ONLY public.treasury_runtime_revisions ALTER COLUMN revision SET DEF
 --
 
 ALTER TABLE ONLY public.treasury_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.treasury_settings_revisions_revision_seq'::regclass);
+
+
+--
+-- Name: unreleased_copy_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.unreleased_copy_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.unreleased_copy_settings_revisions_revision_seq'::regclass);
 
 
 --
@@ -6267,11 +9482,11 @@ ALTER TABLE ONLY public.artifact_release_settings_revisions
 
 
 --
--- Name: ath_copy_court_recommendations ath_copy_court_recommendations_review_revision_key; Type: CONSTRAINT; Schema: public; Owner: -
+-- Name: ath_copy_court_recommendations ath_copy_court_recommendations_review_triage_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.ath_copy_court_recommendations
-    ADD CONSTRAINT ath_copy_court_recommendations_review_revision_key UNIQUE (review_id, settings_revision);
+    ADD CONSTRAINT ath_copy_court_recommendations_review_triage_key UNIQUE (review_id, settings_revision, triage_revision);
 
 
 --
@@ -6336,6 +9551,22 @@ ALTER TABLE public.benchmark_rollouts
 
 ALTER TABLE ONLY public.burn_settings_revisions
     ADD CONSTRAINT burn_settings_scope_parent_key UNIQUE (scope, parent_revision);
+
+
+--
+-- Name: scores ck_scores_scores_dueling_bench_floor; Type: CHECK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE public.scores
+    ADD CONSTRAINT ck_scores_scores_dueling_bench_floor CHECK ((((dueling_season_id IS NULL) AND (dueling IS NULL)) OR (bench_version >= 16))) NOT VALID;
+
+
+--
+-- Name: clean_board_settings_revisions clean_board_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.clean_board_settings_revisions
+    ADD CONSTRAINT clean_board_settings_scope_parent_key UNIQUE (scope, parent_revision);
 
 
 --
@@ -6907,6 +10138,14 @@ ALTER TABLE ONLY public.confirmation_retest_authorizations
 
 
 --
+-- Name: confirmation_score_voids confirmation_score_voids_sample_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.confirmation_score_voids
+    ADD CONSTRAINT confirmation_score_voids_sample_key UNIQUE (agent_id, bench_version, validator_hotkey, seed, void_generation);
+
+
+--
 -- Name: confirmation_scores confirmation_scores_bench_version_floor; Type: CHECK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6919,7 +10158,7 @@ ALTER TABLE public.confirmation_scores
 --
 
 ALTER TABLE ONLY public.confirmation_scores
-    ADD CONSTRAINT confirmation_scores_pkey PRIMARY KEY (agent_id, bench_version, validator_hotkey, seed);
+    ADD CONSTRAINT confirmation_scores_pkey PRIMARY KEY (agent_id, bench_version, validator_hotkey, seed, void_generation);
 
 
 --
@@ -6927,7 +10166,7 @@ ALTER TABLE ONLY public.confirmation_scores
 --
 
 ALTER TABLE ONLY public.confirmation_seed_anchors
-    ADD CONSTRAINT confirmation_seed_anchors_pkey PRIMARY KEY (champion_agent_id, bench_version);
+    ADD CONSTRAINT confirmation_seed_anchors_pkey PRIMARY KEY (champion_agent_id, bench_version, season_key);
 
 
 --
@@ -7019,6 +10258,30 @@ ALTER TABLE ONLY public.core_qualification_policy_revisions
 
 
 --
+-- Name: dueling_seasons dueling_seasons_index_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dueling_seasons
+    ADD CONSTRAINT dueling_seasons_index_key UNIQUE (bench_version, season_index);
+
+
+--
+-- Name: dueling_slice_preparations dueling_slice_preparations_seed_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dueling_slice_preparations
+    ADD CONSTRAINT dueling_slice_preparations_seed_key UNIQUE (season_id, run_seed);
+
+
+--
+-- Name: edge_lane_settings_revisions edge_lane_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_lane_settings_revisions
+    ADD CONSTRAINT edge_lane_settings_scope_parent_key UNIQUE (scope, parent_revision);
+
+
+--
 -- Name: efficiency_bonus_settings_revisions efficiency_bonus_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7048,6 +10311,14 @@ ALTER TABLE ONLY public.efficiency_cohort_snapshots
 
 ALTER TABLE ONLY public.efficiency_cohort_snapshots
     ADD CONSTRAINT efficiency_cohort_snapshots_epoch_key UNIQUE (bench_version, run_size, epoch_index);
+
+
+--
+-- Name: emission_allocation_revisions emission_allocation_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.emission_allocation_revisions
+    ADD CONSTRAINT emission_allocation_parent_key UNIQUE (parent_revision);
 
 
 --
@@ -7088,6 +10359,62 @@ ALTER TABLE ONLY public.evaluation_payments
 
 ALTER TABLE ONLY public.feedback_track_contributions
     ADD CONSTRAINT feedback_track_dedupe_key UNIQUE (source, external_ref, kind);
+
+
+--
+-- Name: generator_distinctive_items generator_distinctive_items_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_distinctive_items
+    ADD CONSTRAINT generator_distinctive_items_pkey PRIMARY KEY (submission_id);
+
+
+--
+-- Name: generator_competition_settings_revisions generator_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_competition_settings_revisions
+    ADD CONSTRAINT generator_settings_scope_parent_key UNIQUE (scope, parent_revision);
+
+
+--
+-- Name: generator_submission_payments generator_submission_payments_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_submission_payments
+    ADD CONSTRAINT generator_submission_payments_pkey PRIMARY KEY (block_hash, extrinsic_index);
+
+
+--
+-- Name: generator_submission_payments generator_submission_payments_submission_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_submission_payments
+    ADD CONSTRAINT generator_submission_payments_submission_key UNIQUE (submission_id);
+
+
+--
+-- Name: generator_submissions generator_submissions_sha256_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_submissions
+    ADD CONSTRAINT generator_submissions_sha256_key UNIQUE (source_sha256);
+
+
+--
+-- Name: generator_unreleased_copy_signals generator_unreleased_copy_signals_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_unreleased_copy_signals
+    ADD CONSTRAINT generator_unreleased_copy_signals_pkey PRIMARY KEY (submission_id, signal_version);
+
+
+--
+-- Name: harness_memory_observations harness_memory_observations_lease_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.harness_memory_observations
+    ADD CONSTRAINT harness_memory_observations_lease_key UNIQUE (agent_id, bench_version, validator_hotkey, lease_issued_at);
 
 
 --
@@ -7235,6 +10562,14 @@ ALTER TABLE ONLY public.miner_sessions
 
 
 --
+-- Name: model_context_settings_revisions model_context_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_context_settings_revisions
+    ADD CONSTRAINT model_context_settings_scope_parent_key UNIQUE (scope, parent_revision);
+
+
+--
 -- Name: name_claim_endorsements name_claim_endorsements_nonce_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7291,6 +10626,14 @@ ALTER TABLE ONLY public.owner_attestations
 
 
 --
+-- Name: owner_submission_cooldown_revisions owner_submission_cooldown_revisions_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.owner_submission_cooldown_revisions
+    ADD CONSTRAINT owner_submission_cooldown_revisions_key UNIQUE (scope, owner_key, revision);
+
+
+--
 -- Name: admin_activity pk_admin_activity; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7307,11 +10650,43 @@ ALTER TABLE ONLY public.admin_activity_outcomes
 
 
 --
+-- Name: agent_cla_bindings pk_agent_cla_bindings; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_cla_bindings
+    ADD CONSTRAINT pk_agent_cla_bindings PRIMARY KEY (agent_id);
+
+
+--
+-- Name: agent_distinctive_items pk_agent_distinctive_items; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_distinctive_items
+    ADD CONSTRAINT pk_agent_distinctive_items PRIMARY KEY (agent_id);
+
+
+--
 -- Name: agent_kingship pk_agent_kingship; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.agent_kingship
     ADD CONSTRAINT pk_agent_kingship PRIMARY KEY (agent_id);
+
+
+--
+-- Name: airdrop_recipients pk_airdrop_recipients; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.airdrop_recipients
+    ADD CONSTRAINT pk_airdrop_recipients PRIMARY KEY (run_id, "position");
+
+
+--
+-- Name: airdrop_runs pk_airdrop_runs; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.airdrop_runs
+    ADD CONSTRAINT pk_airdrop_runs PRIMARY KEY (run_id);
 
 
 --
@@ -7379,11 +10754,243 @@ ALTER TABLE ONLY public.benchmark_rollouts
 
 
 --
+-- Name: bounties pk_bounties; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounties
+    ADD CONSTRAINT pk_bounties PRIMARY KEY (bounty_id);
+
+
+--
+-- Name: bounty_action_nonces pk_bounty_action_nonces; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_action_nonces
+    ADD CONSTRAINT pk_bounty_action_nonces PRIMARY KEY (nonce);
+
+
+--
+-- Name: bounty_appeal_decisions pk_bounty_appeal_decisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_appeal_decisions
+    ADD CONSTRAINT pk_bounty_appeal_decisions PRIMARY KEY (appeal_id);
+
+
+--
+-- Name: bounty_appeals pk_bounty_appeals; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_appeals
+    ADD CONSTRAINT pk_bounty_appeals PRIMARY KEY (appeal_id);
+
+
+--
+-- Name: bounty_claim_controls pk_bounty_claim_controls; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_claim_controls
+    ADD CONSTRAINT pk_bounty_claim_controls PRIMARY KEY (control_id);
+
+
+--
+-- Name: bounty_claims pk_bounty_claims; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_claims
+    ADD CONSTRAINT pk_bounty_claims PRIMARY KEY (claim_id);
+
+
+--
+-- Name: bounty_delivery_facts pk_bounty_delivery_facts; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_delivery_facts
+    ADD CONSTRAINT pk_bounty_delivery_facts PRIMARY KEY (fact_id);
+
+
+--
+-- Name: bounty_evaluation_decisions pk_bounty_evaluation_decisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_evaluation_decisions
+    ADD CONSTRAINT pk_bounty_evaluation_decisions PRIMARY KEY (decision_id);
+
+
+--
+-- Name: bounty_evaluation_entries pk_bounty_evaluation_entries; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_evaluation_entries
+    ADD CONSTRAINT pk_bounty_evaluation_entries PRIMARY KEY (entry_id);
+
+
+--
+-- Name: bounty_events pk_bounty_events; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT pk_bounty_events PRIMARY KEY (event_id);
+
+
+--
+-- Name: bounty_fee_payments pk_bounty_fee_payments; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_fee_payments
+    ADD CONSTRAINT pk_bounty_fee_payments PRIMARY KEY (block_hash, extrinsic_index);
+
+
+--
+-- Name: bounty_obligation_approvals pk_bounty_obligation_approvals; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_obligation_approvals
+    ADD CONSTRAINT pk_bounty_obligation_approvals PRIMARY KEY (approval_id);
+
+
+--
+-- Name: bounty_obligations pk_bounty_obligations; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_obligations
+    ADD CONSTRAINT pk_bounty_obligations PRIMARY KEY (obligation_id);
+
+
+--
+-- Name: bounty_payout_policies pk_bounty_payout_policies; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_payout_policies
+    ADD CONSTRAINT pk_bounty_payout_policies PRIMARY KEY (revision);
+
+
+--
+-- Name: bounty_reviewer_assignments pk_bounty_reviewer_assignments; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_reviewer_assignments
+    ADD CONSTRAINT pk_bounty_reviewer_assignments PRIMARY KEY (assignment_id);
+
+
+--
+-- Name: bounty_reviews pk_bounty_reviews; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_reviews
+    ADD CONSTRAINT pk_bounty_reviews PRIMARY KEY (submission_id);
+
+
+--
+-- Name: bounty_revisions pk_bounty_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_revisions
+    ADD CONSTRAINT pk_bounty_revisions PRIMARY KEY (bounty_id, revision);
+
+
+--
+-- Name: bounty_rounds pk_bounty_rounds; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_rounds
+    ADD CONSTRAINT pk_bounty_rounds PRIMARY KEY (bounty_id, round);
+
+
+--
+-- Name: bounty_slot_actions pk_bounty_slot_actions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_slot_actions
+    ADD CONSTRAINT pk_bounty_slot_actions PRIMARY KEY (action_id);
+
+
+--
+-- Name: bounty_slots pk_bounty_slots; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_slots
+    ADD CONSTRAINT pk_bounty_slots PRIMARY KEY (slot_id);
+
+
+--
+-- Name: bounty_submissions pk_bounty_submissions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_submissions
+    ADD CONSTRAINT pk_bounty_submissions PRIMARY KEY (submission_id);
+
+
+--
+-- Name: bounty_transfer_reconciliations pk_bounty_transfer_reconciliations; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_transfer_reconciliations
+    ADD CONSTRAINT pk_bounty_transfer_reconciliations PRIMARY KEY (reconciliation_id);
+
+
+--
+-- Name: bounty_transfers pk_bounty_transfers; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_transfers
+    ADD CONSTRAINT pk_bounty_transfers PRIMARY KEY (transfer_id);
+
+
+--
+-- Name: bounty_withdrawals pk_bounty_withdrawals; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_withdrawals
+    ADD CONSTRAINT pk_bounty_withdrawals PRIMARY KEY (claim_id);
+
+
+--
 -- Name: burn_settings_revisions pk_burn_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.burn_settings_revisions
     ADD CONSTRAINT pk_burn_settings_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: cla_settings_revisions pk_cla_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cla_settings_revisions
+    ADD CONSTRAINT pk_cla_settings_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: cla_shadow_uploads pk_cla_shadow_uploads; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cla_shadow_uploads
+    ADD CONSTRAINT pk_cla_shadow_uploads PRIMARY KEY (observation_id);
+
+
+--
+-- Name: cla_signatures pk_cla_signatures; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cla_signatures
+    ADD CONSTRAINT pk_cla_signatures PRIMARY KEY (signature_id);
+
+
+--
+-- Name: cla_versions pk_cla_versions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cla_versions
+    ADD CONSTRAINT pk_cla_versions PRIMARY KEY (version);
+
+
+--
+-- Name: clean_board_settings_revisions pk_clean_board_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.clean_board_settings_revisions
+    ADD CONSTRAINT pk_clean_board_settings_revisions PRIMARY KEY (revision);
 
 
 --
@@ -7499,6 +11106,46 @@ ALTER TABLE ONLY public.coding_hosted_terminal_reservations
 
 
 --
+-- Name: coldkey_ditto_link_nonces pk_coldkey_ditto_link_nonces; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.coldkey_ditto_link_nonces
+    ADD CONSTRAINT pk_coldkey_ditto_link_nonces PRIMARY KEY (nonce);
+
+
+--
+-- Name: coldkey_ditto_links pk_coldkey_ditto_links; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.coldkey_ditto_links
+    ADD CONSTRAINT pk_coldkey_ditto_links PRIMARY KEY (miner_coldkey);
+
+
+--
+-- Name: competition_improvement_daily pk_competition_improvement_daily; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.competition_improvement_daily
+    ADD CONSTRAINT pk_competition_improvement_daily PRIMARY KEY (bench_version, day);
+
+
+--
+-- Name: competition_release_forks pk_competition_release_forks; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.competition_release_forks
+    ADD CONSTRAINT pk_competition_release_forks PRIMARY KEY (base_agent_id, fork_agent_id);
+
+
+--
+-- Name: competition_source_releases pk_competition_source_releases; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.competition_source_releases
+    ADD CONSTRAINT pk_competition_source_releases PRIMARY KEY (agent_id);
+
+
+--
 -- Name: confirmation_budget_days pk_confirmation_budget_days; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7563,6 +11210,14 @@ ALTER TABLE ONLY public.confirmation_retest_authorizations
 
 
 --
+-- Name: confirmation_score_voids pk_confirmation_score_voids; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.confirmation_score_voids
+    ADD CONSTRAINT pk_confirmation_score_voids PRIMARY KEY (void_id);
+
+
+--
 -- Name: continual_retest_settings_revisions pk_continual_retest_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7611,6 +11266,110 @@ ALTER TABLE ONLY public.core_qualification_policy_revisions
 
 
 --
+-- Name: dueling_season_batteries pk_dueling_season_batteries; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dueling_season_batteries
+    ADD CONSTRAINT pk_dueling_season_batteries PRIMARY KEY (season_id, submission_id);
+
+
+--
+-- Name: dueling_season_commitment_publications pk_dueling_season_commitment_publications; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dueling_season_commitment_publications
+    ADD CONSTRAINT pk_dueling_season_commitment_publications PRIMARY KEY (season_id, validator_hotkey);
+
+
+--
+-- Name: dueling_seasons pk_dueling_seasons; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dueling_seasons
+    ADD CONSTRAINT pk_dueling_seasons PRIMARY KEY (id);
+
+
+--
+-- Name: dueling_slice_preparations pk_dueling_slice_preparations; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dueling_slice_preparations
+    ADD CONSTRAINT pk_dueling_slice_preparations PRIMARY KEY (id);
+
+
+--
+-- Name: edge_assignments pk_edge_assignments; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_assignments
+    ADD CONSTRAINT pk_edge_assignments PRIMARY KEY (id);
+
+
+--
+-- Name: edge_challenge_slots pk_edge_challenge_slots; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_challenge_slots
+    ADD CONSTRAINT pk_edge_challenge_slots PRIMARY KEY (id);
+
+
+--
+-- Name: edge_lane_settings_revisions pk_edge_lane_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_lane_settings_revisions
+    ADD CONSTRAINT pk_edge_lane_settings_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: edge_lane_state pk_edge_lane_state; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_lane_state
+    ADD CONSTRAINT pk_edge_lane_state PRIMARY KEY (id);
+
+
+--
+-- Name: edge_ledger_windows pk_edge_ledger_windows; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_ledger_windows
+    ADD CONSTRAINT pk_edge_ledger_windows PRIMARY KEY (window_index, node_id);
+
+
+--
+-- Name: edge_nodes pk_edge_nodes; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_nodes
+    ADD CONSTRAINT pk_edge_nodes PRIMARY KEY (node_id);
+
+
+--
+-- Name: edge_objects pk_edge_objects; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_objects
+    ADD CONSTRAINT pk_edge_objects PRIMARY KEY (digest);
+
+
+--
+-- Name: edge_request_nonces pk_edge_request_nonces; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_request_nonces
+    ADD CONSTRAINT pk_edge_request_nonces PRIMARY KEY (node_id, nonce);
+
+
+--
+-- Name: edge_window_closures pk_edge_window_closures; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_window_closures
+    ADD CONSTRAINT pk_edge_window_closures PRIMARY KEY (window_index);
+
+
+--
 -- Name: efficiency_bonus_settings_revisions pk_efficiency_bonus_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7624,6 +11383,14 @@ ALTER TABLE ONLY public.efficiency_bonus_settings_revisions
 
 ALTER TABLE ONLY public.efficiency_cohort_snapshots
     ADD CONSTRAINT pk_efficiency_cohort_snapshots PRIMARY KEY (snapshot_id);
+
+
+--
+-- Name: emission_allocation_revisions pk_emission_allocation_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.emission_allocation_revisions
+    ADD CONSTRAINT pk_emission_allocation_revisions PRIMARY KEY (revision);
 
 
 --
@@ -7648,6 +11415,182 @@ ALTER TABLE ONLY public.emission_eligibility_shadow_records
 
 ALTER TABLE ONLY public.feedback_track_contributions
     ADD CONSTRAINT pk_feedback_track_contributions PRIMARY KEY (contribution_id);
+
+
+--
+-- Name: first_seen_checkpoints pk_first_seen_checkpoints; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_checkpoints
+    ADD CONSTRAINT pk_first_seen_checkpoints PRIMARY KEY (checkpoint_id);
+
+
+--
+-- Name: first_seen_log_entries pk_first_seen_log_entries; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_log_entries
+    ADD CONSTRAINT pk_first_seen_log_entries PRIMARY KEY (seq);
+
+
+--
+-- Name: gamma_route_decisions pk_gamma_route_decisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.gamma_route_decisions
+    ADD CONSTRAINT pk_gamma_route_decisions PRIMARY KEY (id);
+
+
+--
+-- Name: gamma_route_settings_revisions pk_gamma_route_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.gamma_route_settings_revisions
+    ADD CONSTRAINT pk_gamma_route_settings_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: generator_case_verdicts pk_generator_case_verdicts; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_case_verdicts
+    ADD CONSTRAINT pk_generator_case_verdicts PRIMARY KEY (run_id, seed_index, case_id);
+
+
+--
+-- Name: generator_competition_settings_revisions pk_generator_competition_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_competition_settings_revisions
+    ADD CONSTRAINT pk_generator_competition_settings_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: generator_operator_actions pk_generator_operator_actions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_operator_actions
+    ADD CONSTRAINT pk_generator_operator_actions PRIMARY KEY (id);
+
+
+--
+-- Name: generator_prescreen_attempts pk_generator_prescreen_attempts; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_prescreen_attempts
+    ADD CONSTRAINT pk_generator_prescreen_attempts PRIMARY KEY (prescreen_index, agent_id, validator_hotkey, ticket_deadline);
+
+
+--
+-- Name: generator_prescreen_results pk_generator_prescreen_results; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_prescreen_results
+    ADD CONSTRAINT pk_generator_prescreen_results PRIMARY KEY (prescreen_index, agent_id);
+
+
+--
+-- Name: generator_prescreens pk_generator_prescreens; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_prescreens
+    ADD CONSTRAINT pk_generator_prescreens PRIMARY KEY (prescreen_index);
+
+
+--
+-- Name: generator_probe_epochs pk_generator_probe_epochs; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_probe_epochs
+    ADD CONSTRAINT pk_generator_probe_epochs PRIMARY KEY (epoch);
+
+
+--
+-- Name: generator_probe_results pk_generator_probe_results; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_probe_results
+    ADD CONSTRAINT pk_generator_probe_results PRIMARY KEY (submission_id, epoch);
+
+
+--
+-- Name: generator_round_attempts pk_generator_round_attempts; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_round_attempts
+    ADD CONSTRAINT pk_generator_round_attempts PRIMARY KEY (round_index, agent_id, validator_hotkey, ticket_deadline);
+
+
+--
+-- Name: generator_round_case_verdicts pk_generator_round_case_verdicts; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_round_case_verdicts
+    ADD CONSTRAINT pk_generator_round_case_verdicts PRIMARY KEY (round_index, column_id, case_id);
+
+
+--
+-- Name: generator_round_commitment_publications pk_generator_round_commitment_publications; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_round_commitment_publications
+    ADD CONSTRAINT pk_generator_round_commitment_publications PRIMARY KEY (round_index, validator_hotkey);
+
+
+--
+-- Name: generator_round_results pk_generator_round_results; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_round_results
+    ADD CONSTRAINT pk_generator_round_results PRIMARY KEY (round_index, agent_id);
+
+
+--
+-- Name: generator_rounds pk_generator_rounds; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_rounds
+    ADD CONSTRAINT pk_generator_rounds PRIMARY KEY (round_index);
+
+
+--
+-- Name: generator_runs pk_generator_runs; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_runs
+    ADD CONSTRAINT pk_generator_runs PRIMARY KEY (run_id);
+
+
+--
+-- Name: generator_scorer_heartbeats pk_generator_scorer_heartbeats; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_scorer_heartbeats
+    ADD CONSTRAINT pk_generator_scorer_heartbeats PRIMARY KEY (scorer_id);
+
+
+--
+-- Name: generator_source_releases pk_generator_source_releases; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_source_releases
+    ADD CONSTRAINT pk_generator_source_releases PRIMARY KEY (submission_id);
+
+
+--
+-- Name: generator_submissions pk_generator_submissions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_submissions
+    ADD CONSTRAINT pk_generator_submissions PRIMARY KEY (submission_id);
+
+
+--
+-- Name: harness_memory_observations pk_harness_memory_observations; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.harness_memory_observations
+    ADD CONSTRAINT pk_harness_memory_observations PRIMARY KEY (id);
 
 
 --
@@ -7728,6 +11671,102 @@ ALTER TABLE ONLY public.miner_ditto_link_attempts
 
 ALTER TABLE ONLY public.miner_ditto_links
     ADD CONSTRAINT pk_miner_ditto_links PRIMARY KEY (miner_hotkey);
+
+
+--
+-- Name: miner_github_action_nonces pk_miner_github_action_nonces; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.miner_github_action_nonces
+    ADD CONSTRAINT pk_miner_github_action_nonces PRIMARY KEY (nonce);
+
+
+--
+-- Name: miner_github_link_attempts pk_miner_github_link_attempts; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.miner_github_link_attempts
+    ADD CONSTRAINT pk_miner_github_link_attempts PRIMARY KEY (attempt_id);
+
+
+--
+-- Name: miner_github_links pk_miner_github_links; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.miner_github_links
+    ADD CONSTRAINT pk_miner_github_links PRIMARY KEY (link_id);
+
+
+--
+-- Name: miner_github_operator_revocations pk_miner_github_operator_revocations; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.miner_github_operator_revocations
+    ADD CONSTRAINT pk_miner_github_operator_revocations PRIMARY KEY (link_id);
+
+
+--
+-- Name: model_context_operator_actions pk_model_context_operator_actions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_context_operator_actions
+    ADD CONSTRAINT pk_model_context_operator_actions PRIMARY KEY (id);
+
+
+--
+-- Name: model_context_runs pk_model_context_runs; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_context_runs
+    ADD CONSTRAINT pk_model_context_runs PRIMARY KEY (run_id);
+
+
+--
+-- Name: model_context_scorer_heartbeats pk_model_context_scorer_heartbeats; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_context_scorer_heartbeats
+    ADD CONSTRAINT pk_model_context_scorer_heartbeats PRIMARY KEY (scorer_id);
+
+
+--
+-- Name: model_context_seasons pk_model_context_seasons; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_context_seasons
+    ADD CONSTRAINT pk_model_context_seasons PRIMARY KEY (season);
+
+
+--
+-- Name: model_context_settings_revisions pk_model_context_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_context_settings_revisions
+    ADD CONSTRAINT pk_model_context_settings_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: model_context_submissions pk_model_context_submissions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_context_submissions
+    ADD CONSTRAINT pk_model_context_submissions PRIMARY KEY (submission_id);
+
+
+--
+-- Name: outage_sweep_runs pk_outage_sweep_runs; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outage_sweep_runs
+    ADD CONSTRAINT pk_outage_sweep_runs PRIMARY KEY (sweep_id);
+
+
+--
+-- Name: owner_submission_cooldown_revisions pk_owner_submission_cooldown_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.owner_submission_cooldown_revisions
+    ADD CONSTRAINT pk_owner_submission_cooldown_revisions PRIMARY KEY (revision_id);
 
 
 --
@@ -7851,6 +11890,14 @@ ALTER TABLE ONLY public.screener_policy_activations
 
 
 --
+-- Name: screener_probe_batteries pk_screener_probe_batteries; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.screener_probe_batteries
+    ADD CONSTRAINT pk_screener_probe_batteries PRIMARY KEY (attempt_id);
+
+
+--
 -- Name: screener_provider_settings_revisions pk_screener_provider_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7912,6 +11959,14 @@ ALTER TABLE ONLY public.screening_review_deadline_activations
 
 ALTER TABLE ONLY public.screening_review_events
     ADD CONSTRAINT pk_screening_review_events PRIMARY KEY (event_id);
+
+
+--
+-- Name: screening_review_usage pk_screening_review_usage; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.screening_review_usage
+    ADD CONSTRAINT pk_screening_review_usage PRIMARY KEY (attempt_id);
 
 
 --
@@ -8035,11 +12090,35 @@ ALTER TABLE ONLY public.submission_source_reviews
 
 
 --
+-- Name: track_share_settings_revisions pk_track_share_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.track_share_settings_revisions
+    ADD CONSTRAINT pk_track_share_settings_revisions PRIMARY KEY (revision);
+
+
+--
 -- Name: transcript_mirror_settings_revisions pk_transcript_mirror_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.transcript_mirror_settings_revisions
     ADD CONSTRAINT pk_transcript_mirror_settings_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: treasury_funding_reconciliations pk_treasury_funding_reconciliations; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.treasury_funding_reconciliations
+    ADD CONSTRAINT pk_treasury_funding_reconciliations PRIMARY KEY (purchase_id);
+
+
+--
+-- Name: treasury_ledger_samples pk_treasury_ledger_samples; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.treasury_ledger_samples
+    ADD CONSTRAINT pk_treasury_ledger_samples PRIMARY KEY (id);
 
 
 --
@@ -8099,6 +12178,22 @@ ALTER TABLE ONLY public.trusted_image_builds
 
 
 --
+-- Name: unreleased_copy_settings_revisions pk_unreleased_copy_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.unreleased_copy_settings_revisions
+    ADD CONSTRAINT pk_unreleased_copy_settings_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: unreleased_copy_signals pk_unreleased_copy_signals; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.unreleased_copy_signals
+    ADD CONSTRAINT pk_unreleased_copy_signals PRIMARY KEY (agent_id, signal_version);
+
+
+--
 -- Name: upload_admission_reservations pk_upload_admission_reservations; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -8120,6 +12215,22 @@ ALTER TABLE ONLY public.v13_group_package_registrations
 
 ALTER TABLE ONLY public.v13_known_benign_control_approvals
     ADD CONSTRAINT pk_v13_known_benign_control_approvals PRIMARY KEY (approval_id);
+
+
+--
+-- Name: v13_official_control_approvals pk_v13_official_control_approvals; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.v13_official_control_approvals
+    ADD CONSTRAINT pk_v13_official_control_approvals PRIMARY KEY (approval_id);
+
+
+--
+-- Name: v13_official_control_images pk_v13_official_control_images; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.v13_official_control_images
+    ADD CONSTRAINT pk_v13_official_control_images PRIMARY KEY (control_id);
 
 
 --
@@ -8248,6 +12359,30 @@ ALTER TABLE ONLY public.provider_outage_circuits
 
 ALTER TABLE ONLY public.queue_policy_settings_revisions
     ADD CONSTRAINT queue_policy_settings_scope_parent_key UNIQUE (scope, parent_revision);
+
+
+--
+-- Name: readmission_payments readmission_payments_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.readmission_payments
+    ADD CONSTRAINT readmission_payments_pkey PRIMARY KEY (block_hash, extrinsic_index);
+
+
+--
+-- Name: readmission_reservations readmission_reservations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.readmission_reservations
+    ADD CONSTRAINT readmission_reservations_pkey PRIMARY KEY (agent_id, bench_version);
+
+
+--
+-- Name: readmission_reservations readmission_reservations_token_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.readmission_reservations
+    ADD CONSTRAINT readmission_reservations_token_key UNIQUE (token);
 
 
 --
@@ -8515,11 +12650,27 @@ ALTER TABLE ONLY public.screening_verification_replays
 
 
 --
+-- Name: track_share_settings_revisions track_share_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.track_share_settings_revisions
+    ADD CONSTRAINT track_share_settings_scope_parent_key UNIQUE (scope, parent_revision);
+
+
+--
 -- Name: transcript_mirror_settings_revisions transcript_mirror_settings_parent_revision_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.transcript_mirror_settings_revisions
     ADD CONSTRAINT transcript_mirror_settings_parent_revision_key UNIQUE (parent_revision);
+
+
+--
+-- Name: treasury_ledger_samples treasury_ledger_samples_netuid_epoch; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.treasury_ledger_samples
+    ADD CONSTRAINT treasury_ledger_samples_netuid_epoch UNIQUE (netuid, epoch_index);
 
 
 --
@@ -8571,6 +12722,46 @@ ALTER TABLE ONLY public.trusted_image_builds
 
 
 --
+-- Name: unreleased_copy_settings_revisions unreleased_copy_settings_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.unreleased_copy_settings_revisions
+    ADD CONSTRAINT unreleased_copy_settings_parent_key UNIQUE (parent_revision);
+
+
+--
+-- Name: upload_readmissions upload_readmissions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.upload_readmissions
+    ADD CONSTRAINT upload_readmissions_pkey PRIMARY KEY (agent_id);
+
+
+--
+-- Name: airdrop_recipients uq_airdrop_recipients_recipient_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.airdrop_recipients
+    ADD CONSTRAINT uq_airdrop_recipients_recipient_key UNIQUE (recipient_key);
+
+
+--
+-- Name: airdrop_recipients uq_airdrop_recipients_run_address; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.airdrop_recipients
+    ADD CONSTRAINT uq_airdrop_recipients_run_address UNIQUE (run_id, kind, address);
+
+
+--
+-- Name: airdrop_runs uq_airdrop_runs_idempotency_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.airdrop_runs
+    ADD CONSTRAINT uq_airdrop_runs_idempotency_key UNIQUE (idempotency_key);
+
+
+--
 -- Name: benchmark_rollout_carryover uq_benchmark_rollout_carryover_rollout_id; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -8584,6 +12775,182 @@ ALTER TABLE ONLY public.benchmark_rollout_carryover
 
 ALTER TABLE ONLY public.benchmark_rollout_members
     ADD CONSTRAINT uq_benchmark_rollout_members_rollout_id UNIQUE (rollout_id, "position");
+
+
+--
+-- Name: bounties uq_bounties_repo; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounties
+    ADD CONSTRAINT uq_bounties_repo UNIQUE (repo, issue_number);
+
+
+--
+-- Name: bounty_appeals uq_bounty_appeals_claim_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_appeals
+    ADD CONSTRAINT uq_bounty_appeals_claim_id UNIQUE (claim_id, appeal_id);
+
+
+--
+-- Name: bounty_appeals uq_bounty_appeals_nonce; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_appeals
+    ADD CONSTRAINT uq_bounty_appeals_nonce UNIQUE (nonce);
+
+
+--
+-- Name: bounty_appeals uq_bounty_appeals_subject_event_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_appeals
+    ADD CONSTRAINT uq_bounty_appeals_subject_event_id UNIQUE (subject_event_id);
+
+
+--
+-- Name: bounty_claims uq_bounty_claims_claim_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_claims
+    ADD CONSTRAINT uq_bounty_claims_claim_id UNIQUE (claim_id, bounty_id);
+
+
+--
+-- Name: bounty_claims uq_bounty_claims_nonce; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_claims
+    ADD CONSTRAINT uq_bounty_claims_nonce UNIQUE (nonce);
+
+
+--
+-- Name: bounty_claims uq_bounty_claims_slot_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_claims
+    ADD CONSTRAINT uq_bounty_claims_slot_id UNIQUE (slot_id, claim_id);
+
+
+--
+-- Name: bounty_delivery_facts uq_bounty_delivery_facts_claim_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_delivery_facts
+    ADD CONSTRAINT uq_bounty_delivery_facts_claim_id UNIQUE (claim_id, kind);
+
+
+--
+-- Name: bounty_events uq_bounty_events_event_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT uq_bounty_events_event_id UNIQUE (event_id, claim_id);
+
+
+--
+-- Name: bounty_fee_payments uq_bounty_fee_payments_claim_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_fee_payments
+    ADD CONSTRAINT uq_bounty_fee_payments_claim_id UNIQUE (claim_id, block_hash, extrinsic_index, payer_coldkey);
+
+
+--
+-- Name: bounty_obligation_approvals uq_bounty_obligation_approvals_obligation_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_obligation_approvals
+    ADD CONSTRAINT uq_bounty_obligation_approvals_obligation_id UNIQUE (obligation_id, round, actor, policy_revision);
+
+
+--
+-- Name: bounty_obligations uq_bounty_obligations_block_hash; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_obligations
+    ADD CONSTRAINT uq_bounty_obligations_block_hash UNIQUE (block_hash, extrinsic_index);
+
+
+--
+-- Name: bounty_obligations uq_bounty_obligations_claim_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_obligations
+    ADD CONSTRAINT uq_bounty_obligations_claim_id UNIQUE (claim_id, obligation_id);
+
+
+--
+-- Name: bounty_revisions uq_bounty_revisions_bounty_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_revisions
+    ADD CONSTRAINT uq_bounty_revisions_bounty_id UNIQUE (bounty_id, revision, spec_digest, funding_mode, entry_fee_alpha_rao, fee_escrow_coldkey, fee_escrow_hotkey);
+
+
+--
+-- Name: bounty_slots uq_bounty_slots_bounty_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_slots
+    ADD CONSTRAINT uq_bounty_slots_bounty_id UNIQUE (bounty_id, round, "position");
+
+
+--
+-- Name: bounty_slots uq_bounty_slots_slot_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_slots
+    ADD CONSTRAINT uq_bounty_slots_slot_id UNIQUE (slot_id, bounty_id);
+
+
+--
+-- Name: bounty_submissions uq_bounty_submissions_claim_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_submissions
+    ADD CONSTRAINT uq_bounty_submissions_claim_id UNIQUE (claim_id, submission_id);
+
+
+--
+-- Name: bounty_submissions uq_bounty_submissions_nonce; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_submissions
+    ADD CONSTRAINT uq_bounty_submissions_nonce UNIQUE (nonce);
+
+
+--
+-- Name: bounty_transfers uq_bounty_transfers_obligation_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_transfers
+    ADD CONSTRAINT uq_bounty_transfers_obligation_id UNIQUE (obligation_id, round);
+
+
+--
+-- Name: bounty_withdrawals uq_bounty_withdrawals_nonce; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_withdrawals
+    ADD CONSTRAINT uq_bounty_withdrawals_nonce UNIQUE (nonce);
+
+
+--
+-- Name: cla_signatures uq_cla_signatures_hotkey_version; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cla_signatures
+    ADD CONSTRAINT uq_cla_signatures_hotkey_version UNIQUE (netuid, hotkey, cla_version);
+
+
+--
+-- Name: cla_signatures uq_cla_signatures_nonce; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cla_signatures
+    ADD CONSTRAINT uq_cla_signatures_nonce UNIQUE (nonce);
 
 
 --
@@ -8683,6 +13050,94 @@ ALTER TABLE ONLY public.coding_hosted_terminal_reservations
 
 
 --
+-- Name: edge_challenge_slots uq_edge_challenge_slots_challenge_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_challenge_slots
+    ADD CONSTRAINT uq_edge_challenge_slots_challenge_id UNIQUE (challenge_id);
+
+
+--
+-- Name: edge_nodes uq_edge_nodes_public_key_hex; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_nodes
+    ADD CONSTRAINT uq_edge_nodes_public_key_hex UNIQUE (public_key_hex);
+
+
+--
+-- Name: first_seen_checkpoints uq_first_seen_checkpoints_checkpoint_hash; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_checkpoints
+    ADD CONSTRAINT uq_first_seen_checkpoints_checkpoint_hash UNIQUE (checkpoint_hash);
+
+
+--
+-- Name: first_seen_checkpoints uq_first_seen_checkpoints_tree_size; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_checkpoints
+    ADD CONSTRAINT uq_first_seen_checkpoints_tree_size UNIQUE (tree_size);
+
+
+--
+-- Name: first_seen_log_entries uq_first_seen_log_entries_entry_hash; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_log_entries
+    ADD CONSTRAINT uq_first_seen_log_entries_entry_hash UNIQUE (entry_hash);
+
+
+--
+-- Name: first_seen_log_entries uq_first_seen_log_entries_lane_artifact; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_log_entries
+    ADD CONSTRAINT uq_first_seen_log_entries_lane_artifact UNIQUE (lane, artifact_id);
+
+
+--
+-- Name: first_seen_log_entries uq_first_seen_log_entries_leaf_hash; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_log_entries
+    ADD CONSTRAINT uq_first_seen_log_entries_leaf_hash UNIQUE (leaf_hash);
+
+
+--
+-- Name: gamma_route_settings_revisions uq_gamma_route_settings_revisions_parent_revision; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.gamma_route_settings_revisions
+    ADD CONSTRAINT uq_gamma_route_settings_revisions_parent_revision UNIQUE (parent_revision);
+
+
+--
+-- Name: miner_github_link_attempts uq_miner_github_link_attempts_launch_hash; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.miner_github_link_attempts
+    ADD CONSTRAINT uq_miner_github_link_attempts_launch_hash UNIQUE (launch_hash);
+
+
+--
+-- Name: miner_github_link_attempts uq_miner_github_link_attempts_state_hash; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.miner_github_link_attempts
+    ADD CONSTRAINT uq_miner_github_link_attempts_state_hash UNIQUE (state_hash);
+
+
+--
+-- Name: miner_github_links uq_miner_github_links_nonce; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.miner_github_links
+    ADD CONSTRAINT uq_miner_github_links_nonce UNIQUE (nonce);
+
+
+--
 -- Name: private_benchmark_datasets uq_private_benchmark_datasets_identity_sha256; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -8715,6 +13170,14 @@ ALTER TABLE ONLY public.screener_nodes
 
 
 --
+-- Name: treasury_funding_reconciliations uq_treasury_funding_reconciliations_payment_reference; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.treasury_funding_reconciliations
+    ADD CONSTRAINT uq_treasury_funding_reconciliations_payment_reference UNIQUE (payment_reference);
+
+
+--
 -- Name: upload_admission_reservations uq_upload_admission_reservations_token; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -8728,6 +13191,22 @@ ALTER TABLE ONLY public.upload_admission_reservations
 
 ALTER TABLE ONLY public.v13_known_benign_control_approvals
     ADD CONSTRAINT uq_v13_known_benign_control_approvals_attempt_id UNIQUE (attempt_id, profile_sha256);
+
+
+--
+-- Name: v13_official_control_approvals uq_v13_official_control_approvals_control_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.v13_official_control_approvals
+    ADD CONSTRAINT uq_v13_official_control_approvals_control_id UNIQUE (control_id, profile_sha256);
+
+
+--
+-- Name: v13_official_control_images uq_v13_official_control_images_request_id; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.v13_official_control_images
+    ADD CONSTRAINT uq_v13_official_control_images_request_id UNIQUE (request_id);
 
 
 --
@@ -8874,6 +13353,20 @@ CREATE INDEX agents_status_uploaded_idx ON public.agents USING btree (status) WH
 
 
 --
+-- Name: airdrop_recipients_payee_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX airdrop_recipients_payee_idx ON public.airdrop_recipients USING btree (payee, status);
+
+
+--
+-- Name: airdrop_runs_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX airdrop_runs_created_idx ON public.airdrop_runs USING btree (created_at);
+
+
+--
 -- Name: artifact_fetch_audit_agent_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8892,6 +13385,20 @@ CREATE INDEX artifact_fetch_audit_fetched_idx ON public.artifact_fetch_audit USI
 --
 
 CREATE INDEX artifact_fetch_audit_requester_idx ON public.artifact_fetch_audit USING btree (requester_kind, requester_id, fetched_at);
+
+
+--
+-- Name: artifact_fetch_audit_sha_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX artifact_fetch_audit_sha_idx ON public.artifact_fetch_audit USING btree (artifact_sha256, fetched_at);
+
+
+--
+-- Name: artifact_fetch_audit_validator_fetched_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX artifact_fetch_audit_validator_fetched_idx ON public.artifact_fetch_audit USING btree (fetched_at) WHERE (requester_kind = 'validator'::text);
 
 
 --
@@ -8944,10 +13451,122 @@ CREATE UNIQUE INDEX benchmark_rollouts_transition_idx ON public.benchmark_rollou
 
 
 --
+-- Name: bounty_claim_controls_bounty_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX bounty_claim_controls_bounty_idx ON public.bounty_claim_controls USING btree (bounty_id, control_id);
+
+
+--
+-- Name: bounty_claims_bounty_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX bounty_claims_bounty_idx ON public.bounty_claims USING btree (bounty_id);
+
+
+--
+-- Name: bounty_claims_slot_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX bounty_claims_slot_idx ON public.bounty_claims USING btree (slot_id);
+
+
+--
+-- Name: bounty_evaluation_decisions_bounty_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX bounty_evaluation_decisions_bounty_idx ON public.bounty_evaluation_decisions USING btree (bounty_id, decision_id);
+
+
+--
+-- Name: bounty_evaluation_entries_bounty_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX bounty_evaluation_entries_bounty_idx ON public.bounty_evaluation_entries USING btree (bounty_id, kind, metric, entry_id);
+
+
+--
+-- Name: bounty_events_bounty_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX bounty_events_bounty_idx ON public.bounty_events USING btree (bounty_id, event_id);
+
+
+--
+-- Name: bounty_fee_payments_allocated_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX bounty_fee_payments_allocated_idx ON public.bounty_fee_payments USING btree (claim_id) WHERE (outcome = 'allocated'::text);
+
+
+--
+-- Name: bounty_obligations_award_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX bounty_obligations_award_idx ON public.bounty_obligations USING btree (claim_id) WHERE (kind = 'award'::text);
+
+
+--
+-- Name: bounty_obligations_claim_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX bounty_obligations_claim_idx ON public.bounty_obligations USING btree (claim_id);
+
+
+--
+-- Name: bounty_reviewer_assignments_bounty_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX bounty_reviewer_assignments_bounty_idx ON public.bounty_reviewer_assignments USING btree (bounty_id, assignment_id);
+
+
+--
+-- Name: bounty_submissions_claim_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX bounty_submissions_claim_idx ON public.bounty_submissions USING btree (claim_id);
+
+
+--
+-- Name: bounty_transfer_reconciliations_transfer_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX bounty_transfer_reconciliations_transfer_idx ON public.bounty_transfer_reconciliations USING btree (transfer_id);
+
+
+--
+-- Name: bounty_transfers_live_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX bounty_transfers_live_idx ON public.bounty_transfers USING btree (obligation_id) WHERE (state = ANY (ARRAY['dispatched'::text, 'uncertain'::text, 'confirmed'::text]));
+
+
+--
+-- Name: bounty_transfers_live_receipt_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX bounty_transfers_live_receipt_idx ON public.bounty_transfers USING btree (block_hash, extrinsic_index) WHERE ((block_hash IS NOT NULL) AND (simulated = false));
+
+
+--
 -- Name: burn_settings_scope_revision_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE UNIQUE INDEX burn_settings_scope_revision_idx ON public.burn_settings_revisions USING btree (scope, revision);
+
+
+--
+-- Name: cla_shadow_uploads_netuid_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX cla_shadow_uploads_netuid_idx ON public.cla_shadow_uploads USING btree (netuid);
+
+
+--
+-- Name: clean_board_settings_scope_revision_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX clean_board_settings_scope_revision_idx ON public.clean_board_settings_revisions USING btree (scope, revision);
 
 
 --
@@ -9119,6 +13738,27 @@ CREATE INDEX coding_shadow_tickets_validator_deadline_idx ON public.coding_shado
 
 
 --
+-- Name: coldkey_ditto_link_nonces_used_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX coldkey_ditto_link_nonces_used_at_idx ON public.coldkey_ditto_link_nonces USING btree (used_at);
+
+
+--
+-- Name: coldkey_ditto_links_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX coldkey_ditto_links_user_idx ON public.coldkey_ditto_links USING btree (ditto_user_id);
+
+
+--
+-- Name: competition_release_forks_fork_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX competition_release_forks_fork_idx ON public.competition_release_forks USING btree (fork_agent_id);
+
+
+--
 -- Name: confirmation_bundles_state_created_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9154,10 +13794,31 @@ CREATE UNIQUE INDEX confirmation_reservations_one_open_bundle_idx ON public.conf
 
 
 --
+-- Name: confirmation_score_voids_agent_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX confirmation_score_voids_agent_idx ON public.confirmation_score_voids USING btree (agent_id, bench_version);
+
+
+--
+-- Name: confirmation_score_voids_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX confirmation_score_voids_created_idx ON public.confirmation_score_voids USING btree (created_at);
+
+
+--
 -- Name: confirmation_scores_agent_version_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX confirmation_scores_agent_version_idx ON public.confirmation_scores USING btree (agent_id, bench_version);
+
+
+--
+-- Name: confirmation_scores_version_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX confirmation_scores_version_created_idx ON public.confirmation_scores USING btree (bench_version, created_at);
 
 
 --
@@ -9213,7 +13874,7 @@ CREATE UNIQUE INDEX continual_retest_settings_scope_revision_idx ON public.conti
 -- Name: conversation_assessment_identity; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX conversation_assessment_identity ON public.conversation_assessments USING btree (agent_id, artifact_sha256, bench_version, instrument) WHERE (retry_of IS NULL);
+CREATE UNIQUE INDEX conversation_assessment_identity ON public.conversation_assessments USING btree (agent_id, artifact_sha256, bench_version, instrument, repeat_index) WHERE (retry_of IS NULL);
 
 
 --
@@ -9235,6 +13896,97 @@ CREATE INDEX core_qualification_observations_agent_bench_sequence_idx ON public.
 --
 
 CREATE UNIQUE INDEX core_qualification_policy_bench_revision_idx ON public.core_qualification_policy_revisions USING btree (bench_version, revision);
+
+
+--
+-- Name: dueling_season_batteries_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX dueling_season_batteries_status_idx ON public.dueling_season_batteries USING btree (status, season_id);
+
+
+--
+-- Name: dueling_seasons_one_committed_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX dueling_seasons_one_committed_idx ON public.dueling_seasons USING btree (bench_version) WHERE (status = 'committed'::text);
+
+
+--
+-- Name: dueling_seasons_one_open_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX dueling_seasons_one_open_idx ON public.dueling_seasons USING btree (bench_version) WHERE (status = 'open'::text);
+
+
+--
+-- Name: dueling_seasons_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX dueling_seasons_status_idx ON public.dueling_seasons USING btree (status, season_index);
+
+
+--
+-- Name: dueling_slice_preparations_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX dueling_slice_preparations_status_idx ON public.dueling_slice_preparations USING btree (status, created_at);
+
+
+--
+-- Name: edge_assignments_digest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX edge_assignments_digest_idx ON public.edge_assignments USING btree (digest);
+
+
+--
+-- Name: edge_assignments_node_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX edge_assignments_node_idx ON public.edge_assignments USING btree (node_id, released_at);
+
+
+--
+-- Name: edge_assignments_open_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX edge_assignments_open_key ON public.edge_assignments USING btree (node_id, digest) WHERE (released_at IS NULL);
+
+
+--
+-- Name: edge_challenge_slots_node_window_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX edge_challenge_slots_node_window_idx ON public.edge_challenge_slots USING btree (node_id, window_index);
+
+
+--
+-- Name: edge_challenge_slots_window_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX edge_challenge_slots_window_idx ON public.edge_challenge_slots USING btree (window_index);
+
+
+--
+-- Name: edge_ledger_windows_node_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX edge_ledger_windows_node_idx ON public.edge_ledger_windows USING btree (node_id, window_index);
+
+
+--
+-- Name: edge_nodes_last_poll_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX edge_nodes_last_poll_idx ON public.edge_nodes USING btree (last_poll_at);
+
+
+--
+-- Name: edge_request_nonces_seen_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX edge_request_nonces_seen_idx ON public.edge_request_nonces USING btree (seen_at);
 
 
 --
@@ -9315,6 +14067,160 @@ CREATE INDEX feedback_track_user_idx ON public.feedback_track_contributions USIN
 
 
 --
+-- Name: generator_case_verdicts_fingerprint_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_case_verdicts_fingerprint_idx ON public.generator_case_verdicts USING btree (fingerprint);
+
+
+--
+-- Name: generator_distinctive_items_keys_gin_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_distinctive_items_keys_gin_idx ON public.generator_distinctive_items USING gin (item_keys);
+
+
+--
+-- Name: generator_operator_actions_subject_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_operator_actions_subject_idx ON public.generator_operator_actions USING btree (subject, created_at);
+
+
+--
+-- Name: generator_prescreens_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_prescreens_status_idx ON public.generator_prescreens USING btree (status);
+
+
+--
+-- Name: generator_probe_epochs_current_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX generator_probe_epochs_current_key ON public.generator_probe_epochs USING btree (((retired_at IS NULL))) WHERE (retired_at IS NULL);
+
+
+--
+-- Name: generator_probe_results_epoch_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_probe_results_epoch_idx ON public.generator_probe_results USING btree (epoch);
+
+
+--
+-- Name: generator_round_attempts_round_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_round_attempts_round_idx ON public.generator_round_attempts USING btree (round_index, agent_id);
+
+
+--
+-- Name: generator_round_case_verdicts_fingerprint_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_round_case_verdicts_fingerprint_idx ON public.generator_round_case_verdicts USING btree (fingerprint);
+
+
+--
+-- Name: generator_round_case_verdicts_submission_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_round_case_verdicts_submission_idx ON public.generator_round_case_verdicts USING btree (submission_id, round_index);
+
+
+--
+-- Name: generator_rounds_dataset_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_rounds_dataset_idx ON public.generator_rounds USING btree (dataset_sha256) WHERE (dataset_sha256 IS NOT NULL);
+
+
+--
+-- Name: generator_rounds_first_epoch_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_rounds_first_epoch_idx ON public.generator_rounds USING btree (first_epoch_index);
+
+
+--
+-- Name: generator_runs_scored_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_runs_scored_idx ON public.generator_runs USING btree (finished_at) WHERE (status = 'scored'::text);
+
+
+--
+-- Name: generator_runs_submission_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_runs_submission_idx ON public.generator_runs USING btree (submission_id, leased_at DESC);
+
+
+--
+-- Name: generator_source_releases_release_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_source_releases_release_idx ON public.generator_source_releases USING btree (released_at, release_at);
+
+
+--
+-- Name: generator_submission_payments_miner_coldkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_submission_payments_miner_coldkey_idx ON public.generator_submission_payments USING btree (miner_coldkey);
+
+
+--
+-- Name: generator_submissions_copy_held_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_submissions_copy_held_idx ON public.generator_submissions USING btree (copy_held_at) WHERE ((status = 'active'::text) AND (copy_held_at IS NOT NULL));
+
+
+--
+-- Name: generator_submissions_hotkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_submissions_hotkey_idx ON public.generator_submissions USING btree (miner_hotkey, submitted_at DESC);
+
+
+--
+-- Name: generator_submissions_public_default_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX generator_submissions_public_default_key ON public.generator_submissions USING btree (public_default) WHERE (public_default AND (status = 'active'::text));
+
+
+--
+-- Name: generator_submissions_runnable_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_submissions_runnable_idx ON public.generator_submissions USING btree (next_run_at) WHERE (status = 'active'::text);
+
+
+--
+-- Name: generator_submissions_tree_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_submissions_tree_idx ON public.generator_submissions USING btree (tree_sha256);
+
+
+--
+-- Name: generator_unreleased_copy_signals_flagged_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_unreleased_copy_signals_flagged_idx ON public.generator_unreleased_copy_signals USING btree (signal_version, flagged, top_score);
+
+
+--
+-- Name: harness_memory_observations_agent_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX harness_memory_observations_agent_idx ON public.harness_memory_observations USING btree (agent_id, recorded_at);
+
+
+--
 -- Name: hotkey_ban_audit_hotkey_recorded_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9385,6 +14291,41 @@ CREATE INDEX inference_routing_audit_history_idx ON public.inference_routing_aud
 
 
 --
+-- Name: ix_first_seen_checkpoints_published_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_first_seen_checkpoints_published_at ON public.first_seen_checkpoints USING btree (published_at);
+
+
+--
+-- Name: ix_first_seen_log_entries_artifact_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_first_seen_log_entries_artifact_id ON public.first_seen_log_entries USING btree (artifact_id);
+
+
+--
+-- Name: ix_first_seen_log_entries_source_sha256; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_first_seen_log_entries_source_sha256 ON public.first_seen_log_entries USING btree (source_sha256, seq);
+
+
+--
+-- Name: ix_first_seen_log_entries_tree_sha256; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_first_seen_log_entries_tree_sha256 ON public.first_seen_log_entries USING btree (tree_sha256, seq);
+
+
+--
+-- Name: ix_gamma_route_decisions_created_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_gamma_route_decisions_created_at ON public.gamma_route_decisions USING btree (created_at);
+
+
+--
 -- Name: ix_private_benchmark_preparation_claim; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9413,6 +14354,13 @@ CREATE INDEX miner_device_grants_status_idx ON public.miner_device_grants USING 
 
 
 --
+-- Name: miner_ditto_link_attempts_coldkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX miner_ditto_link_attempts_coldkey_idx ON public.miner_ditto_link_attempts USING btree (miner_coldkey, created_at) WHERE (miner_coldkey IS NOT NULL);
+
+
+--
 -- Name: miner_ditto_link_attempts_hotkey_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9427,6 +14375,48 @@ CREATE INDEX miner_ditto_links_user_idx ON public.miner_ditto_links USING btree 
 
 
 --
+-- Name: miner_github_link_attempts_closed_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX miner_github_link_attempts_closed_created_idx ON public.miner_github_link_attempts USING btree (created_at) WHERE (status = ANY (ARRAY['failed'::text, 'expired'::text]));
+
+
+--
+-- Name: miner_github_link_attempts_hotkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX miner_github_link_attempts_hotkey_idx ON public.miner_github_link_attempts USING btree (hotkey, expires_at);
+
+
+--
+-- Name: miner_github_link_attempts_open_expiry_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX miner_github_link_attempts_open_expiry_idx ON public.miner_github_link_attempts USING btree (expires_at) WHERE (status = ANY (ARRAY['pending'::text, 'identity_verified'::text, 'accepted'::text]));
+
+
+--
+-- Name: miner_github_links_active_github_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX miner_github_links_active_github_key ON public.miner_github_links USING btree (github_user_id) WHERE (revoked_at IS NULL);
+
+
+--
+-- Name: miner_github_links_active_hotkey_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX miner_github_links_active_hotkey_key ON public.miner_github_links USING btree (hotkey) WHERE (revoked_at IS NULL);
+
+
+--
+-- Name: miner_github_links_attempt_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX miner_github_links_attempt_idx ON public.miner_github_links USING btree (link_attempt_id);
+
+
+--
 -- Name: miner_session_tokens_session_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9438,6 +14428,83 @@ CREATE INDEX miner_session_tokens_session_idx ON public.miner_session_tokens USI
 --
 
 CREATE INDEX miner_sessions_hotkey_idx ON public.miner_sessions USING btree (miner_hotkey, expires_at);
+
+
+--
+-- Name: model_context_operator_actions_subject_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_context_operator_actions_subject_idx ON public.model_context_operator_actions USING btree (subject, created_at);
+
+
+--
+-- Name: model_context_runs_open_reference_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_context_runs_open_reference_key ON public.model_context_runs USING btree (season, base_id) WHERE ((kind = 'reference'::text) AND (status = ANY (ARRAY['queued'::text, 'leased'::text])));
+
+
+--
+-- Name: model_context_runs_open_submission_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_context_runs_open_submission_key ON public.model_context_runs USING btree (submission_id, season) WHERE ((kind = 'submission'::text) AND (status = ANY (ARRAY['queued'::text, 'leased'::text])));
+
+
+--
+-- Name: model_context_runs_pending_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_context_runs_pending_idx ON public.model_context_runs USING btree (created_at) WHERE (status = ANY (ARRAY['queued'::text, 'leased'::text]));
+
+
+--
+-- Name: model_context_runs_season_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_context_runs_season_idx ON public.model_context_runs USING btree (season, status);
+
+
+--
+-- Name: model_context_runs_submission_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_context_runs_submission_idx ON public.model_context_runs USING btree (submission_id, season);
+
+
+--
+-- Name: model_context_seasons_open_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_context_seasons_open_key ON public.model_context_seasons USING btree (((closed_at IS NULL))) WHERE (closed_at IS NULL);
+
+
+--
+-- Name: model_context_submissions_hotkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_context_submissions_hotkey_idx ON public.model_context_submissions USING btree (hotkey, created_at DESC);
+
+
+--
+-- Name: model_context_submissions_manifest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_context_submissions_manifest_idx ON public.model_context_submissions USING btree (manifest_sha256);
+
+
+--
+-- Name: model_context_submissions_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_context_submissions_status_idx ON public.model_context_submissions USING btree (status, created_at);
+
+
+--
+-- Name: model_context_submissions_weights_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_context_submissions_weights_idx ON public.model_context_submissions USING btree (weights_sha256);
 
 
 --
@@ -9469,6 +14536,20 @@ CREATE INDEX name_claims_status_idx ON public.name_claims USING btree (netuid, s
 
 
 --
+-- Name: outage_sweep_runs_started_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX outage_sweep_runs_started_idx ON public.outage_sweep_runs USING btree (started_at);
+
+
+--
+-- Name: outage_sweep_runs_version_started_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX outage_sweep_runs_version_started_idx ON public.outage_sweep_runs USING btree (bench_version, started_at);
+
+
+--
 -- Name: owner_attestations_active_pair_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9494,6 +14575,41 @@ CREATE INDEX owner_attestations_lo_idx ON public.owner_attestations USING btree 
 --
 
 CREATE UNIQUE INDEX queue_policy_settings_scope_revision_idx ON public.queue_policy_settings_revisions USING btree (scope, revision);
+
+
+--
+-- Name: readmission_payments_admitted_once; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX readmission_payments_admitted_once ON public.readmission_payments USING btree (agent_id, bench_version) WHERE (outcome = 'admitted'::text);
+
+
+--
+-- Name: readmission_payments_bench_version_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX readmission_payments_bench_version_idx ON public.readmission_payments USING btree (bench_version, created_at);
+
+
+--
+-- Name: readmission_payments_miner_coldkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX readmission_payments_miner_coldkey_idx ON public.readmission_payments USING btree (miner_coldkey, created_at);
+
+
+--
+-- Name: readmission_reservations_expires_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX readmission_reservations_expires_at_idx ON public.readmission_reservations USING btree (expires_at);
+
+
+--
+-- Name: readmission_reservations_miner_coldkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX readmission_reservations_miner_coldkey_idx ON public.readmission_reservations USING btree (miner_coldkey);
 
 
 --
@@ -9651,6 +14767,20 @@ CREATE INDEX screener_nodes_provider_status_idx ON public.screener_nodes USING b
 
 
 --
+-- Name: screener_probe_batteries_agent_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX screener_probe_batteries_agent_idx ON public.screener_probe_batteries USING btree (agent_id, created_at);
+
+
+--
+-- Name: screener_probe_batteries_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX screener_probe_batteries_created_idx ON public.screener_probe_batteries USING btree (created_at);
+
+
+--
 -- Name: screener_provider_settings_environment_revision_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9689,7 +14819,7 @@ CREATE INDEX screening_attempts_agent_started_idx ON public.screening_attempts U
 -- Name: screening_attempts_infra_failed_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX screening_attempts_infra_failed_idx ON public.screening_attempts USING btree (finished_at) WHERE ((status = 'failed'::text) AND (reason_code = ANY (ARRAY['docker-build-infrastructure'::text, 'worker-claim-not-started'::text, 'l2-runtime-evidence-unavailable'::text, 'source-review-adjudicator-key-unavailable'::text])));
+CREATE INDEX screening_attempts_infra_failed_idx ON public.screening_attempts USING btree (finished_at) WHERE ((status = 'failed'::text) AND (reason_code = ANY (ARRAY['docker-build-infrastructure'::text, 'worker-claim-not-started'::text, 'l2-runtime-evidence-unavailable'::text, 'source-review-adjudicator-key-unavailable'::text, 'image-upload-platform-unavailable'::text, 'l2-late-result'::text, 'executor-isolation-unavailable'::text])));
 
 
 --
@@ -9739,6 +14869,13 @@ CREATE UNIQUE INDEX screening_quarantines_one_active_agent_idx ON public.screeni
 --
 
 CREATE INDEX screening_retry_overrides_agent_created_idx ON public.screening_retry_overrides USING btree (agent_id, created_at, override_id);
+
+
+--
+-- Name: screening_review_usage_recorded_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX screening_review_usage_recorded_idx ON public.screening_review_usage USING btree (recorded_at);
 
 
 --
@@ -9868,6 +15005,13 @@ CREATE UNIQUE INDEX svrso_replay_check_idx ON public.screening_verification_repl
 
 
 --
+-- Name: track_share_settings_scope_revision_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX track_share_settings_scope_revision_idx ON public.track_share_settings_revisions USING btree (scope, revision);
+
+
+--
 -- Name: treasury_manual_unfinished; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9896,10 +15040,31 @@ CREATE INDEX trusted_image_builds_queue_idx ON public.trusted_image_builds USING
 
 
 --
+-- Name: unreleased_copy_signals_flagged_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX unreleased_copy_signals_flagged_idx ON public.unreleased_copy_signals USING btree (signal_version, flagged, top_score);
+
+
+--
 -- Name: upload_admission_expires_at_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX upload_admission_expires_at_idx ON public.upload_admission_reservations USING btree (expires_at);
+
+
+--
+-- Name: upload_readmissions_bench_version_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX upload_readmissions_bench_version_idx ON public.upload_readmissions USING btree (bench_version, created_at);
+
+
+--
+-- Name: upload_readmissions_coldkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX upload_readmissions_coldkey_idx ON public.upload_readmissions USING btree (miner_coldkey, created_at);
 
 
 --
@@ -10012,6 +15177,440 @@ CREATE INDEX validator_weight_receipts_ciphertext_idx ON public.validator_weight
 --
 
 CREATE INDEX validator_weights_fold_history_lookup_idx ON public.validator_weights_fold_history USING btree (validator_hotkey, folded_at);
+
+
+--
+-- Name: agent_cla_bindings agent_cla_bindings_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER agent_cla_bindings_immutable BEFORE DELETE OR UPDATE ON public.agent_cla_bindings FOR EACH ROW EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: agent_cla_bindings agent_cla_bindings_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER agent_cla_bindings_no_truncate BEFORE TRUNCATE ON public.agent_cla_bindings FOR EACH STATEMENT EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: airdrop_recipients airdrop_recipients_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER airdrop_recipients_guard BEFORE DELETE OR UPDATE ON public.airdrop_recipients FOR EACH ROW EXECUTE FUNCTION public.airdrop_recipient_guard();
+
+
+--
+-- Name: airdrop_recipients airdrop_recipients_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER airdrop_recipients_no_truncate BEFORE TRUNCATE ON public.airdrop_recipients FOR EACH STATEMENT EXECUTE FUNCTION public.airdrop_no_truncate();
+
+
+--
+-- Name: airdrop_runs airdrop_runs_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER airdrop_runs_guard BEFORE DELETE OR UPDATE ON public.airdrop_runs FOR EACH ROW EXECUTE FUNCTION public.airdrop_run_guard();
+
+
+--
+-- Name: airdrop_runs airdrop_runs_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER airdrop_runs_no_truncate BEFORE TRUNCATE ON public.airdrop_runs FOR EACH STATEMENT EXECUTE FUNCTION public.airdrop_no_truncate();
+
+
+--
+-- Name: bounties bounties_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounties_immutable BEFORE DELETE OR UPDATE ON public.bounties FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounties bounties_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounties_no_truncate BEFORE TRUNCATE ON public.bounties FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_action_nonces bounty_action_nonces_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_action_nonces_immutable BEFORE DELETE OR UPDATE ON public.bounty_action_nonces FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_action_nonces bounty_action_nonces_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_action_nonces_no_truncate BEFORE TRUNCATE ON public.bounty_action_nonces FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_appeal_decisions bounty_appeal_decisions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_appeal_decisions_immutable BEFORE DELETE OR UPDATE ON public.bounty_appeal_decisions FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_appeal_decisions bounty_appeal_decisions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_appeal_decisions_no_truncate BEFORE TRUNCATE ON public.bounty_appeal_decisions FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_appeals bounty_appeals_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_appeals_immutable BEFORE DELETE OR UPDATE ON public.bounty_appeals FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_appeals bounty_appeals_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_appeals_no_truncate BEFORE TRUNCATE ON public.bounty_appeals FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_claim_controls bounty_claim_controls_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_claim_controls_immutable BEFORE DELETE OR UPDATE ON public.bounty_claim_controls FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_claim_controls bounty_claim_controls_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_claim_controls_no_truncate BEFORE TRUNCATE ON public.bounty_claim_controls FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_claims bounty_claims_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_claims_immutable BEFORE DELETE OR UPDATE ON public.bounty_claims FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_claims bounty_claims_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_claims_no_truncate BEFORE TRUNCATE ON public.bounty_claims FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_delivery_facts bounty_delivery_facts_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_delivery_facts_immutable BEFORE DELETE OR UPDATE ON public.bounty_delivery_facts FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_delivery_facts bounty_delivery_facts_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_delivery_facts_no_truncate BEFORE TRUNCATE ON public.bounty_delivery_facts FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_evaluation_decisions bounty_evaluation_decisions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_evaluation_decisions_immutable BEFORE DELETE OR UPDATE ON public.bounty_evaluation_decisions FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_evaluation_decisions bounty_evaluation_decisions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_evaluation_decisions_no_truncate BEFORE TRUNCATE ON public.bounty_evaluation_decisions FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_evaluation_entries bounty_evaluation_entries_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_evaluation_entries_immutable BEFORE DELETE OR UPDATE ON public.bounty_evaluation_entries FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_evaluation_entries bounty_evaluation_entries_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_evaluation_entries_no_truncate BEFORE TRUNCATE ON public.bounty_evaluation_entries FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_events bounty_events_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_events_immutable BEFORE DELETE OR UPDATE ON public.bounty_events FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_events bounty_events_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_events_no_truncate BEFORE TRUNCATE ON public.bounty_events FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_fee_payments bounty_fee_payments_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_fee_payments_immutable BEFORE DELETE OR UPDATE ON public.bounty_fee_payments FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_fee_payments bounty_fee_payments_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_fee_payments_no_truncate BEFORE TRUNCATE ON public.bounty_fee_payments FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_obligation_approvals bounty_obligation_approvals_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_obligation_approvals_immutable BEFORE DELETE OR UPDATE ON public.bounty_obligation_approvals FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_obligation_approvals bounty_obligation_approvals_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_obligation_approvals_no_truncate BEFORE TRUNCATE ON public.bounty_obligation_approvals FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_obligations bounty_obligations_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_obligations_immutable BEFORE DELETE OR UPDATE ON public.bounty_obligations FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_obligations bounty_obligations_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_obligations_no_truncate BEFORE TRUNCATE ON public.bounty_obligations FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_payout_policies bounty_payout_policies_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_payout_policies_immutable BEFORE DELETE OR UPDATE ON public.bounty_payout_policies FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_payout_policies bounty_payout_policies_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_payout_policies_no_truncate BEFORE TRUNCATE ON public.bounty_payout_policies FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_reviewer_assignments bounty_reviewer_assignments_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_reviewer_assignments_immutable BEFORE DELETE OR UPDATE ON public.bounty_reviewer_assignments FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_reviewer_assignments bounty_reviewer_assignments_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_reviewer_assignments_no_truncate BEFORE TRUNCATE ON public.bounty_reviewer_assignments FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_reviews bounty_reviews_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_reviews_immutable BEFORE DELETE OR UPDATE ON public.bounty_reviews FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_reviews bounty_reviews_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_reviews_no_truncate BEFORE TRUNCATE ON public.bounty_reviews FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_revisions bounty_revisions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_revisions_immutable BEFORE DELETE OR UPDATE ON public.bounty_revisions FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_revisions bounty_revisions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_revisions_no_truncate BEFORE TRUNCATE ON public.bounty_revisions FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_rounds bounty_rounds_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_rounds_immutable BEFORE DELETE OR UPDATE ON public.bounty_rounds FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_rounds bounty_rounds_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_rounds_no_truncate BEFORE TRUNCATE ON public.bounty_rounds FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_slot_actions bounty_slot_actions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_slot_actions_immutable BEFORE DELETE OR UPDATE ON public.bounty_slot_actions FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_slot_actions bounty_slot_actions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_slot_actions_no_truncate BEFORE TRUNCATE ON public.bounty_slot_actions FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_slots bounty_slots_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_slots_no_truncate BEFORE TRUNCATE ON public.bounty_slots FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_slots bounty_slots_status_only; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_slots_status_only BEFORE DELETE OR UPDATE ON public.bounty_slots FOR EACH ROW EXECUTE FUNCTION public.bounty_slot_status_only();
+
+
+--
+-- Name: bounty_submissions bounty_submissions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_submissions_immutable BEFORE DELETE OR UPDATE ON public.bounty_submissions FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_submissions bounty_submissions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_submissions_no_truncate BEFORE TRUNCATE ON public.bounty_submissions FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_transfer_reconciliations bounty_transfer_reconciliations_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_transfer_reconciliations_immutable BEFORE DELETE OR UPDATE ON public.bounty_transfer_reconciliations FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_transfer_reconciliations bounty_transfer_reconciliations_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_transfer_reconciliations_no_truncate BEFORE TRUNCATE ON public.bounty_transfer_reconciliations FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_transfers bounty_transfers_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_transfers_no_truncate BEFORE TRUNCATE ON public.bounty_transfers FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_transfers bounty_transfers_outcome_only; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_transfers_outcome_only BEFORE DELETE OR UPDATE ON public.bounty_transfers FOR EACH ROW EXECUTE FUNCTION public.bounty_transfer_outcome_only();
+
+
+--
+-- Name: bounty_withdrawals bounty_withdrawals_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_withdrawals_immutable BEFORE DELETE OR UPDATE ON public.bounty_withdrawals FOR EACH ROW EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: bounty_withdrawals bounty_withdrawals_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bounty_withdrawals_no_truncate BEFORE TRUNCATE ON public.bounty_withdrawals FOR EACH STATEMENT EXECUTE FUNCTION public.bounty_history_immutable();
+
+
+--
+-- Name: cla_settings_revisions cla_settings_revisions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER cla_settings_revisions_immutable BEFORE DELETE OR UPDATE ON public.cla_settings_revisions FOR EACH ROW EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: cla_settings_revisions cla_settings_revisions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER cla_settings_revisions_no_truncate BEFORE TRUNCATE ON public.cla_settings_revisions FOR EACH STATEMENT EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: cla_shadow_uploads cla_shadow_uploads_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER cla_shadow_uploads_immutable BEFORE DELETE OR UPDATE ON public.cla_shadow_uploads FOR EACH ROW EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: cla_shadow_uploads cla_shadow_uploads_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER cla_shadow_uploads_no_truncate BEFORE TRUNCATE ON public.cla_shadow_uploads FOR EACH STATEMENT EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: cla_signatures cla_signatures_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER cla_signatures_immutable BEFORE DELETE OR UPDATE ON public.cla_signatures FOR EACH ROW EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: cla_signatures cla_signatures_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER cla_signatures_no_truncate BEFORE TRUNCATE ON public.cla_signatures FOR EACH STATEMENT EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: cla_versions cla_versions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER cla_versions_immutable BEFORE DELETE OR UPDATE ON public.cla_versions FOR EACH ROW EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: cla_versions cla_versions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER cla_versions_no_truncate BEFORE TRUNCATE ON public.cla_versions FOR EACH STATEMENT EXECUTE FUNCTION public.contributor_identity_immutable();
 
 
 --
@@ -10274,6 +15873,97 @@ CREATE TRIGGER efficiency_cohort_snapshots_curve_guard BEFORE INSERT OR UPDATE O
 
 
 --
+-- Name: first_seen_checkpoints first_seen_checkpoints_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER first_seen_checkpoints_immutable BEFORE DELETE OR UPDATE ON public.first_seen_checkpoints FOR EACH ROW EXECUTE FUNCTION public.guard_first_seen_log_append_only();
+
+
+--
+-- Name: first_seen_checkpoints first_seen_checkpoints_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER first_seen_checkpoints_no_truncate BEFORE TRUNCATE ON public.first_seen_checkpoints FOR EACH STATEMENT EXECUTE FUNCTION public.guard_first_seen_log_append_only();
+
+
+--
+-- Name: first_seen_log_entries first_seen_log_entries_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER first_seen_log_entries_immutable BEFORE DELETE OR UPDATE ON public.first_seen_log_entries FOR EACH ROW EXECUTE FUNCTION public.guard_first_seen_log_append_only();
+
+
+--
+-- Name: first_seen_log_entries first_seen_log_entries_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER first_seen_log_entries_no_truncate BEFORE TRUNCATE ON public.first_seen_log_entries FOR EACH STATEMENT EXECUTE FUNCTION public.guard_first_seen_log_append_only();
+
+
+--
+-- Name: gamma_route_decisions gamma_route_decisions_append_only_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER gamma_route_decisions_append_only_guard BEFORE DELETE OR UPDATE ON public.gamma_route_decisions FOR EACH ROW EXECUTE FUNCTION public.guard_gamma_route_append_only();
+
+
+--
+-- Name: gamma_route_settings_revisions gamma_route_settings_revisions_append_only_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER gamma_route_settings_revisions_append_only_guard BEFORE DELETE OR UPDATE ON public.gamma_route_settings_revisions FOR EACH ROW EXECUTE FUNCTION public.guard_gamma_route_append_only();
+
+
+--
+-- Name: miner_github_action_nonces miner_github_action_nonces_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER miner_github_action_nonces_immutable BEFORE DELETE OR UPDATE ON public.miner_github_action_nonces FOR EACH ROW EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: miner_github_action_nonces miner_github_action_nonces_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER miner_github_action_nonces_no_truncate BEFORE TRUNCATE ON public.miner_github_action_nonces FOR EACH STATEMENT EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: miner_github_link_attempts miner_github_link_attempts_linked_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER miner_github_link_attempts_linked_immutable BEFORE UPDATE ON public.miner_github_link_attempts FOR EACH ROW EXECUTE FUNCTION public.github_link_attempt_linked_immutable();
+
+
+--
+-- Name: miner_github_links miner_github_links_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER miner_github_links_immutable BEFORE DELETE OR UPDATE ON public.miner_github_links FOR EACH ROW EXECUTE FUNCTION public.github_link_revocation_only();
+
+
+--
+-- Name: miner_github_links miner_github_links_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER miner_github_links_no_truncate BEFORE TRUNCATE ON public.miner_github_links FOR EACH STATEMENT EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: miner_github_operator_revocations miner_github_operator_revocations_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER miner_github_operator_revocations_immutable BEFORE DELETE OR UPDATE ON public.miner_github_operator_revocations FOR EACH ROW EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
+-- Name: miner_github_operator_revocations miner_github_operator_revocations_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER miner_github_operator_revocations_no_truncate BEFORE TRUNCATE ON public.miner_github_operator_revocations FOR EACH STATEMENT EXECUTE FUNCTION public.contributor_identity_immutable();
+
+
+--
 -- Name: private_benchmark_datasets private_benchmark_dataset_immutable; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -10344,6 +16034,20 @@ CREATE TRIGGER screening_verification_replay_private_receipts_immutable BEFORE D
 
 
 --
+-- Name: treasury_funding_reconciliations treasury_funding_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER treasury_funding_immutable BEFORE DELETE OR UPDATE ON public.treasury_funding_reconciliations FOR EACH ROW EXECUTE FUNCTION public.reject_treasury_funding_mutation();
+
+
+--
+-- Name: treasury_funding_reconciliations treasury_funding_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER treasury_funding_no_truncate BEFORE TRUNCATE ON public.treasury_funding_reconciliations FOR EACH STATEMENT EXECUTE FUNCTION public.reject_treasury_funding_mutation();
+
+
+--
 -- Name: treasury_public_events treasury_public_events_immutable; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -10397,6 +16101,20 @@ CREATE TRIGGER v13_group_package_registrations_immutable BEFORE DELETE OR UPDATE
 --
 
 CREATE TRIGGER v13_known_benign_control_approvals_immutable BEFORE DELETE OR UPDATE ON public.v13_known_benign_control_approvals FOR EACH ROW EXECUTE FUNCTION public.reject_v13_private_generation_mutation();
+
+
+--
+-- Name: v13_official_control_approvals v13_official_control_approval_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER v13_official_control_approval_immutable BEFORE DELETE OR UPDATE ON public.v13_official_control_approvals FOR EACH ROW EXECUTE FUNCTION public.protect_v13_official_control_approval();
+
+
+--
+-- Name: v13_official_control_images v13_official_control_image_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER v13_official_control_image_immutable BEFORE DELETE OR UPDATE ON public.v13_official_control_images FOR EACH ROW EXECUTE FUNCTION public.protect_v13_official_control_image();
 
 
 --
@@ -10806,6 +16524,14 @@ ALTER TABLE ONLY public.confirmation_retest_authorizations
 
 
 --
+-- Name: confirmation_score_voids confirmation_score_voids_sample_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.confirmation_score_voids
+    ADD CONSTRAINT confirmation_score_voids_sample_fkey FOREIGN KEY (agent_id, bench_version, validator_hotkey, seed, void_generation) REFERENCES public.confirmation_scores(agent_id, bench_version, validator_hotkey, seed, void_generation) ON DELETE CASCADE;
+
+
+--
 -- Name: confirmation_scores confirmation_scores_agent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10918,11 +16644,43 @@ ALTER TABLE ONLY public.admin_activity_outcomes
 
 
 --
+-- Name: agent_cla_bindings fk_agent_cla_bindings_agent_id_agents; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_cla_bindings
+    ADD CONSTRAINT fk_agent_cla_bindings_agent_id_agents FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: agent_cla_bindings fk_agent_cla_bindings_signature_id_cla_signatures; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_cla_bindings
+    ADD CONSTRAINT fk_agent_cla_bindings_signature_id_cla_signatures FOREIGN KEY (signature_id) REFERENCES public.cla_signatures(signature_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: agent_distinctive_items fk_agent_distinctive_items_agent_id_agents; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_distinctive_items
+    ADD CONSTRAINT fk_agent_distinctive_items_agent_id_agents FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
 -- Name: agent_kingship fk_agent_kingship_agent_id_agents; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.agent_kingship
     ADD CONSTRAINT fk_agent_kingship_agent_id_agents FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
+-- Name: airdrop_recipients fk_airdrop_recipients_run_id_airdrop_runs; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.airdrop_recipients
+    ADD CONSTRAINT fk_airdrop_recipients_run_id_airdrop_runs FOREIGN KEY (run_id) REFERENCES public.airdrop_runs(run_id);
 
 
 --
@@ -11003,6 +16761,398 @@ ALTER TABLE ONLY public.benchmark_rollout_members
 
 ALTER TABLE ONLY public.benchmark_rollout_members
     ADD CONSTRAINT fk_benchmark_rollout_members_rollout_id_benchmark_rollouts FOREIGN KEY (rollout_id) REFERENCES public.benchmark_rollouts(rollout_id) ON DELETE CASCADE;
+
+
+--
+-- Name: bounty_appeal_decisions fk_bounty_appeal_decisions_appeal_id_bounty_appeals; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_appeal_decisions
+    ADD CONSTRAINT fk_bounty_appeal_decisions_appeal_id_bounty_appeals FOREIGN KEY (appeal_id) REFERENCES public.bounty_appeals(appeal_id);
+
+
+--
+-- Name: bounty_appeals fk_bounty_appeals_claim_id_bounty_claims; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_appeals
+    ADD CONSTRAINT fk_bounty_appeals_claim_id_bounty_claims FOREIGN KEY (claim_id) REFERENCES public.bounty_claims(claim_id);
+
+
+--
+-- Name: bounty_appeals fk_bounty_appeals_nonce_bounty_action_nonces; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_appeals
+    ADD CONSTRAINT fk_bounty_appeals_nonce_bounty_action_nonces FOREIGN KEY (nonce) REFERENCES public.bounty_action_nonces(nonce);
+
+
+--
+-- Name: bounty_appeals fk_bounty_appeals_subject_event_id_bounty_events; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_appeals
+    ADD CONSTRAINT fk_bounty_appeals_subject_event_id_bounty_events FOREIGN KEY (subject_event_id, claim_id) REFERENCES public.bounty_events(event_id, claim_id);
+
+
+--
+-- Name: bounty_claim_controls fk_bounty_claim_controls_bounty_id_bounties; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_claim_controls
+    ADD CONSTRAINT fk_bounty_claim_controls_bounty_id_bounties FOREIGN KEY (bounty_id) REFERENCES public.bounties(bounty_id);
+
+
+--
+-- Name: bounty_claims fk_bounty_claims_bounty_id_bounty_revisions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_claims
+    ADD CONSTRAINT fk_bounty_claims_bounty_id_bounty_revisions FOREIGN KEY (bounty_id, revision, spec_digest, funding_mode, fee_alpha_rao, fee_escrow_coldkey, fee_escrow_hotkey) REFERENCES public.bounty_revisions(bounty_id, revision, spec_digest, funding_mode, entry_fee_alpha_rao, fee_escrow_coldkey, fee_escrow_hotkey);
+
+
+--
+-- Name: bounty_claims fk_bounty_claims_cla_signature_id_cla_signatures; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_claims
+    ADD CONSTRAINT fk_bounty_claims_cla_signature_id_cla_signatures FOREIGN KEY (cla_signature_id) REFERENCES public.cla_signatures(signature_id);
+
+
+--
+-- Name: bounty_claims fk_bounty_claims_github_link_id_miner_github_links; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_claims
+    ADD CONSTRAINT fk_bounty_claims_github_link_id_miner_github_links FOREIGN KEY (github_link_id) REFERENCES public.miner_github_links(link_id);
+
+
+--
+-- Name: bounty_claims fk_bounty_claims_nonce_bounty_action_nonces; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_claims
+    ADD CONSTRAINT fk_bounty_claims_nonce_bounty_action_nonces FOREIGN KEY (nonce) REFERENCES public.bounty_action_nonces(nonce);
+
+
+--
+-- Name: bounty_claims fk_bounty_claims_slot_id_bounty_slots; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_claims
+    ADD CONSTRAINT fk_bounty_claims_slot_id_bounty_slots FOREIGN KEY (slot_id, bounty_id) REFERENCES public.bounty_slots(slot_id, bounty_id);
+
+
+--
+-- Name: bounty_delivery_facts fk_bounty_delivery_facts_claim_id_bounty_claims; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_delivery_facts
+    ADD CONSTRAINT fk_bounty_delivery_facts_claim_id_bounty_claims FOREIGN KEY (claim_id) REFERENCES public.bounty_claims(claim_id);
+
+
+--
+-- Name: bounty_evaluation_decisions fk_bounty_evaluation_decisions_bounty_id_bounties; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_evaluation_decisions
+    ADD CONSTRAINT fk_bounty_evaluation_decisions_bounty_id_bounties FOREIGN KEY (bounty_id) REFERENCES public.bounties(bounty_id);
+
+
+--
+-- Name: bounty_evaluation_entries fk_bounty_evaluation_entries_bounty_id_bounties; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_evaluation_entries
+    ADD CONSTRAINT fk_bounty_evaluation_entries_bounty_id_bounties FOREIGN KEY (bounty_id) REFERENCES public.bounties(bounty_id);
+
+
+--
+-- Name: bounty_events fk_bounty_events_appeal_id_bounty_appeals; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT fk_bounty_events_appeal_id_bounty_appeals FOREIGN KEY (appeal_id) REFERENCES public.bounty_appeals(appeal_id);
+
+
+--
+-- Name: bounty_events fk_bounty_events_bounty_id_bounties; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT fk_bounty_events_bounty_id_bounties FOREIGN KEY (bounty_id) REFERENCES public.bounties(bounty_id);
+
+
+--
+-- Name: bounty_events fk_bounty_events_bounty_id_bounty_revisions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT fk_bounty_events_bounty_id_bounty_revisions FOREIGN KEY (bounty_id, revision) REFERENCES public.bounty_revisions(bounty_id, revision);
+
+
+--
+-- Name: bounty_events fk_bounty_events_bounty_id_bounty_rounds; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT fk_bounty_events_bounty_id_bounty_rounds FOREIGN KEY (bounty_id, round) REFERENCES public.bounty_rounds(bounty_id, round);
+
+
+--
+-- Name: bounty_events fk_bounty_events_claim_id_bounty_appeals; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT fk_bounty_events_claim_id_bounty_appeals FOREIGN KEY (claim_id, appeal_id) REFERENCES public.bounty_appeals(claim_id, appeal_id);
+
+
+--
+-- Name: bounty_events fk_bounty_events_claim_id_bounty_claims; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT fk_bounty_events_claim_id_bounty_claims FOREIGN KEY (claim_id, bounty_id) REFERENCES public.bounty_claims(claim_id, bounty_id);
+
+
+--
+-- Name: bounty_events fk_bounty_events_claim_id_bounty_obligations; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT fk_bounty_events_claim_id_bounty_obligations FOREIGN KEY (claim_id, obligation_id) REFERENCES public.bounty_obligations(claim_id, obligation_id);
+
+
+--
+-- Name: bounty_events fk_bounty_events_claim_id_bounty_submissions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT fk_bounty_events_claim_id_bounty_submissions FOREIGN KEY (claim_id, submission_id) REFERENCES public.bounty_submissions(claim_id, submission_id);
+
+
+--
+-- Name: bounty_events fk_bounty_events_obligation_id_bounty_obligations; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT fk_bounty_events_obligation_id_bounty_obligations FOREIGN KEY (obligation_id) REFERENCES public.bounty_obligations(obligation_id);
+
+
+--
+-- Name: bounty_events fk_bounty_events_slot_id_bounty_claims; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT fk_bounty_events_slot_id_bounty_claims FOREIGN KEY (slot_id, claim_id) REFERENCES public.bounty_claims(slot_id, claim_id);
+
+
+--
+-- Name: bounty_events fk_bounty_events_slot_id_bounty_slots; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT fk_bounty_events_slot_id_bounty_slots FOREIGN KEY (slot_id, bounty_id) REFERENCES public.bounty_slots(slot_id, bounty_id);
+
+
+--
+-- Name: bounty_events fk_bounty_events_submission_id_bounty_submissions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_events
+    ADD CONSTRAINT fk_bounty_events_submission_id_bounty_submissions FOREIGN KEY (submission_id) REFERENCES public.bounty_submissions(submission_id);
+
+
+--
+-- Name: bounty_fee_payments fk_bounty_fee_payments_claim_id_bounty_claims; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_fee_payments
+    ADD CONSTRAINT fk_bounty_fee_payments_claim_id_bounty_claims FOREIGN KEY (claim_id) REFERENCES public.bounty_claims(claim_id);
+
+
+--
+-- Name: bounty_obligation_approvals fk_bounty_obligation_approvals_obligation_id_bounty_obligations; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_obligation_approvals
+    ADD CONSTRAINT fk_bounty_obligation_approvals_obligation_id_bounty_obligations FOREIGN KEY (obligation_id) REFERENCES public.bounty_obligations(obligation_id);
+
+
+--
+-- Name: bounty_obligation_approvals fk_bounty_obligation_approvals_policy_revision_bounty_p_70ac; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_obligation_approvals
+    ADD CONSTRAINT fk_bounty_obligation_approvals_policy_revision_bounty_p_70ac FOREIGN KEY (policy_revision) REFERENCES public.bounty_payout_policies(revision);
+
+
+--
+-- Name: bounty_obligations fk_bounty_obligations_bounty_id_bounties; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_obligations
+    ADD CONSTRAINT fk_bounty_obligations_bounty_id_bounties FOREIGN KEY (bounty_id) REFERENCES public.bounties(bounty_id);
+
+
+--
+-- Name: bounty_obligations fk_bounty_obligations_claim_id_bounty_claims; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_obligations
+    ADD CONSTRAINT fk_bounty_obligations_claim_id_bounty_claims FOREIGN KEY (claim_id, bounty_id) REFERENCES public.bounty_claims(claim_id, bounty_id);
+
+
+--
+-- Name: bounty_obligations fk_bounty_obligations_claim_id_bounty_fee_payments; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_obligations
+    ADD CONSTRAINT fk_bounty_obligations_claim_id_bounty_fee_payments FOREIGN KEY (claim_id, block_hash, extrinsic_index, payee_coldkey) REFERENCES public.bounty_fee_payments(claim_id, block_hash, extrinsic_index, payer_coldkey);
+
+
+--
+-- Name: bounty_obligations fk_bounty_obligations_claim_id_bounty_submissions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_obligations
+    ADD CONSTRAINT fk_bounty_obligations_claim_id_bounty_submissions FOREIGN KEY (claim_id, submission_id) REFERENCES public.bounty_submissions(claim_id, submission_id);
+
+
+--
+-- Name: bounty_reviewer_assignments fk_bounty_reviewer_assignments_bounty_id_bounties; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_reviewer_assignments
+    ADD CONSTRAINT fk_bounty_reviewer_assignments_bounty_id_bounties FOREIGN KEY (bounty_id) REFERENCES public.bounties(bounty_id);
+
+
+--
+-- Name: bounty_reviews fk_bounty_reviews_claim_id_bounty_claims; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_reviews
+    ADD CONSTRAINT fk_bounty_reviews_claim_id_bounty_claims FOREIGN KEY (claim_id) REFERENCES public.bounty_claims(claim_id);
+
+
+--
+-- Name: bounty_reviews fk_bounty_reviews_claim_id_bounty_submissions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_reviews
+    ADD CONSTRAINT fk_bounty_reviews_claim_id_bounty_submissions FOREIGN KEY (claim_id, submission_id) REFERENCES public.bounty_submissions(claim_id, submission_id);
+
+
+--
+-- Name: bounty_revisions fk_bounty_revisions_bounty_id_bounties; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_revisions
+    ADD CONSTRAINT fk_bounty_revisions_bounty_id_bounties FOREIGN KEY (bounty_id) REFERENCES public.bounties(bounty_id);
+
+
+--
+-- Name: bounty_rounds fk_bounty_rounds_bounty_id_bounty_revisions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_rounds
+    ADD CONSTRAINT fk_bounty_rounds_bounty_id_bounty_revisions FOREIGN KEY (bounty_id, opened_revision) REFERENCES public.bounty_revisions(bounty_id, revision);
+
+
+--
+-- Name: bounty_slot_actions fk_bounty_slot_actions_slot_id_bounty_claims; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_slot_actions
+    ADD CONSTRAINT fk_bounty_slot_actions_slot_id_bounty_claims FOREIGN KEY (slot_id, claim_id) REFERENCES public.bounty_claims(slot_id, claim_id);
+
+
+--
+-- Name: bounty_slot_actions fk_bounty_slot_actions_slot_id_bounty_slots; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_slot_actions
+    ADD CONSTRAINT fk_bounty_slot_actions_slot_id_bounty_slots FOREIGN KEY (slot_id) REFERENCES public.bounty_slots(slot_id);
+
+
+--
+-- Name: bounty_slots fk_bounty_slots_bounty_id_bounty_rounds; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_slots
+    ADD CONSTRAINT fk_bounty_slots_bounty_id_bounty_rounds FOREIGN KEY (bounty_id, round) REFERENCES public.bounty_rounds(bounty_id, round);
+
+
+--
+-- Name: bounty_slots fk_bounty_slots_claim_id_bounty_claims; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_slots
+    ADD CONSTRAINT fk_bounty_slots_claim_id_bounty_claims FOREIGN KEY (claim_id, bounty_id) REFERENCES public.bounty_claims(claim_id, bounty_id);
+
+
+--
+-- Name: bounty_slots fk_bounty_slots_slot_id_bounty_claims; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_slots
+    ADD CONSTRAINT fk_bounty_slots_slot_id_bounty_claims FOREIGN KEY (slot_id, claim_id) REFERENCES public.bounty_claims(slot_id, claim_id);
+
+
+--
+-- Name: bounty_submissions fk_bounty_submissions_claim_id_bounty_claims; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_submissions
+    ADD CONSTRAINT fk_bounty_submissions_claim_id_bounty_claims FOREIGN KEY (claim_id) REFERENCES public.bounty_claims(claim_id);
+
+
+--
+-- Name: bounty_submissions fk_bounty_submissions_nonce_bounty_action_nonces; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_submissions
+    ADD CONSTRAINT fk_bounty_submissions_nonce_bounty_action_nonces FOREIGN KEY (nonce) REFERENCES public.bounty_action_nonces(nonce);
+
+
+--
+-- Name: bounty_transfer_reconciliations fk_bounty_transfer_reconciliations_transfer_id_bounty_transfers; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_transfer_reconciliations
+    ADD CONSTRAINT fk_bounty_transfer_reconciliations_transfer_id_bounty_transfers FOREIGN KEY (transfer_id) REFERENCES public.bounty_transfers(transfer_id);
+
+
+--
+-- Name: bounty_transfers fk_bounty_transfers_obligation_id_bounty_obligations; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_transfers
+    ADD CONSTRAINT fk_bounty_transfers_obligation_id_bounty_obligations FOREIGN KEY (obligation_id) REFERENCES public.bounty_obligations(obligation_id);
+
+
+--
+-- Name: bounty_withdrawals fk_bounty_withdrawals_claim_id_bounty_claims; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_withdrawals
+    ADD CONSTRAINT fk_bounty_withdrawals_claim_id_bounty_claims FOREIGN KEY (claim_id) REFERENCES public.bounty_claims(claim_id);
+
+
+--
+-- Name: bounty_withdrawals fk_bounty_withdrawals_nonce_bounty_action_nonces; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bounty_withdrawals
+    ADD CONSTRAINT fk_bounty_withdrawals_nonce_bounty_action_nonces FOREIGN KEY (nonce) REFERENCES public.bounty_action_nonces(nonce);
+
+
+--
+-- Name: cla_signatures fk_cla_signatures_cla_version_cla_versions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cla_signatures
+    ADD CONSTRAINT fk_cla_signatures_cla_version_cla_versions FOREIGN KEY (cla_version) REFERENCES public.cla_versions(version);
 
 
 --
@@ -11110,6 +17260,30 @@ ALTER TABLE ONLY public.coding_hosted_terminal_reservations
 
 
 --
+-- Name: competition_release_forks fk_competition_release_forks_base_agent_id_agents; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.competition_release_forks
+    ADD CONSTRAINT fk_competition_release_forks_base_agent_id_agents FOREIGN KEY (base_agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
+-- Name: competition_release_forks fk_competition_release_forks_fork_agent_id_agents; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.competition_release_forks
+    ADD CONSTRAINT fk_competition_release_forks_fork_agent_id_agents FOREIGN KEY (fork_agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
+-- Name: competition_source_releases fk_competition_source_releases_agent_id_agents; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.competition_source_releases
+    ADD CONSTRAINT fk_competition_source_releases_agent_id_agents FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
 -- Name: confirmation_inference_requests fk_confirmation_inference_requests_grant_id_confirmatio_7cd5; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11126,11 +17300,171 @@ ALTER TABLE ONLY public.conversation_assessments
 
 
 --
+-- Name: dueling_season_batteries fk_dueling_season_batteries_season_id_dueling_seasons; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dueling_season_batteries
+    ADD CONSTRAINT fk_dueling_season_batteries_season_id_dueling_seasons FOREIGN KEY (season_id) REFERENCES public.dueling_seasons(id) ON DELETE CASCADE;
+
+
+--
+-- Name: dueling_season_commitment_publications fk_dueling_season_commitment_publications_season_id_due_bd00; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dueling_season_commitment_publications
+    ADD CONSTRAINT fk_dueling_season_commitment_publications_season_id_due_bd00 FOREIGN KEY (season_id) REFERENCES public.dueling_seasons(id) ON DELETE CASCADE;
+
+
+--
+-- Name: dueling_slice_preparations fk_dueling_slice_preparations_season_id_dueling_seasons; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dueling_slice_preparations
+    ADD CONSTRAINT fk_dueling_slice_preparations_season_id_dueling_seasons FOREIGN KEY (season_id) REFERENCES public.dueling_seasons(id) ON DELETE CASCADE;
+
+
+--
+-- Name: edge_assignments fk_edge_assignments_digest_edge_objects; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_assignments
+    ADD CONSTRAINT fk_edge_assignments_digest_edge_objects FOREIGN KEY (digest) REFERENCES public.edge_objects(digest);
+
+
+--
+-- Name: edge_assignments fk_edge_assignments_node_id_edge_nodes; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_assignments
+    ADD CONSTRAINT fk_edge_assignments_node_id_edge_nodes FOREIGN KEY (node_id) REFERENCES public.edge_nodes(node_id) ON DELETE CASCADE;
+
+
+--
+-- Name: edge_challenge_slots fk_edge_challenge_slots_node_id_edge_nodes; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_challenge_slots
+    ADD CONSTRAINT fk_edge_challenge_slots_node_id_edge_nodes FOREIGN KEY (node_id) REFERENCES public.edge_nodes(node_id) ON DELETE CASCADE;
+
+
+--
+-- Name: edge_ledger_windows fk_edge_ledger_windows_window_index_edge_window_closures; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.edge_ledger_windows
+    ADD CONSTRAINT fk_edge_ledger_windows_window_index_edge_window_closures FOREIGN KEY (window_index) REFERENCES public.edge_window_closures(window_index);
+
+
+--
 -- Name: emission_eligibility_shadow_records fk_emission_eligibility_shadow_records_agent_id_agents; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.emission_eligibility_shadow_records
     ADD CONSTRAINT fk_emission_eligibility_shadow_records_agent_id_agents FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
+-- Name: generator_case_verdicts fk_generator_case_verdicts_run_id_generator_runs; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_case_verdicts
+    ADD CONSTRAINT fk_generator_case_verdicts_run_id_generator_runs FOREIGN KEY (run_id) REFERENCES public.generator_runs(run_id) ON DELETE CASCADE;
+
+
+--
+-- Name: generator_prescreen_attempts fk_generator_prescreen_attempts_prescreen_index_generat_ff7b; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_prescreen_attempts
+    ADD CONSTRAINT fk_generator_prescreen_attempts_prescreen_index_generat_ff7b FOREIGN KEY (prescreen_index) REFERENCES public.generator_prescreens(prescreen_index) ON DELETE CASCADE;
+
+
+--
+-- Name: generator_prescreen_results fk_generator_prescreen_results_prescreen_index_generato_9426; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_prescreen_results
+    ADD CONSTRAINT fk_generator_prescreen_results_prescreen_index_generato_9426 FOREIGN KEY (prescreen_index) REFERENCES public.generator_prescreens(prescreen_index) ON DELETE CASCADE;
+
+
+--
+-- Name: generator_probe_results fk_generator_probe_results_epoch_generator_probe_epochs; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_probe_results
+    ADD CONSTRAINT fk_generator_probe_results_epoch_generator_probe_epochs FOREIGN KEY (epoch) REFERENCES public.generator_probe_epochs(epoch);
+
+
+--
+-- Name: generator_probe_results fk_generator_probe_results_run_id_generator_runs; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_probe_results
+    ADD CONSTRAINT fk_generator_probe_results_run_id_generator_runs FOREIGN KEY (run_id) REFERENCES public.generator_runs(run_id) ON DELETE CASCADE;
+
+
+--
+-- Name: generator_probe_results fk_generator_probe_results_submission_id_generator_submissions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_probe_results
+    ADD CONSTRAINT fk_generator_probe_results_submission_id_generator_submissions FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
+-- Name: generator_round_attempts fk_generator_round_attempts_round_index_generator_rounds; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_round_attempts
+    ADD CONSTRAINT fk_generator_round_attempts_round_index_generator_rounds FOREIGN KEY (round_index) REFERENCES public.generator_rounds(round_index) ON DELETE CASCADE;
+
+
+--
+-- Name: generator_round_case_verdicts fk_generator_round_case_verdicts_round_index_generator_rounds; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_round_case_verdicts
+    ADD CONSTRAINT fk_generator_round_case_verdicts_round_index_generator_rounds FOREIGN KEY (round_index) REFERENCES public.generator_rounds(round_index) ON DELETE CASCADE;
+
+
+--
+-- Name: generator_round_commitment_publications fk_generator_round_commitment_publications_round_index__ea4c; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_round_commitment_publications
+    ADD CONSTRAINT fk_generator_round_commitment_publications_round_index__ea4c FOREIGN KEY (round_index) REFERENCES public.generator_rounds(round_index) ON DELETE CASCADE;
+
+
+--
+-- Name: generator_round_results fk_generator_round_results_round_index_generator_rounds; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_round_results
+    ADD CONSTRAINT fk_generator_round_results_round_index_generator_rounds FOREIGN KEY (round_index) REFERENCES public.generator_rounds(round_index) ON DELETE CASCADE;
+
+
+--
+-- Name: generator_runs fk_generator_runs_probe_epoch_generator_probe_epochs; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_runs
+    ADD CONSTRAINT fk_generator_runs_probe_epoch_generator_probe_epochs FOREIGN KEY (probe_epoch) REFERENCES public.generator_probe_epochs(epoch);
+
+
+--
+-- Name: generator_runs fk_generator_runs_submission_id_generator_submissions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_runs
+    ADD CONSTRAINT fk_generator_runs_submission_id_generator_submissions FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
+-- Name: generator_source_releases fk_generator_source_releases_submission_id_generator_su_797e; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_source_releases
+    ADD CONSTRAINT fk_generator_source_releases_submission_id_generator_su_797e FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
 
 
 --
@@ -11147,6 +17481,54 @@ ALTER TABLE ONLY public.inference_grants
 
 ALTER TABLE ONLY public.inference_requests
     ADD CONSTRAINT fk_inference_requests_grant_id_inference_grants FOREIGN KEY (grant_id) REFERENCES public.inference_grants(grant_id) ON DELETE CASCADE;
+
+
+--
+-- Name: miner_github_link_attempts fk_miner_github_link_attempts_session_id_miner_sessions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.miner_github_link_attempts
+    ADD CONSTRAINT fk_miner_github_link_attempts_session_id_miner_sessions FOREIGN KEY (session_id) REFERENCES public.miner_sessions(session_id) ON DELETE SET NULL;
+
+
+--
+-- Name: miner_github_links fk_miner_github_links_link_attempt_id_miner_github_link_fb62; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.miner_github_links
+    ADD CONSTRAINT fk_miner_github_links_link_attempt_id_miner_github_link_fb62 FOREIGN KEY (link_attempt_id) REFERENCES public.miner_github_link_attempts(attempt_id);
+
+
+--
+-- Name: miner_github_links fk_miner_github_links_nonce_miner_github_action_nonces; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.miner_github_links
+    ADD CONSTRAINT fk_miner_github_links_nonce_miner_github_action_nonces FOREIGN KEY (nonce) REFERENCES public.miner_github_action_nonces(nonce);
+
+
+--
+-- Name: miner_github_operator_revocations fk_miner_github_operator_revocations_link_id_miner_github_links; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.miner_github_operator_revocations
+    ADD CONSTRAINT fk_miner_github_operator_revocations_link_id_miner_github_links FOREIGN KEY (link_id) REFERENCES public.miner_github_links(link_id);
+
+
+--
+-- Name: model_context_runs fk_model_context_runs_season_model_context_seasons; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_context_runs
+    ADD CONSTRAINT fk_model_context_runs_season_model_context_seasons FOREIGN KEY (season) REFERENCES public.model_context_seasons(season);
+
+
+--
+-- Name: model_context_runs fk_model_context_runs_submission_id_model_context_submissions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_context_runs
+    ADD CONSTRAINT fk_model_context_runs_submission_id_model_context_submissions FOREIGN KEY (submission_id) REFERENCES public.model_context_submissions(submission_id) ON DELETE CASCADE;
 
 
 --
@@ -11406,6 +17788,14 @@ ALTER TABLE ONLY public.treasury_verified_receipts
 
 
 --
+-- Name: unreleased_copy_signals fk_unreleased_copy_signals_agent_id_agents; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.unreleased_copy_signals
+    ADD CONSTRAINT fk_unreleased_copy_signals_agent_id_agents FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
 -- Name: v13_group_package_registrations fk_v13_group_package_registrations_group_id_v13_private_cf73; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11427,6 +17817,22 @@ ALTER TABLE ONLY public.v13_known_benign_control_approvals
 
 ALTER TABLE ONLY public.v13_known_benign_control_approvals
     ADD CONSTRAINT fk_v13_known_benign_control_approvals_attempt_id_screen_70b4 FOREIGN KEY (attempt_id) REFERENCES public.screening_attempts(attempt_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: v13_official_control_approvals fk_v13_official_control_approvals_control_id_v13_offici_028d; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.v13_official_control_approvals
+    ADD CONSTRAINT fk_v13_official_control_approvals_control_id_v13_offici_028d FOREIGN KEY (control_id) REFERENCES public.v13_official_control_images(control_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: v13_official_control_images fk_v13_official_control_images_fixture_id_screener_l2_r_4a8c; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.v13_official_control_images
+    ADD CONSTRAINT fk_v13_official_control_images_fixture_id_screener_l2_r_4a8c FOREIGN KEY (fixture_id) REFERENCES public.screener_l2_report_canaries(canary_id) ON DELETE RESTRICT;
 
 
 --
@@ -11526,6 +17932,38 @@ ALTER TABLE ONLY public.v13_replay_private_generation_groups
 
 
 --
+-- Name: generator_distinctive_items generator_distinctive_items_submission_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_distinctive_items
+    ADD CONSTRAINT generator_distinctive_items_submission_id_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
+-- Name: generator_submission_payments generator_submission_payments_submission_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_submission_payments
+    ADD CONSTRAINT generator_submission_payments_submission_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: generator_unreleased_copy_signals generator_unreleased_copy_signals_submission_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_unreleased_copy_signals
+    ADD CONSTRAINT generator_unreleased_copy_signals_submission_id_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
+-- Name: harness_memory_observations harness_memory_observations_agent_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.harness_memory_observations
+    ADD CONSTRAINT harness_memory_observations_agent_fkey FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
 -- Name: miner_device_grants miner_device_grants_client_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11579,6 +18017,30 @@ ALTER TABLE ONLY public.miner_session_tokens
 
 ALTER TABLE ONLY public.name_claim_endorsements
     ADD CONSTRAINT name_claim_endorsements_claim_id_fkey FOREIGN KEY (claim_id) REFERENCES public.name_claims(claim_id) ON DELETE CASCADE;
+
+
+--
+-- Name: readmission_payments readmission_payments_agent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.readmission_payments
+    ADD CONSTRAINT readmission_payments_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: readmission_payments readmission_payments_rollout_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.readmission_payments
+    ADD CONSTRAINT readmission_payments_rollout_id_fkey FOREIGN KEY (rollout_id) REFERENCES public.benchmark_rollouts(rollout_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: readmission_reservations readmission_reservations_agent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.readmission_reservations
+    ADD CONSTRAINT readmission_reservations_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
 
 
 --
@@ -11686,6 +18148,30 @@ ALTER TABLE ONLY public.screener_node_channel_settings_revisions
 
 
 --
+-- Name: screener_probe_batteries screener_probe_batteries_agent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.screener_probe_batteries
+    ADD CONSTRAINT screener_probe_batteries_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
+-- Name: screener_probe_batteries screener_probe_batteries_attempt_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.screener_probe_batteries
+    ADD CONSTRAINT screener_probe_batteries_attempt_id_fkey FOREIGN KEY (attempt_id) REFERENCES public.screening_attempts(attempt_id) ON DELETE CASCADE;
+
+
+--
+-- Name: screener_probe_batteries screener_probe_batteries_settings_revision_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.screener_probe_batteries
+    ADD CONSTRAINT screener_probe_batteries_settings_revision_fkey FOREIGN KEY (settings_revision) REFERENCES public.screener_review_settings_revisions(revision) ON DELETE RESTRICT;
+
+
+--
 -- Name: screener_shadow_reviews screener_shadow_reviews_agent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11723,6 +18209,14 @@ ALTER TABLE ONLY public.screening_attempts
 
 ALTER TABLE ONLY public.screening_attempts
     ADD CONSTRAINT screening_attempts_duplicate_of_fkey FOREIGN KEY (duplicate_of) REFERENCES public.agents(agent_id) ON DELETE SET NULL;
+
+
+--
+-- Name: screening_attempts screening_attempts_lineage_parent_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.screening_attempts
+    ADD CONSTRAINT screening_attempts_lineage_parent_fkey FOREIGN KEY (lineage_parent_agent_id) REFERENCES public.agents(agent_id) ON DELETE RESTRICT;
 
 
 --
@@ -11787,6 +18281,22 @@ ALTER TABLE ONLY public.screening_retry_overrides
 
 ALTER TABLE ONLY public.screening_retry_overrides
     ADD CONSTRAINT screening_retry_overrides_review_settings_revision_fkey FOREIGN KEY (review_settings_revision) REFERENCES public.screener_review_settings_revisions(revision) ON DELETE RESTRICT;
+
+
+--
+-- Name: screening_review_usage screening_review_usage_agent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.screening_review_usage
+    ADD CONSTRAINT screening_review_usage_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
+-- Name: screening_review_usage screening_review_usage_attempt_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.screening_review_usage
+    ADD CONSTRAINT screening_review_usage_attempt_id_fkey FOREIGN KEY (attempt_id) REFERENCES public.screening_attempts(attempt_id) ON DELETE CASCADE;
 
 
 --
@@ -11859,6 +18369,22 @@ ALTER TABLE ONLY public.submission_source_reviews
 
 ALTER TABLE ONLY public.screening_verification_replays
     ADD CONSTRAINT svrp_process_key_fk FOREIGN KEY (process_key_sha256) REFERENCES public.screener_replay_process_keys(key_sha256);
+
+
+--
+-- Name: upload_readmissions upload_readmissions_agent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.upload_readmissions
+    ADD CONSTRAINT upload_readmissions_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES public.agents(agent_id) ON DELETE CASCADE;
+
+
+--
+-- Name: upload_readmissions upload_readmissions_lineage_agent_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.upload_readmissions
+    ADD CONSTRAINT upload_readmissions_lineage_agent_id_fkey FOREIGN KEY (lineage_agent_id) REFERENCES public.agents(agent_id) ON DELETE RESTRICT;
 
 
 --

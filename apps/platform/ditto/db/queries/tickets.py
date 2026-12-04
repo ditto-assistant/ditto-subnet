@@ -22,7 +22,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
-from sqlalchemy import and_, func, select, text, tuple_
+from sqlalchemy import and_, func, or_, select, text, tuple_
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.benchmark_contract import benchmark_contract
@@ -53,6 +53,7 @@ from ditto.db.queries.queue_order import (
     owner_live_lease_agent_ids,
     queue_candidate_predicate,
     queue_order_terms,
+    queue_score_season_scope,
     quorum_capable_validator_hotkeys,
     resolve_fifo_start_at,
     resolve_owner_linkage,
@@ -144,6 +145,103 @@ def retry_budget_spent() -> ColumnElement[bool]:
         ValidatorTicket.attempt_count
         >= (MAX_ATTEMPTS_PER_VERSION + ValidatorTicket.manual_retry_grants),
     )
+
+
+# Generator-round leases share the canonical ``(agent, version, validator)``
+# row but are never scoring work. ``attempt_count`` counts only scoring leases:
+# a round lease never increments it, and a row a round lease created starts at
+# zero. So a zero-attempt row is one no scoring lane has ever leased, and it
+# must read exactly like a missing row to every retry and quorum surface.
+#
+# Unlike a benchmark canary, a round may also lease a row that already carries
+# canonical history. That history (its real attempt count, grants and parked
+# outage resume) is left intact and keeps counting; only the round lease
+# itself is excluded.
+
+
+def is_round_only_ticket(ticket: ValidatorTicket) -> bool:
+    """A row only generator-round leases have used: no scoring history."""
+    return ticket.purpose == TicketPurpose.GENERATOR_ROUND and ticket.attempt_count == 0
+
+
+def counts_toward_scoring_retry(ticket: ValidatorTicket) -> bool:
+    """Whether this row belongs in canonical scoring retry accounting.
+
+    Benchmark canaries never do. A live generator-round lease is not scoring
+    work, and a round-only row has no scoring history to account for. A
+    finished round lease on a row with prior scoring history still counts,
+    because that history is the canonical one.
+    """
+    if ticket.purpose == TicketPurpose.BENCHMARK_CANARY:
+        return False
+    if ticket.purpose == TicketPurpose.GENERATOR_ROUND:
+        return ticket.status != TicketStatus.ISSUED and ticket.attempt_count > 0
+    return True
+
+
+def generator_round_free_ticket() -> ColumnElement[bool]:
+    """Rows that hold no scoring evidence because of generator rounds.
+
+    False for a live generator-round lease and for a round-only row; true for
+    everything else, including canaries (callers exclude those on their own
+    terms) and a finished round lease on a row with prior scoring history.
+    """
+    return or_(
+        ValidatorTicket.purpose != TicketPurpose.GENERATOR_ROUND,
+        and_(
+            ValidatorTicket.status != TicketStatus.ISSUED,
+            ValidatorTicket.attempt_count > 0,
+        ),
+    )
+
+
+def scoring_retry_ticket() -> ColumnElement[bool]:
+    """SQL twin of :func:`counts_toward_scoring_retry`."""
+    return and_(
+        ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+        generator_round_free_ticket(),
+    )
+
+
+# Lanes that pin a dataset of their own on the shared (agent, version,
+# validator) row instead of the validator-identity seed a scoring lease uses.
+_FOREIGN_DATASET_PIN_PURPOSES = frozenset(
+    {TicketPurpose.GENERATOR_ROUND, TicketPurpose.CONTINUAL_RETEST}
+)
+
+
+def release_foreign_dataset_pin(ticket: ValidatorTicket) -> None:
+    """Drop another lane's dataset pin before a scoring lane reuses a row.
+
+    A generator round pins the round's dataset, and a continual retest pins
+    its shared wave seed, on the same row a canonical score uses (the retest
+    row closes ``scored`` still holding that seed). A scoring lease re-derives
+    its seed from the agent's dataset block and this validator's identity at
+    job time, so clearing the pin restores exactly the one the prior scoring
+    lease held. Without this, the job is refused on every poll because its
+    seed does not match the validator identity. No-op for any other purpose.
+    """
+    if ticket.purpose not in _FOREIGN_DATASET_PIN_PURPOSES:
+        return
+    ticket.seed = None
+    ticket.dataset_sha256 = None
+    ticket.seed_block = None
+    ticket.seed_block_hash = None
+
+
+def finish_generator_round_ticket(ticket: ValidatorTicket) -> None:
+    """Close a generator-round lease without leaving scoring evidence behind.
+
+    A round-only row closes ``expired`` with no cooldown, so it occupies no
+    quorum slot and blocks no later scoring lease: it reads as no row at all. A
+    row with prior scoring history closes ``scored`` as it always has, which
+    keeps that validator off a canonical reissue it was already barred from.
+    Never touches ``attempt_count``, grants, or failure evidence.
+    """
+    ticket.status = (
+        TicketStatus.EXPIRED if ticket.attempt_count == 0 else TicketStatus.SCORED
+    )
+    ticket.retry_after = None
 
 
 # ``EMISSION_CONTENDER_COUNT`` and ``PROVISIONAL_CONTENDER_LANE_SIZE`` now live
@@ -395,6 +493,12 @@ async def expire_overdue_tickets(session: AsyncSession, *, now: datetime) -> int
         .all()
     )
     for ticket in overdue:
+        if ticket.purpose == TicketPurpose.GENERATOR_ROUND:
+            # A round run is not a scoring attempt, so its lapse starts no
+            # scoring cooldown on the shared row.
+            ticket.status = TicketStatus.EXPIRED
+            ticket.retry_after = None
+            continue
         ticket.status = TicketStatus.EXPIRED
         # Cooldown begins at the lease deadline, not whenever a later sweep
         # happens to notice it.
@@ -404,6 +508,37 @@ async def expire_overdue_tickets(session: AsyncSession, *, now: datetime) -> int
             else _as_utc(ticket.deadline) + RETRY_COOLDOWN
         )
     return len(overdue)
+
+
+async def live_ticket_for_agent_on_validator(
+    session: AsyncSession,
+    *,
+    agent_id: UUID,
+    validator_hotkey: str,
+    now: datetime,
+    other_than_bench_version: int | None = None,
+) -> ValidatorTicket | None:
+    """A live lease this validator already holds on this agent, at any version.
+
+    Ticket identity is ``(agent, bench_version, validator)``, so two lanes at
+    different versions (a v13 generator round and a v14 rollout or canary
+    lease) could both be live for one agent on one validator. The validator's
+    ``GET /agent/{id}/artifact`` names only the agent, so it would get either
+    lease's version and refuse the other run as a version mismatch. Every
+    issuer calls this under the agent row lock and leases nothing while one
+    exists.
+    """
+    statement = select(ValidatorTicket).where(
+        ValidatorTicket.agent_id == agent_id,
+        ValidatorTicket.validator_hotkey == validator_hotkey,
+        ValidatorTicket.status == TicketStatus.ISSUED,
+        ValidatorTicket.deadline > now,
+    )
+    if other_than_bench_version is not None:
+        statement = statement.where(
+            ValidatorTicket.bench_version != other_than_bench_version
+        )
+    return await session.scalar(statement.limit(1))
 
 
 async def issue_ticket(
@@ -633,6 +768,9 @@ async def issue_ticket(
         provisional_contender_floor=provisional_contender_floor,
         completion_first=completion_first,
         validator_hotkey=validator_hotkey,
+        score_season_scope=await queue_score_season_scope(
+            session, bench_version=bench_version
+        ),
     )
     # Lock one candidate Agent row before counting its tickets. The recount is a
     # separate statement after the lock is acquired, so under Postgres READ
@@ -855,7 +993,8 @@ async def issue_ticket(
                 ValidatorTicket.agent_id == agent_id,
                 ValidatorTicket.bench_version == bench_version,
                 ValidatorTicket.status.in_(_LIVE_TICKET_STATUSES),
-                ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+                # A live round lease will never produce a quorum score.
+                scoring_retry_ticket(),
             )
         )
         if (occupied or 0) >= SCORING_QUORUM:
@@ -911,6 +1050,21 @@ async def issue_ticket(
                 # queue one validator (or one miner) can hold at once.
                 skipped.append(agent_id)
                 continue
+        # Under the agent row lock: a live lease at another bench version (a
+        # generator round, a canary, a rollout era) would make this agent's
+        # artifact fetch on this validator ambiguous. Serve other work.
+        if (
+            await live_ticket_for_agent_on_validator(
+                session,
+                agent_id=agent_id,
+                validator_hotkey=validator_hotkey,
+                now=now,
+                other_than_bench_version=bench_version,
+            )
+            is not None
+        ):
+            skipped.append(agent_id)
+            continue
         break
 
     ticket = await session.get(
@@ -944,6 +1098,10 @@ async def issue_ticket(
             ticket.seed_block_hash = None
             ticket.provider_outage_epoch = None
             ticket.provider_outage_attempted_epoch = None
+        else:
+            # ``attempt_count`` already counts only scoring leases, so it
+            # continues from its true value below.
+            release_foreign_dataset_pin(ticket)
         ticket.status = TicketStatus.ISSUED
         ticket.purpose = TicketPurpose.CANONICAL_QUORUM
         ticket.purpose_revision += 1
@@ -980,6 +1138,8 @@ async def issue_ticket(
                 grant.broker_public_key = None
                 grant.active_requests = 0
                 grant.embedding_active_requests = 0
+                grant.decision_active_requests = 0
+                grant.seed_active_requests = 0
                 grant.updated_at = now
             ticket.provider_outage_attempted_epoch = parked_epoch
         ticket.provider_outage_epoch = None
@@ -1102,6 +1262,13 @@ async def issue_confirmation_ticket(
     )
     if agent is None or agent.status not in {AgentStatus.SCORED, AgentStatus.LIVE}:
         return None
+    if (
+        await live_ticket_for_agent_on_validator(
+            session, agent_id=agent_id, validator_hotkey=validator_hotkey, now=now
+        )
+        is not None
+    ):
+        return None
     # Confirmation evidence is append-only and never changes the canonical k=3
     # Score rows, so any permitted validator may contribute the shared wave.
     # Restricting this to the original three scorers strands healthy validators
@@ -1187,6 +1354,146 @@ async def issue_confirmation_ticket(
     return ticket
 
 
+async def issue_generator_round_ticket(
+    session: AsyncSession,
+    *,
+    agent_id: UUID,
+    validator_hotkey: str,
+    now: datetime,
+    ttl: timedelta,
+    seed: int,
+    dataset_sha256: str,
+    slot_id: str,
+    bench_version: int,
+) -> ValidatorTicket | None:
+    """Lease a generator-round panel run on the agent's existing ticket row.
+
+    ``bench_version`` is the round's frozen contract; the lease uses the
+    agent's ``(agent, bench_version, validator)`` row. Same rails as
+    :func:`issue_confirmation_ticket`: one live lease per ``(validator,
+    slot)``, the immutable V13 scorer pin for a v13 round (as every other v13
+    lane applies it), never repurposing an operator-authorized replacement,
+    and only finalized (scored or live) agents, whose canonical quorum is
+    already complete. The purpose is
+    ``generator_round``, so no agent-score endpoint will accept the lease.
+    ``attempt_count`` and the retry grants are left untouched: a round run is
+    not a scoring attempt and must never consume the agent's retry budget. A
+    row this lane creates therefore starts at ``attempt_count = 0`` (no scoring
+    lease yet), so a later canonical or continual-retest lease on it is that
+    validator's first scoring attempt. See :func:`counts_toward_scoring_retry`.
+    """
+    await lock_validator_slot(
+        session, validator_hotkey=validator_hotkey, slot_id=slot_id
+    )
+    await expire_overdue_tickets(session, now=now)
+    if bench_version == 13:
+        from ditto.api_server.v13_scorer_cohort import pinned_validator_allowed
+
+        if not await pinned_validator_allowed(
+            session, hotkey=validator_hotkey, now=now
+        ):
+            return None
+    if (
+        await live_v9_confirmation_slot_ticket(
+            session, validator_hotkey=validator_hotkey, slot_id=slot_id, now=now
+        )
+        is not None
+    ):
+        return None
+    agent = await session.scalar(
+        select(Agent).where(Agent.agent_id == agent_id).with_for_update()
+    )
+    if agent is None or agent.status not in {AgentStatus.SCORED, AgentStatus.LIVE}:
+        return None
+    # Checked under the agent lock: two requests for this agent on different
+    # slots both pass an earlier check, and the second would then overwrite
+    # the first's freshly issued lease on the shared ticket row.
+    live = await session.scalar(
+        select(ValidatorTicket)
+        .where(
+            ValidatorTicket.validator_hotkey == validator_hotkey,
+            ValidatorTicket.status == TicketStatus.ISSUED,
+            ValidatorTicket.deadline > now,
+            # Any live lease on this agent, whatever its version: a v14
+            # rollout or canary lease beside a v13 round run makes the
+            # validator's artifact fetch ambiguous
+            # (live_ticket_for_agent_on_validator).
+            (ValidatorTicket.slot_id == slot_id)
+            | (ValidatorTicket.agent_id == agent_id),
+        )
+        .limit(1)
+        .with_for_update()
+    )
+    if live is not None:
+        return None
+    latest_retest = await get_latest_score_retest_event(
+        session, agent_id=agent_id, validator_hotkey=validator_hotkey
+    )
+    if (
+        latest_retest is not None
+        and latest_retest.event == EVENT_SCORE_RETEST_REQUESTED
+    ):
+        return None
+    ticket = await session.get(
+        ValidatorTicket, (agent_id, bench_version, validator_hotkey)
+    )
+    if ticket is not None and ticket.retry_after is not None:
+        retry_after = ticket.retry_after
+        if retry_after.tzinfo is None:
+            retry_after = retry_after.replace(tzinfo=UTC)
+        if retry_after > now:
+            return None
+    if ticket is None:
+        ticket = ValidatorTicket(
+            agent_id=agent_id,
+            validator_hotkey=validator_hotkey,
+            slot_id=slot_id,
+            status=TicketStatus.ISSUED,
+            purpose=TicketPurpose.GENERATOR_ROUND,
+            purpose_revision=1,
+            issued_at=now,
+            deadline=now + ttl,
+            bench_version=bench_version,
+            seed=seed,
+            dataset_sha256=dataset_sha256,
+            # ``attempt_count`` counts scoring leases only. This row has had
+            # none, so it carries no retry history: it reads as no row to
+            # every retry and quorum surface until a scoring lane leases it.
+            attempt_count=0,
+            manual_retry_grants=0,
+            retry_after=None,
+            legacy_completion_allowed=False,
+        )
+        session.add(ticket)
+    else:
+        if ticket.purpose == TicketPurpose.BENCHMARK_CANARY:
+            # A canary's attempt and failure evidence is not scoring history.
+            # Carried onto a round lease, it would turn the row into one with
+            # a spent scoring attempt that closes ``scored`` and fills a quorum
+            # slot, so drop it the way the scoring lanes do on reuse.
+            ticket.attempt_count = 0
+            ticket.manual_retry_grants = 0
+            ticket.failure_reason = None
+            ticket.failure_detail = None
+            ticket.failed_at = None
+            ticket.provider_outage_epoch = None
+            ticket.provider_outage_attempted_epoch = None
+        ticket.status = TicketStatus.ISSUED
+        ticket.purpose = TicketPurpose.GENERATOR_ROUND
+        ticket.purpose_revision += 1
+        ticket.legacy_completion_allowed = False
+        ticket.slot_id = slot_id
+        ticket.issued_at = now
+        ticket.deadline = now + ttl
+        ticket.seed = seed
+        ticket.dataset_sha256 = dataset_sha256
+        ticket.seed_block = None
+        ticket.seed_block_hash = None
+        ticket.retry_after = None
+    await session.flush()
+    return ticket
+
+
 async def get_open_ticket(
     session: AsyncSession,
     *,
@@ -1200,15 +1507,24 @@ async def get_open_ticket(
 ) -> ValidatorTicket | None:
     """Return the validator's live ticket matching the signed lease.
 
-    ``bench_version=None`` is reserved for signed heartbeat progress, where the
-    exact lease deadline identifies work across benchmark versions. The
-    one-issued-ticket-per-validator index keeps that cross-version lookup
-    unambiguous.
+    ``bench_version=None`` is the cross-version lookup used by signed heartbeat
+    progress and ``fail_job``, which name a lease only by agent and deadline.
+    Nothing in the schema makes that unique: ``(agent, bench_version,
+    validator)`` is the primary key and
+    ``validator_tickets_one_issued_per_validator_slot_idx`` is unique on
+    ``(validator_hotkey, slot_id)``, so one validator can hold issued rows at
+    two versions on two slots (an unswept overdue lease beside a fresh one, or
+    any pair that predates the issuer-side refusal). The signed deadline is
+    therefore part of the SQL predicate, not a check on whichever row the
+    database happened to return first, and a lookup that still matches more
+    than one row resolves to nothing rather than to an arbitrary lease.
     """
     statement = select(ValidatorTicket).where(
         ValidatorTicket.agent_id == agent_id,
         ValidatorTicket.validator_hotkey == validator_hotkey,
         ValidatorTicket.status == TicketStatus.ISSUED,
+        ValidatorTicket.deadline == _as_utc(deadline).astimezone(UTC),
+        ValidatorTicket.deadline > _as_utc(now).astimezone(UTC),
     )
     if bench_version is not None:
         statement = statement.where(ValidatorTicket.bench_version == bench_version)
@@ -1216,14 +1532,10 @@ async def get_open_ticket(
         statement = statement.where(ValidatorTicket.slot_id == slot_id)
     if for_update:
         statement = statement.with_for_update()
-    ticket = await session.scalar(statement)
-    if (
-        ticket is None
-        or _as_utc(ticket.deadline) <= now
-        or _as_utc(ticket.deadline) != _as_utc(deadline)
-    ):
+    matches = (await session.scalars(statement.limit(2))).all()
+    if len(matches) != 1:
         return None
-    return ticket
+    return matches[0]
 
 
 async def get_live_slot_ticket(

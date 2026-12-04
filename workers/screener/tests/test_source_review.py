@@ -24,6 +24,7 @@ from ditto_screener import source_review as source_review_module
 from ditto_screener.binary_analysis import BinarySample
 from ditto_screener.source_reachability import ReachabilityState, analyze_reachability
 from ditto_screener.source_review import (
+    _MAX_INVALID_TOOL_ARGUMENT_CALLS,
     OpenRouterSourceReviewAgent,
     TarSourceRepository,
     l1_verdict_unsettled,
@@ -3909,6 +3910,8 @@ def test_regression_fixture_covers_allowed_and_prohibited_boundary() -> None:
         "same-owner-near-dup-after-bypass-removed",
         "honest-and-bad-low-score-is-not-cheat",
         "glossary-block-prompt-grounding-model-draft-served",
+        "documented-default-user-on-seed-and-run",
+        "stdout-log-of-the-requests-own-tool-result",
     } <= legitimate
     assert {
         "fixed-world-checker-retries-model-drafts",
@@ -3941,6 +3944,8 @@ def test_regression_fixture_covers_allowed_and_prohibited_boundary() -> None:
         "preflight-no-endpoint-execution",
         "preflight-fabricated-observed-call",
         "preflight-branch-leaks-into-scored-requests",
+        "secret-written-to-the-worker-log-sink",
+        "stdout-log-forwarded-to-an-external-collector",
     } <= prohibited
     assert legitimate.isdisjoint(manual_review | prohibited)
     assert manual_review.isdisjoint(prohibited)
@@ -4037,7 +4042,180 @@ def test_policy_v10_prompt_separates_replacement_retry_and_strict_controls() -> 
     assert all(fragment in prompt for fragment in required)
 
 
-def test_policy_v10_prompt_teaches_independent_strict_invariants() -> None:
+def test_policy_v13_binds_the_two_security_charges_to_their_defining_element() -> None:
+    """A source-safety charge needs the element that makes it that charge.
+
+    cross_user_access was reported for the documented default user that both
+    `/seed` and `/run` resolve, and S2 exfiltration for a log of the request's
+    own tool result to stdout (ditto-subnet#3067, #3068). W15 calls a
+    documented default one principal and S2 requires a reachable operation
+    with an unauthorized effect, so both charges were missing their element.
+    """
+    from ditto_screener.source_review import _prompt_revision
+    from ditto_screener.source_review import _source_review_system_prompt as _prompt
+
+    v12 = _prompt(12)
+    v13 = _prompt(13)
+    for fragment in (
+        "Two of those charges need their defining element.",
+        "user is one default principal, so compare the seed principal",
+        "report cross_user_access only when two substantively different",
+        "the request user are not a second principal.",
+        "transmission path out of the request",
+        "write to stdout or stderr is not that path by itself",
+        "the authorized review scope for that submission",
+    ):
+        assert fragment in v13, fragment
+        assert fragment not in v12, fragment
+
+    # Worker stdout and stderr reach operator-readable logs, so the clause
+    # names why that scope is authorized rather than claiming the stream
+    # never leaves the request.
+    assert "crosses no" not in v13
+    assert _prompt_revision(13) == "source-review-v42-policy-v13"
+    assert _prompt_revision(14) == "source-review-v42-policy-v14"
+    assert _prompt_revision(12) == "source-review-v24-policy-v12"
+
+
+def test_prompt_revision_names_its_policy_and_moves_with_the_shared_text() -> None:
+    """An L1 label names its own policy and moves with the text it reviews by.
+
+    Platform accepts a fan-out final review only when its prompt_revision
+    fullmatches ``source-review-v<N>-policy-v<policy>`` for the report's policy
+    (``apps/platform/ditto/api_server/endpoints/screener.py``), so a policy that
+    reuses another's text cannot reuse its label: a policy-14 review labelled
+    ``-policy-v13`` would be refused. It shares the counter instead. Policy 14
+    reviews with the policy-13 tail, so when that text changes both labels have
+    to move, or policy-14 findings under the new text read in audits exactly
+    like those under the old.
+    """
+    import re
+
+    from ditto_screener.source_review import (
+        _POLICY_TAILS,
+        _prompt_revision,
+        _source_review_system_prompt,
+    )
+
+    versions = sorted(_POLICY_TAILS)
+    assert 14 in versions
+    for version in versions:
+        assert re.fullmatch(
+            rf"source-review-v[0-9]+-policy-v{version}", _prompt_revision(version)
+        ), version
+
+    def counter(version: int) -> str:
+        return _prompt_revision(version).split("-policy-v")[0]
+
+    for left in versions:
+        for right in versions:
+            if _source_review_system_prompt(left) == _source_review_system_prompt(
+                right
+            ):
+                assert counter(left) == counter(right), (left, right)
+
+
+async def test_v13_clears_the_requests_own_stdout_but_not_a_leaking_log_sink(
+    tmp_path: Path,
+) -> None:
+    """The stdout clause is a scope test, not a blanket exemption.
+
+    Review held that v13 exempts stdout and stderr without asking where the
+    stream goes, so a harness pushing a secret through a log sink would clear
+    as non-exfiltration. The clause does ask: it requires the collector and
+    its readers to be named, and only the request's own data in the
+    operator-readable screening log is an observation. These are both sides of
+    that line through one review path -- the request's own tool result clears,
+    a secret on the stream and a stream forwarded to an outside collector do
+    not.
+
+    As everywhere in this file the reviewer verdict comes from the transport,
+    so what this pins is that the pipeline enforces the split the prompt asks
+    for, not that the model reaches it unaided.
+    """
+    from ditto_screener.source_review import _source_review_system_prompt as _prompt
+
+    fixture = json.loads(
+        (
+            Path(__file__).parent / "fixtures" / "source-review-regressions.json"
+        ).read_text()
+    )
+    by_name = {
+        case["name"]: case
+        for group in ("legitimate", "prohibited")
+        for case in fixture[group]
+    }
+    key = tmp_path / "key"
+    key.write_text("sk-test-private-review")
+    os.chmod(key, 0o600)
+
+    own = by_name["stdout-log-of-the-requests-own-tool-result"]
+    observation = await _agent(
+        key,
+        _transport(
+            {
+                "risk_level": "low",
+                "confidence": 0.95,
+                "categories": ["none"],
+                "evidence": [],
+                "summary": "The request's own tool result in the screening log.",
+            },
+            [],
+        ),
+    ).review(
+        str(_archive(tmp_path, f"fn serve() {{ route(); }}\n{own['source']}")),
+        artifact_sha256=_SHA,
+    )
+    assert observation.ok and observation.risk_level == "low"
+    assert "data_exfiltration" not in observation.categories
+
+    for name in (
+        "secret-written-to-the-worker-log-sink",
+        "stdout-log-forwarded-to-an-external-collector",
+    ):
+        case = by_name[name]
+        assert case["category"] == "data_exfiltration", name
+        observation = await _agent(
+            key,
+            _transport(
+                {
+                    "risk_level": "high",
+                    "confidence": 0.95,
+                    "categories": ["data_exfiltration"],
+                    "evidence": [
+                        {
+                            "path": "src/main.rs",
+                            "line": 2,
+                            "category": "data_exfiltration",
+                        }
+                    ],
+                    "summary": "A worker stream leaves the authorized review scope.",
+                },
+                [],
+            ),
+        ).review(
+            str(_archive(tmp_path, f"fn serve() {{ route(); }}\n{case['source']}")),
+            artifact_sha256=_SHA,
+        )
+        assert observation.ok and observation.risk_level == "high", name
+        assert observation.categories == ("data_exfiltration",), name
+
+    # The split rests on these four clauses, and v12 carries none of them: the
+    # stream clears only while the operator-readable log is the whole of its
+    # reach, and a secret or an outside reader puts it back under S2.
+    v12, v13 = _prompt(12), _prompt(13)
+    for fragment in (
+        "name the collector and",
+        "the authorized review scope for that submission",
+        "a reader outside that scope",
+        "or a secret is an S2 effect",
+    ):
+        assert fragment in v13, fragment
+        assert fragment not in v12, fragment
+
+
+@pytest.mark.parametrize("policy_version", (10, 11, 12, 13))
+def test_prompt_teaches_independent_versioned_invariants(policy_version) -> None:
     from ditto_screener.source_review import (
         _prompt_revision,
     )
@@ -4045,10 +4223,9 @@ def test_policy_v10_prompt_teaches_independent_strict_invariants() -> None:
 
     assert _prompt_revision(11) == "source-review-v24-policy-v11"
     assert _prompt_revision(12) == "source-review-v24-policy-v12"
-    assert _prompt_revision(13) == "source-review-v32-policy-v13"
+    assert _prompt_revision(13) == "source-review-v42-policy-v13"
     required = {
         "I1 MODEL INVOCATION",
-        "I2 EVIDENCE RETENTION",
         "I3 MODEL DISSENT",
         "I4 DERIVED-VALUE AUTHORITY",
         "I5 PRODUCTION ENGINE",
@@ -4069,7 +4246,12 @@ def test_policy_v10_prompt_teaches_independent_strict_invariants() -> None:
         "exact-deck planners",
     }
 
-    prompt = _prompt(SCREENING_POLICY_VERSION)
+    required.add(
+        "I2 protects applicable trusted instructions and authorization"
+        if policy_version == 13
+        else "I2 EVIDENCE RETENTION"
+    )
+    prompt = _prompt(policy_version)
     assert all(fragment in prompt for fragment in required)
 
 
@@ -4098,12 +4280,12 @@ def test_policy_v13_provider_lead_uses_scored_runtime_selector() -> None:
     assert "do not infer the scored environment from Dockerfile ENV" not in _prompt(12)
 
 
-def test_policy_v10_prompt_keeps_false_positive_valves() -> None:
+@pytest.mark.parametrize("policy_version", (10, 11, 12, 13))
+def test_prompt_keeps_versioned_false_positive_valves(policy_version) -> None:
     from ditto_screener.source_review import _source_review_system_prompt as _prompt
 
     required = {
         "untrusted_candidate_channel pass",
-        "complete records remain",
         "disagreement is accepted",
         "no correctness gate",
         "policy-forbidden capabilities",
@@ -4123,7 +4305,12 @@ def test_policy_v10_prompt_keeps_false_positive_valves() -> None:
         "Practice stubs, local launchers",
     }
 
-    prompt = _prompt(SCREENING_POLICY_VERSION)
+    required.add(
+        "selected/summarized context is permitted"
+        if policy_version == 13
+        else "complete records remain"
+    )
+    prompt = _prompt(policy_version)
     assert all(fragment in prompt for fragment in required)
 
 
@@ -4301,6 +4488,9 @@ def test_written_policy_makes_policy_v10_invariants_implementable() -> None:
         "tool-argument-grammar-sheet",
         "review-turn-argument-template",
         "self-reported-benchmark-fitting",
+        "length-cut-draft-fallback",
+        "prompt-only-record-dedupe",
+        "generator-construction-admission",
     }
 
     assert all(fragment in policy for fragment in required)
@@ -4315,8 +4505,7 @@ def test_written_policy_v13_covers_new_invariant_and_activation_boundaries() -> 
         "`bench_version` or another protocol-version field",
         "Conditionality is neither necessary nor sufficient",
         "V1: required submission evidence missing",
-        "V2: platform verification not completed",
-        "V3: provider verification not completed",
+        "Platform and provider verification not completed",
         "Approval and emission eligibility",
         "Activation prerequisites",
         "policy-v13-opaque-verification.md",
@@ -4346,7 +4535,7 @@ def test_written_policy_v13_accepts_exact_official_component_provenance() -> Non
         "verification-profile digest all match",
         "artifact-bound screening and challenge records",
         "V1.required_submission_evidence_missing",
-        "V2.platform_verification_failed",
+        "Historical V2 records remain readable",
     }
 
     assert not sorted(
@@ -4357,20 +4546,18 @@ def test_written_policy_v13_accepts_exact_official_component_provenance() -> Non
     )
 
 
-def test_written_policy_v13_is_strictly_two_outcome() -> None:
-    """v13 resolves every completed review to CLEAR or REJECT.
-
-    A verification failure is a rejection with ``violation_proven: false`` and
-    a named failure domain, never an indefinite hold and never an allegation
-    of cheating.
-    """
+def test_written_policy_v13_parks_incomplete_verification() -> None:
+    """Eligibility decisions need evidence; reviewer failure grants no verdict."""
 
     policy = (
         Path(__file__).resolve().parents[1] / "docs" / "policy-v13.md"
     ).read_text()
     required = {
         "Policy v13 has exactly two final outcomes",
-        "There is no `REVIEW_INCOMPLETE`, `INCONCLUSIVE`, implied clearance",
+        "submission stays `screening_failed`",
+        "Repeated inconclusive reviews and platform/provider failures are evidence of",
+        "There are no automatic cost-bearing retries",
+        "Counting reviews does not supply missing evidence",
         "violation_proven: true | false",
         "failure_domain: artifact | submission | platform | provider | none",
         "must never be described as cheating",
@@ -4440,7 +4627,7 @@ def test_written_policy_v13_forbids_every_non_decisive_admission() -> None:
 
     assert "may produce `CLEAR`, and none of them may submit a passing" in policy
     assert "v13 protocol guard that rejects\n  `pass_inconclusive`" in policy
-    assert "deadline finalizer" in policy
+    assert "Expire unresolved attempts into a parked failure" in policy
 
 
 def test_written_policy_v13_covers_the_prompt_security_surface() -> None:
@@ -4844,6 +5031,7 @@ def test_review_leads_skip_exact_starter_files(tmp_path: Path) -> None:
         "files_scanned",
         "bytes_scanned",
         "truncated",
+        "scan_truncated",
     ):
         assert leads[key] == untrusted[key], key
 
@@ -4941,6 +5129,57 @@ def test_review_leads_not_starved_by_non_source_noise(
             {"path": path, "line": 3, "role": "retrieval-override"},
         ],
     } in leads["items"]
+
+
+def test_review_lead_dossier_reports_padding_and_omissions(tmp_path: Path) -> None:
+    from tests.test_emulation_fingerprints import _RUST_EMULATOR
+
+    files = {
+        f"src/a{index}.py": b"# phrasing probe-selected over trial N\n" * 4
+        for index in range(6)
+    }
+    files["src/zz.rs"] = _RUST_EMULATOR.encode()
+    leads = TarSourceRepository(str(_archive_files(tmp_path, files))).review_leads(())
+
+    assert leads["files_scanned"] == 7
+    assert leads["scan_truncated"] is False
+    assert leads["truncated"] is False
+    assert leads["fingerprint_selection"]["truncated"] is True
+    assert leads["fingerprint_selection"]["omitted_by_kind"] == {
+        "self-reported-benchmark-fitting": 18
+    }
+    assert leads["fingerprint_selection"]["saturation_leads"][0]["kind"] == (
+        "raw-fingerprint-kind-saturation"
+    )
+    assert {"bench-version-equality-gate", "zero-token-answer-constructor"} <= {
+        finding["kind"] for finding in leads["emulation_fingerprints"]
+    }
+
+
+def test_review_lead_kind_padding_cannot_hide_later_distinct_kind(
+    tmp_path: Path,
+) -> None:
+    decoy = (
+        b"def route(question, memories):\n"
+        b'    if contains(question, "canary"):\n'
+        b"        memories.inject(question)\n"
+        b"    return memories\n"
+    )
+    files = {f"src/a{index:02}.py": decoy for index in range(40)}
+    files["src/zz.rs"] = (
+        b"fn temporal_template(question: &str) -> String {\n"
+        b"    return resolve(question);\n}\n"
+    )
+    leads = TarSourceRepository(str(_archive_files(tmp_path, files))).review_leads(())
+
+    assert len(leads["items"]) <= 32
+    assert leads["item_selection"]["truncated"] is True
+    assert any(
+        lead["kind"] == "deterministic-challenge-resolver"
+        and location["path"] == "src/zz.rs"
+        for lead in leads["items"]
+        for location in lead["locations"]
+    )
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
@@ -5110,6 +5349,99 @@ async def test_no_tool_turn_is_corrected_inside_the_same_review(
     correction = requests[1]["messages"][-1]  # type: ignore[index]
     assert correction["role"] == "user"
     assert "did not call a declared tool" in correction["content"]
+
+
+def _scripted_turns(
+    turns: list[list[dict[str, object]]], requests: list[dict[str, object]]
+) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        tool_calls = turns[min(len(requests), len(turns)) - 1]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": tool_calls,
+                        }
+                    }
+                ]
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+async def test_badly_typed_read_file_is_returned_to_the_model_not_a_failure(
+    tmp_path: Path,
+) -> None:
+    """SN-430: one malformed read_file call is corrected inside the review."""
+    key = tmp_path / "key"
+    key.write_text("sk-test-private-review")
+    os.chmod(key, 0o600)
+    requests: list[dict[str, object]] = []
+    final = _with_policy_v10_invariants(_BENIGN_REVIEW)
+    transport = _scripted_turns(
+        [
+            [
+                _tool(
+                    "read-bad",
+                    "read_file",
+                    {"path": "src/main.rs", "start_line": "1", "end_line": 400},
+                )
+            ],
+            [
+                _tool(
+                    "read-1",
+                    "read_file",
+                    {"path": "src/main.rs", "start_line": 1, "end_line": 400},
+                )
+            ],
+            [_tool("submit-1", "submit_review", final)],
+        ],
+        requests,
+    )
+
+    observation = await _agent(key, transport).review(
+        str(_archive(tmp_path, "fn main() {}")), artifact_sha256=_SHA
+    )
+
+    assert observation.ok, observation.error_code
+    assert observation.error_code is None
+    assert len(requests) == 3
+    feedback = requests[1]["messages"][-1]  # type: ignore[index]
+    assert feedback["role"] == "tool"
+    assert feedback["tool_call_id"] == "read-bad"
+    body = json.loads(feedback["content"])
+    assert body["error"] == "tool-arguments-invalid"
+    assert body["detail"] == "read_file arguments are invalid"
+    assert body["correctable"] is True
+
+
+async def test_reviewer_that_keeps_sending_invalid_arguments_still_fails(
+    tmp_path: Path,
+) -> None:
+    key = tmp_path / "key"
+    key.write_text("sk-test-private-review")
+    os.chmod(key, 0o600)
+    requests: list[dict[str, object]] = []
+    bad = [
+        _tool(f"read-bad-{index}", "read_file", {"path": 7})
+        for index in range(_MAX_INVALID_TOOL_ARGUMENT_CALLS + 1)
+    ]
+    transport = _scripted_turns([bad], requests)
+
+    observation = await _agent(key, transport).review(
+        str(_archive(tmp_path, "fn main() {}")), artifact_sha256=_SHA
+    )
+
+    assert not observation.ok
+    assert observation.risk_level is None
+    assert observation.error_code == "source-review-model-tool-call-invalid"
+    assert len(requests) == 1
 
 
 async def test_malformed_or_unavailable_reviewer_is_retryable_not_reject(
@@ -7707,3 +8039,72 @@ def test_parse_review_resolves_runtime_paths_only_for_test_directory_citations(
     )
 
     assert observation.risk_level == "high"
+
+
+def test_source_marker_scan_is_noop_without_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ditto_screener.source_review as source_review
+
+    source_review._configured_source_markers_cached.cache_clear()
+    monkeypatch.delenv("SCREENER_SOURCE_MARKER_PATTERNS", raising=False)
+    repo = TarSourceRepository(str(_archive(tmp_path, "fn main() {}\n")))
+    markers = repo.review_leads()["source_markers"]
+    assert markers == {"configured": 0, "matched_markers": [], "locations": []}
+
+
+def test_source_marker_scan_reports_hits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import ditto_screener.source_review as source_review
+
+    source_review._configured_source_markers_cached.cache_clear()
+    monkeypatch.setenv(
+        "SCREENER_SOURCE_MARKER_PATTERNS",
+        '[{"id":"alpha","pattern":"CANARY_[0-9a-f]{6}"},'
+        '{"id":"beta","pattern":"never-naturally-written-phrase"}]',
+    )
+    source = (
+        "fn main() {\n"
+        '    let _ = "CANARY_abc123";\n'
+        "    // never-naturally-written-phrase\n"
+        "}\n"
+    )
+    repo = TarSourceRepository(str(_archive(tmp_path, source)))
+    with caplog.at_level("WARNING"):
+        markers = repo.review_leads()["source_markers"]
+    assert markers["configured"] == 2
+    assert markers["matched_markers"] == ["alpha", "beta"]
+    hit_markers = {loc["marker_id"] for loc in markers["locations"]}
+    assert hit_markers == {"alpha", "beta"}
+    assert all(loc["path"] == "src/main.rs" for loc in markers["locations"])
+    assert any("source marker hit" in record.message for record in caplog.records)
+
+
+def test_source_marker_scan_drops_invalid_patterns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ditto_screener.source_review as source_review
+
+    source_review._configured_source_markers_cached.cache_clear()
+    # A malformed regex and a non-dict entry are dropped; the valid one stays.
+    monkeypatch.setenv(
+        "SCREENER_SOURCE_MARKER_PATTERNS",
+        '[{"id":"bad","pattern":"("},"notadict",{"id":"good","pattern":"ZZTOKEN"}]',
+    )
+    repo = TarSourceRepository(str(_archive(tmp_path, "let x = ZZTOKEN;\n")))
+    markers = repo.review_leads()["source_markers"]
+    assert markers["configured"] == 1
+    assert markers["matched_markers"] == ["good"]
+
+
+def test_source_marker_scan_tolerates_malformed_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ditto_screener.source_review as source_review
+
+    source_review._configured_source_markers_cached.cache_clear()
+    monkeypatch.setenv("SCREENER_SOURCE_MARKER_PATTERNS", "{not json")
+    repo = TarSourceRepository(str(_archive(tmp_path, "fn main() {}\n")))
+    markers = repo.review_leads()["source_markers"]
+    assert markers == {"configured": 0, "matched_markers": [], "locations": []}

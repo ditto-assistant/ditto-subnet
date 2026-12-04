@@ -1,5 +1,57 @@
 # Screening protocol dependency
 
+## Source review retired (2026-11-07)
+
+Owner decision (Peyton, Discord #118・ditto, 2026-11-07): screening is build
+and safety checks only. Bench difficulty, with fresh private per-seed data and
+frequent harder versions, replaces the source-review layer, and operators read
+the top agents' code after scoring.
+
+What runs on every submission:
+
+| Stage | Where | Outcome on failure |
+|---|---|---|
+| Payment, banned-hotkey and same-owner duplicate checks | `/upload/check`, `/upload/agent` | refused at upload |
+| Archive, size and per-file source limits | upload, then the worker's download and container-contract check | `artifact-invalid`, `container-harness-contract` reject |
+| Static malicious-source preflight (deterministic, no model) | worker, before any submission-controlled build | `static-malicious-source` reject with file:line locations |
+| Isolated image build, health and seeding contract, screened-image export | worker on isolated screener infra | `docker-build*`, `health-contract`, `seed-*` reject, or an infra park |
+| Exact cross-miner duplicate | claim | `exact-cross-miner-duplicate` reject |
+| Copy signals and unreleased-copy protection | score finalization, copy court, sentinel | copy hold (`review_kind: copy`) |
+
+What no longer runs:
+
+- L1/L2/L3 model source review, L4 adjudication, policy modules, behavioral
+  challenges and lineage-scoped review. Every claim is an ordinary build-only
+  attempt (no `deferred-mechanical-admission` marker, since nothing is
+  deferred), which the protocol already forbids from quarantining; a pass
+  goes straight to `evaluating`. The queue-policy block
+  `deferred_source_review` is removed (#3438): stored revisions still carry
+  it, and reads and writes ignore it.
+- Screening quarantines and inconclusive holds from a review, and policy
+  rejects. The repeated-expiry park now moves the agent to `screening_failed`
+  for an exact operator retry instead of opening a quarantine.
+- Automatic holds at score finalization: deferred source review, the top-five
+  integrity double-check, outlier escalation and transform-audit enforcement.
+  The transform audit is still recorded, observationally.
+- Policy-only rescreens, scored-policy rescreens, review clocks and new
+  review-policy activations (`POST /admin/screener-policy-activation`,
+  `/advance-scored-rescreen` and `/review-clock` answer 410). The last
+  activation (v14) stays the version new attempts stamp.
+- Leasing on the activated review policy. `queue_candidate_predicate`, the
+  provisional-contender lane, `rollout_member_policy_predicate` and
+  `POST /validator/score` gate only on the benchmark contract's
+  `minimum_screening_policy_version`, which pins the screened-image handoff.
+
+Unchanged: validators load only a Platform-verified screened image
+(`requires_screened_image`, [the untrusted-execution
+runbook](../../../docs/UNTRUSTED-EXECUTION-RUNBOOK.md)), copy protection,
+banned hotkeys, generator pack validation, and every operator post-hoc tool
+(void or replace scores, reject, ban, resolve the quarantines and ATH holds
+opened before the retirement). The sections below describe the historical
+review contract that those older rows were written under.
+
+## Package dependency
+
 The API owns queue state, leases, verdict acceptance, screening history, and
 public status projection. The public `ditto-screener` repository owns the
 build/run worker. They share only `ditto-screening-protocol`, pinned in
@@ -42,7 +94,7 @@ scores and findings are historical evidence, not silently migrated verdicts;
 only new or explicitly rescreened attempts attest policy 10. A policy bump
 re-queues only submissions admitted to the active benchmark era; a historical
 submission the validator allocator no longer leases is never rescreened for a
-bump alone and projects as `not_queued`, keeping the `waiting_screening`
+bump alone and projects as `era_changed`, keeping the `waiting_screening`
 backlog the capacity controller scales on honest.
 
 Policy 13 preserves the historical seven-invariant payload as nested assessment
@@ -83,6 +135,52 @@ only bounded reason and evidence digests. The platform completes that exact
 lease, moves the submission to the non-scoreable `quarantined` state, and
 appends a `screening_quarantines` row. Raw source, model transcripts, private
 prompts, and challenge contents are never stored in the platform database.
+
+### Inconclusive screenings are held for operator review
+
+An `inconclusive` outcome reaches Platform from two different causes, and
+`ditto/api_server/screening_inconclusive.py` tells them apart by reason code:
+
+- **A reviewer non-verdict** (`l2-model-inconclusive`,
+  `source-review-inconclusive`, `l3-adjudicator-inconclusive`, a critic or
+  adjudicator disagreement, an unresolved violation lead, a review budget that
+  stopped on its notes ledger, or no code at all). The source review ran and
+  could not decide, so retrying the same artifact under the same policy has no
+  reason to conclude differently. Platform completes the attempt as
+  `quarantined`, moves the submission to `quarantined` with the public reason
+  "Screening was inconclusive; held for operator review", and opens an
+  **active** `screening_quarantines` row. Nothing resolves that row
+  automatically: the infrastructure retry planner only considers
+  `screening_failed` rows, the claim never takes a `quarantined` agent, and
+  the attempt no longer counts toward the repeated-inconclusive park cap. The
+  operator releases, rejects, or rescreens it with `resolve_screening_quarantine`
+  or the guarded preview/execute batch, exactly like an anti-cheat hold. It is
+  counted as `escalation` in the ordinary source-review SLO.
+- **An infrastructure fault carried as `inconclusive`.** The worker reports
+  an L2/L3 provider or transport failure as `inconclusive` once an earlier
+  stage recorded a finding, and the signed-runtime preflight reports
+  `l2-runtime-evidence-unavailable` that way. A code registered as
+  `fleet_infra`, `provider_backoff`, or `operator_retry` in
+  `ditto_screening_protocol.reason_codes`, or one carrying a worker fault
+  marker (`provider-fault`, `response-contract`, `credits-exhausted`,
+  `transport-failure`, `analyzer-contract`, `analyzer-exited`,
+  `http-<status>`, or a timeout or exception-class tail), keeps the previous
+  behavior: the attempt ends `expired`, the submission parks in
+  `screening_failed` with "Screening was inconclusive; manual retry required",
+  and an operator authorizes one exact retry with `retry_failed_screening_now`.
+
+The split is a deny list of fault shapes because the worker composes most
+codes dynamically; an unrecognized code is held for a human rather than
+retried. Two cases keep the retry path even for a reviewer non-verdict: a
+build-only attempt (it ran no source review), and a released scored policy
+canary, which keeps its board position and pauses its one-row rollout for an
+operator retry because the quarantine court only resolves a `quarantined`
+agent. A deferred deep review is unchanged: it keeps its
+`ath_pending_review` hold.
+
+Submissions that were parked in `screening_failed` as inconclusive before this
+routing shipped are not migrated. An operator can rescreen one with
+`retry_failed_screening_now`.
 
 Backroom and other operator clients use the bearer-protected endpoints below:
 
@@ -158,6 +256,108 @@ loses nothing, because the attempt row keeps the earlier lead verbatim.
 Quarantine listings default to `sort=oldest` so operator queues process the
 longest-waiting submission first. Clients may request `sort=newest`; pagination
 uses the same timestamp and quarantine-ID direction for deterministic results.
+
+## Lineage-scoped review
+
+When a claimed attempt is an ordinary source review (not build-only, not an
+exact duplicate, not a pinned canary or forced full review) and the same
+`miner_hotkey` has an earlier `version` of the same agent `name`, the claim
+stores that earlier agent as `screening_attempts.lineage_parent_agent_id` and
+emits it on the queue item as `lineage_parent_agent_id`.
+
+The worker then calls `POST /api/v1/screener/agent/{agent_id}/review-lineage
+?attempt_id=...` under the same lease checks as the artifact download. The
+response is a digest-sealed `ReviewLineagePacket` (protocol
+`ditto_screening_protocol.review_lineage`): parent and history, every
+quarantine resolution, ATH action (with batch evidence references) and resolved
+dispute on those versions, the parent's automated review outcomes, and the
+bounded per-file diff. The first fetch binds `lineage_scope` and
+`lineage_packet_sha256` to the attempt; a later fetch that would produce a
+different packet is refused with 409. Any fetch failure leaves the worker on an
+ordinary full review.
+
+`scope` is `full` when the Dockerfile, a build manifest or an entrypoint
+changed, the diff exceeds 2,500 changed lines or 64 files, an opaque or unread
+file changed (compared by member digest), no ruling or finding exists under the
+attempt's policy, or the lineage has no review history. A Dockerfile kept in
+place whose only changed instructions are `ENV` or `LABEL` lines does not count
+as a build-surface change (a miner flipping declared feature switches is still
+reviewed against its lineage), unless a changed `ENV` name steers a build tool
+(`PIP_*`, `UV_*`, `NPM_*`, `CARGO_*`, `PATH`, proxies and the like); `ARG`,
+`FROM`, `RUN`, `COPY`, `ADD`, `CMD` and `ENTRYPOINT` edits always do. The L1 opening message
+and the L2/L3 dossier (`review_lineage` section) carry the packet, and the L2
+result and analyst caches include its digest, so an ordinary review's caches are
+unchanged.
+
+### Wider references (`lineage_reference_mode`)
+
+The queue policy field `lineage_reference_mode` decides which already-screened
+artifact an attempt may be diffed against. Every full-review rule above applies
+to every reference: unchanged files are attested by member digest equality to a
+screened artifact, and every changed, added, removed or unread file is in the
+diff or forces `full`.
+
+- `same_owner_version` (default, the behaviour above): only the same hotkey's
+  prior version of the agent name.
+- `same_owner`: with no such version, the claim names the latest earlier upload
+  paid by the same coldkey (`evaluation_payments.miner_coldkey`, any hotkey or
+  name) that passed a non-rebuild screening and is not banned or rejected.
+- `released_base`: additionally, at packet time, before the first bind and only
+  when the claim-time packet is `full` or there is no claim-time parent,
+  Platform reads the candidate's DECLARATION / BASE / ATTRIBUTION / README
+  documents for 64-hex SHAs, UUIDs and `name vN` pairs and considers up to three
+  declared agents uploaded earlier whose exact SHA had a public handoff
+  (`artifact_fetch_audit`, `public.agent_artifact`) at or before this upload,
+  that are not banned or rejected, and that passed a non-rebuild screening under
+  the attempt's policy. The packet with `scope: diff` and the fewest changed
+  lines wins; the claim-time packet wins ties and is kept when none is `diff`.
+  The bind rewrites `lineage_parent_agent_id` to the chosen reference under the
+  same lock and history-digest re-check. Workers request a packet even when the
+  claim named no parent; Platform answers 409 when there is no reference.
+
+A widened packet carries `reference_kind` (`same_owner` or `released_base`);
+the classic packet omits it, so its digest is unchanged. Each bind also records
+`screening_attempts.lineage_reference_kind` and
+`lineage_full_review_reasons` (empty for `diff`) for Backroom.
+
+## Review usage telemetry
+
+Before it submits a verdict, the worker posts the model usage of the attempt's
+source review to `POST /api/v1/screener/agent/{agent_id}/review-usage`
+(`ScreeningReviewUsageRequest` in `ditto-screening-protocol`): one entry per
+(stage, model) for L1 and the L2 analyst/critic, L3 adjudicator and tiebreak
+turns, with requests, input/cached/output/reasoning tokens, the worker's cost
+estimate and the gateway-reported cost when every request in the stage
+reported one, plus elapsed time and the lineage scope the review ran with.
+Ownership mirrors the shadow-review telemetry: the caller must hold the
+running, non-build-only attempt for this exact artifact inside its lease; an
+identical retry is accepted, a different second report is refused. The row
+(`screening_review_usage`) is telemetry only: it is not signed, never changes
+an outcome, and a failed post is logged by type and ignored.
+
+`GET /api/v1/admin/screening-review-cost?lookback_days=N` (Backroom MCP
+`get_screening_review_cost`) aggregates attempts in the window by lineage scope
+(`diff`, `full`, `none`) and terminal status: attempt counts, how many carried
+telemetry, input-token mean/p50/p90, output tokens, mean and total cost,
+`*budget*` reason-code stops and mean wall-clock minutes. Attempts before the
+telemetry shipped carry none, so their cost reads as unavailable, not zero.
+
+Each stage entry also carries `wall_ms` (first request start to last response
+in that stage, analyzer tool time included), and the request carries
+`budget_stop` when an L2/L3 budget ended the trajectory: the stage, failure
+code, every limit `tripped` (`raw_input`, `input`, `output`, `cost`, `steps`,
+`tools`), the limits applied and the aggregate usage at the stop. Platform
+stores it as `screening_review_usage.budget_stop`. Binding a lineage packet
+also records its diff size as `screening_attempts.lineage_changed_file_count`
+and `lineage_changed_line_count`.
+
+`GET /api/v1/admin/screening-attempts/{attempt_id}/review-budget` (Backroom MCP
+`get_screening_review_budget`) reads one attempt: the per-stage rows, the L2/L3
+aggregate summed as the worker's budget sums it (cached input at 10%), the
+limits from the attempt's pinned review settings revision, the limits that
+aggregate exceeds (re-derived, so attempts recorded before `budget_stop` are
+covered), the worker's `budget_stop`, and the lineage parent, scope, reasons,
+reference kind and diff size.
 
 ## Miner disputes
 

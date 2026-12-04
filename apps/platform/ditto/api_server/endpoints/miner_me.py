@@ -24,6 +24,7 @@ from ditto.api_models.miner_avatar import MinerAvatarResponse
 from ditto.api_models.miner_logs import MinerHarnessLogsResponse
 from ditto.api_models.miner_screening_feedback import MinerScreeningFeedbackResponse
 from ditto.api_models.miner_session import (
+    MinerArtifactDownload,
     MinerCommand,
     MinerMeResponse,
     MinerMeReviewsResponse,
@@ -34,7 +35,7 @@ from ditto.api_models.miner_session import (
     PublicMinerSubmission,
 )
 from ditto.api_server.deferred_source_review import public_review_reason
-from ditto.api_server.dependencies import get_session
+from ditto.api_server.dependencies import get_session, get_storage_client
 from ditto.api_server.endpoints.miner_auth import (
     require_scope,
     resolve_miner_session,
@@ -45,6 +46,7 @@ from ditto.api_server.endpoints.miner_screening_feedback import (
     load_owned_screening_feedback,
 )
 from ditto.api_server.hippius import HippiusClient
+from ditto.api_server.miner_artifact import prepare_owned_artifact_download
 from ditto.api_server.miner_avatar import (
     MAX_AVATAR_BYTES,
     MinerAvatarRejected,
@@ -60,8 +62,12 @@ from ditto.api_server.miner_session import (
     parse_scopes,
 )
 from ditto.api_server.name_claim import expected_netuid
+from ditto.api_server.no_store import no_store
+from ditto.api_server.storage import S3StorageClient
 from ditto.api_server.storage.errors import ObjectUploadFailedError
+from ditto.api_server.submission_status import closed_submission_statuses
 from ditto.db.models import AthReview
+from ditto.db.queries.benchmark_rollout import active_bench_version
 from ditto.db.queries.miner_avatars import (
     delete_miner_avatar,
     get_miner_avatar,
@@ -77,13 +83,9 @@ from ditto.db.queries.miner_sessions import (
 )
 from ditto.db.queries.name_claims import active_handle_claims
 
-
-def no_store(response: Response) -> None:
-    response.headers["Cache-Control"] = "no-store"
-
-
 router = APIRouter(prefix="/me", tags=["miner-me"], dependencies=[Depends(no_store)])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
+StorageDep = Annotated[S3StorageClient, Depends(get_storage_client)]
 
 
 def _session_view(row, *, now: datetime) -> MinerSessionView:
@@ -381,17 +383,47 @@ async def my_submissions(
             session, hotkey=row.miner_hotkey, limit=50
         )
         avatar = await get_miner_avatar(session, hotkey=row.miner_hotkey)
+        # A row the active bench will never score must not read "evaluating"
+        # or "scored" on the miner's own page (SN-462, SN-485). Other stored
+        # statuses stay as they are: this is the owner's view.
+        closed = await closed_submission_statuses(
+            session,
+            agents=agents,
+            active_version=await active_bench_version(session),
+        )
     avatar_url = public_avatar_path(row.miner_hotkey) if avatar else None
     return [
         PublicMinerSubmission(
             agent_id=agent.agent_id,
             name=agent.name,
-            status=str(agent.status),
+            version=agent.version,
+            status=(
+                closed[agent.agent_id].status
+                if agent.agent_id in closed
+                else str(agent.status)
+            ),
+            era_change=(
+                closed[agent.agent_id].era_change if agent.agent_id in closed else None
+            ),
             created_at=agent.created_at,
             avatar_url=avatar_url,
         )
         for agent in agents
     ]
+
+
+@router.get("/agents/{agent_id}/artifact", response_model=MinerArtifactDownload)
+async def my_artifact(
+    agent_id: UUID,
+    request: Request,
+    response: Response,
+    session: SessionDep,
+    storage: StorageDep,
+) -> MinerArtifactDownload:
+    response.headers["Cache-Control"] = "private, no-store"
+    return await prepare_owned_artifact_download(
+        request, session, storage, agent_id=agent_id
+    )
 
 
 @router.get(

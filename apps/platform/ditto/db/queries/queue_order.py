@@ -63,7 +63,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, and_, case, func, literal, or_, select
+from sqlalchemy import ColumnElement, and_, case, func, literal, or_, select, true
 from sqlalchemy.orm import aliased
 
 from ditto.api_models.agent_status import AgentStatus
@@ -92,7 +92,7 @@ from ditto.db.queries.similarity_grouping import (
     SimilarityMatch,
     similar_submissions,
 )
-from ditto.screener_policy_state import effective_screening_policy_version
+from ditto_screening_protocol.dueling import is_dueling_bench_version
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -277,7 +277,10 @@ def queue_candidate_predicate(
     contract = benchmark_contract(bench_version)
     predicates: list[ColumnElement[bool]] = [
         agent.status == AgentStatus.EVALUATING,
-        agent.screening_policy_version >= effective_screening_policy_version(),
+        # The benchmark contract's floor is the only screening-policy gate: it
+        # pins the screened-image handoff validators require. No lease waits on
+        # a later review-policy activation (source review retired 2026-11-07).
+        agent.screening_policy_version >= contract.minimum_screening_policy_version,
         validator_queue_admission_predicate(bench_version=bench_version, agent=agent),
         # A retirement can only be written against an era older than the active
         # one, so this is a no-op for current-era work. It is here so that
@@ -313,7 +316,10 @@ def queue_candidate_predicate(
 
 
 def _top_provisional_contenders(
-    *, bench_version: int, provisional_contender_floor: float | None
+    *,
+    bench_version: int,
+    provisional_contender_floor: float | None,
+    score_season_scope: ColumnElement[bool] | None = None,
 ) -> Any:
     """The bounded contender lane: one best submission per emission owner.
 
@@ -325,6 +331,8 @@ def _top_provisional_contenders(
     from ditto.db.queries.scores import SCORING_QUORUM, emission_owner_key
 
     contender = aliased(Agent)
+    # Bench v16+: only this season window's rows compare (dueling_season_window).
+    season_scope = true() if score_season_scope is None else score_season_scope
     contender_accepted_score_count = (
         select(func.count())
         .where(
@@ -336,6 +344,8 @@ def _top_provisional_contenders(
         .correlate(contender)
         .scalar_subquery()
     )
+    # Unscoped on purpose: it is compared with the accepted-ticket count, which
+    # spans every season. Only the ranking values below are season-scoped.
     contender_recorded_score_count = (
         select(func.count(Score.validator_hotkey))
         .where(
@@ -350,6 +360,7 @@ def _top_provisional_contenders(
         .where(
             Score.agent_id == contender.agent_id,
             Score.bench_version == bench_version,
+            season_scope,
         )
         .order_by(Score.created_at.asc(), Score.validator_hotkey.asc())
         .limit(1)
@@ -361,6 +372,7 @@ def _top_provisional_contenders(
         .where(
             Score.agent_id == contender.agent_id,
             Score.bench_version == bench_version,
+            season_scope,
         )
         .correlate(contender)
         .scalar_subquery()
@@ -389,7 +401,8 @@ def _top_provisional_contenders(
         )
         .where(
             contender.status == AgentStatus.EVALUATING,
-            contender.screening_policy_version >= effective_screening_policy_version(),
+            contender.screening_policy_version
+            >= benchmark_contract(bench_version).minimum_screening_policy_version,
             contender_accepted_score_count.between(1, SCORING_QUORUM - 1),
             contender_recorded_score_count >= contender_accepted_score_count,
             (
@@ -465,6 +478,23 @@ def _occupied_quorum_slots(
     )
 
 
+async def queue_score_season_scope(
+    session: AsyncSession, *, bench_version: int
+) -> ColumnElement[bool] | None:
+    """The ``score_season_scope`` for :func:`queue_order_terms`: ``None``
+    below the dueling floor, else the version's season-window predicate."""
+    from ditto.db.queries.dueling_season_window import season_scope_predicate
+
+    if not is_dueling_bench_version(bench_version):
+        return None
+    return await season_scope_predicate(
+        session,
+        version_column=Score.bench_version,
+        season_column=Score.dueling_season_id,
+        bench_versions=(bench_version,),
+    )
+
+
 def queue_order_terms(
     *,
     bench_version: int,
@@ -476,6 +506,7 @@ def queue_order_terms(
     completion_first: bool = False,
     validator_hotkey: str | None,
     agent: AgentEntity = Agent,
+    score_season_scope: ColumnElement[bool] | None = None,
 ) -> tuple[ColumnElement[Any], ...]:
     """The queue's ``ORDER BY``, for whoever is reading it.
 
@@ -486,8 +517,14 @@ def queue_order_terms(
     ``validator_hotkey=None`` means "rank this for the whole fleet", which drops
     the per-validator ``had_prior_ticket`` coverage tiebreak because no global
     answer to it exists. Every other term is fleet-wide by construction.
+
+    ``score_season_scope`` (:func:`queue_score_season_scope`) keeps, at bench
+    v16+, every recorded-score term inside the version's dueling season
+    window, so a partial quorum compares only against same-window scores.
     """
     from ditto.db.queries.scores import SCORING_QUORUM
+
+    season_scope = true() if score_season_scope is None else score_season_scope
 
     fifo_age = _fifo_arrival(fifo_start_at, agent=agent)
     if completion_first:
@@ -501,6 +538,7 @@ def queue_order_terms(
         .where(
             Score.agent_id == agent.agent_id,
             Score.bench_version == bench_version,
+            season_scope,
         )
         .correlate(agent)
         .scalar_subquery()
@@ -511,6 +549,7 @@ def queue_order_terms(
             .where(
                 Score.agent_id == agent.agent_id,
                 Score.bench_version == bench_version,
+                season_scope,
             )
             .correlate(agent)
             .scalar_subquery()
@@ -523,6 +562,7 @@ def queue_order_terms(
             .where(
                 Score.agent_id == agent.agent_id,
                 Score.bench_version == bench_version,
+                season_scope,
             )
             .correlate(agent)
             .scalar_subquery()
@@ -556,6 +596,7 @@ def queue_order_terms(
     top_provisional_contenders = _top_provisional_contenders(
         bench_version=bench_version,
         provisional_contender_floor=provisional_contender_floor,
+        score_season_scope=score_season_scope,
     )
     contender_lane = case(
         (agent.agent_id.in_(top_provisional_contenders), 0),
@@ -853,6 +894,7 @@ async def owner_live_lease_agent_ids(
                 ValidatorTicket.deadline > now,
                 ValidatorTicket.purpose != TicketPurpose.CONTINUAL_RETEST,
                 ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+                ValidatorTicket.purpose != TicketPurpose.GENERATOR_ROUND,
                 linkage.same_owner_predicate(
                     agent=sibling_agent, payment=sibling_payment
                 ),
@@ -904,26 +946,76 @@ async def miner_has_newer_canonical_work(
     )
 
 
+V13_SCORER_COHORT_BENCH_VERSION = 13
+"""The only version a scorer cohort pin can name (a schema check constraint)."""
+
+
 async def quorum_capable_validator_hotkeys(
     session: AsyncSession, *, bench_version: int, now: datetime
 ) -> set[str]:
-    """Validators whose fresh signed heartbeat advertises ``bench_version``.
+    """Validators that can actually be issued new work at ``bench_version``.
 
-    The fleet that could actually contribute a score at this version, which is
-    the denominator for asking whether a submission can still reach quorum.
-    Same notion of "capable" the previous-generation gate feeds into
-    :func:`~ditto.db.queries.desired_era_backlog.desired_era_work_outstanding`.
+    The fleet that could still contribute a score at this version, which is the
+    denominator for asking whether a submission can still reach quorum. A
+    validator belongs to it only when all three hold:
+
+    * its fresh signed heartbeat advertises ``bench_version`` -- the same
+      capability test the previous-generation gate feeds into
+      :func:`~ditto.db.queries.desired_era_backlog.desired_era_work_outstanding`;
+    * the operator has not paused its issuance, read through the same slot
+      policy and :func:`validator_issuance_paused` the job handler applies;
+    * at v13, once a scorer cohort is pinned, it is a pinned member. Issuance
+      (``pinned_validator_allowed``) refuses every nonmember, so a nonmember's
+      heartbeat is a quorum slot nobody can ever fill. Before activation there
+      is no pin and the version check alone decides, exactly as it did.
+
+    Counting a validator that can never be handed the work inflates the
+    reachability ceiling in :func:`selected_owner_agent_id`: a generation whose
+    only remaining cohort member had spent its budget still looked reachable,
+    stayed pinned, and held its owner's newer upload at ``owner_serialized``.
+
+    Membership, not packet convergence, is the cohort test: a fleet auto-update
+    briefly splits the members' signed packets, and that pause in issuance is
+    transient rather than a slot that is gone for good.
 
     Read once per issuance or preview and passed down, so the owner loop in
     :func:`preview_queue_order` does not re-read the heartbeat table per owner.
     """
     from ditto.db.queries.benchmark_rollout import heartbeat_supports_version
 
-    return {
+    capable = {
         heartbeat.validator_hotkey
         for heartbeat in (await session.scalars(select(ValidatorHeartbeat))).all()
         if heartbeat_supports_version(heartbeat, now=now, version=bench_version)
     }
+    if not capable:
+        return capable
+    # Imported lazily: importing ``ditto.api_server`` assembles the whole app,
+    # and ``v13_scorer_cohort`` itself imports from ``ditto.db.queries``. These
+    # are the job handler's own definitions, so the two cannot drift.
+    from ditto.api_server.validator_slot_settings import (
+        settings_from_row,
+        validator_issuance_paused,
+    )
+    from ditto.db.queries.validator_slot_settings import (
+        latest_validator_slot_settings_revision,
+    )
+
+    slot_settings = settings_from_row(
+        await latest_validator_slot_settings_revision(session)
+    )
+    capable = {
+        hotkey
+        for hotkey in capable
+        if not validator_issuance_paused(slot_settings, validator_hotkey=hotkey)
+    }
+    if bench_version == V13_SCORER_COHORT_BENCH_VERSION:
+        from ditto.api_server.v13_scorer_cohort import current_pin
+
+        pin = await current_pin(session)
+        if pin is not None:
+            capable &= set(pin.hotkeys)
+    return capable
 
 
 async def selected_owner_agent_id(
@@ -1332,6 +1424,9 @@ async def preview_queue_order(
                     score_continuation_floor=score_continuation_floor,
                     provisional_contender_floor=provisional_contender_floor,
                     validator_hotkey=None,
+                    score_season_scope=await queue_score_season_scope(
+                        session, bench_version=bench_version
+                    ),
                 )
             )
         )

@@ -1,7 +1,8 @@
 locals {
   # Logical → native GCE machine type. Add new logical sizes by extending this
   # map AND the matching map in every other modules/compute/<provider>/. The
-  # provider-portability contract lives in modules/compute/interface.md.
+  # provider-portability contract lives in modules/compute/interface.md. Its
+  # AWS-only sizes are absent here on purpose; ./variables.tf rejects them.
   machine_type_map = {
     # Contract-parity sizes (mirror the Hetzner dittobox classes).
     "prod-64gb"    = "e2-standard-16" # 16 vCPU / 64 GB
@@ -43,6 +44,10 @@ locals {
     # builds than e2 at a small price premium; kept as its own logical size so
     # e2 consumers don't move.
     "screener-burst-n2d" = "n2d-standard-8" # 8 vCPU / 32 GB
+
+    # Compute-optimised on-demand screener (the AWS c7a.2xlarge analogue):
+    # AMD Genoa, 8 vCPU / 16 GB.
+    "screener-on-demand" = "c3d-highcpu-8" # 8 vCPU / 16 GB
   }
 
   # Logical → native GCE image (project/family form resolves the newest image).

@@ -150,6 +150,7 @@ Put the generated value in `PYLON_TOKEN`, then fill these values in `.env`:
 | `VALIDATOR_DISK_PERCENT_CEILING` | Stop claiming tickets at or above this disk usage (default `95`). `0` disables; otherwise a multiple of 5 in `[50, 100]`. |
 | `VALIDATOR_MEMORY_PERCENT_CEILING` | Same, for memory (default `95`). |
 | `VALIDATOR_CPU_PERCENT_CEILING` | Same, for CPU. Defaults to `0` (disabled) -- a pinned CPU is a working benchmark host, not a failing one. |
+| `VALIDATOR_HOST_MEMORY_RESERVE_MIB` | Host memory held back from harness caps (default `1024`). The worker offers at most `(host RAM - reserve) // live harness cap` benchmark slots, and always at least one when the host has the cap plus 1 GiB. At the 2048 MiB cap, 8 slots (the per-validator maximum) need 17,408 MiB: a nominal 8 GiB host admits 3, 16 GiB admits 7, and 32 GiB or more admits all 8; the operator's per-validator slot cap still applies. The cap in force is `sandbox_memory_limit_mib` on `GET /api/v1/public/validators`. Platform never lets the generator-round reservation take a host's only healthy slot. See [RUNTIME-ENVELOPE.md](RUNTIME-ENVELOPE.md). |
 | `DITTOBENCH_REQUIRE_TICKET_INFERENCE` | Keep `true`; v7/v8 scoring fails closed without a ticket session. |
 | `VALIDATOR_INFERENCE_PROXY_REQUIRED` | Keep `true`; the validator must not claim work without the platform proxy. |
 
@@ -365,6 +366,17 @@ to be visible.
   after changing it.
 - **Updater reports a transaction:** keep the timer disabled, verify the
   validator and all sidecars, then use `recover`.
+- **The validator is running but its heartbeat is stale or logs stopped:**
+  capture a live dump before restarting anything:
+  `docker kill --signal=QUIT src-ditto-subnet-1`. It logs every asyncio task's
+  await chain and every thread's stack, and the worker keeps running. (`USR1`
+  and `USR2` are the updater's drain and resume signals, so do not use them
+  for this.) A worker that makes no heartbeat attempt for
+  `VALIDATOR_LIVENESS_WATCHDOG_SECONDS` (default 600, `0` disables) logs the
+  same dump and exits with code 70, and `restart: unless-stopped` brings it
+  back. While a drain waits for in-flight work, logs show `drain requested;
+  waiting for quiescence: ...` every five minutes and the heartbeat stays
+  fresh.
 - **Host rebooted:** verify Docker is enabled and active, then check Compose
   and updater status. Do not add PM2 or another systemd service for the stack.
 - **Disk use grows:** inspect `sandbox-docker`. Its nested daemon prunes unused
@@ -374,11 +386,19 @@ to be visible.
   `docker system prune`, never removes containers, volumes, networks, or
   third-party images, and never forces removal of an image still referenced by
   a container. Do not run broad cleanup against the host Docker daemon.
-- **Sandbox resource failure (`sandbox_oom`, `sandbox_tmpfs_exhausted`):**
-  these are validator-infrastructure classifications, not miner verdicts; the
-  worker stops claiming work and the ticket expires safely. Fix the resource
-  issue, then ask the Ditto team for the audited single-agent retry; never
-  bulk retry or alter accepted scores.
+- **Sandbox resource failure (`host_memory_pressure`, `harness_killed_137`,
+  `sandbox_tmpfs_exhausted`, legacy `sandbox_oom`):** these are
+  validator-infrastructure classifications, not miner verdicts; the worker
+  blocks that slot, stops claiming work for the sweep, and the ticket is parked
+  without charging the miner. Fix the resource issue (usually too many slots for
+  the host's RAM; see `VALIDATOR_HOST_MEMORY_RESERVE_MIB`), then ask the Ditto
+  team for the audited single-agent retry; never bulk retry or alter accepted
+  scores. Only `harness_oom` is charged to the miner, as a failed agent run,
+  and only on leases issued from 2026-11-25 12:00 America/Toronto (earlier
+  ones are parked as no-fault `harness_oom_grace`).
+  That is an OOM kill proven at the harness's own cgroup cap (`memory.events`
+  `oom`), or a peak at its cap while the host kept headroom. The rules are in
+  [RUNTIME-ENVELOPE.md](RUNTIME-ENVELOPE.md).
 
 ## Automatic full-stack updates (recommended)
 
@@ -559,8 +579,12 @@ identical weights across asynchronous validator upgrades.
 
 ## Optional observability
 
-Add the shared `WANDB_API_KEY` supplied by Ditto to `.env`, or set
-`WANDB_MODE=disabled`. Never commit the key.
+W&B telemetry is optional and defaults to `WANDB_MODE=disabled`. Enable it only
+after obtaining a dedicated, independently revocable write credential for this
+validator. Set that validator's `WANDB_API_KEY` locally and switch
+`WANDB_MODE=online`; never commit the key or reuse a team-wide key. Operators
+must revoke or rotate the dedicated credential when a validator leaves the
+fleet. Scoring does not depend on W&B telemetry.
 
 The validator also sends a signed public heartbeat with its version, source
 digest, phase, and coarse health; the platform uses it to route compatible
@@ -667,8 +691,10 @@ otherwise ineligible newer generation cannot shadow an older eligible winner.
 
 ### Evidence-tied emission shares
 
-Protocol 20 adds an operator-gated alternative to the fixed
-`65% / 14% / 10% / 7% / 4%` KOTH shares. When the ledger carries
+Protocol 20 adds an operator-gated alternative to the configured KOTH shares
+(frozen default `65% / 14% / 10% / 7% / 4%`; from protocol 31 the ledger may
+serve an operator curve as `rank_shares`, withheld until every recently-live
+weight setter reports v31). When the ledger carries
 `tie_weighting_mode: pool`, validators group contiguous recipients that are
 evidence-tied, pool only the rank shares those recipients occupy, and divide
 that pool equally. Four tied tail recipients therefore receive `8.75%` each;
@@ -769,6 +795,109 @@ no force override, and `crown_incumbent_mode: disabled` is the exact
 rollback. A pin taken while the marker is off records no incumbent, so a
 flip lands at the next pin for the whole fleet.
 
+### Crown gate (protocol 34)
+
+Incumbency stops a senior lineage from retaking the crown, but it still let
+any challenger that cleared the band take it on an **unpaired** comparison:
+a newcomer's unretested three-seed canonical against the incumbent's
+retest-folded official score. On 2026-10-29/30 that moved the crown five
+times in a day, including to entries with zero shared-seed confirmations and
+to one ranked eighth on the board.
+
+Under the operator policy `crown_gate_mode: fleet_ready` each pin carries
+`crown_gate: {min_dethrone_confirmations, champion_standing_rank}` (defaults
+3 and 3, operator settings on the continual retest board). The fold then:
+
+1. Ranks the pool exactly as the tail does (official quality first). If the
+   opening champion is outside the top `champion_standing_rank`, the crown
+   passes to the highest-ranked standing entry that shares at least
+   `min_dethrone_confirmations` seeds with it, or to rank 1 when none does.
+2. Walks only standing challengers in `first_seen` order. A challenger
+   dethrones only through the paired shared-seed statistic, and only with at
+   least `min_dethrone_confirmations` shared seeds. An unpaired or flat
+   comparison never moves the crown.
+
+The rule is symmetric and deterministic: both entries' seed maps and the
+served ranking are on the pin, so every validator computes the same King.
+Activation follows the earlier fold markers: served only after every
+recently-live weight setter reports protocol 34, a sub-34 requester gets 428
+while a pinned gate is served, the stale path refuses rather than replays it,
+and `crown_gate_mode: disabled` is the exact rollback. The public board shows
+the King, each challenger's shared seeds vs `min_dethrone_confirmations`, the
+paired lead or deficit, and what it still needs, under `emissions.king` and
+`emissions.challengers`.
+
+### Title duel (protocol 35)
+
+The gate above still decides each bench v16 crown on one season's three
+shared seeds. It uses a fixed z = 1.64 band, capped at twice the margin and
+decayed near the top. A challenger exactly as good as the King passes that
+test about half the time, so the crown changed 2–3 times a day on noise
+(`docs/title-duels.md`).
+
+Under `crown_duel_mode: fleet_ready`, a served crown gate also carries
+`duel_window_pairs` (15), and each entry carries `duel_history`: its
+confirmation records, with their signed `details.dueling`, from the five
+newest dueling seasons that hold any confirmation record. A season that ran no
+duel (idle skip) is passed over, so evidence carries forward. For two bench v16
+rows the fold then works as follows:
+
+1. **Pairs.** A pair is a `(season, seed)` that both agents scored in that
+   season. Each side is the median across validators, with both owners'
+   columns masked. Pairs are kept across seasons: levels are not comparable
+   across generator sets, but within-season differences are.
+2. **Window.** It takes the newest 15 pairs, ordered by
+   `(season_index desc, season_id, seed)`.
+3. **Test.** A challenger dethrones only if it holds at least
+   `min_dethrone_confirmations` pairs and its mean paired lead strictly
+   exceeds `max(KOTH_MARGIN × decay, c(n) × se)`. `c(n)` is the frozen
+   Student-t table in `ditto_screening_protocol.title_duel` (per-look level
+   0.01, 6.965 at n = 3 down to 2.624 at n = 15). The statistical term is never
+   capped. The served ceiling clamp still bounds the lead.
+4. **Standing.** Standing replacement counts duel pairs instead of shared
+   seeds. Ranking, tail order and tie pooling stay same-season.
+
+Activation follows the gate. Platform serves the marker only together with
+the gate, and only after every recently-live weight setter reports protocol
+35. A requester below 35 gets 428 while it is served. `crown_duel_mode:
+disabled` is the exact rollback. Both folds call the shared arithmetic and run
+the shared `crown_gate_cases.json` duel cases.
+
+### Unattested paid slots (protocol 36)
+
+A paid slot is meant to pay reviewed work. Platform may serve
+`unpaid_fractions`, a map of `agent_id -> f` with `0 < f <= 1` covering ledger
+entries whose agent took a paid slot but has not passed operator board review
+within its grace window (#2911). The fold picks the champion, tail, tie pools
+and score-ceiling cohort exactly as without it. A named recipient then pays
+`share × (1 − f)` to its hotkey. The other `share × f` burns to the owner hotkey
+after the treasury service bucket is reserved, the same path the protocol-28
+provisional incumbent's slot takes, so the collector's share never moves.
+
+The map is all-or-nothing. A key that is not a ledger entry, or a value outside
+`(0, 1]`, makes every validator ignore it and pay every slot in full. Platform
+serves it only after every recently-live weight setter reports protocol 36, and
+an empty map folds exactly as protocol 35.
+
+### Continual retest seed budget
+
+Platform owns how many shared seeds the continual retest lane buys. Each round
+targets the variance-sized count between `TOP5_MIN_CONFIRMATION_SEEDS` (8) and
+the work cap `TOP5_MAX_CONFIRMATION_SEEDS` (10) in
+`apps/platform/ditto/api_server/koth.py`, and the ledger serves each entry only
+the active window of at most that many most-shared seeds. Accepted rows stay
+append-only; a deeper window recorded under an older cap simply stops folding.
+
+The validator's own `TOP5_MAX_CONFIRMATION_SEEDS` (15, `ditto/validator/config.py`)
+is a separate, frozen fold ceiling: it truncates whatever a malformed Platform
+might serve and bounds a served `min_dethrone_confirmations`. Platform mirrors
+it as `CONFIRMATION_SEED_CEILING` for its pin projection, served-gate parsing
+and seed binding, and the shared `crown_gate_cases.json` ceiling case fails if
+either fold moves it. Lowering the work cap therefore needs no validator
+release or fleet gate: every validator folds the bounded window it is served.
+Lowering the ceiling itself would; a validator that truncated below a pin's
+served window would crown a different King and fail `ledger_pin_mismatch`.
+
 ### Provisional incumbent (protocol 28)
 
 Holding the crown and being paid are separate facts. When the operator's
@@ -801,6 +930,66 @@ Platform only filters a held incumbent out of `entries` after every
 recently-live weight-setting validator reports protocol 28; until then
 `enforce` behaves exactly like `shadow`, because a protocol-27 validator would
 ignore the field and crown and pay the runner-up.
+
+### Generator track (protocol 33)
+
+The weight vector is folded per competition track and blended by basis-point
+share. Protocol 33 ships the DittoBench generator competition's track as
+`active` and weight-eligible, and reads the generator ledger
+(`GET /scoring/generator-ledger`) by default. Setting
+`VALIDATOR_GENERATOR_LEDGER_READ_ENABLED=false` now refuses to boot, because a
+validator that skips the read would fold a different vector from the fleet.
+
+Shipping the track active changes no emission by itself. Two Platform-owned
+switches gate every payment:
+
+- **A governed share.** The scoring ledger may serve `track_shares_bps`, for
+  example `{"memory": 9000, "generator": 1000}`. Without it the compiled split
+  gives memory the whole pool and the generator nothing. Platform withholds the
+  field until every recently-live weight-setting validator reports protocol 33,
+  because a protocol-32 validator folds the generator in shadow and would burn
+  its share. Operators set the map, `burn_share` and the Gamma service bucket
+  together through one Platform emission allocation (Backroom
+  `set_emission_allocation`, SN-350): basis points of total emission for burn,
+  each track and each Gamma bucket, summing to 10000. Platform derives
+  `burn_share = burn / (10000 - Gamma)` and a map that claims the whole pool,
+  so validators fold the same three fields as before and need no release.
+- **Eligible entries.** The fold pays only generator ledger entries Platform
+  marked `weight_eligible`, which it does only under generator settings
+  `mode=enforce`, for qualified miner generators. The public default generator
+  never appears on the ledger.
+
+When the generator track holds a share but folds no payable entry, its share
+moves to the memory track instead of burning. The served example above with no
+eligible generator therefore folds exactly as memory alone. Other tracks keep
+the original rule: an eligible track with no payable miner burns its share.
+When the generator ledger cannot be read while the generator holds a share,
+the validator leaves its weights unchanged for that epoch. Without a share, an
+unreadable generator ledger changes nothing.
+
+Generators split their share by the generator rank curve
+(`40% / 25% / 15% / 12% / 8%` of the generator share), best latest round score
+first, one slot per hotkey, and only currently registered hotkeys.
+
+### Context-model track (shadow)
+
+The `model_context` track (the CPM competition,
+`docs/research/cpm/competition-v1.md`) ships in `shadow`, not
+weight-eligible, at 0 bps. The validator reads
+`GET /scoring/model-context-ledger` behind the same signed ledger proof as the
+other ledgers, folds it, and logs the result. It changes no weight.
+
+- The fold ranks eligible entries by score, then by commitment block (earlier
+  first), then by submission id, one slot per registered hotkey. It applies the
+  ledger's `rank_shares`, or `50% / 20% / 13% / 10% / 7%` when the ledger
+  serves none.
+- A missing or unreadable ledger folds to nothing, and the memory weight
+  update goes ahead unchanged.
+- `VALIDATOR_MODEL_CONTEXT_LEDGER_READ_ENABLED=false` turns the read off. That
+  is safe while the track is in shadow.
+
+Paying the track needs a later validator release with a protocol gate. It is
+a separate owner decision.
 
 ## Treasury allocation and the miner reward denominator
 

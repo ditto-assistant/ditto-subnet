@@ -9,15 +9,18 @@ or set on the app directly.
 
 from __future__ import annotations
 
+import copy
 import os
 from collections.abc import AsyncIterator, Iterator
 from decimal import Decimal
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import APIRoute, request_response
+from starlette.routing import BaseRoute
 
 from ditto.api_server import (
     ApiServerConfig,
@@ -35,10 +38,60 @@ from ditto.api_server.dependencies import (
     get_storage_client,
 )
 from ditto.api_server.embedding import EmbeddingConfig, NullEmbedder
+from ditto.api_server.factory import _process_role
 from ditto.api_server.pricing import PricingConfig
 from ditto.api_server.storage import ObjectMetadata, StorageConfig
-from ditto.chain import ChainConfig
+from ditto.chain import ChainConfig, HotkeyRegistration
 from ditto.db.config import PostgresConfig
+
+
+def fake_registration(
+    hotkey: str,
+    netuid: int,
+    coldkey: str | None,
+    *,
+    uid: int = 0,
+    snapshot_block: int = 42,
+    chain_block: int | None = None,
+) -> HotkeyRegistration:
+    """A :class:`HotkeyRegistration` for fakes; ``coldkey=None`` is unregistered.
+
+    ``chain_block`` marks an answer confirmed in chain storage; ``None`` is the
+    metagraph cache's answer alone.
+    """
+    return HotkeyRegistration(
+        hotkey=hotkey,
+        netuid=netuid,
+        uid=None if coldkey is None else uid,
+        coldkey=coldkey,
+        snapshot_block=snapshot_block,
+        chain_block=chain_block,
+    )
+
+
+def answer_registration_from_neurons(chain: Any) -> None:
+    """Make a fake chain answer ``get_hotkey_registration`` from its neurons.
+
+    Fakes that model registration as a ``get_recent_neurons`` list keep doing
+    so; the lookup reads that list on every call, so a test that replaces it
+    later is still honoured.
+    """
+
+    async def _registration(
+        hotkey: str, netuid: int, *, confirm_absence: bool = True
+    ) -> HotkeyRegistration:
+        neurons = await chain.get_recent_neurons(netuid)
+        neuron = next((n for n in neurons if n.hotkey == hotkey), None)
+        if neuron is None:
+            return fake_registration(
+                hotkey,
+                netuid,
+                None,
+                chain_block=42 if confirm_absence else None,
+            )
+        return fake_registration(hotkey, netuid, neuron.coldkey, uid=neuron.uid)
+
+    chain.get_hotkey_registration = AsyncMock(side_effect=_registration)
 
 
 def make_api_server_config(**overrides: Any) -> ApiServerConfig:
@@ -111,6 +164,77 @@ def make_api_server_config(**overrides: Any) -> ApiServerConfig:
     return base
 
 
+# Route objects built by the first app in this worker, keyed by process role
+# (the only factory input that changes which routers are included).
+_INCLUDED_ROUTES: dict[str, list[BaseRoute]] = {}
+
+
+def _route_identity(route: BaseRoute) -> tuple[object, ...]:
+    return (
+        type(route),
+        getattr(route, "path", None),
+        frozenset(getattr(route, "methods", None) or ()),
+        getattr(route, "name", None),
+    )
+
+
+def _rebind(route: BaseRoute, app: FastAPI) -> BaseRoute:
+    """Copy an included route so dependency overrides resolve on ``app``."""
+    if not isinstance(route, APIRoute):
+        return route
+    clone = copy.copy(route)
+    clone.dependency_overrides_provider = app
+    clone.app = request_response(clone.get_route_handler())
+    return clone
+
+
+def _create_app_reusing_routes(config: ApiServerConfig) -> FastAPI:
+    """``create_api_server`` without rebuilding ~500 routes for every test.
+
+    Building the routes (FastAPI's ``get_dependant`` and model fields) was
+    about 0.3 s per test, roughly 40% of an endpoint test. The first app in a
+    worker builds them for real. Later apps run the same factory with
+    ``include_router`` skipped, so state, middleware, exception handlers and
+    directly registered routes are all fresh. Each included route is then
+    copied and rebound to the new app, so ``dependency_overrides`` still
+    resolve per test, and the template's route order is kept for matching.
+    """
+    role = _process_role()
+    template = _INCLUDED_ROUTES.get(role)
+    if template is None:
+        app = create_api_server(config)
+        _INCLUDED_ROUTES[role] = list(app.router.routes)
+    else:
+        with patch.object(FastAPI, "include_router", lambda *_a, **_k: None):
+            app = create_api_server(config)
+        direct = {_route_identity(route): route for route in app.router.routes}
+        app.router.routes = [
+            direct.get(_route_identity(route)) or _rebind(route, app)
+            for route in template
+        ]
+    _share_openapi_schema(app, role)
+    return app
+
+
+# One generated OpenAPI document per worker and role. Generating it walks
+# every route and model (5-10 s on a CI runner); the schema-contract tests
+# only read it, and each app gets its own deep copy.
+_OPENAPI_SCHEMAS: dict[str, dict[str, Any]] = {}
+
+
+def _share_openapi_schema(app: FastAPI, role: str) -> None:
+    generate = app.openapi
+
+    def openapi() -> dict[str, Any]:
+        if app.openapi_schema is None:
+            if role not in _OPENAPI_SCHEMAS:
+                _OPENAPI_SCHEMAS[role] = generate()
+            app.openapi_schema = copy.deepcopy(_OPENAPI_SCHEMAS[role])
+        return app.openapi_schema
+
+    app.openapi = openapi  # type: ignore[method-assign]
+
+
 @pytest.fixture
 def app(session_maker) -> Iterator[FastAPI]:
     """A fresh FastAPI app per test, with auto-cleared dependency overrides."""
@@ -118,7 +242,7 @@ def app(session_maker) -> Iterator[FastAPI]:
     # serve stale bodies across a test's mutate-then-refetch sequence. The
     # middleware has its own coverage in tests/api_server/middleware.
     os.environ["PUBLIC_CACHE_DISABLED"] = "1"
-    a = create_api_server(make_api_server_config())
+    a = _create_app_reusing_routes(make_api_server_config())
     # Lifespan does not run under ASGITransport, so set the bits the
     # health endpoint reads via app.state directly.
     a.state.admin_activity_session_maker = session_maker
@@ -193,11 +317,17 @@ def override_get_chain_client(app: FastAPI, *, raises: Exception | None = None) 
             chain.get_latest_block = AsyncMock(side_effect=raises)
             chain.is_registered = AsyncMock(side_effect=raises)
             chain.get_registered_coldkey = AsyncMock(side_effect=raises)
+            chain.get_hotkey_registration = AsyncMock(side_effect=raises)
             chain.get_weights = AsyncMock(side_effect=raises)
         else:
             chain.get_latest_block = AsyncMock(return_value=MagicMock(number=42))
             chain.is_registered = AsyncMock(return_value=True)
             chain.get_registered_coldkey = AsyncMock(return_value="5Coldkey")
+            chain.get_hotkey_registration = AsyncMock(
+                side_effect=lambda hotkey, netuid, **_: fake_registration(
+                    hotkey, netuid, "5Coldkey"
+                )
+            )
             # Empty revealed weight matrix by default: the king-weight sweep on
             # the score path finds nothing to confirm unless a test says otherwise.
             chain.get_weights = AsyncMock(return_value=MagicMock(vectors=()))

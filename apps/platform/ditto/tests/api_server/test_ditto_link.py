@@ -6,11 +6,13 @@ import base64
 import json
 import time
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from ditto.api_server.ditto_link import (
+    DittoLinkClient,
     DittoLinkConfig,
     DittoLinkRejected,
     authorize_url,
@@ -228,3 +230,70 @@ def test_safe_return_to_rejects_authority_confusion_and_preseeded_results() -> N
     assert with_result(
         "https://dittobench.ai/#/reviews", outcome="confirm", attempt="a-1"
     ) == ("https://dittobench.ai/#/reviews?ditto=confirm&attempt=a-1")
+
+
+@pytest.mark.asyncio
+async def test_exchange_code_omitted_scope_uses_requested_scopes() -> None:
+    key = make_key()
+    token = sign_id_token(key, claims(nonce="nn-1"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/.well-known/jwks.json":
+            return httpx.Response(200, json=jwks_for(key))
+        if request.url.path == "/token":
+            # OAuth 2.0 RFC 6749 §5.1: scope omitted means identical to requested.
+            return httpx.Response(200, json={"access_token": "at", "id_token": token})
+        return httpx.Response(404)
+
+    client = DittoLinkClient(
+        _config(allow_spend_scope=True), transport=httpx.MockTransport(handler)
+    )
+    try:
+        # Payment-enabled request with omitted token scope preserves credits:spend.
+        paid = await client.exchange_code(
+            code="c1",
+            code_verifier="v" * 43,
+            nonce="nn-1",
+            requested_scopes="openid email credits:spend",
+        )
+        assert paid.granted_scopes == ("openid", "email", "credits:spend")
+        assert paid.credits_spend_enabled is True
+
+        # Identity-only request with omitted token scope does NOT grant credits:spend.
+        identity_only = await client.exchange_code(
+            code="c2",
+            code_verifier="v" * 43,
+            nonce="nn-1",
+            requested_scopes="openid email",
+        )
+        assert identity_only.granted_scopes == ("openid", "email")
+        assert identity_only.credits_spend_enabled is False
+    finally:
+        await client.aclose()
+
+
+def test_resolve_requested_scopes_never_leaks_spend_scope_from_base_config() -> None:
+    # Even if DITTO_LINK_SCOPES contains credits:spend, it must never be
+    # requested when allow_spend_scope=False or when enable_payments=False.
+    disabled = DittoLinkClient(
+        _config(scopes="openid email credits:spend", allow_spend_scope=False)
+    )
+    assert disabled.resolve_requested_scopes(enable_payments=False) == (
+        "openid",
+        "email",
+    )
+    with pytest.raises(DittoLinkRejected, match="credits:spend"):
+        disabled.resolve_requested_scopes(enable_payments=True)
+
+    enabled = DittoLinkClient(
+        _config(scopes="openid email credits:spend", allow_spend_scope=True)
+    )
+    assert enabled.resolve_requested_scopes(enable_payments=False) == (
+        "openid",
+        "email",
+    )
+    assert enabled.resolve_requested_scopes(enable_payments=True) == (
+        "openid",
+        "email",
+        "credits:spend",
+    )

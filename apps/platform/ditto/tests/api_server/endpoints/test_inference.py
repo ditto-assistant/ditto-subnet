@@ -16,6 +16,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import HTTPException
 
+from ditto.api_models.generator import FRONTIER_ORACLE_MODEL
 from ditto.api_models.inference import (
     InferenceExchangeRequest,
     InferenceExchangeResponse,
@@ -34,6 +35,7 @@ from ditto.api_server.endpoints.inference import (
     _bounded_provider_cost,
     _ChatProviderExhausted,
     _complete_chat_with_recovery,
+    _effective_scored_provider_routing,
     _estimated_tokens,
     _exchange_message,
     _locked_confirmation_chat_payload,
@@ -47,6 +49,7 @@ from ditto.api_server.endpoints.inference import (
     _perplexity_embedding_response,
     _post_embedding_provider,
     _post_provider_with_retry,
+    _provider_context_length_exceeded,
     _provider_is_backpressure,
     _provider_preferences,
     _provider_rejection_is_route_observable,
@@ -762,6 +765,54 @@ def test_aggregate_route_is_throughput_sorted_and_excludes_unreviewed_routes() -
     assert _bounded_provider_cost({"usage": {"cost": float("nan")}}) is None
 
 
+def test_bf16_price_order_pins_bf16_providers_and_keeps_privacy() -> None:
+    providers = ["deepinfra", "amazon-bedrock", "groq", "dekallm"]
+    assert _provider_preferences(
+        routing_mode="aggregate_throughput",
+        provider="openrouter",
+        quantization=None,
+        scored_routing="bf16_price_order",
+    ) == {
+        "order": providers,
+        "only": providers,
+        "ignore": ["coreweave"],
+        "allow_fallbacks": True,
+        "data_collection": "deny",
+        "zdr": True,
+    }
+    # The canary mode is resolved per ticket before this call.
+    assert _effective_scored_provider_routing(
+        "bf16_price_order_canary", "benchmark_canary"
+    ) == ("bf16_price_order")
+    for routing, purpose in (
+        ("bf16_price_order_canary", "continual_retest"),
+        ("bf16_price_order_canary", None),
+        ("throughput", "benchmark_canary"),
+    ):
+        assert _effective_scored_provider_routing(routing, purpose) == "throughput"
+    assert (
+        _effective_scored_provider_routing("bf16_price_order", "canonical_quorum")
+        == "bf16_price_order"
+    )
+
+
+def test_glm_5_3_flash_uses_price_ordered_zdr_and_ignores_bf16_order() -> None:
+    for scored_routing in ("throughput", "bf16_price_order"):
+        assert _provider_preferences(
+            routing_mode="aggregate_throughput",
+            provider="openrouter",
+            quantization=None,
+            scored_routing=scored_routing,
+            model="z-ai/glm-5.3-flash",
+        ) == {
+            "sort": "price",
+            "ignore": ["coreweave"],
+            "allow_fallbacks": True,
+            "data_collection": "deny",
+            "zdr": True,
+        }
+
+
 def _recovery_config() -> InferenceProxyConfig:
     return cast(
         InferenceProxyConfig,
@@ -770,6 +821,7 @@ def _recovery_config() -> InferenceProxyConfig:
             upstream_url="https://openrouter.ai/api/v1/chat/completions",
             openrouter_api_key="test-key",
             response_body_bytes=2 << 20,
+            scored_provider_routing="throughput",
         ),
     )
 
@@ -842,6 +894,126 @@ async def test_invalid_fast_response_parks_without_recovery_dispatch() -> None:
     assert raised.value.terminal_error_code == "provider_identity_mismatch"
     assert raised.value.fallback_phase == 0
     assert raised.value.upstream_attempts == 1
+
+
+_CONTEXT_OVERFLOW_RAW = (
+    "Input length (145769) exceeds model's maximum context length (131072)."
+)
+
+
+def _context_overflow_error(raw: str) -> dict[str, Any]:
+    return {
+        "error": {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {"raw": raw, "provider_name": "Amazon Bedrock"},
+        }
+    }
+
+
+def test_context_length_overflow_requires_an_input_only_provider_rejection() -> None:
+    assert _provider_context_length_exceeded(
+        400, _context_overflow_error(_CONTEXT_OVERFLOW_RAW)
+    )
+    assert _provider_context_length_exceeded(
+        200, {"error": {"code": 400, "message": _CONTEXT_OVERFLOW_RAW}}
+    )
+    assert _provider_context_length_exceeded(
+        400,
+        _context_overflow_error(
+            "This model's maximum context length is 32768 tokens. However, you "
+            "requested 38000 tokens (33000 in the messages, 5000 in the "
+            "completion)."
+        ),
+    )
+    for message in (
+        "This endpoint's maximum context length is 32768 tokens. However, you "
+        "requested about 38000 tokens (33000 in the messages, 5000 in the output).",
+        "This endpoint's maximum context length is 131072 tokens. However, you "
+        "requested about 160000 tokens (100000 of text input, 40000 of tool "
+        "input, 20000 in the output).",
+    ):
+        assert _provider_context_length_exceeded(
+            400, {"error": {"code": 400, "message": message}}
+        )
+    for status_code, decoded in (
+        (502, _context_overflow_error(_CONTEXT_OVERFLOW_RAW)),
+        (400, _context_overflow_error("'tools' : maximum number of items is 128")),
+        (
+            400,
+            _context_overflow_error(
+                "This model's maximum context length is 8192 tokens. However, you "
+                "requested 20000 tokens (2000 in the messages, 18000 in the "
+                "completion)."
+            ),
+        ),
+        (400, {"error": {"code": "400", "message": _CONTEXT_OVERFLOW_RAW}}),
+        (400, {"message": _CONTEXT_OVERFLOW_RAW}),
+        (200, {"error": {"code": 502, "message": _CONTEXT_OVERFLOW_RAW}}),
+        (200, {"id": "", "error": {"code": 400, "message": _CONTEXT_OVERFLOW_RAW}}),
+        (
+            200,
+            {
+                "error": {
+                    "code": 400,
+                    "message": _CONTEXT_OVERFLOW_RAW,
+                    "metadata": "raw",
+                }
+            },
+        ),
+        (
+            400,
+            {
+                "error": {
+                    "code": 400,
+                    "message": "This endpoint's maximum context length is 131072 "
+                    "tokens. However, you requested about 140000 tokens (120000 "
+                    "of text input, 20000 in the output).",
+                }
+            },
+        ),
+        (
+            200,
+            {
+                "model": "openai/gpt-oss-20b",
+                "error": {"code": 400, "message": _CONTEXT_OVERFLOW_RAW},
+            },
+        ),
+    ):
+        assert not _provider_context_length_exceeded(status_code, decoded)
+
+
+@pytest.mark.asyncio
+async def test_context_length_overflow_is_single_shot_with_its_own_code() -> None:
+    requests: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            400, request=request, json=_context_overflow_error(_CONTEXT_OVERFLOW_RAW)
+        )
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(_ChatProviderExhausted) as raised:
+            await _complete_chat_with_recovery(
+                client,
+                _recovery_config(),
+                payload={"model": "openai/gpt-oss-20b", "messages": []},
+                model="openai/gpt-oss-20b",
+                expected_provider="openrouter",
+                expected_quantization=None,
+                expected_prompt_price=None,
+                expected_completion_price=None,
+                sleep=no_sleep,
+            )
+
+    assert len(requests) == 1
+    assert raised.value.terminal_error_code == "provider_context_length_exceeded"
+    assert not raised.value.timed_out
+    assert not raised.value.route_observable
 
 
 def test_openrouter_headers_attribute_chat_and_embedding_traffic() -> None:
@@ -1003,6 +1175,126 @@ def test_confirmation_judge_does_not_gain_gpt_oss_reasoning() -> None:
     assert "reasoning" not in upstream
     assert "max_tokens" not in upstream
     assert upstream["max_completion_tokens"] == 64
+
+
+_SCORER_JUDGE_PROVIDER_GOLDEN = (
+    Path(__file__).resolve().parents[6]
+    / "services/dittobench-api/internal/longmemeval/testdata"
+    / "judge-provider-routing-v1.json"
+)
+
+
+def _together_judge_payload(provider: Any) -> dict[str, Any]:
+    return {
+        "model": "deepseek/deepseek-v4.1-flash",
+        "messages": [{"role": "user", "content": "Is the answer correct?"}],
+        "max_completion_tokens": 64,
+        "provider": provider,
+    }
+
+
+def _together_judge_grant() -> SimpleNamespace:
+    return SimpleNamespace(
+        lane="judge", model="deepseek/deepseek-v4.1-flash", route_provider="together"
+    )
+
+
+def test_scorer_judge_provider_block_passes_the_confirmation_lock() -> None:
+    """The scorer's real judge block must be accepted by the real lock.
+
+    The golden is written by a Go test from ``judgeProviderRouting`` itself, so
+    this is the scorer's exact bytes meeting the proxy that receives them. It is
+    the test that was missing when #3167 added ``zdr`` to that block: the lock
+    compared it for equality with a dict lacking ``zdr`` and 403'd every judge
+    request, failing LongMem confirmation on every bundle (ditto-subnet#3214).
+    """
+    scorer_block = json.loads(_SCORER_JUDGE_PROVIDER_GOLDEN.read_text())
+    assert scorer_block.get("zdr") is True, "golden no longer exercises the zdr case"
+
+    upstream, _ = _locked_confirmation_chat_payload(
+        _together_judge_payload(scorer_block),
+        grant=_together_judge_grant(),
+        max_output_tokens=128,
+    )
+
+    assert upstream["provider"] == {
+        "only": ["together"],
+        "order": ["together"],
+        "allow_fallbacks": False,
+        "require_parameters": True,
+        "data_collection": "deny",
+        "zdr": True,
+    }
+
+
+@pytest.mark.parametrize("lane", ["judge", "reader"])
+def test_confirmation_lock_accepts_zdr_absent_or_true_and_always_forces_it(
+    lane: str,
+) -> None:
+    if lane == "judge":
+        grant = _together_judge_grant()
+        base = _together_judge_payload(None)
+        expected = {
+            "only": ["together"],
+            "order": ["together"],
+            "allow_fallbacks": False,
+            "require_parameters": True,
+            "data_collection": "deny",
+        }
+    else:
+        grant = _confirmation_grant(lane="reader", model="openai/gpt-oss-20b")
+        base = _confirmation_reader_payload("openai/gpt-oss-20b")
+        expected = dict(base["provider"])
+    for provider in (dict(expected), {**expected, "zdr": True}):
+        upstream, _ = _locked_confirmation_chat_payload(
+            {**base, "provider": provider}, grant=grant, max_output_tokens=128
+        )
+        assert upstream["provider"] == {**expected, "zdr": True}
+
+
+@pytest.mark.parametrize("zdr", [False, None, "true", 1])
+def test_confirmation_lock_refuses_any_zdr_other_than_true(zdr: Any) -> None:
+    """An explicit opt-out is refused rather than silently overridden.
+
+    The outbound block always carries ``zdr: True``. Accepting ``zdr: False``
+    would mean quietly sending the opposite of what the caller asked for.
+    """
+    block = {
+        "only": ["together"],
+        "order": ["together"],
+        "allow_fallbacks": False,
+        "require_parameters": True,
+        "data_collection": "deny",
+        "zdr": zdr,
+    }
+    with pytest.raises(HTTPException) as raised:
+        _locked_confirmation_chat_payload(
+            _together_judge_payload(block),
+            grant=_together_judge_grant(),
+            max_output_tokens=128,
+        )
+    assert raised.value.status_code == 403
+    assert raised.value.detail == "confirmation route is not permitted"
+
+
+def test_confirmation_lock_still_refuses_an_extra_routing_key_beside_zdr() -> None:
+    """Tolerating ``zdr`` must not loosen the lock for any other key."""
+    block = {
+        "only": ["together"],
+        "order": ["together"],
+        "allow_fallbacks": False,
+        "require_parameters": True,
+        "data_collection": "deny",
+        "zdr": True,
+        "sort": "price",
+    }
+    with pytest.raises(HTTPException) as raised:
+        _locked_confirmation_chat_payload(
+            _together_judge_payload(block),
+            grant=_together_judge_grant(),
+            max_output_tokens=128,
+        )
+    assert raised.value.status_code == 403
 
 
 def test_caller_reasoning_is_accepted_then_overwritten_with_the_pinned_effort() -> None:
@@ -1856,6 +2148,62 @@ def test_router_metadata_provider_is_trusted_but_never_returned_to_harness() -> 
     }
 
 
+def test_public_response_carries_bounded_reasoning_tokens() -> None:
+    """The v13 cost ledger books answer tokens as completion minus reasoning.
+
+    #2972: the response carries ``completion_tokens_details.reasoning_tokens``
+    when the provider reports an integer in [0, completion_tokens], and leaves
+    it out otherwise. The model relay's Go mirror pins the same golden bytes
+    (``TestPublicProviderResponseCarriesBoundedReasoningTokens``), and the
+    dittobench-api broker reads them.
+    """
+    upstream: dict[str, Any] = {
+        "id": "gen-1",
+        "object": "chat.completion",
+        "created": 1755000000,
+        "model": "openai/gpt-oss-20b",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "logprobs": None,
+                "message": {"role": "assistant", "content": "hi"},
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 1500,
+            "cost": 0.01,
+            "completion_tokens_details": {"reasoning_tokens": 1200, "audio_tokens": 0},
+        },
+    }
+    golden = (
+        Path(__file__).parents[6]
+        / "services/model-relay/internal/inference/testdata"
+        / "public_response_reasoning_usage.json"
+    )
+    public = _public_provider_response(upstream)
+    assert json.dumps(public, separators=(",", ":")) == golden.read_text().strip()
+
+    plain = {"prompt_tokens": 10, "completion_tokens": 1500, "total_tokens": 1510}
+    for details in (
+        None,
+        {},
+        {"reasoning_tokens": None},
+        {"reasoning_tokens": -1},
+        {"reasoning_tokens": 1501},
+        {"reasoning_tokens": 12.0},
+        {"reasoning_tokens": True},
+        {"reasoning_tokens": "12"},
+        [1200],
+    ):
+        usage: dict[str, Any] = {"prompt_tokens": 10, "completion_tokens": 1500}
+        usage["completion_tokens_details"] = details
+        assert _public_provider_response({**upstream, "usage": usage})["usage"] == plain
+    absent = {"prompt_tokens": 10, "completion_tokens": 1500}
+    assert _public_provider_response({**upstream, "usage": absent})["usage"] == plain
+
+
 def test_router_metadata_rejects_ambiguous_selected_provider() -> None:
     with pytest.raises(HTTPException):
         _upstream_provider(
@@ -1993,6 +2341,48 @@ def test_v7_model_mismatch_is_recorded_as_an_evasion_signal(monkeypatch) -> None
     assert "model mismatch" in rendered
     assert "qwen/qwen3-32b" in rendered
     assert "openai/gpt-oss-20b" in rendered
+
+
+def test_an_oracle_grant_serves_the_oracle_model_whatever_the_harness_asks() -> None:
+    """SN-496: an oracle lease's grant is minted on FRONTIER_ORACLE_MODEL, and
+    the proxy serves that model, with the pinned reasoning contract, even when
+    the harness names the bench contract's model."""
+    grant = _FakeGrant(bench_version=18, allowed_models=[FRONTIER_ORACLE_MODEL])
+    served = _locked_grant_model(
+        grant, requested="openai/gpt-oss-20b", config=_FakeConfig()
+    )
+    assert served == FRONTIER_ORACLE_MODEL
+    upstream = _locked_upstream_payload(
+        {
+            "model": "openai/gpt-oss-20b",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+        model=served,
+        max_tokens=256,
+        bench_version=18,
+    )
+    assert upstream["model"] == FRONTIER_ORACLE_MODEL
+    assert upstream["reasoning"] == {"effort": "medium", "exclude": True}
+
+
+def test_every_go_pin_of_the_oracle_model_names_the_platform_one() -> None:
+    """The oracle model is pinned in three places: Platform (grants and
+    reasoning), dittobench-api (the scorer's oracle route) and model-relay
+    (the inference plane's reasoning contract). They must name one model, or
+    an oracle grant is refused by the scorer or loses its reasoning pin."""
+    root = Path(__file__).parents[6]
+    pins = {
+        "services/dittobench-api/internal/llm/llm.go": (
+            r'FrontierOracleModel\s*=\s*"([^"]+)"'
+        ),
+        "services/model-relay/internal/inference/schema.go": (
+            r'frontierOracleModel\s*=\s*"([^"]+)"'
+        ),
+    }
+    for path, pattern in pins.items():
+        match = re.search(pattern, (root / path).read_text())
+        assert match is not None, path
+        assert match.group(1) == FRONTIER_ORACLE_MODEL, path
 
 
 def test_v7_grant_without_a_pinned_model_fails_closed() -> None:

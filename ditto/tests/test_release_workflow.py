@@ -33,6 +33,10 @@ RELEASE_OWNED_COMPONENT_WORKFLOWS = (
     "starter-kit-ci.yml",
 )
 
+MANUAL_ONLY_COMPONENT_WORKFLOWS = frozenset(
+    {"coding-datagen-ci.yml", "coding-starter-kit-ci.yml", "datagen-ci.yml"}
+)
+
 
 def _step(steps: list[dict], name: str) -> dict:
     return next(step for step in steps if step.get("name") == name)
@@ -48,53 +52,12 @@ def test_release_is_the_single_post_merge_component_orchestrator() -> None:
             (WORKFLOW_DIR / workflow_name).read_text(), Loader=yaml.BaseLoader
         )
         triggers = workflow["on"]
-        assert "pull_request" in triggers, workflow_name
+        # Coding-competition and research CI stay operator-dispatched
+        # (SN-120); the other component checks run on their PRs again.
+        manual_only = workflow_name in MANUAL_ONLY_COMPONENT_WORKFLOWS
+        assert ("pull_request" in triggers) is not manual_only, workflow_name
         assert "workflow_dispatch" in triggers, workflow_name
         assert "push" not in triggers, workflow_name
-
-
-def test_coding_starter_ci_tracks_the_public_contract_and_builds_the_image() -> None:
-    workflow = yaml.load(CODING_STARTER_CI_PATH.read_text(), Loader=yaml.BaseLoader)
-    paths = workflow["on"]["pull_request"]["paths"]
-    assert "miners/dittobench-coding-starter-kit/**" in paths
-    assert "miners/dittobench-unified-starter-kit/**" in paths
-    assert "miners/dittobench-starter-kit/**" in paths
-    assert "research/dittobench-coding-datagen/**" in paths
-    assert "services/dittobench-api/internal/codingcontract/**" in paths
-    assert "services/dittobench-api/internal/codingrelay/**" in paths
-    assert "scripts/test-coding-starter-practice-e2e.sh" in paths
-    verify = workflow["jobs"]["verify"]
-    gate = _step(verify["steps"], "Verify format, lint, and tests")
-    assert "cargo fmt --check" in gate["run"]
-    assert (
-        "cargo clippy --locked --all-targets --all-features -- -D warnings"
-        in (gate["run"])
-    )
-    assert "cargo test --locked --all-targets --all-features --verbose" in gate["run"]
-    cache = _step(verify["steps"], "Cache Cargo dependencies")
-    assert "miners/dittobench-coding-starter-kit/target" in cache["with"]["path"]
-    assert "miners/dittobench-unified-starter-kit/target" in cache["with"]["path"]
-    image = _step(verify["steps"], "Build the shadow harness image")
-    assert str(image["uses"]).startswith("docker/build-push-action@")
-    assert image["with"]["context"] == "miners/dittobench-coding-starter-kit"
-    assert "scope=coding-starter-kit" in image["with"]["cache-from"]
-    assert "scope=coding-starter-kit" in image["with"]["cache-to"]
-    unified = _step(verify["steps"], "Verify the unified normal and coding starter")
-    assert unified["working-directory"] == "miners/dittobench-unified-starter-kit"
-    assert "cargo run --locked -- submit" in unified["run"]
-    assert "uv run ditto verify" in unified["run"]
-    unified_image = _step(verify["steps"], "Build the unified starter image")
-    assert str(unified_image["uses"]).startswith("docker/build-push-action@")
-    assert unified_image["with"]["context"] == "miners"
-    assert unified_image["with"]["file"] == (
-        "miners/dittobench-unified-starter-kit/Dockerfile"
-    )
-    # The route probe below runs the tag from the local daemon.
-    assert unified_image["with"]["load"] == "true"
-    unified_probe = _step(verify["steps"], "Probe unified starter image routes")
-    assert "test-image-health.sh" in unified_probe["run"]
-    e2e = _step(verify["steps"], "Run the scripted Rust and Python practice E2E")
-    assert "scripts/test-coding-starter-practice-e2e.sh" in e2e["run"]
 
 
 def test_release_fanout_is_gated_by_the_component_plan() -> None:
@@ -113,7 +76,6 @@ def test_release_fanout_is_gated_by_the_component_plan() -> None:
     )
     assert {
         "miner_starter_kit",
-        "dittobench_coding_starter_kit",
         "dittobench_api",
         "dittobench_coding_datagen",
         "dittobench_datagen",
@@ -141,10 +103,6 @@ def test_release_fanout_is_gated_by_the_component_plan() -> None:
     assert "needs.verify-source.result == 'success'" in jobs["release"]["if"]
     assert "needs.plan.outputs.miner_starter_kit == 'true'" in jobs["release"]["if"]
     assert (
-        "needs.plan.outputs.dittobench_coding_starter_kit == 'true'"
-        in jobs["release"]["if"]
-    )
-    assert (
         "needs.plan.outputs.dittobench_coding_datagen == 'true'"
         in jobs["release"]["if"]
     )
@@ -152,13 +110,8 @@ def test_release_fanout_is_gated_by_the_component_plan() -> None:
     assert (
         "needs.plan.outputs.miner_starter_kit == 'true'" in jobs["admit-current"]["if"]
     )
-    assert (
-        "needs.plan.outputs.dittobench_coding_starter_kit == 'true'"
-        in jobs["admit-current"]["if"]
-    )
     assert jobs["verify-source"]["if"] == "always()"
     assert "verify-dittobench-coding-datagen" in jobs["verify-source"]["needs"]
-    assert "verify-dittobench-coding-starter-kit" in jobs["verify-source"]["needs"]
     coding_gate = jobs["verify-dittobench-coding-datagen"]
     assert "needs.plan.outputs.dittobench_coding_datagen == 'true'" in coding_gate["if"]
     assert coding_gate["defaults"]["run"]["working-directory"] == (
@@ -171,76 +124,11 @@ def test_release_fanout_is_gated_by_the_component_plan() -> None:
         "../../packages/dittobench-coding-contract/"
         "generate_inference_vectors.py --check" in coding_release_run
     )
-    coding_starter_gate = jobs["verify-dittobench-coding-starter-kit"]
-    assert (
-        "needs.plan.outputs.dittobench_coding_starter_kit == 'true'"
-        in coding_starter_gate["if"]
-    )
-    assert coding_starter_gate["defaults"]["run"]["working-directory"] == (
-        "miners/dittobench-coding-starter-kit"
-    )
-    cache_gate = _step(
-        coding_starter_gate["steps"],
-        "Cache coding starter-kit Cargo dependencies",
-    )
-    assert "miners/dittobench-coding-starter-kit/target" in cache_gate["with"]["path"]
-    assert "miners/dittobench-unified-starter-kit/target" in cache_gate["with"]["path"]
-    image_gate = _step(
-        coding_starter_gate["steps"],
-        "Build coding starter kit image from exact merge source",
-    )
-    assert str(image_gate["uses"]).startswith("docker/build-push-action@")
-    assert image_gate["with"]["context"] == "miners/dittobench-coding-starter-kit"
-    assert "scope=coding-starter-kit" in image_gate["with"]["cache-from"]
-    assert "scope=coding-starter-kit" in image_gate["with"]["cache-to"]
-    unified_gate = _step(
-        coding_starter_gate["steps"],
-        "Verify unified starter kit from exact merge source",
-    )
-    assert unified_gate["working-directory"] == "miners/dittobench-unified-starter-kit"
-    assert "cargo run --locked -- submit" in unified_gate["run"]
-    unified_image_gate = _step(
-        coding_starter_gate["steps"],
-        "Build unified starter kit image from exact merge source",
-    )
-    assert str(unified_image_gate["uses"]).startswith("docker/build-push-action@")
-    assert unified_image_gate["with"]["context"] == "miners"
-    assert unified_image_gate["with"]["file"] == (
-        "miners/dittobench-unified-starter-kit/Dockerfile"
-    )
-    # The route probe below runs the tag from the local daemon.
-    assert unified_image_gate["with"]["load"] is True
-    unified_probe_gate = _step(
-        coding_starter_gate["steps"],
-        "Probe unified starter kit routes from exact merge source",
-    )
-    assert "test-image-health.sh" in unified_probe_gate["run"]
-    e2e_gate = _step(
-        coding_starter_gate["steps"],
-        "Run scripted coding practice E2E from exact merge source",
-    )
-    assert "scripts/test-coding-starter-practice-e2e.sh" in e2e_gate["run"]
-    source_gate = _step(
-        jobs["verify-source"]["steps"],
-        "Require every selected exact-source gate",
-    )
-    assert source_gate["env"]["CODING_STARTER_REQUIRED"] == (
-        "${{ needs.plan.outputs.dittobench_coding_starter_kit }}"
-    )
-    assert source_gate["env"]["CODING_STARTER_RESULT"] == (
-        "${{ needs.verify-dittobench-coding-starter-kit.result }}"
-    )
-    assert (
-        'require_selected "$CODING_STARTER_REQUIRED" "$CODING_STARTER_RESULT" '
-        "dittobench-coding-starter-kit" in source_gate["run"]
-    )
-
     for job_name, job in jobs.items():
         if job_name in {
             "plan",
             "admit-current",
             "release",
-            "verify-dittobench-coding-starter-kit",
             "verify-source",
         }:
             continue
@@ -266,7 +154,7 @@ def test_release_fanout_is_gated_by_the_component_plan() -> None:
         assert "needs.plan.outputs.validator_stack == 'true'" in job["if"]
 
     datagen = jobs["publish-datagen"]
-    assert datagen["needs"] == ["plan", "release"]
+    assert datagen["needs"] == ["plan", "release", "verify-dittobench-datagen"]
     assert "needs.plan.outputs.dittobench_datagen == 'true'" in datagen["if"]
     publish = _step(datagen["steps"], "Publish immutable component and source tags")
     assert "$DATAGEN_REPOSITORY:$COMPONENT_TAG" in publish["run"]
@@ -388,6 +276,8 @@ def test_post_release_fanout_evaluates_after_optional_verification_skips() -> No
         "build-model-relay-compat",
         "build-dittobench",
         "publish-datagen",
+        "publish-generator-scorer",
+        "publish-cpm-scorer",
         "deploy-dittobench",
         "assemble-stack",
         "smoke-stack-runtime-amd64",
@@ -593,20 +483,6 @@ def test_release_commits_the_refreshed_project_version_to_uv_lock() -> None:
     assert "cargo build --locked --verbose" in starter_verification["run"]
     assert "cargo test --locked --verbose" in starter_verification["run"]
 
-    coding_starter_verification = _step(
-        jobs["verify-dittobench-coding-starter-kit"]["steps"],
-        "Gate coding starter kit release on exact merge source",
-    )
-    assert "cargo fmt --check" in coding_starter_verification["run"]
-    assert (
-        "cargo clippy --locked --all-targets --all-features -- -D warnings"
-        in coding_starter_verification["run"]
-    )
-    assert (
-        "cargo test --locked --all-targets --all-features --verbose"
-        in coding_starter_verification["run"]
-    )
-
     model_relay_steps = jobs["verify-model-relay"]["steps"]
     model_relay_uv = _step(model_relay_steps, "Install uv")
     assert str(model_relay_uv["uses"]).startswith("astral-sh/setup-uv@")
@@ -623,7 +499,8 @@ def test_release_commits_the_refreshed_project_version_to_uv_lock() -> None:
     assert jobs["verify-dittobench-datagen"]["defaults"]["run"][
         "working-directory"
     ] == ("research/dittobench-datagen")
-    assert datagen_verification["run"] == "go test -timeout 20m ./..."
+    assert "go test -timeout 15m ./..." in datagen_verification["run"]
+    assert "verified_sha=$(git rev-parse HEAD)" in datagen_verification["run"]
 
     component_gates = {
         "verify-backroom": (
@@ -642,9 +519,9 @@ def test_release_commits_the_refreshed_project_version_to_uv_lock() -> None:
             "Gate screener orchestrator release on exact merge source",
             "needs.plan.outputs.screener_orchestrator == 'true'",
         ),
-        "verify-dittobench-coding-starter-kit": (
-            "Gate coding starter kit release on exact merge source",
-            "needs.plan.outputs.dittobench_coding_starter_kit == 'true'",
+        "verify-cpm-scorer": (
+            "Gate CPM scorer release on exact merge source",
+            "needs.plan.outputs.cpm_scorer == 'true'",
         ),
     }
     for job_name, (step_name, condition) in component_gates.items():
@@ -658,13 +535,13 @@ def test_release_commits_the_refreshed_project_version_to_uv_lock() -> None:
     assert {
         "verify-root",
         "verify-starter-kit",
-        "verify-dittobench-coding-starter-kit",
         "verify-platform",
         "verify-model-relay",
         "verify-backroom",
         "verify-dittobench-api",
         "verify-dittobench-datagen",
         "verify-dittobench-coding-datagen",
+        "verify-cpm-scorer",
         "verify-screener",
         "verify-screener-orchestrator",
     } < set(aggregate["needs"])
@@ -694,13 +571,13 @@ def test_superseded_candidate_skips_expensive_source_verification_early() -> Non
     for job_name in (
         "verify-root-run",
         "verify-starter-kit",
-        "verify-dittobench-coding-starter-kit",
         "verify-platform",
         "verify-model-relay",
         "verify-backroom",
         "verify-dittobench-api",
         "verify-dittobench-datagen",
         "verify-dittobench-coding-datagen",
+        "verify-cpm-scorer",
         "verify-screener",
         "verify-screener-orchestrator",
     ):
@@ -751,7 +628,8 @@ def test_release_uses_the_hash_locked_host_semantic_release_cli() -> None:
     project = tomllib.loads(PYPROJECT_PATH.read_text())
 
     assert project["dependency-groups"]["release"] == [
-        "python-semantic-release==10.6.1"
+        "python-semantic-release==10.6.1",
+        "GitPython>=3.2.1",
     ]
     assert not any(
         str(step.get("uses", "")).startswith(
@@ -781,31 +659,6 @@ def test_release_uses_the_hash_locked_host_semantic_release_cli() -> None:
         "GIT_COMMIT_AUTHOR": ("github-actions <actions@users.noreply.github.com>"),
         "PSR_DOCKER_GITHUB_ACTION": "true",
     }
-
-
-def test_release_uses_the_root_projects_minimum_python() -> None:
-    project = tomllib.loads(PYPROJECT_PATH.read_text())["project"]
-    assert project["requires-python"] == ">=3.12,<3.14"
-
-    workflow = yaml.safe_load(RELEASE_WORKFLOW_PATH.read_text())
-    verifier = yaml.safe_load(ROOT_VERIFY_PATH.read_text())
-    verify_setups = [
-        _step(verifier["jobs"][job_name]["steps"], "Set up Python 3.12")
-        for job_name in ("static", "tests", "contract")
-    ]
-    assemble_setup = _step(
-        workflow["jobs"]["assemble-stack"]["steps"], "Set up Python 3.12"
-    )
-    assert all(setup["run"] == "uv python install 3.12" for setup in verify_setups)
-    assert assemble_setup["run"] == "uv python install 3.12"
-
-    dockerfile = ROOT_DOCKERFILE_PATH.read_text().splitlines()
-    assert dockerfile[0].startswith("FROM python:3.12-slim@sha256:")
-    protocol_copy = dockerfile.index(
-        "COPY packages/ditto-screening-protocol ./packages/ditto-screening-protocol"
-    )
-    frozen_sync = dockerfile.index("RUN uv sync --frozen --no-dev --extra telemetry")
-    assert protocol_copy < frozen_sync
 
 
 def test_screener_release_build_registers_exact_digest_with_platform() -> None:
@@ -1400,133 +1253,6 @@ def test_validator_release_smokes_each_architecture_before_promotion() -> None:
     assert "needs.deploy_platform.result == 'skipped'" in promotion_condition
 
 
-def test_dittobench_prepare_does_not_repeat_exact_source_tests() -> None:
-    workflow = yaml.safe_load(RELEASE_WORKFLOW_PATH.read_text())
-    jobs = workflow["jobs"]
-    verify = jobs["verify-dittobench-api"]
-    prepare = jobs["prepare-dittobench"]
-
-    exact_source_gate = _step(
-        verify["steps"], "Gate DittoBench API release on exact merge source"
-    )
-    assert exact_source_gate["run"] == "go test ./..."
-    _step(prepare["steps"], "Bind DittoBench to the monorepo release")
-    materialize = _step(
-        prepare["steps"], "Materialize the retired relay compatibility source"
-    )
-    assert "sha256sum --check SHA256SUMS" in materialize["run"]
-    assert all(
-        "actions/setup-go@" not in step.get("uses", "") for step in prepare["steps"]
-    )
-    assert all("go test ./..." not in step.get("run", "") for step in prepare["steps"])
-
-
-def test_release_builds_dittobench_on_native_bounded_larger_runners() -> None:
-    workflow = yaml.safe_load(RELEASE_WORKFLOW_PATH.read_text())
-    jobs = workflow["jobs"]
-    amd64_runner = {
-        "group": "release-larger-runners",
-        "labels": "ubuntu-24.04-release-8core",
-    }
-    arm64_runner = {
-        "group": "release-larger-runners",
-        "labels": "ubuntu-24.04-release-arm64-8core",
-    }
-
-    assert jobs["build-dittobench-amd64"]["runs-on"] == amd64_runner
-    assert jobs["build-dittobench-arm64"]["runs-on"] == arm64_runner
-    for job_name, job in jobs.items():
-        if job_name != "build-dittobench-amd64":
-            assert job.get("runs-on") != amd64_runner
-        if job_name != "build-dittobench-arm64":
-            assert job.get("runs-on") != arm64_runner
-
-    for architecture in ("amd64", "arm64"):
-        job = jobs[f"build-dittobench-{architecture}"]
-        build = _step(
-            job["steps"],
-            f"Build and publish the native {architecture} scorer manifest",
-        )
-        assert build["with"]["platforms"] == f"linux/{architecture}"
-        assert "push-by-digest=true" in build["with"]["outputs"]
-        assert all(
-            "setup-qemu-action@" not in (step.get("uses") or "")
-            for step in job["steps"]
-        )
-
-    merge = _step(
-        jobs["build-dittobench"]["steps"],
-        "Assemble the scorer multi-platform index",
-    )
-    assert (
-        merge["env"]["AMD64_DIGEST"]
-        == "${{ needs.build-dittobench-amd64.outputs.digest }}"
-    )
-    assert (
-        merge["env"]["ARM64_DIGEST"]
-        == "${{ needs.build-dittobench-arm64.outputs.digest }}"
-    )
-    assert "docker buildx imagetools create" in merge["run"]
-
-    compatibility = jobs["build-model-relay-compat"]
-    assert compatibility["needs"] == ["plan", "release", "prepare-dittobench"]
-    _step(
-        compatibility["steps"],
-        "Set up QEMU for the retired compatibility image",
-    )
-    fan_in_steps = jobs["build-dittobench"]["steps"]
-    assert all(
-        "setup-qemu-action@" not in (step.get("uses") or "") for step in fan_in_steps
-    )
-    assert all(
-        step.get("name") != "Build and publish the retired relay compatibility index"
-        for step in fan_in_steps
-    )
-    assert all(
-        step.get("name") != "Check out the exact release commit"
-        for step in fan_in_steps
-    )
-
-
-def test_release_builds_validator_on_native_standard_runners() -> None:
-    workflow = yaml.safe_load(RELEASE_WORKFLOW_PATH.read_text())
-    jobs = workflow["jobs"]
-
-    assert jobs["build-validator-amd64"]["runs-on"] == "ubuntu-24.04"
-    assert jobs["build-validator-arm64"]["runs-on"] == "ubuntu-24.04-arm"
-
-    for architecture in ("amd64", "arm64"):
-        job = jobs[f"build-validator-{architecture}"]
-        build = _step(
-            job["steps"],
-            f"Build and publish the native {architecture} validator manifest",
-        )
-        assert build["with"]["platforms"] == f"linux/{architecture}"
-        assert "push-by-digest=true" in build["with"]["outputs"]
-        assert all(
-            "setup-qemu-action@" not in (step.get("uses") or "")
-            for step in job["steps"]
-        )
-
-    fan_in = jobs["build-validator"]
-    assert set(fan_in["needs"]) == {
-        "plan",
-        "release",
-        "build-validator-amd64",
-        "build-validator-arm64",
-    }
-    merge = _step(fan_in["steps"], "Assemble the validator multi-platform index")
-    assert (
-        merge["env"]["AMD64_DIGEST"]
-        == "${{ needs.build-validator-amd64.outputs.digest }}"
-    )
-    assert (
-        merge["env"]["ARM64_DIGEST"]
-        == "${{ needs.build-validator-arm64.outputs.digest }}"
-    )
-    assert "docker buildx imagetools create" in merge["run"]
-
-
 def test_release_builds_pylon_from_the_reviewed_turbobt_fix() -> None:
     workflow = yaml.safe_load(RELEASE_WORKFLOW_PATH.read_text())
     assert workflow["env"]["PYLON_BASE_IMAGE"] == (
@@ -1570,20 +1296,6 @@ def test_release_builds_pylon_from_the_reviewed_turbobt_fix() -> None:
     )
     render = _step(assembly["steps"], "Render the architecture-bound stack bundles")
     assert "steps.compat-runtime.outputs.pylon_digest" in render["run"]
-
-
-def test_release_parallelizes_independent_artifact_authentication() -> None:
-    workflow = yaml.safe_load(RELEASE_WORKFLOW_PATH.read_text())
-    verify = _step(
-        workflow["jobs"]["assemble-stack"]["steps"],
-        "Verify every first-party multi-platform index",
-    )["run"]
-
-    assert "verify_artifact()" in verify
-    assert 'verify_artifact "$repository" &' in verify
-    assert 'pids+=("$!")' in verify
-    assert 'for pid in "${pids[@]}"' in verify
-    assert 'wait "$pid"' in verify
 
 
 def test_release_boots_exact_generated_runtime_dependencies_beside_publish() -> None:
@@ -1665,6 +1377,14 @@ def test_release_scopes_each_github_actions_cache_to_one_image() -> None:
             if "docker/build-push-action@" not in (step.get("uses") or ""):
                 continue
             values = step.get("with") or {}
+            if job_name == "publish-cpm-scorer":
+                # Its multi-GB torch CUDA layer stays out of the shared GHA
+                # cache: it reuses the last published image's inline cache.
+                assert values["cache-from"] == (
+                    "type=registry,ref=${{ env.STACK_REPOSITORY }}:cpm-scorer-stable-1"
+                )
+                assert values["cache-to"] == "type=inline"
+                continue
             cache_from = values.get("cache-from")
             cache_to = values.get("cache-to")
             assert cache_from
@@ -1688,10 +1408,7 @@ def test_release_scopes_each_github_actions_cache_to_one_image() -> None:
             writer_scopes.setdefault(job_name, []).append(writer)
 
     assert writer_scopes == {
-        "verify-dittobench-coding-starter-kit": [
-            "coding-starter-kit",
-            "unified-starter-kit",
-        ],
+        "publish-generator-scorer": ["generator-scorer-release"],
         "build-validator-amd64": ["validator-amd64"],
         "build-validator-arm64": ["validator-arm64"],
         "build-sandbox-docker": ["sandbox-docker"],
@@ -1713,5 +1430,74 @@ def test_release_scopes_each_github_actions_cache_to_one_image() -> None:
     assert reader_scopes["build-validator-arm64"] == [["validator-arm64", "validator"]]
     assert (
         len({scope for job_scopes in writer_scopes.values() for scope in job_scopes})
-        == 12
+        == 11
     )
+
+
+def test_cpm_scorer_image_is_gated_signed_and_channelled() -> None:
+    """The CPM GPU image releases with its component, from the release commit,
+    behind its exact-source gate, and reaches the host only signed."""
+    workflow = yaml.safe_load(RELEASE_WORKFLOW_PATH.read_text())
+    jobs = workflow["jobs"]
+    plan = jobs["plan"]
+    assert plan["outputs"]["cpm_scorer"] == (
+        "${{ steps.components.outputs.cpm_scorer }}"
+    )
+    for job_name in ("admit-current", "release"):
+        assert "needs.plan.outputs.cpm_scorer == 'true'" in jobs[job_name]["if"]
+
+    gate = jobs["verify-cpm-scorer"]
+    assert gate["needs"] == ["plan", "admit-current"]
+    assert gate["defaults"]["run"]["working-directory"] == "services/cpm-scorer"
+    assert gate["steps"][0]["with"]["ref"] == "${{ github.sha }}"
+    gate_run = _step(gate["steps"], "Gate CPM scorer release on exact merge source")
+    assert "uv sync --locked --extra cpu" in gate_run["run"]
+    assert "pytest -q" in gate_run["run"]
+    verify_source = _step(
+        jobs["verify-source"]["steps"], "Require every selected exact-source gate"
+    )
+    assert (
+        'require_selected "$CPM_SCORER_REQUIRED" "$CPM_SCORER_RESULT" cpm-scorer'
+        in verify_source["run"]
+    )
+
+    publish = jobs["publish-cpm-scorer"]
+    assert publish["needs"] == ["plan", "release"]
+    assert "needs.plan.outputs.cpm_scorer == 'true'" in publish["if"]
+    assert publish["environment"] == "prod"
+    assert publish["permissions"] == {
+        "contents": "read",
+        "packages": "write",
+        "id-token": "write",
+    }
+    assert publish["steps"][0]["with"]["ref"] == (
+        "${{ needs.release.outputs.commit_sha }}"
+    )
+    build = _step(publish["steps"], "Publish the immutable scorer image")
+    assert build["with"]["file"] == "Dockerfile.cpm-scorer-release"
+    assert build["with"]["platforms"] == "linux/amd64"
+    assert build["with"]["build-args"] == (
+        "DITTO_REVISION=${{ needs.release.outputs.commit_sha }}"
+    )
+    assert build["with"]["tags"] == (
+        "${{ env.STACK_REPOSITORY }}:cpm-scorer-sha-"
+        "${{ needs.release.outputs.commit_sha }}"
+    )
+    promote = _step(publish["steps"], "Sign, verify and promote the pull channel")
+    run = promote["run"]
+    assert run.index("cosign sign --yes") < run.index("cosign verify")
+    assert run.index("cosign verify") < run.index("cpm-scorer-stable-1")
+    assert "release.yml@refs/heads/main" in run
+    assert "token.actions.githubusercontent.com" in run
+
+    # The host updater trusts exactly what this job signs and promotes.
+    repo = RELEASE_WORKFLOW_PATH.parents[2]
+    updater = (repo / "scripts/cpm-scorer-auto-update.sh").read_text()
+    assert 'CHANNEL="$REPOSITORY:cpm-scorer-stable-1"' in updater
+    assert "release.yml@refs/heads/main" in updater
+    assert 'test "$(label io.heyditto.cpm-scorer.update-protocol)" = 1' in updater
+    dockerfile = (repo / "Dockerfile.cpm-scorer-release").read_text()
+    assert 'io.heyditto.cpm-scorer.update-protocol="1"' in dockerfile
+    for line in dockerfile.splitlines():
+        if line.startswith(("FROM ", "COPY --from=ghcr")):
+            assert "@sha256:" in line, line

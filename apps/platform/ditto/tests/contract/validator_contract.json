@@ -18,7 +18,15 @@
         "default": null
       },
       "download_url": {
-        "type": "string"
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
       },
       "expires_at": {
         "format": "date-time",
@@ -103,7 +111,6 @@
     "required": [
       "agent_id",
       "sha256",
-      "download_url",
       "expires_at"
     ],
     "type": "object"
@@ -425,6 +432,17 @@
         "default": "",
         "type": "string"
       },
+      "budget_exhausted": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
       "called": {
         "items": {
           "type": "string"
@@ -657,6 +675,58 @@
     "type": "object"
   },
   "FailJobRequest": {
+    "$defs": {
+      "HarnessMemoryTelemetry": {
+        "properties": {
+          "limit_bytes": {
+            "anyOf": [
+              {
+                "maximum": 1099511627776,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "p50_bytes": {
+            "maximum": 1099511627776,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "p95_bytes": {
+            "maximum": 1099511627776,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "peak_bytes": {
+            "maximum": 1099511627776,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sampled_seconds": {
+            "maximum": 604800,
+            "minimum": 0,
+            "type": "number"
+          },
+          "samples": {
+            "maximum": 10000000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "peak_bytes",
+          "p50_bytes",
+          "p95_bytes",
+          "samples",
+          "sampled_seconds"
+        ],
+        "type": "object"
+      }
+    },
     "properties": {
       "agent_id": {
         "format": "uuid",
@@ -679,6 +749,17 @@
           {
             "maxLength": 4096,
             "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "harness_memory": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/HarnessMemoryTelemetry"
           },
           {
             "type": "null"
@@ -752,6 +833,27 @@
             "minimum": 1,
             "type": "integer"
           },
+          "memory_factor_floor_bps": {
+            "default": 9000,
+            "maximum": 10000,
+            "minimum": 5000,
+            "type": "integer"
+          },
+          "memory_factor_free_mib": {
+            "default": 512,
+            "maximum": 32768,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_factor_posture": {
+            "default": "shadow",
+            "enum": [
+              "off",
+              "shadow",
+              "enforce"
+            ],
+            "type": "string"
+          },
           "relay_delay_fingerprint_max_ms": {
             "default": 250,
             "maximum": 5000,
@@ -771,6 +873,12 @@
               "shadow"
             ],
             "type": "string"
+          },
+          "sandbox_memory_limit_mib": {
+            "default": 6144,
+            "maximum": 32768,
+            "minimum": 512,
+            "type": "integer"
           }
         },
         "type": "object"
@@ -999,6 +1107,66 @@
         "format": "date-time",
         "type": "string"
       },
+      "dueling_owner_key": {
+        "anyOf": [
+          {
+            "maxLength": 256,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "dueling_season_id": {
+        "anyOf": [
+          {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "dueling_slice_bytes": {
+        "anyOf": [
+          {
+            "maxLength": 44739244,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "dueling_slice_mode": {
+        "anyOf": [
+          {
+            "const": "dueling-slice-v1",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "expected_slice_sha256": {
+        "anyOf": [
+          {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
       "inference": {
         "anyOf": [
           {
@@ -1070,11 +1238,36 @@
         ],
         "default": null
       },
+      "seed_anchor_agent_id": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "seed_index": {
+        "anyOf": [
+          {
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
       "seed_scope": {
         "default": "agent",
         "enum": [
           "agent",
-          "validator"
+          "validator",
+          "season"
         ],
         "type": "string"
       },
@@ -1274,7 +1467,12 @@
               11,
               12,
               13,
-              14
+              14,
+              15,
+              16,
+              17,
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -1535,6 +1733,17 @@
             "minimum": 0.0,
             "type": "number"
           },
+          "dueling": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DuelingReport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "seed": {
             "minimum": 0,
             "type": "integer"
@@ -1596,6 +1805,136 @@
           "output_tokens",
           "provider_cost_microusd",
           "latency_ms"
+        ],
+        "type": "object"
+      },
+      "DuelingColumnAggregate": {
+        "properties": {
+          "column_id": {
+            "pattern": "^c[0-9]{1,2}$",
+            "type": "string"
+          },
+          "grading_bench_version": {
+            "anyOf": [
+              {
+                "minimum": 13,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "n": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "owner_key": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "submission_id": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "substituted": {
+            "default": false,
+            "type": "boolean"
+          },
+          "sum": {
+            "type": "number"
+          },
+          "sum_sq": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "column_id",
+          "owner_key",
+          "n",
+          "sum",
+          "sum_sq"
+        ],
+        "type": "object"
+      },
+      "DuelingReport": {
+        "properties": {
+          "column_weight": {
+            "type": "number"
+          },
+          "columns": {
+            "items": {
+              "$ref": "#/$defs/DuelingColumnAggregate"
+            },
+            "maxItems": 5,
+            "minItems": 5,
+            "type": "array"
+          },
+          "composite_stderr": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "datagen_gate": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "datagen_qualifier": {
+            "anyOf": [
+              {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "datagen_raw": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "owner_key": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "season_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+            "type": "string"
+          },
+          "season_index": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "slice_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "season_id",
+          "season_index",
+          "slice_sha256",
+          "owner_key",
+          "datagen_raw",
+          "datagen_gate",
+          "column_weight",
+          "columns",
+          "composite_stderr"
         ],
         "type": "object"
       },
@@ -1804,7 +2143,12 @@
               11,
               12,
               13,
-              14
+              14,
+              15,
+              16,
+              17,
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -2426,7 +2770,12 @@
               11,
               12,
               13,
-              14
+              14,
+              15,
+              16,
+              17,
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -2559,7 +2908,12 @@
               11,
               12,
               13,
-              14
+              14,
+              15,
+              16,
+              17,
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -2925,7 +3279,12 @@
               11,
               12,
               13,
-              14
+              14,
+              15,
+              16,
+              17,
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -3088,6 +3447,43 @@
         "anyOf": [
           {
             "const": "mean_after_quorum",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "duel_history": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/$defs/ConfirmationScoreRecord"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "dueling": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/DuelingReport"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "dueling_season_id": {
+        "anyOf": [
+          {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
             "type": "string"
           },
           {
@@ -3406,7 +3802,12 @@
               11,
               12,
               13,
-              14
+              14,
+              15,
+              16,
+              17,
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -3667,6 +4068,17 @@
             "minimum": 0.0,
             "type": "number"
           },
+          "dueling": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DuelingReport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "seed": {
             "minimum": 0,
             "type": "integer"
@@ -3758,8 +4170,186 @@
         ],
         "type": "object"
       },
+      "CrownGateMarker": {
+        "properties": {
+          "champion_standing_rank": {
+            "maximum": 5,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "duel_window_pairs": {
+            "anyOf": [
+              {
+                "maximum": 15,
+                "minimum": 2,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "min_dethrone_confirmations": {
+            "maximum": 15,
+            "minimum": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "min_dethrone_confirmations",
+          "champion_standing_rank"
+        ],
+        "type": "object"
+      },
+      "DuelingColumnAggregate": {
+        "properties": {
+          "column_id": {
+            "pattern": "^c[0-9]{1,2}$",
+            "type": "string"
+          },
+          "grading_bench_version": {
+            "anyOf": [
+              {
+                "minimum": 13,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "n": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "owner_key": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "submission_id": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "substituted": {
+            "default": false,
+            "type": "boolean"
+          },
+          "sum": {
+            "type": "number"
+          },
+          "sum_sq": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "column_id",
+          "owner_key",
+          "n",
+          "sum",
+          "sum_sq"
+        ],
+        "type": "object"
+      },
+      "DuelingReport": {
+        "properties": {
+          "column_weight": {
+            "type": "number"
+          },
+          "columns": {
+            "items": {
+              "$ref": "#/$defs/DuelingColumnAggregate"
+            },
+            "maxItems": 5,
+            "minItems": 5,
+            "type": "array"
+          },
+          "composite_stderr": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "datagen_gate": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "datagen_qualifier": {
+            "anyOf": [
+              {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "datagen_raw": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "owner_key": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "season_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+            "type": "string"
+          },
+          "season_index": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "slice_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "season_id",
+          "season_index",
+          "slice_sha256",
+          "owner_key",
+          "datagen_raw",
+          "datagen_gate",
+          "column_weight",
+          "columns",
+          "composite_stderr"
+        ],
+        "type": "object"
+      },
       "EnforcingTreasuryPin": {
         "properties": {
+          "allocations": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/TreasuryBucketAllocation"
+                },
+                "maxItems": 20,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "approval": {
             "$ref": "#/$defs/TreasuryPolicyApproval"
           },
@@ -3902,6 +4492,43 @@
             "anyOf": [
               {
                 "const": "mean_after_quorum",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "duel_history": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/ConfirmationScoreRecord"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "dueling": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DuelingReport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "dueling_season_id": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
                 "type": "string"
               },
               {
@@ -4246,7 +4873,12 @@
               11,
               12,
               13,
-              14
+              14,
+              15,
+              16,
+              17,
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -4426,6 +5058,24 @@
         ],
         "type": "object"
       },
+      "TreasuryBucketAllocation": {
+        "properties": {
+          "allocation_bps": {
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bucket_id": {
+            "pattern": "^[a-z][a-z0-9_]{1,47}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bucket_id",
+          "allocation_bps"
+        ],
+        "type": "object"
+      },
       "TreasuryCollectorIdentity": {
         "properties": {
           "finalized_block": {
@@ -4493,6 +5143,32 @@
           "holding_coldkey": {
             "pattern": "^[1-9A-HJ-NP-Za-km-z]{47,48}$",
             "type": "string"
+          },
+          "max_allocation_bps": {
+            "anyOf": [
+              {
+                "maximum": 10000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "min_allocation_bps": {
+            "anyOf": [
+              {
+                "maximum": 10000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -5078,7 +5754,12 @@
               11,
               12,
               13,
-              14
+              14,
+              15,
+              16,
+              17,
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -5211,7 +5892,12 @@
               11,
               12,
               13,
-              14
+              14,
+              15,
+              16,
+              17,
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -5577,7 +6263,12 @@
               11,
               12,
               13,
-              14
+              14,
+              15,
+              16,
+              17,
+              18,
+              19
             ],
             "type": "integer"
           },
@@ -5698,6 +6389,17 @@
       "count": {
         "minimum": 0,
         "type": "integer"
+      },
+      "crown_gate": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/CrownGateMarker"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
       },
       "crown_incumbent_agent_id": {
         "anyOf": [
@@ -5824,6 +6526,20 @@
         ],
         "default": null
       },
+      "rank_shares": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "number"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
       "reward_eligibility_mode": {
         "anyOf": [
           {
@@ -5883,6 +6599,15 @@
           }
         ],
         "default": null
+      },
+      "unpaid_fractions": {
+        "additionalProperties": {
+          "type": "number"
+        },
+        "propertyNames": {
+          "format": "uuid"
+        },
+        "type": "object"
       },
       "v9_confirmation_mode": {
         "anyOf": [
@@ -5951,6 +6676,17 @@
           "audit_half": {
             "default": "",
             "type": "string"
+          },
+          "budget_exhausted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "called": {
             "items": {
@@ -6643,6 +7379,17 @@
             "default": "",
             "type": "string"
           },
+          "budget_exhausted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "called": {
             "items": {
               "type": "string"
@@ -7044,6 +7791,56 @@
         ],
         "type": "object"
       },
+      "HarnessMemoryTelemetry": {
+        "properties": {
+          "limit_bytes": {
+            "anyOf": [
+              {
+                "maximum": 1099511627776,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "p50_bytes": {
+            "maximum": 1099511627776,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "p95_bytes": {
+            "maximum": 1099511627776,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "peak_bytes": {
+            "maximum": 1099511627776,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sampled_seconds": {
+            "maximum": 604800,
+            "minimum": 0,
+            "type": "number"
+          },
+          "samples": {
+            "maximum": 10000000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "peak_bytes",
+          "p50_bytes",
+          "p95_bytes",
+          "samples",
+          "sampled_seconds"
+        ],
+        "type": "object"
+      },
       "InferenceCostEvidence": {
         "properties": {
           "attributed": {
@@ -7324,6 +8121,17 @@
       }
     },
     "properties": {
+      "harness_memory": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/HarnessMemoryTelemetry"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
       "report": {
         "$ref": "#/$defs/ScoreReport"
       },
@@ -7629,6 +8437,49 @@
         ],
         "type": "object"
       },
+      "HostSpecs": {
+        "properties": {
+          "architecture": {
+            "pattern": "^[a-zA-Z0-9_.-]{1,32}$",
+            "type": "string"
+          },
+          "cpu_count": {
+            "maximum": 1024,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "cpu_physical_cores": {
+            "anyOf": [
+              {
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "disk_total_gib": {
+            "maximum": 1048576,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "memory_total_mib": {
+            "maximum": 16777216,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cpu_count",
+          "memory_total_mib",
+          "disk_total_gib",
+          "architecture"
+        ],
+        "type": "object"
+      },
       "InferenceCalibrationRoute": {
         "properties": {
           "model": {
@@ -7736,6 +8587,76 @@
             "default": false,
             "type": "boolean"
           },
+          "dueling_slice_bench_versions": {
+            "anyOf": [
+              {
+                "items": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "generator_frontier_oracle": {
+            "default": false,
+            "type": "boolean"
+          },
+          "generator_frontier_oracle_models": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 128,
+                  "minLength": 3,
+                  "pattern": "^[a-z0-9][a-z0-9._/:-]*$",
+                  "type": "string"
+                },
+                "maxLength": 4,
+                "minLength": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "generator_round_bench_versions": {
+            "anyOf": [
+              {
+                "items": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "generator_round_max_cases": {
+            "anyOf": [
+              {
+                "maximum": 1000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "generator_rounds": {
+            "default": false,
+            "type": "boolean"
+          },
           "observed_at": {
             "anyOf": [
               {
@@ -7786,6 +8707,10 @@
             ],
             "default": null
           },
+          "source_free_screened_images": {
+            "default": false,
+            "type": "boolean"
+          },
           "source_revision": {
             "anyOf": [
               {
@@ -7818,6 +8743,28 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/V14ScoredRuntimeEnvEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "v15_scored_runtime_env": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/V15ScoredRuntimeEnvEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "v16_scored_runtime_env": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/V16ScoredRuntimeEnvEvidence"
               },
               {
                 "type": "null"
@@ -8017,6 +8964,78 @@
         ],
         "type": "object"
       },
+      "V15ScoredRuntimeEnvEvidence": {
+        "properties": {
+          "bench_version": {
+            "const": 15,
+            "type": "integer"
+          },
+          "injected_keys": {
+            "items": {
+              "maxLength": 128,
+              "pattern": "^[A-Z][A-Z0-9_]*$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "scope": {
+            "const": "scorer-injected-env-only",
+            "type": "string"
+          },
+          "sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "source_revision": {
+            "pattern": "^[0-9a-f]{40}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bench_version",
+          "scope",
+          "source_revision",
+          "injected_keys",
+          "sha256"
+        ],
+        "type": "object"
+      },
+      "V16ScoredRuntimeEnvEvidence": {
+        "properties": {
+          "bench_version": {
+            "const": 16,
+            "type": "integer"
+          },
+          "injected_keys": {
+            "items": {
+              "maxLength": 128,
+              "pattern": "^[A-Z][A-Z0-9_]*$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "scope": {
+            "const": "scorer-injected-env-only",
+            "type": "string"
+          },
+          "sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "source_revision": {
+            "pattern": "^[0-9a-f]{40}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bench_version",
+          "scope",
+          "source_revision",
+          "injected_keys",
+          "sha256"
+        ],
+        "type": "object"
+      },
       "V7InferenceCalibration": {
         "properties": {
           "manifest_sha256": {
@@ -8054,7 +9073,15 @@
           "require_screened_image": {
             "type": "boolean"
           },
+          "round_commitments": {
+            "default": false,
+            "type": "boolean"
+          },
           "sandbox_egress_restricted": {
+            "type": "boolean"
+          },
+          "sandbox_memory_limit": {
+            "default": false,
             "type": "boolean"
           },
           "scorer_benchmarks": {
@@ -8069,6 +9096,10 @@
             "default": null
           },
           "screened_images": {
+            "type": "boolean"
+          },
+          "season_commitments": {
+            "default": false,
             "type": "boolean"
           },
           "signed_score_quorum": {
@@ -8685,6 +9716,17 @@
         ],
         "default": null
       },
+      "host_specs": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/HostSpecs"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
       "protocol_version": {
         "maximum": 2147483647,
         "minimum": 1,
@@ -8825,6 +9867,19 @@
               "$ref": "#/$defs/HeldLease"
             },
             "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "sandbox_memory_limit_mib": {
+        "anyOf": [
+          {
+            "maximum": 32768,
+            "minimum": 512,
+            "type": "integer"
           },
           {
             "type": "null"

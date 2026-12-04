@@ -119,6 +119,22 @@ type exchangeResponse struct {
 	EmbeddingRequestBudget int32   `json:"embedding_request_budget"`
 	EmbeddingTokenBudget   int64   `json:"embedding_token_budget"`
 	MaxOutputTokens        int     `json:"max_output_tokens"`
+	// Decision-lane evidence, present only on a grant minted with the lane on,
+	// so a lane-off exchange is byte-identical to the pre-lane response.
+	DecisionModel         *string `json:"decision_model,omitempty"`
+	DecisionRequestBudget *int32  `json:"decision_request_budget,omitempty"`
+	DecisionTokenBudget   *int64  `json:"decision_token_budget,omitempty"`
+	// Dedicated POST /seed lane evidence (SN-508). Present only when the grant
+	// was minted with the seed lane active.
+	SeedModel               *string `json:"seed_model,omitempty"`
+	SeedCostCeilingMicrousd *int64  `json:"seed_cost_ceiling_microusd,omitempty"`
+	SeedRequestBudget       *int32  `json:"seed_request_budget,omitempty"`
+	SeedTokenBudget         *int64  `json:"seed_token_budget,omitempty"`
+	// The run's ledger-cost ceiling (#3271). Present only when the grant has
+	// a stamped ceiling in shadow or enforce mode, so an off-mode exchange is
+	// byte-identical to one from before the ceiling existed.
+	CostCeilingMicrousd *int64  `json:"cost_ceiling_microusd,omitempty"`
+	CostCeilingMode     *string `json:"cost_ceiling_mode,omitempty"`
 }
 
 // devBypassPermit mirrors _dev_bypass_permit: only when the flag is truthy
@@ -206,7 +222,7 @@ func (d *Deps) handleExchange(w http.ResponseWriter, r *http.Request) {
 		Nonce:           pgUUID(payload.nonce),
 		ValidatorHotkey: payload.validatorHotkey,
 		UsedAt:          pgTime(now),
-		ExpiresAt:       pgTime(now.Add(exchangeMaxAge)),
+		ExpiresAt:       pgTime(nonceExpiresAt(now, payload.requestedAt, exchangeMaxAge)),
 	}); err != nil {
 		_ = sp.Rollback(ctx)
 		if isUniqueViolation(err) {
@@ -253,6 +269,12 @@ func (d *Deps) handleExchange(w http.ResponseWriter, r *http.Request) {
 		EmbeddingTokenBudget:   activated.EmbeddingTokenBudget,
 		MaxOutputTokens:        d.Cfg.Inference.MaxOutputTokens,
 	}
+	if costCeilingActive(activated) {
+		ceiling := activated.CostCeilingMicrousd.Int64
+		mode := activated.CostCeilingMode
+		resp.CostCeilingMicrousd = &ceiling
+		resp.CostCeilingMode = &mode
+	}
 	if activated.BenchVersion >= 7 {
 		if activated.RouteProvider.Valid {
 			resp.Provider = &activated.RouteProvider.String
@@ -270,6 +292,12 @@ func (d *Deps) handleExchange(w http.ResponseWriter, r *http.Request) {
 		}
 		resp.Model = &models[0]
 	}
+	if activated.DecisionModel.Valid {
+		resp.DecisionModel = &activated.DecisionModel.String
+		resp.DecisionRequestBudget = &activated.DecisionRequestBudget
+		resp.DecisionTokenBudget = &activated.DecisionTokenBudget
+	}
+	populateSeedExchangeFields(&resp, activated)
 	out, err := compactJSON(resp)
 	if err != nil {
 		relayhttp.WriteInternalError(w, r)
@@ -284,8 +312,28 @@ func (d *Deps) handleExchange(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Ditto-Embedding-Request-Budget", strconv.FormatInt(int64(resp.EmbeddingRequestBudget), 10))
 	w.Header().Set("X-Ditto-Embedding-Token-Budget", strconv.FormatInt(resp.EmbeddingTokenBudget, 10))
 	w.Header().Set("X-Ditto-Max-Output-Tokens", strconv.Itoa(resp.MaxOutputTokens))
+	if resp.CostCeilingMicrousd != nil && resp.CostCeilingMode != nil {
+		w.Header().Set(headerCostCeilingMicrousd, strconv.FormatInt(*resp.CostCeilingMicrousd, 10))
+		w.Header().Set(headerCostCeilingMode, *resp.CostCeilingMode)
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(out)
+}
+
+func populateSeedExchangeFields(resp *exchangeResponse, activated *postgres.InferenceGrant) {
+	if !activated.SeedModel.Valid || activated.SeedModel.String == "" {
+		return
+	}
+	resp.SeedModel = &activated.SeedModel.String
+	if activated.SeedCostCeilingMicrousd > 0 {
+		resp.SeedCostCeilingMicrousd = &activated.SeedCostCeilingMicrousd
+	}
+	if activated.SeedRequestBudget > 0 {
+		resp.SeedRequestBudget = &activated.SeedRequestBudget
+	}
+	if activated.SeedTokenBudget > 0 {
+		resp.SeedTokenBudget = &activated.SeedTokenBudget
+	}
 }
 
 // activateInferenceGrant reproduces ditto/db/queries/inference.py::
@@ -381,8 +429,25 @@ func (d *Deps) activateInferenceGrant(ctx context.Context, q *postgres.Queries,
 	grant.ExpiresAt = pgTime(ticket.Deadline.Time)
 	grant.ActiveRequests = 0
 	grant.EmbeddingActiveRequests = 0
+	grant.DecisionActiveRequests = 0
 	grant.UpdatedAt = pgTime(now)
 	return &grant, bearer, nil
+}
+
+// nonceExpiryMargin matches VALIDATOR_NONCE_EXPIRY_MARGIN. It covers clock
+// skew of one default janitor sweep between the process that stored the nonce
+// and the process that deletes it.
+const nonceExpiryMargin = 60 * time.Second
+
+// nonceExpiresAt keeps a consumed nonce until the signed request is no longer
+// acceptable. A future requestedAt stays valid until requestedAt+maxAge, so
+// now+maxAge would drop the guard while the signature still verifies.
+func nonceExpiresAt(now, requestedAt time.Time, maxAge time.Duration) time.Time {
+	anchor := now
+	if requestedAt.After(now) {
+		anchor = requestedAt
+	}
+	return anchor.Add(maxAge).Add(nonceExpiryMargin)
 }
 
 func absDuration(d time.Duration) time.Duration {

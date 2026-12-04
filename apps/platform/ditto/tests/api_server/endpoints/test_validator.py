@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import re
 import statistics
 from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import replace
@@ -42,28 +43,12 @@ from ditto.api_models.benchmark_progress import (
     BenchmarkProgress,
     benchmark_progress_signing_token,
 )
-from ditto.api_models.coding_certification import (
-    CodingCapabilityCertificationReceipt,
-    _canonical_json_bytes,
-    coding_certification_signing_message,
-)
-from ditto.api_models.coding_certification_leases import (
-    CodingCertificationLeaseStatus,
-)
-from ditto.api_models.coding_inference import (
-    CodingInferencePolicy,
-    CodingInferenceProviderSettlement,
-    CodingInferenceReceiptSet,
-    coding_inference_digest,
-    policy_digest,
-    provider_settlement_digest,
-)
 from ditto.api_models.confirmation_progress import (
     ConfirmationProgress,
     confirmation_progress_signing_token,
 )
+from ditto.api_models.public import public_validation_failure_code
 from ditto.api_models.queue_policy_settings import (
-    DeferredSourceReviewSettings,
     PrevGenCarryoverSettings,
     QueuePolicySettings,
 )
@@ -74,14 +59,15 @@ from ditto.api_models.stack_health import (
     validator_stack_health_signing_token,
 )
 from ditto.api_models.system_health import (
+    HostSpecs,
     SystemMetrics,
+    host_specs_signing_token,
     system_metrics_signing_token,
 )
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.api_models.validator import (
     CONTAINER_LOG_TAIL_MAX_LENGTH,
     FAILURE_DETAIL_MAX_LENGTH,
-    LEGACY_FAILURE_DETAIL_MAX_LENGTH,
 )
 from ditto.api_models.validator_capabilities import (
     InferenceCalibrationRoute,
@@ -99,6 +85,7 @@ from ditto.api_models.validator_weights_fold import (
     WeightsFold,
     weights_fold_signing_token,
 )
+from ditto.api_server import harness_oom_policy, validator_request_outcomes
 from ditto.api_server.config import ValidatorCompatibilityConfig
 from ditto.api_server.dependencies import (
     get_chain_client,
@@ -106,6 +93,7 @@ from ditto.api_server.dependencies import (
     get_session,
     get_storage_client,
 )
+from ditto.api_server.dispatch_fence_monitor import DispatchFenceMonitor
 from ditto.api_server.endpoints import validator as validator_endpoint
 from ditto.api_server.endpoints.validator import (
     _fresh_submission_lane_due,
@@ -129,34 +117,28 @@ from ditto.db.models import (
     BenchmarkDataset,
     BenchmarkRollout,
     BenchmarkRolloutMember,
-    CodingCapabilityCertification,
-    CodingCertificationInferenceGrant,
-    CodingCertificationInferenceRequest,
-    CodingCertificationLease,
     ConfirmationBundle,
     ConfirmationBundleSettingsRevision,
     ConfirmationBundleSubject,
     ConfirmationBundleTicket,
     ConfirmationScore,
     ContinualRetestSettingsRevision,
-    CoreQualificationObservation,
-    CoreQualificationPolicyRevision,
+    HarnessMemoryObservation,
     InferenceGrant,
     InferenceProviderRoute,
     InferenceRoutingPolicy,
     Score,
     ScoreAuditEntry,
-    ScreenerHeartbeat,
     TranscriptMirrorSettingsRevision,
     ValidatorHeartbeat,
     ValidatorLeaseAudit,
+    ValidatorQueueWithdrawal,
     ValidatorRequestNonce,
     ValidatorSlotSettingsRevision,
     ValidatorTicket,
 )
 from ditto.db.queries.artifact_fetch_audit import (
     AUDIT_WRITE_FAILED,
-    record_artifact_fetch,
 )
 from ditto.db.queries.audit import (
     EVENT_COPY_NO_OPPORTUNITY,
@@ -176,18 +158,22 @@ from ditto.db.queries.king_reign import (
 )
 from ditto.db.queries.queue_policy_settings import (
     insert_queue_policy_settings_revision,
+    latest_queue_policy_settings_revision,
 )
 from ditto.db.queries.retry_budget import (
     INFRA_RETRY_BACKOFF_CAP,
     MAX_AGENT_INFRA_RETRY_GRANTS,
-    MAX_INFRA_RETRY_GRANTS,
 )
+from ditto.db.queries.retry_state import is_agent_attributable_failure_detail
 from ditto.db.queries.rollout_dispatch import ROLLOUT_DISPATCH_LOCK_KEY
 from ditto.db.queries.scoring_lease_settings import (
     insert_scoring_lease_settings_revision,
     latest_scoring_lease_settings_revision,
 )
-from ditto.db.queries.tickets import issue_confirmation_ticket
+from ditto.db.queries.tickets import (
+    issue_confirmation_ticket,
+    ticket_retry_budget_spent,
+)
 from ditto.tests.legacy_era import retired_era_writes_allowed
 
 # Real dev keypairs: sign for real so _verify_signature runs end to end. The k=3
@@ -218,69 +204,6 @@ _BENCH_VERSION = 7
 # ``None`` and the lane answers 503 with nothing pointing at the mismatch.
 _V7_ROUTE_PROFILE = "openrouter-route-test-v1"
 _V7_CALIBRATION_MANIFEST = "c" * 64
-
-
-def test_v4_heartbeat_canonical_vector() -> None:
-    """Freeze the cross-repository v4 bytes independently of test helpers."""
-    agent_id = UUID("11111111-2222-4333-8444-555555555555")
-    progress = BenchmarkProgress(
-        stage="running_benchmark",
-        completed=51,
-        total=114,
-        ticket_deadline=_TICKET_DEADLINE,
-    )
-    actual = _heartbeat_signing_message(
-        validator_hotkey="5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-        software_version="1.2.3",
-        protocol_version=4,
-        code_digest="ab" * 32,
-        state="running_benchmark",
-        active_agent_id=agent_id,
-        system_metrics=None,
-        benchmark_progress=progress,
-        timestamp=1784020800,
-    )
-    assert actual == (
-        b"ditto-validator-heartbeat:v4:"
-        b"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY:"
-        b"1.2.3:4:"
-        b"abababababababababababababababababababababababababababababababab:"
-        b"running_benchmark:11111111-2222-4333-8444-555555555555:-:"
-        b"running_benchmark,51,114,2030-01-01T00:00:00.000000+00:00:"
-        b"1784020800"
-    )
-
-
-@pytest.mark.parametrize(
-    ("protocol_version", "domain", "suffix"),
-    [
-        (1, "v1", "idle:1784020800"),
-        (2, "v2", "idle::1784020800"),
-        (3, "v3", "idle::-:1784020800"),
-        (5, "v4", "idle::-:-:1784020800"),
-        (6, "v4", "idle::-:-:1784020800"),
-    ],
-)
-def test_v1_v2_v3_v5_v6_heartbeat_domains_are_frozen(
-    protocol_version: int, domain: str, suffix: str
-) -> None:
-    hotkey = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
-    digest = "ab" * 32
-    actual = _heartbeat_signing_message(
-        validator_hotkey=hotkey,
-        software_version="1.2.3",
-        protocol_version=protocol_version,
-        code_digest=digest,
-        state="idle",
-        timestamp=1784020800,
-    )
-    assert (
-        actual
-        == (
-            f"ditto-validator-heartbeat:{domain}:{hotkey}:1.2.3:"
-            f"{protocol_version}:{digest}:{suffix}"
-        ).encode()
-    )
 
 
 def test_v7_heartbeat_matches_shared_cross_repo_vector() -> None:
@@ -451,6 +374,16 @@ def test_scorer_benchmark_capability_is_conservative_unless_fresh_verified() -> 
 
 def _sign(message: str) -> str:
     return _KEYPAIR.sign(message.encode()).hex()
+
+
+_HARNESS_MEMORY = {
+    "peak_bytes": 1900 << 20,
+    "p50_bytes": 600 << 20,
+    "p95_bytes": 1700 << 20,
+    "samples": 812,
+    "sampled_seconds": 1624.0,
+    "limit_bytes": 2048 << 20,
+}
 
 
 def _score_payload(
@@ -630,6 +563,7 @@ def _heartbeat_payload(
     confirmation_progress: list[dict[str, object]] | None = None,
     updater_status: dict[str, object] | None = None,
     weights_fold: dict[str, object] | None = None,
+    host_specs: dict[str, object] | None = None,
 ) -> dict[str, object]:
     ts = timestamp if timestamp is not None else int(datetime.now(UTC).timestamp())
     hotkey = keypair.ss58_address
@@ -673,6 +607,18 @@ def _heartbeat_payload(
                         if weights_fold is not None
                         else ""
                     )
+                    if host_specs is not None:
+                        typed_fold = (
+                            WeightsFold.model_validate(weights_fold)
+                            if weights_fold is not None
+                            else None
+                        )
+                        typed_specs = HostSpecs.model_validate(host_specs)
+                        domain = "v32"
+                        fold_token = (
+                            f"{weights_fold_signing_token(typed_fold)}:"
+                            f"{host_specs_signing_token(typed_specs)}:"
+                        )
                     message = (
                         f"ditto-validator-heartbeat:{domain}:{hotkey}:0.1.0:"
                         f"{protocol_version}:{code_digest}:{state}:"
@@ -797,6 +743,8 @@ def _heartbeat_payload(
         payload["confirmation_progress"] = confirmation_progress
     if weights_fold is not None:
         payload["weights_fold"] = weights_fold
+    if host_specs is not None:
+        payload["host_specs"] = host_specs
     if updater_status is not None:
         payload["updater_status"] = updater_status
     return payload
@@ -927,14 +875,24 @@ async def _widest_carryover_policy(
     app.state.queue_policy_settings.invalidate()
 
 
-async def _install_deferred_review_mode(
-    app: FastAPI, maker: async_sessionmaker[AsyncSession], mode: str
+async def _install_retired_bypass_revision(
+    app: FastAPI, maker: async_sessionmaker[AsyncSession]
 ) -> None:
-    """Write a queue policy that only changes the source-review mode."""
-    settings = QueuePolicySettings(
-        deferred_source_review=DeferredSourceReviewSettings(mode=mode)  # type: ignore[arg-type]
-    )
-    payload = settings.model_dump(mode="json")
+    """Store a pre-retirement revision that set ``deferred_source_review`` to bypass.
+
+    The block is no longer a queue-policy field, so it is written as raw JSON,
+    exactly as revisions from before 2026-11-07 hold it.
+    """
+    payload = QueuePolicySettings().model_dump(mode="json")
+    payload["deferred_source_review"] = {
+        "mode": "bypass",
+        "integrity_double_check_mode": "off",
+        "min_cohort_size": 8,
+        "composite_mad_multiplier": 6.0,
+        "axis_mad_multiplier": 6.0,
+        "min_composite_delta": 0.10,
+        "min_axis_delta": 0.15,
+    }
     async with maker() as session, session.begin():
         await insert_queue_policy_settings_revision(
             session,
@@ -944,15 +902,20 @@ async def _install_deferred_review_mode(
             checksum=hashlib.sha256(
                 json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
             ).hexdigest(),
-            reason=f"test: deferred source review mode {mode}",
+            reason="test: deferred source review mode bypass",
             actor="test",
         )
     app.state.session_maker = maker
     app.state.queue_policy_settings.invalidate()
-    # Self-verifying: a helper that silently failed to install the policy would
-    # make every test using it pass for the wrong reason.
+    # Self-verifying: the legacy revision is the one in force, and it resolves
+    # (the retired block is dropped, not a validation error that would fall
+    # back to the default).
+    async with maker() as session:
+        latest = await latest_queue_policy_settings_revision(session)
+    assert latest is not None
+    assert latest.settings["deferred_source_review"]["mode"] == "bypass"
     resolved = await app.state.queue_policy_settings.resolve(maker)
-    assert resolved.deferred_source_review.mode == mode
+    assert not hasattr(resolved, "deferred_source_review")
 
 
 async def _seed_activated_era(
@@ -1754,151 +1717,6 @@ def _screener_heartbeat_payload(
 
 
 class TestHeartbeat:
-    async def test_v8_requires_signed_scorer_capability_and_v7_rejects_it(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install_db(app, session_maker)
-        _install_chain(app)
-        scorer = {
-            "status": "fresh_verified",
-            "supported_bench_versions": [2, 3],
-            "observed_at": int(datetime.now(UTC).timestamp()),
-            "software_version": "1.2.2",
-            "source_revision": "2" * 40,
-        }
-        capabilities = {**_V7_CAPABILITIES, "scorer_benchmarks": scorer}
-
-        rejected_v7 = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=7,
-                capabilities=capabilities,
-                stack=_V7_STACK,
-            ),
-        )
-        assert rejected_v7.status_code == 422
-
-        accepted_v8 = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=8,
-                capabilities=capabilities,
-                stack=_V7_STACK,
-            ),
-        )
-        assert accepted_v8.status_code == 200, accepted_v8.text
-        async with session_maker() as session:
-            row = await session.get(ValidatorHeartbeat, _VALIDATOR_HOTKEY)
-            assert row is not None
-            assert row.protocol_version == 8
-            assert row.capabilities is not None
-            assert row.capabilities["scorer_benchmarks"][
-                "supported_bench_versions"
-            ] == [2, 3]
-
-    async def test_v9_persists_and_publishes_component_stack_health(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        accepted = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=9,
-                capabilities=_V9_CAPABILITIES,
-                stack=_V7_STACK,
-                stack_health=_V9_STACK_HEALTH,
-            ),
-        )
-        assert accepted.status_code == 200, accepted.text
-
-        expected_health = ValidatorStackHealth.model_validate_json(
-            json.dumps(_V9_STACK_HEALTH)
-        ).model_dump(mode="json", exclude_none=True)
-        async with session_maker() as session:
-            row = await session.get(ValidatorHeartbeat, _VALIDATOR_HOTKEY)
-            assert row is not None
-            assert row.protocol_version == 9
-            assert row.stack_health == expected_health
-
-        public = (await client.get("/api/v1/public/validators")).json()["validators"][0]
-        health = public["stack_health"]
-        assert health is not None
-        assert health["ditto_subnet"]["health"] == "healthy"
-        assert health["sandbox_docker"]["health"] == "unknown"
-        assert health["model_relay"]["health"] == "identity_mismatch"
-        assert health["model_relay"]["observed_identity"]["source_revision"] == "c" * 40
-        assert health["pylon"]["health"] == "degraded"
-        assert health["ollama"]["health"] == "unreachable"
-        # Probe URLs and host identity have no schema slot; belt-and-braces
-        # regression that nothing network-shaped leaked into the public view.
-        assert "://" not in json.dumps(health)
-
-    async def test_v9_requires_stack_health_and_v8_rejects_it(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        missing = _heartbeat_payload(
-            protocol_version=9,
-            capabilities=_V9_CAPABILITIES,
-            stack=_V7_STACK,
-            stack_health=_V9_STACK_HEALTH,
-        )
-        missing.pop("stack_health")
-        assert (
-            await client.post(
-                "/api/v1/validator/heartbeat", headers=_AUTH_HEADER, json=missing
-            )
-        ).status_code == 422
-
-        downgraded = _heartbeat_payload(
-            protocol_version=8,
-            capabilities=_V9_CAPABILITIES,
-            stack=_V7_STACK,
-        )
-        downgraded["stack_health"] = _V9_STACK_HEALTH
-        assert (
-            await client.post(
-                "/api/v1/validator/heartbeat", headers=_AUTH_HEADER, json=downgraded
-            )
-        ).status_code == 422
-
-        tampered = _heartbeat_payload(
-            protocol_version=9,
-            capabilities=_V9_CAPABILITIES,
-            stack=_V7_STACK,
-            stack_health=_V9_STACK_HEALTH,
-        )
-        upgraded_health = json.loads(json.dumps(_V9_STACK_HEALTH))
-        upgraded_health["ollama"] = {
-            "health": "healthy",
-            "required": True,
-            "observed_at": 1_784_017_200,
-            "ready": True,
-            "model_ready": True,
-        }
-        tampered["stack_health"] = upgraded_health
-        assert (
-            await client.post(
-                "/api/v1/validator/heartbeat", headers=_AUTH_HEADER, json=tampered
-            )
-        ).status_code == 401
-
     async def test_v23_persists_and_publicly_projects_only_closed_updater_state(
         self,
         app: FastAPI,
@@ -1971,6 +1789,108 @@ class TestHeartbeat:
             row = await session.get(ValidatorHeartbeat, _VALIDATOR_HOTKEY)
             assert row is not None
             assert row.updater_status == updater
+
+    async def test_v32_persists_and_publishes_host_specs(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_db(app, session_maker)
+        _install_chain(app)
+        timestamp = int(datetime.now(UTC).timestamp())
+        specs = {
+            "cpu_count": 16,
+            "cpu_physical_cores": 8,
+            "memory_total_mib": 65_536,
+            "disk_total_gib": 500,
+            "architecture": "x86_64",
+        }
+        common: dict[str, Any] = {
+            "timestamp": timestamp,
+            "protocol_version": 32,
+            "capabilities": _quorum_capabilities(),
+            "stack": _V7_STACK,
+            "stack_health": _V9_STACK_HEALTH,
+            "benchmark_capacity": _IDLE_CAPACITY,
+            "confirmation_progress": [],
+            "updater_status": {
+                "enabled": True,
+                "channel": "compat-2",
+                "state": "idle",
+                "current_descriptor": (
+                    "ghcr.io/ditto-assistant/ditto-subnet-stack@sha256:" + "a" * 64
+                ),
+                "current_version": "0.370.0",
+                "candidate_descriptor": None,
+                "candidate_version": None,
+                "failed_candidate_count": 0,
+                "retry_after": None,
+                "suppressed": False,
+                "last_failure_at": None,
+                "last_failure_reason": None,
+                "observed_at": timestamp,
+                "self_refresh_installed": False,
+            },
+        }
+        # A failed probe omits the block and signs the v23 domain.
+        without = await client.post(
+            "/api/v1/validator/heartbeat",
+            headers=_AUTH_HEADER,
+            json=_heartbeat_payload(**common),
+        )
+        assert without.status_code == 200, without.text
+
+        announced = await client.post(
+            "/api/v1/validator/heartbeat",
+            headers=_AUTH_HEADER,
+            json=_heartbeat_payload(
+                **{**common, "timestamp": timestamp + 1}, host_specs=specs
+            ),
+        )
+        assert announced.status_code == 200, announced.text
+        async with session_maker() as session:
+            row = await session.get(ValidatorHeartbeat, _VALIDATOR_HOTKEY)
+            assert row is not None
+            assert row.host_specs == specs
+
+        fleet = (await client.get("/api/v1/public/validators")).json()
+        member = next(
+            item
+            for item in fleet["validators"]
+            if item["validator_hotkey"] == _VALIDATOR_HOTKEY
+        )
+        assert member["host_specs"] == specs
+
+        # A later failed probe keeps the last announced hardware.
+        omitted = await client.post(
+            "/api/v1/validator/heartbeat",
+            headers=_AUTH_HEADER,
+            json=_heartbeat_payload(**{**common, "timestamp": timestamp + 2}),
+        )
+        assert omitted.status_code == 200, omitted.text
+        async with session_maker() as session:
+            row = await session.get(ValidatorHeartbeat, _VALIDATOR_HOTKEY)
+            assert row is not None
+            assert row.host_specs == specs
+
+        # The specs are signed: an inflated RAM figure fails verification.
+        tampered = _heartbeat_payload(
+            **{**common, "timestamp": timestamp + 3}, host_specs=specs
+        )
+        tampered["host_specs"] = {**specs, "memory_total_mib": 262_144}
+        rejected = await client.post(
+            "/api/v1/validator/heartbeat", headers=_AUTH_HEADER, json=tampered
+        )
+        assert rejected.status_code == 401, rejected.text
+
+        # Below v32 the block is refused outright.
+        legacy = _heartbeat_payload(**{**common, "protocol_version": 31})
+        legacy["host_specs"] = specs
+        refused = await client.post(
+            "/api/v1/validator/heartbeat", headers=_AUTH_HEADER, json=legacy
+        )
+        assert refused.status_code == 422, refused.text
 
     async def test_v27_persists_and_publishes_the_weights_fold(
         self,
@@ -2407,6 +2327,51 @@ class TestHeartbeat:
         assert response.status_code == 200, response.text
         assert response.json()["leases"] == []
 
+    async def test_heartbeat_reply_carries_the_live_sandbox_memory_cap(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A host admitting no slot gets no lease, so this is how it learns the cap.
+
+        An unreadable cap never fails the heartbeat: ``null`` means "keep the
+        cap you last saw".
+        """
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        async def post() -> httpx.Response:
+            return await client.post(
+                "/api/v1/validator/heartbeat",
+                headers=_AUTH_HEADER,
+                json=_heartbeat_payload(
+                    protocol_version=17,
+                    capabilities=_quorum_capabilities(),
+                    stack=_V7_STACK,
+                    stack_health=_V9_STACK_HEALTH,
+                    benchmark_capacity=_IDLE_CAPACITY,
+                ),
+            )
+
+        response = await post()
+        assert response.status_code == 200, response.text
+        # No operator revision: the published default cap.
+        assert response.json()["sandbox_memory_limit_mib"] == 6144
+
+        async def unreadable(_session_maker: object) -> object:
+            raise RuntimeError("settings store down")
+
+        monkeypatch.setattr(
+            app.state.inference_concurrency_settings, "resolve", unreadable
+        )
+        # A fresh signature second: heartbeats are rate limited per second.
+        await asyncio.sleep(1.1)
+        response = await post()
+        assert response.status_code == 200, response.text
+        assert response.json()["sandbox_memory_limit_mib"] is None
+
     async def test_a_pre_v17_reporter_is_told_nothing_about_its_leases(
         self,
         app: FastAPI,
@@ -2646,75 +2611,6 @@ class TestHeartbeat:
             assert stored.benchmark_capacity is None
             assert stored.active_agent_id is None
 
-    async def test_v10_accepts_v7_scorer_advertisement_without_v11_calibration(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """A newer source scorer must not invalidate its legacy validator."""
-        _install_db(app, session_maker)
-        _install_chain(app)
-        capabilities = json.loads(json.dumps(_V9_CAPABILITIES))
-        capabilities["scorer_benchmarks"]["supported_bench_versions"] = [2, 7]
-        capacity = {
-            "configured_slots": 1,
-            "healthy_slots": ["slot-0"],
-            "admission": "accepting",
-            "active": [],
-        }
-
-        accepted = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=10,
-                capabilities=capabilities,
-                stack=_V7_STACK,
-                stack_health=_V9_STACK_HEALTH,
-                benchmark_capacity=capacity,
-            ),
-        )
-        assert accepted.status_code == 200, accepted.text
-
-        rejected_v11 = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=11,
-                capabilities=capabilities,
-                stack=_V7_STACK,
-                stack_health=_V9_STACK_HEALTH,
-                benchmark_capacity=capacity,
-            ),
-        )
-        assert rejected_v11.status_code == 422, rejected_v11.text
-        assert rejected_v11.json()["message"] == "request validation failed"
-
-        capabilities["scorer_benchmarks"]["v7_calibration"] = {
-            "manifest_sha256": "c" * 64,
-            "supported_routes": [
-                {
-                    "provider": "openrouter",
-                    "profile_revision": "openrouter-route-8efde5ce9f5a4e58-v1",
-                    "model": "openai/gpt-oss-20b",
-                }
-            ],
-        }
-        capabilities["ticket_inference"] = True
-        accepted_v11 = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=11,
-                capabilities=capabilities,
-                stack=_V7_STACK,
-                stack_health=_V9_STACK_HEALTH,
-                benchmark_capacity=capacity,
-            ),
-        )
-        assert accepted_v11.status_code == 200, accepted_v11.text
-
     async def test_v15_publishes_the_evidence_behind_the_scorer_status(
         self,
         app: FastAPI,
@@ -2902,38 +2798,6 @@ class TestHeartbeat:
         public = (await client.get("/api/v1/public/validators")).json()["validators"][0]
         assert public["stack_health"] is None
 
-    async def test_v7_persists_and_publishes_typed_capabilities(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install_db(app, session_maker)
-        _install_chain(app)
-        payload = _heartbeat_payload(
-            protocol_version=7,
-            capabilities=_V7_CAPABILITIES,
-            stack=_V7_STACK,
-        )
-
-        response = await client.post(
-            "/api/v1/validator/heartbeat", headers=_AUTH_HEADER, json=payload
-        )
-
-        assert response.status_code == 200, response.text
-        async with session_maker() as session:
-            row = await session.get(ValidatorHeartbeat, _VALIDATOR_HOTKEY)
-            assert row is not None
-            assert row.capabilities == _V7_CAPABILITIES
-            expected_stack = ValidatorStackIdentity.model_validate(
-                _V7_STACK
-            ).model_dump(mode="json")
-            assert row.stack == expected_stack
-        public = (await client.get("/api/v1/public/validators")).json()["validators"][0]
-        assert public["capabilities"] == _V7_CAPABILITIES
-        assert public["stack"] == expected_stack
-        assert "signature" not in public
-
     async def test_v7_rejects_missing_contradictory_and_tampered_identity(
         self,
         app: FastAPI,
@@ -3064,46 +2928,6 @@ class TestHeartbeat:
         assert any("stalled" in reason for reason in validator["health_reasons"]), (
             validator["health_reasons"]
         )
-
-    async def test_v2_reports_current_agent_publicly(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, agent_id)
-        _install_db(app, session_maker)
-        _install_chain(app)
-        payload = _heartbeat_payload(
-            protocol_version=2,
-            state="running_benchmark",
-            active_agent_id=agent_id,
-        )
-
-        response = await client.post(
-            "/api/v1/validator/heartbeat", headers=_AUTH_HEADER, json=payload
-        )
-        assert response.status_code == 200, response.text
-        public = (await client.get("/api/v1/public/validators")).json()
-        assert public["validators"][0]["active_agent_id"] == str(agent_id)
-        active_benchmark = public["validators"][0]["active_benchmark"]
-        started_at = datetime.fromisoformat(
-            active_benchmark.pop("started_at").replace("Z", "+00:00")
-        )
-        assert started_at.tzinfo == UTC
-        assert active_benchmark == {
-            "slot_id": "slot-0",
-            "agent_id": str(agent_id),
-            "agent_name": "alpha-agent",
-            "bench_version": _BENCH_VERSION,
-            "stage": None,
-            "completed_checks": None,
-            "total_checks": None,
-            "percent": None,
-            "stalled": False,
-            "purpose": "canonical_quorum",
-        }
 
     async def test_operations_snapshot_is_atomic_and_synchronized(
         self,
@@ -3385,478 +3209,6 @@ class TestHeartbeat:
         activity = (await client.get("/api/v1/public/activity")).json()
         assert activity["entries"][0]["active_benchmarks"] == []
 
-    async def test_v4_fail_open_regression_omission_and_signature_tampering(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, agent_id)
-        _install_db(app, session_maker)
-        _install_chain(app)
-        timestamp = int(datetime.now(UTC).timestamp())
-
-        initial = _heartbeat_payload(
-            protocol_version=4,
-            timestamp=timestamp,
-            state="running_benchmark",
-            active_agent_id=agent_id,
-            benchmark_progress=_progress("running_benchmark", completed=51, total=114),
-        )
-        assert (
-            await client.post(
-                "/api/v1/validator/heartbeat", headers=_AUTH_HEADER, json=initial
-            )
-        ).status_code == 200
-
-        # A same-run regression must NOT be rejected (fail-open). The signed
-        # liveness report is accepted (200) and the public display keeps the last
-        # good progress (51/114) instead of moving backward.
-        regressions = [
-            _progress("starting_harness"),
-            _progress("running_benchmark", completed=40, total=114),
-            _progress("running_benchmark", completed=52, total=120),
-        ]
-        for offset, progress in enumerate(regressions, start=1):
-            accepted = await client.post(
-                "/api/v1/validator/heartbeat",
-                headers=_AUTH_HEADER,
-                json=_heartbeat_payload(
-                    protocol_version=4,
-                    timestamp=timestamp + offset,
-                    state="running_benchmark",
-                    active_agent_id=agent_id,
-                    benchmark_progress=progress,
-                ),
-            )
-            assert accepted.status_code == 200, accepted.text
-            shown = (await client.get("/api/v1/public/validators")).json()[
-                "validators"
-            ][0]["active_benchmark"]
-            assert shown["stage"] == "running_benchmark"
-            assert shown["completed_checks"] == 51
-            assert shown["total_checks"] == 114
-
-        omitted = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=4,
-                timestamp=timestamp + 4,
-                state="running_benchmark",
-                active_agent_id=agent_id,
-            ),
-        )
-        assert omitted.status_code == 200, omitted.text
-        public_unknown = (await client.get("/api/v1/public/validators")).json()
-        active_benchmark = public_unknown["validators"][0]["active_benchmark"]
-        started_at = datetime.fromisoformat(
-            active_benchmark.pop("started_at").replace("Z", "+00:00")
-        )
-        assert started_at.tzinfo == UTC
-        assert active_benchmark == {
-            "slot_id": "slot-0",
-            "agent_id": str(agent_id),
-            "agent_name": "alpha-agent",
-            "bench_version": _BENCH_VERSION,
-            "stage": None,
-            "completed_checks": None,
-            "total_checks": None,
-            "percent": None,
-            "stalled": False,
-            "purpose": "canonical_quorum",
-        }
-
-        downgraded = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=3,
-                timestamp=timestamp + 5,
-                state="running_benchmark",
-                active_agent_id=agent_id,
-            ),
-        )
-        assert downgraded.status_code == 200, downgraded.text
-        public_unknown = (await client.get("/api/v1/public/validators")).json()
-        assert public_unknown["validators"][0]["active_benchmark"]["stage"] is None
-
-        lower_after_downgrade = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=4,
-                timestamp=timestamp + 6,
-                state="running_benchmark",
-                active_agent_id=agent_id,
-                benchmark_progress=_progress(
-                    "running_benchmark", completed=50, total=114
-                ),
-            ),
-        )
-        # Fail-open: a regression after the reported flag toggled is accepted and
-        # the stored progress floor is kept.
-        assert lower_after_downgrade.status_code == 200, lower_after_downgrade.text
-
-        tampered = _heartbeat_payload(
-            protocol_version=4,
-            timestamp=timestamp + 7,
-            state="running_benchmark",
-            active_agent_id=agent_id,
-            benchmark_progress=_progress("running_benchmark", completed=52, total=114),
-        )
-        assert isinstance(tampered["benchmark_progress"], dict)
-        tampered["benchmark_progress"]["completed"] = 53
-        rejected = await client.post(
-            "/api/v1/validator/heartbeat", headers=_AUTH_HEADER, json=tampered
-        )
-        assert rejected.status_code == 401
-
-        cleared = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(protocol_version=4, timestamp=timestamp + 8),
-        )
-        assert cleared.status_code == 200, cleared.text
-        fleet = (await client.get("/api/v1/public/validators")).json()
-        assert fleet["validators"][0]["active_benchmark"] is None
-
-        lower_after_idle = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=4,
-                timestamp=timestamp + 9,
-                state="running_benchmark",
-                active_agent_id=agent_id,
-                benchmark_progress=_progress(
-                    "running_benchmark", completed=1, total=114
-                ),
-            ),
-        )
-        # Fail-open: accepted even though it regresses the stored floor.
-        assert lower_after_idle.status_code == 200, lower_after_idle.text
-
-        other_agent_id = await _seed_agent(
-            session_maker, status=AgentStatus.EVALUATING, name="new-agent"
-        )
-        async with session_maker() as session, session.begin():
-            previous = await session.get(
-                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
-            )
-            assert previous is not None
-            previous.status = TicketStatus.SCORED
-        await _seed_ticket(session_maker, other_agent_id)
-        different_agent = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=4,
-                timestamp=timestamp + 10,
-                state="running_benchmark",
-                active_agent_id=other_agent_id,
-                benchmark_progress=_progress(
-                    "running_benchmark", completed=1, total=114
-                ),
-            ),
-        )
-        assert different_agent.status_code == 200, different_agent.text
-
-    async def test_v4_failed_retrying_explicitly_restarts_at_preparing(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, agent_id)
-        _install_db(app, session_maker)
-        _install_chain(app)
-        timestamp = int(datetime.now(UTC).timestamp())
-
-        sequence = [
-            _progress("running_benchmark", completed=51, total=114),
-            _progress("failed_retrying", completed=51, total=114),
-        ]
-        for offset, progress in enumerate(sequence):
-            response = await client.post(
-                "/api/v1/validator/heartbeat",
-                headers=_AUTH_HEADER,
-                json=_heartbeat_payload(
-                    protocol_version=4,
-                    timestamp=timestamp + offset,
-                    state="running_benchmark",
-                    active_agent_id=agent_id,
-                    benchmark_progress=progress,
-                ),
-            )
-            assert response.status_code == 200, response.text
-
-        same_lease_restart = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=4,
-                timestamp=timestamp + 2,
-                state="running_benchmark",
-                active_agent_id=agent_id,
-                benchmark_progress=_progress("preparing"),
-            ),
-        )
-        assert same_lease_restart.status_code == 200, same_lease_restart.text
-
-        resumed = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=4,
-                timestamp=timestamp + 3,
-                state="running_benchmark",
-                active_agent_id=agent_id,
-                benchmark_progress=_progress(
-                    "running_benchmark", completed=1, total=114
-                ),
-            ),
-        )
-        assert resumed.status_code == 200, resumed.text
-
-        new_deadline = _TICKET_DEADLINE + timedelta(hours=1)
-        await _seed_ticket(session_maker, agent_id, deadline=new_deadline)
-        restarted = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=4,
-                timestamp=timestamp + 4,
-                state="running_benchmark",
-                active_agent_id=agent_id,
-                benchmark_progress=_progress("preparing", ticket_deadline=new_deadline),
-            ),
-        )
-        assert restarted.status_code == 200, restarted.text
-
-    async def test_v4_next_confirmation_seed_restarts_at_preparing(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        # Multi-seed confirmation runs several evaluations under ONE ticket lease.
-        # A completed run (finalizing) followed by the next seed (preparing) must
-        # rebaseline, not read as a regression — otherwise every heartbeat of the
-        # next seed is rejected and the validator freezes into heartbeat_stale
-        # while it is in fact scoring normally.
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, agent_id)
-        _install_db(app, session_maker)
-        _install_chain(app)
-        timestamp = int(datetime.now(UTC).timestamp())
-
-        sequence = [
-            _progress("running_benchmark", completed=114, total=114),
-            _progress("finalizing", completed=114, total=114),
-            # Next confirmation seed in the same lease: fresh run, progress resets.
-            _progress("preparing"),
-            _progress("running_benchmark", completed=1, total=114),
-        ]
-        for offset, progress in enumerate(sequence):
-            response = await client.post(
-                "/api/v1/validator/heartbeat",
-                headers=_AUTH_HEADER,
-                json=_heartbeat_payload(
-                    protocol_version=4,
-                    timestamp=timestamp + offset,
-                    state="running_benchmark",
-                    active_agent_id=agent_id,
-                    benchmark_progress=progress,
-                ),
-            )
-            assert response.status_code == 200, response.text
-
-    @pytest.mark.parametrize("status", [AgentStatus.SCORED, AgentStatus.LIVE])
-    async def test_v4_preserves_rollout_progress_for_scored_and_live_agents(
-        self,
-        status: AgentStatus,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        agent_id = await _seed_agent(session_maker, status=status)
-        await _seed_ticket(session_maker, agent_id, bench_version=_BENCH_VERSION)
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        response = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=4,
-                state="running_benchmark",
-                active_agent_id=agent_id,
-                benchmark_progress=_progress(
-                    "running_benchmark", completed=51, total=114
-                ),
-            ),
-        )
-
-        assert response.status_code == 200, response.text
-        fleet = (await client.get("/api/v1/public/validators")).json()
-        validator = fleet["validators"][0]
-        assert validator["active_agent_id"] == str(agent_id)
-        assert validator["active_benchmark"]["stage"] == "running_benchmark"
-        assert validator["active_benchmark"]["bench_version"] == _BENCH_VERSION
-
-        pipeline = (
-            await client.get(f"/api/v1/public/agent/{agent_id}/pipeline")
-        ).json()
-        attempt = pipeline["validation_attempts"][0]
-        assert attempt["bench_version"] == _BENCH_VERSION
-        assert attempt["actively_running"] is True
-        assert attempt["benchmark_progress"]["completed_checks"] == 51
-
-    async def test_v4_drops_progress_for_non_scoreable_agent_with_live_ticket(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.UPLOADED)
-        await _seed_ticket(session_maker, agent_id)
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        response = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=4,
-                state="running_benchmark",
-                active_agent_id=agent_id,
-                benchmark_progress=_progress("preparing"),
-            ),
-        )
-
-        assert response.status_code == 200, response.text
-        fleet = (await client.get("/api/v1/public/validators")).json()
-        validator = fleet["validators"][0]
-        assert validator["active_agent_id"] is None
-        assert validator["active_benchmark"] is None
-
-    async def test_v4_drops_progress_without_matching_live_ticket_but_stays_live(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        _install_db(app, session_maker)
-        _install_chain(app)
-        timestamp = int(datetime.now(UTC).timestamp())
-
-        missing = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=4,
-                timestamp=timestamp,
-                state="running_benchmark",
-                active_agent_id=agent_id,
-                benchmark_progress=_progress("preparing"),
-            ),
-        )
-        assert missing.status_code == 200, missing.text
-        assert missing.json()["accepted"] is True
-
-        async with session_maker() as session:
-            heartbeat = await session.get(ValidatorHeartbeat, _VALIDATOR_HOTKEY)
-            assert heartbeat is not None
-            assert heartbeat.state == "running_benchmark"
-            assert heartbeat.active_agent_id is None
-            assert heartbeat.benchmark_progress_reported is False
-
-        await _seed_ticket(session_maker, agent_id)
-        wrong_deadline = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=4,
-                timestamp=timestamp + 1,
-                state="running_benchmark",
-                active_agent_id=agent_id,
-                benchmark_progress=_progress(
-                    "preparing", ticket_deadline=_TICKET_DEADLINE + timedelta(days=1)
-                ),
-            ),
-        )
-        assert wrong_deadline.status_code == 200, wrong_deadline.text
-        assert wrong_deadline.json()["accepted"] is True
-
-        async with session_maker() as session:
-            heartbeat = await session.get(ValidatorHeartbeat, _VALIDATOR_HOTKEY)
-            assert heartbeat is not None
-            assert heartbeat.active_agent_id is None
-            assert heartbeat.benchmark_progress_reported is False
-            ticket = await session.get(
-                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
-            )
-            assert ticket is not None
-            assert ticket.status == TicketStatus.ISSUED
-            assert ticket.deadline.replace(tzinfo=UTC) == _TICKET_DEADLINE
-
-    async def test_v4_expired_ticket_progress_cannot_block_heartbeat_recovery(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        deadline = datetime.now(UTC) - timedelta(minutes=1)
-        await _seed_ticket(session_maker, agent_id, deadline=deadline)
-        _install_db(app, session_maker)
-        _install_chain(app)
-        timestamp = int(datetime.now(UTC).timestamp())
-
-        recovered = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers=_AUTH_HEADER,
-            json=_heartbeat_payload(
-                protocol_version=4,
-                timestamp=timestamp,
-                state="running_benchmark",
-                active_agent_id=agent_id,
-                benchmark_progress=_progress(
-                    "running_benchmark",
-                    completed=51,
-                    total=114,
-                    ticket_deadline=deadline,
-                ),
-            ),
-        )
-
-        assert recovered.status_code == 200, recovered.text
-        assert recovered.json()["accepted"] is True
-        fleet = (await client.get("/api/v1/public/validators")).json()
-        validator = fleet["validators"][0]
-        assert validator["availability"] == "available"
-        assert validator["online"] is True
-        assert validator["active_agent_id"] is None
-        assert validator["active_benchmark"] is None
-
-        async with session_maker() as session:
-            ticket = await session.get(
-                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
-            )
-            heartbeat = await session.get(ValidatorHeartbeat, _VALIDATOR_HOTKEY)
-            assert ticket is not None
-            assert ticket.status == TicketStatus.ISSUED
-            assert ticket.deadline.replace(tzinfo=UTC) == deadline
-            assert heartbeat is not None
-            assert heartbeat.seen_at is not None
-            assert heartbeat.active_agent_id is None
-            assert heartbeat.benchmark_progress is None
-            assert heartbeat.benchmark_progress_reported is False
-
     async def test_v3_binds_coarse_metrics_and_public_response_is_redacted(
         self,
         app: FastAPI,
@@ -3983,115 +3335,6 @@ class TestHeartbeat:
         assert response.status_code == 401
         assert response.json()["error_code"] == ERROR_CODE_VALIDATOR_AUTH
 
-    @pytest.mark.e2e
-    async def test_mixed_fleet_and_malformed_telemetry(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """Exercise reporter ingestion through both public fleet views."""
-        _install_db(app, session_maker)
-        _install_chain(app)
-        now = datetime.now(UTC)
-        timestamp = int(now.timestamp())
-        metrics = {**_SYSTEM_METRICS, "collected_at": timestamp}
-
-        old_validator = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers={"X-Validator-Hotkey": _KEYPAIRS[1].ss58_address},
-            json=_heartbeat_payload(keypair=_KEYPAIRS[1], protocol_version=2),
-        )
-        assert old_validator.status_code == 200, old_validator.text
-
-        metric_validator = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers={"X-Validator-Hotkey": _KEYPAIRS[2].ss58_address},
-            json=_heartbeat_payload(
-                keypair=_KEYPAIRS[2],
-                protocol_version=3,
-                timestamp=timestamp,
-                system_metrics=metrics,
-            ),
-        )
-        assert metric_validator.status_code == 200, metric_validator.text
-
-        screener_headers = {
-            "Authorization": "Bearer test-screener-token-at-least-32-characters",
-            "X-Screener-Hotkey": _KEYPAIR.ss58_address,
-        }
-        healthy_screener = await client.post(
-            "/api/v1/screener/heartbeat",
-            headers=screener_headers,
-            json=_screener_heartbeat_payload(
-                timestamp=timestamp, system_metrics=metrics
-            ),
-        )
-        assert healthy_screener.status_code == 200, healthy_screener.text
-
-        stale_at = now - timedelta(minutes=10)
-        async with session_maker() as session, session.begin():
-            session.add(
-                ScreenerHeartbeat(
-                    screener_hotkey=_DAVE.ss58_address,
-                    software_version="0.4.1",
-                    protocol_version=1,
-                    policy_version=SCREENING_POLICY_VERSION,
-                    state="polling",
-                    active_agent_id=None,
-                    first_seen_at=stale_at - timedelta(hours=2),
-                    system_metrics=metrics,
-                    reported_at=stale_at,
-                    seen_at=stale_at,
-                    signature="ab" * 64,
-                )
-            )
-
-        additive = _heartbeat_payload(
-            keypair=_KEYPAIRS[2],
-            protocol_version=3,
-            timestamp=timestamp,
-            system_metrics=metrics,
-        )
-        additive_metrics = additive["system_metrics"]
-        assert isinstance(additive_metrics, dict)
-        additive_metrics["hostname"] = "must-never-be-published"
-        accepted = await client.post(
-            "/api/v1/validator/heartbeat",
-            headers={"X-Validator-Hotkey": _KEYPAIRS[2].ss58_address},
-            json=additive,
-        )
-        assert accepted.status_code == 200, accepted.text
-
-        validators = (await client.get("/api/v1/public/validators")).json()
-        assert validators["reported_count"] == 2
-        old = next(v for v in validators["validators"] if v["protocol_version"] == 2)
-        current = next(
-            v for v in validators["validators"] if v["protocol_version"] == 3
-        )
-        assert old["availability"] == "available"
-        assert old["system_metrics"] is None
-        assert current["availability"] == "available"
-        assert "hostname" not in json.dumps(current)
-        # Both are legacy reporters (protocol 2 and 3) and the floor for
-        # advertising v7 is protocol 12, so neither can serve the era being
-        # scored and both are graded on that before their host metrics are
-        # considered at all. The metric-driven split this pair used to show --
-        # "unknown" with nothing reported, "healthy" with good numbers -- is no
-        # longer expressible by any protocol old enough to omit them. What the
-        # metrics still decide is whether they are PUBLISHED, which is asserted
-        # above and is the redaction claim this test carries.
-        assert old["health"] == "critical"
-        assert current["health"] == "critical"
-
-        screeners = (await client.get("/api/v1/public/screeners")).json()
-        assert screeners["reported_count"] == 2
-        available = next(s for s in screeners["screeners"] if s["online"])
-        stale = next(s for s in screeners["screeners"] if not s["online"])
-        assert available["availability"] == "available"
-        assert available["health"] == "healthy"
-        assert stale["availability"] == "stale"
-
     async def test_rejects_tampered_digest(
         self,
         app: FastAPI,
@@ -4180,6 +3423,43 @@ class TestArtifactFetchAudit:
         assert row.bench_version == _BENCH_VERSION
         assert row.fetched_at is not None
 
+    async def test_two_live_leases_at_different_versions_fail_closed(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """A v13 round lease beside a v14 lease: the request names only the
+        agent, so serving either version would mislabel the other run."""
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.SCORED)
+        await _seed_ticket(
+            session_maker,
+            agent_id,
+            bench_version=13,
+            slot_id="slot-0",
+            purpose=TicketPurpose.GENERATOR_ROUND,
+        )
+        await _seed_ticket(
+            session_maker,
+            agent_id,
+            bench_version=14,
+            slot_id="slot-1",
+            purpose=TicketPurpose.BENCHMARK_CANARY,
+        )
+        _install_db(app, session_maker)
+        _install_chain(app)
+        _install_storage(app)
+
+        response = await client.get(
+            f"/api/v1/validator/agent/{agent_id}/artifact",
+            headers=_artifact_headers(agent_id),
+        )
+
+        assert response.status_code == 409, response.text
+        assert "more than one live lease" in response.text
+        async with session_maker() as s:
+            assert (await s.scalars(select(ArtifactFetchAudit))).all() == []
+
     async def test_each_fetch_appends_its_own_row(
         self,
         app: FastAPI,
@@ -4260,35 +3540,6 @@ class TestArtifactFetchAudit:
             assert (
                 await s.scalar(select(func.count()).select_from(ArtifactFetchAudit))
             ) == 0
-
-    async def test_audit_write_failure_is_swallowed_and_logged(
-        self,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """The helper itself never raises, and never fails silently."""
-        # Reproduce the xdist order where earlier logging configuration left
-        # this already-imported named logger disabled in the worker.
-        monkeypatch.setattr(
-            logging.getLogger("ditto.db.queries.artifact_fetch_audit"),
-            "disabled",
-            True,
-        )
-        with _capture_artifact_audit_logs(caplog):
-            async with session_maker() as s:
-                wrote = await record_artifact_fetch(
-                    s,
-                    agent_id=uuid4(),
-                    endpoint="validator.agent_artifact",
-                    requester_kind="validator",
-                    # Violates the requester_id presence CHECK for a non-public
-                    # kind, so the INSERT fails inside the database.
-                    requester_id=None,
-                )
-
-        assert wrote is False
-        assert AUDIT_WRITE_FAILED in caplog.text
 
 
 class TestArtifact:
@@ -4414,9 +3665,247 @@ class TestArtifact:
         assert body["screened_image_id"] == "sha256:" + "34" * 32
         assert body["screened_image_ref"] == f"ditto-screen/{agent_id}:latest"
         assert body["bench_version"] == _BENCH_VERSION
-        assert storage.presigned_get_url.await_args_list[1].kwargs["key"] == (
-            f"{agent_id}/screened-images/{upload_id}.tar"
+        image_key = f"{agent_id}/screened-images/{upload_id}.tar"
+        # A validator without the source-free capability still gets source.
+        assert body["download_url"] is not None
+        assert {
+            call.kwargs["key"] for call in storage.presigned_get_url.await_args_list
+        } == {image_key, f"{agent_id}/agent.tar.gz"}
+
+        await _seed_validator_heartbeat(
+            session_maker,
+            protocol_version=15,
+            capabilities={
+                "scorer_benchmarks": {
+                    "status": "fresh_verified",
+                    "source_free_screened_images": True,
+                }
+            },
         )
+        storage.presigned_get_url.reset_mock()
+        response = await client.get(
+            f"/api/v1/validator/agent/{agent_id}/artifact",
+            headers=_artifact_headers(agent_id),
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["download_url"] is None
+        assert body["screened_image_url"].startswith("https://")
+        assert body["sha256"]
+        assert [
+            call.kwargs["key"] for call in storage.presigned_get_url.await_args_list
+        ] == [image_key]
+        async with session_maker() as s:
+            served = [
+                (row.detail or {}).get("served_source")
+                for row in await s.scalars(
+                    select(ArtifactFetchAudit).order_by(ArtifactFetchAudit.seq)
+                )
+            ]
+        assert served == [True, False]
+
+    async def test_require_source_free_flag_refuses_tickets_and_never_serves_source(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        upload_id = uuid4()
+        await _seed_ticket(session_maker, agent_id)
+        async with session_maker() as s, s.begin():
+            agent = await s.get(Agent, agent_id)
+            assert agent is not None
+            agent.screened_image_sha256 = "12" * 32
+            agent.screened_image_size_bytes = 123
+            agent.screened_image_id = "sha256:" + "34" * 32
+            agent.screened_image_ref = f"ditto-screen/{agent_id}:latest"
+            agent.screened_image_upload_id = upload_id
+            agent.screened_image_verified_at = datetime.now(UTC)
+
+        # Flag OFF (default): non-source-free validator still receives source URL.
+        assert (
+            app.state.config.validator_compatibility.require_source_free_screened_images
+            is False
+        )
+        _install_db(app, session_maker)
+        _install_chain(app)
+        storage = _install_storage(app)
+        await _seed_validator_heartbeat(
+            session_maker,
+            protocol_version=15,
+            capabilities={
+                "scorer_benchmarks": {
+                    "status": "fresh_verified",
+                    "source_free_screened_images": False,
+                }
+            },
+        )
+        off_response = await client.get(
+            f"/api/v1/validator/agent/{agent_id}/artifact",
+            headers=_artifact_headers(agent_id),
+        )
+        assert off_response.status_code == 200
+        assert off_response.json()["download_url"] is not None
+        assert off_response.json()["screened_image_url"] is not None
+
+        # Enable the flag: artifact route must NEVER serve a source URL even for a
+        # validator that does not advertise source_free_screened_images.
+        app.state.config = replace(
+            app.state.config,
+            validator_compatibility=replace(
+                app.state.config.validator_compatibility,
+                require_source_free_screened_images=True,
+            ),
+        )
+        storage.presigned_get_url.reset_mock()
+        on_response = await client.get(
+            f"/api/v1/validator/agent/{agent_id}/artifact",
+            headers=_artifact_headers(agent_id),
+        )
+        assert on_response.status_code == 200
+        on_body = on_response.json()
+        assert on_body["download_url"] is None
+        assert on_body["screened_image_url"].startswith("https://")
+        image_key = f"{agent_id}/screened-images/{upload_id}.tar"
+        assert [
+            call.kwargs["key"] for call in storage.presigned_get_url.await_args_list
+        ] == [image_key]
+
+        # Ticket issuance refuses a non-source-free validator with HTTP 426.
+        job_refused = await client.post(
+            "/api/v1/validator/job",
+            headers=_AUTH_HEADER,
+            json=_job_payload(slot_id="slot-0"),
+        )
+        assert job_refused.status_code == 426
+        assert "source_free_screened_images" in job_refused.json()["message"]
+
+        # Unverified scorer status with source_free_screened_images=True is refused.
+        await _seed_validator_heartbeat(
+            session_maker,
+            protocol_version=15,
+            capabilities={
+                "scorer_benchmarks": {
+                    "status": "unverified",
+                    "source_free_screened_images": True,
+                }
+            },
+        )
+        unverified_refused = await client.post(
+            "/api/v1/validator/job",
+            headers=_AUTH_HEADER,
+            json=_job_payload(slot_id="slot-0"),
+        )
+        assert unverified_refused.status_code == 426
+        assert "source_free_screened_images" in unverified_refused.json()["message"]
+
+        # Without a screened image, flag ON refuses with 409 and never presigns source.
+        async with session_maker() as s, s.begin():
+            agent = await s.get(Agent, agent_id)
+            assert agent is not None
+            agent.screened_image_sha256 = None
+            agent.screened_image_size_bytes = None
+            agent.screened_image_id = None
+            agent.screened_image_ref = None
+            agent.screened_image_upload_id = None
+            agent.screened_image_verified_at = None
+        storage.presigned_get_url.reset_mock()
+        no_image = await client.get(
+            f"/api/v1/validator/agent/{agent_id}/artifact",
+            headers=_artifact_headers(agent_id),
+        )
+        assert no_image.status_code == 409
+        assert "validator source tarballs are disabled" in no_image.json()["message"]
+        storage.presigned_get_url.assert_not_awaited()
+
+        # Public fleet view surfaces source_free_screened_images, scorer status,
+        # aggregate counts, and critical health + health_reasons when flag is ON.
+        fleet_on = await client.get("/api/v1/public/validators")
+        assert fleet_on.status_code == 200
+        fleet_body = fleet_on.json()
+        assert fleet_body["require_source_free_screened_images"] is True
+        assert fleet_body["source_free_serving_count"] == 0
+        row = fleet_body["validators"][0]
+        assert row["source_free_screened_images"] is False
+        assert row["health"] == "critical"
+        assert any(
+            "source-free screened images required" in reason
+            for reason in row["health_reasons"]
+        )
+
+        # The dashboard operations snapshot applies the exact same source-free gate.
+        ops_on = await client.get("/api/v1/public/operations")
+        assert ops_on.status_code == 200, ops_on.text
+        ops_fleet = ops_on.json()["validators"]
+        assert ops_fleet["require_source_free_screened_images"] is True
+        assert ops_fleet["source_free_serving_count"] == 0
+        ops_row = ops_fleet["validators"][0]
+        assert ops_row["source_free_screened_images"] is False
+        assert ops_row["health"] == "critical"
+        assert any(
+            "source-free screened images required" in reason
+            for reason in ops_row["health_reasons"]
+        )
+
+        # Switching flag back OFF clears the source-free critical health reason.
+        app.state.config = replace(
+            app.state.config,
+            validator_compatibility=replace(
+                app.state.config.validator_compatibility,
+                require_source_free_screened_images=False,
+            ),
+        )
+        fleet_off = await client.get("/api/v1/public/validators")
+        assert fleet_off.status_code == 200
+        off_row = fleet_off.json()["validators"][0]
+        assert fleet_off.json()["require_source_free_screened_images"] is False
+        assert not any(
+            "source-free screened images required" in reason
+            for reason in off_row["health_reasons"]
+        )
+
+        # Verified source-free validator is accepted past the compatibility gate
+        # even when flag is ON.
+        app.state.config = replace(
+            app.state.config,
+            validator_compatibility=replace(
+                app.state.config.validator_compatibility,
+                require_source_free_screened_images=True,
+            ),
+        )
+        await _seed_validator_heartbeat(
+            session_maker,
+            protocol_version=15,
+            capabilities={
+                "scorer_benchmarks": {
+                    "status": "fresh_verified",
+                    "source_free_screened_images": True,
+                }
+            },
+        )
+        verified_job = await client.post(
+            "/api/v1/validator/job",
+            headers=_AUTH_HEADER,
+            json=_job_payload(slot_id="slot-0"),
+        )
+        assert verified_job.status_code != 426
+
+        # Non-validator routes (e.g. admin screening artifact) remain untouched
+        # even when require_source_free_screened_images is True.
+        admin_token = "test-admin-token-for-source-free-regression"
+        app.state.config = replace(app.state.config, admin_api_token=admin_token)
+        storage.presigned_get_url.reset_mock()
+        admin_artifact = await client.get(
+            f"/api/v1/admin/screening-submissions/{agent_id}/artifact",
+            headers={
+                "Authorization": f"Bearer {admin_token}",
+                "X-Admin-Actor": "operator@example.com",
+            },
+        )
+        assert admin_artifact.status_code == 200, admin_artifact.text
+        assert admin_artifact.json()["download_url"] is not None
 
     async def test_without_open_ticket_returns_409(
         self,
@@ -4621,6 +4110,86 @@ class TestRequestJob:
         assert served.status_code == 200, served.text
         assert served.json()["agent_id"] == str(agent_id)
 
+    async def test_activated_rollout_tail_below_quorum_is_served_from_scored(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """A frozen member stranded at 2/3 by activation gets its third lease.
+
+        Activation closes on earned authority, so the open cohort lane stops,
+        and the ordinary queue leases only ``evaluating``. The member must
+        still be finished from a validator that has not scored it -- ahead of
+        ordinary work, as the cohort was while the rollout was open.
+        """
+        rollout_id = await _seed_activated_era(session_maker)
+        tail_id = await _seed_agent(
+            session_maker,
+            status=AgentStatus.SCORED,
+            name="tail",
+            miner_hotkey="5TailMiner",
+            sha256="ab" * 32,
+            created_at=datetime.now(UTC) - timedelta(days=3),
+        )
+        ordinary_id = await _seed_agent(
+            session_maker, status=AgentStatus.EVALUATING, name="ordinary"
+        )
+        now = datetime.now(UTC)
+        async with session_maker() as session, session.begin():
+            session.add(
+                BenchmarkRolloutMember(
+                    rollout_id=rollout_id,
+                    agent_id=tail_id,
+                    position=1,
+                    frozen_miner_hotkey="5TailMiner",
+                    frozen_composite=0.9,
+                )
+            )
+            for index, hotkey in enumerate(("5PeerOne", "5PeerTwo")):
+                session.add(
+                    Score(
+                        agent_id=tail_id,
+                        bench_version=_BENCH_VERSION,
+                        validator_hotkey=hotkey,
+                        run_id=f"tail-{index}",
+                        signature="aa",
+                        seed=index,
+                        composite=0.8,
+                        tool_mean=0.8,
+                        memory_mean=0.8,
+                        median_ms=100,
+                        n=114,
+                        details={"bench_version": _BENCH_VERSION},
+                        generated_at=now,
+                    )
+                )
+        await _seed_capable_pool(session_maker, keypairs=_KEYPAIRS[:1])
+        app.state.session_maker = session_maker
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        served = await client.post(
+            "/api/v1/validator/job",
+            headers=_AUTH_HEADER,
+            json=_job_payload(slot_id=_SLOT_ID),
+        )
+        assert served.status_code == 200, served.text
+        assert served.json()["agent_id"] == str(tail_id)
+        async with session_maker() as session:
+            ticket = await session.get(
+                ValidatorTicket, (tail_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+            assert ticket is not None
+            assert ticket.status == TicketStatus.ISSUED
+            assert ticket.purpose == TicketPurpose.CANONICAL_QUORUM
+            assert (
+                await session.get(
+                    ValidatorTicket, (ordinary_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+                )
+                is None
+            )
+
     async def test_paused_validator_can_resume_its_live_lease(
         self,
         app: FastAPI,
@@ -4697,6 +4266,8 @@ class TestRequestJob:
         monkeypatch.setattr(
             validator_endpoint, "try_lock_rollout_dispatch", synchronized_try_lock
         )
+        fence_monitor = DispatchFenceMonitor()
+        monkeypatch.setattr(validator_endpoint, "DISPATCH_FENCE", fence_monitor)
 
         async with session_maker() as holder:
             await holder.begin()
@@ -4722,7 +4293,15 @@ class TestRequestJob:
                 with contextlib.suppress(asyncio.CancelledError):
                     await contender
             assert response.status_code == 204
+            # The validator learns the gate clears in milliseconds, not that
+            # the queue is empty.
+            assert response.headers["X-Ditto-Decline-Reason"] == "allocator_busy"
             assert fence_results == [False]
+            # The raw SQL holder is no tracked job poll.
+            busy = fence_monitor.snapshot()
+            assert busy["recent_busy_declines"] == 1
+            assert busy["recent_busy_untracked_holder"] == 1
+            assert busy["busy_by_validator"][0]["by_slot"] == {_SLOT_ID: 1}
             async with session_maker() as probe:
                 assert await probe.get(ValidatorRequestNonce, nonce) is None
                 assert (
@@ -4739,7 +4318,13 @@ class TestRequestJob:
             "/api/v1/validator/job", headers=_AUTH_HEADER, json=claim
         )
         assert retry.status_code == 200, retry.text
+        assert "X-Ditto-Decline-Reason" not in retry.headers
         assert fence_results == [False, True]
+        held = fence_monitor.snapshot()
+        assert held["holder"] is None
+        assert held["recent_holds"] == 1
+        assert held["hold_outcomes"] == {"issued": 1}
+        assert held["holds_by_validator"][0]["validator_hotkey"] == (_VALIDATOR_HOTKEY)
         assert retry.json()["agent_id"] == str(agent_id)
         async with session_maker() as probe:
             assert await probe.get(ValidatorRequestNonce, nonce) is not None
@@ -4857,60 +4442,6 @@ class TestRequestJob:
         issue.assert_not_awaited()
         session.scalar.assert_not_awaited()
 
-    async def test_source_backfill_never_tickets_a_retired_era(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """After activation the source era is not last, it is closed.
-
-        Every other gate is deliberately wide open here -- the desired era is
-        drained, the cohort is complete, the heartbeat serves v6 -- so the only
-        thing that can decline is the era itself. This is the shape the fleet
-        was actually in when three of one validator's four slots were running
-        v6 benchmarks whose scores no quorum would ever accept.
-        """
-        now = datetime.now(UTC)
-        rollout = MagicMock(
-            rollout_id=uuid4(), from_version=6, desired_version=7, cohort_size=10
-        )
-        session = AsyncMock()
-        session.get_bind = MagicMock(
-            return_value=MagicMock(dialect=MagicMock(name="sqlite"))
-        )
-        session.scalar = AsyncMock(return_value=None)
-        issue = AsyncMock(return_value=MagicMock())
-        outstanding = AsyncMock(return_value=False)
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.validator.heartbeat_supports_version",
-            MagicMock(return_value=True),
-        )
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.validator.rollout_cohort_complete",
-            AsyncMock(return_value=True),
-        )
-        monkeypatch.setattr("ditto.api_server.endpoints.validator.issue_ticket", issue)
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.validator.desired_era_work_outstanding",
-            outstanding,
-        )
-
-        blocked = await _issue_source_backfill_ticket(
-            session,
-            rollout=rollout,
-            heartbeat=MagicMock(),
-            validator_hotkey="validator-a",
-            now=now,
-            active_version=7,
-            artifact_mode="screened_only",
-            validator_running_benchmark=False,
-            slot_id="slot-1",
-            carryover_settings=PrevGenCarryoverSettings(enabled=True),
-        )
-
-        assert blocked is None
-        issue.assert_not_awaited()
-        # Refused on the era, before the priority question is even asked.
-        outstanding.assert_not_awaited()
-
     async def test_source_backfill_honors_relaxed_open_rollout_policy(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -4972,72 +4503,6 @@ class TestRequestJob:
         assert ticket is issued
         complete.assert_not_awaited()
         issue.assert_awaited_once()
-
-    async def test_no_operator_setting_can_reopen_the_retired_era_backfill(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """There is no field left that turns a retired era back on.
-
-        This test used to assert the opposite: one field
-        (``allow_retired_era_backfill``) re-opened the lane, so the fix was
-        undoable without a deploy. That knob was reachable from Backroom, which
-        made "v6 is closed" a statement about a default rather than about the
-        system. v2-v6 are retired for good, so the widest carryover settings the
-        model can still express must not move this lane at all.
-        """
-        now = datetime.now(UTC)
-        rollout = MagicMock(
-            rollout_id=uuid4(), from_version=6, desired_version=7, cohort_size=10
-        )
-        session = AsyncMock()
-        session.get_bind = MagicMock(
-            return_value=MagicMock(dialect=MagicMock(name="sqlite"))
-        )
-        session.scalar = AsyncMock(return_value=None)
-        session.scalars = AsyncMock(
-            return_value=MagicMock(all=MagicMock(return_value=[]))
-        )
-        issued = MagicMock()
-        issue = AsyncMock(return_value=issued)
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.validator.heartbeat_supports_version",
-            MagicMock(return_value=True),
-        )
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.validator.rollout_cohort_complete",
-            AsyncMock(return_value=True),
-        )
-        monkeypatch.setattr("ditto.api_server.endpoints.validator.issue_ticket", issue)
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.validator.desired_era_work_outstanding",
-            AsyncMock(return_value=False),
-        )
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.validator._desired_era_capable_hotkeys",
-            AsyncMock(return_value={"validator-a"}),
-        )
-
-        ticket = await _issue_source_backfill_ticket(
-            session,
-            rollout=rollout,
-            heartbeat=MagicMock(),
-            validator_hotkey="validator-a",
-            now=now,
-            active_version=7,
-            artifact_mode="screened_only",
-            validator_running_benchmark=False,
-            slot_id="slot-1",
-            carryover_settings=PrevGenCarryoverSettings(
-                enabled=True,
-                include_exhausted=True,
-                dedupe_scope="none",
-                require_cohort_complete=False,
-                require_desired_era_drained=False,
-            ),
-        )
-
-        assert ticket is None
-        issue.assert_not_awaited()
 
     async def test_source_backfill_will_not_resume_a_retired_era_lease(
         self, monkeypatch: pytest.MonkeyPatch
@@ -5105,285 +4570,6 @@ class TestRequestJob:
         issue.assert_not_awaited()
         # Refused on the era, before the resume lookup or the priority question.
         outstanding.assert_not_awaited()
-
-    async def test_source_backfill_waits_for_top_ten_then_reuses_v6_allocator(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        now = datetime.now(UTC)
-        rollout = MagicMock(
-            from_version=_BENCH_VERSION,
-            desired_version=_BENCH_VERSION + 1,
-            cohort_size=10,
-        )
-        heartbeat = MagicMock()
-        session = AsyncMock()
-        session.get_bind = MagicMock(
-            return_value=MagicMock(dialect=MagicMock(name="sqlite"))
-        )
-        complete = AsyncMock(side_effect=(False, True))
-        issued = MagicMock()
-        issue = AsyncMock(return_value=issued)
-        supports_version = MagicMock(return_value=True)
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.validator.heartbeat_supports_version",
-            supports_version,
-        )
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.validator.rollout_cohort_complete", complete
-        )
-        monkeypatch.setattr("ditto.api_server.endpoints.validator.issue_ticket", issue)
-
-        blocked = await _issue_source_backfill_ticket(
-            session,
-            rollout=rollout,
-            heartbeat=heartbeat,
-            validator_hotkey="validator-a",
-            now=now,
-            active_version=_BENCH_VERSION,
-            artifact_mode="screened_only",
-            validator_running_benchmark=False,
-            slot_id="slot-1",
-            carryover_settings=PrevGenCarryoverSettings(enabled=True),
-        )
-        assert blocked is None
-        issue.assert_not_awaited()
-
-        ticket = await _issue_source_backfill_ticket(
-            session,
-            rollout=rollout,
-            heartbeat=heartbeat,
-            validator_hotkey="validator-a",
-            now=now,
-            active_version=_BENCH_VERSION,
-            artifact_mode="screened_only",
-            validator_running_benchmark=False,
-            slot_id="slot-1",
-            carryover_settings=PrevGenCarryoverSettings(enabled=True),
-        )
-        assert ticket is issued
-        supports_version.assert_any_call(heartbeat, now=now, version=_BENCH_VERSION)
-        issue.assert_awaited_once_with(
-            session,
-            validator_hotkey="validator-a",
-            now=now,
-            ttl=timedelta(minutes=180),
-            bench_version=_BENCH_VERSION,
-            artifact_mode="screened_only",
-            validator_running_benchmark=False,
-            slot_id="slot-1",
-            # The retired-era lane answers to the same operator ceiling as the
-            # desired-era one; a backfill slot is still fleet capacity.
-            owner_concurrent_submission_limit=2,
-            # And to the same similarity budget, for the same reason: a family
-            # that can spill onto the retired-era lane has simply moved the
-            # monopoly rather than lost it. This call site names no policy, so
-            # the helper's default (the rail off) is what reaches the allocator.
-            similarity_policy=None,
-            similarity_concurrent_submission_limit=1,
-            efficiency_config=None,
-        )
-
-    async def test_activated_v7_retires_v6_permanently(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """v6 is retired, and there is no longer a knob that un-retires it.
-
-        The rollout below has ACTIVATED, so no v6 score will ever join a quorum
-        again, and every ticket the source-backfill lane could issue here is a
-        validator slot spent on a number nobody will read.
-
-        This test used to continue past the assertions below: it turned on
-        ``allow_retired_era_backfill`` and asserted the whole v6 contract came
-        back -- lease, resume, quorum, a finalized v6 ledger entry. That half is
-        gone with the setting. It was the proof that "v6 is closed" was a
-        statement about a default rather than about the system, which is exactly
-        what the floor replaced. What survives is the half that is still true,
-        and now permanently: the lane issues nothing, and nothing can ask it to.
-        """
-        now = datetime.now(UTC)
-        cohort = (
-            await _seed_top5_emission_set(
-                session_maker,
-                bench_version=7,
-                seed_heartbeats=False,
-            )
-        )[:5]
-        source_agent = await _seed_agent(
-            session_maker,
-            status=AgentStatus.EVALUATING,
-            name="waiting-v6",
-            created_at=now - timedelta(days=1),
-        )
-        capabilities = {
-            **_V7_CAPABILITIES,
-            "require_screened_image": True,
-            "source_build_fallback": False,
-            "ticket_inference": True,
-            "signed_score_quorum": True,
-            "scorer_benchmarks": {
-                "status": "fresh_verified",
-                "supported_bench_versions": [6, 7],
-                "observed_at": int(now.timestamp()),
-                "software_version": "1.2.2",
-                "source_revision": "2" * 40,
-                "v7_calibration": {
-                    "manifest_sha256": "c" * 64,
-                    "supported_routes": [
-                        {
-                            "provider": "openrouter",
-                            "profile_revision": "openrouter-route-test-v1",
-                            "model": "openai/gpt-oss-20b",
-                        }
-                    ],
-                },
-            },
-        }
-        await _seed_validator_heartbeat(
-            session_maker,
-            protocol_version=12,
-            capabilities=capabilities,
-            stack=_V7_STACK,
-        )
-        source_only_capabilities = {
-            **capabilities,
-            "ticket_inference": False,
-            "scorer_benchmarks": {
-                "status": "fresh_verified",
-                "supported_bench_versions": [6],
-                "observed_at": int(now.timestamp()),
-                "software_version": "1.2.2",
-                "source_revision": "2" * 40,
-            },
-        }
-        await _seed_validator_heartbeat(
-            session_maker,
-            keypair=_DAVE,
-            protocol_version=12,
-            capabilities=source_only_capabilities,
-            stack=_V7_STACK,
-        )
-        # The v6 -> v7 activation is already on record -- the autouse
-        # ``_current_era`` fixture seeds it and (from_version, desired_version)
-        # is unique -- so attach the cohort to that row instead of inserting a
-        # duplicate transition.
-        async with session_maker() as probe:
-            rollout_id = await probe.scalar(
-                select(BenchmarkRollout.rollout_id).where(
-                    BenchmarkRollout.desired_version == _BENCH_VERSION
-                )
-            )
-        assert rollout_id is not None
-        # The v6 rows this test needs are HISTORY. In production they are
-        # grandfathered by the NOT VALID floor; a fresh test database has to
-        # write them beneath a lifted floor, which the helper restores before
-        # the assertions run against a live one.
-        async with (
-            session_maker() as session,
-            retired_era_writes_allowed(session),
-            session.begin(),
-        ):
-            for position, agent_id in enumerate(cohort, start=1):
-                session.add(
-                    BenchmarkRolloutMember(
-                        rollout_id=rollout_id,
-                        agent_id=agent_id,
-                        position=position,
-                        frozen_miner_hotkey=f"5TopMiner{position - 1}",
-                        frozen_composite=1 - position / 100,
-                    )
-                )
-            agent = await session.get(Agent, source_agent)
-            assert agent is not None
-            agent.screened_image_sha256 = "12" * 32
-            agent.screened_image_size_bytes = 123
-            agent.screened_image_id = "sha256:" + "34" * 32
-            agent.screened_image_ref = f"ditto-screen/{source_agent}:latest"
-            agent.screened_image_upload_id = uuid4()
-            agent.screened_image_verified_at = now
-            session.add(
-                BenchmarkDataset(
-                    agent_id=source_agent,
-                    bench_version=6,
-                    seed=8675309,
-                    sha256="cd" * 32,
-                    run_size="full",
-                )
-            )
-            session.add(
-                ValidatorTicket(
-                    agent_id=source_agent,
-                    bench_version=6,
-                    validator_hotkey=_DAVE.ss58_address,
-                    status=TicketStatus.SCORED,
-                    issued_at=now - timedelta(minutes=10),
-                    deadline=now - timedelta(minutes=5),
-                    attempt_count=1,
-                )
-            )
-            session.add(
-                Score(
-                    agent_id=source_agent,
-                    bench_version=6,
-                    validator_hotkey=_DAVE.ss58_address,
-                    run_id="historical-v6-1",
-                    signature="aa",
-                    seed=8675309,
-                    composite=0.71,
-                    tool_mean=0.7,
-                    memory_mean=0.7,
-                    median_ms=100,
-                    n=114,
-                    details={"bench_version": 6},
-                    generated_at=now,
-                )
-            )
-            for hotkey in (_VALIDATOR_HOTKEY, _DAVE.ss58_address):
-                heartbeat = await session.get(ValidatorHeartbeat, hotkey)
-                assert heartbeat is not None
-                heartbeat.benchmark_capacity = {
-                    "configured_slots": 1,
-                    "healthy_slots": ["slot-0"],
-                    "admission": "accepting",
-                    "active": [],
-                }
-
-        _install_db(app, session_maker)
-        _install_chain(app, extra_keypairs=(_DAVE,))
-        storage = _install_storage(app)
-        storage.public_bucket = "ditto-public"
-        storage.put_object = AsyncMock()
-
-        ineligible_source_only = await client.post(
-            "/api/v1/validator/job",
-            headers={"X-Validator-Hotkey": _DAVE.ss58_address},
-            json=_job_payload(_DAVE, slot_id="slot-0"),
-        )
-        assert ineligible_source_only.status_code == 204
-
-        # Default policy: the era is retired, so the lane issues nothing --
-        # even though every other gate it has (cohort complete, capable
-        # heartbeat, an empty v7 queue, spare fleet capacity) is wide open.
-        retired = await client.post(
-            "/api/v1/validator/job",
-            headers=_AUTH_HEADER,
-            json=_job_payload(slot_id="slot-0"),
-        )
-        assert retired.status_code == 204
-        async with session_maker() as session:
-            assert (
-                await session.scalar(
-                    select(func.count())
-                    .select_from(ValidatorTicket)
-                    .where(
-                        ValidatorTicket.bench_version == 6,
-                        ValidatorTicket.status == TicketStatus.ISSUED,
-                    )
-                )
-                == 0
-            )
 
     async def test_fresh_submission_lane_uses_three_of_four_completed_jobs(
         self, session_maker: async_sessionmaker[AsyncSession]
@@ -5644,6 +4830,46 @@ class TestRequestJob:
 
         assert response.status_code == 428
         assert "heartbeat required" in response.json()["message"]
+
+    async def test_backroom_reads_the_validators_job_poll_outcomes(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        tally = validator_request_outcomes.RequestOutcomeTally()
+        monkeypatch.setattr(validator_request_outcomes, "REQUEST_OUTCOMES", tally)
+        await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        self._enable_compatibility_gate(app)
+        admin_token = "test-admin-token-at-least-32-characters"
+        app.state.config = replace(app.state.config, admin_api_token=admin_token)
+
+        refused = await client.post(
+            "/api/v1/validator/job", headers=_AUTH_HEADER, json=_job_payload()
+        )
+        forged = await client.post(
+            "/api/v1/validator/job",
+            headers={"X-Validator-Hotkey": "5Forged"},
+            json=_job_payload(),
+        )
+        read = await client.get(
+            "/api/v1/admin/validator-request-outcomes",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert refused.status_code == 428
+        assert forged.status_code == 401
+        body = read.json()
+        assert body["unauthenticated"] == {"job:ValidatorAuthError": 1}
+        [row] = body["validators"]
+        assert (row["validator_hotkey"], row["lane"]) == (_VALIDATOR_HOTKEY, "job")
+        assert row["last_outcome"] == "http_428"
+        [outcome] = row["outcomes"]
+        assert (outcome["total"], outcome["recent_15m"]) == (1, 1)
+        assert "heartbeat required" in outcome["last_detail"]
 
     @pytest.mark.parametrize(
         ("software_version", "protocol_version", "expected_detail"),
@@ -6187,85 +5413,6 @@ class TestRequestJob:
         assert issued.json()["agent_id"] == str(agent_id)
         assert issued.json()["inference"]["grant_id"]
 
-    async def test_retired_era_only_validator_is_permanently_unserviceable(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """A validator that can only serve a retired era never works again.
-
-        This used to be a statement about a moment -- v2 had just been
-        superseded, so a v2-only validator was idle until it upgraded. The floor
-        makes it a statement about the system: v2 through v6 cannot be written
-        at all, so there is no future rollout, setting or backfill lane that
-        gives this validator work. Permanently unserviceable is the intended
-        consequence of the floor, not an accident of the fixture.
-
-        The full arc, and all of it terminal: it is OFFERED nothing (204 with an
-        active-era agent sitting in the queue), it LEASES nothing (204 again,
-        with no new ticket cut in any era), it DRAINS what it already holds (the
-        grandfathered v2 lease it is carrying moves to EXPIRED, which is the one
-        transition the ticket trigger still permits below the floor), and then it
-        STAYS IDLE, with nothing left to drain and nothing it can be given.
-
-        The v2 lease is seeded beneath a lifted floor because that is the only
-        way such a row can exist now -- exactly like the real pre-floor leases
-        production is still draining. The floor is live again by the time the
-        endpoint is called, so the drain asserted below is a real drain.
-        """
-        active_agent = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await self._activate_benchmark(
-            session_maker, active_agent, bench_version=_BENCH_VERSION
-        )
-        await _seed_validator_heartbeat(
-            session_maker,
-            protocol_version=7,
-            capabilities=_V7_CAPABILITIES,
-            stack=_V7_STACK,
-        )
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        no_new_work = await client.post(
-            "/api/v1/validator/job", headers=_AUTH_HEADER, json=_job_payload()
-        )
-        assert no_new_work.status_code == 204
-
-        legacy_agent = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, legacy_agent, bench_version=2)
-        resumed = await client.post(
-            "/api/v1/validator/job", headers=_AUTH_HEADER, json=_job_payload()
-        )
-        assert resumed.status_code == 204, resumed.text
-        async with session_maker() as session:
-            ticket = await session.get(
-                ValidatorTicket, (legacy_agent, 2, _VALIDATOR_HOTKEY)
-            )
-            assert ticket is not None
-            assert ticket.status == TicketStatus.EXPIRED
-            # Nothing was cut to replace it, in any era. The drain is the end of
-            # this validator's work, not a handover to a new lease.
-            live = (
-                (
-                    await session.execute(
-                        select(ValidatorTicket).where(
-                            ValidatorTicket.validator_hotkey == _VALIDATOR_HOTKEY,
-                            ValidatorTicket.status == TicketStatus.ISSUED,
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            assert live == []
-
-        # Asked again with nothing left to drain, it is still offered nothing.
-        still_idle = await client.post(
-            "/api/v1/validator/job", headers=_AUTH_HEADER, json=_job_payload()
-        )
-        assert still_idle.status_code == 204, still_idle.text
-
     # Parametrized over the RETIRED era, not the active one.
     #
     # It used to range over active_version [3, 4] to show the behaviour held
@@ -6275,143 +5422,6 @@ class TestRequestJob:
     # era, not a weakening -- and moving the parameter to the retired side keeps
     # two cases exercising both halves of the boundary, which is what the test
     # was really about.
-    @pytest.mark.parametrize("legacy_version", [5, 6])
-    async def test_after_activation_capable_validator_replaces_retired_ticket(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        legacy_version: int,
-    ) -> None:
-        active_version = _BENCH_VERSION
-        active_agent = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await self._activate_benchmark(
-            session_maker, active_agent, bench_version=active_version
-        )
-        legacy_agent = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, legacy_agent, bench_version=legacy_version)
-        # A protocol-8 heartbeat was enough to be handed work in the v2/v3 era
-        # this test was written for. It is not enough now: a v7 lease requires
-        # the v10 capacity blob and a ticket-scoped inference grant, so the
-        # capable-pool helper is the only shape that still gets a job issued.
-        # The autouse ``_current_era`` fixture already installed the routing
-        # policy; only the capable heartbeat is missing.
-        await _seed_capable_pool(session_maker, keypairs=[_KEYPAIR])
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        response = await client.post(
-            "/api/v1/validator/job",
-            headers=_AUTH_HEADER,
-            json=_job_payload(slot_id="slot-0"),
-        )
-
-        assert response.status_code == 200, response.text
-        assert response.json()["agent_id"] == str(active_agent)
-        assert response.json()["bench_version"] == active_version
-        async with session_maker() as session:
-            legacy_ticket = await session.get(
-                ValidatorTicket, (legacy_agent, legacy_version, _VALIDATOR_HOTKEY)
-            )
-            assert legacy_ticket is not None
-            assert legacy_ticket.status == TicketStatus.EXPIRED
-
-    async def test_after_activation_new_submission_finalizes_on_three_scores(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await self._activate_benchmark(
-            session_maker, agent_id, bench_version=_BENCH_VERSION
-        )
-        # These three used to be protocol-8 heartbeats advertising
-        # ``supported_bench_versions: [2, 3]``. Neither half survives the floor:
-        # a validator that offers only retired eras is offered nothing, and a
-        # protocol-8 validator cannot take a v7 lease at all (inference is not
-        # treated as ready below protocol 11, and protocol >= 10 makes published
-        # capacity and a named slot mandatory). The quorum-of-three behaviour
-        # under test is unchanged -- only the shape of a validator that can
-        # reach it is, so the fixture is the capable pool the rest of the class
-        # leases through.
-        await _seed_capable_pool(session_maker)
-        _install_db(app, session_maker)
-        _install_chain(app, extra_keypairs=tuple(_KEYPAIRS[1:]))
-
-        for index, keypair in enumerate(_KEYPAIRS, start=1):
-            job = await client.post(
-                "/api/v1/validator/job",
-                headers={"X-Validator-Hotkey": keypair.ss58_address},
-                json=_job_payload(keypair, slot_id=_SLOT_ID),
-            )
-            assert job.status_code == 200, job.text
-            assert job.json()["bench_version"] == _BENCH_VERSION
-            assert job.json()["minimum_screening_policy_version"] == 9
-            assert job.json()["requires_screened_image"] is True
-            deadline = datetime.fromisoformat(job.json()["deadline"])
-            score = await client.post(
-                f"/api/v1/validator/agent/{agent_id}/score",
-                json=_score_payload(
-                    agent_id,
-                    run_id=f"v3-{index}",
-                    keypair=keypair,
-                    ticket_deadline=deadline,
-                    bench_version=_BENCH_VERSION,
-                    n=114,
-                    details={"bench_version": 3},
-                ),
-            )
-            assert score.status_code == 200, score.text
-            expected = AgentStatus.SCORED if index == 3 else AgentStatus.EVALUATING
-            assert score.json()["status"] == expected
-
-        async with session_maker() as session:
-            scores = (
-                (
-                    await session.execute(
-                        select(Score).where(
-                            Score.agent_id == agent_id,
-                            Score.bench_version == _BENCH_VERSION,
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            assert len(scores) == 3
-
-    async def test_v7_screened_only_does_not_claim_source_only_work(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        # No verified screened image: that is what makes this work source-only,
-        # and ``_seed_agent`` now supplies one unless asked not to.
-        await _seed_agent(
-            session_maker, status=AgentStatus.EVALUATING, screened_image=False
-        )
-        capabilities = {
-            **_V7_CAPABILITIES,
-            "require_screened_image": True,
-            "source_build_fallback": False,
-        }
-        await _seed_validator_heartbeat(
-            session_maker,
-            protocol_version=7,
-            capabilities=capabilities,
-            stack=_V7_STACK,
-        )
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        response = await client.post(
-            "/api/v1/validator/job", headers=_AUTH_HEADER, json=_job_payload()
-        )
-
-        assert response.status_code == 204
-
     @pytest.mark.parametrize(
         ("slot_reported_active", "expected_status"),
         [
@@ -7113,12 +6123,14 @@ class TestFailJob:
         )
         assert reissued.status_code == 204, reissued.text
 
-    async def test_sandbox_oom_is_recorded_and_defers_same_harness(
+    async def test_unproven_sandbox_oom_is_parked_as_infrastructure(
         self,
         app: FastAPI,
         client: httpx.AsyncClient,
         session_maker: async_sessionmaker[AsyncSession],
     ) -> None:
+        """A validator predating the deterministic OOM rule cannot prove the
+        harness reached its own cap, so its bare ``sandbox_oom`` is no-fault."""
         agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
         await _seed_ticket(session_maker, agent_id)
         _install_db(app, session_maker)
@@ -7127,7 +6139,46 @@ class TestFailJob:
         failed = await client.post(
             "/api/v1/validator/job/fail",
             headers=_AUTH_HEADER,
-            json=_job_fail_payload(agent_id, reason="sandbox_oom"),
+            json=_job_fail_payload(
+                agent_id,
+                reason="sandbox_oom",
+                failure_detail="SandboxOomError: memory allowance",
+            ),
+        )
+        assert failed.status_code == 200, failed.text
+
+        async with session_maker() as s:
+            ticket = await s.get(
+                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+            assert ticket is not None
+            assert ticket.failure_reason == "infrastructure"
+            assert ticket.failure_detail == "SandboxOomError: memory allowance"
+
+    async def test_sandbox_oom_is_recorded_and_defers_same_harness(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # The charge is live for this lease (SN-488 effective time passed).
+        monkeypatch.setattr(
+            harness_oom_policy,
+            "HARNESS_OOM_CHARGE_EFFECTIVE_AT",
+            datetime.now(UTC) - timedelta(days=1),
+        )
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        failed = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(
+                agent_id, reason="sandbox_oom", failure_detail="harness_oom"
+            ),
         )
         assert failed.status_code == 200, failed.text
         assert failed.json()["reopened"] is True
@@ -7153,6 +6204,231 @@ class TestFailJob:
             "/api/v1/validator/job", headers=_AUTH_HEADER, json=_job_payload()
         )
         assert reissued.status_code == 204, reissued.text
+
+    @pytest.mark.parametrize(
+        ("reason", "detail", "agent_fault"),
+        [
+            # SN-488: an OOM at the harness's own cap is a failed agent run.
+            ("sandbox_oom", "harness_oom", True),
+            # A kill the scorer could not pin on the harness stays infra.
+            ("infrastructure", "host_memory_pressure", False),
+        ],
+    )
+    async def test_harness_oom_is_an_agent_failure_and_host_pressure_is_infra(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+        reason: str,
+        detail: str,
+        agent_fault: bool,
+    ) -> None:
+        """The OOM charge is explicit: attempt spent, never an infra retry.
+
+        Both spend this validator's one attempt (no failure auto-retries). What
+        differs is whose it is. ``harness_oom`` is agent-attributable, so the
+        stuck list never recommends an operator retry grant for it and the
+        6 h agent cooldown applies. ``host_memory_pressure`` stays
+        ``infrastructure``: parked, not the agent's, and on the retry-grant
+        path an operator uses for genuine infra.
+        """
+        monkeypatch.setattr(
+            harness_oom_policy,
+            "HARNESS_OOM_CHARGE_EFFECTIVE_AT",
+            datetime.now(UTC) - timedelta(days=1),
+        )
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        failed = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(agent_id, reason=reason, failure_detail=detail),
+        )
+        assert failed.status_code == 200, failed.text
+
+        async with session_maker() as s:
+            ticket = await s.get(
+                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+            assert ticket is not None
+            assert ticket.failure_reason == reason
+            assert ticket.failure_detail == detail
+            assert ticket.infra_retry_grants == 0
+            assert ticket_retry_budget_spent(ticket)
+            assert is_agent_attributable_failure_detail(ticket.failure_detail) is (
+                agent_fault
+            )
+
+    async def test_harness_oom_before_the_effective_time_is_no_fault(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """SN-488 notice period: a proven OOM is parked, never charged, early.
+
+        It is stored as ``infrastructure`` under ``harness_oom_grace``, a
+        detail outside every agent-attributable set, so terminal withdrawal,
+        the stuck list and the public failure code all read it as no-fault.
+        """
+        monkeypatch.setattr(
+            harness_oom_policy,
+            "HARNESS_OOM_CHARGE_EFFECTIVE_AT",
+            datetime.now(UTC) + timedelta(days=1),
+        )
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        failed = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(
+                agent_id, reason="sandbox_oom", failure_detail="harness_oom"
+            ),
+        )
+        assert failed.status_code == 200, failed.text
+
+        async with session_maker() as s:
+            ticket = await s.get(
+                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+            assert ticket is not None
+            assert ticket.failure_reason == "infrastructure"
+            assert ticket.failure_detail == "harness_oom_grace"
+            assert not is_agent_attributable_failure_detail(ticket.failure_detail)
+            assert public_validation_failure_code(ticket.failure_detail) is None
+            agent = await s.get(Agent, agent_id)
+            assert agent is not None
+            # Not withdrawn as the agent's terminal failure.
+            assert agent.status == AgentStatus.EVALUATING
+
+    async def test_harness_oom_charge_starts_with_a_lease_issued_at_the_effective_time(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        issued_at = datetime.now(UTC) - timedelta(minutes=5)
+        monkeypatch.setattr(
+            harness_oom_policy, "HARNESS_OOM_CHARGE_EFFECTIVE_AT", issued_at
+        )
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await _seed_ticket(session_maker, agent_id, issued_at=issued_at)
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        failed = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(
+                agent_id, reason="sandbox_oom", failure_detail="harness_oom"
+            ),
+        )
+        assert failed.status_code == 200, failed.text
+        async with session_maker() as s:
+            ticket = await s.get(
+                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+            assert ticket is not None
+            assert ticket.failure_reason == "sandbox_oom"
+            assert ticket.failure_detail == "harness_oom"
+
+    async def test_failed_run_records_its_harness_memory_with_the_stored_reason(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """SN-500: a failed hand-back's memory is kept with the stored verdict."""
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        payload = _job_fail_payload(
+            agent_id, reason="infrastructure", failure_detail="host_memory_pressure"
+        )
+        payload["harness_memory"] = _HARNESS_MEMORY
+
+        failed = await client.post(
+            "/api/v1/validator/job/fail", headers=_AUTH_HEADER, json=payload
+        )
+        assert failed.status_code == 200, failed.text
+
+        async with session_maker() as s:
+            rows = (await s.scalars(select(HarnessMemoryObservation))).all()
+            assert len(rows) == 1
+            row = rows[0]
+            assert row.agent_id == agent_id
+            assert row.outcome == "failed"
+            assert row.failure_reason == "infrastructure"
+            assert row.failure_detail == "host_memory_pressure"
+            assert (row.peak_bytes, row.p50_bytes, row.p95_bytes) == (
+                1900 << 20,
+                600 << 20,
+                1700 << 20,
+            )
+            assert row.limit_bytes == 2048 << 20
+
+    async def test_scored_run_records_its_harness_memory_for_the_pipeline_only(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        body = _score_payload(agent_id)
+        # Unsigned telemetry beside the signed report.
+        body["harness_memory"] = _HARNESS_MEMORY
+
+        scored = await client.post(
+            f"/api/v1/validator/agent/{agent_id}/score", json=body
+        )
+        assert scored.status_code == 200, scored.text
+
+        async with session_maker() as s:
+            row = (await s.scalars(select(HarnessMemoryObservation))).one()
+            assert row.outcome == "scored"
+            assert row.failure_reason is None
+            assert row.p95_bytes == 1700 << 20
+        # SN-500: the agent's own pipeline publishes it (decision 1); the
+        # scores read, which carries only the signed score, does not.
+        pipeline = await client.get(f"/api/v1/public/agent/{agent_id}/pipeline")
+        memory = pipeline.json()["harness_memory"]
+        assert memory["p95_bytes_max"] == 1700 << 20
+        assert memory["recent_runs"][0]["outcome"] == "scored"
+        scores = await client.get(f"/api/v1/public/agent/{agent_id}/scores")
+        assert "harness_memory" not in scores.text
+        assert "p95_bytes" not in scores.text
+
+    async def test_a_report_without_harness_memory_records_nothing(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        failed = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(agent_id, reason="scoring_error"),
+        )
+        assert failed.status_code == 200, failed.text
+        async with session_maker() as s:
+            assert (await s.scalars(select(HarnessMemoryObservation))).all() == []
 
     async def test_infrastructure_failure_does_not_earn_an_automatic_grant(
         self,
@@ -7259,39 +6535,6 @@ class TestFailJob:
             # stays the one thing an operator can GROUP BY.
             assert ticket.failure_detail is None
 
-    async def test_fail_job_without_a_tail_stores_null(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """A validator predating the field omits the key and stays valid.
-
-        `FailJobRequest` does not forbid extras and the field defaults to None,
-        so an un-upgraded validator's byte-identical payload must still be
-        accepted and simply leave the column NULL -- never a 422, which would
-        lose the whole hand-back and strand the lease until its deadline.
-        """
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, agent_id)
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        payload = _job_fail_payload(agent_id, reason="scoring_error")
-        assert "container_log_tail" not in payload
-
-        failed = await client.post(
-            "/api/v1/validator/job/fail", headers=_AUTH_HEADER, json=payload
-        )
-
-        assert failed.status_code == 200, failed.text
-        async with session_maker() as session:
-            ticket = await session.get(
-                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
-            )
-            assert ticket is not None
-            assert ticket.container_log_tail is None
-
     async def test_overlong_container_log_tail_is_rejected(
         self,
         app: FastAPI,
@@ -7382,36 +6625,6 @@ class TestFailJob:
             assert ticket.infra_retry_grants == 0
             assert ticket.failure_reason == "scoring_error"
 
-    async def test_scoring_error_without_a_revoked_lease_still_bills_the_agent(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        # The other half of the guarantee. A genuinely broken harness -- one
-        # that crashed the scorer with its lease perfectly healthy -- must keep
-        # consuming its own attempts, or one bad agent burns fleet capacity
-        # forever. An `exhausted` grant is the agent spending the budget it was
-        # given, so it is deliberately not treated as a platform fault.
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, agent_id)
-        await _seed_revoked_grant(session_maker, agent_id, status="exhausted")
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        failed = await client.post(
-            "/api/v1/validator/job/fail",
-            headers=_AUTH_HEADER,
-            json=_job_fail_payload(agent_id, reason="scoring_error"),
-        )
-        assert failed.status_code == 200, failed.text
-        async with session_maker() as s:
-            ticket = await s.get(
-                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
-            )
-            assert ticket is not None
-            assert ticket.infra_retry_grants == 0
-
     async def test_spent_grant_reported_as_infra_is_billed_to_the_agent(
         self,
         app: FastAPI,
@@ -7498,38 +6711,6 @@ class TestFailJob:
                 == "model_relay_unavailable:budget_evidence_absent"
             )
 
-    async def test_infra_retry_grants_are_bounded(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        # A persistent validator-side outage cannot re-lease one agent forever:
-        # infra grants stop climbing at the cap.
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, agent_id)
-        async with session_maker() as s, s.begin():
-            ticket = await s.get(
-                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
-            )
-            assert ticket is not None
-            ticket.infra_retry_grants = MAX_INFRA_RETRY_GRANTS
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        failed = await client.post(
-            "/api/v1/validator/job/fail",
-            headers=_AUTH_HEADER,
-            json=_job_fail_payload(agent_id, reason="infrastructure"),
-        )
-        assert failed.status_code == 200, failed.text
-        async with session_maker() as s:
-            ticket = await s.get(
-                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
-            )
-            assert ticket is not None
-            assert ticket.infra_retry_grants == MAX_INFRA_RETRY_GRANTS
-
     async def test_failure_detail_is_recorded_on_the_ticket(
         self,
         app: FastAPI,
@@ -7564,38 +6745,59 @@ class TestFailJob:
             assert ticket.failure_reason == "infrastructure"
             assert ticket.failure_detail == "sandbox_network_unavailable"
 
-    async def test_validator_omitting_failure_detail_still_succeeds(
+    @pytest.mark.parametrize("stale_first", [True, False])
+    async def test_fail_job_resolves_its_own_lease_beside_an_unswept_one(
         self,
         app: FastAPI,
         client: httpx.AsyncClient,
         session_maker: async_sessionmaker[AsyncSession],
+        stale_first: bool,
     ) -> None:
-        # Backward compatibility, pinned. A validator built before the field
-        # exists sends a body with no `failure_detail` key at all. That must
-        # still resolve the lease: a hand-back rejected as 422 would leave the
-        # ticket to expire silently, which is precisely the ambiguity the field
-        # was added to remove. No heartbeat protocol bump gates this -- the fail
-        # route has its own signature and does not read protocol_version.
+        # #2962: fail_job names its lease only by (agent, deadline). An overdue
+        # lease at another version that the sweep has not flipped yet is still
+        # `issued` on another slot, and must not shadow the caller's live one:
+        # that left the failed lease ISSUED until its own deadline spent an
+        # attempt in the overdue sweep.
         agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, agent_id)
+        now = datetime.now(UTC)
+        rows = [
+            (_BENCH_VERSION, "slot-0", now - timedelta(minutes=5)),
+            (_BENCH_VERSION + 1, "slot-1", _TICKET_DEADLINE),
+        ]
+        for version, slot, deadline in rows if stale_first else rows[::-1]:
+            await _seed_ticket(
+                session_maker,
+                agent_id,
+                bench_version=version,
+                slot_id=slot,
+                deadline=deadline,
+                issued_at=now - timedelta(hours=2),
+            )
         _install_db(app, session_maker)
         _install_chain(app)
 
-        body = _job_fail_payload(agent_id, reason="scoring_error")
-        assert "failure_detail" not in body
         failed = await client.post(
-            "/api/v1/validator/job/fail", headers=_AUTH_HEADER, json=body
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(
+                agent_id,
+                reason="infrastructure",
+                failure_detail="sandbox_network_unavailable",
+            ),
         )
         assert failed.status_code == 200, failed.text
-        assert failed.json()["reopened"] is True
         async with session_maker() as s:
-            ticket = await s.get(
+            resolved = await s.get(
+                ValidatorTicket, (agent_id, _BENCH_VERSION + 1, _VALIDATOR_HOTKEY)
+            )
+            untouched = await s.get(
                 ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
             )
-            assert ticket is not None
-            assert ticket.status == TicketStatus.EXPIRED
-            assert ticket.failure_reason == "scoring_error"
-            assert ticket.failure_detail is None
+            assert resolved is not None and untouched is not None
+            assert resolved.status != TicketStatus.ISSUED
+            assert resolved.failure_detail == "sandbox_network_unavailable"
+            assert untouched.status == TicketStatus.ISSUED
+            assert untouched.failure_detail is None
 
     async def test_overlong_failure_detail_is_rejected(
         self,
@@ -7620,53 +6822,6 @@ class TestFailJob:
             ),
         )
         assert failed.status_code == 422, failed.text
-
-    async def test_diagnostic_message_past_the_old_bound_survives_intact(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        # The regression this widening exists for. This is the real 2026-07-27
-        # value, the one that finally named a root cause three investigations had
-        # missed. At the old 200-char bound it arrived cut at "inference r",
-        # losing the clause that said what the platform actually did -- and the
-        # surviving half read as a finished sentence, so nothing signalled that
-        # anything was missing. Asserted end to end (HTTP body -> ticket row),
-        # character for character, because a cap that truncates *quietly* is the
-        # failure mode, not a cap as such.
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, agent_id)
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        detail = (
-            "DittobenchError: run 2b7c6b6c-ae45-493d-b8f5-b1a4a6ff8b3a failed: "
-            "harness exhausted its inference allowance: agent-attributable "
-            "inference decline: the platform rejected 81 of the harness's "
-            "inference request(s) outright, before reserving any capacity"
-        )
-        assert len(detail) > LEGACY_FAILURE_DETAIL_MAX_LENGTH
-        assert len(detail) <= FAILURE_DETAIL_MAX_LENGTH
-
-        failed = await client.post(
-            "/api/v1/validator/job/fail",
-            headers=_AUTH_HEADER,
-            json=_job_fail_payload(
-                agent_id, reason="infrastructure", failure_detail=detail
-            ),
-        )
-        assert failed.status_code == 200, failed.text
-        async with session_maker() as s:
-            ticket = await s.get(
-                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
-            )
-            assert ticket is not None
-            # The whole message, not a prefix of it. `endswith` is asserted
-            # separately so a future silent re-truncation fails loudly on the
-            # clause that was lost, rather than on an opaque length mismatch.
-            assert ticket.failure_detail == detail
-            assert ticket.failure_detail.endswith("before reserving any capacity")
 
     async def test_a_detail_at_the_widened_cap_round_trips(
         self,
@@ -7699,39 +6854,6 @@ class TestFailJob:
             assert ticket is not None
             assert ticket.failure_detail is not None
             assert len(ticket.failure_detail) == FAILURE_DETAIL_MAX_LENGTH
-            assert ticket.failure_detail == detail
-
-    async def test_legacy_validator_detail_at_the_old_bound_still_validates(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        # Fleet version skew, pinned in the direction that actually ships first.
-        # Validators run mixed versions (0.34.1 through 0.37.3 concurrently at
-        # time of writing) and every one of them truncates to 200 before sending.
-        # Widening a max_length only ever admits more, so those reports must keep
-        # validating byte-identically -- this is the test that says the widening
-        # is additive rather than a re-specification of the field.
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, agent_id)
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        detail = "z" * LEGACY_FAILURE_DETAIL_MAX_LENGTH
-        failed = await client.post(
-            "/api/v1/validator/job/fail",
-            headers=_AUTH_HEADER,
-            json=_job_fail_payload(
-                agent_id, reason="infrastructure", failure_detail=detail
-            ),
-        )
-        assert failed.status_code == 200, failed.text
-        async with session_maker() as s:
-            ticket = await s.get(
-                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
-            )
-            assert ticket is not None
             assert ticket.failure_detail == detail
 
     async def test_repeated_infrastructure_stops_minting_grants_per_agent(
@@ -7789,69 +6911,6 @@ class TestFailJob:
             assert retry_after - datetime.now(UTC) > INFRA_RETRY_BACKOFF_CAP / 2
             # The diagnosis is still recorded; only the billing changed.
             assert ticket.failure_detail == "model_relay_unavailable"
-
-    async def test_infrastructure_failure_never_mints_a_grant(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, agent_id)
-        await _seed_ticket(session_maker, agent_id, keypair=_KEYPAIRS[1])
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        second_hotkey = _KEYPAIRS[1].ss58_address
-        failed = await client.post(
-            "/api/v1/validator/job/fail",
-            headers={"X-Validator-Hotkey": second_hotkey},
-            json=_job_fail_payload(
-                agent_id, keypair=_KEYPAIRS[1], reason="infrastructure"
-            ),
-        )
-        assert failed.status_code == 200, failed.text
-        async with session_maker() as s:
-            ticket = await s.get(
-                ValidatorTicket, (agent_id, _BENCH_VERSION, second_hotkey)
-            )
-            assert ticket is not None
-            assert ticket.infra_retry_grants == 0
-
-    async def test_platform_revocation_never_mints_a_grant(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _seed_ticket(session_maker, agent_id)
-        await _seed_ticket(session_maker, agent_id, keypair=_KEYPAIRS[1])
-        await _seed_revoked_grant(session_maker, agent_id, keypair=_KEYPAIRS[1])
-        async with session_maker() as s, s.begin():
-            first = await s.get(
-                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
-            )
-            assert first is not None
-            first.infra_retry_grants = MAX_AGENT_INFRA_RETRY_GRANTS
-        _install_db(app, session_maker)
-        _install_chain(app)
-
-        second_hotkey = _KEYPAIRS[1].ss58_address
-        failed = await client.post(
-            "/api/v1/validator/job/fail",
-            headers={"X-Validator-Hotkey": second_hotkey},
-            json=_job_fail_payload(
-                agent_id, keypair=_KEYPAIRS[1], reason="scoring_error"
-            ),
-        )
-        assert failed.status_code == 200, failed.text
-        async with session_maker() as s:
-            ticket = await s.get(
-                ValidatorTicket, (agent_id, _BENCH_VERSION, second_hotkey)
-            )
-            assert ticket is not None
-            assert ticket.infra_retry_grants == 0
 
     async def test_no_live_ticket_is_a_noop(
         self,
@@ -7976,6 +7035,204 @@ class TestFailJob:
             "/api/v1/validator/job/fail", headers=_AUTH_HEADER, json=stale
         )
         assert resp.status_code == 409
+
+    async def _seed_failed_sibling_tickets(
+        self,
+        maker: async_sessionmaker[AsyncSession],
+        agent_id: UUID,
+        details: list[str],
+    ) -> None:
+        """Expired, budget-spent canonical tickets on other validators."""
+        now = datetime.now(UTC)
+        async with maker() as s, s.begin():
+            for index, detail in enumerate(details):
+                s.add(
+                    ValidatorTicket(
+                        agent_id=agent_id,
+                        validator_hotkey=f"5Sibling{index:040d}",
+                        status=TicketStatus.EXPIRED,
+                        issued_at=now - timedelta(hours=2, minutes=index),
+                        deadline=now - timedelta(hours=1, minutes=index),
+                        bench_version=_BENCH_VERSION,
+                        attempt_count=1,
+                        manual_retry_grants=0,
+                        infra_retry_grants=0,
+                        failure_reason="scoring_error",
+                        failure_detail=detail,
+                        failed_at=now - timedelta(hours=1, minutes=index),
+                        retry_after=now - timedelta(hours=1, minutes=index),
+                    )
+                )
+
+    async def _withdrawals(
+        self, maker: async_sessionmaker[AsyncSession], agent_id: UUID
+    ) -> list[ValidatorQueueWithdrawal]:
+        async with maker() as s:
+            return list(
+                (
+                    await s.scalars(
+                        select(ValidatorQueueWithdrawal).where(
+                            ValidatorQueueWithdrawal.agent_id == agent_id
+                        )
+                    )
+                ).all()
+            )
+
+    async def test_quorum_lost_to_the_agents_own_allowance_closes_it_out(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        # kgmin1105 (2026-11-08): four validators each ran the artifact and
+        # each run spent its whole inference allowance. The row stayed
+        # "waiting for validators" and every fresh validator could still burn a
+        # first-assignment run on it. The third agent-attributable failure now
+        # writes the terminal withdrawal that stops that.
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await self._seed_failed_sibling_tickets(
+            session_maker, agent_id, ["inference_allowance_exhausted"] * 2
+        )
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        failed = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(
+                agent_id,
+                reason="scoring_error",
+                failure_detail="inference_allowance_exhausted",
+            ),
+        )
+        assert failed.status_code == 200, failed.text
+        [withdrawal] = await self._withdrawals(session_maker, agent_id)
+        assert withdrawal.actor == "platform:terminal-artifact-failure"
+        assert withdrawal.terminal_failure_code == "inference_allowance_exhausted"
+        assert withdrawal.bench_version == _BENCH_VERSION
+        assert withdrawal.reinstated_at is None
+        assert withdrawal.evicted_validator_hotkeys is None
+        assert len(withdrawal.ticket_snapshot) == 3
+        # Backroom parses expected_snapshot as a 64-hex digest on every row.
+        assert re.fullmatch(r"[0-9a-f]{64}", withdrawal.expected_snapshot)
+        async with session_maker() as s:
+            agent = await s.get(Agent, agent_id)
+            assert agent is not None
+            # Not a verdict on the miner: the lifecycle row is untouched and an
+            # operator can reinstate the withdrawal like any other.
+            assert agent.status == AgentStatus.EVALUATING
+
+    async def test_sweep_recovers_after_close_out_hook_fails(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ditto.api_server.terminal_failure_sweep import TerminalFailureSweeper
+
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await self._seed_failed_sibling_tickets(
+            session_maker, agent_id, ["inference_allowance_exhausted"] * 2
+        )
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        broken_hook = AsyncMock(side_effect=RuntimeError("transient close-out failure"))
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.validator.withdraw_terminal_artifact_failure",
+            broken_hook,
+        )
+        response = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(
+                agent_id,
+                reason="scoring_error",
+                failure_detail="inference_allowance_exhausted",
+            ),
+        )
+        assert response.status_code == 200, response.text
+        broken_hook.assert_awaited_once()
+        assert await self._withdrawals(session_maker, agent_id) == []
+        async with session_maker() as session:
+            tickets = list(
+                (
+                    await session.scalars(
+                        select(ValidatorTicket).where(
+                            ValidatorTicket.agent_id == agent_id
+                        )
+                    )
+                ).all()
+            )
+            assert len(tickets) == 3
+            assert all(ticket.status == TicketStatus.EXPIRED for ticket in tickets)
+            assert all(
+                ticket.failure_detail == "inference_allowance_exhausted"
+                for ticket in tickets
+            )
+        sweeper = TerminalFailureSweeper(session_maker=session_maker)
+        assert await sweeper.sweep() == 1
+        [withdrawal] = await self._withdrawals(session_maker, agent_id)
+        assert withdrawal.terminal_failure_code == "inference_allowance_exhausted"
+        assert await sweeper.sweep() == 0
+
+    async def test_quorum_still_reachable_is_not_closed_out(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await self._seed_failed_sibling_tickets(
+            session_maker, agent_id, ["inference_allowance_exhausted"]
+        )
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        failed = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(
+                agent_id,
+                reason="scoring_error",
+                failure_detail="inference_allowance_exhausted",
+            ),
+        )
+        assert failed.status_code == 200, failed.text
+        assert await self._withdrawals(session_maker, agent_id) == []
+
+    async def test_a_mixed_or_infrastructure_cause_is_never_closed_out(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        # Fail-closed: one slot that died on infrastructure keeps the row on
+        # the operator retry path instead of blaming the artifact.
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        await self._seed_failed_sibling_tickets(
+            session_maker,
+            agent_id,
+            ["inference_allowance_exhausted", "inference_allowance_exhausted"],
+        )
+        await _seed_ticket(session_maker, agent_id)
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        failed = await client.post(
+            "/api/v1/validator/job/fail",
+            headers=_AUTH_HEADER,
+            json=_job_fail_payload(
+                agent_id,
+                reason="infrastructure",
+                failure_detail="model_relay_unavailable",
+            ),
+        )
+        assert failed.status_code == 200, failed.text
+        assert await self._withdrawals(session_maker, agent_id) == []
 
 
 class TestSubmitScore:
@@ -8334,7 +7591,9 @@ class TestSubmitScore:
 
     @pytest.mark.parametrize(
         "purpose",
-        [TicketPurpose.CONTINUAL_RETEST, TicketPurpose.LEGACY_UNCLASSIFIED],
+        [
+            TicketPurpose.CONTINUAL_RETEST,
+        ],
     )
     async def test_rejects_noncanonical_ticket_purpose(
         self,
@@ -8596,39 +7855,6 @@ class TestSubmitScore:
 
         assert response.status_code == 200, response.text
         activate.assert_not_awaited()
-
-    async def test_shadow_core_qualification_failure_never_rejects_score(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        observe = AsyncMock(side_effect=RuntimeError("shadow observer unavailable"))
-        monkeypatch.setattr(
-            "ditto.api_server.endpoints.validator.observe_core_qualification",
-            observe,
-        )
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        _install_db(app, session_maker)
-        _install_chain(app)
-        await _seed_ticket(session_maker, agent_id)
-
-        response = await client.post(
-            f"/api/v1/validator/agent/{agent_id}/score",
-            json=_score_payload(agent_id),
-        )
-
-        assert response.status_code == 200, response.text
-        observe.assert_awaited_once()
-        async with session_maker() as session:
-            assert (
-                await session.get(
-                    Score,
-                    (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY),
-                )
-                is not None
-            )
 
     async def test_finalized_score_retest_hot_swaps_without_leaving_finalized_state(
         self,
@@ -9211,6 +8437,11 @@ class TestAntiCopyGate:
                 ),
                 "backfilled": False,
                 "opened_at_source": "agent_finalized_audit",
+                "reference_public_release": {
+                    "reference_agent_id": str(incumbent),
+                    "published_at": None,
+                    "public_before_upload": False,
+                },
             }
 
     async def test_resubmission_of_a_rejected_artifact_is_held(
@@ -9366,16 +8597,17 @@ class TestAntiCopyGate:
         client: httpx.AsyncClient,
         session_maker: async_sessionmaker[AsyncSession],
     ) -> None:
-        """``deferred_source_review.mode="bypass"`` is not "no plagiarism check".
+        """A stored ``deferred_source_review.mode="bypass"`` keeps copy holds armed.
 
-        The mode names the SOURCE-INTEGRITY branch and nothing else. Copy holds
-        come from the duplicate-signal decision at score finalization, which
-        never reads that policy, so the whole anti-copy gate must survive the
-        one setting an operator is most likely to read as "screening off".
+        The retired block named the SOURCE-INTEGRITY branch and nothing else.
+        Copy holds come from the duplicate-signal decision at score
+        finalization, which never read that policy, so a revision that still
+        carries the setting an operator was most likely to read as "screening
+        off" must leave the anti-copy gate armed.
         """
         _install_db(app, session_maker)
         _install_chain(app)
-        await _install_deferred_review_mode(app, session_maker, "bypass")
+        await _install_retired_bypass_revision(app, session_maker)
         incumbent = await _seed_agent(
             session_maker, status=AgentStatus.EVALUATING, sha256="cd" * 32
         )
@@ -9407,6 +8639,14 @@ class TestAntiCopyGate:
                 review.algorithm_provenance["opened_at_source"]
                 == "agent_finalized_audit"
             )
+            # SN-499: the hold records whether its reference was public at
+            # upload, so the operator queue can rank forks of a release first.
+            release = review.algorithm_provenance["reference_public_release"]
+            assert release == {
+                "reference_agent_id": str(incumbent),
+                "published_at": None,
+                "public_before_upload": False,
+            }
 
     async def test_near_dup_dethroner_is_held(
         self,
@@ -9608,6 +8848,153 @@ class TestAntiCopyGate:
             assert entry.payload["source_agent_id"] == str(incumbent)
             assert entry.payload["disclosure"] == "public"
 
+    async def test_same_lineage_exempted_across_eras_while_cross_owner_copy_is_held(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Continuous same-hotkey lineage withdraws while cross-owner true copies hold.
+
+        End-to-end score finalization:
+        - Owner A has an earlier-era ``SCORED`` generation carrying the shared surface
+          (invisible to the single-era ``list_anti_copy_history`` read).
+        - Owner B uploads a near-duplicate on the current era earlier the same day.
+        - Owner A uploads a new version of their continuous lineage later the same day
+          on the same hotkey -> scored cleanly with ``self_lineage`` audit withdrawal.
+        - Owner C (different owner, no predating lineage) uploads the same evolved
+          code -> held in ``ath_pending_review`` naming Owner B's submission.
+        """
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        shared = [f"core{i:012x}" for i in range(80)]
+        own_prior_fp = {
+            "v": 2,
+            "k": 256,
+            "card": 90,
+            "m": sorted(shared + [f"old{i:013x}" for i in range(10)]),
+        }
+        other_fp = {
+            "v": 2,
+            "k": 256,
+            "card": 85,
+            "m": sorted(shared + [f"oth{i:013x}" for i in range(5)]),
+        }
+        evolved_fp = {
+            "v": 2,
+            "k": 256,
+            "card": 86,
+            "m": sorted(shared + [f"new{i:013x}" for i in range(6)]),
+        }
+
+        base_time = datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC)
+        # Owner A's prior generation scored on an earlier benchmark era (not in
+        # the current era's eligible_history).
+        prior_lineage = await _seed_agent(
+            session_maker,
+            status=AgentStatus.SCORED,
+            name="lineage-alpha",
+            miner_hotkey=_MINER_HOTKEY,
+            sha256="11" * 32,
+            content_fingerprint=own_prior_fp,
+            created_at=base_time - timedelta(days=5),
+            dataset_version=None,
+        )
+        # Owner B uploads a near-duplicate earlier the same day and scores on
+        # the active era.
+        other_same_day = await _seed_agent(
+            session_maker,
+            status=AgentStatus.EVALUATING,
+            name="other-same-day",
+            miner_hotkey=_MINER_B,
+            sha256="22" * 32,
+            content_fingerprint=other_fp,
+            created_at=base_time,
+        )
+        resp_other = await self._score(
+            client,
+            other_same_day,
+            maker=session_maker,
+            run_id="run_other_same_day",
+            composite=0.80,
+        )
+        assert resp_other.json()["status"] == AgentStatus.SCORED
+
+        # Owner A uploads a new version of their own continuous lineage later
+        # the same day on the same hotkey: must NOT be put under copy review.
+        same_lineage_next = await _seed_agent(
+            session_maker,
+            status=AgentStatus.EVALUATING,
+            name="lineage-alpha-next",
+            miner_hotkey=_MINER_HOTKEY,
+            sha256="33" * 32,
+            content_fingerprint=evolved_fp,
+            created_at=base_time + timedelta(hours=4),
+        )
+        resp_lineage = await self._score(
+            client,
+            same_lineage_next,
+            maker=session_maker,
+            run_id="run_same_lineage_next",
+            composite=0.82,
+        )
+        assert resp_lineage.status_code == 200
+        assert resp_lineage.json()["status"] == AgentStatus.SCORED
+
+        # Owner C (different hotkey, no predating lineage) uploads the same
+        # evolved code: MUST be held as a near-duplicate.
+        cross_owner_copy = await _seed_agent(
+            session_maker,
+            status=AgentStatus.EVALUATING,
+            name="cross-owner-copy",
+            miner_hotkey="5CrossOwnerTestHotkeyC",
+            sha256="44" * 32,
+            content_fingerprint=evolved_fp,
+            created_at=base_time + timedelta(hours=5),
+        )
+        resp_copy = await self._score(
+            client,
+            cross_owner_copy,
+            maker=session_maker,
+            run_id="run_cross_owner_copy",
+            composite=0.83,
+        )
+        assert resp_copy.status_code == 200
+        assert resp_copy.json()["status"] == AgentStatus.ATH_PENDING_REVIEW
+
+        async with session_maker() as s:
+            cleared = await s.get(Agent, same_lineage_next)
+            cleared_review = await s.scalar(
+                select(AthReview).where(AthReview.agent_id == same_lineage_next)
+            )
+            assert cleared is not None
+            assert cleared.status == AgentStatus.SCORED
+            assert cleared.duplicate_of is None
+            assert cleared.review_reason is None
+            assert cleared_review is None
+
+            entry = await s.scalar(
+                select(ScoreAuditEntry).where(
+                    ScoreAuditEntry.agent_id == same_lineage_next,
+                    ScoreAuditEntry.event == EVENT_COPY_NO_OPPORTUNITY,
+                )
+            )
+            assert entry is not None
+            assert entry.payload["kind"] == "self_lineage"
+            assert entry.payload["signal"] == "lexical"
+            assert entry.payload["matched_agent_id"] == str(other_same_day)
+            assert entry.payload["source_agent_id"] == str(prior_lineage)
+
+            held = await s.get(Agent, cross_owner_copy)
+            held_review = await s.scalar(
+                select(AthReview).where(AthReview.agent_id == cross_owner_copy)
+            )
+            assert held is not None
+            assert held.status == AgentStatus.ATH_PENDING_REVIEW
+            assert held.duplicate_of == other_same_day
+            assert held_review is not None
+
 
 class TestPublicMirror:
     """The finalize hook mirrors the run record to the public bucket."""
@@ -9660,23 +9047,6 @@ class TestPublicMirror:
         assert len(record["scores"]) == 3
         assert all(sc["signature"] for sc in record["scores"])
         assert record["status"] == AgentStatus.SCORED.value
-
-    async def test_finalize_skips_publish_when_unconfigured(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install_db(app, session_maker)
-        _install_chain(app)
-        storage = _install_storage(app)
-        storage.public_bucket = None
-        storage.put_object = AsyncMock()
-        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-        await _score_to_quorum(
-            client, agent_id, maker=session_maker, run_id="run_nopub", composite=0.5
-        )
-        storage.put_object.assert_not_awaited()
 
     async def test_migrated_scored_agent_publishes_new_version_at_quorum(
         self,
@@ -10051,37 +9421,6 @@ class TestTranscriptPublication:
             for call in storage.put_object.await_args_list
         )
 
-    async def test_quorum_mirror_copies_eligible_public_transcript(self) -> None:
-        storage = MagicMock()
-        storage.public_bucket = "ditto-public"
-        storage.object_exists = AsyncMock(side_effect=[False, True])
-        storage.get_object = AsyncMock(return_value=self._TRANSCRIPT)
-        storage.put_object = AsyncMock()
-        session = AsyncMock(spec=AsyncSession)
-        session.scalar.return_value = None
-
-        await validator_endpoint._mirror_quorum_transcripts(
-            storage,
-            session,
-            [
-                Score(
-                    bench_version=7,
-                    details={
-                        "dataset_sha256": "cd" * 32,
-                        "transcript_sha256": self._digest,
-                    },
-                )
-            ],
-        )
-
-        key = f"transcripts/{self._digest}.json"
-        storage.put_object.assert_awaited_once_with(
-            key=key,
-            body=self._TRANSCRIPT,
-            content_type="application/json",
-            bucket="ditto-public",
-        )
-
     async def test_score_signature_binds_transcript_digest(
         self,
         app: FastAPI,
@@ -10183,7 +9522,12 @@ class TestTranscriptPublication:
         assert response.status_code == 200
         assert storage.put_object.await_count == 1
 
-    @pytest.mark.parametrize("bench_version", [13, 14])
+    @pytest.mark.parametrize(
+        "bench_version",
+        [
+            13,
+        ],
+    )
     async def test_v13_transcript_is_private_even_without_dataset_metadata(
         self,
         bench_version: int,
@@ -10964,7 +10308,7 @@ class TestTop5ConfirmationLane:
         )
         async with session_maker() as session:
             anchor = await session.get(
-                ConfirmationSeedAnchor, (champion, _BENCH_VERSION)
+                ConfirmationSeedAnchor, (champion, _BENCH_VERSION, UUID(int=0))
             )
             assert anchor is not None
             # The anchor did not move with the newer head observed at claim time.
@@ -10983,54 +10327,6 @@ class TestTop5ConfirmationLane:
         assert ticket.seed == bound_family[0]
         assert ticket.seed_block == 100 + CRN_ANCHOR_BLOCK_DELTA
         assert ticket.seed_block_hash == block_hash
-
-    async def test_legacy_version_issues_unbound_seeds_and_pins_no_anchor(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """Below the floor the lane is byte-identical to before: the unbound
-        champion-anchored seed, no binding fields, no anchor row."""
-        from ditto.api_server.crn import champion_anchored_seeds
-        from ditto.db.models import ConfirmationSeedAnchor
-
-        champion, *_ = await _seed_top5_emission_set(session_maker)
-        _install_db(app, session_maker)
-        chain = _install_chain_with_finalized_hash(
-            app, block_number=1, finalized_hash="0x" + "ab" * 32
-        )
-
-        response = await client.post(
-            "/api/v1/validator/top5-confirmation-job",
-            headers=_AUTH_HEADER,
-            json=_auto_top5_job_payload("slot-0"),
-        )
-
-        assert response.status_code == 200, response.text
-        (pin,) = response.json()["confirmation_datasets"]
-        assert (
-            pin["seed"]
-            == champion_anchored_seeds(champion, version=_BENCH_VERSION, max_seeds=1)[0]
-        )
-        assert {
-            key: pin[key]
-            for key in (
-                "anchor_agent_id",
-                "seed_index",
-                "seed_block",
-                "seed_block_hash",
-            )
-        } == dict.fromkeys(
-            ("anchor_agent_id", "seed_index", "seed_block", "seed_block_hash")
-        )
-        chain.get_finalized_block_hash.assert_not_awaited()
-        async with session_maker() as session:
-            assert (await session.scalars(select(ConfirmationSeedAnchor))).all() == []
-            ticket = await session.scalar(
-                select(ValidatorTicket).where(ValidatorTicket.agent_id == champion)
-            )
-        assert ticket is not None and ticket.seed_block is None
 
     async def test_paused_validator_gets_no_new_continual_retest(
         self,
@@ -11977,7 +11273,9 @@ class TestTop5ConfirmationLane:
 
     @pytest.mark.parametrize(
         "purpose",
-        [TicketPurpose.CANONICAL_QUORUM, TicketPurpose.LEGACY_UNCLASSIFIED],
+        [
+            TicketPurpose.CANONICAL_QUORUM,
+        ],
     )
     async def test_rejects_nonconfirmation_ticket_purpose(
         self,
@@ -12297,34 +11595,6 @@ class TestTop5ConfirmationLane:
         assert ticket is not None
         assert ticket.purpose == TicketPurpose.CONTINUAL_RETEST
 
-    async def test_a_tie_at_the_cutoff_is_refused_under_a_fixed_rank(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """The defect, stated as a test: identical scores, opposite outcomes.
-
-        Rank five and rank six hold the same composite. The fixed rank keeps one
-        and refuses the other purely on the ``first_seen`` tiebreak.
-        """
-        agent_ids = await _seed_top5_emission_set(
-            session_maker,
-            composites=[0.90, 0.89, 0.88, 0.87, 0.86, 0.86, 0.80],
-        )
-        champion, sixth = agent_ids[0], agent_ids[5]
-        _install_db(app, session_maker)
-        _install_chain_with_block(app, block_number=0)
-
-        response = await client.post(
-            "/api/v1/validator/top5-confirmation-job",
-            headers=_AUTH_HEADER,
-            json=_top5_job_payload(champion, sixth),
-        )
-
-        assert response.status_code == 409
-        assert "retest cohort (top 5)" in response.json()["message"]
-
     async def test_the_statistical_band_admits_the_tied_agent(
         self,
         app: FastAPI,
@@ -12496,7 +11766,7 @@ class TestTop5ConfirmationLane:
         assert {raw_cutoff, folded_entrant} <= cohort_ids
         assert len(cohort) == 6
 
-    @pytest.mark.parametrize("bench_version", [_BENCH_VERSION, 13, 14])
+    @pytest.mark.parametrize("bench_version", [14])
     async def test_stronger_same_owner_generation_can_catch_up_outside_raw_top_five(
         self,
         app: FastAPI,
@@ -12851,6 +12121,8 @@ def _scorer_capable_capabilities(
         **_V7_CAPABILITIES,
         "ticket_inference": True,
         "signed_score_quorum": True,
+        # v13+ work also requires the Platform-issued sandbox memory cap.
+        "sandbox_memory_limit": True,
         "scorer_benchmarks": {
             "status": "fresh_verified",
             "supported_bench_versions": list(versions),
@@ -12993,26 +12265,6 @@ class TestTop5RolloutStanddown:
             )
         assert issued == 0
 
-    async def test_stands_down_while_rollout_is_blocked_ineligible(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        champion, member = await _seed_top5_rollout_standdown_fixture(
-            session_maker, rollout_status="blocked_ineligible"
-        )
-        self._install(app, session_maker)
-
-        response = await client.post(
-            "/api/v1/validator/top5-confirmation-job",
-            headers=_AUTH_HEADER,
-            json=_top5_job_payload(champion, member),
-        )
-
-        assert response.status_code == 409
-        assert "standing down" in response.json()["message"]
-
     async def test_resumes_after_rollout_activates(
         self,
         app: FastAPI,
@@ -13034,46 +12286,6 @@ class TestTop5RolloutStanddown:
         generator = MagicMock(run_size="full")
         generator.generate = AsyncMock(return_value="ab" * 32)
         app.dependency_overrides[get_dataset_generator] = lambda: generator
-
-        response = await client.post(
-            "/api/v1/validator/top5-confirmation-job",
-            headers=_AUTH_HEADER,
-            json=_top5_job_payload(champion, member),
-        )
-
-        assert response.status_code == 200, response.text
-        assert response.json()["agent_id"] == str(member)
-
-    async def test_resumes_after_rollout_is_superseded(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        champion, member = await _seed_top5_rollout_standdown_fixture(
-            session_maker, rollout_status="superseded"
-        )
-        self._install(app, session_maker)
-
-        response = await client.post(
-            "/api/v1/validator/top5-confirmation-job",
-            headers=_AUTH_HEADER,
-            json=_top5_job_payload(champion, member),
-        )
-
-        assert response.status_code == 200, response.text
-        assert response.json()["agent_id"] == str(member)
-
-    async def test_no_open_rollout_leaves_the_lane_untouched(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        champion, member = await _seed_top5_rollout_standdown_fixture(
-            session_maker, rollout_status=None
-        )
-        self._install(app, session_maker)
 
         response = await client.post(
             "/api/v1/validator/top5-confirmation-job",
@@ -13441,49 +12653,6 @@ class TestUnmatchableWorkClaimIsLoud:
             if record.levelno >= logging.WARNING
         ), "the wrong-slot heartbeat produced no warning"
 
-    async def test_running_benchmark_with_no_active_slot_warns_and_is_accepted(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        # The wire model constrains ``state`` only when ``active`` is non-empty,
-        # so this contradiction validates cleanly. The lease gate ignores
-        # ``state`` under v10+ and reads the empty capacity as idle.
-        _install_db(app, session_maker)
-        _install_chain(app)
-        capacity = {
-            "configured_slots": 2,
-            "healthy_slots": ["slot-0", "slot-1"],
-            "admission": "accepting",
-            "active": [],
-        }
-        # A distinct validator, so this never races the sibling test's row for
-        # the same wall-clock second (a same-second repeat stores nothing).
-        with caplog.at_level(logging.WARNING):
-            response = await client.post(
-                "/api/v1/validator/heartbeat",
-                headers={"X-Validator-Hotkey": _KEYPAIRS[1].ss58_address},
-                json=_heartbeat_payload(
-                    keypair=_KEYPAIRS[1],
-                    protocol_version=10,
-                    state="running_benchmark",
-                    capabilities=_V9_CAPABILITIES,
-                    stack=_V7_STACK,
-                    stack_health=_V9_STACK_HEALTH,
-                    benchmark_capacity=capacity,
-                ),
-            )
-
-        assert response.status_code == 200, response.text
-        assert response.json()["accepted"] is True
-        assert any(
-            "self-contradictory" in record.message
-            for record in caplog.records
-            if record.levelno >= logging.WARNING
-        ), "the contradictory heartbeat produced no warning"
-
 
 async def _seed_catchup_board(
     app: FastAPI,
@@ -13702,6 +12871,110 @@ class TestTop5CatchUpConvergence:
         assert sorted(seed for seed in leased.values() if seed is not None) == sorted(
             settled[:3]
         ), "each validator must hold a distinct backlog seed"
+
+    async def test_tempo_window_holds_fresh_growth_but_not_catchup(
+        self,
+        app: FastAPI,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """``wave_cadence_tempos``: once a window has opened its seed budget,
+        a settled member gets no fresh growth seed until the next window, while
+        the promoted newcomer still drains its whole backlog."""
+        from uuid import uuid4
+
+        from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+        from ditto.api_server.endpoints.validator import (
+            _current_emission_set,
+            _top5_confirmation_seed_plan,
+        )
+        from ditto.api_server.retest_wave_window import current_wave_window
+        from ditto.db.models import LedgerEpochSnapshot, ValidatorTicket
+
+        champion, newcomer, settled = await _seed_catchup_board(
+            app, session_maker, settled_depth=2
+        )
+        async with session_maker() as session:
+            members = await _current_emission_set(
+                session, canonical_version=_BENCH_VERSION
+            )
+        member_ids = tuple(member.agent_id for member in members)
+        settled_member = next(
+            agent_id for agent_id in member_ids if agent_id not in (champion, newcomer)
+        )
+        settled_wave = tuple(
+            agent_id for agent_id in member_ids if agent_id != newcomer
+        )
+
+        async def plan_for(agent_id: UUID, paced: bool) -> tuple[int, ...]:
+            async with session_maker() as session:
+                window = (
+                    await current_wave_window(
+                        session, cadence_tempos=4, seeds_per_window=1
+                    )
+                    if paced
+                    else None
+                )
+                return await _top5_confirmation_seed_plan(
+                    session,
+                    champion_agent_id=champion,
+                    member_agent_id=agent_id,
+                    # The settled wave alone: a depth-zero newcomer in the wave
+                    # would hold growth open by itself (strict issuance).
+                    wave_member_ids=(
+                        member_ids if agent_id == newcomer else settled_wave
+                    ),
+                    cohort_member_ids=member_ids,
+                    canonical_version=_BENCH_VERSION,
+                    wave_window=window,
+                )
+
+        unpaced = await plan_for(settled_member, paced=False)
+        assert len(unpaced) == 1 and unpaced[0] not in settled, (
+            "a settled member owes exactly the next fresh growth seed"
+        )
+
+        # The window opens after the board's recorded waves, so they belong to
+        # earlier windows.
+        window_start = datetime.now(UTC)
+        async with session_maker() as session, session.begin():
+            session.add(
+                LedgerEpochSnapshot(
+                    snapshot_id=uuid4(),
+                    netuid=118,
+                    epoch_index=26088,
+                    last_epoch_block=26088 * 361,
+                    pinned_block=26088 * 361 + 2,
+                    pinned_block_hash="0x" + "ab" * 32,
+                    pinned_at=window_start,
+                    bench_version=_BENCH_VERSION,
+                    entries=[],
+                    context={},
+                    ledger_digest="cd" * 32,
+                )
+            )
+        # Budget not yet spent: the window still opens the fresh seed.
+        assert await plan_for(settled_member, paced=True) == unpaced
+
+        # A fresh seed opened inside this window spends the budget of one.
+        async with session_maker() as session, session.begin():
+            issued = window_start + timedelta(seconds=1)
+            session.add(
+                ValidatorTicket(
+                    agent_id=champion,
+                    validator_hotkey="wave-window-validator",
+                    slot_id="slot-0",
+                    status=TicketStatus.ISSUED,
+                    issued_at=issued,
+                    deadline=issued + timedelta(hours=2),
+                    bench_version=_BENCH_VERSION,
+                    attempt_count=1,
+                    seed=987_654_321,
+                    purpose=TicketPurpose.CONTINUAL_RETEST,
+                )
+            )
+        assert await plan_for(settled_member, paced=True) == ()
+        # Catch-up is never paced.
+        assert await plan_for(newcomer, paced=True) == tuple(settled)
 
     async def test_emission_catchup_bypasses_the_growth_cadence(
         self,
@@ -14253,597 +13526,215 @@ class TestTop5CatchUpConvergence:
         assert issued == 2, "ordinary quorum scoring must be untouched"
 
 
-def _coding_certification_receipt(
-    *,
-    certification_id: str = "cert-endpoint-001",
-    harness_instance_id: str = "harness-endpoint-001",
-    failed: bool = False,
-    issued_at_unix: int | None = None,
-) -> CodingCapabilityCertificationReceipt:
-    vector = json.loads(
-        (
-            Path(__file__).parents[6]
-            / "packages"
-            / "dittobench-coding-contract"
-            / "testdata"
-            / "coding_certification_v1.json"
-        ).read_text(encoding="utf-8")
-    )["receipt"]
-    now = datetime.now(UTC)
-    vector["certification_id"] = certification_id
-    vector["harness_instance_id"] = harness_instance_id
-    vector["agent_artifact_sha256"] = _SHA256
-    if issued_at_unix is None:
-        issued_at_unix = int(now.timestamp())
-    vector["issued_at_unix"] = issued_at_unix
-    vector["expires_at_unix"] = issued_at_unix + 3600
-    if failed:
-        vector["status"] = "failed"
-        vector["failure_stage"] = "grade"
-        vector["failure_code"] = "public_canary_failed"
-    vector.pop("certification_sha256")
-    body = (
-        (
-            json.dumps(
-                vector,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
+class TestSeasonDuelLane:
+    """``retest_mode = season_duel`` (``docs/title-duels.md``, phase A).
+
+    The fixture era is v7; the season-duel gate is lowered onto it so the lane
+    runs end to end. Every other dueling predicate keeps its own v16 floor,
+    which is exactly what phase A needs: it changes only which seeds lease.
+    """
+
+    @pytest.fixture(autouse=True)
+    async def _v7_duel_lane(
+        self,
+        app: FastAPI,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import ditto.api_server.season_duel as season_duel
+
+        monkeypatch.setattr(season_duel, "is_dueling_bench_version", lambda _v: True)
+        _install_dataset_generator(app)
+        await _install_ticket_inference(app, session_maker)
+
+    async def test_plan_is_the_season_duel_not_the_walk(
+        self,
+        app: FastAPI,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """A depth-zero entrant owes the K duel seeds, never the whole walk; a
+        member already holding them owes nothing more this season."""
+        from ditto.api_server.crn import champion_anchored_seeds
+        from ditto.api_server.endpoints.validator import (
+            _current_emission_set,
+            _top5_confirmation_seed_plan,
+        )
+
+        champion, newcomer, settled = await _seed_catchup_board(
+            app, session_maker, settled_depth=4
+        )
+        async with session_maker() as session:
+            members = await _current_emission_set(
+                session, canonical_version=_BENCH_VERSION
             )
-            + "\n"
+        member_ids = tuple(member.agent_id for member in members)
+        settled_member = next(
+            agent_id for agent_id in member_ids if agent_id not in (champion, newcomer)
         )
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-        .encode()
-    )
-    vector["certification_sha256"] = hashlib.sha256(body).hexdigest()
-    return CodingCapabilityCertificationReceipt.model_validate_json(json.dumps(vector))
 
+        async def plan_for(agent_id: UUID, duel: int | None) -> tuple[int, ...]:
+            async with session_maker() as session:
+                return await _top5_confirmation_seed_plan(
+                    session,
+                    champion_agent_id=champion,
+                    member_agent_id=agent_id,
+                    wave_member_ids=member_ids,
+                    cohort_member_ids=member_ids,
+                    canonical_version=_BENCH_VERSION,
+                    duel_seed_count=duel,
+                )
 
-async def _seed_claimed_certification_lease(
-    maker: async_sessionmaker[AsyncSession],
-    agent_id: UUID,
-    receipt: CodingCapabilityCertificationReceipt,
-    *,
-    screened_image_sha256: str = "12" * 32,
-    status: str = CodingCertificationLeaseStatus.CLAIMED.value,
-) -> UUID:
-    lease_id = uuid4()
-    now = datetime.now(UTC)
-    issued = now - timedelta(minutes=1)
-    deadline = now + timedelta(minutes=20)
-    async with maker() as session, session.begin():
-        agent = await session.get(Agent, agent_id)
-        assert agent is not None
-        policy = await session.scalar(
-            select(CoreQualificationPolicyRevision).where(
-                CoreQualificationPolicyRevision.bench_version == _BENCH_VERSION
+        duel = tuple(
+            champion_anchored_seeds(champion, version=_BENCH_VERSION, max_seeds=3)
+        )
+        assert await plan_for(newcomer, None) == tuple(settled), "the walk: 4 seeds"
+        assert await plan_for(newcomer, 3) == duel, "the duel: exactly K seeds"
+        assert await plan_for(settled_member, 3) == ()
+        assert await plan_for(champion, 3) == ()
+
+    async def test_cohort_is_the_top_five_without_extension_or_band(
+        self,
+        app: FastAPI,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from ditto.api_server.continual_retest_settings import settings_from_row
+        from ditto.api_server.endpoints.validator import _current_retest_cohort
+        from ditto.db.queries.continual_retest_settings import (
+            latest_continual_retest_settings_revision,
+        )
+
+        await _seed_catchup_board(
+            app,
+            session_maker,
+            pool_composites=(0.90, 0.88, 0.86, 0.84, 0.82, 0.80, 0.78, 0.76),
+        )
+        await _set_retest_cohort_size(
+            session_maker,
+            8,
+            retest_eligibility_mode="statistical",
+            retest_cohort_max_size=12,
+            retest_mode="season_duel",
+        )
+        async with session_maker() as session:
+            settings = settings_from_row(
+                await latest_continual_retest_settings_revision(session)
             )
-        )
-        if policy is None:
-            policy = CoreQualificationPolicyRevision(
-                bench_version=_BENCH_VERSION,
-                parent_revision=0,
-                enter_composite=0.8,
-                enter_tool_mean=0.8,
-                enter_memory_mean=0.8,
-                exit_composite=0.7,
-                exit_tool_mean=0.7,
-                exit_memory_mean=0.7,
-                enter_observations=2,
-                exit_observations=2,
-                weight_eligible=False,
-                checksum="cc" * 32,
-                reason="start shadow qualification",
-                actor="test-admin",
+            emission, wave, cohort, challengers = await _current_retest_cohort(
+                session, canonical_version=_BENCH_VERSION, settings=settings
             )
-            session.add(policy)
-            await session.flush()
-        observation = CoreQualificationObservation(
-            observation_id=uuid4(),
-            agent_id=agent.agent_id,
-            artifact_sha256=agent.sha256,
-            screened_image_sha256=screened_image_sha256,
-            bench_version=_BENCH_VERSION,
-            policy_revision=policy.revision,
-            policy_checksum=policy.checksum,
-            score_evidence_sha256="11" * 32,
-            score_count=3,
-            full_size=True,
-            complete_wave=True,
-            score_evidence={"scores": []},
-            median_composite=0.9,
-            median_tool_mean=0.9,
-            median_memory_mean=0.9,
-            entry_passed=True,
-            retention_passed=True,
-            qualified=True,
-            enter_streak=2,
-            exit_streak=0,
-            decision="entered",
-            source="score_commit",
-            actor=None,
-            reason=None,
-            weight_eligible=False,
-            observed_at=issued,
+        top_five = {m.agent_id for m in (*emission, *wave)}
+        assert {m.agent_id for m in cohort} == top_five
+        assert len(emission) == 5 and len(cohort) <= 10
+        assert challengers == frozenset()
+
+    async def test_a_mid_season_crown_keeps_the_opening_family(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """The season opened under another king: the board champion now owes
+        that family's K seeds (not its own walk), split one per validator off
+        the reign-backoff cadence."""
+        from ditto.api_server.crn import champion_anchored_seeds
+        from ditto.db.models import ConfirmationSeedAnchor
+        from ditto.db.queries.confirmation_seed_anchors import NIL_SEASON_KEY
+
+        champion, _newcomer, _settled = await _seed_catchup_board(
+            app, session_maker, settled_depth=4
         )
-        session.add(observation)
-        await session.flush()
-        authority = {
-            "schema": "dittobench-coding-certification-lease-v1",
-            "coding_contract_version": 1,
-            "weight_eligible": False,
-            "lease_id": str(lease_id),
-            "validator_hotkey": _VALIDATOR_HOTKEY,
-            "agent_id": str(agent.agent_id),
-            "agent_artifact_sha256": agent.sha256,
-            "screened_image_sha256": screened_image_sha256,
-            "bench_version": _BENCH_VERSION,
-            "core_qualification_observation_id": str(observation.observation_id),
-            "core_qualification_policy_checksum": policy.checksum,
-            "canary_manifest_sha256": receipt.canary_manifest_sha256,
-            "runner_plan_sha256": "ee" * 32,
-            "grader_plan_sha256": receipt.grader_plan_sha256,
-            "resource_profile_sha256": "11" * 32,
-            "inference_policy_sha256": "22" * 32,
-            "issued_at": issued.isoformat(),
-            "deadline": deadline.isoformat(),
-        }
-        session.add(
-            CodingCertificationLease(
-                lease_id=lease_id,
-                agent_id=agent.agent_id,
-                artifact_sha256=agent.sha256,
-                screened_image_sha256=screened_image_sha256,
-                screened_image_id=agent.screened_image_id or "sha256:" + "34" * 32,
-                screened_image_ref=agent.screened_image_ref
-                or f"ditto-screen/{agent.agent_id}:latest",
-                screened_image_upload_id=agent.screened_image_upload_id or uuid4(),
-                validator_hotkey=_VALIDATOR_HOTKEY,
-                bench_version=_BENCH_VERSION,
-                coding_contract_version=1,
-                core_qualification_observation_id=observation.observation_id,
-                core_qualification_policy_checksum=policy.checksum,
-                canary_manifest_sha256=receipt.canary_manifest_sha256,
-                runner_plan_sha256="ee" * 32,
-                grader_plan_sha256=receipt.grader_plan_sha256,
-                resource_profile_sha256="11" * 32,
-                inference_policy_sha256="22" * 32,
-                status=status,
-                weight_eligible=False,
-                issued_at=issued,
-                deadline=deadline,
-                claimed_at=now if status == "claimed" else None,
-                authority=authority,
+        opener = await _seed_agent(
+            session_maker, status=AgentStatus.SCORED, name="opener", sha256="a3" * 32
+        )
+        async with session_maker() as session, session.begin():
+            session.add(
+                ConfirmationSeedAnchor(
+                    champion_agent_id=opener,
+                    bench_version=_BENCH_VERSION,
+                    season_key=NIL_SEASON_KEY,
+                    ready_block=97,
+                    anchor_block=100,
+                )
             )
-        )
-    return lease_id
-
-
-def _finalize_coding_receipt(
-    vector: dict[str, object],
-) -> CodingCapabilityCertificationReceipt:
-    payload = json.loads(json.dumps(vector))
-    payload.pop("certification_sha256", None)
-    payload["certification_sha256"] = hashlib.sha256(
-        _canonical_json_bytes(payload)
-    ).hexdigest()
-    return CodingCapabilityCertificationReceipt.model_validate(payload)
-
-
-async def _seed_canary_complete_settlement(
-    maker: async_sessionmaker[AsyncSession],
-    lease_id: UUID,
-    receipt: CodingCapabilityCertificationReceipt,
-) -> CodingCapabilityCertificationReceipt:
-    vector = json.loads(
-        (
-            Path(__file__).parents[6]
-            / "packages/dittobench-coding-contract/testdata"
-            / "coding_inference_policy_v1.json"
-        ).read_text(encoding="utf-8")
-    )
-    policy = CodingInferencePolicy.model_validate(vector["policy"])
-    raw = dict(vector["provider_settlements"]["complete"][0])
-    grant_id = uuid4()
-    raw["ticket_id"] = str(lease_id)
-    raw["grant_id"] = str(grant_id)
-    settlement = CodingInferenceProviderSettlement.model_validate_json(json.dumps(raw))
-    settlement_sha256 = provider_settlement_digest(settlement, policy)
-    now = datetime.now(UTC)
-    async with maker() as session, session.begin():
-        lease = await session.get(CodingCertificationLease, lease_id)
-        assert lease is not None
-        session.add(
-            CodingCertificationInferenceGrant(
-                grant_id=grant_id,
-                lease_id=lease_id,
-                validator_hotkey=_VALIDATOR_HOTKEY,
-                case_id=settlement.case_id,
-                profile_capability_id=settlement.profile_capability_id,
-                inference_grant_sha256=policy_digest(policy),
-                model=policy.model,
-                provider_api=policy.provider_api,
-                provider_route=policy.provider_route,
-                receipt_provider=policy.receipt_provider,
-                provider_route_profile=policy.provider_route_profile,
-                provider_account_guardrail=policy.provider_account_guardrail,
-                provider_pipeline_policy=policy.provider_pipeline_policy,
-                provider_cache_policy=policy.provider_cache_policy,
-                reasoning_effort=policy.reasoning_effort,
-                status="revoked",
-                bearer_digest=None,
-                revoke_bearer_digest="dd" * 32,
-                broker_public_key=None,
-                generation=settlement.generation,
-                request_budget=32,
-                prompt_token_budget=10_000,
-                completion_token_budget=2_000,
-                cost_budget_usd_micros=policy.max_cost_usd_micros,
-                request_count=1,
-                prompt_tokens=settlement.prompt_tokens,
-                completion_tokens=settlement.completion_tokens,
-                cost_usd_micros=settlement.cost_usd_micros,
-                active_requests=0,
-                expires_at=lease.deadline,
-                revoked_at=now,
-                weight_eligible=False,
-                created_at=now - timedelta(minutes=1),
-                updated_at=now,
+        await _set_retest_cohort_size(session_maker, 5, retest_mode="season_duel")
+        app.state.continual_retest_settings.invalidate()
+        for keypair in _KEYPAIRS:
+            response = await client.post(
+                "/api/v1/validator/top5-confirmation-job",
+                headers=_top5_auth_header(keypair),
+                json=_auto_top5_job_payload("slot-0", keypair=keypair),
             )
+            assert response.status_code == 200, response.text
+            assert response.json()["agent_id"] == str(champion)
+        leased = await _leased_retest_seeds(session_maker, champion)
+        assert sorted(seed for seed in leased.values() if seed is not None) == sorted(
+            champion_anchored_seeds(opener, version=_BENCH_VERSION, max_seeds=3)
         )
-        session.add(
-            CodingCertificationInferenceRequest(
-                request_row_id=uuid4(),
-                grant_id=grant_id,
-                lease_id=lease_id,
-                generation=settlement.generation,
-                sequence=1,
-                request_sequence=settlement.request_sequence,
-                attempt=settlement.attempt,
-                request_id=settlement.request_id,
-                case_id=settlement.case_id,
-                profile_capability_id=settlement.profile_capability_id,
-                inference_grant_sha256=policy_digest(policy),
-                locked_request_sha256=settlement.locked_request_sha256,
-                status="complete",
-                provider_settlement_sha256=settlement_sha256,
-                provider_generation_id=settlement.provider_generation_id,
-                provider_settlement_json=settlement.model_dump_json(by_alias=True),
-                unsettled_reason=None,
-                started_at=now - timedelta(seconds=5),
-                settled_at=now,
-                weight_eligible=False,
-            )
-        )
-    from ditto.db.queries.coding_certifications import _receipt_from_settlement
-
-    reconstructed = _receipt_from_settlement(
-        settlement,
-        sequence=1,
-        prompt_sha256=policy.prompt_sha256,
-        tool_schema_sha256=policy.tool_schema_sha256,
-        settlement_sha256=settlement_sha256,
-    )
-    receipt_set = CodingInferenceReceiptSet.model_validate_json(
-        json.dumps(
-            {
-                "schema": "dittobench-coding-inference-receipt-set-v1",
-                "coding_contract_version": 1,
-                "ticket_id": str(lease_id),
-                "case_id": settlement.case_id,
-                "profile_capability_id": settlement.profile_capability_id,
-                "grant_id": str(grant_id),
-                "generation": settlement.generation,
-                "inference_grant_sha256": policy_digest(policy),
-                "request_budget": 32,
-                "prompt_token_budget": 10_000,
-                "completion_token_budget": 2_000,
-                "receipts": [reconstructed.model_dump(mode="json", by_alias=True)],
-            }
-        )
-    )
-    payload = receipt.model_dump(mode="json", by_alias=True)
-    payload["inference_grant_sha256"] = policy_digest(policy)
-    payload["model_evidence"] = {
-        "model": policy.model,
-        "provider": policy.provider_route,
-        "provider_route_profile": policy.provider_route_profile,
-        "reasoning_effort": policy.reasoning_effort,
-        "inference_grant_sha256": policy_digest(policy),
-        "prompt_sha256": policy.prompt_sha256,
-        "tool_schema_sha256": policy.tool_schema_sha256,
-        "usage_status": "complete",
-        "fallback_used": False,
-        "cost_source": "provider_receipt_v1",
-        "currency": "USD",
-        "provider_receipt_set_sha256": coding_inference_digest(receipt_set),
-        "requests": 1,
-        "prompt_tokens": settlement.prompt_tokens,
-        "completion_tokens": settlement.completion_tokens,
-        "total_tokens": settlement.total_tokens,
-        "cost_usd_micros": settlement.cost_usd_micros,
-        "retry_count": 0,
-    }
-    return _finalize_coding_receipt(payload)
 
 
-def _coding_certification_payload(
-    agent_id: UUID,
-    lease_id: UUID,
-    *,
-    receipt: CodingCapabilityCertificationReceipt | None = None,
-    screened_image_sha256: str = "12" * 32,
-) -> dict[str, object]:
-    receipt = receipt or _coding_certification_receipt()
-    message = coding_certification_signing_message(
-        validator_hotkey=_VALIDATOR_HOTKEY,
-        agent_id=agent_id,
-        bench_version=_BENCH_VERSION,
-        lease_id=lease_id,
-        screened_image_sha256=screened_image_sha256,
-        certification_sha256=receipt.certification_sha256,
-    )
-    return {
-        "validator_hotkey": _VALIDATOR_HOTKEY,
-        "bench_version": _BENCH_VERSION,
-        "lease_id": str(lease_id),
-        "screened_image_sha256": screened_image_sha256,
-        "receipt": receipt.model_dump(mode="json", by_alias=True),
-        "signature": _KEYPAIR.sign(message).hex(),
-    }
-
-
-async def test_shadow_coding_certification_is_append_only_idempotent_and_visible(
-    app: FastAPI,
-    client: httpx.AsyncClient,
+async def test_season_duel_anchor_is_the_season_opener(
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-    await _seed_ticket(session_maker, agent_id)
-    receipt = _coding_certification_receipt()
-    lease_id = await _seed_claimed_certification_lease(session_maker, agent_id, receipt)
-    receipt = await _seed_canary_complete_settlement(session_maker, lease_id, receipt)
-    _install_db(app, session_maker)
-    _install_chain(app)
-    app.state.config = replace(
-        app.state.config, admin_api_token="test-admin-token-at-least-32-characters"
+    """A crown change mid-season keeps the family on the opening champion."""
+    from ditto.api_server.season_duel import season_duel_anchor_champion
+    from ditto.db.models import ConfirmationSeedAnchor
+    from ditto.db.queries.confirmation_seed_anchors import NIL_SEASON_KEY
+
+    opener = await _seed_agent(
+        session_maker, status=AgentStatus.SCORED, name="opener", sha256="a1" * 32
     )
-    payload = _coding_certification_payload(agent_id, lease_id, receipt=receipt)
-    endpoint = f"/api/v1/validator/agent/{agent_id}/coding-certification"
-
-    first = await client.post(endpoint, json=payload)
-    assert first.status_code == 200, first.text
-    assert first.json()["idempotent"] is False
-    assert first.json()["active"] is True
-
-    replay = await client.post(endpoint, json=payload)
-    assert replay.status_code == 200, replay.text
-    assert replay.json()["idempotent"] is True
+    usurper = await _seed_agent(
+        session_maker, status=AgentStatus.SCORED, name="usurper", sha256="a2" * 32
+    )
     async with session_maker() as session:
         assert (
-            await session.scalar(
-                select(func.count()).select_from(CodingCapabilityCertification)
+            await season_duel_anchor_champion(
+                session, bench_version=_BENCH_VERSION, champion_agent_id=usurper
             )
-            == 1
-        )
-        ticket = await session.get(
-            ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
-        )
-        assert ticket is not None and ticket.status is TicketStatus.ISSUED
-        assert await session.scalar(select(func.count()).select_from(Score)) == 0
-
-    admin = await client.get(
-        f"/api/v1/admin/agents/{agent_id}/coding-certifications",
-        headers={"Authorization": "Bearer test-admin-token-at-least-32-characters"},
-    )
-    assert admin.status_code == 200, admin.text
-    assert admin.headers["cache-control"] == "no-store"
-    assert admin.json()["coding_certified"] is True
-    assert admin.json()["active_certification_count"] == 1
-    assert admin.json()["certifications"][0]["lease_id"] == str(lease_id)
-    assert receipt.model_evidence is not None
+            == usurper
+        ), "no row yet: the current champion opens the season"
+    async with session_maker() as session, session.begin():
+        for agent_id, block in ((usurper, 200), (opener, 100)):
+            session.add(
+                ConfirmationSeedAnchor(
+                    champion_agent_id=agent_id,
+                    bench_version=_BENCH_VERSION,
+                    season_key=NIL_SEASON_KEY,
+                    ready_block=block - 3,
+                    anchor_block=block,
+                )
+            )
     async with session_maker() as session:
-        stored = await session.scalar(
-            select(CodingCapabilityCertification).where(
-                CodingCapabilityCertification.agent_id == agent_id
+        assert (
+            await season_duel_anchor_champion(
+                session, bench_version=_BENCH_VERSION, champion_agent_id=usurper
             )
-        )
-        assert stored is not None
-        assert stored.settlement_generation is not None
-        assert stored.settlement_inference_grant_sha256 == (
-            receipt.inference_grant_sha256
-        )
-        assert stored.settlement_provider_receipt_set_sha256 == (
-            receipt.model_evidence.provider_receipt_set_sha256
+            == opener
         )
 
-    async with session_maker() as session, session.begin():
-        agent = await session.get(Agent, agent_id, with_for_update=True)
-        assert agent is not None
-        agent.screened_image_sha256 = "13" * 32
-    stale = await client.get(
-        f"/api/v1/admin/agents/{agent_id}/coding-certifications",
-        headers={"Authorization": "Bearer test-admin-token-at-least-32-characters"},
+
+def test_season_duel_gate_is_inert_below_the_dueling_floor() -> None:
+    from ditto.api_models.continual_retest_settings import ContinualRetestSettings
+    from ditto.api_server.season_duel import season_duel_seed_count
+
+    duel = ContinualRetestSettings(retest_mode="season_duel", season_duel_seeds=4)
+    assert season_duel_seed_count(duel, bench_version=15) is None
+    assert season_duel_seed_count(duel, bench_version=16) == 4
+    assert season_duel_seed_count(ContinualRetestSettings(), bench_version=16) is None
+
+
+def test_season_duel_unserved_counts_only_unleased_owed_seeds() -> None:
+    from ditto.api_server.season_duel import season_duel_owed, season_duel_unserved
+
+    a, b, c = uuid4(), uuid4(), uuid4()
+    assert season_duel_owed((1, 2, 3), (2, 9)) == (1, 3)
+    unserved = season_duel_unserved(
+        member_ids=(a, b, c),
+        duel_seeds=(1, 2, 3),
+        seeds_by_agent={a: (1, 2, 3), b: (1,), c: ()},
+        leases={b: {"v1": 2, "v2": 3}, c: {"v1": 1}},
     )
-    assert stale.status_code == 200
-    assert stale.json()["coding_certified"] is False
-    assert stale.json()["certifications"][0]["stale_reason"] == (
-        "screened_image_changed"
-    )
-
-
-async def test_shadow_coding_certification_rejects_conflict_image_and_signature(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-    await _seed_ticket(session_maker, agent_id)
-    receipt = _coding_certification_receipt()
-    lease_id = await _seed_claimed_certification_lease(session_maker, agent_id, receipt)
-    receipt = await _seed_canary_complete_settlement(session_maker, lease_id, receipt)
-    _install_db(app, session_maker)
-    _install_chain(app)
-    endpoint = f"/api/v1/validator/agent/{agent_id}/coding-certification"
-    original = _coding_certification_payload(agent_id, lease_id, receipt=receipt)
-
-    nil_lease = dict(original)
-    nil_lease["lease_id"] = "00000000-0000-0000-0000-000000000000"
-    naive = await client.post(endpoint, json=nil_lease)
-    assert naive.status_code == 422
-
-    assert (await client.post(endpoint, json=original)).status_code == 200
-
-    changed = _coding_certification_payload(
-        agent_id,
-        lease_id,
-        receipt=_coding_certification_receipt(harness_instance_id="harness-changed"),
-    )
-    conflict = await client.post(endpoint, json=changed)
-    assert conflict.status_code == 409
-
-    stale_image = _coding_certification_payload(
-        agent_id, lease_id, screened_image_sha256="13" * 32
-    )
-    stale = await client.post(endpoint, json=stale_image)
-    assert stale.status_code == 409
-
-    bad_signature = dict(original)
-    bad_signature["signature"] = "00" * 64
-    rejected = await client.post(endpoint, json=bad_signature)
-    assert rejected.status_code == 401
-
-    out_of_range = _coding_certification_payload(
-        agent_id,
-        lease_id,
-        receipt=_coding_certification_receipt(
-            certification_id="cert-out-of-range-001",
-            harness_instance_id="harness-out-of-range-001",
-            issued_at_unix=10**20,
-        ),
-    )
-    rejected = await client.post(endpoint, json=out_of_range)
-    assert rejected.status_code == 409
-    assert "outside supported bounds" in rejected.text
-
-
-async def test_shadow_coding_certification_rejects_unclaimed_lease(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-    receipt = _coding_certification_receipt()
-    lease_id = await _seed_claimed_certification_lease(
-        session_maker,
-        agent_id,
-        receipt,
-        status=CodingCertificationLeaseStatus.ISSUED.value,
-    )
-    _install_db(app, session_maker)
-    _install_chain(app)
-    rejected = await client.post(
-        f"/api/v1/validator/agent/{agent_id}/coding-certification",
-        json=_coding_certification_payload(agent_id, lease_id, receipt=receipt),
-    )
-    assert rejected.status_code == 409
-    assert "claimed certification lease" in rejected.text
-
-
-async def test_shadow_coding_certification_rejects_certified_without_settlement(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-    receipt = _coding_certification_receipt()
-    lease_id = await _seed_claimed_certification_lease(session_maker, agent_id, receipt)
-    _install_db(app, session_maker)
-    _install_chain(app)
-    rejected = await client.post(
-        f"/api/v1/validator/agent/{agent_id}/coding-certification",
-        json=_coding_certification_payload(agent_id, lease_id, receipt=receipt),
-    )
-    assert rejected.status_code == 409
-    assert "settlement is missing" in rejected.text
-
-
-async def test_shadow_coding_certification_accepts_unused_inference_without_settlement(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-    receipt = _coding_certification_receipt()
-    lease_id = await _seed_claimed_certification_lease(session_maker, agent_id, receipt)
-    payload = receipt.model_dump(mode="json", by_alias=True)
-    payload["status"] = "failed"
-    payload["failure_stage"] = "run"
-    payload["failure_code"] = "coding_inference_not_observed"
-    payload["model_evidence"] = None
-    unused = _finalize_coding_receipt(payload)
-    _install_db(app, session_maker)
-    _install_chain(app)
-    accepted = await client.post(
-        f"/api/v1/validator/agent/{agent_id}/coding-certification",
-        json=_coding_certification_payload(agent_id, lease_id, receipt=unused),
-    )
-    assert accepted.status_code == 200, accepted.text
-    assert accepted.json()["status"] == "failed"
-    assert accepted.json()["accepted"] is True
-    assert accepted.json()["active"] is False
-
-
-async def test_shadow_coding_certification_rejects_unbound_legacy_certified_replay(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
-    await _seed_ticket(session_maker, agent_id)
-    receipt = _coding_certification_receipt()
-    lease_id = await _seed_claimed_certification_lease(session_maker, agent_id, receipt)
-    receipt = await _seed_canary_complete_settlement(session_maker, lease_id, receipt)
-    async with session_maker() as session, session.begin():
-        agent = await session.get(Agent, agent_id)
-        lease = await session.get(CodingCertificationLease, lease_id)
-        assert agent is not None and lease is not None
-        session.add(
-            CodingCapabilityCertification(
-                certification_row_id=uuid4(),
-                agent_id=agent_id,
-                artifact_sha256=agent.sha256,
-                screened_image_sha256=agent.screened_image_sha256,
-                validator_hotkey=_VALIDATOR_HOTKEY,
-                bench_version=_BENCH_VERSION,
-                lease_id=lease_id,
-                ticket_deadline=lease.deadline,
-                coding_contract_version=receipt.coding_contract_version,
-                certification_id=receipt.certification_id,
-                status=receipt.status.value,
-                failure_stage=None,
-                failure_code=None,
-                certification_sha256=receipt.certification_sha256,
-                canary_manifest_sha256=receipt.canary_manifest_sha256,
-                transcript_object_key=receipt.authoring_transcript_object_key,
-                frozen_submission_object_key=receipt.frozen_submission_object_key,
-                issued_at=datetime.fromtimestamp(receipt.issued_at_unix, UTC),
-                expires_at=datetime.fromtimestamp(receipt.expires_at_unix, UTC),
-                weight_eligible=False,
-                receipt=receipt.model_dump(mode="json", by_alias=True),
-                signature="99" * 64,
-            )
-        )
-    _install_db(app, session_maker)
-    _install_chain(app)
-    replay = await client.post(
-        f"/api/v1/validator/agent/{agent_id}/coding-certification",
-        json=_coding_certification_payload(agent_id, lease_id, receipt=receipt),
-    )
-    assert replay.status_code == 409
-    assert "durable settlement binding" in replay.text
+    assert unserved == frozenset({c})
 
 
 async def test_v30_treasury_capability_is_signed_and_cannot_be_retrofitted(

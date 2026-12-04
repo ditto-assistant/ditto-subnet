@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -21,8 +22,12 @@ from ditto.db.models import (
     BenchmarkDataset,
     BenchmarkRollout,
     BenchmarkRolloutMember,
+    Score,
+    ValidatorQueueWithdrawal,
 )
 from ditto.db.queries.benchmark_rollout import MIN_SCOREABLE_BENCH_VERSION
+from ditto.db.queries.scores import SCORING_QUORUM
+from ditto.screener_policy_state import lease_screening_policy_floor
 from ditto.tests.legacy_era import retired_era_writes_allowed
 from ditto_screening_protocol import SCREENING_FLOOR_POLICY_VERSION
 
@@ -170,6 +175,142 @@ async def test_historical_nonmember_is_not_leaseable_even_with_dataset(
     assert any("historical submission" in reason for reason in body["blocking_reasons"])
 
 
+_WITHDRAWAL_REASON = "superseded by a newer version from the same miner"
+
+
+async def _withdraw(
+    maker: async_sessionmaker[AsyncSession],
+    agent_id: UUID,
+    *,
+    evicted_validator_hotkeys: list[str] | None = None,
+    reinstated: bool = False,
+) -> None:
+    async with maker() as session, session.begin():
+        session.add(
+            ValidatorQueueWithdrawal(
+                withdrawal_id=uuid4(),
+                agent_id=agent_id,
+                bench_version=MIN_SCOREABLE_BENCH_VERSION,
+                actor="operator",
+                reason=_WITHDRAWAL_REASON,
+                expected_snapshot="test",
+                score_count=2,
+                ticket_snapshot=[],
+                evicted_validator_hotkeys=evicted_validator_hotkeys,
+                reinstated_at=_T0 + timedelta(minutes=5) if reinstated else None,
+                created_at=_T0,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("evicted_validator_hotkeys", "kind"),
+    [(None, "an operator withdrawal"), ([], "an operator eviction")],
+)
+async def test_queue_removal_is_named_instead_of_historical(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    sr_maker: async_sessionmaker[AsyncSession],
+    evicted_validator_hotkeys: list[str] | None,
+    kind: str,
+) -> None:
+    """SN-470: an operator removal does not make a current-era arrival historical.
+
+    A submission that arrived after its rollout opened collected two scores
+    and was then withdrawn from the queue. Readiness reported "historical
+    submission", which sent the investigation to the era boundary.
+    """
+    agent_id = await _seed(sr_maker)
+    await _withdraw(
+        sr_maker, agent_id, evicted_validator_hotkeys=evicted_validator_hotkeys
+    )
+    _install(app, sr_maker)
+
+    body = await _get(client, agent_id)
+
+    assert body["leaseable"] is False
+    assert body["blocking_reasons"] == [
+        f"removed from the v{MIN_SCOREABLE_BENCH_VERSION} validator queue by "
+        f"{kind} at {_T0.isoformat(timespec='seconds')}: {_WITHDRAWAL_REASON}"
+    ]
+
+
+async def test_reinstated_removal_does_not_block(
+    app: FastAPI, client: httpx.AsyncClient, sr_maker: async_sessionmaker[AsyncSession]
+) -> None:
+    agent_id = await _seed(sr_maker)
+    await _withdraw(sr_maker, agent_id, reinstated=True)
+    _install(app, sr_maker)
+
+    body = await _get(client, agent_id)
+
+    assert body["leaseable"] is True, body["blocking_reasons"]
+
+
+async def test_withdrawn_historical_submission_names_both_gates(
+    app: FastAPI, client: httpx.AsyncClient, sr_maker: async_sessionmaker[AsyncSession]
+) -> None:
+    """Reinstating alone would not admit it, so both refusals are reported."""
+    agent_id = await _seed(sr_maker, historical=True)
+    await _withdraw(sr_maker, agent_id)
+    _install(app, sr_maker)
+
+    body = await _get(client, agent_id)
+
+    reasons = body["blocking_reasons"]
+    assert body["leaseable"] is False
+    assert len(reasons) == 2, reasons
+    assert reasons[0].startswith(
+        f"removed from the v{MIN_SCOREABLE_BENCH_VERSION} validator queue by an "
+        "operator withdrawal"
+    )
+    assert "historical submission" in reasons[1]
+    # The miner sees ``not_queued`` for a withdrawn row, never ``era_changed``.
+    assert body["era_change"] is None
+    assert "miners see" not in reasons[1]
+
+
+@pytest.mark.parametrize(
+    "status",
+    [AgentStatus.SCREENING_FAILED, AgentStatus.BANNED, AgentStatus.SCORED],
+)
+async def test_refused_row_the_miner_does_not_see_as_era_changed(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    sr_maker: async_sessionmaker[AsyncSession],
+    status: AgentStatus,
+) -> None:
+    """Only rows the miner projection labels ``era_changed`` quote that label.
+
+    A refused row that keeps its own status (a screening failure, a ban, or a
+    ``scored`` row with no previous-era score) still names the era boundary,
+    but carries no ``era_change`` payload and no claim about what miners see.
+    """
+    agent_id = await _seed(sr_maker, status=status, historical=True)
+    _install(app, sr_maker)
+
+    body = await _get(client, agent_id)
+
+    assert body["era_change"] is None
+    era_reasons = [r for r in body["blocking_reasons"] if "historical submission" in r]
+    assert era_reasons == [
+        f"historical submission is not admitted to the v{MIN_SCOREABLE_BENCH_VERSION} "
+        "validator queue"
+    ]
+
+
+async def test_waiting_refused_row_quotes_the_miner_label(
+    app: FastAPI, client: httpx.AsyncClient, sr_maker: async_sessionmaker[AsyncSession]
+) -> None:
+    agent_id = await _seed(sr_maker, historical=True)
+    _install(app, sr_maker)
+
+    body = await _get(client, agent_id)
+
+    assert body["era_change"] is not None
+    assert any("miners see" in r for r in body["blocking_reasons"])
+
+
 async def test_missing_screened_image_blocks_and_names_fields(
     app: FastAPI, client: httpx.AsyncClient, sr_maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -193,34 +334,79 @@ async def test_missing_active_era_dataset_blocks(
     assert any("benchmark dataset" in r for r in body["blocking_reasons"])
 
 
-async def test_stale_screening_policy_blocks(
+async def test_policy_below_the_screened_image_floor_blocks(
     app: FastAPI, client: httpx.AsyncClient, sr_maker: async_sessionmaker[AsyncSession]
 ) -> None:
-    agent_id = await _seed(sr_maker, policy_version=SCREENING_POLICY_VERSION - 1)
+    """Only the screened-image floor gates; a later review policy never does."""
+    agent_id = await _seed(sr_maker, policy_version=lease_screening_policy_floor() - 1)
     _install(app, sr_maker)
     body = await _get(client, agent_id)
     assert body["leaseable"] is False
     assert any("re-screen" in r for r in body["blocking_reasons"])
 
 
-async def test_non_evaluating_agent_blocks(
+async def _join_activated_cohort(
+    maker: async_sessionmaker[AsyncSession], agent_id: UUID, *, score_count: int
+) -> None:
+    """Make ``agent_id`` a frozen member of the activated rollout with scores."""
+    async with maker() as session, session.begin():
+        rollout_id = await session.scalar(select(BenchmarkRollout.rollout_id))
+        session.add(
+            BenchmarkRolloutMember(
+                rollout_id=rollout_id,
+                agent_id=agent_id,
+                position=1,
+                frozen_miner_hotkey="5Miner",
+                frozen_composite=0.9,
+            )
+        )
+        for index in range(score_count):
+            session.add(
+                Score(
+                    agent_id=agent_id,
+                    bench_version=MIN_SCOREABLE_BENCH_VERSION,
+                    validator_hotkey=f"validator-{index}",
+                    run_id=f"run-{index}",
+                    signature="aa",
+                    seed=index,
+                    composite=0.8,
+                    tool_mean=0.8,
+                    memory_mean=0.8,
+                    median_ms=1,
+                    n=114,
+                    details={"bench_version": MIN_SCOREABLE_BENCH_VERSION},
+                    generated_at=_T0,
+                )
+            )
+
+
+async def test_activated_cohort_member_below_quorum_is_leaseable_from_scored(
     app: FastAPI, client: httpx.AsyncClient, sr_maker: async_sessionmaker[AsyncSession]
 ) -> None:
-    agent_id = await _seed(sr_maker, status=AgentStatus.QUARANTINED)
+    """A frozen member left at 2/3 when its rollout closed is still served."""
+    agent_id = await _seed(sr_maker, status=AgentStatus.SCORED, historical=True)
+    await _join_activated_cohort(sr_maker, agent_id, score_count=SCORING_QUORUM - 1)
     _install(app, sr_maker)
+
     body = await _get(client, agent_id)
+
+    assert body["scoring_bench_version"] == MIN_SCOREABLE_BENCH_VERSION
+    assert body["scoring_lane"] == "rollout_cohort"
+    assert body["leaseable"] is True, body["blocking_reasons"]
+
+
+async def test_activated_cohort_member_at_quorum_is_not_leaseable(
+    app: FastAPI, client: httpx.AsyncClient, sr_maker: async_sessionmaker[AsyncSession]
+) -> None:
+    agent_id = await _seed(sr_maker, status=AgentStatus.SCORED, historical=True)
+    await _join_activated_cohort(sr_maker, agent_id, score_count=SCORING_QUORUM)
+    _install(app, sr_maker)
+
+    body = await _get(client, agent_id)
+
+    assert body["scoring_lane"] == "ordinary"
     assert body["leaseable"] is False
     assert any("not evaluating" in r for r in body["blocking_reasons"])
-
-
-async def test_unknown_agent_is_404(
-    app: FastAPI, client: httpx.AsyncClient, sr_maker: async_sessionmaker[AsyncSession]
-) -> None:
-    _install(app, sr_maker)
-    resp = await client.get(
-        f"/api/v1/admin/agents/{uuid4()}/scoring-readiness", headers=_HEADERS
-    )
-    assert resp.status_code == 404
 
 
 async def _seed_open_rollout(

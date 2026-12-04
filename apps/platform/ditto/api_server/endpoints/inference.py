@@ -45,15 +45,17 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import dataclasses
 import hashlib
 import json
 import logging
 import math
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, cast
 from uuid import UUID
 
 import httpx
@@ -65,6 +67,7 @@ from ditto.api_models.inference import (
     InferenceExchangeRequest,
     InferenceExchangeResponse,
 )
+from ditto.api_models.inference_concurrency_settings import CostCeilingMode
 from ditto.api_server.endpoints.validator import (
     ChainDep,
     SessionDep,
@@ -90,7 +93,9 @@ from ditto.db.queries.inference import (
     InferenceDecline,
     activate_inference_grant,
     begin_inference_request,
+    cost_ceiling_active,
     finish_inference_request,
+    ledger_cost_headers,
 )
 from ditto.db.queries.inference_admission import (
     record_inference_admission_rejection,
@@ -98,6 +103,7 @@ from ditto.db.queries.inference_admission import (
 from ditto.db.queries.validator_auth import (
     ValidatorRequestReplayError,
     consume_validator_nonce,
+    nonce_expires_at,
 )
 
 if TYPE_CHECKING:
@@ -117,8 +123,6 @@ _PROVIDER_RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _PROVIDER_RETRY_AFTER_MAX_SECONDS = 5
 _CONFIRMATION_READER_BACKPRESSURE_MAX_ATTEMPTS = 1
 _CONFIRMATION_READER_BACKPRESSURE_MAX_ELAPSED_SECONDS = 80.0
-_CONFIRMATION_READER_RETRY_AFTER_MAX_SECONDS = 60
-_CONFIRMATION_READER_RETRY_AFTER_DEFAULT_SECONDS = 10
 
 # Bytes per token, for turning a request body into a token estimate.
 #
@@ -193,10 +197,19 @@ class InferenceDeclinedError(Exception):
     importing it back into an endpoint would close an import cycle.
     """
 
-    def __init__(self, decline: InferenceDecline, *, lane: str) -> None:
+    def __init__(
+        self,
+        decline: InferenceDecline,
+        *,
+        lane: str,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(f"{lane} inference declined: {decline}")
         self.decline = decline
         self.lane = lane
+        # Authenticated terminal declines on a grant with a live cost ceiling
+        # carry ``X-Ditto-Ledger-Cost-Microusd`` (#3271); empty otherwise.
+        self.headers = headers or {}
 
 
 @dataclass(frozen=True)
@@ -245,169 +258,6 @@ def _provider_is_backpressure(response: httpx.Response) -> bool:
         response.status_code == 503
         and response.headers.get("Retry-After", "").strip() != ""
     )
-
-
-def _decode_provider_object_strict(response: httpx.Response) -> dict[str, Any] | None:
-    """Decode one provider object while rejecting duplicate keys at any depth."""
-
-    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        decoded: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in decoded:
-                raise ValueError("duplicate JSON object key")
-            decoded[key] = value
-        return decoded
-
-    def reject_nonfinite_constant(value: str) -> None:
-        raise ValueError(f"non-finite JSON constant: {value}")
-
-    def reject_negative_zero_integer(value: str) -> int:
-        if value.startswith("-") and int(value) == 0:
-            raise ValueError("negative zero integer")
-        return int(value)
-
-    try:
-        payload = json.loads(
-            response.content,
-            object_pairs_hook=reject_duplicate_keys,
-            parse_constant=reject_nonfinite_constant,
-            parse_int=reject_negative_zero_integer,
-        )
-    except ValueError:
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
-def _provider_backpressure_is_receipt_free(
-    response: httpx.Response,
-    *,
-    expected_model: str,
-    expected_provider: str,
-) -> bool:
-    """Prove a 429/503 has no completion, usage, cost, or provider receipt."""
-    if response.status_code not in {429, 503}:
-        return False
-    payload = _decode_provider_object_strict(response)
-    if payload is None:
-        return False
-    if set(payload) not in ({"error"}, {"error", "openrouter_metadata"}):
-        return False
-    error = payload.get("error")
-    if not isinstance(error, dict) or set(error) != {"code", "message"}:
-        return False
-    code = error.get("code")
-    message = error.get("message")
-    if (
-        type(code) is not int
-        or code != response.status_code
-        or not isinstance(message, str)
-        or not message.strip()
-    ):
-        return False
-    forbidden = {
-        "id",
-        "generation",
-        "generation_id",
-        "provider",
-        "choices",
-        "usage",
-        "cost",
-        "receipt",
-        "receipt_id",
-        "attempt",
-        "attempts",
-        "selected",
-        "billed",
-        "charged",
-    }
-
-    if "openrouter_metadata" in payload:
-        metadata = payload["openrouter_metadata"]
-        if not _provider_backpressure_metadata_is_pre_provider(
-            metadata,
-            expected_model=expected_model,
-            expected_provider=expected_provider,
-        ):
-            return False
-        payload = {
-            key: value for key, value in payload.items() if key != "openrouter_metadata"
-        }
-
-    def contains_receipt_field(value: Any) -> bool:
-        if isinstance(value, dict):
-            return any(
-                key in forbidden or contains_receipt_field(child)
-                for key, child in value.items()
-            )
-        if isinstance(value, list):
-            return any(contains_receipt_field(child) for child in value)
-        return False
-
-    return not contains_receipt_field(payload)
-
-
-def _provider_backpressure_metadata_is_pre_provider(
-    value: Any,
-    *,
-    expected_model: str,
-    expected_provider: str,
-) -> bool:
-    if not isinstance(value, dict) or set(value) != {
-        "requested",
-        "strategy",
-        "attempt",
-        "endpoints",
-    }:
-        return False
-    if (
-        not isinstance(value["requested"], str)
-        or value["requested"] != expected_model
-        or value["strategy"] != "direct"
-        or type(value["attempt"]) is not int
-        or value["attempt"] != 0
-    ):
-        return False
-    endpoints = value["endpoints"]
-    if not isinstance(endpoints, dict) or set(endpoints) != {"total", "available"}:
-        return False
-    available = endpoints["available"]
-    if (
-        type(endpoints["total"]) is not int
-        or not isinstance(available, list)
-        or not available
-        or endpoints["total"] != len(available)
-    ):
-        return False
-    for endpoint in available:
-        if not isinstance(endpoint, dict) or set(endpoint) != {
-            "provider",
-            "model",
-            "selected",
-        }:
-            return False
-        if (
-            not isinstance(endpoint["provider"], str)
-            or endpoint["provider"].casefold() != expected_provider.casefold()
-            or not isinstance(endpoint["model"], str)
-            or endpoint["model"] != expected_model
-            or type(endpoint["selected"]) is not bool
-            or endpoint["selected"]
-        ):
-            return False
-    return True
-
-
-def _confirmation_reader_backpressure_delay(response: httpx.Response) -> float:
-    raw = response.headers.get("Retry-After", "").strip()
-    try:
-        if not raw or not raw.isascii() or not raw.isdigit():
-            raise ValueError("Retry-After is not ASCII delay-seconds")
-        seconds = int(raw)
-    except ValueError:
-        seconds = _CONFIRMATION_READER_RETRY_AFTER_DEFAULT_SECONDS
-    if seconds <= 0:
-        seconds = _CONFIRMATION_READER_RETRY_AFTER_DEFAULT_SECONDS
-    return float(min(seconds, _CONFIRMATION_READER_RETRY_AFTER_MAX_SECONDS))
 
 
 @dataclass(frozen=True)
@@ -481,59 +331,6 @@ async def _post_provider_with_retry(
     except httpx.TransportError as error:
         raise _ProviderCallError(attempts=1, timed_out=False) from error
     return _ProviderResult(response=response, attempts=1)
-
-
-def _is_retryable_pre_provider_not_found(
-    response: httpx.Response, *, expected_model: str | None
-) -> bool:
-    """Recognize an unbilled OpenRouter route miss before any provider call."""
-    if response.status_code != 404 or not expected_model:
-        return False
-
-    payload = _decode_provider_object_strict(response)
-    if payload is None:
-        return False
-    error = payload.get("error")
-    error_code = error.get("code") if isinstance(error, dict) else None
-    if (
-        not isinstance(error_code, int)
-        or isinstance(error_code, bool)
-        or error_code != 404
-    ):
-        return False
-    metadata = payload.get("openrouter_metadata")
-    attempt = metadata.get("attempt") if isinstance(metadata, dict) else None
-    if (
-        not isinstance(metadata, dict)
-        or metadata.get("requested") != expected_model
-        or not isinstance(attempt, int)
-        or isinstance(attempt, bool)
-        or attempt != 0
-        or "attempts" in metadata
-    ):
-        return False
-    endpoints = metadata.get("endpoints")
-    available = endpoints.get("available") if isinstance(endpoints, dict) else None
-    if not isinstance(available, list) or not 1 <= len(available) <= 100:
-        return False
-    if any(
-        not isinstance(endpoint, dict) or endpoint.get("selected") is not False
-        for endpoint in available
-    ):
-        return False
-    return not any(
-        field in payload
-        for field in (
-            "id",
-            "generation",
-            "generation_id",
-            "model",
-            "provider",
-            "choices",
-            "usage",
-            "cost",
-        )
-    )
 
 
 async def _post_embedding_provider(
@@ -636,6 +433,27 @@ def _bounded_usage(payload: dict[str, Any]) -> tuple[int, int, int] | None:
     # Provider-supplied cost is intentionally ignored. The ticket pins catalog
     # prices and the trusted plane derives cost from validated token counts.
     return prompt, completion, 0
+
+
+def _bounded_reasoning_tokens(payload: dict[str, Any], completion: int) -> int | None:
+    """The provider's reasoning tokens, counted inside ``completion_tokens``.
+
+    The v13 cost ledger books answer tokens as completion minus reasoning
+    (#2972). Optional, so anything but an integer in [0, completion] is
+    omitted rather than refused.
+    """
+    usage = payload.get("usage")
+    details = (
+        usage.get("completion_tokens_details") if isinstance(usage, dict) else None
+    )
+    reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    if (
+        not isinstance(reasoning, int)
+        or isinstance(reasoning, bool)
+        or not 0 <= reasoning <= completion
+    ):
+        return None
+    return reasoning
 
 
 def _bounded_provider_cost(payload: dict[str, Any]) -> int | None:
@@ -769,6 +587,16 @@ def _public_provider_response(payload: dict[str, Any]) -> dict[str, Any]:
     logprobs = choice.get("logprobs")
     if logprobs is not None and not isinstance(logprobs, dict):
         raise HTTPException(status_code=502, detail="invalid provider response")
+    public_usage: dict[str, Any] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+    reasoning_tokens = _bounded_reasoning_tokens(payload, completion_tokens)
+    if reasoning_tokens is not None:
+        public_usage["completion_tokens_details"] = {
+            "reasoning_tokens": reasoning_tokens
+        }
     return {
         "id": response_id,
         "object": "chat.completion",
@@ -782,12 +610,25 @@ def _public_provider_response(payload: dict[str, Any]) -> dict[str, Any]:
                 "logprobs": logprobs,
             }
         ],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        },
+        "usage": public_usage,
     }
+
+
+# The scored ``bf16_price_order`` route: DeepInfra's bf16 endpoint (the
+# cheapest high-capacity ZDR endpoint) first, then Bedrock and Groq (which
+# carried the throughput route), then DekaLLM's bf16 endpoint, which also serves
+# logprobs. ``only`` pins the same set, so a fallback cannot land on a 4-bit or
+# fp8 endpoint the way the throughput sort can. Mirrored by the Go relay.
+_BF16_PRICE_ORDER_PROVIDERS = ("deepinfra", "amazon-bedrock", "groq", "dekallm")
+
+
+def _effective_scored_provider_routing(routing: str, ticket_purpose: str | None) -> str:
+    """Resolve the board mode for one ticket: canary mode moves only canaries."""
+    if routing == "bf16_price_order":
+        return "bf16_price_order"
+    if routing == "bf16_price_order_canary" and ticket_purpose == "benchmark_canary":
+        return "bf16_price_order"
+    return "throughput"
 
 
 def _provider_preferences(
@@ -795,7 +636,30 @@ def _provider_preferences(
     routing_mode: str,
     provider: str,
     quantization: str | None,
+    scored_routing: str = "throughput",
+    model: str | None = None,
 ) -> dict[str, Any]:
+    if routing_mode == "aggregate_throughput" and model == "z-ai/glm-5.3-flash":
+        return {
+            # Bench v19+ main model (and frontier oracle): price-ordered across
+            # all healthy ZDR endpoints (Relace -> OpenInference -> Wafer ->
+            # Fireworks Flex -> DeepInfra, 32 ZDR endpoints) without applying
+            # GPT-OSS-20B's bf16 allowlist. Mirrored by the Go relay.
+            "sort": "price",
+            "ignore": ["coreweave"],
+            "allow_fallbacks": True,
+            "data_collection": "deny",
+            "zdr": True,
+        }
+    if routing_mode == "aggregate_throughput" and scored_routing == "bf16_price_order":
+        return {
+            "order": list(_BF16_PRICE_ORDER_PROVIDERS),
+            "only": list(_BF16_PRICE_ORDER_PROVIDERS),
+            "ignore": ["coreweave"],
+            "allow_fallbacks": True,
+            "data_collection": "deny",
+            "zdr": True,
+        }
     if routing_mode == "aggregate_throughput":
         return {
             # Normal traffic optimizes for the throughput miners actually feel.
@@ -874,6 +738,77 @@ def _phase_error_code(error: HTTPException) -> str:
     }.get(detail, "provider_unavailable")
 
 
+_PROVIDER_CONTEXT_LENGTH_EXCEEDED_CODE = "provider_context_length_exceeded"
+
+
+_CONTEXT_LIMIT = re.compile(r"maximum context length is (\d+) tokens\b")
+_SPLIT_COUNTS = re.compile(r"\(([^()]*\b(?:in the completion|in the output)[^()]*)\)")
+_INPUT_COUNT = re.compile(r"(\d+) (?:in the messages|of [a-z ]*input)\b")
+
+
+def _split_context_input_exceeds_limit(message: str) -> bool:
+    """Mirror splitContextCounts: is the stated input alone over the limit?
+
+    Reads OpenAI's ``(I in the messages, C in the completion)`` and
+    OpenRouter's ``(T of text input, U of tool input, O in the output)``.
+    """
+    limit = _CONTEXT_LIMIT.search(message)
+    split = _SPLIT_COUNTS.search(message)
+    if limit is None or split is None:
+        return False
+    counts = _INPUT_COUNT.findall(split.group(1))
+    return bool(counts) and sum(int(count) for count in counts) > int(limit.group(1))
+
+
+def _strict_error_envelope(decoded: dict[str, Any], error: dict[str, Any]) -> bool:
+    """Mirror providerErrorEnvelope's shape check for an HTTP 200 body."""
+    if not set(decoded) <= {"error", "id"}:
+        return False
+    if "id" in decoded and not (isinstance(decoded["id"], str) and decoded["id"]):
+        return False
+    if not set(error) <= {"code", "message", "metadata"}:
+        return False
+    if "metadata" in error and not isinstance(error["metadata"], dict):
+        return False
+    message = error.get("message")
+    return isinstance(message, str) and bool(message)
+
+
+def _provider_context_length_exceeded(status_code: int, decoded: object) -> bool:
+    """Mirror providerContextLengthExceeded for a provider rejection.
+
+    The input alone is longer than the model's context window: every provider
+    refuses the same harness bytes, so the request is the harness's, not the
+    route's. A window overflowed only by the requested completion is not. The
+    rejection arrives as an HTTP 400 or an HTTP 200 envelope carrying code 400.
+    """
+    if status_code not in (200, 400) or not isinstance(decoded, dict):
+        return False
+    error = decoded.get("error")
+    if not isinstance(error, dict):
+        return False
+    if status_code == 200 and not _strict_error_envelope(decoded, error):
+        return False
+    code = error.get("code")
+    if not isinstance(code, int) or isinstance(code, bool) or code != 400:
+        return False
+    metadata = error.get("metadata")
+    texts = [error.get("message")]
+    if isinstance(metadata, dict):
+        texts.append(metadata.get("raw"))
+    for text in texts:
+        if not isinstance(text, str):
+            continue
+        message = text.lower()
+        if "maximum context length" not in message:
+            continue
+        if "in the completion" not in message and "in the output" not in message:
+            return True
+        if _split_context_input_exceeds_limit(message):
+            return True
+    return False
+
+
 async def _complete_chat_with_recovery(
     client: httpx.AsyncClient,
     config: InferenceProxyConfig,
@@ -894,6 +829,8 @@ async def _complete_chat_with_recovery(
         routing_mode=config.routing_mode,
         provider=expected_provider,
         quantization=expected_quantization,
+        scored_routing=config.scored_provider_routing,
+        model=model,
     )
     phases.append(
         (
@@ -940,6 +877,10 @@ async def _complete_chat_with_recovery(
             decoded = None
         router_attempts += _openrouter_attempt_count(decoded)
         last_provider = _openrouter_last_attempted_provider(decoded) or last_provider
+        if _provider_context_length_exceeded(response.status_code, decoded):
+            last_timed_out = False
+            last_code = _PROVIDER_CONTEXT_LENGTH_EXCEEDED_CODE
+            continue
         if response.status_code >= 400:
             last_timed_out = response.status_code in {408, 504}
             last_code = f"upstream_http_{response.status_code}"
@@ -1890,7 +1831,11 @@ async def exchange_inference_grant(
                 nonce=payload.nonce,
                 validator_hotkey=payload.validator_hotkey,
                 now=now,
-                expires_at=now + _EXCHANGE_MAX_AGE,
+                expires_at=nonce_expires_at(
+                    now=now,
+                    requested_at=payload.requested_at,
+                    max_age=_EXCHANGE_MAX_AGE,
+                ),
             )
         except ValidatorRequestReplayError as error:
             raise HTTPException(
@@ -1921,6 +1866,14 @@ async def exchange_inference_grant(
         grant.embedding_token_budget
     )
     response.headers["X-Ditto-Max-Output-Tokens"] = str(config.max_output_tokens)
+    # The run's cost ceiling (#3271), only when one is stamped and live, so an
+    # off-mode exchange is byte-identical to today's.
+    ceiling_live = cost_ceiling_active(grant)
+    if ceiling_live:
+        response.headers["X-Ditto-Cost-Ceiling-Microusd"] = str(
+            grant.cost_ceiling_microusd
+        )
+        response.headers["X-Ditto-Cost-Ceiling-Mode"] = grant.cost_ceiling_mode
     return InferenceExchangeResponse(
         grant_id=grant.grant_id,
         bearer=bearer,
@@ -1935,7 +1888,47 @@ async def exchange_inference_grant(
         embedding_request_budget=grant.embedding_request_budget,
         embedding_token_budget=grant.embedding_token_budget,
         max_output_tokens=config.max_output_tokens,
+        decision_model=grant.decision_model,
+        decision_request_budget=(
+            grant.decision_request_budget if grant.decision_model else None
+        ),
+        decision_token_budget=(
+            grant.decision_token_budget if grant.decision_model else None
+        ),
+        seed_model=grant.seed_model,
+        seed_cost_ceiling_microusd=(
+            grant.seed_cost_ceiling_microusd
+            if grant.seed_model and (grant.seed_cost_ceiling_microusd or 0) > 0
+            else None
+        ),
+        seed_request_budget=(
+            grant.seed_request_budget
+            if grant.seed_model and (grant.seed_request_budget or 0) > 0
+            else None
+        ),
+        seed_token_budget=(
+            grant.seed_token_budget
+            if grant.seed_model and (grant.seed_token_budget or 0) > 0
+            else None
+        ),
+        cost_ceiling_microusd=grant.cost_ceiling_microusd if ceiling_live else None,
+        cost_ceiling_mode=(
+            cast("CostCeilingMode", grant.cost_ceiling_mode) if ceiling_live else None
+        ),
     )
+
+
+def _decline_headers(decline: InferenceDecline, grant: Any) -> dict[str, str]:
+    """Ledger evidence for an authenticated decline (#3271).
+
+    ``UNATTRIBUTED`` is the pre-authentication refusal and must reveal nothing
+    about the grant. Every other decline was reached by a caller holding the
+    bearer, and ``grant`` is the identity-mapped row the admission lock
+    refreshed, so its ledger total is the current settled figure.
+    """
+    if decline is InferenceDecline.UNATTRIBUTED:
+        return {}
+    return ledger_cost_headers(grant)
 
 
 async def _remember_admission_rejection(
@@ -1969,6 +1962,21 @@ async def _remember_admission_rejection(
             )
     except Exception:
         logger.exception("inference admission rejection was not recorded")
+
+
+def _with_ledger_headers(
+    failure: HTTPException, ledger_headers: dict[str, str]
+) -> HTTPException:
+    """Merge the settled ledger evidence into a provider-failure response.
+
+    The relay stamps ``X-Ditto-Ledger-Cost-Microusd`` before it writes a
+    provider failure, so the broker's cost-ceiling evidence (#3271) arrives on
+    every proxied response; this keeps the Python mirror identical. Existing
+    headers such as ``Retry-After`` are kept.
+    """
+    if ledger_headers:
+        failure.headers = {**(failure.headers or {}), **ledger_headers}
+    return failure
 
 
 @router.post("/chat/completions")
@@ -2148,9 +2156,30 @@ async def proxy_chat_completions(
         # here was a spent token budget, which reached the broker as 4100 and
         # was retried until the run died with hours left on the lease.
         if isinstance(reserved, InferenceDecline):
-            raise InferenceDeclinedError(reserved, lane="inference")
+            raise InferenceDeclinedError(
+                reserved, lane="inference", headers=_decline_headers(reserved, grant)
+            )
+        from sqlalchemy import select
+
+        from ditto.db.models import ValidatorTicket
+
+        ticket_purpose = await session.scalar(
+            select(ValidatorTicket.purpose).where(
+                ValidatorTicket.agent_id == reserved[0].agent_id,
+                ValidatorTicket.bench_version == reserved[0].bench_version,
+                ValidatorTicket.validator_hotkey == reserved[0].validator_hotkey,
+            )
+        )
 
     reserved_grant = reserved[0]
+    live_config = await _resolve_admission_config(request, config)
+    config = dataclasses.replace(
+        config,
+        scored_provider_routing=_effective_scored_provider_routing(
+            live_config.scored_provider_routing,
+            str(ticket_purpose) if ticket_purpose is not None else None,
+        ),
+    )
     upstream_payload = _locked_upstream_payload(
         payload,
         model=model,
@@ -2171,6 +2200,8 @@ async def proxy_chat_completions(
     openrouter_attempts = 0
     fallback_phase = 0
     terminal_error_code: str | None = None
+    # Raised only after settlement, so it carries the ledger evidence too.
+    provider_failure: HTTPException | None = None
     try:
         recovered = await _complete_chat_with_recovery(
             request.app.state.inference_client,
@@ -2198,14 +2229,23 @@ async def proxy_chat_completions(
         timed_out = error.timed_out
         upstream_provider = error.upstream_provider
         route_observable = error.route_observable
-        detail = (
-            "inference provider timed out"
-            if timed_out
-            else "inference provider unavailable"
-        )
-        raise HTTPException(
-            status_code=504 if timed_out else 502, detail=detail
-        ) from error
+        if terminal_error_code == _PROVIDER_CONTEXT_LENGTH_EXCEEDED_CODE:
+            # Brokers charge a 413 from this route to the harness
+            # (inference_request_rejected:request_too_large), as on the relay.
+            provider_failure = HTTPException(
+                status_code=413,
+                detail="request exceeds the model's maximum context length",
+            )
+        else:
+            detail = (
+                "inference provider timed out"
+                if timed_out
+                else "inference provider unavailable"
+            )
+            provider_failure = HTTPException(
+                status_code=504 if timed_out else 502, detail=detail
+            )
+        provider_failure.__cause__ = error
     finally:
         finished_at = datetime.now(UTC)
         async with session_maker() as session, session.begin():
@@ -2231,6 +2271,7 @@ async def proxy_chat_completions(
             from ditto.db.models import InferenceGrant
 
             observed_grant = await session.get(InferenceGrant, x_ditto_grant)
+            ledger_headers = ledger_cost_headers(observed_grant)
             if observed_grant is not None and route_observable:
                 await record_route_observation(
                     session,
@@ -2242,13 +2283,19 @@ async def proxy_chat_completions(
                     timed_out=timed_out,
                     now=finished_at,
                 )
+    if provider_failure is not None:
+        raise _with_ledger_headers(provider_failure, ledger_headers)
     if not deliverable or raw is None:
-        raise HTTPException(status_code=409, detail="inference grant is no longer live")
+        raise HTTPException(
+            status_code=409,
+            detail="inference grant is no longer live",
+            headers=ledger_headers or None,
+        )
     return Response(
         content=raw,
         status_code=200,
         media_type="application/json",
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store", **ledger_headers},
     )
 
 
@@ -2397,7 +2444,9 @@ async def proxy_embeddings(
         # a fleet that has not learned about backpressure still backs off and
         # survives. Every other refusal now carries its own code as well.
         if isinstance(reserved, InferenceDecline):
-            raise InferenceDeclinedError(reserved, lane="embedding")
+            raise InferenceDeclinedError(
+                reserved, lane="embedding", headers=_decline_headers(reserved, grant)
+            )
 
     status = "failed"
     prompt_tokens = 0
@@ -2405,6 +2454,8 @@ async def proxy_embeddings(
     timed_out = False
     upstream_attempts = 0
     terminal_error_code: str | None = None
+    # Raised only after settlement, so it carries the ledger evidence too.
+    provider_failure: HTTPException | None = None
     started = time.monotonic()
     try:
         provider_result = await _post_embedding_provider(
@@ -2463,9 +2514,13 @@ async def proxy_embeddings(
             if timed_out
             else "embedding provider unavailable"
         )
-        raise HTTPException(
+        provider_failure = HTTPException(
             status_code=504 if timed_out else 502, detail=detail
-        ) from error
+        )
+        provider_failure.__cause__ = error
+    except HTTPException as error:
+        # The oversize, provider-status and invalid-response failures above.
+        provider_failure = error
     finally:
         finished_at = datetime.now(UTC)
         async with session_maker() as session, session.begin():
@@ -2477,9 +2532,12 @@ async def proxy_embeddings(
                 status=status,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=0,
-                # Catalog price is $0.004 / 1M input tokens. Provider-reported
+                # The grant-stamped catalog price ($0.004 / 1M input tokens
+                # unless an operator stamped otherwise). Provider-reported
                 # direct cost is intentionally not trusted.
-                cost_microusd=round(prompt_tokens * 0.004),
+                cost_microusd=round(
+                    prompt_tokens * reserved[0].embedding_price_microusd_per_token
+                ),
                 usage_available=status == "completed",
                 now=finished_at,
                 upstream_provider=config.embedding_provider,
@@ -2488,13 +2546,22 @@ async def proxy_embeddings(
                 upstream_attempts=upstream_attempts,
                 terminal_error_code=terminal_error_code,
             )
+            ledger_headers = ledger_cost_headers(
+                await session.get(InferenceGrant, x_ditto_grant)
+            )
+    if provider_failure is not None:
+        raise _with_ledger_headers(provider_failure, ledger_headers)
     if not deliverable or raw is None:
-        raise HTTPException(status_code=409, detail="embedding grant is no longer live")
+        raise HTTPException(
+            status_code=409,
+            detail="embedding grant is no longer live",
+            headers=ledger_headers or None,
+        )
     return Response(
         content=raw,
         status_code=200,
         media_type="application/json",
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store", **ledger_headers},
     )
 
 
@@ -2581,7 +2648,27 @@ def _locked_confirmation_chat_payload(
             "require_parameters": True,
             "data_collection": "deny",
         }
-    if provider != expected_provider:
+    # ``zdr`` may arrive set to exactly ``True`` or not at all; the comparison
+    # ignores it and the outbound block always carries it. Before this the lock
+    # compared the incoming block with ``expected_provider`` -- which never
+    # contains ``zdr`` -- so a caller that sent the very value this function
+    # then forces was refused. #3167 made the scorer's judge do exactly that,
+    # and every judge request since v0.397.0 was 403'd here before reaching
+    # OpenRouter: the 403 carries no receipt, the judge lane poisons, and the
+    # bundle fails as ``longmem_eval_accounting_judge_meter_unavailable`` with
+    # nothing admitted against the judge grant (ditto-subnet#3214). The scorer
+    # sends it because its judge can also address OpenRouter directly, where
+    # nothing else would add it; accepting it here keeps both routes correct.
+    # ``zdr: False`` and any other value are still refused: tolerating an
+    # explicit opt-out would be silently overridden below, and a lock that
+    # quietly rewrites what a caller asked for is worse than one that refuses.
+    if not isinstance(provider, dict) or provider.get("zdr", True) is not True:
+        raise HTTPException(
+            status_code=403, detail="confirmation route is not permitted"
+        )
+    if {key: value for key, value in provider.items() if key != "zdr"} != (
+        expected_provider
+    ):
         raise HTTPException(
             status_code=403, detail="confirmation route is not permitted"
         )
@@ -2597,7 +2684,9 @@ def _locked_confirmation_chat_payload(
     upstream = dict(without_provider)
     # Same sanitization as the ordinary scoring lane. The reader uses that
     # lane's throughput aggregate; forwarding gpt-oss aliases still hard-400s.
-    # The official judge stays Azure-pinned.
+    # The official judge is pinned to a single ZDR provider (Together);
+    # AtlasCloud and Baidu 404 under the zdr filter, and allow_fallbacks
+    # is false, so a non-ZDR provider would be a dead lane.
     for field in _DROPPED_REQUEST_FIELDS:
         upstream.pop(field, None)
     for field in (

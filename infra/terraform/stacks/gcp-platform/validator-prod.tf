@@ -59,6 +59,12 @@ resource "google_compute_subnetwork" "validator_prod" {
   network                  = module.network.network_id
   ip_cidr_range            = var.validator_prod_subnet_cidr
   private_ip_google_access = true
+
+  log_config {
+    aggregation_interval = "INTERVAL_5_MIN"
+    flow_sampling        = 0.1
+    metadata             = "EXCLUDE_ALL_METADATA"
+  }
 }
 
 # Hostile benchmark workloads must not have a network path to the Platform
@@ -154,6 +160,16 @@ resource "google_secret_manager_secret_iam_member" "validator_prod_wandb_access"
   count     = local.validator_prod_count
   project   = var.project
   secret_id = google_secret_manager_secret.validator_wandb_key[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.validator_prod[0].email}"
+}
+
+# The validator reads the chain through the same paid provider as Platform; the
+# public entrypoint refuses handshakes with HTTP 429 under load.
+resource "google_secret_manager_secret_iam_member" "validator_prod_subtensor_rpc_access" {
+  count     = local.validator_prod_count
+  project   = var.project
+  secret_id = google_secret_manager_secret.subtensor_archive_rpc_api_key.secret_id
   role      = "roles/secretmanager.secretAccessor"
   member    = "serviceAccount:${google_service_account.validator_prod[0].email}"
 }

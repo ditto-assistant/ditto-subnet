@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/ditto-assistant/dittobench-api/internal/netguard"
@@ -59,6 +60,12 @@ var ErrSeedStoreLockTimeout = errors.New("seed store lock timeout")
 
 const seedStoreLockTimeoutMessage = "seed exceeded 600s, aborted to release the store lock"
 
+// ErrSeedDeadlineExceeded marks a /seed call that ran out its own
+// seedTimeoutFor deadline while the caller's context was still live. It is
+// typed here, where the deadline is owned, so a run cancellation or an outer
+// run cap expiring mid-seed can never be mistaken for it.
+var ErrSeedDeadlineExceeded = errors.New("seed deadline exceeded")
+
 // envDuration reads a Go duration from key, returning def when unset, empty,
 // unparseable, or non-positive.
 func envDuration(key string, def time.Duration) time.Duration {
@@ -76,6 +83,7 @@ var client = netguard.Client(false)
 var sandboxClient = netguard.Client(true)
 
 type sandboxContextKey struct{}
+type authTokenContextKey struct{}
 
 // Configure sets the caller-supplied harness URL policy. allowPrivate=true is
 // for explicit local development; hosted deployments leave it false. Validator-
@@ -90,6 +98,24 @@ func TrustSandbox(ctx context.Context) context.Context {
 	return context.WithValue(ctx, sandboxContextKey{}, struct{}{})
 }
 
+// WithAuthToken attaches an optional per-run bearer token to /seed and /run
+// requests sent to a harness that enables caller authentication (such as the
+// frontier oracle harness). When unset or empty, no Authorization header is
+// added.
+func WithAuthToken(ctx context.Context, token string) context.Context {
+	if token == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, authTokenContextKey{}, token)
+}
+
+// AuthTokenFrom returns the per-run bearer token attached to ctx via
+// WithAuthToken, or an empty string if none is set.
+func AuthTokenFrom(ctx context.Context) string {
+	token, _ := ctx.Value(authTokenContextKey{}).(string)
+	return token
+}
+
 func clientFor(ctx context.Context) *http.Client {
 	if _, ok := ctx.Value(sandboxContextKey{}).(struct{}); ok {
 		return sandboxClient
@@ -97,26 +123,49 @@ func clientFor(ctx context.Context) *http.Client {
 	return client
 }
 
+// MemoryOnlyOracleCapability is advertised on GET /health by lean memory-only
+// frontier oracle harnesses. Only generator-frontier-oracle-v1 consults it to
+// skip building and sending the scored tool catalog and tool_endpoint; panel,
+// scored, and dueling runs always ignore it.
+const MemoryOnlyOracleCapability = "memory_only_oracle_v1"
+
 // Health probes <harnessURL>/health and returns nil on a 2xx response.
 func Health(ctx context.Context, harnessURL string) error {
+	_, err := HealthCapabilities(ctx, harnessURL)
+	return err
+}
+
+// HealthCapabilities probes <harnessURL>/health and returns any advertised
+// capability tokens on a 2xx JSON response. Legacy harnesses returning an empty
+// or non-JSON 2xx body succeed with a nil slice.
+func HealthCapabilities(ctx context.Context, harnessURL string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, healthTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, harnessURL+"/health", nil)
 	if err != nil {
-		return fmt.Errorf("build health request: %w", err)
+		return nil, fmt.Errorf("build health request: %w", err)
 	}
 	resp, err := clientFor(ctx).Do(req)
 	if err != nil {
-		return fmt.Errorf("harness unreachable: %w", err)
+		return nil, fmt.Errorf("harness unreachable: %w", err)
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if err != nil {
+		return nil, fmt.Errorf("read health response: %w", err)
+	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("harness health returned %d", resp.StatusCode)
+		return nil, fmt.Errorf("harness health returned %d", resp.StatusCode)
 	}
-	return nil
+	var payload struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	if len(bytes.TrimSpace(body)) > 0 && json.Unmarshal(body, &payload) == nil {
+		return payload.Capabilities, nil
+	}
+	return nil, nil
 }
 
 // WaitHealthy polls <harnessURL>/health until it returns 2xx or the deadline
@@ -163,12 +212,52 @@ func RunHarness(ctx context.Context, harnessURL string, ds protocol.Dataset, too
 	return out, nil
 }
 
-// v7SeedTimeout bounds a /seed call for bench_version >= 7 haystacks, which
-// are ~10x denser than the historical suites and can take a CPU-only embedder
-// well past the 5-minute default. An explicit DITTOBENCH_SEED_TIMEOUT still
-// applies to every version via the max() in seedTimeoutFor. Overridable via
-// DITTOBENCH_V7_SEED_TIMEOUT.
-var v7SeedTimeout = envDuration("DITTOBENCH_V7_SEED_TIMEOUT", 15*time.Minute)
+// v7SeedTimeout bounds a single /seed wave call for bench_version >= 7
+// haystacks. Raised to 30m (1800s) for SN-508 dedicated seeding-phase KG
+// extraction alongside a per-run cumulative seeding budget (45m canonical,
+// 30m generator rounds). Overridable via DITTOBENCH_V7_SEED_TIMEOUT.
+var v7SeedTimeout = envDuration("DITTOBENCH_V7_SEED_TIMEOUT", 30*time.Minute)
+
+// SeedBudget tracks cumulative wall-clock time spent inside POST /seed across
+// all waves of a single run (SN-508: 45m per canonical run, 30m per generator
+// round). A nil SeedBudget imposes no cumulative cap beyond each wave's own
+// per-call timeout.
+type SeedBudget struct {
+	mu      sync.Mutex
+	limit   time.Duration
+	elapsed time.Duration
+}
+
+// NewSeedBudget returns a cumulative /seed wall-clock budget. A non-positive
+// limit returns nil (unbounded cumulative time; per-wave timeout still holds).
+func NewSeedBudget(limit time.Duration) *SeedBudget {
+	if limit <= 0 {
+		return nil
+	}
+	return &SeedBudget{limit: limit}
+}
+
+// Remaining returns the wall-clock duration left in the cumulative /seed budget.
+func (b *SeedBudget) Remaining() time.Duration {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.elapsed >= b.limit {
+		return 0
+	}
+	return b.limit - b.elapsed
+}
+
+func (b *SeedBudget) consume(d time.Duration) {
+	if b == nil || d <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.elapsed += d
+	b.mu.Unlock()
+}
 
 // seedTimeoutFor selects the /seed deadline for a bench version: pre-v7 keeps
 // the historical timeout; v7 gets at least v7SeedTimeout (an operator-raised
@@ -189,8 +278,39 @@ func Seed(ctx context.Context, harnessURL string, req protocol.SeedRequest) (pro
 // SeedForVersion is Seed with the bench version's deadline envelope. The wire
 // bytes are identical to Seed for every version — only the client-side timeout
 // differs (v7 haystacks are much larger).
-func SeedForVersion(ctx context.Context, harnessURL string, req protocol.SeedRequest, benchVersion int) (protocol.SeedResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, seedTimeoutFor(benchVersion))
+func SeedForVersion(parent context.Context, harnessURL string, req protocol.SeedRequest, benchVersion int) (protocol.SeedResponse, error) {
+	return SeedForVersionWithBudget(parent, harnessURL, req, benchVersion, nil)
+}
+
+// SeedForVersionWithBudget runs SeedForVersion while enforcing an optional
+// cumulative /seed wall-clock budget across waves of a run (SN-508). Each wave
+// is bounded by min(seedTimeoutFor(benchVersion), budget.Remaining()), and
+// exhausting the cumulative budget returns ErrSeedDeadlineExceeded.
+func SeedForVersionWithBudget(
+	parent context.Context,
+	harnessURL string,
+	req protocol.SeedRequest,
+	benchVersion int,
+	budget *SeedBudget,
+) (protocol.SeedResponse, error) {
+	timeout := seedTimeoutFor(benchVersion)
+	if budget != nil {
+		remaining := budget.Remaining()
+		if remaining <= 0 {
+			return protocol.SeedResponse{}, fmt.Errorf("%w: cumulative seeding budget (%s) exhausted", ErrSeedDeadlineExceeded, budget.limit)
+		}
+		if remaining < timeout {
+			timeout = remaining
+		}
+	}
+	started := time.Now()
+	defer func() {
+		if budget != nil {
+			budget.consume(time.Since(started))
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	buf, err := marshalSeedRequest(req, benchVersion)
@@ -202,16 +322,19 @@ func SeedForVersion(ctx context.Context, harnessURL string, req protocol.SeedReq
 		return protocol.SeedResponse{}, fmt.Errorf("build seed request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if token := AuthTokenFrom(ctx); token != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	httpResp, err := clientFor(ctx).Do(httpReq)
 	if err != nil {
-		return protocol.SeedResponse{}, fmt.Errorf("post /seed: %w", err)
+		return protocol.SeedResponse{}, seedDeadlineError(parent, ctx, timeout, fmt.Errorf("post /seed: %w", err))
 	}
 	defer httpResp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
 	if err != nil {
-		return protocol.SeedResponse{}, fmt.Errorf("read /seed body: %w", err)
+		return protocol.SeedResponse{}, seedDeadlineError(parent, ctx, timeout, fmt.Errorf("read /seed body: %w", err))
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		var payload struct {
@@ -231,6 +354,24 @@ func SeedForVersion(ctx context.Context, harnessURL string, req protocol.SeedReq
 	return out, nil
 }
 
+// seedDeadlineError types err as ErrSeedDeadlineExceeded when the /seed
+// call's own deadline is what stopped it: ctx expired while parent did not,
+// and ctx's deadline is strictly earlier than parent's. With equal deadlines
+// WithTimeout arms a separate child timer that can fire before the parent's
+// sets parent.Err(), and that expiry belongs to the caller, not to /seed.
+// Any other transport failure is returned unchanged.
+func seedDeadlineError(parent, ctx context.Context, timeout time.Duration, err error) error {
+	if parent.Err() != nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return err
+	}
+	if parentDeadline, ok := parent.Deadline(); ok {
+		if seedDeadline, _ := ctx.Deadline(); !seedDeadline.Before(parentDeadline) {
+			return err
+		}
+	}
+	return fmt.Errorf("%w after %s: %w", ErrSeedDeadlineExceeded, timeout, err)
+}
+
 // marshalSeedRequest keeps every historical request byte-identical while V9
 // removes wave metadata and makes all collection fields explicit arrays. This
 // is a wire-only shape; the canonical SeedRequest remains the artifact model.
@@ -239,10 +380,11 @@ func marshalSeedRequest(req protocol.SeedRequest, benchVersion int) ([]byte, err
 		return json.Marshal(req)
 	}
 	type v9SeedRequest struct {
-		UserID   string                 `json:"user_id"`
-		Pairs    []protocol.MemoryPair  `json:"pairs"`
-		Subjects []protocol.Subject     `json:"subjects"`
-		Links    []protocol.SubjectLink `json:"links"`
+		UserID               string                 `json:"user_id"`
+		Pairs                []protocol.MemoryPair  `json:"pairs"`
+		Subjects             []protocol.Subject     `json:"subjects"`
+		Links                []protocol.SubjectLink `json:"links"`
+		SeedInferenceBaseURL string                 `json:"seed_inference_base_url,omitempty"`
 	}
 	if req.Pairs == nil {
 		req.Pairs = []protocol.MemoryPair{}
@@ -253,7 +395,13 @@ func marshalSeedRequest(req protocol.SeedRequest, benchVersion int) ([]byte, err
 	if req.Links == nil {
 		req.Links = []protocol.SubjectLink{}
 	}
-	return json.Marshal(v9SeedRequest{UserID: req.UserID, Pairs: req.Pairs, Subjects: req.Subjects, Links: req.Links})
+	return json.Marshal(v9SeedRequest{
+		UserID:               req.UserID,
+		Pairs:                req.Pairs,
+		Subjects:             req.Subjects,
+		Links:                req.Links,
+		SeedInferenceBaseURL: req.SeedInferenceBaseURL,
+	})
 }
 
 // CaseOptions carries the optional observed-execution per-case wire fields: a
@@ -505,6 +653,9 @@ func runAttempt(ctx context.Context, harnessURL string, buf []byte) (protocol.Ru
 		return protocol.RunResponse{}, finish("request_build_error", 0), false, fmt.Errorf("build run request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if token := AuthTokenFrom(ctx); token != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	httpResp, err := clientFor(ctx).Do(httpReq)
 	if err != nil {

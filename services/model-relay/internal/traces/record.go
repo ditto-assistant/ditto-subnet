@@ -48,6 +48,8 @@ const (
 const (
 	KindChat      = "chat"
 	KindEmbedding = "embedding"
+	KindDecision  = "decision"  // the dark decision-model lane (System One)
+	KindSeedChat  = "seed_chat" // dedicated POST /seed chat lane (SN-508)
 )
 
 // Record is one captured call. Fields are JSON with stable snake_case names;

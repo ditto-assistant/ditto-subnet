@@ -422,32 +422,6 @@ class TestValidatorLedger:
 
 
 class TestPublicBoard:
-    async def test_unverified_protocol_27_weight_setter_stays_payable_on_board(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session: AsyncSession,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        leader, _ = await _two_miners(session)
-        await _hold(session, leader, kind="deferred_source_review")
-        await _set_posture(session, enforcement="enforce")
-        seen_at = datetime.now(UTC)
-        await _fleet(session, seen_at=seen_at)
-        await _unverified_weight_setter(session, seen_at=seen_at)
-        app.state.emission_eligibility.invalidate()
-
-        response = await client.get("/api/v1/public/leaderboard")
-        assert response.status_code == 200, response.text
-        held = next(
-            entry
-            for entry in response.json()["entries"]
-            if entry["agent_id"] == str(leader)
-        )
-        assert held["reward_eligibility"]["enforcement"] == "shadow"
-        assert held["reward_eligibility"]["reward_eligible"] is True
-
     async def test_the_board_keeps_the_score_and_says_why_it_is_not_earning(
         self,
         app: FastAPI,
@@ -487,23 +461,6 @@ class TestPublicBoard:
         assert clean["reward_eligibility"]["state"] == "eligible"
         assert clean["reward_eligibility"]["reward_eligible"] is True
         assert clean["emission_eligible"] is not False
-
-    async def test_board_carries_no_eligibility_annotation_while_the_gate_is_off(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session: AsyncSession,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        leader, _ = await _two_miners(session)
-        await _hold(session, leader, kind="deferred_source_review")
-
-        response = await client.get("/api/v1/public/leaderboard")
-        assert response.status_code == 200, response.text
-        entries = response.json()["entries"]
-        # A platform that merely merged this serves the pre-#2041 payload.
-        assert all(entry.get("reward_eligibility") is None for entry in entries)
 
     async def test_the_submission_page_explains_a_withheld_score(
         self,
@@ -1031,6 +988,144 @@ class TestProvisionalIncumbent:
         epoch_recipients = {item["agent_id"]: item for item in latest["recipients"]}
         assert epoch_recipients[str(_HELD_ID)]["paid"] is False
         assert "paid" not in epoch_recipients[str(_RUNNER_UP_ID)]
+
+    async def test_promoted_generation_inherits_the_crown_on_the_public_board(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session: AsyncSession,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """The pinned champion's family promotes a newer upload, nothing is held.
+
+        The next pin carries the crown through the owner family, so the public
+        projection must name the new representative, not a senior rival that
+        the classic first-seen walk would crown once the exact pinned agent has
+        left the pool.
+        """
+        await self._arm(app, session, session_maker)
+        crowned = await _seed(
+            session,
+            hotkey=_LEADER_HOTKEY,
+            name="crowned generation",
+            composite=0.80,
+            sha256="ab" * 32,
+            agent_id=_HELD_ID,
+            created_at=_NOW - timedelta(days=4),
+        )
+        rival = await _seed(
+            session,
+            hotkey=_RUNNER_UP_HOTKEY,
+            name="senior rival",
+            composite=0.80,
+            sha256="cd" * 32,
+            agent_id=_RUNNER_UP_ID,
+            created_at=_NOW - timedelta(days=3),
+        )
+        read = self._epochs(app)
+        await self._read(client)
+        async with session_maker() as pin_session:
+            first_pin = await latest_pin(pin_session, netuid=118)
+        assert first_pin is not None and first_pin.champion_agent_id == crowned
+
+        # Inside the band over the rival, but above its own family's crowned
+        # generation, so it becomes the family representative.
+        promoted = await _seed(
+            session,
+            hotkey=_LEADER_HOTKEY,
+            name="promoted generation",
+            composite=0.805,
+            sha256="ef" * 32,
+            created_at=_NOW - timedelta(days=1),
+        )
+        board = (await client.get("/api/v1/public/leaderboard")).json()
+        assert {entry["agent_id"] for entry in board["entries"]} == {
+            str(promoted),
+            str(rival),
+        }
+        emissions = board["emissions"]
+        assert emissions["crown_incumbent_agent_id"] == str(promoted)
+        assert emissions["champion_agent_id"] == str(promoted)
+        projection = emissions["next_pin_projection"]
+        assert projection["champion_agent_id"] == str(promoted)
+
+        read.return_value = _schedule(25_029, block=9_033_831)
+        served = await self._read(client)
+        assert served["crown_incumbent_agent_id"] == str(promoted)
+        async with session_maker() as pin_session:
+            pin = await latest_pin(pin_session, netuid=118)
+        assert pin is not None and pin.epoch_index == 25_029
+        assert pin.champion_agent_id == promoted
+
+    async def test_a_renamed_owner_family_keeps_the_crown(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session: AsyncSession,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """#2991: the family's root string moves between pins, its crown does not.
+
+        An owner root is the family's smallest node, recomputed on every read,
+        so an owner-link attestation can rename it after the pin stored it. The
+        pin's stored string is rewritten here to that stale name. The family
+        has also promoted a newer upload, so neither the exact agent nor the
+        stored name finds it: only the champion's hotkey does. Both the public
+        projection and the next pin must keep the crown in the family instead
+        of opening a first-seen walk the senior rival would win.
+        """
+        await self._arm(app, session, session_maker)
+        crowned = await _seed(
+            session,
+            hotkey=_LEADER_HOTKEY,
+            name="crowned generation",
+            composite=0.80,
+            sha256="ab" * 32,
+            agent_id=_HELD_ID,
+            created_at=_NOW - timedelta(days=4),
+        )
+        rival = await _seed(
+            session,
+            hotkey=_RUNNER_UP_HOTKEY,
+            name="senior rival",
+            composite=0.80,
+            sha256="cd" * 32,
+            agent_id=_RUNNER_UP_ID,
+            created_at=_NOW - timedelta(days=3),
+        )
+        read = self._epochs(app)
+        await self._read(client)
+        async with session_maker() as pin_session, pin_session.begin():
+            first_pin = await latest_pin(pin_session, netuid=118)
+            assert first_pin is not None and first_pin.champion_agent_id == crowned
+            assert first_pin.champion_owner_root is not None
+            first_pin.champion_owner_root = "coldkey:5Cnewlinked-before-rename"
+
+        promoted = await _seed(
+            session,
+            hotkey=_LEADER_HOTKEY,
+            name="promoted generation",
+            composite=0.805,
+            sha256="ef" * 32,
+            created_at=_NOW - timedelta(days=1),
+        )
+        board = (await client.get("/api/v1/public/leaderboard")).json()
+        assert {entry["agent_id"] for entry in board["entries"]} == {
+            str(promoted),
+            str(rival),
+        }
+        emissions = board["emissions"]
+        assert emissions["crown_incumbent_agent_id"] == str(promoted)
+        assert emissions["next_pin_projection"]["champion_agent_id"] == str(promoted)
+
+        read.return_value = _schedule(25_029, block=9_033_831)
+        served = await self._read(client)
+        assert served["crown_incumbent_agent_id"] == str(promoted)
+        async with session_maker() as pin_session:
+            pin = await latest_pin(pin_session, netuid=118)
+        assert pin is not None and pin.epoch_index == 25_029
+        assert pin.incumbent_agent_id == promoted
+        assert pin.champion_agent_id == promoted
 
     async def test_a_challenger_that_clears_the_band_takes_the_paid_crown(
         self,

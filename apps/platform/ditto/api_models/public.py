@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ditto.api_models.benchmark_capacity import BenchmarkAdmission
 from ditto.api_models.benchmark_progress import BenchmarkProgressStage
 from ditto.api_models.confirmation_progress import ConfirmationProgressStage
+from ditto.api_models.era_change import PublicEraChange
 from ditto.api_models.gate_evidence import PublicGateEvidence
 from ditto.api_models.name_claim import PublicNameHandle
 from ditto.api_models.retry_state import RetryDisposition, RetryState
@@ -369,6 +370,22 @@ class PublicTokenEfficiency(BaseModel):
         return self
 
 
+class PublicAuditPairCounts(BaseModel):
+    """One run's reproduce-under-transform audit outcome counts (public).
+
+    Sufficient statistics: a reader sums them across runs and validators. The
+    discordant direction (``base_only`` vs ``transform_only``) is what the
+    transform-audit gate factor charges.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    both_correct: Annotated[int, Field(ge=0)]
+    base_only: Annotated[int, Field(ge=0)]
+    transform_only: Annotated[int, Field(ge=0)]
+    both_wrong: Annotated[int, Field(ge=0)]
+
+
 class PublicBenchmarkQualityFactor(BaseModel):
     """One public-safe input to the scorer-owned benchmark quality multiplier."""
 
@@ -378,6 +395,213 @@ class PublicBenchmarkQualityFactor(BaseModel):
     multiplier: Annotated[float | None, Field(default=None, ge=0.0, le=1.0)] = None
     audit_count: Annotated[int | None, Field(default=None, ge=0)] = None
     explanation: str
+
+
+DUELING_BREAKDOWN_FORMULA = "gate x ((1 - w x |U|) x datagen + w x sum col)"
+"""The bench 16..18 dueling composite (``challenge.DuelingComposite``)."""
+
+DUELING_HELD_OUT_BREAKDOWN_FORMULA = (
+    "gate x q x ((1 - w x |U|) x datagen + w x sum col)"
+)
+"""The bench v19+ dueling composite: ``w = 0.15`` and the datagen qualifier
+``q = min(1, datagen / 0.8)`` (``challenge.DuelingComposite``)."""
+
+
+class PublicDuelingColumn(BaseModel):
+    """One generator-slice column of a bench v16+ run, as aggregates only.
+
+    Mirrors the Backroom canary read: no owner key, no generator submission
+    id, no case text. ``self_masked`` says the column's generator belongs to
+    the scored agent's own owner, so the composite dropped it (its weight
+    returned to the datagen half).
+    """
+
+    column_id: Annotated[str, Field(pattern=r"^c[0-9]{1,2}$")]
+    grading_bench_version: Annotated[int | None, Field(default=None, ge=1)] = None
+    n: Annotated[int, Field(ge=0, description="Executed cases in this column.")]
+    sum: Annotated[float, Field(ge=0.0, description="Sum of the column's case scores.")]
+    mean: Annotated[
+        float, Field(ge=0.0, le=1.0, description="``sum / n`` (0 with no cases).")
+    ]
+    substituted: Annotated[
+        bool,
+        Field(
+            description=(
+                "The pinned generator failed and the public default generator "
+                "filled this column."
+            )
+        ),
+    ]
+    public_default: Annotated[
+        bool,
+        Field(description="The column's pinned generator is the public default."),
+    ]
+    self_masked: Annotated[
+        bool,
+        Field(
+            description=(
+                "Owned by the scored agent's own owner, so excluded from ``U`` "
+                "(an agent never scores on its owner's generator)."
+            )
+        ),
+    ]
+    contribution: Annotated[
+        float,
+        Field(
+            ge=0.0,
+            le=1.0,
+            description="``w x mean`` when counted, 0 when self-masked.",
+        ),
+    ]
+
+
+class PublicDuelingBreakdown(BaseModel):
+    """Bench v16+ arithmetic from the datagen half and slice to the composite.
+
+    Projected by Platform from the stored, ingestion-validated
+    ``scores.dueling`` aggregates and the ``priced_cost`` gate evidence. It is
+    a read-side explanation only: the signed composite is authoritative and
+    nothing here feeds ranking, weights or ingestion.
+    """
+
+    formula: str = DUELING_BREAKDOWN_FORMULA
+    season_id: str
+    season_index: Annotated[int, Field(ge=0)]
+    datagen_raw: Annotated[
+        float, Field(ge=0.0, le=1.0, description="The datagen half's raw mean.")
+    ]
+    datagen_gate: Annotated[
+        float,
+        Field(
+            ge=0.0,
+            le=1.0,
+            description=(
+                "The run's whole composite gate (quality gates times the "
+                "applied priced-cost factor)."
+            ),
+        ),
+    ]
+    column_weight: Annotated[
+        float,
+        Field(ge=0.0, le=1.0, description="``w``: 0.1 on bench 16..18, 0.15 from 19."),
+    ]
+    datagen_qualifier: Annotated[
+        float | None,
+        Field(
+            ge=0.0,
+            le=1.0,
+            description=(
+                "Bench v19+ only: ``q = min(1, datagen_raw / 0.8)``, which "
+                "scales the whole composite so the public datagen half cannot "
+                "be skipped. Omitted below v19."
+            ),
+        ),
+    ] = Field(default=None, exclude_if=lambda value: value is None)
+    counted_columns: Annotated[
+        int, Field(ge=0, description="``|U|``: columns not self-masked.")
+    ]
+    datagen_share: Annotated[
+        float, Field(ge=0.0, le=1.0, description="``1 - w x |U|``.")
+    ]
+    generator_sum: Annotated[
+        float, Field(ge=0.0, le=1.0, description="``w x sum col`` over ``U``.")
+    ]
+    pre_gate_composite: Annotated[
+        float,
+        Field(
+            ge=0.0, le=1.0, description="``datagen_share x datagen + generator_sum``."
+        ),
+    ]
+    composite: Annotated[
+        float,
+        Field(
+            ge=0.0,
+            le=1.0,
+            description=(
+                "``datagen_gate x pre_gate_composite`` (times "
+                "``datagen_qualifier`` from v19), recomputed from the "
+                "aggregates; it reproduces the signed composite."
+            ),
+        ),
+    ]
+    composite_stderr: Annotated[float | None, Field(default=None, ge=0.0)] = None
+    priced_cost_applied_factor_bps: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            le=10_000,
+            description=(
+                "The priced-cost factor inside ``datagen_gate`` (10000 under "
+                "shadow or without complete accounting). Null when the run "
+                "recorded no priced cost."
+            ),
+        ),
+    ] = None
+    priced_cost_factor_bps: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            le=10_000,
+            description="The factor the published curve gives, applied or not.",
+        ),
+    ] = None
+    priced_cost_factor: Annotated[
+        float | None,
+        Field(
+            default=None,
+            ge=0.0,
+            le=1.0,
+            description="``priced_cost_applied_factor_bps / 10000``.",
+        ),
+    ] = None
+    priced_cost_posture: str | None = None
+    priced_cost_result: str | None = None
+    priced_cost_window: Annotated[str | None, Field(default=None, max_length=32)] = None
+    memory_factor_applied_factor_bps: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            le=10_000,
+            description=(
+                "The P95 harness-memory factor inside ``datagen_gate`` when it "
+                "is applied. Null when no memory factor changed this score."
+            ),
+        ),
+    ] = None
+    memory_factor: Annotated[
+        float | None,
+        Field(
+            default=None,
+            ge=0.0,
+            le=1.0,
+            description="``memory_factor_applied_factor_bps / 10000``, when applied.",
+        ),
+    ] = None
+    memory_factor_p95_bytes: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            description="The run's time-weighted P95 harness memory, when applied.",
+        ),
+    ] = None
+    other_gate_factor: Annotated[
+        float | None,
+        Field(
+            default=None,
+            ge=0.0,
+            le=1.0,
+            description=(
+                "``datagen_gate / (priced_cost_factor x memory_factor)``: every "
+                "other gate combined (``memory_factor`` is 1 when not applied). "
+                "Null when the run recorded no priced cost or a factor is 0."
+            ),
+        ),
+    ] = None
+    columns: list[PublicDuelingColumn] = Field(default_factory=list)
 
 
 class PublicCompositeBreakdown(BaseModel):
@@ -605,7 +829,12 @@ class PublicLeaderboardFamily(BaseModel):
 
 
 class PublicCodingShadowScore(BaseModel):
-    """Aggregate-only Coding result; never ranking or weight authority."""
+    """Deprecated aggregate Coding result; the Coding competition is retired.
+
+    No endpoint produces this any more. It stays in the schema only so the
+    deprecated ``coding_shadow`` fields keep their published type until they
+    are removed.
+    """
 
     status: Literal["scheduled", "collecting", "complete", "stale"]
     score: Annotated[
@@ -728,6 +957,147 @@ class PublicRewardEligibility(BaseModel):
                 "``awaiting_next_window``: a clear takes effect at the next "
                 "window boundary and is never applied backwards, so no reward is "
                 "granted for the period spent under review."
+            ),
+        ),
+    ] = None
+
+
+class PublicSeasonRetest(BaseModel):
+    """Whether Ditto is re-scoring an expired bench v16+ agent, and why not.
+
+    A platform re-test (season catch-up or an ATH clear) is free to the
+    miner. Only scores taken in the live window rank or pay again.
+    """
+
+    state: Annotated[
+        Literal["queued", "not_queued"],
+        Field(
+            description=(
+                "``queued``: a re-test on the open season is queued or running. "
+                "``not_queued``: none is pending; ``reason`` says why."
+            )
+        ),
+    ]
+    reason: Annotated[
+        Literal[
+            "rotation",
+            "board",
+            "board_overflow",
+            "off_board",
+            "ath_clear",
+            "retested",
+            "over_budget",
+            "board_cap",
+            "below_board_floor",
+            "owner_has_better_agent",
+            "superseded_rerun",
+            "already_retested",
+            "unranked",
+            "catchup_disabled",
+            "not_considered",
+        ],
+        Field(
+            description=(
+                "Queued: ``rotation`` (the season-opening cohort), ``board`` "
+                "(paid or top-five catch-up), ``board_overflow`` (board agent "
+                "past the catch-up cap, within the per-season budget), "
+                "``off_board`` (off-board agent whose scores expired, within "
+                "the budget), ``ath_clear`` (its review hold was cleared). Not "
+                "queued: ``retested`` (a catch-up ran but did not restore a full "
+                "quorum in the window), ``over_budget`` (the season's catch-up "
+                "budget ran out; the next boundary reconsiders it), "
+                "``board_cap`` (past the board catch-up cap, before the budget "
+                "existed), ``below_board_floor`` (its last valid score is under "
+                "the lowest score on the board, so a re-test could not place "
+                "it), ``owner_has_better_agent`` (its owner already has a "
+                "better agent on the board), ``superseded_rerun`` (a newer run "
+                "of the same artifact stands for it), ``already_retested`` (it "
+                "already "
+                "had its one off-board catch-up on this bench version), "
+                "``unranked`` (its last quorum was not a full, positive run), "
+                "``catchup_disabled`` (season catch-up is switched off), "
+                "``not_considered`` (no boundary recorded a decision for it)."
+            )
+        ),
+    ]
+    dueling_season_id: Annotated[
+        UUID | None,
+        Field(
+            default=None,
+            description=(
+                "Queued: the open season it is re-scored on. Otherwise the "
+                "season whose boundary decided it."
+            ),
+        ),
+    ] = None
+    note: Annotated[str, Field(description="One plain sentence for the miner.")]
+
+
+class PublicSeasonExpiry(BaseModel):
+    """Why a bench v16+ row is shown although its scores left the live window.
+
+    Scores count for the dueling season they were taken in and the one after
+    (``current`` plus the provisional ``previous``); older ones expire from the
+    authoritative ledger by design, so the platform never pays to re-score the
+    board on every rotation. This label keeps such an agent visible instead of
+    dropping it, without changing any pin or weight. ``retest`` says whether a
+    free, bounded platform re-test (season catch-up or an ATH clear) is
+    queued, and if not, why.
+    """
+
+    state: Annotated[
+        Literal["pinned_carry", "expired"],
+        Field(
+            description=(
+                "``pinned_carry``: the agent is in the epoch pin validators "
+                "fold right now, so it keeps its pinned rank and official "
+                "composite until the next pin, which is built from the live "
+                "window and will not include it. ``expired``: the last valid "
+                "quorum, shown unranked for reference only."
+            )
+        ),
+    ]
+    score_dueling_season_ids: Annotated[
+        list[UUID],
+        Field(
+            description="Distinct dueling seasons the accepted scores were taken in."
+        ),
+    ]
+    window_dueling_season_ids: Annotated[
+        list[UUID],
+        Field(
+            description=(
+                "The live window: the current season, then the provisional "
+                "previous one. Only scores from these seasons rank or pay."
+            )
+        ),
+    ]
+    in_window_score_count: Annotated[
+        int, Field(ge=0, description="Accepted scores inside the live window.")
+    ]
+    last_valid_composite: Annotated[
+        float,
+        Field(
+            ge=0.0,
+            le=1.0,
+            description="Median of the expired quorum, as stored. Never re-scored.",
+        ),
+    ]
+    pinned_epoch_index: Annotated[
+        int | None,
+        Field(
+            default=None,
+            description="``pinned_carry`` only: the pin that still carries it.",
+        ),
+    ] = None
+    retest: Annotated[
+        PublicSeasonRetest | None,
+        Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Whether a free platform re-test on the open season is queued "
+                "for this agent, and if not, why. Absent when not read."
             ),
         ),
     ] = None
@@ -871,9 +1241,11 @@ class PublicLeaderboardEntry(BaseModel):
         default=None,
         exclude_if=lambda value: value is None,
         description=(
-            "Latest aggregate Coding-shadow status for this exact leaderboard "
-            "artifact. Display-only; never changes rank, score, weights, or emissions."
+            "Deprecated: the Coding competition is retired, so this is always "
+            "null and omitted. Kept only so existing clients keep parsing; it "
+            "will be removed from the schema."
         ),
+        json_schema_extra={"deprecated": True},
     )
     miner_hotkey: Annotated[
         str, Field(pattern=_SS58_PATTERN, description="Miner's SS58 hotkey.")
@@ -925,6 +1297,18 @@ class PublicLeaderboardEntry(BaseModel):
                 "separate from ``rank`` and from champion status. Absent on a "
                 "historical board and on a platform with the gate switched off "
                 "and nothing to report."
+            ),
+        ),
+    ] = None
+    season_expiry: Annotated[
+        PublicSeasonExpiry | None,
+        Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Bench v16+ live board only: set when this row's scores have "
+                "expired from the two-season window. Absent on every row whose "
+                "quorum is still in the window."
             ),
         ),
     ] = None
@@ -1557,6 +1941,50 @@ class PublicEmissionRecipient(BaseModel):
             ),
         ),
     ] = True
+    attested: Annotated[
+        bool | None,
+        Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Whether this exact artifact passed operator board review (a "
+                "resolved clear in the ATH court; #2911). ``None`` when the "
+                "clean-board policy was not evaluated for this projection."
+            ),
+        ),
+    ] = None
+    unpaid_fraction: Annotated[
+        float,
+        Field(
+            default=0.0,
+            ge=0.0,
+            le=1.0,
+            exclude_if=lambda value: value == 0.0,
+            description=(
+                "Absent means 0. The clean-board fraction of this slot the "
+                "policy leaves unpaid: "
+                "an unattested agent past its grace window (#2911). Reported in "
+                "shadow too; ``clean_board_mode`` says whether validators apply "
+                "it."
+            ),
+        ),
+    ] = 0.0
+    paid_fraction: Annotated[
+        float,
+        Field(
+            default=1.0,
+            ge=0.0,
+            le=1.0,
+            exclude_if=lambda value: value == 1.0,
+            description=(
+                "Absent means 1. The fraction of ``share_of_miner_pool`` "
+                "validators actually pay "
+                "this hotkey: ``0`` for an unpaid provisional incumbent, "
+                "``1 - unpaid_fraction`` while the clean-board burn is enforced, "
+                "and ``1`` otherwise. The rest is burned."
+            ),
+        ),
+    ] = 1.0
     shared_seed_confirmations: Annotated[
         int,
         Field(
@@ -1582,7 +2010,7 @@ class PublicDethroneDecision(BaseModel):
     required_lead: Annotated[float, Field(ge=0.0)]
     margin_lead: Annotated[float, Field(ge=0.0)]
     statistical_lead: Annotated[float | None, Field(default=None, ge=0.0)]
-    method: Literal["flat", "unpaired", "paired"]
+    method: Literal["flat", "unpaired", "paired", "duel"]
     dethrones: bool
     required_score: float
     score_ceiling: Annotated[float, Field(gt=0.0)]
@@ -1622,6 +2050,144 @@ class PublicDethroneDecision(BaseModel):
             ),
         ),
     ] = None
+
+
+class PublicCrownRules(BaseModel):
+    """The operator's crown rules and whether validators enforce them yet."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    active: Annotated[
+        bool,
+        Field(
+            description=(
+                "Whether validators fold these rules now. False while the "
+                "operator has them off or until every recently-live weight "
+                "setter reports required_protocol; the King and challenger "
+                "standings below always explain the configured rules."
+            ),
+        ),
+    ]
+    required_protocol: Annotated[int, Field(ge=1)] = 34
+    min_dethrone_confirmations: Annotated[
+        int,
+        Field(
+            ge=2,
+            description=(
+                "Shared-seed confirmations a challenger must hold against the "
+                "King before the paired comparison may move the crown."
+            ),
+        ),
+    ]
+    champion_standing_rank: Annotated[
+        int,
+        Field(
+            ge=1,
+            description=(
+                "Official places (the board's rank) the King must stay within. "
+                "A King that drops below hands the crown to the best-qualified "
+                "challenger inside them."
+            ),
+        ),
+    ]
+
+
+class PublicCrownKing(BaseModel):
+    """The single reigning King of the emission fold."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    agent_id: UUID
+    miner_hotkey: Annotated[str, Field(pattern=_SS58_PATTERN)]
+    official_rank: Annotated[
+        int, Field(ge=1, description="Position in the board's official order.")
+    ]
+    official_score: Annotated[
+        float,
+        Field(
+            description=(
+                "The score the crown comparison uses: the continual mean of the "
+                "quorum and completed retest waves (the board's "
+                "official_composite)."
+            ),
+        ),
+    ]
+    shared_seed_confirmations: Annotated[
+        int,
+        Field(ge=0, description="Champion-anchored confirmation seeds it holds."),
+    ] = 0
+
+
+class PublicCrownChallenger(BaseModel):
+    """One challenger dueling the King for the crown."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    agent_id: UUID
+    miner_hotkey: Annotated[str, Field(pattern=_SS58_PATTERN)]
+    official_rank: Annotated[int, Field(ge=1)]
+    official_score: float
+    shared_seed_confirmations: Annotated[
+        int,
+        Field(
+            ge=0,
+            description=(
+                "Confirmation seeds this challenger and the King have both been "
+                "scored on. The crown can move only once this reaches "
+                "required_confirmations."
+            ),
+        ),
+    ]
+    required_confirmations: Annotated[int, Field(ge=2)]
+    within_standing: Annotated[
+        bool,
+        Field(
+            description=(
+                "Whether it sits inside the official places that may hold the "
+                "crown (crown_rules.champion_standing_rank)."
+            ),
+        ),
+    ]
+    paired_lead: Annotated[
+        float | None,
+        Field(
+            description=(
+                "Mean per-seed score lead over the King on their shared seeds "
+                "(negative is a deficit). Null until they share two seeds."
+            ),
+        ),
+    ] = None
+    required_lead: Annotated[
+        float | None,
+        Field(
+            ge=0.0,
+            description=(
+                "The paired lead it must strictly exceed to dethrone. Null "
+                "until they share two seeds."
+            ),
+        ),
+    ] = None
+    lead_needed: Annotated[
+        float | None,
+        Field(
+            ge=0.0,
+            description=(
+                "How much more paired lead it needs (zero once it is ahead "
+                "enough). Null until they share two seeds."
+            ),
+        ),
+    ] = None
+    status: Annotated[
+        Literal["outside_standing", "needs_confirmations", "dueling", "would_dethrone"],
+        Field(
+            description=(
+                "outside_standing: below the official places that may hold the "
+                "crown. needs_confirmations: too few shared seeds for the duel "
+                "to count. dueling: enough evidence, not enough lead. "
+                "would_dethrone: clears the King under the crown rules."
+            ),
+        ),
+    ]
 
 
 class PublicKothEmissions(BaseModel):
@@ -1783,6 +2349,57 @@ class PublicKothEmissions(BaseModel):
         ),
     ] = None
     recipients: list[PublicEmissionRecipient] = Field(default_factory=list)
+    clean_board_mode: Annotated[
+        Literal["enforce", "shadow"] | None,
+        Field(
+            default=None,
+            description=(
+                "The clean-board partial burn (#2911): ``enforce`` when the "
+                "policy is enabled and the weight-setting fleet folds it, "
+                "``shadow`` when the fractions are only computed and published. "
+                "``None`` when the policy was not evaluated."
+            ),
+        ),
+    ] = None
+    clean_board_required_protocol: int = 36
+    unattested_burn_share: Annotated[
+        float,
+        Field(
+            default=0.0,
+            ge=0.0,
+            le=1.0,
+            description=(
+                "The share of the miner pool the clean-board policy leaves "
+                "unpaid across all recipients: burned under ``enforce``, what "
+                "would be burned under ``shadow``."
+            ),
+        ),
+    ] = 0.0
+    crown_rules: Annotated[
+        PublicCrownRules | None,
+        Field(
+            default=None,
+            description=(
+                "The crown rules: shared-seed confirmations needed to dethrone "
+                "and the official standing the King must keep."
+            ),
+        ),
+    ] = None
+    king: Annotated[
+        PublicCrownKing | None,
+        Field(default=None, description="The reigning King of the fold."),
+    ] = None
+    challengers: Annotated[
+        list[PublicCrownChallenger],
+        Field(
+            default_factory=list,
+            description=(
+                "The next distinct miners in official order, each dueling the "
+                "King: shared-seed confirmations, paired lead or deficit, and "
+                "what it still needs to take the crown."
+            ),
+        ),
+    ]
     crown_incumbent_active: Annotated[
         bool,
         Field(
@@ -2728,6 +3345,15 @@ class PublicValidatorScore(BaseModel):
     model_use: PublicModelUse | None = None
     token_efficiency: PublicTokenEfficiency | None = None
     composite_breakdown: PublicCompositeBreakdown | None = None
+    dueling_breakdown: PublicDuelingBreakdown | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Bench v16+ dueling arithmetic: datagen half, generator-slice "
+            "columns (self-masked columns flagged) and the priced-cost factor "
+            "inside the composite gate. Aggregates only; omitted below v16."
+        ),
+    )
     v9_base: PublicV9BaseEvidence | None = None
     median_ms: Annotated[int, Field(ge=0, description="Median per-case latency (ms).")]
     n: Annotated[int, Field(ge=0, description="Number of cases scored.")]
@@ -2816,6 +3442,70 @@ class PublicValidatorScore(BaseModel):
             ),
         ),
     ]
+    audit_pairs: Annotated[
+        PublicAuditPairCounts | None,
+        Field(
+            default=None,
+            description=(
+                "This run's transform-audit outcome counts. The direction of the "
+                "discordant pairs (``base_only`` vs ``transform_only``) is what "
+                "the transform-audit gate charges, so these counts are what make "
+                "its multiplier reconstructable. Null for a run that carried no "
+                "audit pairs or predates the counts."
+            ),
+        ),
+    ]
+    tool_efficiency: Annotated[
+        float | None,
+        Field(
+            default=None,
+            ge=0.0,
+            le=1.0,
+            description=(
+                "Observed tool-efficiency factor the scorer folded into this "
+                "run's composite gate. Null when the scorer did not record it."
+            ),
+        ),
+    ]
+    metamorphic_consistency: Annotated[
+        float | None,
+        Field(
+            default=None,
+            ge=0.0,
+            le=1.0,
+            description=(
+                "Fraction of invariance twin groups answered consistently, the "
+                "input to the metamorphic-consistency gate factor. Null when no "
+                "twin group ran."
+            ),
+        ),
+    ]
+    memory_over_call: Annotated[
+        float | None,
+        Field(
+            default=None,
+            ge=0.0,
+            le=1.0,
+            description=(
+                "Memory over-call multiplier exactly as the scorer applied it to "
+                "this run's composite gate. Null for a run scored before the "
+                "scorer recorded it, or under a contract without a gate."
+            ),
+        ),
+    ]
+    conversational_sanity: Annotated[
+        float | None,
+        Field(
+            default=None,
+            ge=0.0,
+            le=1.0,
+            description=(
+                "Weakest-link pass rate across the conversational-sanity slices, "
+                "the input to the conversational-sanity gate factor. Null when no "
+                "conversational case ran."
+            ),
+        ),
+    ]
     case_results: Annotated[
         list[PublicCaseResult] | None,
         Field(
@@ -2864,10 +3554,13 @@ class PublicSubmissionScores(BaseModel):
 
     Publishes, per agent: which validators scored it, each validator's exact
     numbers + signature, and the ``median_composite`` the platform finalized on
-    (the canonical score no single validator controls). ``score_count`` reaching
-    ``quorum`` is what finalized the agent; a re-scored agent may carry more than
-    ``quorum`` rows (older + current runs). The dataset pin (``dataset_seed`` +
-    ``dataset_sha256``) identifies the exact bytes all validators scored.
+    (the canonical score no single validator controls). ``median_composite`` and
+    ``score_count`` are scoped to one ``bench_version``: a re-scored agent
+    carries rows from more than one benchmark version (``total_score_count``),
+    every row stays in ``scores`` labeled with its own version, and composites
+    from different versions are never pooled into one median. The dataset pin
+    (``dataset_seed`` + ``dataset_sha256``) identifies the exact bytes all
+    validators scored.
     """
 
     agent_id: Annotated[UUID, Field(description="The scored agent's id.")]
@@ -2879,8 +3572,40 @@ class PublicSubmissionScores(BaseModel):
     quorum: Annotated[
         int, Field(ge=1, description="Validators required to finalize (k=3).")
     ]
+    bench_version: Annotated[
+        int | None,
+        Field(
+            default=None,
+            description=(
+                "Benchmark version that score_count and median_composite "
+                "describe. Composites from different benchmark versions are "
+                "incomparable, so they are never pooled: this is the active "
+                "version when the agent holds a scoring quorum there, otherwise "
+                "the newest version in which it does, otherwise the newest "
+                "version it has any accepted score in. Null only when the agent "
+                "has no accepted score."
+            ),
+        ),
+    ] = None
     score_count: Annotated[
-        int, Field(ge=0, description="Score rows recorded for this agent.")
+        int,
+        Field(
+            ge=0,
+            description=(
+                "Accepted score rows recorded under bench_version. "
+                "total_score_count counts every version."
+            ),
+        ),
+    ]
+    total_score_count: Annotated[
+        int,
+        Field(
+            ge=0,
+            description=(
+                "Accepted score rows recorded for this agent across every "
+                "benchmark version."
+            ),
+        ),
     ]
     median_composite: Annotated[
         float | None,
@@ -2888,7 +3613,10 @@ class PublicSubmissionScores(BaseModel):
             default=None,
             ge=0.0,
             le=1.0,
-            description="Median canonical composite in [0,1].",
+            description=(
+                "Median composite in [0,1] over the bench_version rows only. "
+                "Null below the scoring quorum in that version."
+            ),
         ),
     ]
     v9_confirmation_status: Annotated[
@@ -2967,8 +3695,40 @@ class PublicSubmissionSummary(BaseModel):
     ]
     status: Annotated[str, Field(description='Public status ("scored" or "live").')]
     artifact_release: PublicArtifactRelease
+    bench_version: Annotated[
+        int | None,
+        Field(
+            default=None,
+            description=(
+                "Benchmark version that score_count and median_composite "
+                "describe. Composites from different benchmark versions are "
+                "incomparable, so they are never pooled: this is the active "
+                "version when the agent holds a scoring quorum there, otherwise "
+                "the newest version in which it does, otherwise the newest "
+                "version it has any accepted score in. Null only when the agent "
+                "has no accepted score."
+            ),
+        ),
+    ] = None
     score_count: Annotated[
-        int, Field(ge=0, description="Score rows recorded for this agent.")
+        int,
+        Field(
+            ge=0,
+            description=(
+                "Accepted score rows recorded under bench_version. "
+                "total_score_count counts every version."
+            ),
+        ),
+    ]
+    total_score_count: Annotated[
+        int,
+        Field(
+            ge=0,
+            description=(
+                "Accepted score rows recorded for this agent across every "
+                "benchmark version."
+            ),
+        ),
     ]
     median_composite: Annotated[
         float | None,
@@ -2976,7 +3736,10 @@ class PublicSubmissionSummary(BaseModel):
             default=None,
             ge=0.0,
             le=1.0,
-            description="Median canonical composite in [0,1].",
+            description=(
+                "Median composite in [0,1] over the bench_version rows only. "
+                "Null below the scoring quorum in that version."
+            ),
         ),
     ]
     dataset_seed: Annotated[
@@ -3122,6 +3885,111 @@ _REVIEW_CONCLUSION_DESCRIPTION = (
     "recorded concerns. Null when the hold has no automated review conclusion "
     "(for example a copy review) or the submission is not held."
 )
+
+
+class PublicScoringWait(BaseModel):
+    """Why a submission that is owed scores is not being scored right now.
+
+    Set only on a row waiting for validators, and only when the hold is not
+    the fleet's: from bench v16 every scored run needs a generator slice from
+    an open dueling season of the version the row is leased at, so while none
+    is open validators turn the work away and the row waits for a season
+    instead. During a benchmark rollout, rows submitted before it started are
+    finished at the source version and the rest at the target version, so
+    ``bench_version`` is the row's own.
+    """
+
+    reason: Annotated[
+        Literal["dueling_season_closed"],
+        Field(
+            description=(
+                "'dueling_season_closed': no dueling season is open for the "
+                "bench version the queue scores at. Scoring resumes when the "
+                "next season opens at a generator-round boundary."
+            )
+        ),
+    ]
+    bench_version: Annotated[
+        int, Field(ge=1, description="The bench version waiting for a season.")
+    ]
+    next_season_opens_at: Annotated[
+        datetime | None,
+        Field(
+            default=None,
+            description=(
+                "Approximate UTC time the next season opens: the start of the "
+                "round boundary it is due at, from the last observed chain "
+                "position and the nominal block time. Null when that cannot "
+                "be estimated; the season still opens at a round boundary."
+            ),
+        ),
+    ] = None
+    next_round_epoch: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            description=("Subnet epoch of that round boundary, or null when unknown."),
+        ),
+    ] = None
+    season_scheduled: Annotated[
+        bool,
+        Field(
+            default=True,
+            description=(
+                "True when a season for bench_version opens at a generator-round "
+                "boundary. False when none is scheduled (for example the source "
+                "version of an open benchmark rollout, whose seasons pause until "
+                "the rollout ends): the row waits for a season of its version."
+            ),
+        ),
+    ] = True
+
+
+class PublicDuelingSeasonState(BaseModel):
+    """Whether the bench version the queue scores at has an open season."""
+
+    open: Annotated[
+        bool,
+        Field(
+            description=(
+                "True while a dueling season is open for bench_version. While "
+                "false, validators cannot score bench_version and waiting "
+                "submissions resume when the next season opens."
+            )
+        ),
+    ]
+    bench_version: Annotated[
+        int,
+        Field(
+            ge=1,
+            description=(
+                "The bench version the queue scores at: the rollout's desired "
+                "version while a rollout is open, else the active version."
+            ),
+        ),
+    ]
+    next_opens_at: Annotated[
+        datetime | None,
+        Field(
+            default=None,
+            description=(
+                "Approximate UTC time the next season opens, or null when open "
+                "or when it cannot be estimated."
+            ),
+        ),
+    ] = None
+    next_round_epoch: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            description=(
+                "Subnet epoch of the round boundary the next season opens at, "
+                "or null when open or unknown."
+            ),
+        ),
+    ] = None
 
 
 class PublicActivityEntry(BaseModel):
@@ -3288,10 +4156,11 @@ class PublicActivityEntry(BaseModel):
         default=None,
         exclude_if=lambda value: value is None,
         description=(
-            "Latest aggregate Coding-shadow status for this exact submission "
-            "artifact, screened image, and active benchmark. Display-only; never "
-            "changes pipeline state, rank, score, weights, or emissions."
+            "Deprecated: the Coding competition is retired, so this is always "
+            "null and omitted. Kept only so existing clients keep parsing; it "
+            "will be removed from the schema."
         ),
+        json_schema_extra={"deprecated": True},
     )
     provisional_composite: Annotated[
         float | None,
@@ -3382,6 +4251,32 @@ class PublicActivityEntry(BaseModel):
             ),
         ),
     ] = False
+    queue_withdrawn: Annotated[
+        bool,
+        Field(
+            default=False,
+            description=(
+                "Whether a 'not_queued' row is out of the active benchmark's "
+                "validator queue because an operator withdrew it, rather than "
+                "because it predates the active era. Its accepted scores stay "
+                "on file; no validator scores it while the withdrawal stands. "
+                "Always false on every other status."
+            ),
+        ),
+    ] = False
+    era_change: Annotated[
+        PublicEraChange | None,
+        Field(
+            default=None,
+            description=(
+                "Set only on an 'era_changed' row: the submission belongs to "
+                "an earlier bench version the active one does not admit, so "
+                "it does not compete there, with the miner's next step. "
+                "Derived at read time from the queue's own admission "
+                "predicate, so it clears by itself when the row is admitted."
+            ),
+        ),
+    ] = None
     quorum: Annotated[
         int,
         Field(ge=1, description="Independent validator scores required to finalize."),
@@ -3451,6 +4346,18 @@ class PublicActivityEntry(BaseModel):
             ),
         ),
     ] = None
+    scoring_wait: Annotated[
+        PublicScoringWait | None,
+        Field(
+            default=None,
+            description=(
+                "Why this waiting submission is not being scored right now when "
+                "the hold is not the validator fleet's, e.g. no dueling season "
+                "is open. Null when nothing beyond the queue holds it, and on "
+                "every row that is not waiting for validators."
+            ),
+        ),
+    ] = None
     screening_policy_version: Annotated[
         int, Field(ge=0, description="Latest completed screening policy version.")
     ]
@@ -3494,7 +4401,11 @@ class PublicActivityResponse(BaseModel):
             default_factory=dict,
             description=(
                 "Counts by canonical public lifecycle stage before status filters "
-                "are applied. Search filtering is reflected when present."
+                "are applied. Search filtering is reflected when present. A "
+                "finalized previous-era row the active bench does not admit is "
+                "labelled 'era_changed' on its returned row only and still "
+                "counts under 'scored' or 'live' here; filter by "
+                "status=era_changed for the exact set."
             ),
         ),
     ]
@@ -3629,8 +4540,11 @@ class PublicAdmissionRetry(BaseModel):
     Failed cost-bearing attempts never retry automatically, except a Ditto-owned
     failure that never judged the artifact: a Docker build infrastructure
     failure, a claim the worker released before starting it, missing scorer
-    runtime evidence, or a screening node whose source-review court could not
-    start. ``parked`` names a source-review/provider failure (including OpenRouter
+    runtime evidence, a screening node whose source-review court could not
+    start, Platform briefly unavailable while the screened image was being
+    stored, (once) a private deep review that ran out of time, or (up to three
+    times) unavailable screening executor isolation on a worker node. ``parked``
+    names a source-review/provider failure (including OpenRouter
     throttling), while ``stuck`` names another Ditto-owned infrastructure
     failure. Both require a guarded Backroom retry.
     ``retry_queued`` means a retry is waiting for a screener slot: either that
@@ -3690,6 +4604,35 @@ class PublicOrdinaryReview(BaseModel):
                 "Time since the CURRENT screening attempt started, separate "
                 "from age_seconds above. Null when there is no attempt yet "
                 "(capacity_wait)."
+            ),
+        ),
+    ]
+    typical_p50_seconds: Annotated[float | None, Field(default=None, ge=0)]
+    typical_p95_seconds: Annotated[float | None, Field(default=None, ge=0)]
+
+
+class PublicAthReview(BaseModel):
+    """Source-safe ATH-hold clock (ditto-subnet#2042, slice 2).
+
+    Tells a miner whether their held submission is waiting for a deep-review
+    screener, being worked, parked after an infrastructure failure, or waiting
+    for an operator, and for how long. It carries no hold evidence, no
+    queue class, no reason codes, and no other miner's data.
+    ``typical_p50_seconds`` and ``typical_p95_seconds`` cover every pending
+    ATH hold across the subnet. They are not a promise about this
+    submission.
+    """
+
+    reason: Literal[
+        "active_work", "capacity_wait", "infrastructure_backoff", "escalation"
+    ]
+    age_seconds: Annotated[
+        float,
+        Field(
+            ge=0,
+            description=(
+                "Time since this hold last became pending. A deep-review retry "
+                "does not reset it. Only a reopen after a resolution does."
             ),
         ),
     ]
@@ -3763,6 +4706,10 @@ PublicValidationFailureCode = Literal[
     "platform_capacity",
     "provider_failure",
     "provider_outage_parked",
+    "seed_deadline_exceeded",
+    "harness_oom",
+    "host_memory_pressure",
+    "harness_killed_137",
 ]
 
 _PUBLIC_AGENT_FAILURE_CODES: frozenset[str] = frozenset(
@@ -3770,6 +4717,10 @@ _PUBLIC_AGENT_FAILURE_CODES: frozenset[str] = frozenset(
         "inference_allowance_exhausted",
         "inference_request_rejected",
         "model_inference_required",
+        # OOM kill at the harness's own memory cap, proven by its cgroup's
+        # memory.events or inferred from its peak while the host kept headroom
+        # (docs/RUNTIME-ENVELOPE.md). A failed agent run.
+        "harness_oom",
     }
 )
 _ADMISSION_PUBLIC_CODES: frozenset[str] = frozenset(
@@ -3797,7 +4748,23 @@ _PUBLIC_INFRA_RELAY_CAUSES: frozenset[str] = frozenset(
         # reading it learns why a run stopped without learning anything the
         # platform keeps private.
         "provider_outage_parked",
+        # An OOM kill the scorer could not pin on the harness's own cap: the
+        # host ran short, or the cgroup never reached its limit.
+        "host_memory_pressure",
     }
+)
+
+
+# Named for the operator and the miner, but deliberately attributed to no one:
+# a harness that missed the scorer's /seed deadline is equally explained by an
+# overloaded validator host and by a slow harness (ditto-subnet#2921). The code
+# says only which stage stopped the run, which reveals nothing about the
+# submission, so the dashboard keeps its neutral "unattributed" hold copy.
+#
+# ``harness_killed_137`` is the same shape: a SIGKILL with no OOM flag names the
+# stage, not the sender.
+_PUBLIC_UNATTRIBUTED_CODES: frozenset[str] = frozenset(
+    {"seed_deadline_exceeded", "harness_killed_137"}
 )
 
 
@@ -3816,6 +4783,8 @@ def public_validation_failure_code(
     if failure_detail in _PUBLIC_AGENT_FAILURE_CODES:
         return cast(PublicValidationFailureCode, failure_detail)
     if failure_detail in _PUBLIC_INFRA_RELAY_CAUSES:
+        return cast(PublicValidationFailureCode, failure_detail)
+    if failure_detail in _PUBLIC_UNATTRIBUTED_CODES:
         return cast(PublicValidationFailureCode, failure_detail)
     if ":" in failure_detail:
         _code, cause = failure_detail.split(":", 1)
@@ -3888,6 +4857,62 @@ class PublicInferenceRun(BaseModel):
     updated_at: datetime
 
 
+class PublicHarnessMemoryRun(BaseModel):
+    """Harness memory the scorer measured for one validator run (SN-500).
+
+    ``peak_bytes`` is the harness cgroup's ``memory.peak``; ``p50_bytes`` and
+    ``p95_bytes`` are time-weighted percentiles of ``memory.current`` at 1 MiB
+    resolution. Reported by the validator alongside the run's score or
+    failure; no failure detail beyond the outcome is published here.
+    """
+
+    validator_hotkey: Annotated[str, Field(pattern=_SS58_PATTERN)]
+    bench_version: Annotated[int, Field(ge=1)]
+    lease_issued_at: datetime
+    outcome: Literal["scored", "failed"]
+    peak_bytes: Annotated[int, Field(ge=0)]
+    p50_bytes: Annotated[int, Field(ge=0)]
+    p95_bytes: Annotated[int, Field(ge=0)]
+    samples: Annotated[int, Field(ge=0)]
+    sampled_seconds: Annotated[float, Field(ge=0)]
+    limit_bytes: Annotated[
+        int | None,
+        Field(ge=0, description="The harness memory cap the run ran under."),
+    ] = None
+
+
+class PublicHarnessMemory(BaseModel):
+    """This agent's harness memory across its measured runs (SN-500).
+
+    Measured only since the release that added the telemetry: earlier runs
+    and runs on validators that have not updated carry none, so a short or
+    absent list means unmeasured, not light.
+    """
+
+    runs: Annotated[int, Field(ge=0)]
+    peak_bytes_max: Annotated[
+        int, Field(ge=0, description="Highest per-run `memory.peak`.")
+    ]
+    p50_bytes_median: Annotated[
+        int, Field(ge=0, description="Median of the per-run time-weighted P50s.")
+    ]
+    p95_bytes_median: Annotated[
+        int, Field(ge=0, description="Median of the per-run time-weighted P95s.")
+    ]
+    p95_bytes_max: Annotated[
+        int, Field(ge=0, description="Highest per-run time-weighted P95.")
+    ]
+    limit_bytes_max: Annotated[
+        int | None,
+        Field(ge=0, description="Largest harness cap any measured run ran under."),
+    ] = None
+    last_recorded_at: datetime
+    recent_runs: Annotated[
+        list[PublicHarnessMemoryRun],
+        Field(description="Most recently leased runs first, at most 20."),
+    ] = Field(default_factory=list)
+
+
 class PublicConfirmationScore(BaseModel):
     """One append-only continual retest score, without its reusable seed."""
 
@@ -3895,6 +4920,10 @@ class PublicConfirmationScore(BaseModel):
     validator_hotkey: Annotated[str, Field(pattern=_SS58_PATTERN)]
     bench_version: Annotated[int, Field(ge=1)]
     accepted_at: datetime
+    voided_as_infrastructure: bool = False
+    """The platform set this sample aside because its run measured an
+    inference outage, not the agent. It stays listed for audit, counts toward
+    nothing, and its seed is re-run."""
 
 
 class PublicProvisionalScore(BaseModel):
@@ -3923,6 +4952,15 @@ class PublicProvisionalScore(BaseModel):
     model_use: PublicModelUse | None = None
     token_efficiency: PublicTokenEfficiency | None = None
     composite_breakdown: PublicCompositeBreakdown | None = None
+    dueling_breakdown: PublicDuelingBreakdown | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Bench v16+ dueling arithmetic: datagen half, generator-slice "
+            "columns (self-masked columns flagged) and the priced-cost factor "
+            "inside the composite gate. Aggregates only; omitted below v16."
+        ),
+    )
     v9_base: PublicV9BaseEvidence | None = None
     calibration_brier: Annotated[
         float | None,
@@ -4102,6 +5140,28 @@ class PublicAgentSummary(BaseModel):
         float | None, Field(default=None, ge=0.0, le=1.0)
     ] = None
     active_benchmarks: list[PublicBenchmarkProgress] = Field(default_factory=list)
+    scoring_wait: PublicScoringWait | None = Field(
+        default=None,
+        description="Same as the activity row's scoring_wait.",
+    )
+    queue_withdrawn: bool = Field(
+        default=False,
+        description="Same as the activity row's queue_withdrawn.",
+    )
+    season_expiry: PublicSeasonExpiry | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Bench v16+ scored agents only: set when the accepted scores have "
+            "left the two-season window, so the agent no longer ranks or earns. "
+            "``retest`` says whether a free platform re-test is queued and, if "
+            "not, why. Absent while the quorum is still in the window."
+        ),
+    )
+    era_change: PublicEraChange | None = Field(
+        default=None,
+        description="Same as the activity row's era_change.",
+    )
 
 
 class PublicValidatorRetry(BaseModel):
@@ -4186,8 +5246,14 @@ class PublicSubmissionPipeline(BaseModel):
         default=None,
         description=(
             "Live validator-retry state while the submission is below quorum; "
-            "null once it finalizes, and before any validator work exists."
+            "null once it finalizes, before any validator work exists, and "
+            "while it is 'not_queued' or 'era_changed' (no validator serves "
+            "that retry)."
         ),
+    )
+    era_change: PublicEraChange | None = Field(
+        default=None,
+        description="Same as the activity row's era_change.",
     )
     ordinary_review: PublicOrdinaryReview | None = Field(
         default=None,
@@ -4195,6 +5261,13 @@ class PublicSubmissionPipeline(BaseModel):
             "Ordinary source-review clock and reason while the submission is "
             "in the pre-score screening pipeline; null once it leaves that "
             "pipeline (whichever way)."
+        ),
+    )
+    ath_review: PublicAthReview | None = Field(
+        default=None,
+        description=(
+            "ATH-hold clock and reason while the submission is held for "
+            "review after scoring; null when it is not held."
         ),
     )
     submission_family: PublicSubmissionFamily | None = Field(
@@ -4351,6 +5424,13 @@ class PublicSubmissionPipeline(BaseModel):
     screening_attempts: list[PublicScreeningAttempt] = Field(default_factory=list)
     validation_attempts: list[PublicValidationAttempt] = Field(default_factory=list)
     inference_runs: list[PublicInferenceRun] = Field(default_factory=list)
+    harness_memory: PublicHarnessMemory | None = Field(
+        default=None,
+        description=(
+            "The harness's measured memory (peak and time-weighted P50/P95) "
+            "across its validator runs; null when no run has been measured."
+        ),
+    )
     dispute: PublicScreeningDispute | None = None
 
 
@@ -4770,6 +5850,16 @@ class PublicValidatorSlotPolicy(BaseModel):
     ]
 
 
+class PublicHostSpecs(BaseModel):
+    """Hardware a screener or validator announced about itself, not what it is doing."""
+
+    cpu_count: Annotated[int, Field(ge=1, le=1024)]
+    cpu_physical_cores: Annotated[int, Field(ge=1, le=1024)] | None = None
+    memory_total_mib: Annotated[int, Field(ge=1, le=1 << 24)]
+    disk_total_gib: Annotated[int, Field(ge=1, le=1 << 20)]
+    architecture: str
+
+
 class PublicValidatorHeartbeat(BaseModel):
     """Latest signed software report from one permitted validator."""
 
@@ -4800,6 +5890,21 @@ class PublicValidatorHeartbeat(BaseModel):
             ),
         ),
     ] = 1
+    reserved_round_slots: Annotated[
+        int,
+        Field(
+            ge=0,
+            le=8,
+            description=(
+                "How many of `allowed_slots` are held back for generator-"
+                "competition round runs: canonical and continual-retest work "
+                "may hold at most `allowed_slots - reserved_round_slots` leases. "
+                "Zero while validator rounds are disabled, when this validator "
+                "does not advertise round support, or when only one slot is "
+                "allowed."
+            ),
+        ),
+    ] = 0
     issuance_paused: Annotated[
         bool,
         Field(
@@ -4808,6 +5913,42 @@ class PublicValidatorHeartbeat(BaseModel):
                 "Whether Backroom's exact-validator brake currently refuses new "
                 "canonical, continual-retest, and confirmation leases for this "
                 "hotkey. Already-issued leases may still finish and report."
+            ),
+        ),
+    ]
+    memory_admitted_slots: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            description=(
+                "Benchmark slots this host's announced memory admits at the "
+                "live sandbox memory cap, after the published host reserve: "
+                "the validator offers no more than this whatever "
+                "`configured_slots` says. Null when the host announced no "
+                "memory (heartbeat protocol below 32)."
+            ),
+        ),
+    ]
+    memory_required_mib: Annotated[
+        int | None,
+        Field(
+            default=None,
+            ge=0,
+            description=(
+                "Least host memory that admits every configured slot at the "
+                "live cap. Null when unknown."
+            ),
+        ),
+    ]
+    memory_note: Annotated[
+        str | None,
+        Field(
+            default=None,
+            description=(
+                "When memory admits fewer slots than configured: how many, and "
+                "the host memory needed for one slot (if none) and for all. A "
+                "host admitting none also reads `critical` health."
             ),
         ),
     ]
@@ -4901,7 +6042,41 @@ class PublicValidatorHeartbeat(BaseModel):
             ),
         ),
     ]
+    source_free_screened_images: Annotated[
+        bool,
+        Field(
+            default=False,
+            description=(
+                "Whether this validator's signed heartbeat advertises "
+                "`scorer_benchmarks.source_free_screened_images=true` with "
+                "status `fresh_verified`, so Platform can withhold source "
+                "tarball URLs and serve only the screened image."
+            ),
+        ),
+    ] = False
+    scorer_benchmarks_status: Annotated[
+        str | None,
+        Field(
+            default=None,
+            description=(
+                "The `capabilities.scorer_benchmarks.status` reported on the "
+                "latest signed heartbeat (e.g. `fresh_verified`), or null when "
+                "absent. `source_free_screened_images` depends on this being "
+                "`fresh_verified`."
+            ),
+        ),
+    ] = None
     system_metrics: PublicSystemMetrics | None = None
+    host_specs: Annotated[
+        PublicHostSpecs | None,
+        Field(
+            description=(
+                "Fixed host hardware the validator last announced (heartbeat "
+                "protocol v32+). A later failed probe keeps the last announcement; "
+                "null when a v32 validator never announced or on older validators."
+            ),
+        ),
+    ] = None
     capabilities: ValidatorCapabilities | None = None
     stack: ValidatorStackIdentity | None = None
     stack_health: ValidatorStackHealth | None = None
@@ -4944,6 +6119,47 @@ class PublicValidatorHeartbeatsResponse(BaseModel):
     slot_policy: PublicValidatorSlotPolicy
     reported_count: Annotated[int, Field(ge=0)]
     online_count: Annotated[int, Field(ge=0)]
+    serving_count: Annotated[
+        int,
+        Field(
+            default=0,
+            ge=0,
+            description="Validators with `bench_serviceability == 'serving'`.",
+        ),
+    ] = 0
+    source_free_serving_count: Annotated[
+        int,
+        Field(
+            default=0,
+            ge=0,
+            description=(
+                "Serving validators advertising `fresh_verified` "
+                "`source_free_screened_images=true`."
+            ),
+        ),
+    ] = 0
+    require_source_free_screened_images: Annotated[
+        bool,
+        Field(
+            default=False,
+            description=(
+                "Whether Platform currently refuses scoring tickets to "
+                "validators that do not advertise `fresh_verified` "
+                "`source_free_screened_images=true` and withholds source "
+                "tarballs on validator artifact routes."
+            ),
+        ),
+    ] = False
+    sandbox_memory_limit_mib: Annotated[
+        int | None,
+        Field(
+            default=None,
+            description=(
+                "The live per-harness memory cap each validator's "
+                "`memory_admitted_slots` is judged at."
+            ),
+        ),
+    ]
     validators: list[PublicValidatorHeartbeat] = Field(default_factory=list)
 
 
@@ -4994,7 +6210,7 @@ class PublicSubmissionImageBuild(BaseModel):
         "canceled",
         "consumed",
     ]
-    provider: Literal["targon", "gcp", "hetzner"] | None = None
+    provider: Literal["targon", "gcp", "hetzner", "aws"] | None = None
     attempt_count: Annotated[int, Field(ge=0, le=3)]
     output_sha256: Annotated[str | None, Field(pattern=r"^[0-9a-f]{64}$")] = None
     output_size_bytes: Annotated[int | None, Field(ge=1, le=4294967296)] = None
@@ -5058,16 +6274,6 @@ class PublicScreenerProgress(BaseModel):
     started_at: datetime
 
 
-class PublicHostSpecs(BaseModel):
-    """Hardware a screener announced about itself, not what it is doing."""
-
-    cpu_count: Annotated[int, Field(ge=1, le=1024)]
-    cpu_physical_cores: Annotated[int, Field(ge=1, le=1024)] | None = None
-    memory_total_mib: Annotated[int, Field(ge=1, le=1 << 24)]
-    disk_total_gib: Annotated[int, Field(ge=1, le=1 << 20)]
-    architecture: str
-
-
 class PublicScreenerHeartbeat(BaseModel):
     """Latest public-safe report from one authenticated screener instance."""
 
@@ -5080,7 +6286,7 @@ class PublicScreenerHeartbeat(BaseModel):
     screener_hotkey: Annotated[
         str, Field(pattern=_SS58_PATTERN, description="Screener's public hotkey.")
     ]
-    provider: Literal["gcp", "targon", "hetzner", "home", "test"] | None = None
+    provider: Literal["gcp", "targon", "hetzner", "aws", "home", "test"] | None = None
     node_status: Literal["active", "draining", "quarantined", "revoked"] | None = None
     capacity: Annotated[int, Field(ge=1, le=16)] = 1
     software_version: str
@@ -5386,3 +6592,11 @@ class PublicBenchRolloutResponse(BaseModel):
     )
     members: list[PublicBenchRolloutMember] = Field(default_factory=list)
     qualification_blockers: list[dict[str, str]] = Field(default_factory=list)
+    dueling_season: PublicDuelingSeasonState | None = Field(
+        default=None,
+        description=(
+            "Whether a dueling season is open for the bench version the queue "
+            "scores at, and roughly when the next one opens if not. From bench "
+            "v16 every scored run needs one. Null below bench v16."
+        ),
+    )

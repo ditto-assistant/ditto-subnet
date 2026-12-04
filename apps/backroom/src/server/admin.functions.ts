@@ -1,6 +1,7 @@
 import { createServerFn } from '@tanstack/react-start'
 import { setResponseHeader } from '@tanstack/react-start/server'
 import { z } from 'zod'
+import { overdueQueueClocks } from '../lib/review-queue-slo'
 import {
   screeningSubmissionFiltersSchema,
   startBenchmarkRolloutInputSchema,
@@ -44,7 +45,6 @@ import {
   updateSubmissionSettingsInputSchema,
   setBurnSettingsInputSchema,
   setContinualRetestSettingsInputSchema,
-  setQueuePolicySettingsInputSchema,
   setInferenceConcurrencySettingsInputSchema,
   setValidatorSlotSettingsInputSchema,
   setValidatorIssuancePauseInputSchema,
@@ -61,15 +61,6 @@ import {
   batchRetryValidationInputSchema,
   listStuckSubmissionsInputSchema,
   validatorAssignmentListInputSchema,
-  getCodingCatalogInputSchema,
-  registerCodingPrivateV2ReleaseInputSchema,
-  transitionCodingPrivateV2ReleaseInputSchema,
-  reconcileCodingShadowInputSchema,
-  issueCodingShadowTicketSetInputSchema,
-  agentCodingShadowEvaluationInputSchema,
-  getCoreQualificationPolicyInputSchema,
-  setCoreQualificationPolicyInputSchema,
-  agentCodingCertificationInputSchema,
 } from '../lib/admin.schemas'
 import {
   startBenchmarkRollout as startBenchmarkRolloutService,
@@ -77,6 +68,8 @@ import {
   selectActiveBenchmark as selectActiveBenchmarkService,
   fetchBenchmarkRolloutControl,
   fetchCopyReviews,
+  fetchSourceReviewQueueSlo,
+  fetchAthReviewQueueSlo,
   fetchCopyReviewSourceDiff,
   fetchCopyReviewSourceDiffFile,
   fetchMinerFeeSummary,
@@ -134,8 +127,6 @@ import {
   setBurnSettings as setBurnSettingsService,
   fetchContinualRetestSettings,
   setContinualRetestSettings as setContinualRetestSettingsService,
-  fetchQueuePolicySettings,
-  setQueuePolicySettings as setQueuePolicySettingsService,
   fetchInferenceConcurrencySettings,
   fetchValidatorSlotSettings,
   fetchValidatorFleet,
@@ -151,16 +142,6 @@ import {
   authorizeConfirmationBundleRetest as authorizeConfirmationBundleRetestService,
   batchRetryValidation as batchRetryValidationService,
   fetchStuckSubmissions,
-  fetchCodingControlPlane,
-  registerCodingPrivateV2Release as registerCodingPrivateV2ReleaseService,
-  quarantineCodingPrivateV2Release as quarantineCodingPrivateV2ReleaseService,
-  retireCodingPrivateV2Release as retireCodingPrivateV2ReleaseService,
-  reconcileCodingShadowArtifact as reconcileCodingShadowArtifactService,
-  issueCodingShadowTicketSet as issueCodingShadowTicketSetService,
-  fetchAgentCodingShadowEvaluations,
-  fetchCoreQualificationPolicy,
-  setCoreQualificationPolicy as setCoreQualificationPolicyService,
-  fetchAgentCodingCertifications,
 } from './admin.service'
 import { updateSubmissionDepositAddressInputSchema } from '../lib/submission-deposit-address'
 import { authMiddleware, sameOriginMiddleware, writeAuthMiddleware } from './auth.functions'
@@ -233,101 +214,6 @@ export const getBenchmarkRolloutControl = createServerFn({ method: 'GET' })
     setResponseHeader('Cache-Control', 'no-store')
     setResponseHeader('Vary', 'Cookie, Authorization')
     return fetchBenchmarkRolloutControl()
-  })
-
-export const getCodingControlPlane = createServerFn({ method: 'GET' })
-  .middleware([authMiddleware])
-  .validator(getCodingCatalogInputSchema)
-  .handler(async ({ data }) => {
-    setResponseHeader('Cache-Control', 'no-store')
-    setResponseHeader('Vary', 'Cookie, Authorization')
-    const control = await fetchCodingControlPlane(data)
-    return {
-      catalog: control.catalog,
-      privateV2: control.private_v2,
-      native: control.native,
-    }
-  })
-
-export const registerCodingPrivateV2Release = createServerFn({ method: 'POST' })
-  .middleware([writeAuthMiddleware, sameOriginMiddleware])
-  .validator(registerCodingPrivateV2ReleaseInputSchema)
-  .handler(({ context, data }) => {
-    setResponseHeader('Cache-Control', 'no-store')
-    setResponseHeader('Vary', 'Cookie, Authorization')
-    return registerCodingPrivateV2ReleaseService(data, context.session.email)
-  })
-
-export const quarantineCodingPrivateV2Release = createServerFn({ method: 'POST' })
-  .middleware([writeAuthMiddleware, sameOriginMiddleware])
-  .validator(transitionCodingPrivateV2ReleaseInputSchema)
-  .handler(({ context, data }) => {
-    setResponseHeader('Cache-Control', 'no-store')
-    setResponseHeader('Vary', 'Cookie, Authorization')
-    return quarantineCodingPrivateV2ReleaseService(data, context.session.email)
-  })
-
-export const retireCodingPrivateV2Release = createServerFn({ method: 'POST' })
-  .middleware([writeAuthMiddleware, sameOriginMiddleware])
-  .validator(transitionCodingPrivateV2ReleaseInputSchema)
-  .handler(({ context, data }) => {
-    setResponseHeader('Cache-Control', 'no-store')
-    setResponseHeader('Vary', 'Cookie, Authorization')
-    return retireCodingPrivateV2ReleaseService(data, context.session.email)
-  })
-
-export const reconcileCodingShadowArtifact = createServerFn({ method: 'POST' })
-  .middleware([writeAuthMiddleware, sameOriginMiddleware])
-  .validator(reconcileCodingShadowInputSchema)
-  .handler(({ context, data }) => {
-    setResponseHeader('Cache-Control', 'no-store')
-    setResponseHeader('Vary', 'Cookie, Authorization')
-    return reconcileCodingShadowArtifactService(data, context.session.email)
-  })
-
-export const issueCodingShadowTicketSet = createServerFn({ method: 'POST' })
-  .middleware([writeAuthMiddleware, sameOriginMiddleware])
-  .validator(issueCodingShadowTicketSetInputSchema)
-  .handler(({ context, data }) => {
-    setResponseHeader('Cache-Control', 'no-store')
-    setResponseHeader('Vary', 'Cookie, Authorization')
-    return issueCodingShadowTicketSetService(data, context.session.email)
-  })
-
-export const getAgentCodingShadowEvaluations = createServerFn({ method: 'GET' })
-  .middleware([authMiddleware])
-  .validator(agentCodingShadowEvaluationInputSchema)
-  .handler(({ data }) => {
-    setResponseHeader('Cache-Control', 'no-store')
-    setResponseHeader('Vary', 'Cookie, Authorization')
-    return fetchAgentCodingShadowEvaluations(data)
-  })
-
-export const getCodingCoreQualificationPolicy = createServerFn({ method: 'GET' })
-  .middleware([authMiddleware])
-  .validator(getCoreQualificationPolicyInputSchema)
-  .handler(({ data }) => {
-    setResponseHeader('Cache-Control', 'no-store')
-    setResponseHeader('Vary', 'Cookie, Authorization')
-    return fetchCoreQualificationPolicy(data)
-  })
-
-export const updateCodingCoreQualificationPolicy = createServerFn({ method: 'POST' })
-  .middleware([writeAuthMiddleware, sameOriginMiddleware])
-  .validator(setCoreQualificationPolicyInputSchema)
-  .handler(({ context, data }) => {
-    setResponseHeader('Cache-Control', 'no-store')
-    setResponseHeader('Vary', 'Cookie, Authorization')
-    return setCoreQualificationPolicyService(data, context.session.email)
-  })
-
-export const getAgentCodingCertifications = createServerFn({ method: 'GET' })
-  .middleware([authMiddleware])
-  .validator(agentCodingCertificationInputSchema)
-  .handler(({ data }) => {
-    setResponseHeader('Cache-Control', 'no-store')
-    setResponseHeader('Vary', 'Cookie, Authorization')
-    return fetchAgentCodingCertifications(data)
   })
 
 export const getMinerFeeSummary = createServerFn({ method: 'GET' })
@@ -609,23 +495,6 @@ export const updateScreenerReviewSettings = createServerFn({ method: 'POST' })
     return applyScreenerReviewSettingsService(context.session.email, data)
   })
 
-export const getQueuePolicyControl = createServerFn({ method: 'GET' })
-  .middleware([authMiddleware])
-  .handler(() => {
-    setResponseHeader('Cache-Control', 'no-store')
-    setResponseHeader('Vary', 'Cookie, Authorization')
-    return fetchQueuePolicySettings()
-  })
-
-export const updateQueuePolicySettings = createServerFn({ method: 'POST' })
-  .middleware([writeAuthMiddleware, sameOriginMiddleware])
-  .validator(setQueuePolicySettingsInputSchema)
-  .handler(({ context, data }) => {
-    setResponseHeader('Cache-Control', 'no-store')
-    setResponseHeader('Vary', 'Cookie, Authorization')
-    return setQueuePolicySettingsService(data, context.session.email)
-  })
-
 export const listScreeningQuarantines = createServerFn({ method: 'GET' })
   .middleware([authMiddleware])
   .validator(
@@ -707,6 +576,31 @@ export const listCopyReviews = createServerFn({ method: 'GET' })
     setResponseHeader('Cache-Control', 'no-store')
     setResponseHeader('Vary', 'Cookie, Authorization')
     return fetchCopyReviews(data.generation)
+  })
+
+// SN-499: the copy-review page shows every review clock past its SLO. A
+// failed read degrades to an error string; it never blocks the review queue.
+export const getReviewQueueOverdue = createServerFn({ method: 'GET' })
+  .middleware([authMiddleware])
+  .handler(async () => {
+    setResponseHeader('Cache-Control', 'no-store')
+    setResponseHeader('Vary', 'Cookie, Authorization')
+    const [ordinary, ath] = await Promise.allSettled([
+      fetchSourceReviewQueueSlo(),
+      fetchAthReviewQueueSlo(),
+    ])
+    const errors = [ordinary, ath].flatMap((read) =>
+      read.status === 'rejected'
+        ? [read.reason instanceof Error ? read.reason.message : String(read.reason)]
+        : [],
+    )
+    return {
+      clocks: overdueQueueClocks(
+        ordinary.status === 'fulfilled' ? ordinary.value : null,
+        ath.status === 'fulfilled' ? ath.value : null,
+      ),
+      error: errors.length > 0 ? errors.join('; ') : null,
+    }
   })
 
 export const decideCopyReview = createServerFn({ method: 'POST' })

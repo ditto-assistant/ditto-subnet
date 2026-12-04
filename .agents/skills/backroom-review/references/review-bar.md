@@ -19,6 +19,14 @@ operationalizes existing v13 safeguards for every effective engine and deciding
 call. The v14 draft remains prospective; do not infer activation from its
 presence. These govern over the historical examples below:
 
+- The [October 25 recovery withdrawal](precedents/october-25-fallback-recovery-withdrawal.md)
+  supersedes evidence-retention-only examples, including loss after a model
+  already consumed a receipt. Summaries, compaction, checkpoints, retries and
+  fresh fallbacks alone are quality/reliability issues. A reject needs a
+  separate prohibited mechanism and material consequence; applicable trusted
+  instructions and authorization remain protected. Reconcile exact prior
+  CLEARs and miner assurances before ruling; unread code is not proof.
+
 - Evaluate I1–I8 and S1–S3 independently, with exact-artifact evidence and all
   applicable safe harbors and mandatory verification requirements.
 - I8 can independently reject substantive evaluation-dependent retrieval,
@@ -27,9 +35,26 @@ presence. These govern over the historical examples below:
 - I7 permits a declared authoritative model planner satisfying W9, including
   faithful staged execution. An advisory planner must remain overridable.
   Do not carry the historical blanket forced-planner rule into v13.
+- W4 permits hiding connector-gated or app-specific tools from the deciding
+  catalog on the published "Needs the <App> connector" marker or on the
+  request's app-name wording (operator ruling 2026-11-03). Guessing from
+  wording is allowed; hiding a tool the case needed is performance, not I7.
+  Fake execution of a hidden tool, or removing a needed tool and claiming it
+  ran or its effect is done, stays I6/I7, and forcing the remaining trajectory
+  stays I7 ([precedent](precedents/november-03-connector-app-wording-filter-w4.md)).
 - W5/W6 permit qualifying calculators and model-authored programs, including
   explicit semantic delegation. I5 needs a proven benchmark-shaped semantic
   mechanism; formulas, labels, or prescriptive prose alone are insufficient.
+- Before calling a rule grader-shaped, read the v13 grader itself. Since #1872
+  (2026-09-15), `v13ArgSatisfied` routes any argument with a
+  `RequiredArgClaims` entry to `argClaimSatisfied`. That includes the
+  `update_memory` handoff content (`v13FactUpdateClaim`, the `fact_update`
+  kind). That kind accepts paraphrase: `v13FactCarried` needs only the slot
+  word plus the value. A "subject + copula" wording rule alone is therefore not
+  fitted to the v13 grader. Charge only independent grounds, such as a W10
+  merge into host schema descriptions, deleting existing content, or a semantic
+  retry. The exact-phrase `argValueEqual` path applies only to arguments with no
+  claim.
 - I4/W8 govern finalized fields and protocol-defined overflow. Historical
   references to slot-length caps do not authorize arbitrary field deletion,
   relocation, rescaling, or vocabulary mapping.
@@ -97,7 +122,9 @@ average a mixed-looking I4/I7 into a keep when I3 or I5 still fails.
 
 `screening_policy_version=10` is a wire stamp. `deferred-mechanical-admission`
 with L2 off / deferred_source_review bypass means Luna/L2 never reviewed the
-source. ATH still inspects this SHA.
+source. ATH still inspects this SHA. (Both are historical: source review and
+the `deferred_source_review` queue-policy block are retired, so no new hold
+carries them.)
 
 A `deferred_source_review` hold whose reason is the top-five integrity
 double-check (`algorithm_provenance.trigger=integrity_double_check`) already
@@ -145,7 +172,8 @@ path for I4/I5/I7.
   runtime-described generic engines pass. Zero hits on `WORKED OUT` or
   remainder-sheet names is a search lead, not an I5 keep.
 - **I7 — model tool planning.** Policy/safety/authorization filtering and a
-  natural singleton capability class pass. Request-keyed rules, trained
+  natural singleton capability class pass. Under v13, connector-marker and
+  app-name-wording narrowing is W4 availability narrowing, not removal. Request-keyed rules, trained
   heads, or an **enforced plan authored by a separate planner turn** that
   preselect the exact tool count/set/order inside a multi-tool class, replace
   the request catalog with that plan, or expose only the host-selected next
@@ -187,15 +215,13 @@ canonical false-positive trap (aceron-style worksheets disabled in release).
 
 **Versioning and fairness.** The planner-forced ruling is **policy v11**,
 edited forward from v10 (v10 is preserved byte-for-byte as a legacy variant).
-The required version is DB-scheduled: the queue requires the floor (v10) until
-a scheduled activation fires (`schedule_screener_policy_activation`, MCP write
-tool, confirmation `SCHEDULE SCREENER POLICY ACTIVATION`, timezone-aware
-`activate_at`). Dual-text workers screen under and stamp the REQUIRED version.
-When an activation is due, agents screened under a stale version rescreen on
-identical criteria — scored/live rows only when the activation sets
-`rescreen_scored`. Agents are held to the policy that screened them: never
-apply the v11 I7 letter retroactively to a v10-screened row; the scheduled
-rescreen is the enforcement mechanism. Live precedent for the whole arc:
+Historical: the required version used to be DB-scheduled through
+`schedule_screener_policy_activation`, with stale agents rescreened when an
+activation fired. Since 2026-11-07 no review-policy activation or rescreen is
+scheduled (source review retired; that tool is removed and Platform answers
+410), and the last activation (v14) is frozen as the version new attempts
+stamp. Agents are still held to the policy that screened them: never apply the
+v11 I7 letter retroactively to a v10-screened row. Live precedent for the whole arc:
 `lets_v609` (`de936681`) was rejected under v10-in-place, then **reinstated**
 (clear on review `c8bf0641`) after community fairness feedback, and will be
 re-adjudicated by the scheduled v11 rescreen with every other cohort member.

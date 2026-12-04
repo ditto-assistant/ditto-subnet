@@ -488,16 +488,26 @@ func outputTokenLimit(payload map[string]any, maximum int) (int, *httpError) {
 
 // Reasoning contract (inference_routing.py + _benchmark_reasoning_for_request).
 const (
-	v7Model                = "openai/gpt-oss-20b"
+	v7Model = "openai/gpt-oss-20b"
+	// frontierOracleModel is the generator frontier oracle's pinned model
+	// (Platform FRONTIER_ORACLE_MODEL, dittobench-api llm.FrontierOracleModel).
+	// It gets the same reasoning contract as the bench model (SN-496).
+	frontierOracleModel    = "z-ai/glm-5.3-flash"
 	defaultReasoningEffort = "medium"
 )
+
+// hasReasoningContract reports whether model's reasoning block is pinned:
+// effort fixed (v7/v8) or agent-selected (v9+), excluded from the response.
+func hasReasoningContract(model string) bool {
+	return model == v7Model || model == frontierOracleModel
+}
 
 func isReasoningEffort(s string) bool { return s == "low" || s == "medium" || s == "high" }
 
 // benchmarkReasoningForRequest resolves the provider reasoning block. A nil
 // map with nil error means "no reasoning contract for this model".
 func benchmarkReasoningForRequest(payload map[string]any, model string, benchVersion int32) (map[string]any, *httpError) {
-	if model != v7Model {
+	if !hasReasoningContract(model) {
 		return nil, nil
 	}
 	if benchVersion < 9 {
@@ -599,6 +609,16 @@ func adaptProviderRequestCompatibility(upstream map[string]any, preferences map[
 	if only, ok := preferences["only"].([]string); ok {
 		if len(only) == 1 && strings.EqualFold(strings.TrimSpace(only[0]), "groq") {
 			delete(upstream, "response_format")
+			return
+		}
+		// A multi-provider allowlist (the bf16 price order) drops Groq from
+		// both the allowlist and the order, like the order-only route below.
+		compatible := providerListWithout(only, "groq")
+		if len(compatible) > 0 && len(compatible) != len(only) {
+			preferences["only"] = compatible
+			if order, ok := preferences["order"].([]string); ok {
+				preferences["order"] = providerListWithout(order, "groq")
+			}
 		}
 		return
 	}

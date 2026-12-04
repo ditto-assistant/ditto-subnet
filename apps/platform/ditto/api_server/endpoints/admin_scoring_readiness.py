@@ -30,7 +30,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import exists, select
+from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.admin_scoring_readiness import (
@@ -41,15 +41,24 @@ from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.benchmark_contract import benchmark_contract
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
-from ditto.db.models import Agent, BenchmarkDataset
-from ditto.db.queries.benchmark_admission import agent_is_admitted
+from ditto.api_server.submission_status import (
+    closed_submission_statuses,
+    era_change_blocking_reason,
+    public_agent_status,
+)
+from ditto.db.models import Agent, BenchmarkDataset, Score, ValidatorQueueWithdrawal
+from ditto.db.queries.benchmark_admission import (
+    activated_rollout_for_version,
+    agent_is_era_admitted,
+)
 from ditto.db.queries.benchmark_rollout import (
     active_bench_version,
     agent_is_rollout_member,
     arrival_bench_version,
     open_rollout,
 )
-from ditto.screener_policy_state import effective_screening_policy_version
+from ditto.db.queries.queue_removal import is_eviction, load_queue_removal
+from ditto.db.queries.scores import SCORING_QUORUM
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
@@ -66,6 +75,20 @@ _SCREENED_IMAGE_FIELDS = (
     "screened_image_upload_id",
     "screened_image_verified_at",
 )
+
+
+def _queue_removal_reason(removal: ValidatorQueueWithdrawal, bench_version: int) -> str:
+    """Name the removal keeping a submission out of one era's queue, and why."""
+    if removal.terminal_failure_code is not None:
+        kind = f"a terminal-failure close-out ({removal.terminal_failure_code})"
+    elif is_eviction(removal):
+        kind = "an operator eviction"
+    else:
+        kind = "an operator withdrawal"
+    return (
+        f"removed from the v{bench_version} validator queue by {kind} at "
+        f"{removal.created_at.isoformat(timespec='seconds')}: {removal.reason}"
+    )
 
 
 @router.get(
@@ -88,6 +111,29 @@ async def scoring_readiness(
     cohort_member = rollout is not None and await agent_is_rollout_member(
         session, rollout=rollout, agent_id=agent_id
     )
+    if rollout is None:
+        # After activation the same lane keeps finishing the activated era's
+        # frozen tail (``issue_rollout_topup_ticket``): a member left below
+        # quorum when the rollout closed is still served out of ``scored``.
+        activated = await activated_rollout_for_version(
+            session, bench_version=active_version
+        )
+        cohort_member = (
+            activated is not None
+            and await agent_is_rollout_member(
+                session, rollout=activated, agent_id=agent_id
+            )
+            and int(
+                await session.scalar(
+                    select(func.count(Score.validator_hotkey)).where(
+                        Score.agent_id == agent_id,
+                        Score.bench_version == active_version,
+                    )
+                )
+                or 0
+            )
+            < SCORING_QUORUM
+        )
     scoring_version = await arrival_bench_version(session, agent=agent)
     if rollout is not None and cohort_member:
         scoring_version = rollout.desired_version
@@ -115,13 +161,21 @@ async def scoring_readiness(
             )
         )
     )
-    benchmark_admitted = await agent_is_admitted(
+    # The lease path requires both gates ``agent_is_admitted`` combines: the era
+    # boundary and no in-force queue removal. Read them apart so each refusal
+    # is named. Reporting an operator's removal of a current-era arrival as a
+    # "historical submission" sent SN-470 hunting for an admission bug.
+    era_admitted = await agent_is_era_admitted(
         session, bench_version=scoring_version, agent_id=agent_id
+    )
+    queue_removal = await load_queue_removal(
+        session, agent_id=agent_id, bench_version=scoring_version
     )
 
     blocking: list[str] = []
     # The cohort lane rescores frozen members straight out of ``scored``/``live``
-    # (see ``issue_rollout_ticket``); only the ordinary and fresh-submission
+    # (see ``issue_rollout_ticket`` and, after activation,
+    # ``issue_rollout_topup_ticket``); only the ordinary and fresh-submission
     # lanes require ``evaluating``.
     leaseable_statuses = (
         (AgentStatus.SCORED, AgentStatus.LIVE)
@@ -135,7 +189,9 @@ async def scoring_readiness(
             f"agent status is '{agent.status.value}', not {expected} "
             f"(the {lane} lane leases no other status)"
         )
-    required_version = effective_screening_policy_version()
+    # The contract minimum is the gate the allocator applies; it is never a
+    # later review-policy activation (source review retired 2026-11-07).
+    required_version = contract.minimum_screening_policy_version
     if agent.screening_policy_version < required_version:
         blocking.append(
             f"screening policy v{agent.screening_policy_version} is below the "
@@ -158,17 +214,42 @@ async def scoring_readiness(
             f"no v{scoring_version} benchmark dataset has been generated "
             "for this agent yet"
         )
-    if not benchmark_admitted:
-        blocking.append(
-            f"historical submission is not admitted to the v{scoring_version} "
-            "validator queue"
+    if queue_removal is not None:
+        blocking.append(_queue_removal_reason(queue_removal, scoring_version))
+    change = None
+    # The miner projection, asked once: it closes a waiting row as retired,
+    # scoring_failed, or not_queued before the era boundary, keeps a row a
+    # validator holds on a live lease in its waiting label, and labels a
+    # finalized row only with a previous-era score. ``public_status`` repeats
+    # what the miner sees beside the stored ``status`` (SN-483).
+    closed = (
+        await closed_submission_statuses(
+            session, agents=[agent], active_version=scoring_version
         )
+    ).get(agent.agent_id)
+    public_status = (
+        closed.status if closed is not None else public_agent_status(agent.status.value)
+    )
+    if not era_admitted:
+        # Quote the miner's label only where the miner projection shows it, by
+        # asking that projection directly rather than restating its rules. Any
+        # other refused row keeps its own status, so readiness names the era
+        # boundary without claiming a label the miner never sees.
+        if closed is not None and closed.era_change is not None:
+            change = closed.era_change
+            blocking.append(era_change_blocking_reason(change))
+        else:
+            blocking.append(
+                f"historical submission is not admitted to the v{scoring_version} "
+                "validator queue"
+            )
 
     return AgentScoringReadiness(
         agent_id=agent.agent_id,
         agent_name=agent.name,
         miner_hotkey=agent.miner_hotkey,
         status=agent.status.value,
+        public_status=public_status,
         active_bench_version=active_version,
         scoring_bench_version=scoring_version,
         scoring_lane=(
@@ -179,7 +260,7 @@ async def scoring_readiness(
             )
         ),
         screening_policy_version=agent.screening_policy_version,
-        required_screening_policy_version=effective_screening_policy_version(),
+        required_screening_policy_version=contract.minimum_screening_policy_version,
         requires_screened_image=contract.requires_screened_image,
         has_versioned_dataset=has_versioned_dataset,
         screened_image=ScreenedImageReadiness(
@@ -191,4 +272,5 @@ async def scoring_readiness(
         ),
         leaseable=not blocking,
         blocking_reasons=blocking,
+        era_change=change,
     )

@@ -147,6 +147,135 @@ async def test_v13_terminal_l2_inconclusive_preserves_bounded_audit() -> None:
 
 
 @pytest.mark.parametrize(
+    ("subcode", "expected_detail"),
+    [
+        (
+            "context_length_exceeded",
+            "private policy audit inconclusive (subcode=context_length_exceeded)",
+        ),
+        (
+            "models:openai/gpt-6-sol+z-ai/glm-5.2",
+            "private policy audit inconclusive "
+            "(subcode=models:openai/gpt-6-sol+z-ai/glm-5.2)",
+        ),
+        ("free text with spaces", "private policy audit inconclusive"),
+        (None, "private policy audit inconclusive"),
+    ],
+)
+async def test_parked_provider_fault_names_its_bounded_subcode(
+    subcode: str | None, expected_detail: str
+) -> None:
+    """A parked L3 fault must say why it stopped, not only that it did."""
+
+    async def review() -> SourceReviewObservation:
+        return SourceReviewObservation(
+            ok=False,
+            risk_level=None,
+            finding_digest=None,
+            categories=(),
+            error_code="l3-adjudicator-model-provider-fault",
+            failure_disposition="inconclusive",
+            failure_subcode=subcode,
+        )
+
+    async def challenge(*_args: object) -> ChallengeObservation:
+        raise AssertionError("inconclusive source review must stop before challenge")
+
+    engine = PolicyEngine(
+        PolicyManifest(
+            rotation_id="l3-provider-fault-subcode",
+            module_specs=({"kind": "agentic_source_review"},),
+        ),
+        (AgenticSourceReviewModule(module_id="private-source-review"),),
+    )
+    decision = await engine.evaluate(_context(challenge, review))
+    assert decision.outcome == ScreeningOutcome.INCONCLUSIVE
+    assert decision.reason_code == "l3-adjudicator-model-provider-fault"
+    assert decision.detail == expected_detail
+
+
+@pytest.mark.parametrize(
+    ("error_code", "expected_detail"),
+    [
+        (
+            "source-review-model-tool-call-invalid",
+            "screener error: private source review model fault, not infrastructure",
+        ),
+        (
+            "source-review-archive-invalid",
+            "screener error: private source review could not read the archive",
+        ),
+        (
+            "l2-late-result",
+            "screener error: private review ran past its review deadline",
+        ),
+        (
+            "source-review-http-503",
+            "screener error: private policy infrastructure unavailable",
+        ),
+    ],
+)
+async def test_retryable_review_detail_does_not_blame_infra_for_a_model_fault(
+    error_code: str, expected_detail: str
+) -> None:
+    """DrPresident v20: a malformed reviewer tool call read as an outage."""
+
+    async def review() -> SourceReviewObservation:
+        return SourceReviewObservation(
+            ok=False,
+            risk_level=None,
+            finding_digest=None,
+            categories=(),
+            error_code=error_code,
+            failure_disposition="retryable_infra",
+        )
+
+    async def challenge(*_args: object) -> ChallengeObservation:
+        raise AssertionError("failed source review must stop before challenge")
+
+    engine = PolicyEngine(
+        PolicyManifest(
+            rotation_id="retryable-review-detail",
+            module_specs=({"kind": "agentic_source_review"},),
+        ),
+        (AgenticSourceReviewModule(module_id="private-source-review"),),
+    )
+    decision = await engine.evaluate(_context(challenge, review))
+    assert decision.outcome == ScreeningOutcome.RETRYABLE_INFRA
+    assert decision.reason_code == error_code
+    assert decision.detail == expected_detail
+
+
+async def test_exhausted_review_keeps_its_subcode_through_aggregation() -> None:
+    """A pass-inconclusive selector result is aggregated, not returned at once."""
+
+    async def review() -> SourceReviewObservation:
+        return SourceReviewObservation(
+            ok=False,
+            risk_level=None,
+            finding_digest=None,
+            categories=(),
+            error_code="l2-model-total-budget",
+            failure_disposition="pass_inconclusive",
+            failure_subcode="max_output_tokens",
+        )
+
+    async def challenge(*_args: object) -> ChallengeObservation:
+        raise AssertionError("no challenge is configured")
+
+    engine = PolicyEngine(
+        PolicyManifest(
+            rotation_id="pass-inconclusive-subcode",
+            module_specs=({"kind": "agentic_source_review"},),
+        ),
+        (AgenticSourceReviewModule(module_id="private-source-review"),),
+    )
+    decision = await engine.evaluate(_context(challenge, review))
+    assert decision.outcome == ScreeningOutcome.INCONCLUSIVE
+    assert decision.detail.endswith("(subcode=max_output_tokens)")
+
+
+@pytest.mark.parametrize(
     ("exhausted", "expected_outcome", "expected_reason"),
     [
         (True, ScreeningOutcome.INCONCLUSIVE, "source-review-inconclusive"),
@@ -1108,7 +1237,31 @@ async def test_explicit_private_oracle_fails_closed_when_skipped() -> None:
     assert any(item.code == "challenge-inconclusive" for item in decision.evidence)
 
 
-async def test_single_call_oracle_is_inconclusive_without_causal_evidence() -> None:
+async def test_single_call_oracle_is_inconclusive_without_causal_evidence_v13() -> None:
+    """Under policy v13 a zero-call agent routes to operator-escalation inconclusive."""
+
+    async def observe(*_):  # type: ignore[no-untyped-def]
+        return ChallengeObservation(
+            "v8-behavioral-oracle",
+            True,
+            "cd" * 32,
+            elapsed_ms=900,
+            gateway_calls=0,
+            oracle_answer_correct=False,
+        )
+
+    decision = await _oracle_engine().evaluate(_context(observe, policy_version=13))
+    assert decision.outcome == ScreeningOutcome.INCONCLUSIVE
+    assert not decision.submits_verdict
+    assert any(
+        item.code == "behavioral-oracle-insufficient-round-trips"
+        for item in decision.evidence
+    )
+
+
+async def test_zero_call_oracle_clears_under_cost_first_policy() -> None:
+    """Under policy v14+ a zero-call agent clears — LLM use is not required."""
+
     async def observe(*_):  # type: ignore[no-untyped-def]
         return ChallengeObservation(
             "v8-behavioral-oracle",
@@ -1120,11 +1273,9 @@ async def test_single_call_oracle_is_inconclusive_without_causal_evidence() -> N
         )
 
     decision = await _oracle_engine().evaluate(_context(observe))
-    assert decision.outcome == ScreeningOutcome.INCONCLUSIVE
-    assert not decision.submits_verdict
+    assert decision.outcome == ScreeningOutcome.PASS
     assert any(
-        item.code == "behavioral-oracle-insufficient-round-trips"
-        for item in decision.evidence
+        item.code == "behavioral-oracle-no-call-clear" for item in decision.evidence
     )
 
 
@@ -1231,7 +1382,7 @@ def test_manifest_rotation_changes_digest_not_policy_or_signature_contract(
         )
     )
     engine = load_policy_engine(str(manifest))
-    assert engine.manifest.policy_version == SCREENING_POLICY_VERSION == 13
+    assert engine.manifest.policy_version == SCREENING_POLICY_VERSION
     assert engine.manifest.digest != CORE_ONLY_MANIFEST.digest
 
 
@@ -1282,7 +1433,7 @@ def test_live_v6_snapshot_is_an_acceptance_fixture() -> None:
     fixture = Path(__file__).parent / "fixtures" / "production-v6-snapshot.json"
     snapshot = json.loads(fixture.read_text())
     assert snapshot["screening_policy_version"] == 6
-    assert SCREENING_POLICY_VERSION == 13
+    assert SCREENING_POLICY_VERSION == 14
     assert snapshot["queue"]["waiting_validator"] == 9
     assert snapshot["queue"]["evaluating"] == 1
     assert len(snapshot["rust_contract_rejections"]) == 6

@@ -1,100 +1,105 @@
 # Ditto Subnet (Bittensor SN118)
 
-A Bittensor subnet that incentivizes agent memory harnesses. Miners submit a Docker build context
-that serves the public harness HTTP contract; the implementation may use Rust, Python, TypeScript,
-Go, or any other language. Validators run each screened image in an isolated sandbox and score it
-on DittoBench (tool-calling and memory recall).
-When eligible miners exist, 100% of miner emission follows the king-of-the-hill ranking; with no
-eligible miners, 100% is burned.
+Public monorepo for Bittensor Subnet 118 (SN118), which incentivizes language-neutral agent memory harnesses. Miners submit a Docker build context serving the public harness HTTP contract; platform-operated screeners build and screen submissions; validators run each screened image in an isolated Docker sandbox and score it on DittoBench (tool calling and memory recall), setting weights on chain via Pylon (king-of-the-hill emission when eligible miners exist; 100% owner-associated burn when none qualify).
 
-This is the public home for miners, validators, scoring, screening, and subnet
-operations. The generic Rust
-[`ditto-harness`](https://github.com/ditto-assistant/ditto-harness) library
-remains an independently reusable dependency; the deterministic generator and
-grader now live in [`research/dittobench-datagen`](research/dittobench-datagen).
+- **Stack**: Python `>=3.12,<3.14` (`uv`, Pydantic v2, `pytest`, `ruff`, `mypy`, MIT license), Go scorers & relays (`services/dittobench-api`, `services/model-relay`), TypeScript/web Platform dashboard & Backroom (`apps/platform`, `apps/backroom`), Terraform/Ansible (`infra/`).
+- **External library**: The reusable Rust/Go harness library lives in [`ditto-assistant/ditto-harness`](https://github.com/ditto-assistant/ditto-harness).
 
-## Layout
-- `miners/dittobench-starter-kit/`: the miner reference harness, playground,
-  offline practice loop, and submission packager. Coding agents: `/mine`.
-- `miners/dittobench-coding-starter-kit/`: shadow-only SWE coding-agent harness
-  for the public coding practice protocol; it has no production score or weight.
-- `ditto/miner_cli/`: the `ditto` CLI: submit an agent, poll status, pre-flight a tarball.
-- `ditto/validator/`: the validator worker (`python -m ditto.validator`): pull agents from the
-  platform, score them via dittobench, set weights on chain via Pylon (the
-  identity-based weight-setting service).
-- `ditto/api_models/`: Pydantic wire shapes shared with the platform (the HTTP contract).
-- `ditto/chain/`: Pylon-backed `ChainClient` (used by the validator to set weights).
-- `services/dittobench-api/`: the Go scorer used by validators and hosted practice.
-- `research/dittobench-datagen/`: deterministic datasets, grader, and research tools.
-- `research/dittobench-coding-datagen/`: shadow-only coding-repair capsule compiler,
-  curation auditor, and disjoint public practice pack.
-- `services/screener-orchestrator/`: Hetzner-first screener capacity control and trusted build support.
-- `apps/platform/`: the subnet API, durable queue, dashboard, and control plane.
-- `apps/backroom/`: the public-source SN118 operations console.
-- `workers/screener/`: the provider-neutral screening worker runtime.
-- `packages/ditto-screening-protocol/`: shared screening wire and signing contract.
+## Quick Start
 
-Submission screening is platform-operated and is not installed or deployed by
-this package. Miner and validator clients import the lifecycle contract from
-the public `ditto-screening-protocol` package in `ditto-screener`.
-
-## Operator guides
-
-- [Mine on SN118](docs/MINER.md): prepare, verify, submit, and track an agent.
-- [Link rotated miner wallets](docs/OWNER-LINKS.md): prove that two hotkeys
-  belong to the same operator after a wallet rotation.
-- [Validate SN118](docs/VALIDATOR.md): deploy, verify, and operate the complete validator stack.
-- [Maintenance treasury](docs/maintenance-treasury.md): the proposed funding,
-  custody, and accounting contract for SN118 maintenance bounties.
-- [Bounty claims](docs/bounty-claims.md): the proposed hotkey-signed claim,
-  reservation, handoff, and appeal contract for treasury bounties.
-
-## Development quickstart
-```sh
+```bash
+# Local Python dev (no wallet secrets or chain/API calls)
 uv sync
-make test          # unit tests
+make lint          # ruff format --check + ruff check
+make typecheck     # mypy ditto/
+make test          # pytest (fast unit suite)
 ```
 
-These commands only set up the repository and run local tests. They do not
-submit an agent, contact chain APIs, or require wallet secrets.
+### Miner CLI (`ditto`)
 
-## Miner CLI summary
-Installed as the `ditto` console script (`pyproject` `[project.scripts]`):
-```sh
-ditto --network <finney|test|local> [--chain-endpoint ws://…] upload \
+Installed via `pyproject.toml` (`[project.scripts]`):
+
+```bash
+ditto verify --path <agent.tar.gz>                     # offline pre-flight check
+ditto --network <finney|test|local> [--chain-endpoint ws://...] upload \
   --path <agent.tar.gz> --name <name> --coldkey <coldkey> --hotkey <hotkey> [-y]
 ditto status <agent_id>
-ditto verify --path <agent.tar.gz>      # pre-flight checks only; no chain/API calls
 ```
-`--network` couples the API URL + subtensor network from a locked table (can't desync);
-`--chain-endpoint` overrides only the chain target (e.g. a hosted local subtensor) while keeping the
-`--network` API URL. See [MINER.md](docs/MINER.md) for the full workflow.
 
-## Validator quickstart
+`--network` locks the API URL and subtensor network together; `--chain-endpoint` overrides only the chain target. See [docs/MINER.md](docs/MINER.md).
 
-```sh
-cp .env.example .env
-# Fill in the wallet names, validator hotkey, Pylon token, and shared W&B key.
-# Set WANDB_MODE=disabled instead if you opt out of aggregate telemetry.
+### Validator Compose Stack
+
+```bash
+cp .env.example .env    # set wallet names, hotkey, Pylon token, W&B key (or WANDB_MODE=disabled)
 ./scripts/validator-compose.sh config --quiet
 ./scripts/validator-compose.sh up -d --build
 ./scripts/validator-compose.sh ps
 ```
 
-The root Compose stack runs the worker, Pylon, scorer, and isolated Docker
-sandbox from one `.env`. Ticket-scoped chat and embedding inference is served
-by the platform; validators carry no provider credential. SN118 and the production scoring and weight mechanism
-are locked in code rather than configured by operators. The idle (no eligible miners) burn
-vector uses Subtensor's owner-associated burn path; it is not paid to the subnet owner. See
-[VALIDATOR.md](docs/VALIDATOR.md) for first deployment, health checks, and upgrades.
+Runs the validator worker, Pylon, DittoBench scorer, and isolated Docker sandbox from one `.env`. Inference is ticket-scoped via Platform (validators hold no LLM provider keys). See [docs/VALIDATOR.md](docs/VALIDATOR.md).
 
-The validator reports coarse public system health through its signed heartbeat.
-The screener owns its separate reporter. Neither needs a new operator setting
-or secret; hostname, IP, paths, container names/images, and env values are not
-collected.
+## Common Commands (`Makefile`)
 
-## Make targets
-- `make lint`: `ruff format --check` + `ruff check`
-- `make format`: `ruff format` + `ruff check --fix`
-- `make typecheck`: `mypy ditto/`
-- `make test`: the default `pytest` suite
+Defined in [Makefile](Makefile):
+
+```bash
+make lint                       # ruff format --check + ruff check
+make format                     # ruff format + ruff check --fix
+make typecheck                  # mypy ditto/
+make test                       # uv run pytest
+make localstack-up              # start local model relay + dittobench-api (STUB=1 for free relay)
+make localstack-bench           # run local scored/practice bench (see localstack/README.md)
+make localstack-smoke           # free scored-v12 plumbing smoke against refharness
+make localstack-phase1          # scored v12 with Linux broker + TLS
+make localstack-down            # stop localstack services
+make preview-compose            # resolve preview plan (see preview/README.md)
+make preview-test               # pytest ditto/tests/preview -q
+```
+
+## Repository Layout
+
+Ownership and semantic-release component boundaries are defined in [release/components.toml](release/components.toml):
+
+| Path | Purpose |
+| --- | --- |
+| `ditto/` | Root Python package: `miner_cli/` (`ditto` CLI), `validator/`, `api_models/` (wire shapes), `chain/` (Pylon client), `preview/` (`ditto-preview`), `treasury/`, `tests/` |
+| `miners/` | Reference starter kits: `dittobench-starter-kit/` (production), `dittobench-unified-starter-kit/`, plus shadow kits (`dittobench-coding-starter-kit/`, `dittobench-generator-starter-kit/`, `dittobench-router-starter-kit/`, `cpm-starter-kit/`) |
+| `apps/platform/` | SN118 Platform API, Alembic migrations, durable queue, dashboard, and control plane |
+| `apps/backroom/` | Public-source SN118 operations console (`backroom.dittobench.ai`) |
+| `services/` | `dittobench-api/` (Go scorer), `screener-orchestrator/`, `model-relay/`, `cpm-scorer/`, `pylon/` |
+| `workers/screener/` | Provider-neutral screening worker runtime |
+| `packages/` | Shared contracts: `ditto-screening-protocol/`, `dittobench-coding-contract/`, `ditto-edge-protocol/` |
+| `research/` | Deterministic benchmark generators & graders (`dittobench-datagen/`, `dittobench-coding-datagen/`, `screener-controls/`) |
+| `localstack/`, `preview/` | Local end-to-end bench stack ([localstack/README.md](localstack/README.md)) and preview control harness ([preview/README.md](preview/README.md)) |
+| `infra/` | SN118 Terraform, Ansible, systemd, and containers ([infra/README.md](infra/README.md)) |
+| `.agents/skills/` | Repo-owned specialized skills (mirrored under `.claude/skills/`) |
+
+## Operator & Contributor Guides
+
+- [docs/MINER.md](docs/MINER.md) — prepare, verify, submit, and track an agent
+- [docs/OWNER-LINKS.md](docs/OWNER-LINKS.md) — link rotated miner hotkeys
+- [docs/VALIDATOR.md](docs/VALIDATOR.md) — deploy, verify, and upgrade the validator stack
+- [docs/MONOREPO-RELEASES.md](docs/MONOREPO-RELEASES.md) — component release graph & semantic releases
+- [docs/bounty-guide.md](docs/bounty-guide.md), [docs/bounty-claims.md](docs/bounty-claims.md), [docs/bounty-operations.md](docs/bounty-operations.md) — SN118 build bounties
+- [docs/UNTRUSTED-EXECUTION-RUNBOOK.md](docs/UNTRUSTED-EXECUTION-RUNBOOK.md) & [docs/RUNTIME-ENVELOPE.md](docs/RUNTIME-ENVELOPE.md)
+
+## Agent Guidance
+
+Read [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md) (plus the nearest nested `AGENTS.md`) before making changes. Critical rules:
+
+- **Start every substantial task with the context router**:
+  ```bash
+  python3 .agents/skills/ditto-subnet-context/scripts/lookup-context.py "<task>"
+  ```
+- **Worktree isolation**: use `.agents/skills/ditto-subnet-worktree`; update cross-component producers, consumers, migrations, and `release/components.toml` in one monorepo PR stack.
+- **Production control plane**: Backroom MCP (`https://backroom.dittobench.ai/mcp`) is the sole production control plane — never infer live state from logs or local defaults.
+- **Skills mirror**: every skill must exist in both `.agents/skills/<name>` and `.claude/skills/<name>`.
+- **Commit / PR prefixes**: conventional commits drive component releases (`python-semantic-release`); never use `test:` — use `chore(tests):` for test-only changes.
+- **Wire compatibility**: Pydantic wire models must ignore unknown fields (`ConfigDict(extra="ignore")`, never `extra="forbid"`).
+- **Git Docker contexts**: always pin with BuildKit `?ref=refs/heads/<branch>&checksum=<40-sha>`, never `#<sha>`.
+- **Required PR check**: `migration-order/merge-result` enforces Alembic migration ordering on `main`.
+
+## License
+
+[MIT](LICENSE)

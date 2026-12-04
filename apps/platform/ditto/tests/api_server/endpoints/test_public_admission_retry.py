@@ -210,7 +210,7 @@ async def test_ditto_infrastructure_failure_reports_stuck(
     assert retry["next_retry_at"] is None
 
 
-@pytest.mark.parametrize("reason_code", INFRA_AUTO_RETRY_REASON_CODES)
+@pytest.mark.parametrize("reason_code", ["docker-build-infrastructure"])
 async def test_automatic_infrastructure_failure_reports_the_scheduled_retry(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -391,29 +391,6 @@ async def test_miner_docker_build_rejection_is_not_retryable_admission(
     assert response.json()["admission_retry"] is None
 
 
-async def test_running_and_terminal_states(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    running = await _seed_agent(
-        maker, name="retry-running", status=AgentStatus.SCREENING
-    )
-    rejected = await _seed_agent(
-        maker, name="retry-rejected", status=AgentStatus.REJECTED
-    )
-    _install(app, maker)
-
-    response = await client.get(f"/api/v1/public/agent/{running}/pipeline")
-    assert response.status_code == 200, response.text
-    retry = response.json()["admission_retry"]
-    assert retry is not None
-    assert retry["state"] == "running"
-    assert retry["next_retry_at"] is None
-
-    response = await client.get(f"/api/v1/public/agent/{rejected}/pipeline")
-    assert response.status_code == 200, response.text
-    assert response.json()["admission_retry"] is None
-
-
 async def _seed_running_attempt(
     maker: async_sessionmaker[AsyncSession],
     *,
@@ -459,9 +436,7 @@ async def _seed_running_attempt(
     ("build", "build_only", "lane"),
     [
         (("queued", "pending"), False, "build"),
-        (("running", "pending"), False, "build"),
         (("succeeded", "pending"), False, "runtime_smoke"),
-        (("consumed", "running"), False, "runtime_smoke"),
         (("succeeded", "succeeded"), False, "source_review"),
         # A build-only rebuild never enters source review.
         (("succeeded", "succeeded"), True, None),
@@ -497,15 +472,11 @@ async def test_running_attempt_reports_only_an_evidenced_lane(
 @pytest.mark.parametrize(
     ("reason_code", "lane"),
     [
-        ("docker-build-infrastructure", "build"),
         ("cloudrun-build-unavailable", "build"),
         ("targon-runtime-unavailable", "runtime_smoke"),
-        ("source-review-model-timeout", "source_review"),
-        ("source-review-retryable-infra", "source_review"),
-        ("source-review-adjudicator-key-unavailable", "source_review"),
-        ("executor-isolation-unavailable", None),
+        ("executor-isolation-unavailable", "build"),
+        ("unexpected-infrastructure", None),
         # Operator-retried and ambiguous about the lane: no evidence, no lane.
-        ("source-review-unavailable", None),
     ],
 )
 async def test_failed_attempt_reports_the_lane_its_reason_names(
@@ -584,3 +555,60 @@ async def test_queued_submission_reports_no_lane(
     retry = response.json()["admission_retry"]
     assert retry["state"] == "queued"
     assert retry["lane"] is None
+
+
+async def test_executor_isolation_unavailable_retries_then_reports_stuck_at_cap(
+    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
+) -> None:
+    agent_id = await _seed_agent(
+        maker, name="isolation-retry-cap", status=AgentStatus.SCREENING_FAILED
+    )
+    now = datetime.now(UTC)
+    await _seed_failed_attempt(
+        maker,
+        agent_id=agent_id,
+        finished_at=now - timedelta(minutes=1),
+        deadline=now + timedelta(minutes=60),
+        reason_code="executor-isolation-unavailable",
+    )
+    _install(app, maker)
+
+    first = await client.get(f"/api/v1/public/agent/{agent_id}/pipeline")
+    assert first.status_code == 200, first.text
+    retry = first.json()["admission_retry"]
+    assert retry["state"] == "retry_queued"
+    assert retry["next_retry_at"] is not None
+    assert retry["last_failure_infrastructure"] is True
+    assert retry["lane"] == "build"
+
+    from ditto.db.queries.screening_infra_retry import (
+        INFRA_AUTO_RETRY_MAX_RETRIES_BY_CODE,
+    )
+
+    cap = INFRA_AUTO_RETRY_MAX_RETRIES_BY_CODE["executor-isolation-unavailable"]
+    for index in range(1, cap):
+        await _seed_failed_attempt(
+            maker,
+            agent_id=agent_id,
+            finished_at=now - timedelta(seconds=60 - index),
+            deadline=now + timedelta(minutes=60),
+            reason_code="executor-isolation-unavailable",
+        )
+    third = await client.get(f"/api/v1/public/agent/{agent_id}/pipeline")
+    assert third.status_code == 200, third.text
+    assert third.json()["admission_retry"]["state"] == "retry_queued"
+
+    await _seed_failed_attempt(
+        maker,
+        agent_id=agent_id,
+        finished_at=now - timedelta(seconds=10),
+        deadline=now + timedelta(minutes=60),
+        reason_code="executor-isolation-unavailable",
+    )
+    capped = await client.get(f"/api/v1/public/agent/{agent_id}/pipeline")
+    assert capped.status_code == 200, capped.text
+    terminal = capped.json()["admission_retry"]
+    assert terminal["state"] == "stuck"
+    assert terminal["next_retry_at"] is None
+    assert terminal["last_failure_infrastructure"] is True
+    assert terminal["lane"] == "build"

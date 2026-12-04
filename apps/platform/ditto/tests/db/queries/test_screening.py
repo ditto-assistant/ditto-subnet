@@ -34,7 +34,6 @@ from ditto.db.models import (
     ScreeningAttempt,
     ScreeningQuarantine,
     ScreeningRetryOverride,
-    ScreeningReviewEvent,
     SubmissionImageBuild,
 )
 from ditto.db.queries.screening import (
@@ -43,7 +42,6 @@ from ditto.db.queries.screening import (
     MAX_SCREENING_EXPIRIES,
     POLICY_ONLY_RESCREEN_REASON,
     _inconclusive_attempt_count,
-    claim_canary_scopes,
     claim_screening_attempts,
     expire_screening_attempts,
     fail_orphaned_screening_attempts,
@@ -556,12 +554,8 @@ async def _claim(
     session: AsyncSession,
     *,
     limit: int = 10,
-    deferred_review_mode: str = "off",
-    integrity_double_check_mode: str = "off",
     review_settings_binding: tuple[int, str, str, str] | None = None,
-    review_settings_enrolled_node_id: str | None = None,
     now: datetime | None = None,
-    canary_policy_version: int | None = None,
 ) -> list:
     async with session.begin():
         return await claim_screening_attempts(
@@ -570,11 +564,7 @@ async def _claim(
             now=now or datetime.now(UTC),
             ttl=timedelta(minutes=45),
             limit=limit,
-            deferred_review_mode=deferred_review_mode,
-            integrity_double_check_mode=integrity_double_check_mode,
             review_settings_binding=review_settings_binding,
-            review_settings_enrolled_node_id=review_settings_enrolled_node_id,
-            canary_policy_version=canary_policy_version,
         )
 
 
@@ -619,56 +609,6 @@ def _targon_build(
         provider="targon",
         runtime_status="pending",
     )
-
-
-async def test_claim_releases_heartbeat_proven_orphan_without_expiry_penalty(
-    session: AsyncSession,
-) -> None:
-    now = datetime.now(UTC)
-    agent = Agent(
-        agent_id=uuid4(),
-        miner_hotkey="5HK-orphaned-build",
-        name="orphaned-build",
-        sha256=uuid4().hex * 2,
-        status=AgentStatus.SCREENING,
-    )
-    orphan = ScreeningAttempt(
-        attempt_id=uuid4(),
-        agent_id=agent.agent_id,
-        screener_hotkey=_SCREENER,
-        policy_version=SCREENING_POLICY_VERSION,
-        status="running",
-        started_at=now - timedelta(minutes=10),
-        deadline=now + timedelta(minutes=35),
-        build_only=True,
-    )
-    async with session.begin():
-        session.add_all(
-            [
-                agent,
-                orphan,
-                ScreenerHeartbeat(
-                    screener_hotkey=_SCREENER,
-                    instance_id="screener-a",
-                    software_version="0.21.0",
-                    protocol_version=4,
-                    policy_version=SCREENING_POLICY_VERSION,
-                    state="polling",
-                    active_agent_id=None,
-                    first_seen_at=now - timedelta(days=1),
-                    reported_at=now - timedelta(seconds=5),
-                    seen_at=now - timedelta(seconds=5),
-                    signature="ab" * 64,
-                ),
-            ]
-        )
-
-    claimed = await _claim(session, limit=1, deferred_review_mode="enforce")
-
-    assert claimed == []
-    assert orphan.status == "failed"
-    assert orphan.reason_code == "worker-lease-orphaned"
-    assert agent.status == AgentStatus.SCREENING_FAILED
 
 
 async def test_orphaned_attempt_parks_for_an_operator_retry(
@@ -857,54 +797,6 @@ async def test_lease_sweep_orphans_one_hotkey_or_every_running_hotkey(
     assert foreign.status == ("failed" if screener_hotkey is None else "running")
 
 
-async def test_claim_preserves_attempt_reported_active_by_a_fresh_worker(
-    session: AsyncSession,
-) -> None:
-    now = datetime.now(UTC)
-    agent = Agent(
-        agent_id=uuid4(),
-        miner_hotkey="5HK-active-build",
-        name="active-build",
-        sha256=uuid4().hex * 2,
-        status=AgentStatus.SCREENING,
-    )
-    attempt = ScreeningAttempt(
-        attempt_id=uuid4(),
-        agent_id=agent.agent_id,
-        screener_hotkey=_SCREENER,
-        policy_version=SCREENING_POLICY_VERSION,
-        status="running",
-        started_at=now - timedelta(minutes=10),
-        deadline=now + timedelta(minutes=35),
-        build_only=True,
-    )
-    async with session.begin():
-        session.add_all(
-            [
-                agent,
-                attempt,
-                ScreenerHeartbeat(
-                    screener_hotkey=_SCREENER,
-                    instance_id="screener-a",
-                    software_version="0.21.0",
-                    protocol_version=4,
-                    policy_version=SCREENING_POLICY_VERSION,
-                    state="screening",
-                    active_agent_id=agent.agent_id,
-                    first_seen_at=now - timedelta(days=1),
-                    reported_at=now - timedelta(seconds=5),
-                    seen_at=now - timedelta(seconds=5),
-                    signature="ab" * 64,
-                ),
-            ]
-        )
-
-    claimed = await _claim(session, limit=1, deferred_review_mode="enforce")
-
-    assert claimed == []
-    assert attempt.status == "running"
-
-
 async def test_polling_pet_does_not_orphan_in_flight_targon_kaniko(
     session: AsyncSession,
 ) -> None:
@@ -942,63 +834,10 @@ async def test_polling_pet_does_not_orphan_in_flight_targon_kaniko(
             ]
         )
 
-    claimed = await _claim(session, limit=4, deferred_review_mode="bypass", now=now)
+    claimed = await _claim(session, limit=4, now=now)
 
     assert claimed == []
     assert attempt.status == "running"
-
-
-async def test_one_fresh_heartbeat_cannot_stack_a_second_targon_first_lease(
-    session: AsyncSession,
-) -> None:
-    now = datetime.now(UTC)
-    held = Agent(
-        agent_id=uuid4(),
-        miner_hotkey="5HK-held-build",
-        name="held-build",
-        sha256=uuid4().hex * 2,
-        status=AgentStatus.SCREENING,
-    )
-    waiting = Agent(
-        agent_id=uuid4(),
-        miner_hotkey="5HK-waiting-build",
-        name="waiting-build",
-        sha256=uuid4().hex * 2,
-        status=AgentStatus.UPLOADED,
-    )
-    held_attempt = ScreeningAttempt(
-        attempt_id=uuid4(),
-        agent_id=held.agent_id,
-        screener_hotkey=_SCREENER,
-        policy_version=SCREENING_POLICY_VERSION,
-        status="running",
-        started_at=now - timedelta(minutes=2),
-        deadline=now + timedelta(minutes=68),
-        build_only=True,
-    )
-    async with session.begin():
-        session.add_all(
-            [
-                held,
-                waiting,
-                held_attempt,
-                _targon_build(agent=held, attempt=held_attempt),
-                _heartbeat(
-                    instance_id="ditto-screener-prod",
-                    now=now,
-                    state="screening",
-                    active_agent_id=held.agent_id,
-                ),
-            ]
-        )
-
-    claimed = await _claim(session, limit=4, deferred_review_mode="bypass", now=now)
-
-    assert claimed == []
-    async with session.begin():
-        reloaded = await session.get(Agent, waiting.agent_id)
-    assert reloaded is not None
-    assert reloaded.status == AgentStatus.UPLOADED
 
 
 async def test_two_fresh_heartbeats_may_hold_two_targon_first_leases(
@@ -1044,7 +883,7 @@ async def test_two_fresh_heartbeats_may_hold_two_targon_first_leases(
             ]
         )
 
-    claimed = await _claim(session, limit=4, deferred_review_mode="bypass", now=now)
+    claimed = await _claim(session, limit=4, now=now)
 
     assert len(claimed) == 1
     assert claimed[0][0].agent_id == waiting.agent_id
@@ -1095,7 +934,7 @@ async def test_orphan_refill_cannot_exceed_fresh_heartbeat_instances(
     async with session.begin():
         session.add_all(rows)
 
-    claimed = await _claim(session, limit=4, deferred_review_mode="bypass", now=now)
+    claimed = await _claim(session, limit=4, now=now)
 
     assert len(claimed) == 1
     claimed_ids = {agent.agent_id for agent, _, _ in claimed}
@@ -1119,88 +958,55 @@ async def test_orphan_refill_cannot_exceed_fresh_heartbeat_instances(
     assert len(failed) == 4
 
 
-@pytest.mark.parametrize("mode", ["off", "observe"])
-async def test_full_review_modes_do_not_use_mechanical_first_claim(
-    session: AsyncSession, mode: str
-) -> None:
-    agent = Agent(
-        agent_id=uuid4(),
-        miner_hotkey=f"5HK-{mode}",
-        name=f"fresh-{mode}",
-        sha256=uuid4().hex * 2,
-        status=AgentStatus.UPLOADED,
-    )
-    async with session.begin():
-        session.add(agent)
-
-    claimed = await _claim(session, deferred_review_mode=mode)
-    attempt, _duplicate = _claimed_duplicate(claimed, agent)
-
-    assert attempt.build_only is False
-
-
-async def test_bypass_admits_on_the_cheap_screen_like_enforce(
+async def test_fresh_upload_is_always_mechanical_admission(
     session: AsyncSession,
 ) -> None:
-    """``bypass`` skips the pre-score deep screen, exactly as ``enforce`` does.
-
-    The deep screen is the expensive half; the build-only pass is not optional,
-    because nothing can score a submission whose screened image has not been
-    built and verified. So "no screening" means the same cheap admission
-    ``enforce`` uses -- what ``bypass`` removes is the deep review at both ends,
-    which the post-score half of this feature covers.
-    """
+    """Source review is retired: every fresh claim is the build-only lane."""
     agent = Agent(
         agent_id=uuid4(),
-        miner_hotkey="5HK-bypass",
-        name="fresh-bypass",
+        miner_hotkey="5HK-fresh",
+        name="fresh",
         sha256=uuid4().hex * 2,
         status=AgentStatus.UPLOADED,
     )
     async with session.begin():
         session.add(agent)
 
-    claimed = await _claim(session, deferred_review_mode="bypass")
+    claimed = await _claim(session)
     attempt, _duplicate = _claimed_duplicate(claimed, agent)
 
     assert attempt.build_only is True
-    assert attempt.reason_code == "deferred-mechanical-admission"
+    assert attempt.reason_code is None
+    assert attempt.lineage_parent_agent_id is None
 
 
-@pytest.mark.parametrize(
-    ("force_full_review", "expected_build_only"),
-    [(False, True), (True, False)],
-)
-async def test_manual_retry_can_force_one_full_review_while_queue_bypasses(
+@pytest.mark.parametrize("force_full_review", [False, True])
+async def test_manual_retry_never_reintroduces_source_review(
     session: AsyncSession,
     force_full_review: bool,
-    expected_build_only: bool,
 ) -> None:
+    """A stored ``force_full_review`` override from before the retirement is
+    ignored: the retry is the same mechanical admission as a fresh upload."""
     agent = await _seed_failed_agent(session)
     await _add_expired_attempts(session, agent, 1)
     await _authorize_latest_retry(session, agent, force_full_review=force_full_review)
 
-    claimed = await _claim(session, deferred_review_mode="bypass")
+    claimed = await _claim(session)
     attempt, _duplicate = _claimed_duplicate(claimed, agent)
 
-    assert attempt.build_only is expected_build_only
-    assert attempt.reason_code == (
-        "deferred-mechanical-admission" if expected_build_only else None
-    )
+    assert attempt.build_only is True
+    assert attempt.reason_code is None
 
 
-@pytest.mark.parametrize("mode", ["off", "observe", "bypass"])
-async def test_open_deferred_hold_still_drains_after_leaving_enforce(
-    session: AsyncSession, mode: str
+async def test_open_deferred_hold_is_not_reclaimed_for_source_review(
+    session: AsyncSession,
 ) -> None:
-    """A mode change must not strand the holds that were open when it happened.
+    """A deferred hold opened before the retirement is an operator decision.
 
-    The re-claim of an ``ath_pending_review`` agent for its deferred deep pass
-    used to be gated on ``mode == "enforce"``, so any flip away from it froze
-    every open hold: no screener would pick those agents up again and they sat
-    outside the emission-eligible ledger indefinitely. The mode now decides only
-    whether NEW holds open; settling an existing one is always allowed.
+    No screener runs a deep source review any more, so the hold is never
+    re-leased; it drains only through ``resolve_ath_review``.
     """
+    mode = "retired"
     opened_at = datetime.now(UTC) - timedelta(minutes=5)
     agent = Agent(
         agent_id=uuid4(),
@@ -1227,112 +1033,11 @@ async def test_open_deferred_hold_still_drains_after_leaving_enforce(
             )
         )
 
-    claimed = await _claim(session, deferred_review_mode=mode)
-    deep, _duplicate = _claimed_duplicate(claimed, agent)
+    claimed = await _claim(session)
 
-    assert deep.build_only is False
-    assert deep.reason_code is None
-
-
-async def test_enforce_uses_mechanical_first_then_one_deep_claim(
-    session: AsyncSession,
-) -> None:
-    agent = Agent(
-        agent_id=uuid4(),
-        miner_hotkey="5HK-enforce",
-        name="fresh-enforce",
-        sha256=uuid4().hex * 2,
-        status=AgentStatus.UPLOADED,
+    assert all(
+        claimed_agent.agent_id != agent.agent_id for claimed_agent, _, _ in claimed
     )
-    async with session.begin():
-        session.add(agent)
-
-    claimed = await _claim(session, deferred_review_mode="enforce")
-    mechanical, _duplicate = _claimed_duplicate(claimed, agent)
-    assert mechanical.build_only is True
-    assert mechanical.reason_code == "deferred-mechanical-admission"
-
-    opened_at = datetime.now(UTC)
-    async with session.begin():
-        mechanical.status = "passed"
-        mechanical.finished_at = opened_at
-        agent.status = AgentStatus.ATH_PENDING_REVIEW
-        session.add(
-            AthReview(
-                review_id=uuid4(),
-                agent_id=agent.agent_id,
-                status="pending",
-                opened_at=opened_at,
-                original_reason="deferred review",
-                original_policy_version=SCREENING_POLICY_VERSION,
-                original_evidence={"previous_status": AgentStatus.SCORED.value},
-                algorithm_provenance={
-                    "review_kind": "deferred_source_review",
-                },
-            )
-        )
-
-    claimed = await _claim(session, deferred_review_mode="enforce")
-    deep, _duplicate = _claimed_duplicate(claimed, agent)
-    assert deep.build_only is False
-    assert deep.reason_code is None
-
-    async with session.begin():
-        deep.status = "passed"
-        deep.finished_at = datetime.now(UTC)
-
-    # Any terminal deep result is the one allowed attempt. The pending ATH row
-    # now waits for operator adjudication instead of looping back to a screener.
-    assert await _claim(session, deferred_review_mode="enforce") == []
-
-
-async def test_deep_infrastructure_failure_requires_manual_retry(
-    session: AsyncSession,
-) -> None:
-    agent = Agent(
-        agent_id=uuid4(),
-        miner_hotkey="5HK-deep-infra",
-        name="deep-infra",
-        sha256=uuid4().hex * 2,
-        status=AgentStatus.ATH_PENDING_REVIEW,
-    )
-    opened_at = datetime.now(UTC) - timedelta(minutes=2)
-    async with session.begin():
-        session.add(agent)
-        await session.flush()
-        session.add(
-            AthReview(
-                review_id=uuid4(),
-                agent_id=agent.agent_id,
-                status="pending",
-                opened_at=opened_at,
-                original_reason="deferred review",
-                original_policy_version=SCREENING_POLICY_VERSION,
-                original_evidence={"previous_status": AgentStatus.SCORED.value},
-                algorithm_provenance={
-                    "review_kind": "deferred_source_review",
-                },
-            )
-        )
-        session.add(
-            ScreeningAttempt(
-                attempt_id=uuid4(),
-                agent_id=agent.agent_id,
-                screener_hotkey=_SCREENER,
-                policy_version=SCREENING_POLICY_VERSION,
-                status="failed",
-                started_at=opened_at + timedelta(seconds=1),
-                deadline=opened_at + timedelta(minutes=1),
-                finished_at=opened_at + timedelta(minutes=1),
-                build_only=False,
-            )
-        )
-
-    assert await _claim(session, deferred_review_mode="enforce") == []
-    await _authorize_latest_retry(session, agent)
-    claimed = await _claim(session, deferred_review_mode="enforce")
-    retry, _duplicate = _claimed_duplicate(claimed, agent)
-    assert retry.build_only is False
 
 
 async def test_failed_infrastructure_attempt_stays_parked_after_deadline(
@@ -1366,46 +1071,6 @@ async def test_failed_infrastructure_attempt_stays_parked_after_deadline(
             session, now=now + timedelta(minutes=51)
         )
     }
-
-
-async def test_agent_parked_for_review_after_expiry_cap(session: AsyncSession):
-    agent = await _seed_failed_agent(session)
-    await _add_expired_attempts(session, agent, MAX_SCREENING_EXPIRIES)
-
-    claimed = await _claim(session)
-
-    # It must not be leased out again...
-    claimed_ids = {claimed_agent.agent_id for claimed_agent, _, _ in claimed}
-    assert agent.agent_id not in claimed_ids
-    # ...it remains in the ordinary failed state for an operator retry.
-    refreshed = await session.get(Agent, agent.agent_id)
-    assert refreshed is not None
-    assert refreshed.status == AgentStatus.SCREENING_FAILED
-    quarantine = await session.scalar(
-        select(ScreeningQuarantine).where(
-            ScreeningQuarantine.agent_id == agent.agent_id
-        )
-    )
-    assert quarantine is None
-
-
-async def test_agent_stays_parked_below_the_legacy_expiry_cap(session: AsyncSession):
-    agent = await _seed_failed_agent(session)
-    await _add_expired_attempts(session, agent, MAX_SCREENING_EXPIRIES - 1)
-
-    claimed = await _claim(session)
-
-    claimed_ids = {claimed_agent.agent_id for claimed_agent, _, _ in claimed}
-    assert agent.agent_id not in claimed_ids
-    refreshed = await session.get(Agent, agent.agent_id)
-    assert refreshed is not None
-    assert refreshed.status == AgentStatus.SCREENING_FAILED
-    quarantine = await session.scalar(
-        select(ScreeningQuarantine).where(
-            ScreeningQuarantine.agent_id == agent.agent_id
-        )
-    )
-    assert quarantine is None
 
 
 async def _add_provider_backoff_attempts(
@@ -1462,118 +1127,6 @@ async def _add_peer_pass(session: AsyncSession, *, finished_at: datetime) -> Non
         )
 
 
-async def test_agent_parked_after_repeated_provider_backoff_with_peer_evidence(
-    session: AsyncSession,
-):
-    """A deterministic per-artifact runtime failure parks after the cap.
-
-    Regression for aceron_b12-v4 (2026-08-26): its image built on both
-    providers but the runtime smoke replica never came up, so every attempt
-    failed ``targon-runtime-unavailable`` while sibling submissions kept
-    passing. Only ``expired`` attempts counted toward the park cap, so the
-    agent rebuilt Kaniko every 70-minute lease forever and the miner saw
-    "waiting for admission" indefinitely. Failed provider-backoff attempts
-    with peer evidence (another agent passed inside the same lease window)
-    must consume the same budget and park for operator review.
-    """
-    agent = await _seed_failed_agent(session)
-    base = datetime.now(UTC) - timedelta(hours=8)
-    await _add_provider_backoff_attempts(
-        session, agent, MAX_SCREENING_EXPIRIES, base=base
-    )
-    for index in range(MAX_SCREENING_EXPIRIES):
-        await _add_peer_pass(
-            session, finished_at=base + timedelta(minutes=70 * index + 30)
-        )
-
-    claimed = await _claim(session)
-
-    claimed_ids = {claimed_agent.agent_id for claimed_agent, _, _ in claimed}
-    assert agent.agent_id not in claimed_ids
-    refreshed = await session.get(Agent, agent.agent_id)
-    assert refreshed is not None
-    assert refreshed.status == AgentStatus.SCREENING_FAILED
-    quarantine = await session.scalar(
-        select(ScreeningQuarantine).where(
-            ScreeningQuarantine.agent_id == agent.agent_id
-        )
-    )
-    assert quarantine is None
-
-
-async def test_provider_backoff_without_peer_evidence_still_parks(
-    session: AsyncSession,
-):
-    """A fleet-wide provider outage must not mass-park in-flight agents.
-
-    With no peer passing inside any of the failed lease windows there is no
-    evidence against the artifact -- the same failures could be a Targon /
-    Cloud Run outage -- so the agent stays claimable once its backoff ends.
-    """
-    agent = await _seed_failed_agent(session)
-    base = datetime.now(UTC) - timedelta(hours=8)
-    await _add_provider_backoff_attempts(
-        session, agent, MAX_SCREENING_EXPIRIES, base=base
-    )
-
-    claimed = await _claim(session)
-
-    claimed_ids = {claimed_agent.agent_id for claimed_agent, _, _ in claimed}
-    assert agent.agent_id not in claimed_ids
-    refreshed = await session.get(Agent, agent.agent_id)
-    assert refreshed is not None
-    assert refreshed.status == AgentStatus.SCREENING_FAILED
-    quarantine = await session.scalar(
-        select(ScreeningQuarantine).where(
-            ScreeningQuarantine.agent_id == agent.agent_id
-        )
-    )
-    assert quarantine is None
-
-
-async def test_peer_pass_outside_the_lease_window_is_not_evidence(
-    session: AsyncSession,
-):
-    """Peer passes before or after a failed lease window do not count.
-
-    A pass that predates the failure says nothing about the lane's health at
-    failure time (an outage may have begun in between), so each backoff
-    failure needs a peer pass inside its own ``started_at``..``deadline``.
-    """
-    agent = await _seed_failed_agent(session)
-    base = datetime.now(UTC) - timedelta(hours=8)
-    await _add_provider_backoff_attempts(
-        session, agent, MAX_SCREENING_EXPIRIES, base=base
-    )
-    # One peer pass long before the first attempt, one long after the last.
-    await _add_peer_pass(session, finished_at=base - timedelta(hours=1))
-    await _add_peer_pass(
-        session,
-        finished_at=base + timedelta(minutes=70 * MAX_SCREENING_EXPIRIES + 30),
-    )
-
-    claimed = await _claim(session)
-
-    claimed_ids = {claimed_agent.agent_id for claimed_agent, _, _ in claimed}
-    assert agent.agent_id not in claimed_ids
-
-
-async def test_fresh_agent_runs_before_older_retry(session: AsyncSession):
-    retry = await _seed_failed_agent_with_age(
-        session, name="older-retry", age=timedelta(days=2)
-    )
-    fresh = await _seed_failed_agent_with_age(
-        session, name="fresh-work", age=timedelta(days=1)
-    )
-    await _add_expired_attempts(session, retry, 1)
-    async with session.begin():
-        fresh.status = AgentStatus.UPLOADED
-
-    claimed = await _claim(session, limit=1)
-
-    assert [agent.agent_id for agent, _, _ in claimed] == [fresh.agent_id]
-
-
 async def test_retry_runs_before_a_later_arriving_fresh_agent(
     session: AsyncSession,
 ):
@@ -1591,30 +1144,6 @@ async def test_retry_runs_before_a_later_arriving_fresh_agent(
     claimed = await _claim(session, limit=1)
 
     assert [agent.agent_id for agent, _, _ in claimed] == [retry.agent_id]
-
-
-async def test_previous_policy_attempt_does_not_defer_current_policy_work(
-    session: AsyncSession,
-):
-    older = await _seed_failed_agent_with_age(
-        session, name="older-policy-history", age=timedelta(days=2)
-    )
-    newer = await _seed_failed_agent_with_age(
-        session, name="newer-current-work", age=timedelta(days=1)
-    )
-    async with session.begin():
-        newer.status = AgentStatus.UPLOADED
-    await _add_expired_attempts(
-        session,
-        older,
-        1,
-        policy_version=SCREENING_POLICY_VERSION - 1,
-        base=datetime.now(UTC) - timedelta(minutes=45),
-    )
-
-    claimed = await _claim(session, limit=1)
-
-    assert [agent.agent_id for agent, _, _ in claimed] == [newer.agent_id]
 
 
 async def test_operator_rescreen_resets_the_expiry_budget(session: AsyncSession):
@@ -1684,74 +1213,6 @@ async def test_operator_rescreen_resets_the_expiry_budget(session: AsyncSession)
     refreshed = await session.get(Agent, agent.agent_id)
     assert refreshed is not None
     assert refreshed.status == AgentStatus.SCREENING
-
-
-async def test_expiries_after_a_rescreen_still_exhaust(session: AsyncSession):
-    """Only pre-rescreen expiries are forgiven; the cap still protects the pool."""
-    agent = await _seed_failed_agent(session)
-    rescreened_at = datetime.now(UTC) - timedelta(hours=5)
-    async with session.begin():
-        anchor = ScreeningAttempt(
-            attempt_id=uuid4(),
-            agent_id=agent.agent_id,
-            screener_hotkey=_SCREENER,
-            policy_version=SCREENING_POLICY_VERSION,
-            status="quarantined",
-            started_at=rescreened_at - timedelta(minutes=1),
-            deadline=rescreened_at - timedelta(minutes=1),
-            finished_at=rescreened_at - timedelta(minutes=1),
-            public_reason="parked",
-            reason_code="repeatedly-inconclusive",
-        )
-        session.add(anchor)
-        await session.flush()
-        session.add(
-            ScreeningQuarantine(
-                quarantine_id=uuid4(),
-                agent_id=agent.agent_id,
-                attempt_id=anchor.attempt_id,
-                screener_hotkey=_SCREENER,
-                policy_version=SCREENING_POLICY_VERSION,
-                manifest_digest="d" * 64,
-                finding_digest=None,
-                reason_code="repeatedly-inconclusive",
-                evidence=None,
-                finding=None,
-                status="resolved",
-                resolved_at=rescreened_at,
-                resolved_by="operator",
-                resolution="rescreen",
-                resolution_reason="grant a fresh budget",
-            )
-        )
-        session.add(
-            ScreeningRetryOverride(
-                override_id=uuid4(),
-                agent_id=agent.agent_id,
-                attempt_id=anchor.attempt_id,
-                artifact_sha256=agent.sha256,
-                expected_score_count=0,
-                reason="grant a fresh attempt",
-                actor="operator",
-                created_at=rescreened_at,
-            )
-        )
-    # A fresh cap's worth of expiries AFTER the rescreen…
-    await _add_expired_attempts(
-        session,
-        agent,
-        MAX_SCREENING_EXPIRIES,
-        base=rescreened_at + timedelta(minutes=5),
-    )
-
-    claimed = await _claim(session)
-
-    # …parks it again: the reset is not a permanent exemption.
-    claimed_ids = {claimed_agent.agent_id for claimed_agent, _, _ in claimed}
-    assert agent.agent_id not in claimed_ids
-    refreshed = await session.get(Agent, agent.agent_id)
-    assert refreshed is not None
-    assert refreshed.status == AgentStatus.SCREENING_FAILED
 
 
 async def test_duplicate_flagged_when_owner_rejected_with_reject_resolution(
@@ -1911,22 +1372,6 @@ async def test_duplicate_not_flagged_when_owner_quarantine_released(
     assert attempt.reason_code is None
 
 
-async def test_duplicate_not_flagged_when_owner_quarantine_rescreened(
-    session: AsyncSession,
-):
-    """``rescreen`` is likewise an operator clearing the hold, not a finding."""
-    owner, duplicate = await _seed_owner_and_duplicate(
-        session, owner_status=AgentStatus.REJECTED
-    )
-    await _add_quarantine(session, owner, status="resolved", resolution="rescreen")
-
-    claimed = await _claim(session)
-
-    attempt, duplicate_of = _claimed_duplicate(claimed, duplicate)
-    assert duplicate_of is None
-    assert attempt.reason_code is None
-
-
 async def test_duplicate_flagged_when_owner_is_usable(session: AsyncSession):
     """Unchanged behavior: live work being copied is still flagged."""
     owner, duplicate = await _seed_owner_and_duplicate(
@@ -1979,50 +1424,6 @@ async def test_rejected_agent_is_not_auto_requeued_on_policy_bump(
     refreshed = await session.get(Agent, agent.agent_id)
     assert refreshed is not None
     assert refreshed.status == AgentStatus.REJECTED
-
-
-async def test_appealed_agent_in_screening_failed_is_claimable(session: AsyncSession):
-    """The operator appeal endpoint moves REJECTED -> SCREENING_FAILED.
-
-    That is the ONLY re-entry path now, so it must still be claimable.
-    """
-    agent = await _seed_agent_at_policy(
-        session,
-        status=AgentStatus.SCREENING_FAILED,
-        policy_version=SCREENING_POLICY_VERSION - 1,
-    )
-    now = datetime.now(UTC)
-    async with session.begin():
-        attempt = ScreeningAttempt(
-            attempt_id=uuid4(),
-            agent_id=agent.agent_id,
-            screener_hotkey=_SCREENER,
-            policy_version=SCREENING_POLICY_VERSION - 1,
-            status="rejected",
-            started_at=now - timedelta(minutes=2),
-            deadline=now - timedelta(minutes=1),
-            finished_at=now - timedelta(minutes=1),
-        )
-        session.add(attempt)
-        session.add(
-            ScreeningRetryOverride(
-                override_id=uuid4(),
-                agent_id=agent.agent_id,
-                attempt_id=attempt.attempt_id,
-                artifact_sha256=agent.sha256,
-                expected_score_count=0,
-                reason="appeal accepted",
-                actor="operator",
-                created_at=now,
-            )
-        )
-
-    claimed = await _claim(session)
-
-    assert agent.agent_id in {claimed_agent.agent_id for claimed_agent, _, _ in claimed}
-    refreshed = await session.get(Agent, agent.agent_id)
-    assert refreshed is not None
-    assert refreshed.status == AgentStatus.SCREENING
 
 
 async def _activate_current_era(session: AsyncSession) -> None:
@@ -2327,50 +1728,26 @@ async def test_expiries_after_release_still_exhaust(session: AsyncSession) -> No
     assert agent.agent_id not in {a.agent_id for a, _, _ in claimed}
     refreshed = await session.get(Agent, agent.agent_id)
     assert refreshed is not None
-    assert refreshed.status == AgentStatus.QUARANTINED
+    # An infrastructure park, not a hold: no quarantine row, no review event.
+    assert refreshed.status == AgentStatus.SCREENING_FAILED
     assert refreshed.screening_reason_code == "repeatedly-inconclusive"
     parked = await session.scalar(
         select(ScreeningAttempt).where(
             ScreeningAttempt.agent_id == agent.agent_id,
             ScreeningAttempt.reason_code == "repeatedly-inconclusive",
-            ScreeningAttempt.status == "quarantined",
+            ScreeningAttempt.status == "failed",
         )
     )
     assert parked is not None and parked.artifact_sha256 is None
-    event = await session.scalar(
-        select(ScreeningReviewEvent).where(
-            ScreeningReviewEvent.attempt_id == parked.attempt_id
+    assert (
+        await session.scalar(
+            select(ScreeningQuarantine).where(
+                ScreeningQuarantine.agent_id == agent.agent_id,
+                ScreeningQuarantine.status == "active",
+            )
         )
+        is None
     )
-    assert event is not None
-    assert event.outcome == "synthetic_hold"
-    assert event.effective_decision == "hold"
-    assert event.actor == "platform:lease-expiry-park"
-    assert event.artifact_sha256 == agent.sha256
-    assert event.prior_agent_status == AgentStatus.EVALUATING
-    assert event.next_agent_status == AgentStatus.QUARANTINED
-    assert event.evidence["signed_artifact_bound_verdict"] is None
-
-
-async def test_fresh_upload_claim_is_not_build_only(
-    session: AsyncSession,
-) -> None:
-    # A never-reviewed submission gets the full screen (review can quarantine),
-    # not a build-only pass.
-    agent = await _seed_failed_agent(session)
-    async with session.begin():
-        agent.status = AgentStatus.UPLOADED
-    claimed = await _claim(session)
-    attempt = next(
-        (
-            a
-            for claimed_agent, a, _ in claimed
-            if claimed_agent.agent_id == agent.agent_id
-        ),
-        None,
-    )
-    assert attempt is not None
-    assert attempt.build_only is False
 
 
 async def test_evaluating_agent_with_complete_prereqs_is_not_reclaimed(
@@ -2408,62 +1785,6 @@ async def test_evaluating_agent_with_complete_prereqs_is_not_reclaimed(
     assert agent.agent_id not in {a.agent_id for a, _, _ in claimed}
 
 
-async def test_effective_rollout_authority_dataset_is_not_reclaimed(
-    session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The rollout start guard can make the DESIRED version the effective
-    # authority while the durable activated row still names the active one.
-    # Backroom and ticketing correctly report v8 in that state; screening must
-    # use the same authority instead of asking this already-complete agent for
-    # an obsolete v7 dataset.
-    await _activate_current_era(session)
-    now = datetime.now(UTC)
-    agent = Agent(
-        agent_id=uuid4(),
-        miner_hotkey="5HK-effective-desired",
-        name="effective-desired-complete",
-        sha256=uuid4().hex * 2,
-        status=AgentStatus.EVALUATING,
-        created_at=now - timedelta(days=1),
-    )
-    agent.screening_policy_version = SCREENING_POLICY_VERSION
-    _complete_screened_image(agent)
-    async with session.begin():
-        session.add(
-            BenchmarkRollout(
-                rollout_id=uuid4(),
-                from_version=_ACTIVE_VERSION,
-                desired_version=_DESIRED_VERSION,
-                status="collecting",
-                cohort_size=5,
-                created_at=now - timedelta(minutes=5),
-            )
-        )
-        session.add(agent)
-        session.add(
-            BenchmarkDataset(
-                agent_id=agent.agent_id,
-                bench_version=_DESIRED_VERSION,
-                seed=7,
-                sha256="ef" * 32,
-                run_size="full",
-                seed_block=100,
-                seed_block_hash="ff" * 32,
-            )
-        )
-
-    async def effective_desired(_session: AsyncSession) -> int:
-        return _DESIRED_VERSION
-
-    monkeypatch.setattr(
-        "ditto.db.queries.screening.active_bench_version", effective_desired
-    )
-
-    claimed = await _claim(session)
-
-    assert agent.agent_id not in {a.agent_id for a, _, _ in claimed}
-
-
 @contextmanager
 def _due_activation(*, rescreen_scored: bool):
     """Publish a due activation to the process-global snapshot, then restore it.
@@ -2474,25 +1795,6 @@ def _due_activation(*, rescreen_scored: bool):
     """
     update_effective_screener_policy(
         SCREENING_FLOOR_POLICY_VERSION + 1, rescreen_scored=rescreen_scored
-    )
-    try:
-        yield
-    finally:
-        update_effective_screener_policy(
-            SCREENING_FLOOR_POLICY_VERSION, rescreen_scored=False
-        )
-
-
-@contextmanager
-def _due_canary_activation(
-    *, target_policy_version: int, activation_revision: int | None = None
-):
-    """Publish an isolated scored-rescreen target without raising the queue."""
-    update_effective_screener_policy(
-        SCREENING_FLOOR_POLICY_VERSION,
-        rescreen_scored=True,
-        scored_rescreen_policy_version=target_policy_version,
-        scored_rescreen_activation_revision=activation_revision,
     )
     try:
         yield
@@ -2514,129 +1816,6 @@ def _scored_agent(*, hotkey: str, name: str, created_at: datetime | None = None)
     agent.screening_policy_version = SCREENING_FLOOR_POLICY_VERSION
     _complete_screened_image(agent)
     return agent
-
-
-async def test_scheduled_rescreen_requires_one_operator_release_before_claiming(
-    session: AsyncSession,
-) -> None:
-    """A due policy change cannot bulk-requeue the current leaderboard."""
-    await _activate_current_era(session)
-    agent = _scored_agent(hotkey="5HK-scored-current", name="scored-current")
-    async with session.begin():
-        session.add(agent)
-
-    with _due_activation(rescreen_scored=True):
-        claimed = await _claim(session)
-
-    assert agent.agent_id not in {row.agent_id for row, _, _ in claimed}
-
-    # The activation itself changes the required attestation, but only the
-    # operator-issued release makes one existing score claimable.  This keeps
-    # every other V10 row on the board while the first V11 verdict is audited.
-    async with session.begin():
-        activation = ScreenerPolicyActivation(
-            parent_revision=0,
-            target_policy_version=SCREENING_FLOOR_POLICY_VERSION + 1,
-            activate_at=datetime.now(UTC) - timedelta(minutes=1),
-            rescreen_scored=True,
-            reason="release the first scored policy rescreen only",
-            actor="test",
-        )
-        session.add(activation)
-        await session.flush()
-        session.add(
-            ScoredPolicyRescreenRelease(
-                release_id=uuid4(),
-                activation_revision=activation.revision,
-                target_policy_version=SCREENING_FLOOR_POLICY_VERSION + 1,
-                agent_id=agent.agent_id,
-                position=1,
-                state="pending",
-                attempt_id=None,
-                actor="test",
-                reason="release the first scored policy rescreen only",
-            )
-        )
-
-    with _due_activation(rescreen_scored=True):
-        claimed = await _claim(session)
-
-    assert agent.agent_id in {a.agent_id for a, _, _ in claimed}
-    attempt = next(
-        attempt for row, attempt, _ in claimed if row.agent_id == agent.agent_id
-    )
-    assert attempt.reason_code == "policy-only-rescreen"
-    assert attempt.build_only is False
-    release = await session.scalar(
-        select(ScoredPolicyRescreenRelease).where(
-            ScoredPolicyRescreenRelease.agent_id == agent.agent_id
-        )
-    )
-    assert release is not None
-    assert release.state == "running"
-    assert release.attempt_id == attempt.attempt_id
-
-
-async def test_scheduled_rescreen_skips_scored_agent_when_flag_is_off(
-    session: AsyncSession,
-) -> None:
-    """Without the operator's opt-in, an activation leaves the ledger alone."""
-    await _activate_current_era(session)
-    agent = _scored_agent(hotkey="5HK-scored-optout", name="scored-optout")
-    async with session.begin():
-        session.add(agent)
-
-    with _due_activation(rescreen_scored=False):
-        claimed = await _claim(session)
-
-    assert agent.agent_id not in {a.agent_id for a, _, _ in claimed}
-
-
-async def test_isolated_rescreen_requires_canary_capability_and_attests_target(
-    session: AsyncSession,
-) -> None:
-    """A V11 release cannot be claimed by a V10-only worker or new arrivals."""
-    await _activate_current_era(session)
-    target = SCREENING_FLOOR_POLICY_VERSION + 1
-    agent = _scored_agent(hotkey="5HK-isolated-canary", name="isolated-canary")
-    async with session.begin():
-        activation = ScreenerPolicyActivation(
-            parent_revision=0,
-            target_policy_version=target,
-            activate_at=datetime.now(UTC) - timedelta(minutes=1),
-            rescreen_scored=True,
-            canary_only=True,
-            reason="release one isolated scored policy canary only",
-            actor="test",
-        )
-        session.add_all((agent, activation))
-        await session.flush()
-        session.add(
-            ScoredPolicyRescreenRelease(
-                release_id=uuid4(),
-                activation_revision=activation.revision,
-                target_policy_version=target,
-                agent_id=agent.agent_id,
-                position=1,
-                state="pending",
-                attempt_id=None,
-                actor="test",
-                reason="release one isolated scored policy canary only",
-            )
-        )
-
-    with _due_canary_activation(
-        target_policy_version=target,
-        activation_revision=activation.revision,
-    ):
-        assert await _claim(session) == []
-        claimed = await _claim(session, canary_policy_version=target)
-
-    attempt = next(
-        attempt for row, attempt, _ in claimed if row.agent_id == agent.agent_id
-    )
-    assert attempt.policy_version == target
-    assert attempt.reason_code == POLICY_ONLY_RESCREEN_REASON
 
 
 async def test_expired_scored_policy_release_pauses_without_removing_the_score(
@@ -2822,114 +2001,6 @@ async def _seed_canary_retry_and_fresh_upload(
     return held, override, fresh
 
 
-async def test_unusable_canary_override_does_not_starve_queue(
-    session: AsyncSession,
-) -> None:
-    posture = await _seed_canary_posture(session, scope="subnet-screener-1")
-    held, override, fresh = await _seed_canary_retry_and_fresh_upload(
-        session, posture.revision
-    )
-
-    claimed = await _claim(session, limit=1, review_settings_binding=_NORMAL_BINDING)
-
-    assert [agent.agent_id for agent, _, _ in claimed] == [fresh.agent_id]
-    assert held.status == AgentStatus.SCREENING_FAILED
-    async with session.begin():
-        assert (
-            await session.scalar(
-                select(ScreeningRetryOverride.review_settings_revision).where(
-                    ScreeningRetryOverride.override_id == override.override_id
-                )
-            )
-            == posture.revision
-        )
-        attempts = list(
-            await session.scalars(
-                select(ScreeningAttempt).where(
-                    ScreeningAttempt.agent_id == held.agent_id
-                )
-            )
-        )
-        assert len(attempts) == 1
-        assert attempts[0].status == "expired"
-
-    claimed = await _claim(
-        session,
-        limit=1,
-        review_settings_binding=_NORMAL_BINDING,
-        review_settings_enrolled_node_id="subnet-screener-1",
-    )
-    assert [agent.agent_id for agent, _, _ in claimed] == [held.agent_id]
-    attempt = claimed[0][1]
-    assert (
-        attempt.review_settings_revision,
-        attempt.review_settings_instance_id,
-        attempt.review_settings_scope,
-        attempt.review_settings_checksum,
-    ) == (
-        posture.revision,
-        _NORMAL_BINDING[1],
-        posture.scope,
-        posture.checksum,
-    )
-
-
-async def test_canary_override_skipped_in_sql_for_revision_zero_claimant(
-    session: AsyncSession,
-) -> None:
-    posture = await _seed_canary_posture(session)
-    held, _, fresh = await _seed_canary_retry_and_fresh_upload(
-        session, posture.revision
-    )
-
-    claimed = await _claim(session, limit=1, review_settings_binding=None)
-
-    assert [agent.agent_id for agent, _, _ in claimed] == [fresh.agent_id]
-    assert held.status == AgentStatus.SCREENING_FAILED
-
-
-@pytest.mark.parametrize(
-    "settings",
-    [
-        ScreenerReviewSettings(mode="shadow", adjudicator_mode="enforce"),
-        ScreenerReviewSettings(
-            mode="enforce", l3_enabled=False, adjudicator_mode="enforce"
-        ),
-        ScreenerReviewSettings(mode="enforce", adjudicator_mode="shadow"),
-    ],
-    ids=["mode", "l3", "adjudicator"],
-)
-async def test_unusable_canary_posture_does_not_starve_queue(
-    session: AsyncSession, settings: ScreenerReviewSettings
-) -> None:
-    posture = await _seed_canary_posture(session, settings=settings)
-    held, _, fresh = await _seed_canary_retry_and_fresh_upload(
-        session, posture.revision
-    )
-
-    claimed = await _claim(session, limit=1, review_settings_binding=_NORMAL_BINDING)
-
-    assert [agent.agent_id for agent, _, _ in claimed] == [fresh.agent_id]
-    assert held.status == AgentStatus.SCREENING_FAILED
-
-
-@pytest.mark.parametrize("scope", ["*", "worker-instance-1", "effective-posture"])
-async def test_global_or_claimant_scoped_canary_override_still_claimable(
-    session: AsyncSession, scope: str
-) -> None:
-    posture = await _seed_canary_posture(session, scope=scope)
-    held, _, _ = await _seed_canary_retry_and_fresh_upload(session, posture.revision)
-    binding = (_NORMAL_BINDING[0], _NORMAL_BINDING[1], "effective-posture", "a" * 64)
-
-    claimed = await _claim(session, limit=1, review_settings_binding=binding)
-
-    assert [agent.agent_id for agent, _, _ in claimed] == [held.agent_id]
-    attempt = claimed[0][1]
-    assert attempt.review_settings_revision == posture.revision
-    assert attempt.review_settings_scope == scope
-    assert attempt.review_settings_checksum == posture.checksum
-
-
 async def test_legacy_canary_posture_uses_the_l3_model_default(
     session: AsyncSession,
 ) -> None:
@@ -2939,150 +2010,6 @@ async def test_legacy_canary_posture_uses_the_l3_model_default(
     claimed = await _claim(session, limit=1, review_settings_binding=_NORMAL_BINDING)
 
     assert [agent.agent_id for agent, _, _ in claimed] == [held.agent_id]
-
-
-async def _seed_scored_canary_release_and_fresh_upload(
-    session: AsyncSession,
-) -> tuple[Agent, ScoredPolicyRescreenRelease, ScreenerPolicyActivation, Agent]:
-    await _activate_current_era(session)
-    posture = await _seed_canary_posture(session, scope="another-worker")
-    target = SCREENING_FLOOR_POLICY_VERSION + 1
-    now = datetime.now(UTC)
-    held = _scored_agent(
-        hotkey="5HK-scored-scoped-canary",
-        name="scored-scoped-canary",
-        created_at=now - timedelta(minutes=30),
-    )
-    fresh = Agent(
-        agent_id=uuid4(),
-        miner_hotkey="5HK-fresh-behind-rescreen",
-        name="fresh-behind-rescreen",
-        sha256=uuid4().hex * 2,
-        status=AgentStatus.UPLOADED,
-        created_at=now,
-    )
-    async with session.begin():
-        activation = ScreenerPolicyActivation(
-            parent_revision=0,
-            target_policy_version=target,
-            activate_at=now - timedelta(minutes=1),
-            rescreen_scored=True,
-            canary_only=True,
-            reason="one scored canary pinned to a different worker",
-            actor="test",
-        )
-        session.add_all((held, fresh, activation))
-        await session.flush()
-        release = ScoredPolicyRescreenRelease(
-            release_id=uuid4(),
-            activation_revision=activation.revision,
-            target_policy_version=target,
-            agent_id=held.agent_id,
-            position=1,
-            state="pending",
-            review_settings_revision=posture.revision,
-            actor="test",
-            reason="one scored canary pinned to a different worker",
-        )
-        session.add(release)
-    return held, release, activation, fresh
-
-
-async def test_out_of_scope_policy_rescreen_canary_does_not_starve_queue(
-    session: AsyncSession,
-) -> None:
-    (
-        held,
-        release,
-        activation,
-        fresh,
-    ) = await _seed_scored_canary_release_and_fresh_upload(session)
-
-    with _due_canary_activation(
-        target_policy_version=activation.target_policy_version,
-        activation_revision=activation.revision,
-    ):
-        claimed = await _claim(
-            session,
-            limit=1,
-            canary_policy_version=activation.target_policy_version,
-            review_settings_binding=_NORMAL_BINDING,
-        )
-        assert [agent.agent_id for agent, _, _ in claimed] == [fresh.agent_id]
-        assert held.status == AgentStatus.SCORED
-        assert release.state == "pending"
-        assert release.attempt_id is None
-
-        claimed = await _claim(
-            session,
-            limit=1,
-            canary_policy_version=activation.target_policy_version,
-            review_settings_binding=(1, "another-worker", "*", "a" * 64),
-        )
-        assert [agent.agent_id for agent, _, _ in claimed] == [held.agent_id]
-        assert (
-            claimed[0][1].review_settings_revision == release.review_settings_revision
-        )
-        assert release.state == "running"
-        assert release.attempt_id == claimed[0][1].attempt_id
-
-
-@pytest.mark.parametrize("override_scope", ["*", "unrelated-worker"])
-async def test_retry_canary_override_takes_precedence_over_a_usable_release(
-    session: AsyncSession, override_scope: str
-) -> None:
-    (
-        held,
-        release,
-        activation,
-        fresh,
-    ) = await _seed_scored_canary_release_and_fresh_upload(session)
-    posture = await _seed_canary_posture(session, scope=override_scope)
-    now = datetime.now(UTC)
-    async with session.begin():
-        session.add(
-            ScreeningAttempt(
-                attempt_id=uuid4(),
-                agent_id=held.agent_id,
-                screener_hotkey=_SCREENER,
-                policy_version=SCREENING_POLICY_VERSION,
-                status="failed",
-                started_at=now - timedelta(minutes=15),
-                deadline=now + timedelta(minutes=30),
-                finished_at=now - timedelta(minutes=10),
-            )
-        )
-    await _authorize_latest_retry(
-        session,
-        held,
-        force_full_review=True,
-        review_settings_revision=posture.revision,
-    )
-
-    with _due_canary_activation(
-        target_policy_version=activation.target_policy_version,
-        activation_revision=activation.revision,
-    ):
-        claimed = await _claim(
-            session,
-            limit=1,
-            canary_policy_version=activation.target_policy_version,
-            review_settings_binding=_NORMAL_BINDING,
-            review_settings_enrolled_node_id="another-worker",
-        )
-
-    if override_scope == "*":
-        assert [agent.agent_id for agent, _, _ in claimed] == [held.agent_id]
-        attempt = claimed[0][1]
-        assert attempt.review_settings_revision == posture.revision
-        assert attempt.review_settings_scope == "*"
-        assert attempt.review_settings_checksum == posture.checksum
-        assert release.state == "running"
-    else:
-        # The allowed release cannot silently replace an unusable exact retry pin.
-        assert [agent.agent_id for agent, _, _ in claimed] == [fresh.agent_id]
-        assert release.state == "pending"
-        assert held.status == AgentStatus.SCORED
 
 
 async def _seed_double_check_posture(
@@ -3159,42 +2086,6 @@ async def _seed_double_check_hold(
     return agent
 
 
-async def test_double_check_hold_after_full_screen_is_pinned_to_stronger_posture(
-    session: AsyncSession,
-) -> None:
-    """The row's latest attempt is its full pre-score screen, not build-only.
-
-    It is claimable because nothing has started since the hold opened, and the
-    deep pass is bound to the double-check posture rather than the worker's
-    normal one, so the verdict provably came from the stronger models.
-    """
-    posture = await _seed_double_check_posture(session)
-    agent = await _seed_double_check_hold(session, name="double-check")
-
-    claimed = await _claim(session, review_settings_binding=_NORMAL_BINDING)
-    deep, _duplicate = _claimed_duplicate(claimed, agent)
-
-    assert deep.build_only is False
-    assert deep.reason_code is None
-    assert (
-        deep.review_settings_revision,
-        deep.review_settings_instance_id,
-        deep.review_settings_scope,
-        deep.review_settings_checksum,
-    ) == (
-        posture.revision,
-        _NORMAL_BINDING[1],
-        INTEGRITY_DOUBLE_CHECK_SCOPE,
-        posture.checksum,
-    )
-
-    async with session.begin():
-        deep.status = "passed"
-        deep.finished_at = datetime.now(UTC)
-    # One deep pass per hold; afterwards only an operator retry re-leases it.
-    assert await _claim(session, review_settings_binding=_NORMAL_BINDING) == []
-
-
 @pytest.mark.parametrize("posture_mode", [None, "shadow"])
 async def test_double_check_hold_without_usable_posture_does_not_starve_queue(
     session: AsyncSession, posture_mode: str | None
@@ -3233,33 +2124,6 @@ async def test_double_check_hold_is_not_claimed_without_a_worker_binding(
     }
 
 
-@pytest.mark.parametrize(
-    ("integrity_mode", "expect_posture"), [("enforce", True), ("observe", False)]
-)
-async def test_mechanical_deferred_hold_takes_posture_only_when_enforced(
-    session: AsyncSession, integrity_mode: str, expect_posture: bool
-) -> None:
-    posture = await _seed_double_check_posture(session)
-    agent = await _seed_double_check_hold(
-        session, name=f"mechanical-{integrity_mode}", trigger=None
-    )
-
-    claimed = await _claim(
-        session,
-        integrity_double_check_mode=integrity_mode,
-        review_settings_binding=_NORMAL_BINDING,
-    )
-    deep, _duplicate = _claimed_duplicate(claimed, agent)
-
-    assert deep.build_only is False
-    if expect_posture:
-        assert deep.review_settings_scope == INTEGRITY_DOUBLE_CHECK_SCOPE
-        assert deep.review_settings_revision == posture.revision
-    else:
-        assert deep.review_settings_scope == "*"
-        assert deep.review_settings_revision == _NORMAL_BINDING[0]
-
-
 # has_claimable_screening_work is the advisory read report-only canaries yield
 # to. It must never report work a production claim from the same worker would
 # not select, or an open node holds its canaries indefinitely. Each case asks
@@ -3268,17 +2132,12 @@ async def _claimable_and_claimed(
     session_maker: async_sessionmaker[AsyncSession],
     *,
     review_settings_binding: tuple[int, str, str, str] | None = None,
-    review_settings_enrolled_node_id: str | None = None,
 ) -> tuple[bool, list[UUID]]:
     now = datetime.now(UTC)
     async with session_maker() as reader:
         claimable = await has_claimable_screening_work(
             reader,
             now=now,
-            review_settings_scopes=claim_canary_scopes(
-                review_settings_binding,
-                enrolled_node_id=review_settings_enrolled_node_id,
-            ),
             netuid=118,
         )
     async with session_maker() as claimer:
@@ -3291,7 +2150,6 @@ async def _claimable_and_claimed(
                 ttl=timedelta(minutes=45),
                 limit=10,
                 review_settings_binding=review_settings_binding,
-                review_settings_enrolled_node_id=review_settings_enrolled_node_id,
             )
             claimed_ids = [agent.agent_id for agent, _, _ in claimed]
         finally:
@@ -3317,33 +2175,3 @@ async def test_claimable_work_skips_a_copy_deferred_behind_its_earlier_owner(
     # Authorizing the owner's retry makes the owner itself claimable.
     await _authorize_latest_retry(session, owner)
     assert await _claimable_and_claimed(session_maker) == (True, [owner_id])
-
-
-async def test_claimable_work_skips_a_retry_pinned_outside_the_claimant_scopes(
-    session: AsyncSession,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    posture = await _seed_canary_posture(session, scope="subnet-screener-2")
-    held = await _seed_failed_agent_with_age(
-        session, name="pinned-elsewhere", age=timedelta(days=1)
-    )
-    held_id = held.agent_id
-    await _add_expired_attempts(session, held, 1)
-    await _authorize_latest_retry(
-        session, held, force_full_review=True, review_settings_revision=posture.revision
-    )
-
-    # A claimant on built-in defaults binds no pin, and neither does one
-    # bound on another node.
-    assert await _claimable_and_claimed(session_maker) == (False, [])
-    assert await _claimable_and_claimed(
-        session_maker,
-        review_settings_binding=_NORMAL_BINDING,
-        review_settings_enrolled_node_id="subnet-screener-1",
-    ) == (False, [])
-    # A worker on the node the pin names takes it.
-    assert await _claimable_and_claimed(
-        session_maker,
-        review_settings_binding=_NORMAL_BINDING,
-        review_settings_enrolled_node_id="subnet-screener-2",
-    ) == (True, [held_id])

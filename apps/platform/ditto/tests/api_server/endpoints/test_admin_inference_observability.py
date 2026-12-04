@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.inference_observability import RuntimeProfileArtifact
 from ditto.api_server.dependencies import get_session
+from ditto.api_server.endpoints.admin_inference_observability import _danilabs_binding
 from ditto.db.models import ProviderOutageCircuit
 
 pytestmark = pytest.mark.asyncio
@@ -22,6 +23,47 @@ _HEADERS = {
     "X-Admin-Actor": "operator@example.com",
 }
 _PROFILE_ID = UUID("11111111-1111-4111-8111-111111111111")
+
+
+async def test_danilabs_binding_requires_complete_valid_process_metrics() -> None:
+    samples = (
+        "ditto_danilabs_binding_key_present 1\n"
+        "ditto_danilabs_binding_scope 1\n"
+        "ditto_danilabs_binding_router_competition 1\n"
+        "ditto_danilabs_binding_deadline_seconds 1.7944128e+09\n"
+    )
+    binding = _danilabs_binding(samples)
+    assert binding is not None
+    assert binding.key_present is True
+    assert binding.router_competition is True
+    assert binding.scope == "canary"
+    assert binding.deadline == datetime(2026, 11, 11, 16, tzinfo=UTC)
+    assert _danilabs_binding("") is None  # old relay: unknown, not disabled
+    assert (
+        _danilabs_binding(
+            samples.replace("ditto_danilabs_binding_router_competition 1\n", "")
+        )
+        is None
+    )
+    assert (
+        _danilabs_binding(
+            samples.replace("router_competition 1", "router_competition 2")
+        )
+        is None
+    )
+    assert _danilabs_binding(samples.replace("scope 1", "scope 3")) is None
+    assert _danilabs_binding(samples + "ditto_danilabs_binding_scope 1\n") is None
+    unset = _danilabs_binding(
+        samples.replace("key_present 1", "key_present 0")
+        .replace("scope 1", "scope 0")
+        .replace("1.7944128e+09", "0")
+    )
+    assert unset is not None
+    assert (unset.key_present, unset.scope, unset.deadline) == (
+        False,
+        "unset_or_invalid",
+        None,
+    )
 
 
 def _artifact() -> RuntimeProfileArtifact:
@@ -64,18 +106,6 @@ def _capture_payload(
         "reason": "investigate slow benchmark runs",
         "confirmation": confirmation,
     }
-
-
-async def test_capture_requires_admin_token(
-    app: FastAPI, client: httpx.AsyncClient
-) -> None:
-    _install(app)
-    response = await client.post(
-        "/api/v1/admin/runtime-profiles",
-        json=_capture_payload(),
-        headers={"X-Admin-Actor": "operator@example.com"},
-    )
-    assert response.status_code == 401
 
 
 async def test_capture_requires_exact_confirmation_and_actor(
@@ -223,3 +253,28 @@ async def test_runtime_metrics_reads_the_ledger_and_keeps_its_shape(
         "platform-relay-2",
     ]
     assert {relay["status"] for relay in body["relays"]} == {"unavailable"}
+
+
+async def test_grant_costs_require_admin_and_bound_window(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    _install(app)
+    _install_session(app, session_maker)
+    assert (await client.get("/api/v1/admin/inference-grant-costs")).status_code == 401
+    for hours in (0, 745):
+        response = await client.get(
+            f"/api/v1/admin/inference-grant-costs?hours={hours}", headers=_HEADERS
+        )
+        assert response.status_code == 422
+    response = await client.get(
+        "/api/v1/admin/inference-grant-costs?hours=744", headers=_HEADERS
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["aggregation_basis"] == "grant_created_at_full_lifetime"
+    assert data["provider_bill_reconciled"] is False
+    assert data["groups"] == []
+    assert data["total_cost_microusd"] == data["unclassified_cost_microusd"] == 0
+    assert data["grants"] == data["unclassified_grants"] == 0

@@ -89,6 +89,33 @@ _CONTRACTS = {
     # v14 retains the v13 generator/grader surface with a distinct epoch and
     # action-scoped declarative over-call scoring. Availability is not activation.
     14: BenchmarkContract(14, 9, True, False),
+    # v15 carries the v14 surface with a production-scale tool catalog
+    # (connector tools the workspace has not linked) and opens the locked
+    # decision lane to scored runs. Availability is not activation.
+    15: BenchmarkContract(15, 9, True, False),
+    # v16 is the dueling contract (docs/dueling-bench.md): a datagen half (the
+    # v15 surface at the dueling profile) plus a five-column generator slice
+    # delivered through dueling-slice-v1. Its tickets lease only with a ready
+    # slice from an open dueling season, and only to validators that forward
+    # 16 in dueling_slice_bench_versions. Availability is not activation.
+    16: BenchmarkContract(16, 9, True, False),
+    # v17 inherits the v16 dueling contract unchanged. Its own change is the
+    # priced-cost-v2 scoring contract: $0.50 reference (down from $1.00), 0.3
+    # floor (down from 0.6), and a steeper piecewise-linear penalty curve.
+    # Zero-cost (zero-LLM-call) agents receive full factor 1.0 as before.
+    17: BenchmarkContract(17, 9, True, False),
+    # v18 is the accuracy contract: the v17 dueling contract with a hardened
+    # first-party datagen half and the unlinked-connector reply rule (review
+    # posture). Scoring is priced-cost-v2 unchanged. Availability is not
+    # activation.
+    18: BenchmarkContract(18, 9, True, False),
+    # v19 is the generalization contract (DITTO-2736): eight shortcut and
+    # multi-hop breaker families, full seeded phrase grammar, 75/25 held-out
+    # dueling composite with 0.80 datagen qualifier, z-ai/glm-5.3-flash main
+    # model on price-ordered ZDR, and priced-cost-v3 ($0.20 reference, 0.20
+    # floor, $0.10 full-credit threshold, $0.50 run-budget cap). Availability
+    # is not activation.
+    19: BenchmarkContract(19, 9, True, False),
 }
 
 

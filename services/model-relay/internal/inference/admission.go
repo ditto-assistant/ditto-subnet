@@ -21,6 +21,8 @@ import (
 const (
 	kindChat      = "chat"
 	kindEmbedding = "embedding"
+	kindDecision  = "decision"
+	kindSeedChat  = "seed_chat"
 )
 
 // laneLimits are the admission rails for one lane, selected from the
@@ -35,6 +37,26 @@ type laneLimits struct {
 }
 
 func limitsForKind(cfg config.InferenceProxyConfig, kind string) laneLimits {
+	if kind == kindSeedChat {
+		return laneLimits{
+			perTicketConcurrency:    cfg.SeedTicketConcurrency,
+			perValidatorConcurrency: cfg.SeedValidatorConcurrency,
+			globalConcurrency:       cfg.SeedGlobalConcurrency,
+			perTicketRPM:            cfg.SeedTicketRPM,
+			perValidatorRPM:         cfg.SeedValidatorRPM,
+			globalRPM:               cfg.SeedGlobalRPM,
+		}
+	}
+	if kind == kindDecision {
+		return laneLimits{
+			perTicketConcurrency:    cfg.DecisionTicketConcurrency,
+			perValidatorConcurrency: cfg.DecisionValidatorConcurrency,
+			globalConcurrency:       cfg.DecisionGlobalConcurrency,
+			perTicketRPM:            cfg.DecisionTicketRPM,
+			perValidatorRPM:         cfg.DecisionValidatorRPM,
+			globalRPM:               cfg.DecisionGlobalRPM,
+		}
+	}
 	if kind == kindEmbedding {
 		return laneLimits{
 			perTicketConcurrency:    cfg.EmbeddingTicketConcurrency,
@@ -64,6 +86,14 @@ func isUniqueViolation(err error) bool {
 }
 
 // allowedModels parses the grant's allowed_models JSONB array.
+// Grant inference modes (inference_grants.inference_mode). InferenceModeChat
+// is every grant minted before the no-inference mode; InferenceModeNoChat
+// refuses chat as model_not_permitted and keeps embeddings and decisions.
+const (
+	InferenceModeChat   = "chat"
+	InferenceModeNoChat = "no_chat"
+)
+
 func allowedModels(grant *postgres.InferenceGrant) []string {
 	var models []string
 	if err := json.Unmarshal(grant.AllowedModels, &models); err != nil {
@@ -88,11 +118,35 @@ type beginParams struct {
 
 // beginResult is the successful admission: the LOCKED grant row (with the
 // in-transaction mutations applied to the in-memory copy) and the inserted
-// request row.
+// request row. On an AUTHENTICATED decline (past the bearer gate, and not the
+// deliberately anonymous 4100) beginInferenceRequest also returns a result
+// carrying only the locked grant, so the endpoint can attach the settled
+// ledger evidence (X-Ditto-Ledger-Cost-Microusd, #3271); request is zero.
 type beginResult struct {
 	grant   postgres.InferenceGrant
 	request postgres.InferenceRequest
+	// ticketPurpose is the locked ticket's purpose ("" when the row was
+	// missing). It selects only the scored provider-routing canary.
+	ticketPurpose string
+	// costCeilingWouldDecline: a shadow cost ceiling would have refused this
+	// admission. The grant counter rides the admission transaction; the
+	// Prometheus counter is published by recordAdmissionCommitted only after
+	// that transaction commits, so a later gate's decline or a failed commit
+	// cannot leave the two counts apart.
+	costCeilingWouldDecline bool
+	kind                    string
 }
+
+// recordAdmissionCommitted publishes the metrics that must agree with the
+// committed admission transaction. Call it right after tx.Commit succeeds.
+func (r *beginResult) recordAdmissionCommitted() {
+	if r != nil && r.costCeilingWouldDecline {
+		metrics.CostCeilingWouldDecline.WithLabelValues(r.kind).Inc()
+	}
+}
+
+// ticketPurposeBenchmarkCanary mirrors TicketPurpose.BENCHMARK_CANARY.
+const ticketPurposeBenchmarkCanary = "benchmark_canary"
 
 // atCapacity records which admission gate declined (metric label), then
 // answers the one wire value.
@@ -113,11 +167,16 @@ func atCapacity(kind, scope string) relayhttp.Decline {
 // Lock order: validator_tickets (rank 1) -> inference_grants (rank 2) ->
 // inference_requests (rank 3). Never deviate.
 func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, p beginParams) (*beginResult, *relayhttp.Decline, error) {
+	var grant postgres.InferenceGrant
+	authenticated := false
 	decline := func(d relayhttp.Decline) (*beginResult, *relayhttp.Decline, error) {
+		if authenticated && d != relayhttp.DeclineUnattributed {
+			return &beginResult{grant: grant}, &d, nil
+		}
 		return nil, &d, nil
 	}
 	// Step 1: request-kind gate (no SQL).
-	if p.kind != kindChat && p.kind != kindEmbedding {
+	if p.kind != kindChat && p.kind != kindEmbedding && p.kind != kindDecision && p.kind != kindSeedChat {
 		return decline(relayhttp.DeclineUnattributed)
 	}
 	// Step 2: unlocked snapshot, only to learn the owning ticket PK.
@@ -143,7 +202,7 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 	}
 	// Step 4: grant FOR UPDATE (lock rank 2). Every gate below uses ONLY
 	// this row's values (the populate_existing re-read equivalent).
-	grant, err := q.GetInferenceGrantForUpdate(ctx, pgUUID(p.grantID))
+	grant, err = q.GetInferenceGrantForUpdate(ctx, pgUUID(p.grantID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return decline(relayhttp.DeclineUnattributed)
@@ -155,12 +214,18 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 	if !grant.BearerDigest.Valid || !constantTimeEqual(grant.BearerDigest.String, bearerDigest(p.bearer)) {
 		return decline(relayhttp.DeclineUnattributed)
 	}
+	authenticated = true
 	// Step 6: lease expiry.
 	if !grant.ExpiresAt.Time.After(p.now) {
 		return decline(relayhttp.DeclineLeaseExpired)
 	}
-	// Step 7: model gate.
+	// Step 7: model gate. A no-chat grant (docs/no-inference-mode.md)
+	// permits no chat model at all; embeddings and the decision lane keep
+	// their own gates below.
 	if p.kind == kindChat {
+		if grant.InferenceMode == InferenceModeNoChat {
+			return decline(relayhttp.DeclineModelNotPermitted)
+		}
 		permitted := false
 		for _, m := range allowedModels(&grant) {
 			if m == p.model {
@@ -171,14 +236,37 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 		if !permitted {
 			return decline(relayhttp.DeclineModelNotPermitted)
 		}
+	} else if p.kind == kindDecision {
+		// The decision pin is stamped at mint; a grant minted with the lane
+		// off has none and every decision call is 4107.
+		if grant.BenchVersion < 7 || !grant.DecisionModel.Valid || p.model != grant.DecisionModel.String {
+			return decline(relayhttp.DeclineModelNotPermitted)
+		}
+	} else if p.kind == kindSeedChat {
+		// Dedicated POST /seed chat pin (SN-508): stamped at mint on bench
+		// v18+ harness leases, strictly separate from the locked QA model.
+		// Fail closed if a capped grant was stamped with zero rates on both
+		// sides so a paid model can never run with a permanently zero meter.
+		if grant.BenchVersion < 18 || !grant.SeedModel.Valid || p.model != grant.SeedModel.String ||
+			(grant.SeedCostCeilingMicrousd > 0 && grant.SeedPromptMicrousdPerMtok <= 0 && grant.SeedCompletionMicrousdPerMtok <= 0) {
+			return decline(relayhttp.DeclineModelNotPermitted)
+		}
 	} else if grant.BenchVersion < 7 || p.model != grant.EmbeddingModel {
 		return decline(relayhttp.DeclineModelNotPermitted)
 	}
 	// Step 8: status gate (persistent terminals). "exhausted" re-derives
 	// which allowance is spent from settled usage, not a reservation estimate.
-	if grant.Status != "active" {
+	// Dedicated seed_chat has strictly separate budgets and dollar ceiling, so
+	// QA exhaustion must not block seed waves whose own allowance remains.
+	if grant.Status != "active" && !(grant.Status == "exhausted" && p.kind == kindSeedChat) {
 		switch grant.Status {
 		case "exhausted":
+			// The run's enforced cost ceiling is checked FIRST and answers
+			// on BOTH lanes (#3271): a run that spent its dollar allowance
+			// must not decay into the token or request wall on later calls.
+			if costCeilingEnforcedAndReached(&grant) {
+				return decline(relayhttp.DeclineCostCeilingExhausted)
+			}
 			if p.kind == kindChat && grant.PromptTokens+grant.CompletionTokens >= grant.TokenBudget {
 				return decline(relayhttp.DeclineTokenBudgetExhausted)
 			}
@@ -227,6 +315,24 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 				return nil, nil, err
 			}
 			grant.ActiveRequests = int32(activeCount)
+		} else if p.kind == kindDecision {
+			if err := q.SetGrantDecisionActiveRequests(ctx, postgres.SetGrantDecisionActiveRequestsParams{
+				DecisionActiveRequests: int32(activeCount),
+				Now:                    pgTime(p.now),
+				GrantID:                pgUUID(p.grantID),
+			}); err != nil {
+				return nil, nil, err
+			}
+			grant.DecisionActiveRequests = int32(activeCount)
+		} else if p.kind == kindSeedChat {
+			if err := q.SetGrantSeedActiveRequests(ctx, postgres.SetGrantSeedActiveRequestsParams{
+				SeedActiveRequests: int32(activeCount),
+				Now:                pgTime(p.now),
+				GrantID:            pgUUID(p.grantID),
+			}); err != nil {
+				return nil, nil, err
+			}
+			grant.SeedActiveRequests = int32(activeCount)
 		} else {
 			if err := q.SetGrantEmbeddingActiveRequests(ctx, postgres.SetGrantEmbeddingActiveRequestsParams{
 				EmbeddingActiveRequests: int32(activeCount),
@@ -266,6 +372,15 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 	if p.kind == kindEmbedding && int64(grant.EmbeddingRequestCount) >= int64(grant.EmbeddingRequestBudget) {
 		return decline(relayhttp.DeclineBudgetExhausted)
 	}
+	// The decision walls never mark the grant exhausted either.
+	if p.kind == kindDecision && int64(grant.DecisionRequestCount) >= int64(grant.DecisionRequestBudget) {
+		return decline(relayhttp.DeclineBudgetExhausted)
+	}
+	// The dedicated seeding lane walls never mark the grant exhausted so live
+	// QA always survives even after seeding spends its full allowance (SN-508).
+	if p.kind == kindSeedChat && int64(grant.SeedRequestCount) >= int64(grant.SeedRequestBudget) {
+		return decline(relayhttp.DeclineBudgetExhausted)
+	}
 	// Step 12: caller-shape reservation gate. The reservation is stored on
 	// the request row for untrusted-receipt clamping; it is not spend.
 	if p.tokenReservation < 1 {
@@ -280,6 +395,12 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 	if p.kind == kindEmbedding {
 		spent = grant.EmbeddingTokens
 		tokenBudget = grant.EmbeddingTokenBudget
+	} else if p.kind == kindDecision {
+		spent = grant.DecisionTokens
+		tokenBudget = grant.DecisionTokenBudget
+	} else if p.kind == kindSeedChat {
+		spent = grant.SeedPromptTokens + grant.SeedCompletionTokens
+		tokenBudget = grant.SeedTokenBudget
 	}
 	if spent >= tokenBudget {
 		if p.kind == kindChat {
@@ -292,11 +413,44 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 		}
 		return decline(relayhttp.DeclineTokenBudgetExhausted)
 	}
+	// Step 13a: dedicated seeding-lane hard dollar cap ($0.50/run, SN-508).
+	// Declines only seed_chat calls with 4110 and never exhausts the grant.
+	if p.kind == kindSeedChat && seedCostCeilingReached(&grant) {
+		return decline(relayhttp.DeclineCostCeilingExhausted)
+	}
+	// Step 13b: the run's cost ceiling (#3271), over QA lanes, from settled
+	// ledger cost only: the call that crossed it was allowed to finish and is
+	// billed; this is the next one. Dedicated seed_chat calls are exempt from
+	// QA cost ceilings (they use Step 13a above).
+	wouldDecline := false
+	if p.kind != kindSeedChat && costCeilingReached(&grant) {
+		if grant.CostCeilingMode == costCeilingModeEnforce {
+			if err := q.MarkInferenceGrantExhausted(ctx, postgres.MarkInferenceGrantExhaustedParams{
+				Now:     pgTime(p.now),
+				GrantID: pgUUID(p.grantID),
+			}); err != nil {
+				return nil, nil, err
+			}
+			return decline(relayhttp.DeclineCostCeilingExhausted)
+		}
+		if err := q.IncrementGrantCostCeilingWouldDecline(ctx, postgres.IncrementGrantCostCeilingWouldDeclineParams{
+			Now:     pgTime(p.now),
+			GrantID: pgUUID(p.grantID),
+		}); err != nil {
+			return nil, nil, err
+		}
+		grant.CostCeilingWouldDecline++
+		wouldDecline = true
+	}
 	// Step 14: exact per-ticket concurrency (protected by the grant row
 	// lock).
 	activeRequests := grant.ActiveRequests
 	if p.kind == kindEmbedding {
 		activeRequests = grant.EmbeddingActiveRequests
+	} else if p.kind == kindDecision {
+		activeRequests = grant.DecisionActiveRequests
+	} else if p.kind == kindSeedChat {
+		activeRequests = grant.SeedActiveRequests
 	}
 	if int(activeRequests) >= p.limits.perTicketConcurrency {
 		return decline(atCapacity(p.kind, metrics.ScopePerTicket))
@@ -416,6 +570,24 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 		}
 		grant.RequestCount++
 		grant.ActiveRequests++
+	} else if p.kind == kindDecision {
+		if err := q.IncrementGrantDecisionAdmission(ctx, postgres.IncrementGrantDecisionAdmissionParams{
+			Now:     pgTime(p.now),
+			GrantID: pgUUID(p.grantID),
+		}); err != nil {
+			return nil, nil, err
+		}
+		grant.DecisionRequestCount++
+		grant.DecisionActiveRequests++
+	} else if p.kind == kindSeedChat {
+		if err := q.IncrementGrantSeedAdmission(ctx, postgres.IncrementGrantSeedAdmissionParams{
+			Now:     pgTime(p.now),
+			GrantID: pgUUID(p.grantID),
+		}); err != nil {
+			return nil, nil, err
+		}
+		grant.SeedRequestCount++
+		grant.SeedActiveRequests++
 	} else {
 		if err := q.IncrementGrantEmbeddingAdmission(ctx, postgres.IncrementGrantEmbeddingAdmissionParams{
 			Now:     pgTime(p.now),
@@ -427,5 +599,12 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 		grant.EmbeddingActiveRequests++
 	}
 	grant.UpdatedAt = pgTime(p.now)
-	return &beginResult{grant: grant, request: request}, nil, nil
+	purpose := ""
+	if ticket != nil {
+		purpose = ticket.Purpose
+	}
+	return &beginResult{
+		grant: grant, request: request, ticketPurpose: purpose,
+		costCeilingWouldDecline: wouldDecline, kind: p.kind,
+	}, nil, nil
 }

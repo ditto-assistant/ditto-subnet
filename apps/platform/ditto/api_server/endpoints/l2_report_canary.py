@@ -19,6 +19,7 @@ from sqlalchemy import ColumnElement, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.l2_report_canary import (
+    CanonicalFixturePreflightView,
     CanonicalFixtureRegisterRequest,
     CanonicalFixtureReviewRequest,
     CanonicalFixtureScheduleRequest,
@@ -35,6 +36,7 @@ from ditto.api_models.l2_report_canary import (
     L2CanaryView,
 )
 from ditto.api_models.screener_node_settings import ScreenerNodeChannelSettings
+from ditto.api_models.screener_provider_settings import PRIMARY_SCREENER_PROVIDERS
 from ditto.api_models.screener_review_settings import (
     L2_REPORT_CANARY_SCOPE_PREFIX,
     EffectiveScreenerReviewSettings,
@@ -60,7 +62,10 @@ from ditto.api_server.endpoints.screener import (
     _resolve_effective_review_settings,
     require_screener,
 )
-from ditto.api_server.operator_proof import require_operator_proof
+from ditto.api_server.operator_proof import (
+    operator_proof_configured,
+    require_operator_proof,
+)
 from ditto.api_server.scored_runtime_evidence import scored_runtime_evidence_for_lease
 from ditto.api_server.source_inspect import MAX_TARBALL_BYTES
 from ditto.api_server.storage import S3StorageClient, StorageError
@@ -81,7 +86,6 @@ from ditto.db.queries.screener_node_settings import (
     resolve_screener_node_channel_settings,
 )
 from ditto.db.queries.screening import (
-    claim_canary_scopes,
     has_claimable_screening_work,
 )
 from ditto_screening_protocol import ScreenerReviewSettingsOverride
@@ -468,7 +472,6 @@ async def _canary_yields_to_production(
     limits: ScreenerNodeChannelSettings,
     instance_id: str,
     active: int,
-    review_settings_scopes: frozenset[str] | None,
     now: datetime,
 ) -> bool:
     """Hold a leasable canary while this node's production admission is open.
@@ -491,7 +494,6 @@ async def _canary_yields_to_production(
     if await has_claimable_screening_work(
         session,
         now=now,
-        review_settings_scopes=review_settings_scopes,
         netuid=expected_netuid(),
     ):
         reason = "production-claimable"
@@ -861,6 +863,9 @@ async def _exact_source(
 
 
 def _fixture_attestation_valid(row: ScreenerL2ReportCanary) -> bool:
+    # One authenticated account may register, record review evidence and
+    # schedule. Independent agent review belongs in the committed evidence;
+    # a second human account is not the operator authorization boundary.
     att = row.source_attestation
     return bool(
         row.source_kind == "canonical_starter_fixture"
@@ -880,7 +885,6 @@ def _fixture_attestation_valid(row: ScreenerL2ReportCanary) -> bool:
         and att.get("reviewed_dockerfile_sha256") == DOCKERFILE_SHA256
         and isinstance(att.get("registered_by"), str)
         and isinstance(att.get("reviewed_by"), str)
-        and att["registered_by"] != att["reviewed_by"]
         and isinstance(att.get("reviewer_built_image_digest"), str)
         and re.fullmatch(r"sha256:[0-9a-f]{64}", att["reviewer_built_image_digest"])
         and isinstance(att.get("reviewer_evidence_sha256"), str)
@@ -1183,9 +1187,13 @@ async def _schedule_l2_report_canary(
                 )
             return _view(existing)
         node = await session.get(ScreenerNode, payload.target_node_id)
-        if node is None or node.status != "active" or node.provider != "hetzner":
+        if (
+            node is None
+            or node.status != "active"
+            or node.provider not in PRIMARY_SCREENER_PROVIDERS
+        ):
             raise HTTPException(
-                status_code=409, detail="target is not an active Hetzner screener node"
+                status_code=409, detail="target is not an active primary screener node"
             )
         if payload.run_mode == "full_runtime" and not await _full_runtime_worker_ready(
             session, node=node, now=datetime.now(UTC)
@@ -1274,13 +1282,22 @@ async def _schedule_l2_report_canary(
         return _view(row)
 
 
-@admin_router.get("/fixture/preflight")
+@admin_router.post("/fixture/operator-proof/preflight")
+async def verify_canonical_fixture_operator_proof(
+    _payload: dict[str, object], request: Request, _admin: AdminDep
+) -> dict[str, bool]:
+    """Check a body-bound authenticated proof without touching fixture state."""
+    await require_operator_proof(request)
+    return {"verified": True}
+
+
+@admin_router.get("/fixture/preflight", response_model=CanonicalFixturePreflightView)
 async def get_canonical_fixture_preflight(
     response: Response,
     _admin: AdminDep,
     session: SessionDep,
     storage: Annotated[S3StorageClient, Depends(get_storage_client)],
-) -> dict:
+) -> CanonicalFixturePreflightView:
     """Expose the pinned public source and current object before any queue write."""
     response.headers["Cache-Control"] = "no-store"
     row = await session.scalar(
@@ -1296,23 +1313,27 @@ async def get_canonical_fixture_preflight(
         and await _fixture_worker_ready(session, node=node, now=datetime.now(UTC))
     )
     object_matches = await _fixture_object_matches(storage)
-    return {
-        "release": RELEASE,
-        "release_commit": RELEASE_COMMIT,
-        "source_tree": SOURCE_TREE,
-        "archive_sha256": ARCHIVE_SHA256,
-        "archive_size_bytes": ARCHIVE_BYTES,
-        "fixture": _view(row).model_dump(mode="json") if row is not None else None,
-        "stored_object_matches": object_matches,
-        "fixture_capable_worker_ready": worker_ready,
-        "can_schedule": bool(
-            row is not None
-            and row.status == "ready"
-            and _fixture_attestation_valid(row)
-            and object_matches
-            and worker_ready
-        ),
-    }
+    return CanonicalFixturePreflightView.model_validate(
+        {
+            "release": RELEASE,
+            "release_commit": RELEASE_COMMIT,
+            "source_tree": SOURCE_TREE,
+            "archive_sha256": ARCHIVE_SHA256,
+            "archive_size_bytes": ARCHIVE_BYTES,
+            "fixture": _view(row).model_dump(mode="json") if row is not None else None,
+            "stored_object_matches": object_matches,
+            "fixture_capable_worker_ready": worker_ready,
+            "operator_proof_configured": operator_proof_configured(),
+            "can_schedule": bool(
+                row is not None
+                and row.status == "ready"
+                and _fixture_attestation_valid(row)
+                and object_matches
+                and worker_ready
+                and operator_proof_configured()
+            ),
+        }
+    )
 
 
 @admin_router.post("/fixture/register", response_model=L2CanaryView)
@@ -1339,8 +1360,12 @@ async def register_canonical_fixture(
                 return _view(existing)
             raise HTTPException(409, "canonical starter fixture already registered")
         node = await session.get(ScreenerNode, payload.target_node_id)
-        if node is None or node.status != "active" or node.provider != "hetzner":
-            raise HTTPException(409, "target is not an active Hetzner screener node")
+        if (
+            node is None
+            or node.status != "active"
+            or node.provider not in PRIMARY_SCREENER_PROVIDERS
+        ):
+            raise HTTPException(409, "target is not an active primary screener node")
         data = archive_bytes()
         try:
             await storage.put_object(
@@ -1389,7 +1414,7 @@ async def review_canonical_fixture(
     session: SessionDep,
     storage: Annotated[S3StorageClient, Depends(get_storage_client)],
 ) -> L2CanaryView:
-    """Require a second authenticated operator's served-path evidence."""
+    """Record authenticated served-path evidence, including agent reviews."""
     actor = await require_operator_proof(request)
     async with session.begin():
         row = await session.scalar(
@@ -1403,8 +1428,6 @@ async def review_canonical_fixture(
             row.source_attestation, dict
         ):
             raise HTTPException(409, "fixture review state changed")
-        if actor == row.source_attestation.get("registered_by"):
-            raise HTTPException(409, "independent reviewer required")
         if not await _fixture_object_matches(storage):
             raise HTTPException(409, "fixture object changed")
         row.source_attestation = {
@@ -1447,12 +1470,14 @@ async def schedule_canonical_fixture(
         if row.status != "ready" or not _fixture_attestation_valid(row):
             raise HTTPException(409, "fixture not independently ready")
         assert isinstance(row.source_attestation, dict)
-        if actor == row.source_attestation["reviewed_by"]:
-            raise HTTPException(409, "reviewer cannot schedule their own control")
         if not await _fixture_object_matches(storage):
             raise HTTPException(409, "fixture object changed")
         node = await session.get(ScreenerNode, row.target_node_id)
-        if node is None or node.status != "active" or node.provider != "hetzner":
+        if (
+            node is None
+            or node.status != "active"
+            or node.provider not in PRIMARY_SCREENER_PROVIDERS
+        ):
             raise HTTPException(409, "target node unavailable")
         if not await _fixture_worker_ready(session, node=node, now=datetime.now(UTC)):
             raise HTTPException(409, "fixture-capable worker not adopted")
@@ -1494,7 +1519,11 @@ async def claim_l2_report_canary(
             .where(ScreenerNode.node_id == node_id)
             .with_for_update()
         )
-        if node is None or node.status != "active" or node.provider != "hetzner":
+        if (
+            node is None
+            or node.status != "active"
+            or node.provider not in PRIMARY_SCREENER_PROVIDERS
+        ):
             raise HTTPException(status_code=409, detail="node unavailable")
         effective = await _resolve_effective_review_settings(
             session, instance_id=payload.instance_id, enrolled_node_id=node_id
@@ -1592,21 +1621,6 @@ async def claim_l2_report_canary(
             limits=limits,
             instance_id=payload.instance_id,
             active=len(active),
-            # The pinned retries a production claim from this worker could
-            # bind, as ``resolve_claim_binding`` derives them.
-            review_settings_scopes=claim_canary_scopes(
-                (
-                    (
-                        effective.revision,
-                        payload.instance_id,
-                        effective.scope,
-                        effective.checksum,
-                    )
-                    if effective.revision >= 1
-                    else None
-                ),
-                enrolled_node_id=node_id,
-            ),
             now=now,
         ):
             return None

@@ -19,6 +19,7 @@ import contextvars
 import inspect
 import logging
 import math
+import random
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -39,13 +40,30 @@ from ditto.api_models.confirmation_progress import (
     ConfirmationProgress,
     ConfirmationProgressStage,
 )
+from ditto.api_models.generator_ledger import GeneratorLedgerResponse
+from ditto.api_models.generator_round_validator import (
+    GENERATOR_FRONTIER_ORACLE_DATASET_MODE,
+    GENERATOR_ROUND_BENCH_VERSIONS,
+    LEGACY_SCORER_ROUND_BENCH_VERSIONS,
+    GeneratorRoundCaseResult,
+    GeneratorRoundJobResponse,
+)
+from ditto.api_models.model_context_ledger import ModelContextLedgerResponse
 from ditto.api_models.router_ledger import RouterLedgerResponse
 from ditto.api_models.stack_health import ValidatorStackHealth
+from ditto.api_models.system_health import HostSpecs
+from ditto.api_models.validator import (
+    BenchmarkRuntimeSettings as BenchmarkRuntimeSettingsModel,
+)
 from ditto.api_models.validator import (
     ConfirmationDatasetPin,
+    HarnessMemoryTelemetry,
     ValidatorHeartbeatRequest,
     ValidatorHeartbeatResponse,
     ValidatorRuntimeState,
+)
+from ditto.api_models.validator import (
+    JobResponse as JobResponseModel,
 )
 from ditto.api_models.validator_capabilities import (
     ScorerBenchmarkCapability,
@@ -63,24 +81,33 @@ from ditto.api_models.validator_weights_fold import (
 )
 from ditto.chain import ChainError
 from ditto.validator.build_info import validator_build_info
-from ditto.validator.config import lease_budget_seconds
+from ditto.validator.config import TOP5_MAX_CONFIRMATION_SEEDS, lease_budget_seconds
 from ditto.validator.crn import (
     confirmation_seeds,
     crn_block_binding_active,
     crn_seed,
 )
-from ditto.validator.dittobench import SUPPORTED_BENCH_VERSIONS
+from ditto.validator.dittobench import (
+    SUPPORTED_BENCH_VERSIONS,
+    DuelingSlice,
+    DuelingSliceError,
+    dueling_slice_from_lease,
+)
 from ditto.validator.errors import (
     DittobenchError,
     LeaseDeadlineError,
     LeaseRevokedError,
     PlatformError,
+    PlatformHeartbeatRequiredError,
     PlatformInfrastructureError,
+    PlatformRetryLaterError,
     SandboxOomError,
+    ScoreSubmissionUnresolvedError,
     ValidatorInfrastructureError,
     WeightSubmissionError,
     container_log_tail,
     failure_detail,
+    harness_memory_of,
 )
 from ditto.validator.lease_roster import (
     RosterUnknown,
@@ -93,6 +120,7 @@ from ditto.validator.resource_gate import (
     ConstrainedResource,
     ResourceCeilings,
 )
+from ditto.validator.round_commitments import RoundCommitmentPublisher
 from ditto.validator.signing import (
     rebuild_v9_confirmation_evidence_root,
     sign_heartbeat,
@@ -114,7 +142,9 @@ from ditto.validator.telemetry import (
     scored_agent_stat,
 )
 from ditto.validator.tracks import (
+    TRACK_GENERATOR,
     TRACK_MEMORY,
+    TRACK_MODEL_CONTEXT,
     MemoryFoldParams,
     TrackFoldInputs,
     TrackRegistry,
@@ -136,15 +166,18 @@ from ditto.validator.update_control import write_update_state
 from ditto.validator.updater_status import collect_updater_status
 from ditto.validator.weights import (
     DEFAULT_BENCH_VERSION,
+    CrownGate,
     _entry_has_seeds,
     agents_needing_rescore,
     apply_miner_emission_cap,
     blend_track_weights,
     contested_confirmation_set,
+    dueling_fold_dropped,
     filter_weight_confirmed,
     owner_burn_destination_required,
     reign_seed_planning,
     resolve_miner_emission_share,
+    resolve_model_context_rank_shares,
     resolve_track_shares,
     select_champion,
     split_unpaid_share,
@@ -155,7 +188,10 @@ from ditto_screening_protocol.bench_v9 import supports_confirmation
 from ditto_screening_protocol.confirmation import CAPABILITY_ORDER
 from ditto_screening_protocol.confirmation_transport import (
     CONFIRMATION_FAILURE_CLASS_VALUES,
+    CONFIRMATION_SCORER_FAILURE_CLASS_VALUES,
 )
+from ditto_screening_protocol.dueling import is_dueling_bench_version
+from ditto_screening_protocol.runtime_envelope import runtime_envelope
 from ditto_screening_protocol.treasury import TreasuryLedgerPin
 from ditto_screening_protocol.treasury_approval import (
     verify_follower_policy_approval,
@@ -192,6 +228,7 @@ if TYPE_CHECKING:
     from ditto.validator.platform import PlatformClient
     from ditto.validator.stack_health import StackHealthCollector
 
+from ditto.validator.platform import last_job_decline_reason
 from ditto.validator.weight_receipts import WeightReceiptRelay
 
 logger = logging.getLogger(__name__)
@@ -201,6 +238,22 @@ def _supports_bench_version(bench_version: int | None) -> bool:
     """Return whether this validator can execute a platform-issued contract."""
 
     return bench_version in SUPPORTED_BENCH_VERSIONS
+
+
+def _runs_generator_round_version(
+    bench_version: int | None,
+    scorer_round_versions: tuple[int, ...] = LEGACY_SCORER_ROUND_BENCH_VERSIONS,
+) -> bool:
+    """Whether a round job at ``bench_version`` is executable here: a round
+    contract (the pack grading policies) this validator supports and its
+    scorer's round mode runs (``generator-round-bench-<n>``; a scorer that
+    advertises none runs only v13 rounds)."""
+
+    return (
+        bench_version in GENERATOR_ROUND_BENCH_VERSIONS
+        and bench_version in scorer_round_versions
+        and _supports_bench_version(bench_version)
+    )
 
 
 def _ledger_ceiling_band_clamp(ledger: LedgerResponse) -> bool:
@@ -216,6 +269,67 @@ def _ledger_ceiling_band_clamp(ledger: LedgerResponse) -> bool:
 def _ledger_statistical_band_cap(ledger: LedgerResponse) -> bool:
     """Use the protocol-29 cap only when the served pin activates it."""
     return getattr(ledger, "statistical_band_mode", None) == "capped"
+
+
+def _ledger_crown_gate(ledger: LedgerResponse) -> CrownGate | None:
+    """The protocol-34 crown rules when the served ledger carries them.
+
+    Platform withholds ``crown_gate`` until the operator selects it and every
+    recently-live weight setter reports v34, so the whole fleet starts gating
+    the crown in the same epoch. A missing or out-of-range marker is treated
+    as absent by every validator identically and folds the pre-34 walk.
+    """
+    served = getattr(ledger, "crown_gate", None)
+    if served is None:
+        return None
+    min_seeds = getattr(served, "min_dethrone_confirmations", None)
+    standing = getattr(served, "champion_standing_rank", None)
+    if (
+        isinstance(min_seeds, bool)
+        or isinstance(standing, bool)
+        or not isinstance(min_seeds, int)
+        or not isinstance(standing, int)
+        or not 2 <= min_seeds <= TOP5_MAX_CONFIRMATION_SEEDS
+        or not 1 <= standing <= 5
+    ):
+        return None
+    # Protocol 35: a served title-duel window. Out of range reads as absent, so
+    # every validator falls back to the protocol-34 gate identically.
+    window = getattr(served, "duel_window_pairs", None)
+    duel_window = (
+        window
+        if isinstance(window, int)
+        and not isinstance(window, bool)
+        and 2 <= window <= TOP5_MAX_CONFIRMATION_SEEDS
+        else None
+    )
+    return CrownGate(
+        min_shared_seeds=min_seeds, standing_rank=standing, duel_window=duel_window
+    )
+
+
+def _ledger_rank_shares(
+    ledger: LedgerResponse, legacy: tuple[float, ...]
+) -> tuple[float, ...]:
+    """The protocol-31 operator payout curve when the served ledger carries one.
+
+    Platform withholds ``rank_shares`` until every recently-live weight setter
+    reports v31, so the whole fleet switches curves in the same epoch. A curve
+    the fold could not use (wrong length, non-positive, or not summing to one)
+    is ignored rather than raised: every validator ignores it identically and
+    keeps folding ``legacy``.
+    """
+    served = getattr(ledger, "rank_shares", None)
+    if not served:
+        return legacy
+    shares = tuple(float(share) for share in served)
+    if (
+        len(shares) != len(legacy)
+        or any(not math.isfinite(share) or share <= 0.0 for share in shares)
+        or not math.isclose(sum(shares), 1.0, rel_tol=0.0, abs_tol=1e-12)
+    ):
+        return legacy
+    return shares
 
 
 def _ledger_crown_incumbent(ledger: LedgerResponse) -> UUID | None:
@@ -252,6 +366,41 @@ def _ledger_provisional_incumbent(ledger: LedgerResponse) -> LedgerEntry | None:
     ):
         return None
     return provisional
+
+
+def _ledger_unpaid_fractions(ledger: LedgerResponse) -> dict[UUID, float]:
+    """The protocol-36 unpaid fraction of each named paid slot (#2911).
+
+    Platform serves the map only once every recently-live weight setter reports
+    v36, so the whole fleet burns the same fractions in the same epoch. It is
+    all-or-nothing: a key that is not a payable entry, or a value that is not a
+    finite float in ``(0, 1]``, makes the whole map unusable. Like a malformed
+    payout curve (:func:`_ledger_rank_shares`), every validator then ignores it
+    identically and folds exactly as protocol 35, paying every slot in full.
+    """
+    served = getattr(ledger, "unpaid_fractions", None)
+    if not served:
+        return {}
+    payable = {entry.agent_id for entry in ledger.entries}
+    fractions: dict[UUID, float] = {}
+    for agent_id, fraction in served.items():
+        if (
+            not isinstance(agent_id, UUID)
+            or agent_id not in payable
+            or isinstance(fraction, bool)
+            or not isinstance(fraction, (int, float))
+            or not math.isfinite(fraction)
+            or not 0.0 < fraction <= 1.0
+        ):
+            logger.warning(
+                "ledger unpaid_fractions is unusable (%s -> %r); folding every "
+                "slot paid in full",
+                agent_id,
+                fraction,
+            )
+            return {}
+        fractions[agent_id] = float(fraction)
+    return fractions
 
 
 def _receipt_provenance_ready(ledger: Any) -> bool:
@@ -299,6 +448,12 @@ def _ledger_active_bench_version(ledger: LedgerResponse) -> int | None:
 
 
 _DRAIN_HEARTBEAT_SECONDS = 5.0
+# While a drain waits for in-flight work, keep this hotkey's Platform heartbeat
+# fresh. Active runs already heartbeat every _ACTIVE_HEARTBEAT_SECONDS; this
+# covers waits with nothing running, such as an unresolved ticket hand-back.
+_DRAIN_QUIESCENCE_HEARTBEAT_SECONDS = 30.0
+# How often the quiescence wait logs what still holds the drain open.
+_DRAIN_QUIESCENCE_REPORT_SECONDS = 300.0
 _BOOTSTRAP_SELF_RESUME_SECONDS = 30.0
 
 # A transient chain/Pylon failure setting weights is retried a few times within
@@ -368,6 +523,28 @@ _ACTIVE_TELEMETRY_HARD_TIMEOUT_SECONDS = 30.0
 # older than two minutes, so a report prepared at the abort point has to land
 # well inside that window regardless.
 _FAIL_REPORT_TIMEOUT_SECONDS = 30.0
+# Bound on the best-effort work behind an accepted score: publishing the signed
+# transcript (up to the platform's 32 MiB cap). Once the score is accepted the
+# lease budget no longer bounds the slot (#2966), so this is what stops a hung
+# upload from holding it. The score already stands; a lost upload only costs
+# the public artifact.
+_POST_SCORE_TIMEOUT_SECONDS = 300.0
+# Bound on everything the slot still does for a lease once its score is
+# accepted: the transcript upload above, stopping the run's heartbeat, the
+# final ``polling`` heartbeat and closing the inference session. Acceptance
+# moves the lease bound here instead of lifting it, so no await after an
+# accepted score can hold the slot -- and, through the sweep's
+# ``asyncio.gather``, every sibling -- indefinitely. If it fires, the accepted
+# score is still returned: nothing is handed back for a scored ticket.
+_POST_SCORE_LEASE_SECONDS = _POST_SCORE_TIMEOUT_SECONDS + 60.0
+# Hard bound on an in-flight score submission, past the ticket deadline. The
+# lease budget ends a reporting margin before the deadline, too early for a
+# request Platform may already have committed (#2966), and the per-request HTTP
+# timeout never fires for a peer that answers slowly but never finishes.
+# ``submit_score`` starts its last replay at least _SCORE_SUBMIT_DEADLINE_MARGIN
+# before the deadline, so this grace only absorbs host/Platform clock skew and
+# a slow final answer.
+_SCORE_SUBMIT_GRACE_SECONDS = 120.0
 # Keep a successfully reported generic failure visible through at least one
 # progress reporting interval. A new ticket supersedes it immediately.
 _FAILED_PROGRESS_MIN_VISIBLE_SECONDS = 60.0
@@ -395,6 +572,7 @@ CONFIRMATION_FAILURE_CLASSES: dict[str, str] = {
     "ServerTimeoutError": "timeout",
 }
 _UNCLASSIFIED_CONFIRMATION_FAILURE = "unclassified"
+_DITTOBENCH_CONFIRMATION_FAILURE = CONFIRMATION_FAILURE_CLASSES["DittobenchError"]
 
 # These slugs are now persisted by Platform and shown to operators, so they are
 # a wire contract, not local telemetry. Fail at import if this map ever emits a
@@ -404,6 +582,19 @@ _UNCLASSIFIED_CONFIRMATION_FAILURE = "unclassified"
 assert set(CONFIRMATION_FAILURE_CLASSES.values()) | {
     _UNCLASSIFIED_CONFIRMATION_FAILURE
 } <= set(CONFIRMATION_FAILURE_CLASS_VALUES)
+
+# The map above classifies an exception TYPE, which is the right instrument for
+# a failure raised in this process and the wrong one for a failure raised in the
+# scorer: the whole scorer arrives as ``DittobenchError``, so every distinct
+# break it reports -- seeding, the harness run, provider accounting -- collapses
+# into one slug. The scorer already classifies itself, and
+# ``ConfirmationScorerError`` carries that class up from the response headers;
+# this set is what the reporter will forward unchanged. Anything outside it
+# falls back to the type-derived class rather than widening the wire contract
+# from the far side of an HTTP boundary.
+_SCORER_CONFIRMATION_FAILURE_CLASSES = frozenset(
+    CONFIRMATION_SCORER_FAILURE_CLASS_VALUES
+)
 
 
 def _ledger_seed_anchors(ledger: LedgerResponse) -> list[object]:
@@ -464,17 +655,74 @@ def _confirmation_pin_binding_mismatch(
     return None
 
 
+def _season_seed_matches(job: object) -> bool:
+    """Whether a season-scoped quorum seed (protocol 35) re-derives.
+
+    A title-duel quorum run scores a dueling season's shared seed, the same
+    champion-anchored CRN family a confirmation pin names, so it is verified
+    the same way: ``seed == crn_seed([seed_anchor_agent_id],
+    version=bench_version, k=seed_index, block_hash=dataset_seed_block_hash)``.
+    Any missing binding field is a mismatch: a season seed is never accepted
+    unverified, unlike a pre-derivation agent seed.
+    """
+    seed = getattr(job, "seed", None)
+    anchor = getattr(job, "seed_anchor_agent_id", None)
+    index = getattr(job, "seed_index", None)
+    block_hash = getattr(job, "dataset_seed_block_hash", None)
+    version = getattr(job, "bench_version", None)
+    if seed is None or anchor is None or index is None or not block_hash:
+        return False
+    if version is None or not crn_block_binding_active(int(version)):
+        return False
+    return (
+        crn_seed(
+            [str(anchor)], version=int(version), k=int(index), block_hash=block_hash
+        )
+        == seed
+    )
+
+
 def confirmation_failure_class(error: BaseException) -> str:
     """Map an exception to an allowlisted, low-cardinality failure slug.
 
-    Walks the MRO so a subclass of a known error still classifies, and falls
-    back to ``unclassified`` rather than leaking an arbitrary type name.
+    Prefers a class the trusted scorer assigned itself, because the alternative
+    for those is ``dittobench`` -- true, and true of every scorer failure there
+    has ever been, which is why a repeatable lane break stayed invisible outside
+    one host's logs. Otherwise walks the MRO so a subclass of a known error
+    still classifies, and falls back to ``unclassified`` rather than leaking an
+    arbitrary type name.
+
+    The forwarded value is re-checked against the shared allowlist here rather
+    than trusted from the header: the admission gate and the thing that gets
+    signed must be the same decision, and an unrecognized slug has to degrade to
+    the type-derived class instead of failing the hand-back it is attached to.
     """
+    scorer_class = getattr(error, "scorer_failure_class", None)
+    if (
+        isinstance(scorer_class, str)
+        and scorer_class in _SCORER_CONFIRMATION_FAILURE_CLASSES
+    ):
+        return scorer_class
     for klass in type(error).__mro__:
         slug = CONFIRMATION_FAILURE_CLASSES.get(klass.__name__)
         if slug is not None:
             return slug
     return _UNCLASSIFIED_CONFIRMATION_FAILURE
+
+
+def confirmation_failure_status(error: BaseException) -> int | None:
+    """The scorer's bounded status, or ``None`` when it assigned no class.
+
+    Returns ``None`` -- never ``0`` -- for anything the scorer did not classify.
+    ``0`` is the scorer's own value for "the boundary broke before a status
+    existed", so substituting it for absence would invent a measurement.
+    """
+    if confirmation_failure_class(error) not in _SCORER_CONFIRMATION_FAILURE_CLASSES:
+        return None
+    status = getattr(error, "scorer_failure_status", None)
+    if isinstance(status, int) and not isinstance(status, bool) and 0 <= status <= 599:
+        return status
+    return None
 
 
 _RESOURCE_SLOT_RECOVERY_SECONDS = 10 * 60.0
@@ -484,6 +732,67 @@ _RESOURCE_SLOT_RECOVERY_SECONDS = 10 * 60.0
 # how many slots actually receive tickets. Short enough that a quorum opening is
 # picked up promptly, long enough that seven idle slots are not a poll storm.
 _IDLE_SLOT_REPOLL_SECONDS = 15.0
+# Platform refuses ``/validator/job`` once the last accepted heartbeat is older
+# than its compatibility window (300s by default). Idle slots re-poll inside one
+# sweep without heartbeating, so refresh before a claim once the last accepted
+# heartbeat is this old: under half the window, leaving room for a slow request.
+_JOB_HEARTBEAT_REFRESH_SECONDS = 120.0
+# An idle sweep ends once no lease has run for this long. Idle slots re-poll
+# while sibling claims are in flight, and with eight slots and slow polls some
+# claim almost always is, so without this bound an idle sweep never ends and
+# never re-dispatches its once-per-sweep retest lane. Until the heartbeat refresh
+# above, the stale-heartbeat 428 ended these sweeps at about this age.
+_IDLE_SWEEP_MAX_SECONDS = 300.0
+# How many consecutive 503 + ``Retry-After`` job refusals one slot rides out in
+# a sweep before isolating itself as for any other refusal. Platform answers a
+# bench v16+ seed's first lease this way while it prepares the dueling slice
+# (normally seconds, Retry-After 15s), so a few waits cover a fresh seed, while
+# a preparation stuck behind operator review cannot keep the slot spinning.
+_JOB_RETRY_LATER_MAX_CONSECUTIVE = 6
+# A 204 ``allocator_busy`` means another job transaction held Platform's
+# dispatch fence: the queue was never read, and the fence clears in
+# milliseconds. Retry the same slot soon, on its own jittered exponential
+# backoff, instead of waking every sibling into the same held fence.
+_ALLOCATOR_BUSY_BACKOFF_BASE_SECONDS = 1.0
+_ALLOCATOR_BUSY_BACKOFF_MAX_SECONDS = 15.0
+# After the generator-round lane comes back empty, no slot asks it again for
+# one idle repoll interval (``_IDLE_SLOT_REPOLL_SECONDS``). Every empty
+# canonical poll could otherwise elect a new round dispatcher, and because each
+# empty round poll also woke every waiting sibling, an idle host re-polled
+# ``/validator/job`` in a loop bounded only by round-poll latency.
+#
+# Spread of each idle wait around its nominal interval, and the most a slot
+# waits (as a share of that interval) after a sibling's lease change wakes it,
+# so a host's idle slots do not reach Platform's one dispatch fence together.
+_IDLE_REPOLL_JITTER_FRACTION = 0.25
+_WAKE_STAGGER_FRACTION = 1 / 15
+
+
+def _allocator_busy_backoff_seconds(streak: int) -> float:
+    """Full-jitter exponential backoff for the ``streak``-th busy in a row."""
+    # Capped before exponentiation: a long busy streak must not overflow the
+    # float conversion (2**1024) and crash the slot.
+    exponent = min(max(0, streak - 1), 32)
+    ceiling = min(
+        _ALLOCATOR_BUSY_BACKOFF_MAX_SECONDS,
+        _ALLOCATOR_BUSY_BACKOFF_BASE_SECONDS * 2**exponent,
+    )
+    return random.uniform(ceiling / 2, ceiling)
+
+
+def _lease_memory_limit_mib(lease: object) -> int | None:
+    """The harness memory cap a lease was issued under, when it names one."""
+    runtime = getattr(lease, "benchmark_runtime", None)
+    cap = getattr(runtime, "sandbox_memory_limit_mib", None)
+    if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+        return cap
+    return None
+
+
+def _jittered(seconds: float) -> float:
+    spread = seconds * _IDLE_REPOLL_JITTER_FRACTION
+    return max(0.0, random.uniform(seconds - spread, seconds + spread))
+
 
 # Must stay exhaustive over ``BenchmarkProgressStage``: a missing stage raises
 # KeyError in ``_publish_benchmark_progress``, which the fail-open telemetry
@@ -583,6 +892,20 @@ def _attach_transform_audit(
     return representative.model_copy(update={"details": details})
 
 
+def worst_seed_memory(
+    measured: Sequence[HarnessMemoryTelemetry],
+) -> HarnessMemoryTelemetry | None:
+    """The heaviest seed's harness memory: highest P95, then highest peak.
+
+    SN-500: a multi-seed submission reports its worst seed, not the median
+    run, so a seed that needed the most memory is the one operators and miners
+    see. ``None`` when no seed was measured.
+    """
+    if not measured:
+        return None
+    return max(measured, key=lambda memory: (memory.p95_bytes, memory.peak_bytes))
+
+
 def _pooled_confirmation_stderr(
     composites: Sequence[float], single_run_stderr: float | None
 ) -> float | None:
@@ -644,10 +967,40 @@ class _SlotState:
     last_progress_heartbeat_monotonic: float | None = None
     last_progress_bucket: int | None = None
     retain_failed_progress_until: float = 0.0
+    # The harness memory cap this slot's running lease was issued under. Host
+    # memory admission reserves it in full while the lease runs, even after the
+    # operator lowers the live cap.
+    memory_limit_mib: int | None = None
     # Set when the platform's heartbeat roster stops listing this slot's lease.
     # Only ever *requests* a stop: the scoring path owns the unwind, so the
     # scorer-side container kill and the slot reset keep their single home.
     revoked: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set when the running lease's finished score goes to ``submit_score``.
+    # From then Platform's own answer decides the lease, not the roster: a
+    # submission that committed before its response (or retry) arrived has
+    # already left the roster, and cancelling it would lose an accepted score
+    # (#2966). A lease Platform really took back is refused with a 409. When
+    # the roster already dropped the lease (``revoked`` is set),
+    # ``_submit_report`` relabels that refusal as the revocation it was;
+    # without that roster evidence the refusal keeps its ordinary
+    # ``scoring_error`` hand-back.
+    submitting_score: bool = False
+    # Set once Platform accepts that score. The ticket is ``SCORED`` and leaves
+    # the roster at once, while the slot is still publishing the transcript
+    # behind it: the lease is spent, not revoked, and neither a roster answer
+    # nor the lease deadline may unwind it.
+    score_accepted: bool = False
+    # The lease-budget timeout bounding the running lease, so submission can
+    # move it and acceptance can lift it for the post-score work.
+    lease_timeout: asyncio.Timeout | None = None
+    # Set when that timeout cut the score submission itself, whose outcome is
+    # then unknown (ScoreSubmissionUnresolvedError).
+    submission_unresolved: bool = False
+    # The score Platform accepted for the running canonical lease. Unlike
+    # ``score_accepted`` it outlives the revocation watchdog, so a lease bound
+    # that cuts the post-score cleanup still returns the accepted score instead
+    # of handing the scored ticket back.
+    accepted_report: ScoreReport | None = None
 
 
 _CURRENT_SLOT: contextvars.ContextVar[str] = contextvars.ContextVar(
@@ -734,6 +1087,53 @@ class PlatformRouterLedgerSource:
             return RouterLedgerResponse()
 
 
+class PlatformGeneratorLedgerSource:
+    """Read of the generator ledger Platform publishes.
+
+    Returns ``None`` when the read fails. The worker decides what that means:
+    while the track pays nothing it folds an empty ledger, but once generator
+    weights are eligible a failed read skips the epoch's weight submission, so
+    this validator never sets a vector that differs from validators whose read
+    succeeded.
+    """
+
+    def __init__(self, read: Callable[[], Awaitable[GeneratorLedgerResponse]]) -> None:
+        self._read = read
+
+    async def fetch(self) -> GeneratorLedgerResponse | None:
+        try:
+            return await self._read()
+        except Exception:
+            logger.warning("generator ledger read failed this epoch", exc_info=True)
+            return None
+
+
+class PlatformModelContextLedgerSource:
+    """Read of the model_context (CPM) ledger Platform publishes.
+
+    Returns ``None`` when the read fails. The track ships in shadow at 0 bps,
+    so the worker folds an empty ledger and the memory weight update proceeds
+    unchanged. Only if a later release made the track pay a governed share
+    would a failed read skip the epoch, exactly like the generator track.
+    """
+
+    def __init__(
+        self, read: Callable[[], Awaitable[ModelContextLedgerResponse]]
+    ) -> None:
+        self._read = read
+
+    async def fetch(self) -> ModelContextLedgerResponse | None:
+        try:
+            return await self._read()
+        except Exception:
+            logger.warning(
+                "model_context ledger read failed this epoch; folding an empty "
+                "ledger (shadow track, no weight change)",
+                exc_info=True,
+            )
+            return None
+
+
 class ValidatorWorker:
     """Owns one scoring sweep and the long-lived loop around it."""
 
@@ -751,6 +1151,8 @@ class ValidatorWorker:
         heartbeat_clock: _HeartbeatClock | None = None,
         after_score: Callable[[UUID, int], None] | None = None,
         router_ledger_source: RouterLedgerSource | None = None,
+        generator_ledger_source: PlatformGeneratorLedgerSource | None = None,
+        model_context_ledger_source: PlatformModelContextLedgerSource | None = None,
     ) -> None:
         self._config = config
         self._platform = platform
@@ -768,6 +1170,12 @@ class ValidatorWorker:
         self._weight_receipt_relay = WeightReceiptRelay(
             self._weight_setter, self._platform, config.validator_hotkey, config.netuid
         )
+        # Generator-round seed commitments this validator is elected to publish
+        # on chain. An independent best-effort lane: it shares no flag or lock
+        # with the weight loop and never delays it.
+        self._round_commitments = RoundCommitmentPublisher(
+            platform, chain, config.validator_hotkey
+        )
         # Public telemetry sink. A disabled instance is a cheap no-op, so the
         # sweep can call it unconditionally.
         self._telemetry: ValidatorTelemetry = telemetry or ValidatorTelemetry(
@@ -776,6 +1184,13 @@ class ValidatorWorker:
             netuid=config.netuid,
         )
         self._last_heartbeat_timestamp = 0
+        # Heartbeat-clock time at which the newest accepted heartbeat was sent.
+        # Platform stamped ``seen_at`` no earlier, so this bounds its age.
+        self._last_accepted_heartbeat_sent_at: float | None = None
+        self._job_heartbeat_lock = asyncio.Lock()
+        # Monotonic time of the newest finished heartbeat attempt. Seeded at
+        # construction so startup gets a full watchdog window.
+        self._last_heartbeat_attempt_monotonic = time.monotonic()
         self._heartbeat_clock = heartbeat_clock or _new_heartbeat_clock()
         self._pending_heartbeat_state: ValidatorRuntimeState | None = None
         self._pending_heartbeat_progress: dict[str, BenchmarkProgress] = {}
@@ -788,6 +1203,10 @@ class ValidatorWorker:
         self._router_ledger_source: RouterLedgerSource = (
             router_ledger_source or EmptyRouterLedgerSource()
         )
+        # None folds an empty generator ledger (the shadow default).
+        self._generator_ledger_source = generator_ledger_source
+        # None folds an empty model_context ledger (the track is shadow).
+        self._model_context_ledger_source = model_context_ledger_source
         self._platform_accepted = False
         self._bootstrap_resume_ready = False
         # Cooperative updater drains are acknowledged only after both the
@@ -819,12 +1238,20 @@ class ValidatorWorker:
         )
         self._confirmation_progress: dict[str, ConfirmationProgress] = {}
         self._healthy_slots = set(self._slots)
+        self._scorer_narrowing_logged: tuple[int, int] | None = None
+        self._scorer_runs_generator_rounds = False
+        self._scorer_runs_frontier_oracle = False
+        self._scorer_round_bench_versions = LEGACY_SCORER_ROUND_BENCH_VERSIONS
         # Re-zeroed at the top of every sweep; seeded here so a hand-back from
         # outside a sweep (a drain, or a test driving the method directly)
         # cannot raise AttributeError on a pure telemetry counter.
         self._sweep_failures_with_log_tail = 0
         self._resource_blocked_until: dict[str, float] = {}
         self._admission: BenchmarkAdmission = "accepting"
+        # The updater's drain request, remembered so every heartbeat -- not just
+        # the next sweep boundary -- can stop advertising ``accepting`` the
+        # moment a drain is asked for. See ``_note_drain_requested``.
+        self._drain_requested: asyncio.Event | None = None
         # Host-resource self-gate. A ``MagicMock`` config (the unit-test double)
         # would otherwise hand us a mock in place of the ceilings and every
         # comparison below would be meaningless, so accept only the real type
@@ -836,6 +1263,12 @@ class ValidatorWorker:
             else DEFAULT_RESOURCE_CEILINGS
         )
         self._constrained_resources: tuple[ConstrainedResource, ...] = ()
+        # The harness memory cap host-memory admission sizes against: the
+        # published envelope until a lease stamps the live Platform value.
+        self._sandbox_memory_limit_mib = runtime_envelope().memory_limit_mib
+        # (admitted, configured, cap, held) last logged, so the log fires on
+        # change, including a change in memory held by higher-cap leases.
+        self._memory_admitted_slots_logged: tuple[int, int, int, int] | None = None
         # Opaque per-run token for the active ticket, learned from the first
         # scorer snapshot that carries a run id (None for the pre-run stages).
         # Rides every published BenchmarkProgress so the platform can tell a
@@ -903,6 +1336,18 @@ class ValidatorWorker:
     def _retain_failed_progress_until(self, value: float) -> None:
         self._slot_state().retain_failed_progress_until = value
 
+    def _collect_host_specs(self, protocol_version: int) -> HostSpecs | None:
+        """Return the once-per-boot hardware block for a v32+ heartbeat."""
+        if protocol_version < 32 or self._system_metrics is None:
+            return None
+        try:
+            specs = self._system_metrics.host_specs()
+        except Exception as e:  # noqa: BLE001 - telemetry must never gate work
+            logger.warning("host spec collection failed; omitting them: %s", e)
+            return None
+        # Signed bytes: anything but a validated block announces nothing.
+        return specs if isinstance(specs, HostSpecs) else None
+
     def _collect_system_metrics(self) -> SystemMetrics | None:
         """Return the cached coarse host sample, or ``None`` if unobservable.
 
@@ -950,6 +1395,27 @@ class ValidatorWorker:
                 )
             self._constrained_resources = exceeded
         self._admission = "resource_constrained" if exceeded else "accepting"
+
+    def _note_drain_requested(self) -> None:
+        """Advertise ``draining`` as soon as the updater asks for a drain.
+
+        Admission was otherwise re-decided only at a sweep boundary and when the
+        drain was finally acknowledged. A sweep held open by a long run kept
+        heartbeating ``accepting`` while every idle slot had already stopped
+        polling for work, so the fleet view showed capacity that would never
+        claim anything. The flip back to ``accepting`` stays where it was: the
+        next sweep start, or the drain acknowledgement's resume.
+        """
+        drain = self._drain_requested
+        if drain is not None and drain.is_set():
+            if self._admission != "paused":
+                self._admission = "draining"
+        elif self._admission == "draining":
+            # The drain was withdrawn mid-sweep: stop advertising it, and fall
+            # back to whatever the resource gate last decided.
+            self._admission = (
+                "resource_constrained" if self._constrained_resources else "accepting"
+            )
 
     def _capacity_snapshot(self) -> BenchmarkCapacity:
         active = []
@@ -1011,6 +1477,14 @@ class ValidatorWorker:
         # counter that accumulated across sweeps would report every failure the
         # process had ever seen against this sweep's failure total.
         self._sweep_failures_with_log_tail = 0
+        # A sweep called without an event still honours the one a previous
+        # sweep (or ``run_forever``) remembered: the heartbeat already reads
+        # ``self._drain_requested``, so the slot loop must gate on the same
+        # event or it would advertise ``draining`` while claiming new work.
+        if drain_requested is None:
+            drain_requested = self._drain_requested
+        else:
+            self._drain_requested = drain_requested
         self._admission = (
             "draining"
             if drain_requested is not None and drain_requested.is_set()
@@ -1048,20 +1522,36 @@ class ValidatorWorker:
             retest_dispatching = False
             retest_work_claimed = False
             retests_dispatched = False
+            # Generator rounds have their own dispatcher, independent of the
+            # retest lane: a stream of continual retests must not keep an idle
+            # slot from ever asking for round work. At most one round dispatch
+            # is in flight per host; Platform decides whether a slot may take
+            # it (it reserves round capacity per validator).
+            round_dispatching = False
+            # Monotonic time before which no slot asks the round lane again,
+            # set when it last came back empty.
+            round_lane_quiet_until = 0.0
             # Set whenever a claim resolves or a slot finishes a lease, so a
             # waiting slot re-polls the instant the pool changes instead of
             # sitting out the interval. Cleared and read under ``budget_lock``
             # together with ``running``, ``pending_claims``, and the retest
             # dispatch state, which makes the wakeup impossible to miss.
             lease_state_changed = asyncio.Event()
+            # When this sweep last finished leased work (or started). Bounds
+            # how long idle slots keep re-polling one another; see
+            # ``_IDLE_SWEEP_MAX_SECONDS``.
+            idle_since = started
 
             async def run_slot(slot_id: str) -> tuple[list[ScoredAgentStat], int, int]:
                 nonlocal claimed, pending_claims, retest_dispatching
-                nonlocal retest_work_claimed
-                nonlocal retests_dispatched, running
+                nonlocal retest_work_claimed, round_dispatching
+                nonlocal retests_dispatched, running, idle_since
+                nonlocal round_lane_quiet_until
                 slot_scored: list[ScoredAgentStat] = []
                 slot_failed = 0
                 slot_claimed = 0
+                retry_laters = 0
+                allocator_busy_streak = 0
                 token = _CURRENT_SLOT.set(slot_id)
                 try:
                     while not self._new_work_blocked(stop_requested, drain_requested):
@@ -1071,7 +1561,43 @@ class ValidatorWorker:
                             claimed += 1
                             pending_claims += 1
                         try:
-                            job = await self._platform.request_job(slot_id=slot_id)
+                            job = await self._request_job_with_fresh_heartbeat(slot_id)
+                        except PlatformRetryLaterError as error:
+                            async with budget_lock:
+                                claimed -= 1
+                                pending_claims -= 1
+                                lease_state_changed.set()
+                            retry_laters += 1
+                            if retry_laters > _JOB_RETRY_LATER_MAX_CONSECUTIVE:
+                                logger.warning(
+                                    "job request for %s deferred %d times in a "
+                                    "row; slot is isolated: %s",
+                                    slot_id,
+                                    retry_laters,
+                                    error,
+                                )
+                                slot_failed += 1
+                                break
+                            # Not a failure: Platform is preparing what this
+                            # claim needs and named when to ask again. Wait on
+                            # the same slot (stop/drain cut the wait short and
+                            # the loop guard then ends it) instead of idling it
+                            # until the longest sibling lease finishes.
+                            logger.info(
+                                "job request for %s deferred; retrying in %gs "
+                                "(%d/%d): %s",
+                                slot_id,
+                                error.retry_after_seconds,
+                                retry_laters,
+                                _JOB_RETRY_LATER_MAX_CONSECUTIVE,
+                                error,
+                            )
+                            await self._sleep_or_interrupt(
+                                error.retry_after_seconds,
+                                stop_requested,
+                                drain_requested,
+                            )
+                            continue
                         except PlatformError as error:
                             async with budget_lock:
                                 claimed -= 1
@@ -1084,6 +1610,46 @@ class ValidatorWorker:
                             )
                             slot_failed += 1
                             break
+                        retry_laters = 0
+                        if (
+                            job is None
+                            and last_job_decline_reason() == "allocator_busy"
+                        ):
+                            # Platform never read the queue for this poll. It
+                            # is neither an empty queue (no retest or round
+                            # election) nor a lease change (no sibling wakeup).
+                            async with budget_lock:
+                                claimed -= 1
+                                pending_claims -= 1
+                                if not (running or pending_claims):
+                                    # Let a sibling waiting on this last claim
+                                    # settle and decide whether to retire.
+                                    lease_state_changed.set()
+                                busy_sweep_expired = bool(
+                                    not running
+                                    and not retest_dispatching
+                                    and not round_dispatching
+                                    and time.monotonic() - idle_since
+                                    >= _IDLE_SWEEP_MAX_SECONDS
+                                )
+                            if busy_sweep_expired:
+                                break
+                            allocator_busy_streak += 1
+                            backoff = _allocator_busy_backoff_seconds(
+                                allocator_busy_streak
+                            )
+                            logger.debug(
+                                "job request for %s hit a busy allocator (%d in "
+                                "a row); retrying in %.2fs",
+                                slot_id,
+                                allocator_busy_streak,
+                                backoff,
+                            )
+                            await self._sleep_or_interrupt(
+                                backoff, stop_requested, drain_requested
+                            )
+                            continue
+                        allocator_busy_streak = 0
                         if job is None:
                             async with budget_lock:
                                 claimed -= 1
@@ -1103,10 +1669,21 @@ class ValidatorWorker:
                                     # before the retest claim resolves.
                                     retest_dispatching = True
                                     retests_dispatched = True
+                                # Any other idle slot may dispatch round work
+                                # while the retest lane is busy elsewhere.
+                                dispatch_round = bool(
+                                    not dispatch_retests
+                                    and not round_dispatching
+                                    and self._scorer_runs_generator_rounds
+                                    and time.monotonic() >= round_lane_quiet_until
+                                )
+                                if dispatch_round:
+                                    round_dispatching = True
                                 sibling_work_possible = bool(
                                     siblings_running
                                     or pending_claims
                                     or retest_dispatching
+                                    or round_dispatching
                                 )
                                 if sibling_work_possible:
                                     lease_state_changed.clear()
@@ -1134,7 +1711,52 @@ class ValidatorWorker:
                                     async with budget_lock:
                                         retest_work_claimed = retest_claimed
                                         retest_dispatching = False
-                                        lease_state_changed.set()
+                                        if retest_claimed:
+                                            idle_since = time.monotonic()
+                                        # An empty lane changed nothing a
+                                        # waiting sibling could claim; waking
+                                        # them all only sends them into the
+                                        # dispatch fence together. Wake them
+                                        # when work settled or when this was
+                                        # the last thing keeping them waiting.
+                                        if retest_claimed or not (
+                                            running
+                                            or pending_claims
+                                            or round_dispatching
+                                        ):
+                                            lease_state_changed.set()
+                                if not retest_claimed:
+                                    # No retest: this slot may still ask for
+                                    # round work, so a single-slot host is not
+                                    # left without a round dispatcher.
+                                    async with budget_lock:
+                                        take_round = (
+                                            not round_dispatching
+                                            and time.monotonic()
+                                            >= round_lane_quiet_until
+                                        )
+                                        if take_round:
+                                            round_dispatching = True
+                                    if take_round:
+                                        try:
+                                            retest_claimed = (
+                                                await self._run_generator_round_lane(
+                                                    stop_requested=stop_requested,
+                                                    drain_requested=drain_requested,
+                                                )
+                                            )
+                                        finally:
+                                            async with budget_lock:
+                                                round_dispatching = False
+                                                if not retest_claimed:
+                                                    round_lane_quiet_until = (
+                                                        time.monotonic()
+                                                        + _IDLE_SLOT_REPOLL_SECONDS
+                                                    )
+                                                if retest_claimed or not (
+                                                    running or pending_claims
+                                                ):
+                                                    lease_state_changed.set()
                                 if retest_claimed:
                                     # The dispatcher itself becomes free only
                                     # after its retest work settles. Ask for
@@ -1143,7 +1765,48 @@ class ValidatorWorker:
                                     continue
                                 async with budget_lock:
                                     sibling_work_possible = bool(
-                                        running or pending_claims
+                                        running or pending_claims or round_dispatching
+                                    )
+                            elif dispatch_round:
+                                round_claimed = False
+                                try:
+                                    round_claimed = (
+                                        await self._run_generator_round_lane(
+                                            stop_requested=stop_requested,
+                                            drain_requested=drain_requested,
+                                        )
+                                    )
+                                finally:
+                                    async with budget_lock:
+                                        round_dispatching = False
+                                        if round_claimed:
+                                            idle_since = time.monotonic()
+                                        else:
+                                            round_lane_quiet_until = (
+                                                time.monotonic()
+                                                + _IDLE_SLOT_REPOLL_SECONDS
+                                            )
+                                        # Same rule as the retest lane: an
+                                        # empty round poll wakes nobody unless
+                                        # it was the last thing in flight.
+                                        if round_claimed or not (
+                                            running
+                                            or pending_claims
+                                            or retest_dispatching
+                                        ):
+                                            lease_state_changed.set()
+                                if round_claimed:
+                                    # The round run has settled; ask for
+                                    # ordinary work before anything else.
+                                    continue
+                                async with budget_lock:
+                                    # A sibling may have started the next round
+                                    # dispatch since this one finished.
+                                    sibling_work_possible = bool(
+                                        running
+                                        or pending_claims
+                                        or retest_dispatching
+                                        or round_dispatching
                                     )
                             if not sibling_work_possible:
                                 # Nothing of this worker's is in flight and the
@@ -1161,21 +1824,45 @@ class ValidatorWorker:
                             # platform's cap is set. The queue refills constantly
                             # (quorum openings, expiries, new submissions), so wait
                             # and ask again instead of leaving the sweep.
-                            await self._sleep_or_interrupt(
-                                _IDLE_SLOT_REPOLL_SECONDS,
+                            woken = await self._sleep_or_interrupt(
+                                _jittered(_IDLE_SLOT_REPOLL_SECONDS),
                                 stop_requested,
                                 drain_requested,
                                 lease_state_changed,
                             )
+                            if woken:
+                                # Every waiting sibling woke on the same event;
+                                # stagger them so they do not reach Platform's
+                                # one dispatch fence in the same instant.
+                                await self._sleep_or_interrupt(
+                                    random.uniform(
+                                        0,
+                                        _IDLE_SLOT_REPOLL_SECONDS
+                                        * _WAKE_STAGGER_FRACTION,
+                                    ),
+                                    stop_requested,
+                                    drain_requested,
+                                )
                             async with budget_lock:
                                 no_retest_work = bool(
                                     retests_dispatched
                                     and not retest_dispatching
                                     and not retest_work_claimed
+                                    and not round_dispatching
                                     and not running
                                     and not pending_claims
                                 )
-                            if no_retest_work:
+                                # Idle siblings' own claims are always in flight
+                                # on a slow Platform, so they alone must not keep
+                                # an idle sweep alive forever.
+                                idle_sweep_expired = bool(
+                                    not running
+                                    and not retest_dispatching
+                                    and not round_dispatching
+                                    and time.monotonic() - idle_since
+                                    >= _IDLE_SWEEP_MAX_SECONDS
+                                )
+                            if no_retest_work or idle_sweep_expired:
                                 break
                             continue
                         async with budget_lock:
@@ -1210,6 +1897,19 @@ class ValidatorWorker:
                             slot_scored.append(
                                 scored_agent_stat(job.miner_hotkey, report, details)
                             )
+                        except ScoreSubmissionUnresolvedError as error:
+                            # A LeaseRevokedError, so silent on the wire for the
+                            # same reasons; logged on its own because nothing
+                            # revoked the lease.
+                            logger.warning(
+                                "score submission for agent %s on %s did not "
+                                "resolve; leaving the ticket to Platform: %s",
+                                job.agent_id,
+                                slot_id,
+                                error,
+                            )
+                            self._clear_active_ticket()
+                            slot_failed += 1
                         except LeaseRevokedError as error:
                             # Nothing is reported back, and that is the point.
                             # The platform revoked this lease itself, so there
@@ -1256,6 +1956,7 @@ class ValidatorWorker:
                                 "scoring_error",
                                 failure_detail(error),
                                 container_log_tail(error),
+                                harness_memory_of(error),
                             )
                             slot_failed += 1
                         except SandboxOomError as error:
@@ -1271,6 +1972,7 @@ class ValidatorWorker:
                                 "sandbox_oom",
                                 failure_detail(error),
                                 container_log_tail(error),
+                                harness_memory_of(error),
                             )
                             slot_failed += 1
                         except (
@@ -1289,11 +1991,16 @@ class ValidatorWorker:
                                 "infrastructure",
                                 failure_detail(error),
                                 container_log_tail(error),
+                                harness_memory_of(error),
                             )
                             self._healthy_slots.discard(slot_id)
                             if any(
                                 code in str(error)
-                                for code in ("sandbox_oom", "sandbox_tmpfs_exhausted")
+                                for code in (
+                                    "sandbox_oom",
+                                    "sandbox_tmpfs_exhausted",
+                                    "host_memory_pressure",
+                                )
                             ):
                                 self._resource_blocked_until[slot_id] = (
                                     time.monotonic() + _RESOURCE_SLOT_RECOVERY_SECONDS
@@ -1312,11 +2019,13 @@ class ValidatorWorker:
                                 "scoring_error",
                                 failure_detail(error),
                                 container_log_tail(error),
+                                harness_memory_of(error),
                             )
                             slot_failed += 1
                         finally:
                             async with budget_lock:
                                 running -= 1
+                                idle_since = time.monotonic()
                                 lease_state_changed.set()
                     return slot_scored, slot_failed, slot_claimed
                 finally:
@@ -1384,20 +2093,141 @@ class ValidatorWorker:
         if self._admission != "accepting":
             return set()
         scorer_capacity = int(getattr(self._dittobench, "full_run_capacity", 1))
+        capacity = scorer_capacity
+        memory_slots = self._memory_admitted_slots()
+        if memory_slots is not None and memory_slots < capacity:
+            # Host memory binds; ``_memory_admitted_slots`` already logs it.
+            capacity = memory_slots
         unblocked = sorted(
             slot_id
             for slot_id in self._slots
             if self._resource_blocked_until.get(slot_id, 0.0) <= time.monotonic()
         )
-        if scorer_capacity < len(self._slots):
+        # Keyed on both counts the message names, so a memory change under a
+        # steady scorer mismatch still logs the new effective slot count.
+        narrowed = (
+            (scorer_capacity, capacity) if scorer_capacity < len(self._slots) else None
+        )
+        # Every heartbeat re-asks this, so log the scorer mismatch when it
+        # changes, not once per heartbeat for as long as it lasts.
+        if narrowed is not None and narrowed != self._scorer_narrowing_logged:
             logger.warning(
                 "configured validator capacity %s exceeds scorer capacity %s; "
-                "running the scorer's %s slot(s) until the stack agrees",
+                "running %s slot(s) until the stack agrees",
                 len(self._slots),
                 scorer_capacity,
-                scorer_capacity,
+                capacity,
             )
-        return set(unblocked[:scorer_capacity])
+        self._scorer_narrowing_logged = narrowed
+        return set(unblocked[:capacity])
+
+    def _memory_admitted_slots(self) -> int | None:
+        """Slots whose harness caps fit in host memory less the reserve.
+
+        ``None`` when the host's memory is unobserved (no collector, or a probe
+        failure): absence of evidence never stops a validator from working.
+        """
+        if self._system_metrics is None:
+            return None
+        try:
+            specs = self._system_metrics.host_specs()
+        except Exception:  # noqa: BLE001 - telemetry must never gate work
+            return None
+        if not isinstance(specs, HostSpecs):
+            return None
+        cap = self._sandbox_memory_limit_mib
+        configured = len(self._slots)
+        # A running lease keeps the cap it was issued under. After the operator
+        # lowers the live cap, whatever those leases may use beyond it is host
+        # memory new slots cannot have, so it comes off the host before sizing.
+        over_cap = sum(
+            max(0, (slot.memory_limit_mib or cap) - cap)
+            for slot in self._slots.values()
+            if slot.active_agent_id is not None
+        )
+        admitted = self._resource_ceilings.memory_admitted_slots(
+            specs.memory_total_mib - over_cap, cap
+        )
+        key = (admitted, configured, cap, over_cap)
+        if key != self._memory_admitted_slots_logged:
+            self._log_memory_admission(
+                admitted=admitted,
+                configured=configured,
+                cap=cap,
+                host_mib=specs.memory_total_mib,
+                held_mib=over_cap,
+                previously_limited=(
+                    self._memory_admitted_slots_logged is not None
+                    and self._memory_admitted_slots_logged[0]
+                    < self._memory_admitted_slots_logged[1]
+                ),
+            )
+        self._memory_admitted_slots_logged = key
+        return admitted
+
+    def _log_memory_admission(
+        self,
+        *,
+        admitted: int,
+        configured: int,
+        cap: int,
+        host_mib: int,
+        previously_limited: bool,
+        held_mib: int = 0,
+    ) -> None:
+        """Say how many slots host memory admits, and what would admit them all.
+
+        Logged on change only. The validator's own log is the one place a
+        third-party operator is sure to look, so it carries the fix path in
+        host memory, not just the count. The figures are what to provision at
+        the live cap; ``held_mib`` is memory that running leases issued under a
+        higher cap hold until they finish, named separately because it drains
+        on its own and needs no new hardware.
+        """
+        reserve = self._resource_ceilings.host_memory_reserve_mib
+        needed_all = self._resource_ceilings.memory_required_mib(configured, cap)
+        held = (
+            f" A further {held_mib} MiB is held until leases issued under a "
+            "higher cap finish."
+            if held_mib > 0
+            else ""
+        )
+        if admitted == 0:
+            logger.error(
+                "host memory admits no benchmark slot at the %s MiB harness "
+                "cap (%s MiB host, %s MiB reserve): this validator cannot score. "
+                "It keeps heartbeating and setting weights. Needs at least %s "
+                "MiB for 1 slot and %s MiB for all %s configured slot(s).%s",
+                cap,
+                host_mib,
+                reserve,
+                self._resource_ceilings.memory_required_mib(1, cap),
+                needed_all,
+                configured,
+                held,
+            )
+        elif admitted < configured:
+            logger.warning(
+                "host memory admits %s of %s configured slot(s) at the %s MiB "
+                "harness cap (%s MiB host, %s MiB reserve); the rest are never "
+                "offered. Needs at least %s MiB for all %s.%s",
+                admitted,
+                configured,
+                cap,
+                host_mib,
+                reserve,
+                needed_all,
+                configured,
+                held,
+            )
+        elif previously_limited:
+            logger.info(
+                "host memory now admits all %s configured slot(s) at the %s MiB "
+                "harness cap (%s MiB host)",
+                configured,
+                cap,
+                host_mib,
+            )
 
     async def _scoring_preflight(self) -> bool:
         """Functionally probe scorer dependencies before requesting a lease."""
@@ -1421,6 +2251,50 @@ class ValidatorWorker:
                 e,
             )
             return False
+
+    async def _refresh_heartbeat_for_job(
+        self, *, sent_after: float | None = None
+    ) -> None:
+        """Send a heartbeat unless Platform already has a fresh enough one.
+
+        Without ``sent_after`` the bar is :data:`_JOB_HEARTBEAT_REFRESH_SECONDS`.
+        With it, only a heartbeat accepted after that instant counts, so every
+        slot rejected by the same stale gate shares one refresh.
+        """
+        async with self._job_heartbeat_lock:
+            last = self._last_accepted_heartbeat_sent_at
+            if last is not None and (
+                last > sent_after
+                if sent_after is not None
+                else self._heartbeat_clock.time() - last
+                < _JOB_HEARTBEAT_REFRESH_SECONDS
+            ):
+                return
+            await self._report_heartbeat("polling")
+
+    async def _request_job_with_fresh_heartbeat(
+        self, slot_id: str
+    ) -> JobResponse | None:
+        """Claim canonical work, refreshing a stale heartbeat at most once.
+
+        Platform's compatibility gate refuses a claim (428) when this hotkey's
+        last heartbeat is older than its window. An idle sweep can outlive that
+        window, so refresh first; if Platform still answers 428, refresh once
+        more and retry once. A second refusal propagates and isolates the slot.
+        """
+        await self._refresh_heartbeat_for_job()
+        requested_at = self._heartbeat_clock.time()
+        try:
+            return await self._platform.request_job(slot_id=slot_id)
+        except PlatformHeartbeatRequiredError as error:
+            logger.info(
+                "job request for %s needs a fresh heartbeat; refreshing and "
+                "retrying once: %s",
+                slot_id,
+                error,
+            )
+        await self._refresh_heartbeat_for_job(sent_after=requested_at)
+        return await self._platform.request_job(slot_id=slot_id)
 
     async def _report_heartbeat(
         self,
@@ -1494,6 +2368,15 @@ class ValidatorWorker:
         slot.last_progress_heartbeat_monotonic = time.monotonic()
         slot.last_progress_bucket = self._progress_bucket(progress)
 
+    def heartbeat_attempt_age_seconds(self) -> float:
+        """Seconds since this worker last finished a heartbeat attempt.
+
+        Counts every finished attempt, accepted or not: a Platform outage is not
+        a wedged worker. The liveness watchdog reads it from another thread; a
+        float read is atomic under the GIL.
+        """
+        return time.monotonic() - self._last_heartbeat_attempt_monotonic
+
     async def _report_heartbeat_unlocked(
         self,
         state: ValidatorRuntimeState,
@@ -1502,6 +2385,13 @@ class ValidatorWorker:
     ) -> bool:
         """Best-effort signed build + runtime report; never gate validator work."""
         del active_snapshot  # v10+ always signs one atomic all-slot snapshot.
+        try:
+            return await self._send_heartbeat_unlocked(state)
+        finally:
+            self._last_heartbeat_attempt_monotonic = time.monotonic()
+
+    async def _send_heartbeat_unlocked(self, state: ValidatorRuntimeState) -> bool:
+        self._note_drain_requested()
         capacity = self._capacity_snapshot()
         primary = sorted(capacity.active, key=lambda slot: slot.slot_id)
         active_agent_id = primary[0].agent_id if primary else None
@@ -1519,7 +2409,8 @@ class ValidatorWorker:
             return True
         try:
             build = validator_build_info()
-            timestamp = int(self._heartbeat_clock.time())
+            sent_at = self._heartbeat_clock.time()
+            timestamp = int(sent_at)
             if timestamp <= self._last_heartbeat_timestamp:
                 raise RuntimeError("heartbeat wall-clock rate limit was bypassed")
             self._last_heartbeat_timestamp = timestamp
@@ -1562,10 +2453,27 @@ class ValidatorWorker:
             if primary:
                 state = "running_benchmark"
             stack = bind_observed_scorer_identity(stack, scorer_benchmarks)
+            # The generator-round lane asks for work only once the scorer has
+            # been observed serving the round mode.
+            self._scorer_runs_generator_rounds = bool(
+                scorer_benchmarks.status == "fresh_verified"
+                and scorer_benchmarks.generator_rounds
+            )
+            self._scorer_runs_frontier_oracle = bool(
+                self._scorer_runs_generator_rounds
+                and scorer_benchmarks.generator_frontier_oracle
+            )
+            self._scorer_round_bench_versions = (
+                scorer_benchmarks.generator_round_bench_versions
+                if scorer_benchmarks.generator_round_bench_versions is not None
+                else LEGACY_SCORER_ROUND_BENCH_VERSIONS
+            )
             capabilities = capabilities.model_copy(
                 update={
                     "scorer_benchmarks": scorer_benchmarks,
                     "treasury_weights": await self._treasury_weight_capability(),
+                    "round_commitments": self._round_commitments.supported(),
+                    "season_commitments": (self._round_commitments.supports_seasons()),
                 }
             )
             # v9: per-component runtime health. A collector failure (or no
@@ -1586,6 +2494,7 @@ class ValidatorWorker:
             if stack_health is None:
                 stack_health = fallback_stack_health()
             updater_status = collect_updater_status(observed_at=timestamp)
+            host_specs = self._collect_host_specs(build.protocol_version)
             signature = sign_heartbeat(
                 self._keypair,
                 validator_hotkey=self._config.validator_hotkey,
@@ -1603,6 +2512,7 @@ class ValidatorWorker:
                 confirmation_progress=self._confirmation_progress_snapshot(),
                 updater_status=updater_status,
                 weights_fold=self._last_weights_fold,
+                host_specs=host_specs,
                 timestamp=timestamp,
             )
             request = ValidatorHeartbeatRequest(
@@ -1621,10 +2531,13 @@ class ValidatorWorker:
                 confirmation_progress=self._confirmation_progress_snapshot(),
                 updater_status=updater_status,
                 weights_fold=self._last_weights_fold,
+                host_specs=host_specs,
                 timestamp=timestamp,
                 signature=signature,
             )
             response = await self._platform.submit_heartbeat(request)
+            if response.accepted:
+                self._last_accepted_heartbeat_sent_at = sent_at
             # Update safety requires fresh platform acceptance. A later
             # rejection must revoke an earlier success instead of leaving the
             # updater-visible state permanently sticky.
@@ -1632,6 +2545,7 @@ class ValidatorWorker:
             self._bootstrap_resume_ready = response.accepted and _stack_can_self_resume(
                 scorer_benchmarks, stack_health
             )
+            self._adopt_live_sandbox_cap(response.sandbox_memory_limit_mib)
             self._apply_lease_roster(response, advertised=capacity)
             return response.accepted
         except Exception as e:  # noqa: BLE001 - observability must never gate work
@@ -1643,6 +2557,29 @@ class ValidatorWorker:
             self._bootstrap_resume_ready = False
             logger.warning("validator heartbeat failed (scoring continues): %s", e)
             return False
+
+    def _adopt_live_sandbox_cap(self, cap_mib: int | None) -> None:
+        """Size host memory admission to the cap Platform says is live.
+
+        A lease also carries the cap, but a host whose memory admits no slot
+        never gets a lease, so without this it would judge itself against the
+        envelope default forever, whatever the operator set. ``None`` (an older
+        Platform, or a cap it could not read) keeps the cap last seen.
+        """
+        if (
+            not isinstance(cap_mib, int)
+            or isinstance(cap_mib, bool)
+            or cap_mib <= 0
+            or cap_mib == self._sandbox_memory_limit_mib
+        ):
+            return
+        logger.info(
+            "live harness memory cap is %s MiB (was %s MiB); re-sizing host "
+            "memory admission",
+            cap_mib,
+            self._sandbox_memory_limit_mib,
+        )
+        self._sandbox_memory_limit_mib = cap_mib
 
     def _apply_lease_roster(
         self, response: ValidatorHeartbeatResponse, *, advertised: BenchmarkCapacity
@@ -1675,6 +2612,23 @@ class ValidatorWorker:
                 # really did go away.
                 continue
             if slot.revoked.is_set():
+                continue
+            if slot.score_accepted:
+                # Platform dropped the lease because it accepted this slot's
+                # score, not because it took the lease back: the transcript
+                # upload behind the accepted score is still running (#2966).
+                continue
+            if slot.submitting_score:
+                # Recorded, not acted on: the in-flight submission's answer
+                # decides, and a refusal is then reported as this revocation.
+                logger.info(
+                    "platform stopped listing the lease for agent %s on %s "
+                    "while its score was being submitted; the submission's "
+                    "answer decides",
+                    agent_id,
+                    slot_id,
+                )
+                slot.revoked.set()
                 continue
             logger.warning(
                 "platform no longer holds the lease for agent %s on %s; "
@@ -2004,6 +2958,7 @@ class ValidatorWorker:
         agent_id: UUID,
         ticket_deadline: datetime,
         bench_version: int = DEFAULT_BENCH_VERSION,
+        memory_limit_mib: int | None = None,
     ) -> None:
         """Reset progress throttling and publish artifact preparation promptly.
 
@@ -2013,6 +2968,13 @@ class ValidatorWorker:
         re-emit ``preparing`` or discard the progress already published for this
         exact lease.
         """
+        slot = self._slot_state()
+        if memory_limit_mib is not None:
+            slot.memory_limit_mib = memory_limit_mib
+        elif slot.memory_limit_mib is None:
+            # A lease that names no cap runs at the one this worker believes
+            # is live.
+            slot.memory_limit_mib = self._sandbox_memory_limit_mib
         if (
             self._active_agent_id == agent_id
             and self._active_ticket_deadline == ticket_deadline
@@ -2022,6 +2984,8 @@ class ValidatorWorker:
         self._retain_failed_progress_until = 0.0
         self._active_agent_id = agent_id
         self._active_ticket_deadline = ticket_deadline
+        self._slot_state().submitting_score = False
+        self._slot_state().score_accepted = False
         self._slot_state().bench_version = bench_version
         self._active_run_token = None
         self._benchmark_progress = None
@@ -2030,6 +2994,9 @@ class ValidatorWorker:
         await self._publish_benchmark_progress("preparing")
 
     def _clear_active_ticket(self) -> None:
+        # ``submitting_score``/``score_accepted`` are left for the lease's
+        # revocation watchdog, which resets them once it is gone; the next
+        # ``_begin_active_ticket`` resets them too.
         self._active_agent_id = None
         self._active_ticket_deadline = None
         self._active_run_token = None
@@ -2037,6 +3004,7 @@ class ValidatorWorker:
         self._last_progress_heartbeat_monotonic = None
         self._last_progress_bucket = None
         self._slot_state().bench_version = None
+        self._slot_state().memory_limit_mib = None
 
     async def _treasury_weight_capability(self) -> TreasuryWeightCapability | None:
         """Advertise only local crypto approval plus the actual queued backend guard."""
@@ -2182,7 +3150,19 @@ class ValidatorWorker:
         # slot it occupies burns; it passes the same confirmation and
         # registration filters as any payable entry.
         provisional = _ledger_provisional_incumbent(ledger)
+        # Protocol 36: part of an unattested paid slot burns the same way.
+        unpaid_fractions = _ledger_unpaid_fractions(ledger)
         weight_entries = _ledger_weight_entries(ledger)
+        dueling_dropped = dueling_fold_dropped(weight_entries)
+        if dueling_dropped:
+            # Fail closed: a v16 row without its season or aggregates cannot
+            # be compared inside one season, so it neither ranks nor pays.
+            logger.warning(
+                "weight fold dropped %d bench>=16 ledger row(s) without a "
+                "dueling season or aggregates: %s",
+                len(dueling_dropped),
+                sorted(str(entry.agent_id) for entry in dueling_dropped),
+            )
         if isinstance(treasury_pin, EnforcingTreasuryPin):
             weight_entries = [
                 e
@@ -2238,22 +3218,72 @@ class ValidatorWorker:
             track_shares_bps=track_shares_bps,
             router_state=TrackState(self._config.router_track_state),
             router_weight_eligible=self._config.router_weight_eligible,
+            generator_state=TrackState(self._config.generator_track_state),
+            generator_weight_eligible=self._config.generator_weight_eligible,
+            model_context_state=TrackState(self._config.model_context_track_state),
+            model_context_weight_eligible=self._config.model_context_weight_eligible,
         )
         router_ledger = await self._get_router_ledger()
+        # None only for chain fakes without a metagraph read; a live read
+        # always sets it before the fold.
+        registered_hotkeys = (
+            {n.hotkey for n in self._registered_neurons}
+            if self._registered_neurons is not None
+            else None
+        )
+        generator_ledger = (
+            await self._generator_ledger_source.fetch()
+            if self._generator_ledger_source is not None
+            else GeneratorLedgerResponse(count=0)
+        )
+        if generator_ledger is None:
+            if registry.shares_bps().get(TRACK_GENERATOR, 0) > 0:
+                # A governed generator share is in force: folding an empty
+                # ledger would hand it to memory while validators that read
+                # the ledger pay generators. Keep the last accepted vector.
+                logger.warning(
+                    "generator ledger unavailable while the generator track "
+                    "holds a governed share; weights unchanged this epoch"
+                )
+                return _WeightOutcome(leaderboard=leaderboard)
+            # No generator share (shadow, or the compiled 0 bps default): the
+            # track pays nothing, so an empty ledger changes no weight.
+            generator_ledger = GeneratorLedgerResponse(count=0)
+        model_context_ledger = (
+            await self._model_context_ledger_source.fetch()
+            if self._model_context_ledger_source is not None
+            else ModelContextLedgerResponse()
+        )
+        if model_context_ledger is None:
+            if registry.shares_bps().get(TRACK_MODEL_CONTEXT, 0) > 0:
+                # Unreachable while the track is shadow (its effective share
+                # is 0 bps whatever Platform serves). Kept so a release that
+                # pays the track cannot fold an empty ledger and diverge from
+                # validators whose read succeeded.
+                logger.warning(
+                    "model_context ledger unavailable while the track holds a "
+                    "governed share; weights unchanged this epoch"
+                )
+                return _WeightOutcome(leaderboard=leaderboard)
+            # Shadow / 0 bps: the track pays nothing, so the memory weight
+            # update goes ahead exactly as if the ledger were empty.
+            model_context_ledger = ModelContextLedgerResponse()
         fold_inputs = TrackFoldInputs(
             memory_entries=registered_entries,
             memory_params=MemoryFoldParams(
                 margin=self._config.koth_margin,
                 tail_size=self._config.koth_tail_size,
-                rank_shares=self._config.koth_rank_shares,
+                rank_shares=_ledger_rank_shares(ledger, self._config.koth_rank_shares),
                 dethrone_z=self._config.koth_dethrone_z,
                 tie_pooling=ledger.tie_weighting_mode == "pool",
                 ceiling_band_clamp=_ledger_ceiling_band_clamp(ledger),
                 statistical_band_cap=_ledger_statistical_band_cap(ledger),
                 incumbent_agent_id=_ledger_crown_incumbent(ledger),
+                crown_gate=_ledger_crown_gate(ledger),
                 unpaid_agent_id=(
                     provisional.agent_id if provisional is not None else None
                 ),
+                unpaid_fractions=unpaid_fractions,
             ),
             router_entries=tuple(
                 e
@@ -2262,11 +3292,41 @@ class ValidatorWorker:
                 or e.miner_hotkey != treasury_pin.policy.collector_hotkey
             ),
             router_rank_shares=self._config.router_rank_shares,
+            # Like the memory entries, only currently registered hotkeys may
+            # take a generator slot, so an absent hotkey's share goes to the
+            # next registered generator instead of being dropped by the chain.
+            generator_entries=tuple(
+                e
+                for e in generator_ledger.entries
+                if (registered_hotkeys is None or e.miner_hotkey in registered_hotkeys)
+                and (
+                    not isinstance(treasury_pin, EnforcingTreasuryPin)
+                    or e.miner_hotkey != treasury_pin.policy.collector_hotkey
+                )
+            ),
+            generator_rank_shares=self._config.generator_rank_shares,
+            model_context_entries=tuple(
+                e
+                for e in model_context_ledger.entries
+                if (registered_hotkeys is None or e.hotkey in registered_hotkeys)
+                and (
+                    not isinstance(treasury_pin, EnforcingTreasuryPin)
+                    or e.hotkey != treasury_pin.policy.collector_hotkey
+                )
+            ),
+            model_context_rank_shares=resolve_model_context_rank_shares(
+                model_context_ledger.rank_shares,
+                default=self._config.model_context_rank_shares,
+            ),
         )
         track_vectors = {
             track.track_id: track.fold(fold_inputs) for track in registry.tracks
         }
-        paying_shares_bps = registry.shares_bps()
+        # An empty generator vector hands its governed share to memory rather
+        # than burning it (``Track.unclaimed_share_to``), so a served
+        # ``{memory: 9000, generator: 1000}`` with no weight-eligible generator
+        # folds memory at the full pool: byte-identical to the memory-only fold.
+        paying_shares_bps = registry.claimed_shares_bps(track_vectors)
         eligible_vectors = {
             track_id: vector
             for track_id, vector in track_vectors.items()
@@ -2281,11 +3341,15 @@ class ValidatorWorker:
             blend_track_weights(eligible_vectors, paying_shares_bps)
         )
         if paid_fraction < 1.0:
+            # The map names every unattested ledger entry past grace, paid or
+            # not; only those among the fold's recipients burn anything.
             logger.info(
-                "provisional incumbent %s holds the crown unpaid; %.2f%% of the "
-                "miner vector burns instead of being reassigned",
-                provisional.agent_id if provisional is not None else None,
+                "%.2f%% of the miner vector burns instead of being reassigned "
+                "(provisional incumbent: %s; unattested ledger entries on the "
+                "unpaid-fraction map: %d)",
                 (1.0 - paid_fraction) * 100.0,
+                provisional.agent_id if provisional is not None else "none",
+                len(unpaid_fractions),
             )
         self._log_shadow_tracks(registry, track_vectors, router_ledger)
         # The burn is operator policy served on the ledger, not a compiled-in
@@ -2324,8 +3388,8 @@ class ValidatorWorker:
         # failed lookup must not skip the epoch. A previous owner hotkey is
         # not reused: the key rotates, and a stale target can pay the wrong one.
         if enforcing:
-            assert treasury_pin is not None
-            service_bps = treasury_pin.policy.service_bps
+            assert isinstance(treasury_pin, EnforcingTreasuryPin)
+            service_bps = treasury_pin.service_bps
         else:
             service_bps = 0
         if self._config.burn_hotkey is not None or owner_burn_destination_required(
@@ -2366,6 +3430,7 @@ class ValidatorWorker:
             ceiling_band_clamp=_ledger_ceiling_band_clamp(ledger),
             statistical_band_cap=_ledger_statistical_band_cap(ledger),
             incumbent_agent_id=_ledger_crown_incumbent(ledger),
+            crown_gate=_ledger_crown_gate(ledger),
         )
         if not miner_weights:
             logger.info(
@@ -2642,27 +3707,73 @@ class ValidatorWorker:
                 failure_stage = (
                     self._confirmation_stage(slot_id) if error is not None else None
                 )
+                failure_status = (
+                    confirmation_failure_status(error) if error is not None else None
+                )
                 await self._publish_confirmation_progress(job, "failed_retrying")
-                try:
+
+                async def report(
+                    reported_class: str | None, reported_status: int | None
+                ) -> None:
                     await asyncio.wait_for(
                         asyncio.shield(
                             self._platform.fail_v9_confirmation_job(
                                 job,
                                 reason=reason,
-                                failure_class=failure_class,
+                                failure_class=reported_class,
                                 failure_stage=failure_stage,
+                                failure_status=reported_status,
                             )
                         ),
                         timeout=_FAIL_REPORT_TIMEOUT_SECONDS,
                     )
+
+                try:
+                    await report(failure_class, failure_status)
                 except Exception as hand_back_error:  # noqa: BLE001
+                    # A forwarded scorer class is the one part of this report a
+                    # Platform predating the widened allowlist will refuse, and
+                    # refusing it costs far more than the diagnostic is worth:
+                    # the ticket is not handed back at all, so it holds its slot
+                    # and its reservation until the deadline hours later. Retry
+                    # once with the class that Platform has always accepted. The
+                    # ordering is deliberate -- ask for the better diagnostic
+                    # first, keep the hand-back either way -- and it also covers
+                    # any future allowlist drift, not just this rollout.
+                    coarse_class = (
+                        _DITTOBENCH_CONFIRMATION_FAILURE
+                        if failure_class in _SCORER_CONFIRMATION_FAILURE_CLASSES
+                        else None
+                    )
+                    if coarse_class is None:
+                        logger.warning(
+                            "v9 confirmation failure hand-back did not land "
+                            "bundle=%s ticket=%s: %s",
+                            job.bundle_id,
+                            job.ticket_id,
+                            hand_back_error,
+                        )
+                        return
                     logger.warning(
-                        "v9 confirmation failure hand-back did not land "
-                        "bundle=%s ticket=%s: %s",
+                        "v9 confirmation failure hand-back with scorer class %s "
+                        "was refused for bundle=%s ticket=%s (%s); retrying as "
+                        "%s so the ticket is still handed back",
+                        failure_class,
                         job.bundle_id,
                         job.ticket_id,
                         hand_back_error,
+                        coarse_class,
                     )
+                    try:
+                        await report(coarse_class, None)
+                    except Exception as retry_error:  # noqa: BLE001
+                        logger.warning(
+                            "v9 confirmation failure hand-back did not land "
+                            "bundle=%s ticket=%s: %s",
+                            job.bundle_id,
+                            job.ticket_id,
+                            retry_error,
+                        )
 
             try:
                 # Prepare the trusted broker key before asking Platform for
@@ -2901,13 +4012,41 @@ class ValidatorWorker:
         slot_token = None
         ticket_claimed = False
         try:
-            try:
-                job = await self._platform.request_top5_confirmation_job(
-                    slot_id=_slot_id
-                )
-            finally:
-                if _claim_resolved is not None:
-                    _claim_resolved.set()
+            retry_laters = 0
+            while True:
+                try:
+                    job = await self._platform.request_top5_confirmation_job(
+                        slot_id=_slot_id
+                    )
+                except PlatformRetryLaterError as error:
+                    # Platform is preparing this lease's dueling slice. The
+                    # lane runs once per sweep, so giving up here would defer
+                    # the retest a whole sweep; wait it out, bounded like the
+                    # canonical slot loop. Siblings' claims proceed meanwhile.
+                    retry_laters += 1
+                    if retry_laters > _JOB_RETRY_LATER_MAX_CONSECUTIVE:
+                        raise
+                    if _claim_resolved is not None:
+                        _claim_resolved.set()
+                    logger.info(
+                        "top-five confirmation claim for %s deferred; retrying "
+                        "in %gs (%d/%d): %s",
+                        _slot_id,
+                        error.retry_after_seconds,
+                        retry_laters,
+                        _JOB_RETRY_LATER_MAX_CONSECUTIVE,
+                        error,
+                    )
+                    await self._sleep_or_interrupt(
+                        error.retry_after_seconds, stop_requested, drain_requested
+                    )
+                    if self._new_work_blocked(stop_requested, drain_requested):
+                        return False
+                    continue
+                finally:
+                    if _claim_resolved is not None:
+                        _claim_resolved.set()
+                break
             if job is None:
                 return False
             # Mirrors the canonical path's slot-mismatch guard: binding an
@@ -2963,6 +4102,29 @@ class ValidatorWorker:
                     job, "infrastructure", "confirmation_dataset_pins_duplicated"
                 )
                 return False
+            # A dueling lease carries one season slice, derived from one run
+            # seed, so it can pin exactly one confirmation dataset.
+            try:
+                dueling_slice = dueling_slice_from_lease(job)
+            except DuelingSliceError as exc:
+                logger.warning(
+                    "top-five confirmation dueling slice refused agent=%s: %s",
+                    job.agent_id,
+                    exc,
+                )
+                await self._report_ticket_failed(job, "infrastructure", exc.code)
+                return False
+            if dueling_slice is not None and len(received_seeds) != 1:
+                logger.warning(
+                    "top-five confirmation dueling lease pins %d seeds for one "
+                    "slice agent=%s",
+                    len(received_seeds),
+                    job.agent_id,
+                )
+                await self._report_ticket_failed(
+                    job, "infrastructure", "dueling_slice_seed_count"
+                )
+                return False
             # Bench v13+ anti-grind, the confirmation-lane twin of the P2 check
             # in ``_score_job``: a seed Platform says is bound to a finalized
             # block must re-derive from that block here, or the lease is not
@@ -3005,7 +4167,11 @@ class ValidatorWorker:
                         job.agent_id,
                         job.bench_version,
                     )
-            datasets = job.confirmation_datasets
+            slot = self._slot_state()
+            # A revocation belongs to the lease that provoked it. Cleared before
+            # the slot is published as occupied, exactly like the canonical
+            # path, so a roster answer that lands while this run starts sticks.
+            slot.revoked.clear()
             # Set before the claim, not after: ``_begin_active_ticket`` occupies
             # the slot first, so a partial failure must still clear it below.
             ticket_claimed = True
@@ -3013,42 +4179,59 @@ class ValidatorWorker:
                 job.agent_id,
                 job.deadline,
                 job.bench_version or DEFAULT_BENCH_VERSION,
+                memory_limit_mib=_lease_memory_limit_mib(job),
             )
-            broker = await self._activate_ticket_inference(job)
-            try:
-                report = await self._evaluate_confirmation_report(
-                    job.agent_id,
-                    job.sha256,
-                    datasets=datasets,
-                    bench_version=job.bench_version,
-                    inference_session_id=(
-                        broker.session_id if broker is not None else None
-                    ),
-                    inference_grant_id=(
-                        job.inference.grant_id
-                        if broker is not None and job.inference is not None
-                        else None
-                    ),
-                    inference_slot_id=(job.slot_id if broker is not None else None),
-                    inference_ticket_deadline=(
-                        job.deadline if broker is not None else None
-                    ),
-                    ticket_deadline=job.deadline,
-                )
-            finally:
-                if broker is not None:
-                    await self._dittobench.cancel_inference_session(broker.session_id)
+            # Bounded by the lease and by the roster, like canonical scoring. An
+            # unwatched retest ignored ``slot.revoked``: an operator reject that
+            # force-expired the lease left the run going until its own poll
+            # budget, holding the sweep's ``asyncio.gather`` -- and with it every
+            # sibling slot's issuance -- for hours.
+            leased = job
+            report = await self._run_within_lease(
+                lambda: self._evaluate_confirmation_lease(leased, dueling_slice),
+                job=job,
+                slot=slot,
+            )
             if report is None:
                 await self._report_ticket_failed(
                     job, "scoring_error", "confirmation_run_produced_no_report"
                 )
                 return True
-            await self._platform.submit_top5_confirmation_score(
-                job.agent_id,
-                report=report,
-                ticket_deadline=job.deadline,
+            await self._submit_within_deadline_grace(
+                lambda: self._platform.submit_top5_confirmation_score(
+                    job.agent_id,
+                    report=report,
+                    ticket_deadline=job.deadline,
+                ),
+                agent_id=job.agent_id,
+                deadline=job.deadline,
+                slot=slot,
             )
             self._resolve_ticket_deadline(job.agent_id, job.deadline)
+        except ScoreSubmissionUnresolvedError as exc:
+            # Silent on the wire, like the revocation below, but logged as what
+            # it is: nothing revoked the lease (see the canonical lane).
+            logger.warning(
+                "top-five confirmation submission for agent %s on %s did not "
+                "resolve; leaving the ticket to Platform: %s",
+                job.agent_id if job is not None else None,
+                job.slot_id if job is not None else _slot_id,
+                exc,
+            )
+        except LeaseRevokedError as exc:
+            # Same wire rule as the canonical lane: the platform took this lease
+            # back itself, so nothing is handed back. ``scoring_error`` would
+            # charge an attempt the platform already withdrew and
+            # ``infrastructure`` would mint a no-fault re-lease. The ``finally``
+            # below frees the slot.
+            logger.warning(
+                "top-five confirmation lease for agent %s on %s was revoked by "
+                "the platform; slot freed immediately instead of at the lease "
+                "TTL: %s",
+                job.agent_id if job is not None else None,
+                job.slot_id if job is not None else _slot_id,
+                exc,
+            )
         except LeaseDeadlineError as exc:
             logger.warning(
                 "top-five confirmation reached the lease deadline agent=%s: %s",
@@ -3118,6 +4301,260 @@ class ValidatorWorker:
                 _CURRENT_SLOT.reset(slot_token)
         return ticket_claimed
 
+    async def _run_generator_round_lane(
+        self,
+        *,
+        stop_requested: asyncio.Event | None = None,
+        drain_requested: asyncio.Event | None = None,
+    ) -> bool:
+        """Run at most one generator-round panel run on a free healthy slot.
+
+        A generator round needs every panel agent run on its round dataset;
+        Platform routes the next agent (and its own ticket row, purpose
+        ``generator_round``) to a slot this host offers. Results go only to
+        the round matrix: nothing here signs an agent score, and a failure is
+        handed back on the round's own endpoint, never ``/job/fail``, so the
+        agent is never charged an attempt. Returns whether a lease was taken.
+        """
+        if not self._scorer_runs_generator_rounds or self._new_work_blocked(
+            stop_requested, drain_requested
+        ):
+            return False
+        busy = {
+            slot_id for slot_id, slot in self._slots.items() if slot.active_agent_id
+        }
+        free = sorted(slot for slot in self._healthy_slots if slot not in busy)
+        if not free:
+            return False
+        try:
+            job = await self._platform.request_generator_round_job(slot_id=free[0])
+        except PlatformError as exc:
+            logger.warning("generator round job request failed: %s", exc)
+            return False
+        if job is None:
+            return False
+        requested = free[0]
+        # Only the slot this request offered, still healthy and idle, may run
+        # the lease; any other slot could already be running work.
+        if (
+            job.slot_id != requested
+            or job.slot_id not in self._healthy_slots
+            or self._slots[job.slot_id].active_agent_id
+            # The round's frozen contract, issued by Platform per round.
+            or not _runs_generator_round_version(
+                job.bench_version, self._scorer_round_bench_versions
+            )
+            or (
+                job.dataset_mode == GENERATOR_FRONTIER_ORACLE_DATASET_MODE
+                and not self._scorer_runs_frontier_oracle
+            )
+        ):
+            await self._platform.fail_generator_round_job(
+                job, reason="infrastructure", detail="round_job_not_executable"
+            )
+            return True
+        lease = JobResponseModel(
+            agent_id=job.agent_id,
+            slot_id=job.slot_id,
+            miner_hotkey=job.miner_hotkey,
+            sha256=job.sha256,
+            deadline=job.deadline,
+            seed=job.seed,
+            dataset_sha256=job.dataset_sha256,
+            run_size=job.run_size,
+            bench_version=job.bench_version,
+            minimum_screening_policy_version=job.minimum_screening_policy_version,
+            requires_screened_image=job.requires_screened_image,
+            inference=job.inference,
+            benchmark_runtime=(
+                BenchmarkRuntimeSettingsModel.model_validate(job.benchmark_runtime)
+                if job.benchmark_runtime is not None
+                else None
+            ),
+        )
+        if lease.benchmark_runtime is not None:
+            # Host-memory admission sizes later claims against the live cap.
+            self._sandbox_memory_limit_mib = (
+                lease.benchmark_runtime.sandbox_memory_limit_mib
+            )
+        slot_token = _CURRENT_SLOT.set(job.slot_id)
+        slot = self._slot_state()
+        slot.revoked.clear()
+        # A panel run can hold the slot for most of an epoch. Without this
+        # refresh the validator heartbeat goes stale mid-run, and Platform's
+        # treasury fleet gate then refuses every validator's ledger read (428)
+        # while this managed weight setter looks offline.
+        heartbeat_stop = asyncio.Event()
+        heartbeat_task: asyncio.Task[None] | None = None
+        try:
+            await self._begin_active_ticket(
+                job.agent_id,
+                job.deadline,
+                job.bench_version,
+                memory_limit_mib=_lease_memory_limit_mib(lease),
+            )
+            heartbeat_task = asyncio.create_task(
+                self._heartbeat_while_active(heartbeat_stop)
+            )
+            run_id, per_case = await self._run_within_lease(
+                lambda: self._execute_generator_round(job, lease),
+                job=lease,
+                slot=slot,
+            )
+            results = [
+                GeneratorRoundCaseResult(
+                    case_id=str(case.get("case_id", "")),
+                    score=float(case.get("score") or 0.0),
+                    fault=case.get("category") == "generator_round_fault",
+                )
+                for case in per_case
+            ]
+            if job.oracle_case_ids is not None and sorted(
+                r.case_id for r in results
+            ) != sorted(job.oracle_case_ids):
+                # The scorer must answer exactly the oracle's cases; anything
+                # else (an older scorer running the whole dataset) is refused
+                # here rather than posted as an attestation.
+                raise DittobenchError("oracle run results do not match the job")
+            accepted = await self._submit_within_deadline_grace(
+                lambda: self._platform.submit_generator_round_score(
+                    job, run_id=run_id, results=results
+                ),
+                agent_id=job.agent_id,
+                deadline=job.deadline,
+                slot=slot,
+            )
+            logger.info(
+                "generator round %s agent %s submitted (%d cases, accepted=%s)",
+                job.round_index,
+                job.agent_id,
+                len(results),
+                accepted.accepted,
+            )
+        except ScoreSubmissionUnresolvedError as exc:
+            logger.warning(
+                "generator round submission for agent %s did not resolve; "
+                "leaving it to Platform: %s",
+                job.agent_id,
+                exc,
+            )
+        except LeaseRevokedError as exc:
+            logger.warning(
+                "generator round lease for agent %s was revoked: %s", job.agent_id, exc
+            )
+        except (ValidatorInfrastructureError, PlatformInfrastructureError) as exc:
+            logger.warning(
+                "generator round infrastructure failed agent=%s: %s", job.agent_id, exc
+            )
+            await self._platform.fail_generator_round_job(
+                job, reason="infrastructure", detail=failure_detail(exc)
+            )
+            self._healthy_slots.discard(job.slot_id)
+        except (
+            LeaseDeadlineError,
+            SandboxOomError,
+            PlatformError,
+            DittobenchError,
+            ValueError,
+        ) as exc:
+            logger.warning("generator round run failed agent=%s: %s", job.agent_id, exc)
+            await self._platform.fail_generator_round_job(
+                job, reason="scoring_error", detail=failure_detail(exc)
+            )
+        finally:
+            heartbeat_stop.set()
+            if heartbeat_task is not None:
+                await heartbeat_task
+            self._clear_active_ticket()
+            await self._report_heartbeat("polling")
+            _CURRENT_SLOT.reset(slot_token)
+        return True
+
+    async def _execute_generator_round(
+        self, job: GeneratorRoundJobResponse, lease: JobResponse
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Fetch the artifact and round dataset, then run them in the scorer."""
+        artifact = await self._platform.get_artifact(job.agent_id)
+        if (
+            artifact.sha256.lower() != job.sha256.lower()
+            or artifact.bench_version != job.bench_version
+        ):
+            raise PlatformError(
+                f"generator round artifact identity mismatch for agent {job.agent_id}"
+            )
+        if artifact.screened_image_url is None:
+            raise PlatformError(
+                f"generator round agent {job.agent_id} has no verified screened image"
+            )
+        dataset = await self._platform.get_private_dataset(
+            job.agent_id, dataset_sha256=job.dataset_sha256, deadline=job.deadline
+        )
+        broker = await self._activate_ticket_inference(lease)
+        try:
+            return await self._dittobench.run_generator_round(
+                tarball_url=artifact.download_url,
+                tarball_sha256=artifact.sha256,
+                dataset_bytes=dataset,
+                dataset_sha256=job.dataset_sha256,
+                seed=job.seed,
+                bench_version=job.bench_version,
+                screened_image_url=artifact.screened_image_url,
+                screened_image_sha256=artifact.screened_image_sha256,
+                screened_image_size_bytes=artifact.screened_image_size_bytes,
+                screened_image_id=artifact.screened_image_id,
+                screened_image_ref=artifact.screened_image_ref,
+                inference_session_id=broker.session_id if broker else None,
+                inference_grant_id=(
+                    job.inference.grant_id if broker and job.inference else None
+                ),
+                inference_agent_id=job.agent_id if broker else None,
+                inference_slot_id=job.slot_id if broker else None,
+                inference_ticket_deadline=job.deadline if broker else None,
+                ticket_deadline=job.deadline,
+                benchmark_runtime=lease.benchmark_runtime,
+                # Without this the slot sat at ``preparing`` for the whole panel
+                # run, and Platform flagged every round run longer than its
+                # 15-minute early-stage grace as a stalled benchmark. The scorer
+                # reports ``running`` with per-column case counts like any run.
+                progress_callback=self._on_dittobench_progress,
+                oracle_case_ids=job.oracle_case_ids,
+            )
+        finally:
+            if broker is not None:
+                await self._dittobench.cancel_inference_session(broker.session_id)
+
+    async def _evaluate_confirmation_lease(
+        self, job: JobResponse, dueling_slice: DuelingSlice | None = None
+    ) -> ScoreReport | None:
+        """Activate the lease's inference grant and evaluate its pinned seeds."""
+        broker = await self._activate_ticket_inference(job)
+        try:
+            return await self._evaluate_confirmation_report(
+                job.agent_id,
+                job.sha256,
+                datasets=job.confirmation_datasets,
+                bench_version=job.bench_version,
+                inference_session_id=(
+                    broker.session_id if broker is not None else None
+                ),
+                inference_grant_id=(
+                    job.inference.grant_id
+                    if broker is not None and job.inference is not None
+                    else None
+                ),
+                inference_slot_id=(job.slot_id if broker is not None else None),
+                inference_ticket_deadline=(
+                    job.deadline if broker is not None else None
+                ),
+                ticket_deadline=job.deadline,
+                benchmark_runtime=job.benchmark_runtime,
+                # Decoded and verified before the lease was claimed.
+                dueling_slice=dueling_slice,
+            )
+        finally:
+            if broker is not None:
+                await self._dittobench.cancel_inference_session(broker.session_id)
+
     async def _evaluate_confirmation_report(
         self,
         agent_id: UUID,
@@ -3130,6 +4567,8 @@ class ValidatorWorker:
         inference_slot_id: str | None = None,
         inference_ticket_deadline: datetime | None = None,
         ticket_deadline: datetime | None = None,
+        benchmark_runtime: BenchmarkRuntimeSettings | None = None,
+        dueling_slice: DuelingSlice | None = None,
     ) -> ScoreReport | None:
         """Evaluate fresh seeds and package one signed append-only receipt.
 
@@ -3166,6 +4605,8 @@ class ValidatorWorker:
                         inference_slot_id=inference_slot_id,
                         inference_ticket_deadline=inference_ticket_deadline,
                         ticket_deadline=ticket_deadline,
+                        benchmark_runtime=benchmark_runtime,
+                        dueling_slice=dueling_slice,
                     )
                 )
             except (PlatformError, DittobenchError) as exc:
@@ -3281,6 +4722,7 @@ class ValidatorWorker:
             ceiling_band_clamp=_ledger_ceiling_band_clamp(ledger),
             statistical_band_cap=_ledger_statistical_band_cap(ledger),
             incumbent_agent_id=_ledger_crown_incumbent(ledger),
+            crown_gate=_ledger_crown_gate(ledger),
         )
         if not stale:
             return ledger
@@ -3401,6 +4843,7 @@ class ValidatorWorker:
             ceiling_band_clamp=_ledger_ceiling_band_clamp(ledger),
             statistical_band_cap=_ledger_statistical_band_cap(ledger),
             incumbent_agent_id=_ledger_crown_incumbent(ledger),
+            crown_gate=_ledger_crown_gate(ledger),
         )
         if not contested:
             return
@@ -3686,6 +5129,7 @@ class ValidatorWorker:
         reason: FailJobReason,
         detail: str | None = None,
         log_tail: str | None = None,
+        harness_memory: HarnessMemoryTelemetry | None = None,
     ) -> None:
         """Best-effort hand-back of a failed ticket for immediate reissue.
 
@@ -3731,9 +5175,14 @@ class ValidatorWorker:
         if log_tail is not None:
             self._sweep_failures_with_log_tail += 1
         try:
+            # SN-500 telemetry rides only when measured, so a hand-back without
+            # it is unchanged on the wire and for every existing caller.
+            telemetry = (
+                {"harness_memory": harness_memory} if harness_memory is not None else {}
+            )
             await asyncio.wait_for(
                 self._platform.report_ticket_failed(
-                    job, reason, detail, container_log_tail=log_tail
+                    job, reason, detail, container_log_tail=log_tail, **telemetry
                 ),
                 timeout=_FAIL_REPORT_TIMEOUT_SECONDS,
             )
@@ -3827,6 +5276,12 @@ class ValidatorWorker:
                 embedding_request_budget=exchange.embedding_request_budget,
                 embedding_token_budget=exchange.embedding_token_budget,
                 max_output_tokens=exchange.max_output_tokens,
+                cost_ceiling_microusd=exchange.cost_ceiling_microusd,
+                cost_ceiling_mode=exchange.cost_ceiling_mode,
+                seed_model=exchange.seed_model,
+                seed_cost_ceiling_microusd=exchange.seed_cost_ceiling_microusd,
+                seed_request_budget=exchange.seed_request_budget,
+                seed_token_budget=exchange.seed_token_budget,
             )
         except BaseException:
             await self._dittobench.cancel_inference_session(broker.session_id)
@@ -3861,26 +5316,89 @@ class ValidatorWorker:
         # one this slot picks up. If the new lease is also gone the very next
         # heartbeat says so again.
         slot.revoked.clear()
+        slot.accepted_report = None
+        try:
+            return await self._run_within_lease(
+                lambda: self._score_job(job), job=job, slot=slot
+            )
+        except LeaseDeadlineError:
+            accepted = slot.accepted_report
+            if accepted is None:
+                raise
+            # The bound fired in the cleanup behind an accepted score (see
+            # ``_POST_SCORE_LEASE_SECONDS``). The ticket is scored, so this is
+            # the score's outcome, not a lease deadline to hand back.
+            logger.warning(
+                "cleanup after the accepted score for agent %s on %s did not "
+                "finish within %.0fs; the score stands",
+                job.agent_id,
+                job.slot_id,
+                _POST_SCORE_LEASE_SECONDS,
+            )
+            self._clear_active_ticket()
+            return accepted
+        finally:
+            slot.accepted_report = None
+
+    async def _run_within_lease[T](
+        self,
+        operation: Callable[[], Awaitable[T]],
+        *,
+        job: JobResponse,
+        slot: _SlotState,
+    ) -> T:
+        """Bound leased work by its own lease and by the platform's roster.
+
+        Every lane that executes a lease on a slot goes through here: the
+        canonical queue and the continual-retest (top-five confirmation) lane.
+        The deadline bound converts an over-long run into
+        :class:`LeaseDeadlineError`; the revocation watchdog converts a lease
+        the platform stopped listing into :class:`LeaseRevokedError`. Callers
+        clear ``slot.revoked`` *before* they publish the slot as occupied, so a
+        roster answer that lands while the run starts is never lost.
+        """
         budget = lease_budget_seconds(job.deadline)
         if budget <= 0:
             raise LeaseDeadlineError(
                 f"ticket for agent {job.agent_id} has less than the reporting "
                 f"margin left before {job.deadline.isoformat()}; not starting"
             )
+        slot.submission_unresolved = False
         try:
-            async with asyncio.timeout(budget):
-                return await self._score_until_revoked(job, slot)
+            async with asyncio.timeout(budget) as lease_timeout:
+                slot.lease_timeout = lease_timeout
+                try:
+                    return await self._run_until_revoked(operation, job=job, slot=slot)
+                finally:
+                    slot.lease_timeout = None
         except TimeoutError as error:
+            if slot.submission_unresolved:
+                slot.submission_unresolved = False
+                raise ScoreSubmissionUnresolvedError(
+                    f"score submission for agent {job.agent_id} did not resolve "
+                    f"within {_SCORE_SUBMIT_GRACE_SECONDS:.0f}s past its ticket "
+                    f"deadline {job.deadline.isoformat()}; Platform settles it"
+                ) from error
             raise LeaseDeadlineError(
                 f"scoring agent {job.agent_id} did not resolve within the "
                 f"{budget:.0f}s its lease could fund before "
                 f"{job.deadline.isoformat()}"
             ) from error
 
-    async def _score_until_revoked(
-        self, job: JobResponse, slot: _SlotState
-    ) -> ScoreReport:
-        """Score, but stop the moment the platform says the lease is gone.
+    async def _run_until_revoked[T](
+        self,
+        operation: Callable[[], Awaitable[T]],
+        *,
+        job: JobResponse,
+        slot: _SlotState,
+    ) -> T:
+        """Run leased work, but stop the moment the platform says it is gone.
+
+        Shared by every lane that holds a lease on ``slot``: canonical scoring
+        and the continual-retest (top-five confirmation) lane. A lane that runs
+        outside this watchdog ignores ``slot.revoked`` and keeps its slot -- and,
+        through ``asyncio.gather`` in the sweep, the whole host -- until its own
+        poll budget runs out, hours after the platform took the lease back.
 
         Cancellation works exactly the way ``asyncio.timeout`` already makes it
         work here: a watchdog cancels *this* task, so the ``CancelledError``
@@ -3896,22 +5414,45 @@ class ValidatorWorker:
         revocation racing in at the very end must not turn it into silence.
         """
         running = asyncio.current_task()
+        # ``cancelling()`` just before the watchdog's own cancel, or ``None``
+        # while the watchdog has not cancelled.
+        cancels_before_watchdog: int | None = None
 
         async def watch_for_revocation() -> None:
+            nonlocal cancels_before_watchdog
             await slot.revoked.wait()
-            if running is not None:
+            # Never cancel a submission or what follows it: Platform may already
+            # have accepted it (#2966), and its answer resolves the lease. The
+            # flags stay set until this watchdog is gone (see ``finally``), so a
+            # watchdog woken late, after the run cleared its ticket, still sees
+            # them.
+            if (
+                running is not None
+                and not slot.submitting_score
+                and not slot.score_accepted
+            ):
+                cancels_before_watchdog = running.cancelling()
                 running.cancel()
 
         watchdog = asyncio.create_task(watch_for_revocation())
         try:
-            return await self._score_job(job)
+            return await operation()
         except asyncio.CancelledError:
-            if not slot.revoked.is_set() or lease_budget_seconds(job.deadline) <= 0:
+            # Only the watchdog's own cancel is a revocation. ``slot.revoked``
+            # alone is not proof: a revocation seen mid-submission is recorded
+            # without cancelling, so a later cancel from an enclosing scope
+            # (shutdown, an outer ``wait_for``) must keep propagating.
+            if (
+                cancels_before_watchdog is None
+                or running is None
+                or lease_budget_seconds(job.deadline) <= 0
+            ):
                 raise
             # Balance the watchdog's cancel so an enclosing ``asyncio.timeout``
-            # does not later read this as its own expiry.
-            if running is not None:
-                running.uncancel()
+            # does not later read this as its own expiry. A cancel requested
+            # since the watchdog's came from someone else, and wins.
+            if running.uncancel() > cancels_before_watchdog:
+                raise
             raise LeaseRevokedError(
                 f"platform no longer holds the lease for agent {job.agent_id} "
                 f"on {job.slot_id}; stopping the run"
@@ -3923,6 +5464,9 @@ class ValidatorWorker:
             # awaiting it would risk swallowing this task's *own* cancellation
             # and losing the lease-deadline abort it was meant to preserve.
             watchdog.cancel()
+            # Only now can no watchdog act on this lease's submission state.
+            slot.submitting_score = False
+            slot.score_accepted = False
 
     async def _score_job(self, job: JobResponse) -> ScoreReport:
         """Score one issued ticket against its platform-pinned dataset.
@@ -3933,10 +5477,14 @@ class ValidatorWorker:
         than lend the ticket a signature. Tickets without a block hash
         (pre-derivation agents) proceed as before.
         """
+        # Both refusals below are Platform/validator disagreements, never the
+        # agent's doing, so they hand back as infrastructure exactly as the
+        # top-five lane already reports them, not as a spent scoring attempt.
         if not _supports_bench_version(job.bench_version):
-            raise PlatformError(
+            raise ValidatorInfrastructureError(
                 f"unsupported benchmark version {job.bench_version!r}; "
-                f"supported versions are {SUPPORTED_BENCH_VERSIONS}"
+                f"supported versions are {SUPPORTED_BENCH_VERSIONS}",
+                code="unsupported_bench_version",
             )
         if (
             job.minimum_screening_policy_version != 9
@@ -3946,8 +5494,15 @@ class ValidatorWorker:
                 f"benchmark v{job.bench_version} ticket did not declare its "
                 "policy-9 screened-image contract"
             )
+        if job.seed_scope == "season" and not _season_seed_matches(job):
+            raise ValidatorInfrastructureError(
+                f"season-scoped ticket seed {job.seed} for agent {job.agent_id} "
+                "does not re-derive from its season anchor; refusing to score",
+                code="seed_binding_mismatch",
+            )
         if (
-            job.seed is not None
+            job.seed_scope != "season"
+            and job.seed is not None
             and job.dataset_seed_block_hash
             and not seed_matches(
                 job.dataset_seed_block_hash,
@@ -3960,11 +5515,18 @@ class ValidatorWorker:
                 ),
             )
         ):
-            raise PlatformError(
+            raise ValidatorInfrastructureError(
                 f"ticket seed {job.seed} for agent {job.agent_id} does not "
                 f"re-derive from pinned block hash "
-                f"{job.dataset_seed_block_hash!r}; refusing to score"
+                f"{job.dataset_seed_block_hash!r}; refusing to score",
+                code="seed_binding_mismatch",
             )
+        try:
+            dueling_slice = dueling_slice_from_lease(job)
+        except DuelingSliceError as exc:
+            raise ValidatorInfrastructureError(
+                f"{exc}; refusing to score", code=exc.code
+            ) from exc
         # Claim the slot publicly BEFORE activating inference. Exchanging the
         # grant and standing up the broker session is unbounded work -- with
         # several slots contending for inference it can hold a slot for many
@@ -3975,7 +5537,10 @@ class ValidatorWorker:
         # re-announces ``preparing`` for the run proper; re-announcing the first
         # stage of a lease is explicitly allowed and simply rebaselines.
         await self._begin_active_ticket(
-            job.agent_id, job.deadline, job.bench_version or DEFAULT_BENCH_VERSION
+            job.agent_id,
+            job.deadline,
+            job.bench_version or DEFAULT_BENCH_VERSION,
+            memory_limit_mib=_lease_memory_limit_mib(job),
         )
         try:
             broker = await self._activate_ticket_inference(job)
@@ -4006,6 +5571,7 @@ class ValidatorWorker:
                     job.slot_id if inference_session_id is not None else None
                 ),
                 benchmark_runtime=job.benchmark_runtime,
+                dueling_slice=dueling_slice,
             )
         finally:
             if broker is not None:
@@ -4028,6 +5594,7 @@ class ValidatorWorker:
         inference_ticket_deadline: datetime | None = None,
         ticket_deadline: datetime | None = None,
         benchmark_runtime: BenchmarkRuntimeSettings | None = None,
+        dueling_slice: DuelingSlice | None = None,
     ) -> ScoreReport:
         """Run one re-score while managing its benchmark heartbeat.
 
@@ -4055,6 +5622,7 @@ class ValidatorWorker:
                 inference_ticket_deadline=inference_ticket_deadline,
                 ticket_deadline=ticket_deadline,
                 benchmark_runtime=benchmark_runtime,
+                dueling_slice=dueling_slice,
             )
         finally:
             heartbeat_stop.set()
@@ -4080,6 +5648,7 @@ class ValidatorWorker:
         inference_ticket_deadline: datetime | None = None,
         ticket_deadline: datetime | None = None,
         benchmark_runtime: BenchmarkRuntimeSettings | None = None,
+        dueling_slice: DuelingSlice | None = None,
     ) -> ScoreReport:
         """Fetch, verify, and score one artifact without managing heartbeats."""
         if not _supports_bench_version(bench_version):
@@ -4146,8 +5715,15 @@ class ValidatorWorker:
             inference_ticket_deadline=inference_ticket_deadline,
             ticket_deadline=ticket_deadline,
             benchmark_runtime=benchmark_runtime,
+            dueling_slice=dueling_slice,
         )
         return report
+
+    def _take_harness_memory(self, run_id: str) -> HarnessMemoryTelemetry | None:
+        """Consume the scorer's memory for ``run_id``, when the client keeps it."""
+        take = getattr(self._dittobench, "take_harness_memory", None)
+        memory = take(run_id) if callable(take) else None
+        return memory if isinstance(memory, HarnessMemoryTelemetry) else None
 
     async def _submit_report(
         self,
@@ -4156,12 +5732,16 @@ class ValidatorWorker:
         report: ScoreReport,
         *,
         ticket_deadline: datetime | None = None,
+        harness_memory: HarnessMemoryTelemetry | None = None,
     ) -> ScoreReport:
         """Sign and submit an already-scored :class:`ScoreReport`. The signature
         binds ``(validator_hotkey, agent_id, ticket_deadline, run_id, composite,
         seed)`` of this exact run. The ticket deadline is the lease identity, so
         a late result cannot be replayed after reissue. Advisory
-        ``confirmation_composites`` rides unsigned (like ``composite_stderr``)."""
+        ``confirmation_composites`` rides unsigned (like ``composite_stderr``).
+
+        ``harness_memory`` overrides the run's own measurement: a multi-seed
+        caller passes its worst seed's memory (SN-500)."""
         if (
             ticket_deadline is not None
             and ticket_deadline.tzinfo is not None
@@ -4194,14 +5774,61 @@ class ValidatorWorker:
             transcript_sha256=transcript_sha256,
             base_evidence_sha256=base_evidence_sha256,
         )
-        await self._platform.submit_score(
-            agent_id,
-            signature=signature,
-            report=report,
-            ticket_deadline=ticket_deadline,
-        )
+        own_memory = self._take_harness_memory(report.run_id)
+        if harness_memory is None:
+            harness_memory = own_memory
+        lease_slot = self._running_lease_slot(agent_id, ticket_deadline)
+        if lease_slot is not None and ticket_deadline is not None:
+            lease_slot.submitting_score = True
+            self._bound_submission_past_deadline(lease_slot, ticket_deadline)
+        try:
+            await self._platform.submit_score(
+                agent_id,
+                signature=signature,
+                report=report,
+                ticket_deadline=ticket_deadline,
+                # SN-500 telemetry, unsigned and only when the scorer measured it.
+                **(
+                    {"harness_memory": harness_memory}
+                    if isinstance(harness_memory, HarnessMemoryTelemetry)
+                    else {}
+                ),
+            )
+        except asyncio.CancelledError:
+            # The submission's own bound fired mid-request: Platform may have
+            # committed the score, so this must not read as a lease deadline.
+            if (
+                lease_slot is not None
+                and lease_slot.lease_timeout is not None
+                and lease_slot.lease_timeout.expired()
+            ):
+                lease_slot.submission_unresolved = True
+            raise
+        except PlatformError as error:
+            if (
+                lease_slot is not None
+                and lease_slot.revoked.is_set()
+                and not isinstance(error, PlatformInfrastructureError)
+            ):
+                # The roster dropped this lease mid-submission and Platform then
+                # refused the score (a definitive 4xx): a revocation, which
+                # hands nothing back, as if the watchdog had cancelled the run
+                # before it submitted. A 5xx/transport failure that outlasted
+                # ``submit_score``'s retries, or an answer that did not parse,
+                # says nothing about why the roster dropped the lease -- an
+                # accepted score drops it too -- so it keeps its ordinary
+                # handling. That hand-back is safe either way: ``fail_job``
+                # finds no open ticket for a withdrawn or scored lease and
+                # charges nothing.
+                raise LeaseRevokedError(
+                    f"platform no longer holds the lease for agent {agent_id} "
+                    f"on {lease_slot.slot_id}; score refused: {error}"
+                ) from error
+            raise
         if ticket_deadline is not None:
             self._resolve_ticket_deadline(agent_id, ticket_deadline)
+        if lease_slot is not None:
+            self._mark_score_accepted(lease_slot, report)
         logger.info(
             "scored agent %s (miner=%s composite=%.3f seed=%d)",
             agent_id,
@@ -4209,7 +5836,35 @@ class ValidatorWorker:
             report.composite,
             report.seed,
         )
-        await self._publish_transcript(agent_id, report, transcript_sha256)
+        upload_bound = asyncio.timeout(_POST_SCORE_TIMEOUT_SECONDS)
+        try:
+            async with upload_bound:
+                await self._publish_transcript(agent_id, report, transcript_sha256)
+        except TimeoutError:
+            if not upload_bound.expired():
+                # Raised inside the upload, not this bound: an ordinary failure.
+                logger.warning(
+                    "transcript publication failed for agent %s (run=%s)",
+                    agent_id,
+                    report.run_id,
+                    exc_info=True,
+                )
+            else:
+                logger.warning(
+                    "transcript publication for agent %s (run=%s) did not "
+                    "finish within %.0fs; the accepted score stands without it",
+                    agent_id,
+                    report.run_id,
+                    _POST_SCORE_TIMEOUT_SECONDS,
+                )
+        except Exception:
+            # Nothing after acceptance may reach a lane's hand-back handler.
+            logger.warning(
+                "transcript publication failed for agent %s (run=%s)",
+                agent_id,
+                report.run_id,
+                exc_info=True,
+            )
         if self._after_score is not None and report.bench_version is not None:
             try:
                 self._after_score(agent_id, report.bench_version)
@@ -4220,6 +5875,131 @@ class ValidatorWorker:
                     exc_info=True,
                 )
         return report
+
+    def _running_lease_slot(
+        self, agent_id: UUID, ticket_deadline: datetime | None
+    ) -> _SlotState | None:
+        """The current slot, when it is running exactly this lease.
+
+        An unleased re-score shares the slot context but must never mark
+        whatever lease the slot happens to hold.
+        """
+        slot = self._slot_state()
+        if (
+            ticket_deadline is None
+            or slot.active_agent_id != agent_id
+            or slot.ticket_deadline != ticket_deadline
+        ):
+            return None
+        return slot
+
+    @staticmethod
+    def _bound_submission_past_deadline(
+        slot: _SlotState, ticket_deadline: datetime
+    ) -> None:
+        """Bound the submission by its ticket deadline plus a grace.
+
+        The lease budget ends a reporting margin before the deadline, and even
+        a cut at the deadline itself would cancel a score Platform committed
+        just before it, or under host/Platform clock skew, and hand back
+        ``scoring_error`` for a scored ticket (#2966). The per-request HTTP
+        timeout does not bound a peer that answers slowly but never finishes,
+        so the slot keeps a hard bound ``_SCORE_SUBMIT_GRACE_SECONDS`` past the
+        deadline. If that fires mid-request the outcome is unknown and nothing
+        is handed back (:class:`ScoreSubmissionUnresolvedError`). Acceptance
+        moves the bound to the post-score cleanup (:meth:`_mark_score_accepted`).
+        """
+        lease_timeout = slot.lease_timeout
+        if lease_timeout is None or lease_timeout.expired():
+            return
+        current = lease_timeout.when()
+        if current is None:
+            return
+        deadline = (
+            ticket_deadline
+            if ticket_deadline.tzinfo is not None
+            else ticket_deadline.replace(tzinfo=UTC)
+        )
+        remaining = (deadline - datetime.now(UTC)).total_seconds()
+        at = asyncio.get_running_loop().time() + remaining + _SCORE_SUBMIT_GRACE_SECONDS
+        if at > current:
+            lease_timeout.reschedule(at)
+
+    @staticmethod
+    async def _submit_within_deadline_grace[T](
+        submit: Callable[[], Awaitable[T]],
+        *,
+        agent_id: UUID,
+        deadline: datetime,
+        slot: _SlotState | None = None,
+    ) -> T:
+        """Bound a submission made after its lease work, like the canonical one.
+
+        The top-five confirmation and generator-round lanes submit after
+        ``_run_within_lease`` returns, so neither the lease timeout nor the
+        per-request HTTP timeout bounds a peer that answers slowly but never
+        finishes. The bound matches :meth:`_bound_submission_past_deadline`: the
+        ticket deadline plus ``_SCORE_SUBMIT_GRACE_SECONDS``. Cut there, the
+        outcome is unknown, so it raises
+        :class:`ScoreSubmissionUnresolvedError` and nothing is handed back.
+
+        A bound already spent before the request leaves is not an unresolved
+        submission: nothing was sent, so it is refused as the expired ticket it
+        is, exactly like the canonical lane's pre-submission check.
+
+        ``slot`` is marked as submitting while the request is in flight, so a
+        roster drop then (Platform committed the score) is recorded rather than
+        logged as a run being cancelled: these lanes have no run left to cancel.
+        """
+        aware = (
+            deadline if deadline.tzinfo is not None else deadline.replace(tzinfo=UTC)
+        )
+        budget = (
+            aware - datetime.now(UTC)
+        ).total_seconds() + _SCORE_SUBMIT_GRACE_SECONDS
+        if budget <= 0:
+            raise PlatformError(
+                f"ticket for agent {agent_id} expired before score submission "
+                f"({aware.isoformat()}); leaving it to reopen"
+            )
+        bound = asyncio.timeout(budget)
+        if slot is not None:
+            slot.submitting_score = True
+        try:
+            async with bound:
+                return await submit()
+        except TimeoutError as error:
+            # Only this bound's own expiry is an unresolved submission.
+            if not bound.expired():
+                raise
+            raise ScoreSubmissionUnresolvedError(
+                f"score submission for agent {agent_id} did not resolve within "
+                f"{_SCORE_SUBMIT_GRACE_SECONDS:.0f}s past its ticket deadline "
+                f"{aware.isoformat()}; Platform settles it"
+            ) from error
+        finally:
+            if slot is not None:
+                slot.submitting_score = False
+
+    @staticmethod
+    def _mark_score_accepted(slot: _SlotState, report: ScoreReport) -> None:
+        """Mark the slot's running lease as spent by its own accepted score.
+
+        Platform has made the ticket ``SCORED`` and stops listing it in the
+        roster at once, so from here a heartbeat would read as a revocation and
+        the lease budget would turn a slow transcript upload into a
+        ``scoring_error`` hand-back for a ticket that is already scored (#2966).
+        The lease bound moves to ``_POST_SCORE_LEASE_SECONDS`` from now rather
+        than lifting, so the cleanup behind the score stays bounded; if it
+        fires, ``_score_job_within_lease`` returns ``report`` regardless.
+        """
+        slot.score_accepted = True
+        slot.accepted_report = report
+        lease_timeout = slot.lease_timeout
+        if lease_timeout is not None and not lease_timeout.expired():
+            lease_timeout.reschedule(
+                asyncio.get_running_loop().time() + _POST_SCORE_LEASE_SECONDS
+            )
 
     async def _publish_transcript(
         self, agent_id: UUID, report: ScoreReport, transcript_sha256: str | None
@@ -4276,6 +6056,7 @@ class ValidatorWorker:
         inference_grant_id: UUID | None = None,
         inference_slot_id: str | None = None,
         benchmark_runtime: BenchmarkRuntimeSettings | None = None,
+        dueling_slice: DuelingSlice | None = None,
     ) -> ScoreReport:
         """Fetch an agent's artifact, score it, sign, and submit. The single-seed
         path used by the ticket sweep (:meth:`_score_job`)."""
@@ -4288,6 +6069,7 @@ class ValidatorWorker:
                 private_dataset_mode=private_dataset_mode,
                 run_size=run_size,
                 bench_version=bench_version,
+                dueling_slice=dueling_slice,
             )
             return await self._submit_report(agent_id, miner_hotkey, report)
 
@@ -4317,6 +6099,7 @@ class ValidatorWorker:
                 ),
                 ticket_deadline=ticket_deadline,
                 benchmark_runtime=benchmark_runtime,
+                dueling_slice=dueling_slice,
             )
             await self._publish_benchmark_progress(
                 "finalizing", completed=report.n, total=report.n
@@ -4330,6 +6113,10 @@ class ValidatorWorker:
                 report,
                 ticket_deadline=ticket_deadline,
             )
+        except LeaseRevokedError:
+            # A refused submission on a lease the roster already dropped: the
+            # same silence as a watchdog revocation, with no failure progress.
+            raise
         except Exception:
             previous = self._benchmark_progress
             completed = previous.completed if previous is not None else None
@@ -4374,25 +6161,48 @@ class ValidatorWorker:
         must replicate across seeds and not ride one lucky common-seed draw, with
         no per-seed rows on the platform. Seeds that fail to score are skipped;
         with one survivor this degrades to the plain single-seed submission and
-        with none returns ``None`` (the caller keeps the stale ledger score)."""
+        with none returns ``None`` (the caller keeps the stale ledger score).
+
+        A bench >= 16 run needs its season slice, which only a Platform lease
+        carries (:func:`dueling_slice_from_lease`). This unleased lane has no
+        slice, so it does not run a dueling version at all: the re-score is
+        left to the leased continual lane instead of submitting runs the
+        scorer would refuse."""
+        if is_dueling_bench_version(bench_version):
+            logger.info(
+                "skipping unleased CRN re-score of agent %s at bench_version %d: "
+                "a dueling run needs a leased season slice",
+                agent_id,
+                bench_version,
+            )
+            return None
         reports: list[ScoreReport] = []
+        # SN-500: every seed's measured memory, including a seed that failed,
+        # so the submission carries the worst seed rather than the median run.
+        seed_memory: list[HarnessMemoryTelemetry] = []
         for s in seeds:
             try:
-                reports.append(
-                    await self._evaluate(
-                        agent_id,
-                        expected_sha256,
-                        seed=s,
-                        bench_version=bench_version,
-                    )
+                report = await self._evaluate(
+                    agent_id,
+                    expected_sha256,
+                    seed=s,
+                    bench_version=bench_version,
                 )
             except (PlatformError, DittobenchError) as exc:
+                failed_memory = harness_memory_of(exc)
+                if failed_memory is not None:
+                    seed_memory.append(failed_memory)
                 logger.warning(
                     "re-score of stale agent %s (seed %d) failed; skipping seed: %s",
                     agent_id,
                     s,
                     exc,
                 )
+                continue
+            reports.append(report)
+            measured = self._take_harness_memory(report.run_id)
+            if measured is not None:
+                seed_memory.append(measured)
         if not reports:
             return None
         # Representative = the middle run by composite (a real run, so the signed
@@ -4421,7 +6231,12 @@ class ValidatorWorker:
                 }
             )
         representative = _attach_transform_audit(representative, reports)
-        return await self._submit_report(agent_id, miner_hotkey, representative)
+        return await self._submit_report(
+            agent_id,
+            miner_hotkey,
+            representative,
+            harness_memory=worst_seed_memory(seed_memory),
+        )
 
     async def run_forever(
         self,
@@ -4441,6 +6256,8 @@ class ValidatorWorker:
         cooperative updater drain stops both loops from starting new work and
         is acknowledged only after their current work has completed.
         """
+        if drain_requested is not None:
+            self._drain_requested = drain_requested
         write_update_state(
             "ready",
             platform_accepted=self._platform_accepted,
@@ -4453,6 +6270,10 @@ class ValidatorWorker:
         longmem_task = asyncio.create_task(
             self._run_longmem_forever(stop, drain_requested=drain_requested),
             name="validator-longmem",
+        )
+        commitment_task = asyncio.create_task(
+            self._round_commitments.run_forever(stop, drain_requested=drain_requested),
+            name="validator-round-commitments",
         )
         bootstrap_resume_pending = bootstrap_resume
         try:
@@ -4505,10 +6326,17 @@ class ValidatorWorker:
         finally:
             weight_task.cancel()
             longmem_task.cancel()
+            commitment_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await weight_task
             with contextlib.suppress(asyncio.CancelledError):
                 await longmem_task
+            with contextlib.suppress(asyncio.CancelledError):
+                await commitment_task
+            # The remembered event belongs to this run's lifetime; a later
+            # standalone ``run_once`` must not inherit a drain that ended here.
+            if self._drain_requested is drain_requested:
+                self._drain_requested = None
             write_update_state("stopping")
 
     async def _run_longmem_forever(
@@ -4635,9 +6463,13 @@ class ValidatorWorker:
                 self._weights_active = True
                 # Do not overwrite an active benchmark heartbeat with the
                 # short weight state; benchmark progress remains the useful
-                # public current-work signal.
+                # public current-work signal. Still refresh it: the treasury
+                # ledger read requires a fresh managed-validator heartbeat, and
+                # a lane that stopped heartbeating must not freeze weights.
                 if self._active_agent_id is None:
                     await self._report_heartbeat("updating_weights")
+                else:
+                    await self._emit_active_heartbeat()
                 outcome = await self._update_weights()
                 logger.info(
                     "weight request accepted by Pylon: accepted=%s miner(s)=%d; "
@@ -4722,14 +6554,32 @@ class ValidatorWorker:
         bootstrap_resume: Callable[[], bool] | None = None,
         extra_busy: Callable[[], bool] | None = None,
     ) -> None:
-        """Publish drained only once scoring and weight work are quiescent."""
-        while (
-            self._scoring_active
-            or self._weights_active
-            or self._longmem_active
-            or self._unresolved_live_tickets()
-            or (extra_busy is not None and extra_busy())
-        ) and not stop.is_set():
+        """Publish drained only once scoring and weight work are quiescent.
+
+        The wait can legitimately last hours: a failed ticket hand-back keeps
+        its lease updater-visible until the ticket deadline. It must never go
+        silent while it waits. Platform reads a stale heartbeat as an offline
+        validator, and a stale managed treasury validator makes Platform refuse
+        every validator's ledger read (428). On 2026-10-29 one hand-back
+        dropped by a Platform 502 left 5HEouuDa waiting here, with no
+        heartbeat, until a manual restart 65 minutes later.
+        """
+        next_heartbeat = time.monotonic() + _DRAIN_QUIESCENCE_HEARTBEAT_SECONDS
+        next_report = time.monotonic()
+        while not stop.is_set():
+            blockers = self._drain_blockers(extra_busy)
+            if not blockers:
+                break
+            now = time.monotonic()
+            if now >= next_report:
+                logger.info(
+                    "drain requested; waiting for quiescence: %s",
+                    ", ".join(blockers),
+                )
+                next_report = now + _DRAIN_QUIESCENCE_REPORT_SECONDS
+            if now >= next_heartbeat:
+                await self._report_heartbeat("idle")
+                next_heartbeat = time.monotonic() + _DRAIN_QUIESCENCE_HEARTBEAT_SECONDS
             await self._sleep_or_stop(stop, 0.05)
         if stop.is_set():
             return
@@ -4752,6 +6602,26 @@ class ValidatorWorker:
                 platform_accepted=self._platform_accepted,
                 resume_ready=self._bootstrap_resume_ready,
             )
+
+    def _drain_blockers(self, extra_busy: Callable[[], bool] | None) -> list[str]:
+        """Name every unit of work that still holds a drain open."""
+        blockers = [
+            name
+            for name, busy in (
+                ("scoring sweep", self._scoring_active),
+                ("weight epoch", self._weights_active),
+                ("LongMem confirmation", self._longmem_active),
+                ("extra worker", extra_busy is not None and extra_busy()),
+            )
+            if busy
+        ]
+        if self._unresolved_live_tickets():
+            latest = max(deadline for _, deadline in self._unresolved_ticket_deadlines)
+            blockers.append(
+                f"{len(self._unresolved_ticket_deadlines)} unresolved ticket "
+                f"hand-back(s) until {latest.isoformat()}"
+            )
+        return blockers
 
     @staticmethod
     def _new_work_blocked(*events: asyncio.Event | None) -> bool:
@@ -5009,7 +6879,7 @@ class ValidatorWorker:
     @staticmethod
     async def _sleep_or_interrupt(
         seconds: float, *events: asyncio.Event | None
-    ) -> None:
+    ) -> bool:
         """Sleep up to ``seconds``, returning early if any event is set.
 
         The in-sweep twin of :meth:`_sleep_or_stop_or_drain`, which requires a
@@ -5017,17 +6887,22 @@ class ValidatorWorker:
         are optional, so a waiting slot has to tolerate having neither and still
         honour whichever it was given -- otherwise an idle slot's wait would add
         its full duration to every shutdown and drain.
+
+        Returns whether an event ended the wait, decided before the cleanup
+        below yields: a sibling may clear a shared event during that await, so
+        re-reading it afterwards can miss the wakeup.
         """
         waits = [
             asyncio.create_task(event.wait()) for event in events if event is not None
         ]
         if not waits:
             await asyncio.sleep(seconds)
-            return
+            return False
         try:
-            await asyncio.wait(
+            done, _pending = await asyncio.wait(
                 waits, timeout=seconds, return_when=asyncio.FIRST_COMPLETED
             )
+            return bool(done)
         finally:
             for task in waits:
                 task.cancel()

@@ -43,6 +43,30 @@ var AdmissionAtCapacity = promauto.NewCounterVec(prometheus.CounterOpts{
 	Help: "Inference admissions declined with the retryable AT_CAPACITY decline, by lane and first-bound scope.",
 }, []string{"lane", "scope"})
 
+// DecisionRequests is ditto_inference_decision_requests_total{outcome}: one
+// increment per decision-lane call (completed, declined_<reason>,
+// provider_rejected, provider_unavailable, model_mismatch).
+var DecisionRequests = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "ditto_inference_decision_requests_total",
+	Help: "Decision-lane calls by outcome.",
+}, []string{"outcome"})
+
+// SeedRequests is ditto_inference_seed_requests_total{outcome}: one increment
+// per dedicated POST /seed chat call (SN-508).
+var SeedRequests = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "ditto_inference_seed_requests_total",
+	Help: "Dedicated seeding-lane chat calls by outcome.",
+}, []string{"outcome"})
+
+// CostCeilingWouldDecline is ditto_inference_cost_ceiling_would_decline_total{lane}:
+// shadow-mode admissions the enforce mode would have declined with 4110
+// because settled ledger cost already met the grant's stamped ceiling (#3271).
+// The grant row keeps the per-run count (cost_ceiling_would_decline).
+var CostCeilingWouldDecline = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "ditto_inference_cost_ceiling_would_decline_total",
+	Help: "Hosted-inference admissions a shadow cost ceiling would have declined, by lane.",
+}, []string{"lane"})
+
 // Platform-path families, declared for exposition parity (static on a relay).
 var (
 	ValidatorHeartbeatPayloadDegraded = promauto.NewCounterVec(prometheus.CounterOpts{

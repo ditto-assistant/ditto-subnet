@@ -1,16 +1,15 @@
 import '@tanstack/react-start/server-only'
-import { observerGrant, observerRequestAllowed } from './treasury-observer-access.server'
+import { MAX_OBSERVER_BODY_BYTES, observerGrant, observerRequestAllowed } from './treasury-observer-access.server'
+import { boundMcpRequest, MAX_MCP_BODY_BYTES } from './mcp-request-limits.server'
 
-import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import { WorkerEntrypoint } from 'cloudflare:workers'
 import { accessLevelForEmail } from '../lib/auth.policy'
 import {
   BACKROOM_CHALLENGE_SCOPE,
   BACKROOM_READ_SCOPE,
-  createBackroomMcpServer,
   type BackroomEnv,
   type McpGrantProps,
-} from './mcp.server'
+} from './mcp-contract.server'
 import {
   insufficientScopeResponse,
   requiredScopesForRequest,
@@ -76,11 +75,18 @@ export class BackroomMcpHandler extends WorkerEntrypoint<
     try { observer = observerGrant(props.scopes) } catch {
       return Response.json({ error: 'access_denied' }, { status: 403, headers: { 'Cache-Control': 'no-store' } })
     }
-    if (observer && (props.session.accessLevel !== 'write' || !await observerRequestAllowed(request))) {
+    if (observer && props.session.accessLevel !== 'write') {
       return Response.json({ error: 'access_denied' }, { status: 403, headers: { 'Cache-Control': 'no-store' } })
     }
     if (!observer && !hasReadAccess(props)) {
       return insufficientScopeResponse(request, BACKROOM_READ_SCOPE)
+    }
+    const bodyLimit = observer ? MAX_OBSERVER_BODY_BYTES : MAX_MCP_BODY_BYTES
+    const bounded = await boundMcpRequest(request, bodyLimit)
+    if (bounded instanceof Response) return bounded
+    request = bounded
+    if (observer && !await observerRequestAllowed(request)) {
+      return Response.json({ error: 'access_denied' }, { status: 403, headers: { 'Cache-Control': 'no-store' } })
     }
     const requiredScopes = observer ? [] : await requiredScopesForRequest(request)
     for (const scope of requiredScopes) {
@@ -89,10 +95,17 @@ export class BackroomMcpHandler extends WorkerEntrypoint<
       }
     }
 
+    // Load the registry only after session, live entitlement and scope checks.
+    const [{ createBackroomMcpServer }, { WebStandardStreamableHTTPServerTransport }] =
+      await Promise.all([
+        import('./mcp.server'),
+        import('@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'),
+      ])
     const server = createBackroomMcpServer(props)
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
+      maxRequestBodySize: bodyLimit,
     })
     await server.connect(transport)
     const response = await transport.handleRequest(request)
