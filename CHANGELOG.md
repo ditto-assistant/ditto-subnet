@@ -2,6 +2,39 @@
 
 <!-- version list -->
 
+## v0.525.0 (2026-12-04)
+
+### Bug Fixes
+
+- **infra**: Doc pointer review follow-ups
+  ([#3682](https://github.com/ditto-assistant/ditto-subnet/pull/3682),
+  [`9224683`](https://github.com/ditto-assistant/ditto-subnet/commit/9224683fc2b2b69cfc991d6538ebb162d1dc8cd8))
+
+### Chores
+
+- **infra**: Clear fast executor termination protection for its replacement
+  ([#3683](https://github.com/ditto-assistant/ditto-subnet/pull/3683),
+  [`e56eb85`](https://github.com/ditto-assistant/ditto-subnet/commit/e56eb8561224253d27aadbaf0c6cc2cf07fd1f5b))
+
+- **infra**: Take the fast executor down for its doc pointer replacement
+  ([#3684](https://github.com/ditto-assistant/ditto-subnet/pull/3684),
+  [`801eeae`](https://github.com/ditto-assistant/ditto-subnet/commit/801eeaeee51abe8366a8a96a7c45da43833b3058))
+
+### Features
+
+- **infra**: Bring the fast executor back with the doc pointer server
+  ([#3685](https://github.com/ditto-assistant/ditto-subnet/pull/3685),
+  [`08e3fae`](https://github.com/ditto-assistant/ditto-subnet/commit/08e3faea6e5644cd909f2f612aedfe7dda91277b))
+
+- **infra**: Serve the doc pointer encoders on the fast executor and pull models anonymously
+  ([#3681](https://github.com/ditto-assistant/ditto-subnet/pull/3681),
+  [`f350fc5`](https://github.com/ditto-assistant/ditto-subnet/commit/f350fc5b798a6a7e110e34045f48b030f3f925b3))
+
+- **platform,backroom**: Dry-run SN117 gamma-route reserve controller
+  ([#3694](https://github.com/ditto-assistant/ditto-subnet/pull/3694),
+  [`67610c8`](https://github.com/ditto-assistant/ditto-subnet/commit/67610c8ab0c942ebbb87055e5683e0ddb415e2a7))
+
+
 ## v0.524.0 (2026-12-03)
 
 ### Features
