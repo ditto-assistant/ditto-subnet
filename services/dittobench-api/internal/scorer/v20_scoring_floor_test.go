@@ -21,6 +21,16 @@ func TestMarkToolUndeliveredOnlyFromTheV20Floor(t *testing.T) {
 	if got := MarkToolUndeliveredForVersion(V20ScoringFloor, timedOut, true); got.Undelivered || len(got.Notes) != 0 {
 		t.Fatalf("a delivered case was marked: %+v", got)
 	}
+	// The real scorers already note a failed call; the mark must not repeat it.
+	c := protocol.ToolCase{ID: "t", Category: "restraint", Prompt: "p"}
+	scored := ScoreToolCaseObservedForVersion(c, protocol.RunResponse{}, false, nil, ScopeScored, V20ScoringFloor)
+	if !slices.Contains(scored.Notes, UndeliveredNote) {
+		t.Fatalf("precondition: the v13 scorer no longer notes a failed call: %+v", scored.Notes)
+	}
+	marked := MarkToolUndeliveredForVersion(V20ScoringFloor, scored, false)
+	if !marked.Undelivered || len(marked.Notes) != len(scored.Notes) {
+		t.Fatalf("the harness-failure note was duplicated: %+v", marked.Notes)
+	}
 }
 
 // TestTimedOutToolTwinIsNotADecision is the #2960 repro: sibling A of a

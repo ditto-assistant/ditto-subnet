@@ -1,6 +1,10 @@
 package scorer
 
-import "github.com/ditto-assistant/dittobench-datagen/protocol"
+import (
+	"slices"
+
+	"github.com/ditto-assistant/dittobench-datagen/protocol"
+)
 
 // Bench v20 scoring floor (scorer-only, no generation contract yet).
 //
@@ -29,13 +33,17 @@ const UndeliveredNote = "no response from harness (error or timeout)"
 // telemetry #1521 calibrates on; in enforce it would zero the sibling that
 // answered. The case keeps its own score (an empty reply already scores 0);
 // only sibling comparisons and the model population drop it, exactly as for
-// an undelivered memory case. Below the floor the case is returned unchanged.
+// an undelivered memory case. The tool scorers already note a failed call
+// (UndeliveredNote), so the note is added only when it is missing. Below the
+// floor the case is returned unchanged.
 func MarkToolUndeliveredForVersion(benchVersion int, cs protocol.CaseScore, delivered bool) protocol.CaseScore {
 	if delivered || benchVersion < V20ScoringFloor {
 		return cs
 	}
 	cs.Undelivered = true
-	cs.Notes = append(cs.Notes, UndeliveredNote)
+	if !slices.Contains(cs.Notes, UndeliveredNote) {
+		cs.Notes = append(cs.Notes, UndeliveredNote)
+	}
 	return cs
 }
 
