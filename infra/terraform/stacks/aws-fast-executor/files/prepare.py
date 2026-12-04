@@ -78,8 +78,13 @@ HEALTH = ("executor", "embeddings", "cpm", "docpointer")
 API_KEY_RE = re.compile(r"[A-Za-z0-9._~-]{32,256}")
 HOSTNAME_RE = re.compile(r"([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 SLUG_RE = re.compile(r"[A-Za-z0-9._-]{1,200}")
-# A Content-Length of at least 4,000,000 bytes: request_body's 4MB cap.
-CONTENT_LENGTH_OVER_CAP = "^(?:[1-9][0-9]{7,}|[4-9][0-9]{6})$"
+# A Content-Length over 4,000,000 bytes: request_body's 4MB cap admits a body
+# of exactly 4MB. RE2 has no lookahead, so 4,000,001-4,999,999 is spelled out.
+CONTENT_LENGTH_OVER_CAP = (
+    "^(?:[1-9][0-9]{7,}|[5-9][0-9]{6}"
+    "|4(?:[1-9][0-9]{5}|0[1-9][0-9]{4}|00[1-9][0-9]{3}|000[1-9][0-9]{2}"
+    "|0000[1-9][0-9]|00000[1-9]))$"
+)
 # A served model name: safe unquoted inside the Caddyfile's CEL raw string.
 SERVED_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -120,7 +125,7 @@ def docpointer_matcher(names: list[str]) -> str:
     that merely mentions a name cannot match either. Reading the body for the
     match is bounded by request_body max_size, and Caddy 2.11 answers a body
     over it with 502 rather than 413 on this path. So caddyfile() answers a
-    declared Content-Length of 4 MB or more with 413 before any body is read;
+    declared Content-Length over 4 MB with 413 before any body is read;
     only a chunked body over the cap still gets 502.
     """
     if not names or len(set(names)) != len(names):

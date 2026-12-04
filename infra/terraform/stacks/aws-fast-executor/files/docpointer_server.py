@@ -361,7 +361,9 @@ def make_handler(service: Service, log=print):
                     "inputs": len(result["data"]),
                     "tokens": result["usage"]["prompt_tokens"],
                 }
-                self._send(200, result)
+                # A write that fails part-way leaves no room for a second
+                # response on this connection: close it instead.
+                self._send_quietly(200, result, close=False)
             except RequestError as error:
                 status = error.status
                 self._send_quietly(
@@ -408,6 +410,9 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     models = parse_models(args.model)
     api_key = args.api_key_file.read_text(encoding="utf-8").strip()
+    if not api_key:
+        # A server that rejects every request would look healthy to /health.
+        raise SystemExit("--api-key-file is empty")
     engine = Engine(models, args.device, args.dtype, args.gpu_memory_gib)
     for name in models:  # first-call kernels and allocator warm-up
         engine.forward(name, engine.tokenize(["warm up"], 16))

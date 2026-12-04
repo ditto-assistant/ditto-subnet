@@ -416,3 +416,40 @@ def test_the_handler_bounds_every_socket_read() -> None:
     handler = ds.make_handler(ds.Service(FakeEngine(), MODELS, KEY, queue_timeout=1))
     assert handler.timeout == ds.SOCKET_TIMEOUT_S
     assert 120 < ds.SOCKET_TIMEOUT_S <= 300
+
+
+def test_a_blank_api_key_refuses_to_start(tmp_path: Path, monkeypatch) -> None:
+    key = tmp_path / "key"
+    key.write_text(" \n\t", encoding="utf-8")
+
+    def no_engine(*_args, **_kwargs):
+        raise AssertionError("models loaded before the key was checked")
+
+    monkeypatch.setattr(ds, "Engine", no_engine)
+    with pytest.raises(SystemExit, match="empty"):
+        ds.main(
+            [
+                "--model",
+                f"{BASE}={tmp_path}",
+                "--api-key-file",
+                str(key),
+                "--device",
+                "cpu",
+            ]
+        )
+
+
+def test_a_failed_success_write_closes_instead_of_answering_twice() -> None:
+    sent: list[int] = []
+
+    class Handler(ds.make_handler(service=None, log=lambda *_: None)):  # type: ignore[misc]
+        def __init__(self) -> None:  # no socket: only _send_quietly is exercised
+            self.close_connection = False
+
+        def _send(self, status: int, *_: object, **__: object) -> None:
+            sent.append(status)
+            raise BrokenPipeError
+
+    handler = Handler()
+    handler._send_quietly(200, {"ok": True}, close=False)
+    assert sent == [200] and handler.close_connection
