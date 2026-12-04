@@ -21,7 +21,7 @@ export interface ArtifactRelease {
 }
 
 export interface ArtifactReleaseCopy {
-  state: "available" | "embargoed" | "under_review" | "awaiting_quorum" | "unavailable";
+  state: "available" | "embargoed" | "paused" | "under_review" | "awaiting_quorum" | "unavailable";
   label: string;
   detail: string;
 }
@@ -38,7 +38,9 @@ export function artifactReleaseCopy(
   if (["available", "embargoed"].includes(release.status ?? "") && !earned) {
     const paused = release.pipeline_paused === true;
     return {
-      state: "unavailable",
+      // Paused is its own state so the activity table's stage note shows the
+      // subnet-wide stall, not only the evidence card (#2704).
+      state: paused ? "paused" : "unavailable",
       label: paused ? "Release pipeline paused" : "Awaiting winner earnings",
       detail:
         (paused
@@ -110,13 +112,14 @@ export function artifactReleaseCopy(
   };
 }
 
-/** The stage-cell note renders only the three externally meaningful states
- * (artifactReleaseNote 3587–3592); null hides it. */
+/** The stage-cell note renders only the externally meaningful states
+ * (artifactReleaseNote 3587–3592, plus a paused pipeline); null hides it. */
 export function artifactReleaseNote(
   release: ArtifactRelease | null | undefined,
 ): { state: string; text: string } | null {
   const copy = artifactReleaseCopy(release);
-  if (!copy || ["available", "embargoed", "under_review"].indexOf(copy.state) < 0) return null;
+  if (!copy || ["available", "embargoed", "paused", "under_review"].indexOf(copy.state) < 0)
+    return null;
   return {
     state: copy.state,
     text:

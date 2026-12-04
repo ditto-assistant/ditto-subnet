@@ -49,11 +49,16 @@ describe("completed winner earnings source release", () => {
       pipeline_paused: true,
       pipeline_paused_since: "2026-09-17T09:00:00Z",
     });
-    expect(paused).toMatchObject({ state: "unavailable", label: "Release pipeline paused" });
+    expect(paused).toMatchObject({ state: "paused", label: "Release pipeline paused" });
     expect(paused?.detail).toContain(
       "pipeline that confirms winner emissions has paused (last advanced 3h ago)",
     );
     expect(paused?.detail).toContain("48-hour privacy window");
+    // The activity table's stage note surfaces the stall, not only the card.
+    expect(
+      artifactReleaseNote({ status: "embargoed", embargo_hours: 48, pipeline_paused: true }),
+    ).toEqual({ state: "paused", text: "Release pipeline paused" });
+    expect(artifactReleaseNote({ status: "embargoed", embargo_hours: 48 })).toBeNull();
     // An earned release is past the stage the pipeline gates: no pause copy.
     expect(
       artifactReleaseCopy({
