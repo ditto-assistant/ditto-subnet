@@ -153,7 +153,9 @@ Pure code with no I/O: `apps/platform/ditto/chain_gamma_route/controller.py`.
 - `spend_usd_per_hour`: the larger of the 24-hour and 7-day growth rates of
   EveryFrame `used_usd`. These come from the controller's own audited
   readings, so it reacts to a burst within a day, and a quiet day does not
-  erase the week.
+  erase the week. With fewer than two readings since the last counter reset,
+  spend is *unknown*, not zero, and the controller holds. Only an emergency
+  stop or a reserve at or above the high watermark still act then.
 - `current_bps`, read from chain.
 - `accrual_usd_per_hour_per_bps`, from §2.
 - The last change block and the chain rate limit, both read from chain.
@@ -203,10 +205,11 @@ is held if any of these is true:
 - SN118 is leased;
 - the owner coldkey does not own the owner hotkey;
 - EveryFrame's service is not registered;
-- there is no TAO/USD feed.
+- there is no TAO/USD feed;
+- the accrual estimate is zero (no SN118 price or emission).
 
-If the EveryFrame balance cannot be read, the reserve is unknown, so the
-controller **holds** and never ramps.
+If the EveryFrame balance or the stored spend history cannot be read, the
+controller records a **hold** and never ramps.
 
 **Signing requests.** A decision that would change the share produces a
 `SigningRequest` (`apply_path.py`). It contains:

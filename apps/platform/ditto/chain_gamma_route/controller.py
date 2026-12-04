@@ -71,7 +71,9 @@ class ControllerParams:
 class ControllerInputs:
     block: int
     reserve_usd: float
-    spend_usd_per_hour: float
+    spend_usd_per_hour: float | None
+    """``None`` means no usable spend evidence yet (too few samples or a
+    counter reset): the controller holds rather than assume zero demand."""
     current_bps: int
     accrual_usd_per_hour_per_bps: float
     """Gamma credited per hour for each basis point of share. Zero or negative
@@ -91,8 +93,9 @@ class Decision:
     """The share the controller wants now (equals ``current_bps`` on hold)."""
     desired_bps: int
     """The share before the interval gate; differs from target on a deferred change."""
-    forecast_usd: float
-    """Reserve after ``horizon_hours`` at the current share and spend rate."""
+    forecast_usd: float | None
+    """Reserve after ``horizon_hours`` at the current share and spend rate;
+    ``None`` while spend is unknown."""
     reasons: tuple[str, ...] = field(default_factory=tuple)
     earliest_change_block: int | None = None
     """When a deferred change may first be signed (policy and chain floors)."""
@@ -109,13 +112,13 @@ def _round_up(bps: float, step: int) -> int:
 
 
 def _required_bps(
-    params: ControllerParams, inputs: ControllerInputs
+    params: ControllerParams, inputs: ControllerInputs, spend: float
 ) -> tuple[int, bool]:
     """Smallest step-aligned share whose forecast reaches the band middle."""
     a = inputs.accrual_usd_per_hour_per_bps
     need_per_hour = (
         params.mid_watermark_usd - inputs.reserve_usd
-    ) / params.horizon_hours + inputs.spend_usd_per_hour
+    ) / params.horizon_hours + spend
     if need_per_hour <= 0:
         return 0, False
     if a <= 0:
@@ -127,9 +130,11 @@ def _required_bps(
 def decide(params: ControllerParams, inputs: ControllerInputs) -> Decision:
     current = inputs.current_bps
     a = max(inputs.accrual_usd_per_hour_per_bps, 0.0)
+    spend = inputs.spend_usd_per_hour
     forecast = (
-        inputs.reserve_usd
-        + (a * current - inputs.spend_usd_per_hour) * params.horizon_hours
+        None
+        if spend is None
+        else inputs.reserve_usd + (a * current - spend) * params.horizon_hours
     )
     reasons: list[str] = []
     cap_insufficient = False
@@ -142,8 +147,12 @@ def decide(params: ControllerParams, inputs: ControllerInputs) -> Decision:
     elif inputs.reserve_usd >= params.high_watermark_usd:
         desired = 0
         reasons.append("reserve_at_or_above_high_watermark")
+    elif spend is None or forecast is None:
+        # No evidence of demand is not evidence of zero demand.
+        desired = current
+        reasons.append("spend_unknown")
     elif forecast < params.low_watermark_usd:
-        desired, cap_insufficient = _required_bps(params, inputs)
+        desired, cap_insufficient = _required_bps(params, inputs, spend)
         desired = max(desired, current) if current <= params.cap_bps else desired
         reasons.append("forecast_below_low_watermark")
         if inputs.reserve_usd < params.low_watermark_usd:
@@ -152,9 +161,11 @@ def decide(params: ControllerParams, inputs: ControllerInputs) -> Decision:
         if cap_insufficient:
             reasons.append("cap_insufficient")
     elif forecast > params.high_watermark_usd and current > 0:
-        required, _ = _required_bps(params, inputs)
+        required, cap_insufficient = _required_bps(params, inputs, spend)
         desired = min(required, current)
         reasons.append("forecast_above_high_watermark")
+        if cap_insufficient:
+            reasons.append("cap_insufficient")
     else:
         desired = current
         reasons.append("within_band")
@@ -163,6 +174,10 @@ def decide(params: ControllerParams, inputs: ControllerInputs) -> Decision:
         # An operator lowered the cap below what is in force.
         desired = min(desired, params.cap_bps)
         reasons.append("above_cap")
+        if spend is not None and _required_bps(params, inputs, spend)[1]:
+            cap_insufficient = True
+            if "cap_insufficient" not in reasons:
+                reasons.append("cap_insufficient")
 
     if abs(desired - current) < params.step_bps and desired != 0:
         desired = current
@@ -217,17 +232,27 @@ class UsageSample:
     used_usd: float
 
 
-def _window_rate(samples: Sequence[UsageSample], now: datetime, hours: float) -> float:
+def _window_rate(
+    samples: Sequence[UsageSample], now: datetime, hours: float
+) -> float | None:
+    """Spend rate over the window, or ``None`` without usable evidence.
+
+    A counter that goes backwards (an account reset) starts a new series: only
+    samples after the last reset count.
+    """
     start = now - timedelta(hours=hours)
     inside = [sample for sample in samples if start <= sample.at <= now]
+    for index in range(len(inside) - 1, 0, -1):
+        if inside[index].used_usd < inside[index - 1].used_usd:
+            inside = inside[index:]
+            break
     if len(inside) < 2:
-        return 0.0
+        return None
     first, last = inside[0], inside[-1]
     elapsed = (last.at - first.at).total_seconds() / 3600
     if elapsed <= 0:
-        return 0.0
-    # A counter that goes backwards (account reset) is not negative spend.
-    return max(0.0, (last.used_usd - first.used_usd) / elapsed)
+        return None
+    return (last.used_usd - first.used_usd) / elapsed
 
 
 def estimate_spend_usd_per_hour(
@@ -236,17 +261,23 @@ def estimate_spend_usd_per_hour(
     now: datetime,
     short_hours: float = 24.0,
     long_hours: float = 168.0,
-) -> float:
+) -> float | None:
     """The larger of the recent and the weekly spend rate.
 
     Taking the maximum makes the controller react to a burst within a day while
-    a quiet day does not erase a week of demand. Samples must be time-ordered.
+    a quiet day does not erase a week of demand. ``None`` when neither window
+    has two samples after the last counter reset.
     """
     ordered = sorted(samples, key=lambda sample: sample.at)
-    return max(
-        _window_rate(ordered, now, short_hours),
-        _window_rate(ordered, now, long_hours),
-    )
+    rates = [
+        rate
+        for rate in (
+            _window_rate(ordered, now, short_hours),
+            _window_rate(ordered, now, long_hours),
+        )
+        if rate is not None
+    ]
+    return max(rates) if rates else None
 
 
 def accrual_usd_per_hour_per_bps(

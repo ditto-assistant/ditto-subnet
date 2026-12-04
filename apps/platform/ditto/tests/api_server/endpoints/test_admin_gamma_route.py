@@ -30,8 +30,8 @@ pytestmark = pytest.mark.asyncio
 _ADMIN_TOKEN = "test-admin-token-at-least-32-characters"
 _HEADERS = {"Authorization": f"Bearer {_ADMIN_TOKEN}"}
 _URL = "/api/v1/admin/gamma-route"
-OWNER_COLDKEY = "5HGXqHbQjEmwnQsnnMa8pm13VUv9PP2jB4Vuv9nw7NwUYiAN"
-OWNER_HOTKEY = "5HEouuDaDASnWdqDwYtwQATS5z916W9DyDAtK6WyB2jPRReb"
+OWNER_CK_SS58 = "5HGXqHbQjEmwnQsnnMa8pm13VUv9PP2jB4Vuv9nw7NwUYiAN"
+OWNER_HK_SS58 = "5HEouuDaDASnWdqDwYtwQATS5z916W9DyDAtK6WyB2jPRReb"
 SERVICE = "5G9K4zDrdcAE8F1MaaZNxLGXuhMApR5ENZGTs2wAEhiptHEf"
 WEIGHTS = (0, 0, 3320413933267719290, 9038904596117680291, 6087425544324152034)
 
@@ -64,8 +64,8 @@ def _chain(**overrides) -> GammaRouteChainReading:
         "spec_version": 498,
         "source_netuid": 118,
         "target_netuid": 117,
-        "owner_coldkey": OWNER_COLDKEY,
-        "owner_hotkey": OWNER_HOTKEY,
+        "owner_coldkey": OWNER_CK_SS58,
+        "owner_hotkey": OWNER_HK_SS58,
         "owner_owns_hotkey": True,
         "emission_weights": WEIGHTS,
         "gamma_shares": (),
@@ -88,7 +88,7 @@ def _chain(**overrides) -> GammaRouteChainReading:
         "service_registered": True,
         "deposits": (
             GammaDepositReading(
-                hotkey=OWNER_HOTKEY,
+                hotkey=OWNER_HK_SS58,
                 balance_units=None,
                 coldkey=None,
                 daily_spend_cap_units=None,
@@ -197,7 +197,7 @@ async def test_dry_run_records_would_set_with_signing_request(session_maker) -> 
         sum(int(parts) for _, parts in request["call"]["params"]["split"])
         == EMISSION_WEIGHT_ONE
     )
-    assert request["owner_coldkey"] == OWNER_COLDKEY
+    assert request["owner_coldkey"] == OWNER_CK_SS58
     assert len(request["digest"]) == 64
 
 
@@ -225,6 +225,41 @@ async def test_chain_blockers_prevent_increases(session_maker) -> None:
     read_chain, read_balance = _readers(
         _chain(target_whitelisted=False), remaining=0.0, used=0.0
     )
+    now = datetime(2026, 12, 4, tzinfo=UTC)
+    for at in (now - timedelta(hours=1), now):
+        row = await evaluate_gamma_route(
+            session_maker,
+            settings=GammaRouteSettings(mode="dry_run"),
+            settings_revision=1,
+            read_chain=read_chain,
+            read_balance=read_balance,
+            now=at,
+        )
+    assert row.action == "hold"
+    assert "target_not_whitelisted" in row.reasons
+
+
+async def test_unobservable_accrual_blocks_increases(session_maker) -> None:
+    read_chain, read_balance = _readers(
+        _chain(source_alpha_price_tao=0.0), remaining=0.0, used=0.0
+    )
+    settings = GammaRouteSettings(mode="dry_run")
+    now = datetime(2026, 12, 4, tzinfo=UTC)
+    for at in (now - timedelta(hours=1), now):
+        row = await evaluate_gamma_route(
+            session_maker,
+            settings=settings,
+            settings_revision=1,
+            read_chain=read_chain,
+            read_balance=read_balance,
+            now=at,
+        )
+    assert row.action == "hold"
+    assert "accrual_unobservable" in row.reasons
+
+
+async def test_first_reading_holds_on_unknown_spend(session_maker) -> None:
+    read_chain, read_balance = _readers(_chain(), remaining=0.0, used=0.0)
     row = await evaluate_gamma_route(
         session_maker,
         settings=GammaRouteSettings(mode="dry_run"),
@@ -233,7 +268,30 @@ async def test_chain_blockers_prevent_increases(session_maker) -> None:
         read_balance=read_balance,
     )
     assert row.action == "hold"
-    assert "target_not_whitelisted" in row.reasons
+    assert row.reasons == ["spend_unknown"]
+    assert row.spend_usd_per_hour is None
+    assert row.everyframe_used_usd == 0.0
+
+
+async def test_history_read_failure_is_an_audited_hold(
+    session_maker, monkeypatch
+) -> None:
+    import ditto.api_server.gamma_route as module
+
+    async def boom(_session, _since):
+        raise TimeoutError
+
+    monkeypatch.setattr(module, "gamma_route_usage_since", boom)
+    read_chain, read_balance = _readers(_chain(), remaining=0.0, used=0.0)
+    row = await evaluate_gamma_route(
+        session_maker,
+        settings=GammaRouteSettings(mode="dry_run"),
+        settings_revision=1,
+        read_chain=read_chain,
+        read_balance=read_balance,
+    )
+    assert row.action == "hold"
+    assert row.reasons == ["usage_history_unavailable:TimeoutError"]
 
 
 async def test_chain_failure_is_an_audited_error_without_detail(session_maker) -> None:
@@ -300,7 +358,7 @@ async def test_loop_is_inert_until_dry_run(
     ).json()
     assert listed["loop"]["state"] == "dry_run"
     assert listed["decisions"][0]["id"] == decision.id
-    assert listed["decisions"][0]["evidence"]["owner_hotkey"] == OWNER_HOTKEY
+    assert listed["decisions"][0]["evidence"]["owner_hotkey"] == OWNER_HK_SS58
 
 
 class _FakeSubstrate:
@@ -308,9 +366,9 @@ class _FakeSubstrate:
 
     def __init__(self) -> None:
         self.storage = {
-            "SubnetOwner": OWNER_COLDKEY,
-            "SubnetOwnerHotkey": OWNER_HOTKEY,
-            "Owner": OWNER_COLDKEY,
+            "SubnetOwner": OWNER_CK_SS58,
+            "SubnetOwnerHotkey": OWNER_HK_SS58,
+            "Owner": OWNER_CK_SS58,
             "SubnetEmissionWeights": list(WEIGHTS),
             "SubnetGammaEmission": [(117, 1844674407370955161)],
             "LastRateLimitedBlock": 9_412_610,
@@ -324,7 +382,7 @@ class _FakeSubstrate:
             "SubnetUidToLeaseId": None,
             "Services": {"url": "https://app.everyframe.studio/services.json"},
             "GammaDeposits": {
-                "coldkey": OWNER_COLDKEY,
+                "coldkey": OWNER_CK_SS58,
                 "balance": 12_500_000_000,
                 "daily_spend_cap": None,
             },
@@ -374,4 +432,4 @@ async def test_chain_reader_decodes_one_consistent_snapshot() -> None:
         "LastRateLimitedBlock",
         [{"OwnerHyperparamUpdate": (118, "EmissionWeights")}],
     ) in substrate.queries
-    assert ("GammaSpent", [117, SERVICE, OWNER_HOTKEY]) in substrate.queries
+    assert ("GammaSpent", [117, SERVICE, OWNER_HK_SS58]) in substrate.queries

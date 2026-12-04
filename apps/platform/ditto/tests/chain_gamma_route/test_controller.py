@@ -40,6 +40,8 @@ from ditto.chain_gamma_route.split import (
 LIVE_SN118 = EmissionSplit.from_chain(
     [0, 0, 3320413933267719290, 9038904596117680291, 6087425544324152034], []
 )
+OWNER_CK_SS58 = "5HGXqHbQjEmwnQsnnMa8pm13VUv9PP2jB4Vuv9nw7NwUYiAN"
+OWNER_HK_SS58 = "5HEouuDaDASnWdqDwYtwQATS5z916W9DyDAtK6WyB2jPRReb"
 A = 0.0104  # USD/hour per bps at the 2026-12-04 SN118 price and TAO/USD
 
 
@@ -270,11 +272,46 @@ def test_spend_rate_is_the_larger_of_day_and_week() -> None:
     assert estimate_spend_usd_per_hour(burst, now=now) == pytest.approx(3.0)
 
 
-def test_spend_rate_ignores_counter_resets_and_thin_data() -> None:
+def test_thin_or_reset_history_is_unknown_spend_not_zero() -> None:
     now = datetime(2026, 12, 4, tzinfo=UTC)
-    assert estimate_spend_usd_per_hour([UsageSample(now, 5.0)], now=now) == 0.0
+    assert estimate_spend_usd_per_hour([], now=now) is None
+    assert estimate_spend_usd_per_hour([UsageSample(now, 5.0)], now=now) is None
     reset = [UsageSample(now - timedelta(hours=2), 50.0), UsageSample(now, 0.0)]
-    assert estimate_spend_usd_per_hour(reset, now=now) == 0.0
+    assert estimate_spend_usd_per_hour(reset, now=now) is None
+    # Samples after the reset restore a rate.
+    recovered = [*reset, UsageSample(now + timedelta(hours=2), 4.0)]
+    assert estimate_spend_usd_per_hour(
+        recovered, now=now + timedelta(hours=2)
+    ) == pytest.approx(2.0)
+
+
+def test_unknown_spend_holds_but_stop_and_high_reserve_still_act() -> None:
+    params = ControllerParams()
+    held = decide(params, _inputs(reserve_usd=0.0, spend_usd_per_hour=None))
+    assert held.action == "hold"
+    assert held.reasons == ("spend_unknown",)
+    assert held.forecast_usd is None
+    high = decide(
+        params, _inputs(reserve_usd=900.0, current_bps=300, spend_usd_per_hour=None)
+    )
+    assert high.target_bps == 0
+    stop = decide(
+        ControllerParams(emergency_stop=True),
+        _inputs(current_bps=300, spend_usd_per_hour=None),
+    )
+    assert stop.target_bps == 0
+
+
+def test_cap_limited_decrease_reports_cap_insufficient() -> None:
+    # Lowered cap below the share in force, with demand the cap cannot cover.
+    capped = decide(
+        ControllerParams(cap_bps=200),
+        _inputs(reserve_usd=200.0, current_bps=1000, spend_usd_per_hour=3.0),
+    )
+    assert capped.target_bps == 200
+    assert capped.cap_insufficient
+    assert "above_cap" in capped.reasons and "cap_insufficient" in capped.reasons
+    assert capped.reasons.count("cap_insufficient") == 1
 
 
 def test_accrual_matches_live_chain_magnitude() -> None:
@@ -304,8 +341,8 @@ def _request(target_bps: int = 300):
         block=9_650_554,
         block_hash="0x" + "ab" * 32,
         spec_version=498,
-        owner_coldkey="5HGXqHbQjEmwnQsnnMa8pm13VUv9PP2jB4Vuv9nw7NwUYiAN",
-        owner_hotkey="5HEouuDaDASnWdqDwYtwQATS5z916W9DyDAtK6WyB2jPRReb",
+        owner_coldkey=OWNER_CK_SS58,
+        owner_hotkey=OWNER_HK_SS58,
         earliest_block=None,
         freeze_window_blocks=10,
     )
