@@ -654,9 +654,22 @@ def test_caddyfile_rejects_bad_hostnames(hostname: str) -> None:
 
 def test_the_size_check_matches_only_bodies_over_the_cap() -> None:
     over = re.compile(prepare.CONTENT_LENGTH_OVER_CAP)
-    for length in ("4000000", "4100000", "9999999", "10000000", "123456789"):
+    for length in (
+        "4000001",
+        "4000010",
+        "4000100",
+        "4001000",
+        "4010000",
+        "4100000",
+        "4999999",
+        "5000000",
+        "9999999",
+        "10000000",
+        "123456789",
+    ):
         assert over.fullmatch(length), length
-    for length in ("0", "3999999", "400000", "64000"):
+    # Caddy's 4MB cap admits a body of exactly 4,000,000 bytes.
+    for length in ("0", "3999999", "4000000", "400000", "64000"):
         assert not over.fullmatch(length), length
 
 
