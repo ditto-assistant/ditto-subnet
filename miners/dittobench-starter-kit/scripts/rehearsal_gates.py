@@ -1430,6 +1430,12 @@ def summarize(
             1 for r in tool_cases if FINDING_EVIDENCE_UNAVAILABLE not in r["findings"]
         ),
         "would_zero_cases": sum(1 for r in per_case if r["would_zero"]),
+        # Not a gate finding: the gates failed open on these cases, so they
+        # are counted apart from the fired-gate counts (the scorer's claim
+        # provenance summary also counts incomplete cases separately).
+        "claim_provenance_incomplete_cases": sum(
+            1 for r in per_case if FINDING_CLAIM_PROVENANCE_INCOMPLETE in r["findings"]
+        ),
         "findings": counts,
     }
     scored = {
@@ -1483,6 +1489,11 @@ def format_gates(result: dict[str, Any]) -> str:
         f"memory cases:        {summary['memory_cases']}",
         f"would-zero cases:    {summary['would_zero_cases']}",
     ]
+    incomplete = summary.get("claim_provenance_incomplete_cases", 0)
+    if incomplete:
+        lines.append(
+            f"claim provenance incomplete (gates failed open): {incomplete}"
+        )
     for finding, count in summary["findings"].items():
         lines.append(f"  {finding:<32} {count}")
     loss = summary.get("gate_induced_loss_shadow")

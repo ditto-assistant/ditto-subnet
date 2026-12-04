@@ -2038,12 +2038,29 @@ class GateReplayTest(unittest.TestCase):
         self.assertIn(GATES.FINDING_CLAIM_PROVENANCE_INCOMPLETE, launder["findings"])
         self.assertNotIn(GATES.FINDING_ANSWER_IN_PROMPT, launder["findings"])
         self.assertFalse(launder["would_zero"])
+        # Counted in the summary, apart from the fired-gate counts.
+        incomplete = sum(
+            GATES.FINDING_CLAIM_PROVENANCE_INCOMPLETE in r["findings"]
+            for r in result["per_case"]
+        )
+        self.assertGreaterEqual(incomplete, 1)
+        self.assertEqual(
+            result["summary"]["claim_provenance_incomplete_cases"], incomplete
+        )
+        self.assertNotIn(
+            GATES.FINDING_CLAIM_PROVENANCE_INCOMPLETE, result["summary"]["findings"]
+        )
+        self.assertIn(
+            f"claim provenance incomplete (gates failed open): {incomplete}",
+            GATES.format_gates(result),
+        )
         # Below the ceiling the same case is settled and laundered.
         dataset, transcript, completions, projection, report = _artifacts()
         result = GATES.evaluate_run(dataset, transcript, completions, report, projection)
         launder = next(r for r in result["per_case"] if r["case_id"] == "m-launder")
         self.assertNotIn(GATES.FINDING_CLAIM_PROVENANCE_INCOMPLETE, launder["findings"])
         self.assertIn(GATES.FINDING_ANSWER_IN_PROMPT, launder["findings"])
+        self.assertEqual(result["summary"]["claim_provenance_incomplete_cases"], 0)
 
     def test_normaliser_uses_the_scorers_unicode_tables(self) -> None:
         """U+1C89 is a Unicode 16 letter: Python 3.12's unicodedata reads it
