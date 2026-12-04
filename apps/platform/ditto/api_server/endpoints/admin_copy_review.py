@@ -5,15 +5,15 @@ import hashlib
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from sqlalchemy import String, exists, false, func, or_, select
+from sqlalchemy import Boolean, String, case, exists, false, func, or_, select
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Load, undefer_group
+from sqlalchemy.orm import Load, defer, undefer_group
 from sqlalchemy.sql.elements import ColumnElement
 
 from ditto.api_models.admin_copy_review import (
@@ -28,9 +28,11 @@ from ditto.api_models.admin_copy_review import (
     AdminCopyReviewOpenResponse,
     AdminCopyReviewPrecedent,
     AdminCopyReviewPrecedentList,
+    AdminCopyReviewReferenceRelease,
     AdminCopyReviewResolveRequest,
     AdminCopyReviewResolveResponse,
     AdminDeferredReviewEvidence,
+    AdminSeasonRetestOutcome,
     AdminSourceDiffFileDetail,
     AdminSourceDiffManifest,
 )
@@ -40,6 +42,9 @@ from ditto.api_models.artifact_fetch_audit import (
 from ditto.api_models.artifact_fetch_audit import (
     ArtifactFetchAuditRow,
     ArtifactFetchRequesterSummary,
+    ValidatorArtifactFetchEndpointCount,
+    ValidatorArtifactFetchSummary,
+    ValidatorArtifactFetchValidatorCount,
 )
 from ditto.api_models.source_release_evidence import SourceReleaseEvidence
 from ditto.api_models.ticket_status import TicketStatus
@@ -50,6 +55,7 @@ from ditto.api_server.ath_review_state import (
     load_reopened_review_actions,
 )
 from ditto.api_server.dependencies import get_session, get_storage_client
+from ditto.api_server.dueling_seasons import queue_cleared_hold_retest
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.review_lineage import (
     ReviewLineageUnavailableError,
@@ -93,6 +99,13 @@ from ditto.db.queries.benchmark_rollout import (
     active_bench_version,
     open_rollout,
     preserve_desired_authority,
+)
+from ditto.db.queries.clean_board import is_automated_clear_actor
+from ditto.db.queries.copy_hold_reference import (
+    ReferencePublicRelease,
+    ReferenceReleaseQuery,
+    derive_reference_public_releases,
+    reference_release_from_provenance,
 )
 from ditto.db.queries.king_reign import get_king_reveal
 from ditto.db.queries.lease_liveness import (
@@ -186,6 +199,9 @@ async def get_agent_source_release_evidence(
 
 
 _FETCH_AUDIT_IP_DOMAIN = b"ditto-artifact-fetch-audit-ip:v1:"
+_FETCH_AUDIT_VALIDATOR_DOMAIN = b"ditto-artifact-fetch-audit-validator:v1:"
+_VALIDATOR_SUMMARY_MAX_VALIDATORS = 200
+_VALIDATOR_HOTKEY_PREFIX_LEN = 8
 _SHA256_HEX = r"^[0-9a-f]{64}$"
 
 
@@ -193,6 +209,14 @@ def _hashed_ip(address: str | None) -> str | None:
     if not address:
         return None
     return hashlib.sha256(_FETCH_AUDIT_IP_DOMAIN + address.encode()).hexdigest()[:16]
+
+
+def _validator_hotkey_digest(hotkey: str) -> tuple[str, str]:
+    prefix = hotkey[:_VALIDATOR_HOTKEY_PREFIX_LEN]
+    digest = hashlib.sha256(
+        _FETCH_AUDIT_VALIDATOR_DOMAIN + hotkey.encode()
+    ).hexdigest()[:12]
+    return prefix, digest
 
 
 @router.get("/artifact-fetch-audit", response_model=ArtifactFetchAuditView)
@@ -218,39 +242,74 @@ async def get_artifact_fetch_audit(
     reference = before or datetime.now(UTC)
     if reference.tzinfo is None:
         reference = reference.replace(tzinfo=UTC)
+    sha: str | None
+    scope: tuple[ColumnElement[bool], ...]
     if agent_id is not None:
         agent = await session.get(Agent, agent_id)
         agent_ids = [agent_id]
-        sha = agent.sha256 if agent is not None else None
+        if agent is not None:
+            sha = agent.sha256
+        else:
+            from ditto.db.models import GeneratorSubmission
+
+            gen = await session.scalar(
+                select(GeneratorSubmission)
+                .options(defer(GeneratorSubmission.source_bytes))
+                .where(GeneratorSubmission.submission_id == agent_id)
+            )
+            sha = gen.source_sha256 if gen is not None else None
+        scope = (
+            ArtifactFetchAudit.agent_id.in_(agent_ids),
+            ArtifactFetchAudit.fetched_at < reference,
+        )
     else:
+        from ditto.db.models import GeneratorSubmission
+
         sha = artifact_sha256
-        agent_ids = list(
+        agent_matches = list(
             await session.scalars(
                 select(Agent.agent_id)
                 .where(Agent.sha256 == artifact_sha256)
                 .order_by(Agent.created_at)
             )
         )
-    scope = (
-        ArtifactFetchAudit.agent_id.in_(agent_ids),
-        ArtifactFetchAudit.fetched_at < reference,
-    )
-    total = 0
-    records: list[ArtifactFetchAudit] = []
-    if agent_ids:
-        total = int(
-            await session.scalar(
-                select(func.count()).select_from(ArtifactFetchAudit).where(*scope)
-            )
-            or 0
-        )
-        records = list(
+        gen_matches = list(
             await session.scalars(
-                select(ArtifactFetchAudit)
-                .where(*scope)
-                .order_by(ArtifactFetchAudit.fetched_at, ArtifactFetchAudit.seq)
-                .limit(limit)
+                select(GeneratorSubmission.submission_id)
+                .where(GeneratorSubmission.source_sha256 == artifact_sha256)
+                .order_by(GeneratorSubmission.submitted_at)
             )
+        )
+        agent_ids = list(dict.fromkeys([*agent_matches, *gen_matches]))
+        sha_filter: ColumnElement[bool] = (
+            or_(
+                ArtifactFetchAudit.artifact_sha256 == artifact_sha256,
+                ArtifactFetchAudit.agent_id.in_(agent_ids),
+            )
+            if agent_ids
+            else (ArtifactFetchAudit.artifact_sha256 == artifact_sha256)
+        )
+        scope = (
+            sha_filter,
+            ArtifactFetchAudit.fetched_at < reference,
+        )
+    total = int(
+        await session.scalar(
+            select(func.count()).select_from(ArtifactFetchAudit).where(*scope)
+        )
+        or 0
+    )
+    records = list(
+        await session.scalars(
+            select(ArtifactFetchAudit)
+            .where(*scope)
+            .order_by(ArtifactFetchAudit.fetched_at, ArtifactFetchAudit.seq)
+            .limit(limit)
+        )
+    )
+    if agent_id is None and records:
+        agent_ids = list(
+            dict.fromkeys([*agent_ids, *(record.agent_id for record in records)])
         )
     rows: list[ArtifactFetchAuditRow] = []
     summaries: dict[tuple[str, str | None], ArtifactFetchRequesterSummary] = {}
@@ -304,6 +363,205 @@ async def get_artifact_fetch_audit(
     )
 
 
+@router.get(
+    "/artifact-fetch-audit/validator-summary",
+    response_model=ValidatorArtifactFetchSummary,
+)
+async def get_validator_artifact_fetch_summary(
+    _admin: AdminDep,
+    session: SessionDep,
+    window_days: Annotated[int, Query(ge=1, le=90)] = 30,
+    before: datetime | None = None,
+) -> ValidatorArtifactFetchSummary:
+    """Fleet-wide validator artifact fetch counts over a bounded window.
+
+    Aggregates ``artifact_fetch_audit`` rows where ``requester_kind = 'validator'``
+    and ``fetched_at`` falls inside ``[before - window_days, before)``, grouped by
+    endpoint, ``served_source``, ``served_screened_image``, and truncated
+    validator hotkey prefix/hash. Uses the partial index
+    ``artifact_fetch_audit_validator_fetched_idx`` so the read stays bounded.
+    """
+    window_end = before or datetime.now(UTC)
+    if window_end.tzinfo is None:
+        window_end = window_end.replace(tzinfo=UTC)
+    window_start = window_end - timedelta(days=window_days)
+
+    served_source_raw = ArtifactFetchAudit.detail.op("->>")("served_source")
+    served_source_expr = sa_cast(
+        case((served_source_raw == "false", False), else_=True),
+        Boolean,
+    )
+    served_image_raw = ArtifactFetchAudit.detail.op("->>")("served_screened_image")
+    served_image_expr = sa_cast(
+        case(
+            (served_image_raw == "true", True),
+            (served_image_raw == "false", False),
+            else_=None,
+        ),
+        Boolean,
+    )
+
+    scope = (
+        ArtifactFetchAudit.requester_kind == "validator",
+        ArtifactFetchAudit.fetched_at >= window_start,
+        ArtifactFetchAudit.fetched_at < window_end,
+    )
+
+    endpoint_rows = (
+        await session.execute(
+            select(
+                ArtifactFetchAudit.endpoint,
+                served_source_expr.label("served_source"),
+                served_image_expr.label("served_screened_image"),
+                func.count().label("fetch_count"),
+            )
+            .where(*scope)
+            .group_by(
+                ArtifactFetchAudit.endpoint,
+                served_source_expr,
+                served_image_expr,
+            )
+            .order_by(
+                ArtifactFetchAudit.endpoint,
+                served_source_expr.desc(),
+                served_image_expr.desc().nullslast(),
+            )
+        )
+    ).all()
+
+    total_fetches = 0
+    served_source_true_count = 0
+    served_source_false_count = 0
+    served_screened_image_true_count = 0
+    served_screened_image_false_count = 0
+    served_screened_image_unknown_count = 0
+    by_endpoint: list[ValidatorArtifactFetchEndpointCount] = []
+    for row in endpoint_rows:
+        count = int(row.fetch_count)
+        served_source = bool(row.served_source)
+        served_image = (
+            None
+            if row.served_screened_image is None
+            else bool(row.served_screened_image)
+        )
+        total_fetches += count
+        if served_source:
+            served_source_true_count += count
+        else:
+            served_source_false_count += count
+        if served_image is True:
+            served_screened_image_true_count += count
+        elif served_image is False:
+            served_screened_image_false_count += count
+        else:
+            served_screened_image_unknown_count += count
+        by_endpoint.append(
+            ValidatorArtifactFetchEndpointCount(
+                endpoint=str(row.endpoint),
+                served_source=served_source,
+                served_screened_image=served_image,
+                fetch_count=count,
+            )
+        )
+
+    validator_rows = (
+        await session.execute(
+            select(
+                ArtifactFetchAudit.requester_id,
+                served_source_expr.label("served_source"),
+                served_image_expr.label("served_screened_image"),
+                func.count().label("fetch_count"),
+                func.min(ArtifactFetchAudit.fetched_at).label("first_fetched_at"),
+                func.max(ArtifactFetchAudit.fetched_at).label("last_fetched_at"),
+            )
+            .where(*scope, ArtifactFetchAudit.requester_id.is_not(None))
+            .group_by(
+                ArtifactFetchAudit.requester_id,
+                served_source_expr,
+                served_image_expr,
+            )
+        )
+    ).all()
+
+    by_validator_map: dict[tuple[str, str], ValidatorArtifactFetchValidatorCount] = {}
+    for vrow in validator_rows:
+        requester_id = str(vrow.requester_id)
+        prefix, digest = _validator_hotkey_digest(requester_id)
+        count = int(vrow.fetch_count)
+        served_source = bool(vrow.served_source)
+        served_image = (
+            None
+            if vrow.served_screened_image is None
+            else bool(vrow.served_screened_image)
+        )
+        first_at = cast(datetime, vrow.first_fetched_at)
+        last_at = cast(datetime, vrow.last_fetched_at)
+        if first_at.tzinfo is None:
+            first_at = first_at.replace(tzinfo=UTC)
+        if last_at.tzinfo is None:
+            last_at = last_at.replace(tzinfo=UTC)
+        key = (prefix, digest)
+        entry = by_validator_map.get(key)
+        if entry is None:
+            by_validator_map[key] = ValidatorArtifactFetchValidatorCount(
+                validator_hotkey_prefix=prefix,
+                validator_hotkey_hash=digest,
+                total_fetches=count,
+                served_source_true_count=count if served_source else 0,
+                served_source_false_count=0 if served_source else count,
+                served_screened_image_true_count=count if served_image is True else 0,
+                served_screened_image_false_count=count if served_image is False else 0,
+                served_screened_image_unknown_count=count
+                if served_image is None
+                else 0,
+                first_fetched_at=first_at,
+                last_fetched_at=last_at,
+            )
+        else:
+            entry.total_fetches += count
+            if served_source:
+                entry.served_source_true_count += count
+            else:
+                entry.served_source_false_count += count
+            if served_image is True:
+                entry.served_screened_image_true_count += count
+            elif served_image is False:
+                entry.served_screened_image_false_count += count
+            else:
+                entry.served_screened_image_unknown_count += count
+            if first_at < entry.first_fetched_at:
+                entry.first_fetched_at = first_at
+            if last_at > entry.last_fetched_at:
+                entry.last_fetched_at = last_at
+
+    sorted_validators = sorted(
+        by_validator_map.values(),
+        key=lambda item: (
+            -item.served_source_true_count,
+            -item.total_fetches,
+            item.validator_hotkey_hash,
+        ),
+    )
+    distinct_validator_count = len(sorted_validators)
+    validators_truncated = distinct_validator_count > _VALIDATOR_SUMMARY_MAX_VALIDATORS
+    return ValidatorArtifactFetchSummary(
+        requester_kind="validator",
+        window_days=window_days,
+        window_start=window_start,
+        window_end=window_end,
+        total_fetches=total_fetches,
+        served_source_true_count=served_source_true_count,
+        served_source_false_count=served_source_false_count,
+        served_screened_image_true_count=served_screened_image_true_count,
+        served_screened_image_false_count=served_screened_image_false_count,
+        served_screened_image_unknown_count=served_screened_image_unknown_count,
+        distinct_validator_count=distinct_validator_count,
+        validators_truncated=validators_truncated,
+        by_endpoint=by_endpoint,
+        by_validator=sorted_validators[:_VALIDATOR_SUMMARY_MAX_VALIDATORS],
+    )
+
+
 def _fingerprint_versions(evidence: dict) -> dict[str, int | str | None]:
     return {
         "lexical": evidence.get("content_fingerprint_version"),
@@ -345,6 +603,7 @@ def _item(
     miner_coldkey: str | None = None,
     duplicate_of_coldkey: str | None = None,
     actions: list[AthReviewAction] | None = None,
+    reference_release: ReferencePublicRelease | None = None,
 ) -> AdminCopyReviewItem:
     provenance = review.algorithm_provenance
     review_kind = provenance.get("review_kind")
@@ -415,9 +674,52 @@ def _item(
             duplicate_of_coldkey=duplicate_of_coldkey if matched else None,
             duplicate_of_submitted_at=matched.created_at if matched else None,
             deferred_review=deferred_review,
+            reference_public_release=(
+                AdminCopyReviewReferenceRelease(
+                    reference_agent_id=reference_release.reference_agent_id,
+                    published_at=reference_release.published_at,
+                    public_before_upload=reference_release.public_before_upload,
+                    source=reference_release.source,
+                )
+                if reference_release is not None
+                else None
+            ),
         ),
         current_comparison=comparison,
     )
+
+
+async def _reference_releases(
+    session: AsyncSession, row_pairs: list[tuple[AthReview, Agent]]
+) -> dict[UUID, ReferencePublicRelease]:
+    """Each hold's reference publication, keyed by ``review_id`` (SN-499).
+
+    A hold opened since SN-499 recorded it at open. Older holds derive it from
+    the release ledger under the policy in force at their upload, in one
+    batched read for the whole set rather than one per hold. Rows without a
+    reference are absent.
+    """
+    releases: dict[UUID, ReferencePublicRelease] = {}
+    pending: list[ReferenceReleaseQuery] = []
+    for review, agent in row_pairs:
+        reference = review.original_duplicate_of
+        if reference is None:
+            continue
+        recorded = reference_release_from_provenance(review.algorithm_provenance)
+        if recorded is not None and recorded.reference_agent_id == reference:
+            releases[review.review_id] = recorded
+            continue
+        pending.append(
+            ReferenceReleaseQuery(
+                key=review.review_id,
+                reference_agent_id=reference,
+                held_uploaded_at=agent.created_at,
+            )
+        )
+    derived = await derive_reference_public_releases(session, pending)
+    for query in pending:
+        releases[cast(UUID, query.key)] = derived[query.key]
+    return releases
 
 
 def _audit(
@@ -428,6 +730,7 @@ def _audit(
     *,
     miner_coldkey: str | None = None,
     duplicate_of_coldkey: str | None = None,
+    reference_release: ReferencePublicRelease | None = None,
 ) -> AdminCopyReviewAudit:
     evidence = review.original_evidence
     provenance = review.algorithm_provenance
@@ -455,6 +758,7 @@ def _audit(
             miner_coldkey=miner_coldkey,
             duplicate_of_coldkey=duplicate_of_coldkey,
             actions=list(actions or []),
+            reference_release=reference_release,
         ),
         agent_status=agent.status.value,
         held_artifact_sha256=held_artifact_sha256,
@@ -729,7 +1033,15 @@ async def list_copy_reviews(
         "copy", "benchmark_overfit", "deferred_source_review", "anomalous_score"
     ]
     | None = None,
+    order: Literal["oldest", "public_reference_first"] = "oldest",
 ) -> AdminCopyReviewList:
+    if order == "public_reference_first" and status != "pending":
+        # The priority tier is a queue order. Resolved history has no queue,
+        # and sorting all of it in Python would be unbounded.
+        raise HTTPException(
+            status_code=400,
+            detail="order=public_reference_first applies to status=pending only",
+        )
     active_version = await active_bench_version(session)
     rollout = await open_rollout(session)
     rollout_version = (
@@ -785,13 +1097,51 @@ async def list_copy_reviews(
             func.coalesce(AthReview.reopened_at, AthReview.opened_at).asc(),
             AthReview.review_id.asc(),
         )
-        .limit(limit)
-        .offset(offset)
     )
-    if with_comparisons:
-        stmt = stmt.options(Load(Agent).undefer_group("anticopy"))
-    rows = (await session.execute(stmt)).all()
-    row_pairs = [(review, agent) for review, agent in rows]
+    if order == "public_reference_first":
+        # SN-499: forks of a public release are usually the fastest ruling
+        # and the most disputed wait. The pending queue is at most one row
+        # per held agent, so it is ranked whole and then paged. The sort is
+        # stable, so each tier stays oldest first. The ranking scan never
+        # loads the comparison-only fingerprint columns; they are reloaded
+        # below for just the rows the page returns.
+        every_pending = [
+            (review, agent) for review, agent in (await session.execute(stmt)).all()
+        ]
+        references = await _reference_releases(session, every_pending)
+        every_pending.sort(
+            key=lambda pair: (
+                not (
+                    (release := references.get(pair[0].review_id)) is not None
+                    and release.public_before_upload
+                )
+            )
+        )
+        row_pairs = every_pending[offset : offset + limit]
+        if with_comparisons and row_pairs:
+            page_ids = [review.review_id for review, _agent in row_pairs]
+            loaded = {
+                review.review_id: (review, agent)
+                for review, agent in (
+                    await session.execute(
+                        stmt.where(AthReview.review_id.in_(page_ids))
+                        .options(Load(Agent).undefer_group("anticopy"))
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            }
+            # A review resolved between the scan and this reload no longer
+            # matches the pending filter; drop it rather than fail the page.
+            row_pairs = [
+                loaded[review_id] for review_id in page_ids if review_id in loaded
+            ]
+    else:
+        page_stmt = stmt.limit(limit).offset(offset)
+        if with_comparisons:
+            page_stmt = page_stmt.options(Load(Agent).undefer_group("anticopy"))
+        rows = (await session.execute(page_stmt)).all()
+        row_pairs = [(review, agent) for review, agent in rows]
+        references = await _reference_releases(session, row_pairs)
     matched = await _matched_agents(
         session,
         [review for review, _ in row_pairs],
@@ -828,6 +1178,7 @@ async def list_copy_reviews(
                     else None
                 ),
                 actions=reopen_actions.get(review.review_id),
+                reference_release=references.get(review.review_id),
             )
             for review, agent in row_pairs
         ],
@@ -835,6 +1186,7 @@ async def list_copy_reviews(
         limit=limit,
         offset=offset,
         review_kind=review_kind,
+        order=order,
         generation=generation,
         active_bench_version=active_version,
         rollout_bench_version=rollout_version,
@@ -937,6 +1289,9 @@ async def get_copy_review(
         actions=(await load_reopened_review_actions(session, [review])).get(
             review.review_id
         ),
+        reference_release=(await _reference_releases(session, [(review, agent)])).get(
+            review.review_id
+        ),
     )
 
 
@@ -965,6 +1320,9 @@ async def get_copy_review_audit(
         actions,
         miner_coldkey=candidate_coldkey,
         duplicate_of_coldkey=reference_coldkey,
+        reference_release=(await _reference_releases(session, [(review, agent)])).get(
+            review.review_id
+        ),
     )
 
 
@@ -1130,8 +1488,12 @@ async def open_review(
                 )
             if existing.status != "resolved":
                 raise HTTPException(status_code=409, detail="ATH review already exists")
+            # A stranded review closed behind a terminal agent (SN-434) did
+            # not ban it, so it is not a reject this path can withdraw.
             reconsidering_rejection = (
-                existing.resolution == "reject" and agent.status == AgentStatus.BANNED
+                existing.resolution == "reject"
+                and agent.status == AgentStatus.BANNED
+                and "terminal_close" not in (existing.algorithm_provenance or {})
             )
             if agent.status not in openable and not reconsidering_rejection:
                 raise HTTPException(
@@ -1406,6 +1768,27 @@ async def resolve_copy_review(
             )
         )
         await session.flush()
+    season_retest: AdminSeasonRetestOutcome | None = None
+    if canonical == "clear":
+        # Its own transaction, after the clear commits: the audit chain lock
+        # is never taken while the agent row lock is held, and a failed
+        # re-test write can never undo the ruling. A clear whose re-test did
+        # not land is still caught by the next boundary's off-board catch-up.
+        async with session.begin():
+            season_retest = AdminSeasonRetestOutcome.model_validate(
+                await queue_cleared_hold_retest(
+                    session,
+                    agent_id=agent_id,
+                    review_id=review.review_id,
+                    now=datetime.now(UTC),
+                )
+            )
+        logger.info(
+            "ATH clear %s by %s: season re-test %s",
+            agent_id,
+            actor,
+            season_retest.model_dump(exclude_none=True),
+        )
     candidate_coldkey, reference_coldkey = await _review_coldkeys(
         session, agent, matched
     )
@@ -1420,6 +1803,7 @@ async def resolve_copy_review(
         agent_status=agent.status.value,
         idempotent=False,
         reconciled_quarantine_ids=reconciled_quarantine_ids,
+        season_retest=season_retest,
     )
 
 
@@ -1490,6 +1874,63 @@ async def attest_review(
             select(AthReview).where(AthReview.agent_id == agent_id).with_for_update()
         )
         scored_or_live = agent.status in (AgentStatus.SCORED, AgentStatus.LIVE)
+        if (
+            existing is not None
+            and existing.status == "resolved"
+            and existing.resolution == "clear"
+            and scored_or_live
+            and is_automated_clear_actor(existing.resolved_by)
+        ):
+            # An owner-link or platform auto-clear is not a board review
+            # (#2911). Promote it in place to this operator's attestation:
+            # the row stays resolved clear and the agent never leaves the
+            # board, and the action log keeps what it was promoted from.
+            now = datetime.now(UTC)
+            promoted_from = {
+                "promoted_from_actor": existing.resolved_by,
+                "promoted_from_resolved_at": (
+                    existing.resolved_at.isoformat()
+                    if existing.resolved_at is not None
+                    else None
+                ),
+                "promoted_from_reason": existing.resolution_reason,
+            }
+            existing.resolved_by = actor
+            existing.resolved_at = now
+            existing.resolution_reason = payload.reason
+            session.add(
+                AthReviewAction(
+                    action_id=uuid4(),
+                    review_id=existing.review_id,
+                    action="clear",
+                    reason=payload.reason,
+                    actor=actor,
+                    evidence={
+                        "sha256": agent.sha256,
+                        "score_count": score_count,
+                        "previous_status": agent.status.value,
+                        "hold_free": True,
+                        "board_attestation": True,
+                        **promoted_from,
+                    },
+                    created_at=now,
+                )
+            )
+            await session.flush()
+            promoted_actions = await _review_actions(session, existing.review_id)
+            candidate_coldkey, _reference_coldkey = await _review_coldkeys(
+                session, agent, None
+            )
+            return AdminCopyReviewResolveResponse(
+                review=_item(
+                    existing,
+                    agent,
+                    actions=promoted_actions,
+                    miner_coldkey=candidate_coldkey,
+                ),
+                agent_status=agent.status.value,
+                idempotent=False,
+            )
         if existing is not None:
             if (
                 existing.status == "resolved"

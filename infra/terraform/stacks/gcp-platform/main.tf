@@ -67,13 +67,14 @@ locals {
 
 # --- Network: dedicated VPC + subnet + Cloud NAT (for the private PG VM) ---
 module "network" {
-  source       = "../../modules/network/gcp"
-  project      = var.project
-  region       = var.region
-  network_name = "ditto-platform-net"
-  subnet_name  = "ditto-platform-${var.region}"
-  subnet_cidr  = var.subnet_cidr
-  enable_nat   = true
+  source           = "../../modules/network/gcp"
+  project          = var.project
+  region           = var.region
+  network_name     = "ditto-platform-net"
+  subnet_name      = "ditto-platform-${var.region}"
+  subnet_cidr      = var.subnet_cidr
+  enable_nat       = true
+  enable_flow_logs = true
 }
 
 # Public HTTP/HTTPS ingress to the app VMs. Caddy on each VM terminates TLS on
@@ -581,6 +582,20 @@ resource "google_secret_manager_secret" "backblaze_application_key" {
 resource "google_secret_manager_secret" "backroom_platform_operator_proof" {
   project   = var.project
   secret_id = "backroom-platform-operator-proof"
+  replication {
+    auto {}
+  }
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+# Empty container: the trial key is installed separately and never enters
+# Terraform state. The relay remains off until a bounded operator binding and
+# Backroom percentage are both configured.
+resource "google_secret_manager_secret" "danilabs_trial_key" {
+  project   = var.project
+  secret_id = "platform-danilabs-trial-key"
   replication {
     auto {}
   }

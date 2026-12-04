@@ -1,3 +1,4 @@
+import { ARCHIVE_CHUNK_TIMEOUT_MS, archiveChunkSchema } from '../lib/admin.schemas'
 import {
   closeGeneratorRoundInputSchema,
   defaultGeneratorResponseSchema,
@@ -10,6 +11,8 @@ import {
   generatorRoundTickSchema,
   generatorScorerStatusSchema,
   listGeneratorRoundsInputSchema,
+  generatorPrescreenListSchema,
+  listGeneratorPrescreensInputSchema,
   registerDefaultGeneratorInputSchema,
   defaultGeneratorUploadResponseSchema,
   tickGeneratorRoundsInputSchema,
@@ -23,9 +26,19 @@ import {
   generatorRunIdInputSchema,
   generatorSettingsControlSchema,
   generatorSettingsRevisionSchema,
+  generatorSourceArchiveInputSchema,
+  generatorSourceExcerptInputSchema,
+  generatorSourceExcerptSchema,
+  generatorSourceListingSchema,
+  generatorSourceSearchInputSchema,
+  generatorSourceSearchResultSchema,
   generatorSubmissionDetailSchema,
   generatorSubmissionIdInputSchema,
   generatorSubmissionListSchema,
+  generatorUnreleasedCopySignalInputSchema,
+  generatorUnreleasedCopySignalListSchema,
+  generatorUnreleasedCopySignalSchema,
+  generatorUnreleasedCopySignalsInputSchema,
   generatorPromotionInputSchema,
   listGeneratorSubmissionsInputSchema,
   rejectGeneratorInputSchema,
@@ -33,15 +46,27 @@ import {
   rescoreGeneratorInputSchema,
   rotateGeneratorProbeInputSchema,
   setGeneratorSettingsInputSchema,
+  generatorFrontierAffectedReportSchema,
+  generatorFrontierAuditDetailSchema,
+  generatorFrontierAuditInputSchema,
+  generatorFrontierAuditListSchema,
+  generatorFrontierSchema,
+  listGeneratorFrontierAffectedInputSchema,
+  listGeneratorFrontierAuditsInputSchema,
+  reselectGeneratorFrontierAffectedInputSchema,
+  rerunGeneratorFrontierInputSchema,
+  ruleGeneratorFrontierAuditInputSchema,
+  settleGeneratorFrontierInputSchema,
   GENERATOR_SETTINGS_SCOPE,
 } from '../lib/generator-competition.schemas'
 import { PlatformAdminError, platformAdminRequest } from './ditto.server'
 
 // Shadow generator competition operator surface. Reads are plain admin GETs
 // over Platform's /admin/generator-competition endpoints plus the public
-// board. Generator source never crosses this boundary (Platform does not serve
-// it to admins), a run's seeds appear only after it finished, probe seeds are
-// never served at all, and a round's secret only after its privacy window.
+// board. Generator source crosses this boundary only through the source
+// reads below (artifact scope; Platform audits each one under the operator's
+// actor), a run's seeds appear only after it finished, probe seeds are never
+// served at all, and a round's secret only after its privacy window.
 
 const BASE = '/api/v1/admin/generator-competition'
 
@@ -135,10 +160,102 @@ export async function fetchGeneratorSubmission(rawInput: unknown) {
   )
 }
 
+export async function fetchGeneratorUnreleasedCopySignals(rawInput: unknown) {
+  const input = generatorUnreleasedCopySignalsInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    flagged_only: String(input.flaggedOnly),
+    min_score: String(input.minScore),
+    limit: String(input.limit),
+    offset: String(input.offset),
+  })
+  return generatorUnreleasedCopySignalListSchema.parse(
+    await platformAdminRequest(`${BASE}/unreleased-copy/signals?${params}`),
+  )
+}
+
+export async function fetchGeneratorUnreleasedCopySignal(rawInput: unknown) {
+  const input = generatorUnreleasedCopySignalInputSchema.parse(rawInput)
+  const params = new URLSearchParams()
+  if (input.live) params.set('live', 'true')
+  const suffix = params.size > 0 ? `?${params}` : ''
+  return generatorUnreleasedCopySignalSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/unreleased-copy/submissions/${encodeURIComponent(input.submissionId)}${suffix}`,
+    ),
+  )
+}
+
 export async function fetchGeneratorRun(rawInput: unknown) {
   const { runId } = generatorRunIdInputSchema.parse(rawInput)
   return generatorRunDetailSchema.parse(
     await platformAdminRequest(`${BASE}/runs/${encodeURIComponent(runId)}`),
+  )
+}
+
+export async function fetchGeneratorSourceFiles(rawInput: unknown, actor: string) {
+  const { submissionId } = generatorSubmissionIdInputSchema.parse(rawInput)
+  return generatorSourceListingSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/submissions/${encodeURIComponent(submissionId)}/source-files`,
+      { actor },
+    ),
+  )
+}
+
+// The exact stored archive (any status, any version), as one digest-verified
+// base64 chunk. Platform audits every chunk under the operator actor.
+export async function downloadGeneratorSourceArchive(rawInput: unknown, actor: string) {
+  const input = generatorSourceArchiveInputSchema.parse(rawInput)
+  const query = new URLSearchParams({
+    offset: String(input.offset),
+    max_bytes: String(input.maxBytes),
+  })
+  return archiveChunkSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/submissions/${encodeURIComponent(input.submissionId)}/source-archive?${query}`,
+      { actor, timeoutMs: ARCHIVE_CHUNK_TIMEOUT_MS },
+    ),
+  )
+}
+
+export async function fetchGeneratorSourceExcerpt(rawInput: unknown, actor: string) {
+  const input = generatorSourceExcerptInputSchema.parse(rawInput)
+  const query = new URLSearchParams({
+    path: input.path,
+    start_line: String(input.startLine),
+    end_line: String(input.endLine),
+  })
+  return generatorSourceExcerptSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/submissions/${encodeURIComponent(input.submissionId)}/source-file?${query}`,
+      { actor },
+    ),
+  )
+}
+
+// Paging is server-side, as for screening source: Platform scans the whole
+// archive, orders matches by (path, line) and returns the requested window.
+export async function searchGeneratorSource(
+  rawInput: unknown,
+  actor: string,
+  limit: number,
+  offset: number,
+) {
+  const input = generatorSourceSearchInputSchema.parse(rawInput)
+  const query = new URLSearchParams({
+    pattern: input.pattern,
+    mode: input.mode,
+    ignore_case: String(input.ignoreCase),
+    context: String(input.context),
+    limit: String(limit),
+    offset: String(offset),
+  })
+  if (input.pathGlob) query.set('path_glob', input.pathGlob)
+  return generatorSourceSearchResultSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/submissions/${encodeURIComponent(input.submissionId)}/source-search?${query}`,
+      { actor },
+    ),
   )
 }
 
@@ -259,6 +376,13 @@ export async function listGeneratorRounds(rawInput: unknown) {
   const { limit, offset } = listGeneratorRoundsInputSchema.parse(rawInput)
   return generatorRoundListSchema.parse(
     await platformAdminRequest(`${BASE}/rounds?limit=${limit}&offset=${offset}`),
+  )
+}
+
+export async function listGeneratorPrescreens(rawInput: unknown) {
+  const { limit, offset } = listGeneratorPrescreensInputSchema.parse(rawInput)
+  return generatorPrescreenListSchema.parse(
+    await platformAdminRequest(`${BASE}/prescreens?limit=${limit}&offset=${offset}`),
   )
 }
 
@@ -396,6 +520,167 @@ export async function registerDefaultGenerator(rawInput: unknown, actor: string)
           reason: input.reason,
           actor,
           confirmation: input.confirmation,
+        },
+      }),
+    ),
+  )
+}
+
+// --- frontier cases ----------------------------------------------------------
+
+type FrontierWriteKind = 'rule' | 'settle' | 'rerun' | 'reselect'
+
+// Keep Platform's refusal text and name what was not applied. A 409 is a
+// state conflict (already ruled or settled, no open audit, a case outside the
+// sample, a wrong confirmation): re-read the lane. A 422 is the request
+// itself (a short reason, malformed case ids): correct it; re-reading fixes
+// nothing.
+export function frontierRefusal(kind: FrontierWriteKind, cause: unknown) {
+  if (!(cause instanceof PlatformAdminError)) return null
+  if (cause.status !== 409 && cause.status !== 422) return null
+  const nothing =
+    kind === 'rule'
+      ? 'Nothing was ruled'
+      : kind === 'rerun'
+        ? 'Nothing was re-run'
+        : kind === 'reselect'
+          ? 'Nothing was re-selected'
+          : 'Nothing was settled'
+  const recovery =
+    cause.status === 422
+      ? kind === 'rule'
+        ? 'correct the refused fields (a reason of at least 8 characters, invalidCaseIds a list of round case ids) and resubmit.'
+        : 'correct the refused fields (a reason of at least 8 characters) and resubmit.'
+      : kind === 'rule'
+        ? 're-read get_generator_round_frontier and get_generator_frontier_audit: the audit may already be ruled or the round settled, and an invalid ruling may name only cases from the sample; resubmit with the exact confirmation they imply.'
+        : kind === 'rerun'
+          ? 're-read get_generator_round_frontier: only held or zero-credit settled rounds with no live oracle lease can be re-run.'
+          : kind === 'reselect'
+            ? 're-read preview_generator_frontier_affected_datasets: check blockers (mode, frontier_enabled, challenger_columns) and pass the exact confirmation phrase with dryRun=false.'
+            : 're-read get_generator_round_frontier: the round may already be settled or have no frontier lane.'
+  return new Error(`${cause.message}. ${nothing}: ${recovery}`)
+}
+
+async function frontierWrite<T>(
+  kind: FrontierWriteKind,
+  operation: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await operation()
+  } catch (cause) {
+    throw frontierRefusal(kind, cause) ?? cause
+  }
+}
+
+export async function listGeneratorFrontierAudits(rawInput: unknown) {
+  const { includeRuled, limit, offset } = listGeneratorFrontierAuditsInputSchema.parse(rawInput)
+  return generatorFrontierAuditListSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/frontier/audits?include_ruled=${includeRuled}&limit=${limit}&offset=${offset}`,
+    ),
+  )
+}
+
+export async function fetchGeneratorRoundFrontier(rawInput: unknown) {
+  const { roundIndex } = generatorRoundIndexInputSchema.parse(rawInput)
+  return generatorFrontierSchema.parse(
+    await platformAdminRequest(`${BASE}/rounds/${roundIndex}/frontier`),
+  )
+}
+
+export async function fetchGeneratorFrontierAudit(rawInput: unknown) {
+  const { roundIndex, columnId, q } = generatorFrontierAuditInputSchema.parse(rawInput)
+  const query = q ? `?q=${encodeURIComponent(q)}` : ''
+  return generatorFrontierAuditDetailSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/rounds/${roundIndex}/frontier/audits/${encodeURIComponent(columnId)}${query}`,
+    ),
+  )
+}
+
+export async function ruleGeneratorFrontierAudit(rawInput: unknown, actor: string) {
+  const input = ruleGeneratorFrontierAuditInputSchema.parse(rawInput)
+  return frontierWrite('rule', async () =>
+    generatorFrontierSchema.parse(
+      await platformAdminRequest(
+        `${BASE}/rounds/${input.roundIndex}/frontier/audits/${encodeURIComponent(input.columnId)}`,
+        {
+          method: 'POST',
+          actor,
+          body: {
+            valid: input.valid,
+            invalid_case_ids: input.invalidCaseIds,
+            reason: input.reason,
+            actor,
+            confirmation: input.confirmation,
+          },
+        },
+      ),
+    ),
+  )
+}
+
+export async function settleGeneratorRoundFrontier(rawInput: unknown, actor: string) {
+  const input = settleGeneratorFrontierInputSchema.parse(rawInput)
+  return frontierWrite('settle', async () =>
+    generatorFrontierSchema.parse(
+      await platformAdminRequest(`${BASE}/rounds/${input.roundIndex}/frontier/settle`, {
+        method: 'POST',
+        actor,
+        body: { reason: input.reason, actor, confirmation: input.confirmation },
+      }),
+    ),
+  )
+}
+
+export async function rerunGeneratorRoundFrontier(rawInput: unknown, actor: string) {
+  const input = rerunGeneratorFrontierInputSchema.parse(rawInput)
+  return frontierWrite('rerun', async () =>
+    generatorFrontierSchema.parse(
+      await platformAdminRequest(`${BASE}/rounds/${input.roundIndex}/frontier/rerun`, {
+        method: 'POST',
+        actor,
+        body: {
+          reason: input.reason,
+          actor,
+          confirmation: input.confirmation,
+          ...(input.replaceSettled ? { replace_settled: true } : {}),
+        },
+      }),
+    ),
+  )
+}
+
+export async function fetchGeneratorFrontierAffectedDatasets(rawInput: unknown) {
+  const input = listGeneratorFrontierAffectedInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    max_datasets: String(input.maxDatasets),
+    include_no_frontier_lane: String(input.includeNoFrontierLane),
+  })
+  if (input.minRoundIndex !== undefined) params.set('min_round_index', String(input.minRoundIndex))
+  if (input.maxRoundIndex !== undefined) params.set('max_round_index', String(input.maxRoundIndex))
+  return generatorFrontierAffectedReportSchema.parse(
+    await platformAdminRequest(`${BASE}/frontier/affected-datasets?${params}`),
+  )
+}
+
+export async function reselectGeneratorFrontierAffectedDatasets(rawInput: unknown, actor: string) {
+  const input = reselectGeneratorFrontierAffectedInputSchema.parse(rawInput)
+  return frontierWrite('reselect', async () =>
+    generatorFrontierAffectedReportSchema.parse(
+      await platformAdminRequest(`${BASE}/frontier/reselect-affected`, {
+        method: 'POST',
+        actor,
+        body: {
+          dry_run: input.dryRun,
+          max_datasets: input.maxDatasets,
+          ...(input.minRoundIndex !== undefined ? { min_round_index: input.minRoundIndex } : {}),
+          ...(input.maxRoundIndex !== undefined ? { max_round_index: input.maxRoundIndex } : {}),
+          include_no_frontier_lane: input.includeNoFrontierLane,
+          ...(input.submissionIds !== undefined ? { submission_ids: input.submissionIds } : {}),
+          reason: input.reason,
+          actor,
+          ...(input.confirmation !== undefined ? { confirmation: input.confirmation } : {}),
         },
       }),
     ),

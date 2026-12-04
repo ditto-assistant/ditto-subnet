@@ -179,7 +179,12 @@ async def test_link_binds_verified_ditto_identity_to_the_session_hotkey(
 
     before = await client.get("/api/v1/me/ditto-link", headers=auth)
     assert before.status_code == 200
-    assert before.json() == {"enabled": True, "link": None}
+    assert before.json() == {
+        "enabled": True,
+        "allow_spend_scope": False,
+        "link": None,
+        "coldkey_link": None,
+    }
 
     started = await client.post(
         "/api/v1/me/ditto-link/start",
@@ -400,7 +405,12 @@ async def test_link_endpoints_are_inert_until_configured(
     auth = {"authorization": f"Bearer {await _sign_in(client, alice)}"}
     status = await client.get("/api/v1/me/ditto-link", headers=auth)
     assert status.status_code == 200
-    assert status.json() == {"enabled": False, "link": None}
+    assert status.json() == {
+        "enabled": False,
+        "allow_spend_scope": False,
+        "link": None,
+        "coldkey_link": None,
+    }
     started = await client.post("/api/v1/me/ditto-link/start", headers=auth, json={})
     assert started.status_code == 503
     anonymous = await client.post("/api/v1/me/ditto-link/start", json={})

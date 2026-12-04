@@ -459,6 +459,94 @@ func TestCleanupStaleRemovesOnlyOwnedExplicitResources(t *testing.T) {
 	}
 }
 
+func TestStopRetainingImageRemovesIsolatedNetworkWithDocker29Output(t *testing.T) {
+	d := NewLocalDocker()
+	var calls [][]string
+	d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string(nil), args...))
+		switch {
+		case reflect.DeepEqual(args, []string{"rm", "-f", "container-123"}):
+			return []byte("container-123\n"), nil
+		case reflect.DeepEqual(args, []string{"inspect", "--format", "{{.Id}}", "container-123"}):
+			// Docker CLI 29.9+ emits lowercase "error: no such object:".
+			return []byte("\nerror: no such object: container-123\n"), errors.New("exit status 1")
+		case reflect.DeepEqual(args, []string{"network", "rm", "ditto-job-abcdef0123456789"}):
+			return []byte("ditto-job-abcdef0123456789\n"), nil
+		case reflect.DeepEqual(args, []string{"network", "inspect", "ditto-job-abcdef0123456789"}):
+			return []byte("[]\nError response from daemon: network ditto-job-abcdef0123456789 not found\n"), errors.New("exit status 1")
+		default:
+			t.Fatalf("unexpected docker command: %v", args)
+			return nil, nil
+		}
+	}
+
+	err := d.StopRetainingImage(context.Background(), &Handle{
+		ContainerID: "container-123",
+		NetworkName: "ditto-job-abcdef0123456789",
+	})
+	if err != nil {
+		t.Fatalf("StopRetainingImage failed on Docker 29 lowercase inspect output: %v", err)
+	}
+	if len(calls) != 4 {
+		t.Fatalf("expected rm, inspect, network rm, network inspect; got %v", calls)
+	}
+}
+
+func TestStopRetainingImageAcceptsAlreadyRemovedResourcesCaseInsensitively(t *testing.T) {
+	d := NewLocalDocker()
+	d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
+		switch {
+		case reflect.DeepEqual(args, []string{"rm", "-f", "container-gone"}):
+			return []byte("Error response from daemon: no such container: container-gone\n"), errors.New("exit status 1")
+		case reflect.DeepEqual(args, []string{"inspect", "--format", "{{.Id}}", "container-gone"}):
+			return []byte("error: no such object: container-gone\n"), errors.New("exit status 1")
+		case reflect.DeepEqual(args, []string{"network", "rm", "ditto-job-gone"}):
+			return []byte("Error response from daemon: network ditto-job-gone not found\n"), errors.New("exit status 1")
+		case reflect.DeepEqual(args, []string{"network", "inspect", "ditto-job-gone"}):
+			return []byte("[]\nError response from daemon: network ditto-job-gone not found\n"), errors.New("exit status 1")
+		default:
+			t.Fatalf("unexpected docker command: %v", args)
+			return nil, nil
+		}
+	}
+
+	err := d.StopRetainingImage(context.Background(), &Handle{
+		ContainerID: "container-gone",
+		NetworkName: "ditto-job-gone",
+	})
+	if err != nil {
+		t.Fatalf("StopRetainingImage rejected already-removed container/network: %v", err)
+	}
+}
+
+func TestStopRetainingImageFailsClosedWhenContainerRemovalNotConfirmed(t *testing.T) {
+	d := NewLocalDocker()
+	var calls [][]string
+	d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string(nil), args...))
+		switch {
+		case reflect.DeepEqual(args, []string{"rm", "-f", "container-stuck"}):
+			return nil, nil
+		case reflect.DeepEqual(args, []string{"inspect", "--format", "{{.Id}}", "container-stuck"}):
+			return []byte("Cannot connect to the Docker daemon\n"), errors.New("exit status 1")
+		default:
+			t.Fatalf("unexpected docker command after failed container verification: %v", args)
+			return nil, nil
+		}
+	}
+
+	err := d.StopRetainingImage(context.Background(), &Handle{
+		ContainerID: "container-stuck",
+		NetworkName: "ditto-job-stuck",
+	})
+	if err == nil {
+		t.Fatal("expected error when container removal could not be verified")
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected stop after failed container verification, got %v", calls)
+	}
+}
+
 // --- container log capture (benchmark failure evidence) ---------------------
 
 func TestLogsReturnsBoundedTailOfContainerOutput(t *testing.T) {

@@ -321,7 +321,7 @@ async def _audit(
                 _entry(
                     "transfer_reconciled",
                     reconciliation.actor,
-                    None,
+                    reconciliation.reason,
                     f"transfer {transfer.transfer_id} round {transfer.round}: "
                     f"{reconciliation.state}{requested}",
                     reconciliation.recorded_at,

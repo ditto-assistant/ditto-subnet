@@ -113,18 +113,27 @@ export const bountyApprovalInputSchema = z.object({
   policyRevision: z.number().int().min(1),
   confirmation,
 })
+const blockHash = z.string().regex(/^0x[0-9a-f]{64}$/)
+export const bountyChainReceiptSchema = z.object({
+  block_hash: blockHash,
+  block_number: z.number().int().min(1),
+  extrinsic_index: z.number().int().min(0),
+})
 export const bountyDispatchInputSchema = z.object({
   claimId: uuid,
   obligationId: uuid,
   round: z.number().int().min(1).max(1000),
-  // Required: an omitted outcome must never become a confirmed transfer.
-  rehearsalOutcome: z.enum(['confirmed', 'failed', 'unknown']),
+  // Required for rehearsal obligations; omit for live manual-chain obligations.
+  rehearsalOutcome: z.enum(['confirmed', 'failed', 'unknown']).optional(),
   confirmation,
 })
 export const bountyReconcileInputSchema = z.object({
   claimId: uuid,
   transferId: uuid,
-  rehearsalOutcome: z.enum(['confirmed', 'failed', 'expired', 'unknown']),
+  rehearsalOutcome: z.enum(['confirmed', 'failed', 'expired', 'unknown']).optional(),
+  receipt: bountyChainReceiptSchema.optional(),
+  manualOutcome: z.enum(['failed', 'expired']).optional(),
+  reason: reason.optional(),
   confirmation,
 })
 export const bountyFactInputSchema = z.object({
@@ -300,11 +309,15 @@ export const bountyCatalogInputs = {
   }),
   dispatch: z.object({
     claimId: catalogId, obligationId: catalogId, round: z.number().int(),
-    rehearsalOutcome: z.enum(['confirmed', 'failed', 'unknown']), confirmation: z.string(),
+    rehearsalOutcome: z.enum(['confirmed', 'failed', 'unknown']).optional(), confirmation: z.string(),
   }),
   reconcile: z.object({
     claimId: catalogId, transferId: catalogId,
-    rehearsalOutcome: z.enum(['confirmed', 'failed', 'expired', 'unknown']), confirmation: z.string(),
+    rehearsalOutcome: z.enum(['confirmed', 'failed', 'expired', 'unknown']).optional(),
+    receipt: bountyChainReceiptSchema.optional(),
+    manualOutcome: z.enum(['failed', 'expired']).optional(),
+    reason: z.string().optional(),
+    confirmation: z.string(),
   }),
   fact: z.object({ claimId: catalogId, kind: z.enum(['merged', 'deployed', 'adopted']), reference: z.string(), confirmation: z.string() }),
   evaluationEntry: z.object({

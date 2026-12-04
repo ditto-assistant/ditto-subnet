@@ -245,6 +245,37 @@ class TestCheckConfig:
         with pytest.raises(ApiServerConfigError, match="stable X.Y.Z"):
             check_config(config)
 
+    def test_require_source_free_screened_images_defaults_off_and_parses_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_minimum_env(monkeypatch)
+        monkeypatch.delenv(
+            "DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES", raising=False
+        )
+        config = parse_api_server_config_from_env(commit_hash="abc")
+        check_config(config)
+        assert (
+            config.validator_compatibility.require_source_free_screened_images is False
+        )
+
+        monkeypatch.setenv(
+            "DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES", "true"
+        )
+        enabled = parse_api_server_config_from_env(commit_hash="abc")
+        check_config(enabled)
+        assert (
+            enabled.validator_compatibility.require_source_free_screened_images is True
+        )
+
+        monkeypatch.setenv(
+            "DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES", "false"
+        )
+        disabled = parse_api_server_config_from_env(commit_hash="abc")
+        assert (
+            disabled.validator_compatibility.require_source_free_screened_images
+            is False
+        )
+
     def test_screener_auth_may_be_disabled(self):
         from ditto.api_server import ScreenerAuthConfig
 
@@ -384,6 +415,29 @@ class TestCheckConfig:
         )
 
         with pytest.raises(ApiServerConfigError, match=message):
+            check_config(config)
+
+    @pytest.mark.parametrize("timeout", [1.0, 90.0, 95.0])
+    def test_inference_timeout_accepts_broker_bounded_values(
+        self, timeout: float
+    ) -> None:
+        base = make_api_server_config()
+        config = replace(
+            base,
+            inference_proxy=replace(base.inference_proxy, timeout_seconds=timeout),
+        )
+        check_config(config)
+
+    @pytest.mark.parametrize("timeout", [0.0, 96.0, 120.0])
+    def test_inference_timeout_rejects_values_above_relay_cap(
+        self, timeout: float
+    ) -> None:
+        base = make_api_server_config()
+        config = replace(
+            base,
+            inference_proxy=replace(base.inference_proxy, timeout_seconds=timeout),
+        )
+        with pytest.raises(ApiServerConfigError, match="between 1 and 95 seconds"):
             check_config(config)
 
 
@@ -568,3 +622,33 @@ def test_ditto_link_config_is_off_by_default_and_fails_closed(
     assert config.ditto_link.issuer == "https://api.heyditto.ai"
     assert config.ditto_link.client_id == "dittobench"
     assert config.ditto_link.return_url == "https://dittobench.ai/#/reviews"
+    assert config.ditto_link.allow_spend_scope is False
+
+
+def test_bounty_live_funding_defaults_off_and_validates_award_coldkey(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_minimum_env(monkeypatch)
+    for name in (
+        "DITTO_BOUNTY_LIVE_FUNDING_ENABLED",
+        "DITTO_BOUNTY_AWARD_FUNDING_COLDKEY",
+        "DITTO_LINK_ALLOW_SPEND_SCOPE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    config = parse_api_server_config_from_env("c")
+    assert config.bounty_live_funding_enabled is False
+    assert config.bounty_award_funding_coldkey is None
+    assert config.ditto_link.allow_spend_scope is False
+    check_config(config)
+
+    monkeypatch.setenv("DITTO_BOUNTY_AWARD_FUNDING_COLDKEY", "not-an-ss58")
+    with pytest.raises(
+        ApiServerConfigError, match="DITTO_BOUNTY_AWARD_FUNDING_COLDKEY"
+    ):
+        check_config(parse_api_server_config_from_env("c"))
+
+    valid_ck = "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy"
+    monkeypatch.setenv("DITTO_BOUNTY_AWARD_FUNDING_COLDKEY", valid_ck)
+    good = parse_api_server_config_from_env("c")
+    check_config(good)
+    assert good.bounty_award_funding_coldkey == valid_ck

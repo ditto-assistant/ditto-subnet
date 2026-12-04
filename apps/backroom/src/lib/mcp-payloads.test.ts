@@ -108,6 +108,7 @@ describe('screening list summaries', () => {
           agent_version: 2,
           artifact_sha256: 'ab'.repeat(32),
           agent_status: 'screening_failed',
+          public_status: 'screening_failed',
           screening_policy_version: 9,
           screening_reason: 'latest infrastructure failure',
           screening_reason_code: 'infra',
@@ -165,6 +166,7 @@ describe('screening list summaries', () => {
       agent_name: 'screened-agent',
       agent_version: 2,
       agent_status: 'screening_failed',
+      public_status: 'screening_failed',
       submitted_at: '2026-07-25T12:00:00Z',
       artifact_sha256: 'ab'.repeat(32),
     })
@@ -618,6 +620,35 @@ describe('compactValidatorFleet', () => {
     expect(malformed.host_specs).toBeNull()
   })
 
+  it('keeps the scorer round and dueling capability and buckets dueling support', () => {
+    const scorer = (dueling?: number[]) => ({
+      status: 'fresh_verified',
+      software_version: '0.440.0',
+      source_revision: 'a'.repeat(40),
+      supported_bench_versions: [8, 9, 10, 11, 12, 13, 14, 15, 16],
+      generator_round_bench_versions: [13, 14, 15, 16],
+      ...(dueling ? { dueling_slice_bench_versions: dueling } : {}),
+    })
+    const payload = validatorFleetObservabilitySchema.parse({
+      generated_at: '2026-11-03T17:00:00Z',
+      validators: [
+        { validator_hotkey: '5' + 'A'.repeat(47), online: true, bench_serviceability: 'serving', capabilities: { scorer_benchmarks: scorer([16]) } },
+        { validator_hotkey: '5' + 'B'.repeat(47), online: true, bench_serviceability: 'serving', capabilities: { scorer_benchmarks: scorer() } },
+        { validator_hotkey: '5' + 'C'.repeat(47), online: false, bench_serviceability: 'serving', capabilities: { scorer_benchmarks: scorer([]) } },
+      ],
+    })
+    const compact = compactValidatorFleet(payload)
+    expect(compact.validators[0].scorer?.dueling_slice_bench_versions).toEqual([16])
+    expect(compact.validators[0].scorer?.generator_round_bench_versions).toEqual([13, 14, 15, 16])
+    expect(compact.validators[1].scorer?.dueling_slice_bench_versions ?? null).toBeNull()
+    // Omitted (null) and empty ('') are separate buckets.
+    expect(compact.rollout.dueling_slice_bench_versions).toEqual([
+      { value: null, count: 1, online_count: 1, serving_count: 1 },
+      { value: '', count: 1, online_count: 0, serving_count: 1 },
+      { value: '16', count: 1, online_count: 1, serving_count: 1 },
+    ])
+  })
+
   it('preserves legacy counts and rejects unbound or malformed progress', () => {
     const payload = validatorFleetObservabilitySchema.parse({
       generated_at: '2026-09-21T16:20:00Z',
@@ -683,6 +714,87 @@ describe('compactValidatorFleet', () => {
     expect(compact.rollout.updater_current_versions.map((row) => row.value)).toEqual([
       '0.63.1',
       '0.64.0',
+    ])
+  })
+
+  it('tracks source-free screened image adoption per validator and across serving validators', () => {
+    const payload = validatorFleetObservabilitySchema.parse({
+      generated_at: '2026-12-02T10:00:00Z',
+      active_bench_version: 16,
+      require_source_free_screened_images: true,
+      validators: [
+        {
+          validator_hotkey: '5' + 'A'.repeat(47),
+          software_version: '0.520.0',
+          protocol_version: 36,
+          online: true,
+          health: 'healthy',
+          bench_serviceability: 'serving',
+          source_free_screened_images: true,
+          scorer_benchmarks_status: 'fresh_verified',
+          capabilities: {
+            scorer_benchmarks: {
+              status: 'fresh_verified',
+              source_free_screened_images: true,
+              supported_bench_versions: [16],
+            },
+          },
+        },
+        {
+          validator_hotkey: '5' + 'B'.repeat(47),
+          software_version: '0.520.0',
+          protocol_version: 36,
+          online: true,
+          health: 'critical',
+          health_reasons: [
+            'source-free screened images required (scorer does not advertise fresh_verified source_free_screened_images)',
+          ],
+          bench_serviceability: 'serving',
+          capabilities: {
+            scorer_benchmarks: {
+              status: 'fresh_verified',
+              source_free_screened_images: false,
+              supported_bench_versions: [16],
+            },
+          },
+        },
+        {
+          validator_hotkey: '5' + 'C'.repeat(47),
+          software_version: '0.510.0',
+          protocol_version: 36,
+          online: false,
+          health: 'critical',
+          bench_serviceability: 'serving',
+          capabilities: {
+            scorer_benchmarks: {
+              status: 'unverified',
+              source_free_screened_images: true,
+              supported_bench_versions: [],
+            },
+          },
+        },
+      ],
+    })
+
+    const compact = compactValidatorFleet(payload)
+    expect(compact.require_source_free_screened_images).toBe(true)
+    expect(compact.serving_count).toBe(3)
+    expect(compact.online_serving_count).toBe(2)
+    expect(compact.source_free_serving_count).toBe(1)
+    expect(compact.online_source_free_serving_count).toBe(1)
+    expect(compact.source_free_summary).toBe(
+      '1 of 3 serving validators advertise source-free (1 of 2 online serving)',
+    )
+    expect(compact.validators[0].source_free_screened_images).toBe(true)
+    expect(compact.validators[0].scorer_benchmarks_status).toBe('fresh_verified')
+    expect(compact.validators[0].scorer?.source_free_screened_images).toBe(true)
+    expect(compact.validators[1].source_free_screened_images).toBe(false)
+    // Unverified scorer status never counts as source-free even if the boolean is true.
+    expect(compact.validators[2].source_free_screened_images).toBe(false)
+    expect(compact.validators[2].scorer_benchmarks_status).toBe('unverified')
+    expect(compact.rollout.source_free_screened_images).toEqual([
+      { value: 'false', count: 2, online_count: 1, serving_count: 2 },
+      { value: 'true', count: 1, online_count: 1, serving_count: 1 },
     ])
   })
 })

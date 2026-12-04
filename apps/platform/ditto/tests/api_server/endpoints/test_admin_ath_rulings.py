@@ -18,7 +18,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
-from sqlalchemy import event, select
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.admin_ath_rulings import (
@@ -49,6 +49,7 @@ from ditto.db.models import (
     ValidatorTicket,
 )
 from ditto.db.queries.benchmark_rollout import MIN_SCOREABLE_BENCH_VERSION
+from ditto.db.queries.clean_board import list_board_attested_agent_ids
 from ditto.db.queries.scores import list_eligible_ledger
 
 pytestmark = pytest.mark.asyncio
@@ -1802,6 +1803,122 @@ async def test_clear_on_the_unheld_champion_attests_without_moving_the_crown(
     assert audit.json()["resolution"] == "clear"
 
 
+async def _automated_clear(
+    maker: async_sessionmaker[AsyncSession], agent_id: UUID, *, actor: str
+) -> None:
+    """A resolved clear an automated path wrote (owner-link or platform)."""
+    async with maker() as session, session.begin():
+        review_id = uuid4()
+        session.add(
+            AthReview(
+                review_id=review_id,
+                agent_id=agent_id,
+                status="resolved",
+                opened_at=_T0,
+                resolved_at=_T0,
+                resolved_by=actor,
+                resolution="clear",
+                resolution_reason="Automatically cleared: same-owner lineage",
+                original_reason="copy hold",
+                original_policy_version=1,
+                original_evidence={},
+                algorithm_provenance={},
+            )
+        )
+        await session.flush()
+        session.add(
+            AthReviewAction(
+                action_id=uuid4(),
+                review_id=review_id,
+                action="clear",
+                reason="Automatically cleared: same-owner lineage",
+                actor=actor,
+                evidence={},
+                created_at=_T0,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "automated_actor",
+    [
+        "owner-link:6d3f8c2a-1b4e-4c7d-9a5f-0e2b8d4c6a10",
+        "platform:deferred-source-review",
+    ],
+)
+async def test_a_board_clear_promotes_an_automated_clear_to_an_attestation(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    maker: async_sessionmaker[AsyncSession],
+    automated_actor: str,
+) -> None:
+    """An auto-clear is not board review (#2911); a clear ruling attests it."""
+    board = await _seed_board(maker)
+    _install(app, maker)
+    runner_id, runner_sha = board["runner"]
+    await _automated_clear(maker, runner_id, actor=automated_actor)
+    async with maker() as session:
+        assert await list_board_attested_agent_ids(session, [runner_id]) == set()
+    clear = _ruling(
+        "clear", runner_id, runner_sha, reason="Reviewed: clean board row", refs=()
+    )
+
+    preview, execute = await _preview_and_execute(client, [clear])
+
+    [item] = preview["items"]
+    assert item["disposition"] == "ready"
+    assert item["steps"] == ["attest"]
+    assert "promote the automated clear" in item["message"]
+    assert item["would_change_crown"] is False
+    [applied] = execute["items"]
+    assert applied["status"] == "applied", applied
+    assert applied["steps_applied"] == ["attest"]
+    assert await _status(maker, runner_id) == "scored"
+    review, actions = await _review(maker, runner_id)
+    assert review is not None
+    assert (review.status, review.resolution) == ("resolved", "clear")
+    assert review.resolved_by == _ACTOR
+    assert review.resolution_reason == clear["reason"]
+    assert [action.action for action in actions] == ["clear", "clear"]
+    promotion = actions[-1]
+    assert promotion.actor == _ACTOR
+    assert promotion.evidence["board_attestation"] is True
+    assert promotion.evidence["promoted_from_actor"] == automated_actor
+    assert promotion.evidence["sha256"] == runner_sha
+    async with maker() as session:
+        assert await list_board_attested_agent_ids(session, [runner_id]) == {runner_id}
+
+    # An operator clear is idempotent: the replay changes nothing.
+    replay = await client.post(_PREVIEW, json={"rulings": [clear]}, headers=_HEADERS)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["items"][0]["disposition"] == "already_applied"
+
+
+async def test_the_attest_route_promotes_an_automated_clear_once(
+    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
+) -> None:
+    board = await _seed_board(maker)
+    _install(app, maker)
+    runner_id, runner_sha = board["runner"]
+    await _automated_clear(maker, runner_id, actor=f"owner-link:{uuid4()}")
+    url = f"/api/v1/admin/copy-reviews/{runner_id}/attest"
+    payload = {
+        "expected_sha256": runner_sha,
+        "expected_score_count": 3,
+        "reason": "Reviewed: clean board row",
+    }
+
+    first = await client.post(url, json=payload, headers=_HEADERS)
+    assert first.status_code == 200, first.text
+    assert first.json()["idempotent"] is False
+    assert first.json()["review"]["resolved_by"] == _ACTOR
+    again = await client.post(url, json=payload, headers=_HEADERS)
+    assert again.status_code == 200, again.text
+    assert again.json()["idempotent"] is True
+    _review_row, actions = await _review(maker, runner_id)
+    assert [action.action for action in actions] == ["clear", "clear"]
+
+
 async def test_a_later_reject_supersedes_an_attested_clear(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -2080,6 +2197,221 @@ async def test_a_ban_without_a_rejected_review_is_not_reconsidered(
     assert stale["disposition"] == "stale_guard"
     assert await _status(maker, agent_id) == "banned"
     assert await _status(maker, rejected_id) == "banned"
+
+
+@pytest.mark.parametrize("terminal", [AgentStatus.REJECTED, AgentStatus.BANNED])
+async def test_reject_closes_a_review_stranded_behind_a_terminal_agent(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    maker: async_sessionmaker[AsyncSession],
+    terminal: AgentStatus,
+) -> None:
+    """SN-434: a pending hold behind a rejected or banned agent can be closed.
+
+    Clear stays a conflict that names the way out, the close needs no source
+    citation, the agent and its scores are untouched, the replay is
+    idempotent, and the close never becomes a reject a later open can withdraw.
+    """
+    await _activate(maker)
+    agent_id, sha256 = await _seed_held(
+        maker, hotkey="5Stranded", composite=0.9, created_at=_T0
+    )
+    async with maker() as session, session.begin():
+        agent = await session.get(Agent, agent_id)
+        assert agent is not None
+        agent.status = terminal
+    _install(app, maker)
+
+    clear = await client.post(
+        _PREVIEW,
+        json={"rulings": [_ruling("clear", agent_id, sha256, refs=())]},
+        headers=_HEADERS,
+    )
+    assert clear.json()["items"][0]["disposition"] == "conflict"
+    conflict_reason = clear.json()["items"][0]["conflict_reason"]
+    assert "a reject ruling closes this stranded review" in conflict_reason
+
+    close = _ruling(
+        "reject",
+        agent_id,
+        sha256,
+        reason="Closing a stranded hold: the agent was already rejected",
+        refs=(),
+    )
+    preview, execute = await _preview_and_execute(client, [close])
+    item = preview["items"][0]
+    assert item["disposition"] == "ready", item
+    assert item["steps"] == ["close_terminal"]
+    assert item["would_change_crown"] is False
+    assert execute["items"][0]["status"] == "applied", execute
+    assert execute["items"][0]["steps_applied"] == ["close_terminal"]
+    assert await _status(maker, agent_id) == terminal.value
+
+    review, actions = await _review(maker, agent_id)
+    assert review is not None
+    assert (review.status, review.resolution, review.resolved_by) == (
+        "resolved",
+        "reject",
+        _ACTOR,
+    )
+    assert review.resolution_reason == close["reason"]
+    assert review.original_reason == "Manual benchmark-overfit review"
+    assert review.algorithm_provenance["terminal_close"]["agent_status"] == (
+        terminal.value
+    )
+    assert [action.action for action in actions] == ["reject"]
+    assert actions[0].evidence["terminal_close"] is True
+    assert actions[0].evidence["batch_ruling"]["action"] == "reject"
+    async with maker() as session:
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(Score)
+                .where(Score.agent_id == agent_id)
+            )
+            == 3
+        )
+
+    replay = await client.post(_PREVIEW, json={"rulings": [close]}, headers=_HEADERS)
+    replayed = replay.json()["items"][0]
+    assert replayed["disposition"] == "already_applied", replayed
+    reopen = await client.post(
+        _PREVIEW,
+        json={"rulings": [_ruling("open", agent_id, sha256, refs=())]},
+        headers=_HEADERS,
+    )
+    assert reopen.json()["items"][0]["disposition"] == "conflict"
+
+
+async def test_concurrent_terminal_close_reports_already_applied(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _activate(maker)
+    agent_id, sha256 = await _seed_held(
+        maker, hotkey="5StrandedRace", composite=0.9, created_at=_T0
+    )
+    async with maker() as session, session.begin():
+        agent = await session.get(Agent, agent_id)
+        assert agent is not None
+        agent.status = AgentStatus.REJECTED
+    _install(app, maker)
+    close = _ruling("reject", agent_id, sha256, refs=())
+    preview = await client.post(_PREVIEW, json={"rulings": [close]}, headers=_HEADERS)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["items"][0]["steps"] == ["close_terminal"]
+    original_apply = rulings_mod._apply_step
+
+    async def race_apply(session, *, ruling, step, actor):
+        if step == "close_terminal":
+            async with maker() as winner:
+                await rulings_mod.close_terminal_review(
+                    winner,
+                    agent_id=agent_id,
+                    expected_sha256=sha256,
+                    expected_score_count=3,
+                    reason="The concurrent operator closed the hold",
+                    actor=_ACTOR,
+                )
+        return await original_apply(session, ruling=ruling, step=step, actor=actor)
+
+    monkeypatch.setattr(rulings_mod, "_apply_step", race_apply)
+    response = await client.post(
+        _EXECUTE,
+        headers=_HEADERS,
+        json={
+            "preview_token": preview.json()["preview_token"],
+            "confirmation": ATH_RULINGS_CONFIRMATION,
+            "rulings": [close],
+        },
+    )
+    assert response.status_code == 200, response.text
+    item = response.json()["items"][0]
+    assert item["status"] == "already_applied"
+    assert not item["write_outcome_unknown"]
+    assert item["steps_applied"] == []
+    review, actions = await _review(maker, agent_id)
+    assert review is not None
+    assert [action.action for action in actions] == ["reject"]
+    async with maker() as session:
+        with pytest.raises(HTTPException) as stale:
+            await rulings_mod.close_terminal_review(
+                session,
+                agent_id=agent_id,
+                expected_sha256="ab" * 32,
+                expected_score_count=3,
+                reason="Stale replay must not be accepted",
+                actor=_ACTOR,
+            )
+        assert stale.value.status_code == 409
+    async with maker() as session, session.begin():
+        review = await session.scalar(
+            select(AthReview).where(AthReview.agent_id == agent_id)
+        )
+        assert review is not None
+        review.algorithm_provenance = {}
+    async with maker() as session:
+        with pytest.raises(HTTPException) as unrelated:
+            await rulings_mod.close_terminal_review(
+                session,
+                agent_id=agent_id,
+                expected_sha256=sha256,
+                expected_score_count=3,
+                reason="An unrelated resolved review is not a replay",
+                actor=_ACTOR,
+            )
+        assert unrelated.value.status_code == 409
+
+
+async def test_close_terminal_commits_inside_an_autobegun_session_with_null_provenance(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """The close writer commits its own write even when an earlier read has
+    already autobegun a transaction, and a JSON-null provenance is tolerated
+    by both the preview and the close."""
+    await _activate(maker)
+    agent_id, sha256 = await _seed_held(
+        maker, hotkey="5StrandedNull", composite=0.9, created_at=_T0
+    )
+    async with maker() as session, session.begin():
+        agent = await session.get(Agent, agent_id)
+        review = await session.scalar(
+            select(AthReview).where(AthReview.agent_id == agent_id)
+        )
+        assert agent is not None and review is not None
+        agent.status = AgentStatus.REJECTED
+        review.algorithm_provenance = None  # type: ignore[assignment]
+    _install(app, maker)
+    reason = "Closing a stranded hold: the agent was already rejected"
+    close = _ruling("reject", agent_id, sha256, reason=reason, refs=())
+    preview = await client.post(_PREVIEW, json={"rulings": [close]}, headers=_HEADERS)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["items"][0]["steps"] == ["close_terminal"]
+
+    async with maker() as session:
+        await session.scalar(select(func.count()).select_from(Score))
+        assert session.in_transaction()
+        await rulings_mod.close_terminal_review(
+            session,
+            agent_id=agent_id,
+            expected_sha256=sha256,
+            expected_score_count=3,
+            reason=reason,
+            actor=_ACTOR,
+        )
+        assert not session.in_transaction()
+
+    review, actions = await _review(maker, agent_id)
+    assert review is not None
+    assert (review.status, review.resolution) == ("resolved", "reject")
+    assert review.algorithm_provenance["terminal_close"]["review_kind"] is None
+    assert [action.action for action in actions] == ["reject"]
+    replay = await client.post(_PREVIEW, json={"rulings": [close]}, headers=_HEADERS)
+    assert replay.json()["items"][0]["disposition"] == "already_applied"
 
 
 @pytest.mark.parametrize("fail_on", ["post_commit", "final_read"])

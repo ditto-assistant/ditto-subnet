@@ -13,6 +13,18 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 
 from ditto.api_server.cla import CLA_REQUIRED_ERROR_CODE, ClaConsentRequired
+from ditto.api_server.edge_lane import (
+    ERROR_CODE_EDGE_BAD_REQUEST,
+    ERROR_CODE_EDGE_LANE_FULL,
+    ERROR_CODE_EDGE_LANE_OFF,
+    ERROR_CODE_EDGE_NODE_INACTIVE,
+    ERROR_CODE_EDGE_NOT_ASSIGNED,
+    ERROR_CODE_EDGE_REVOKED,
+    ERROR_CODE_EDGE_STORAGE_UNAVAILABLE,
+    ERROR_CODE_EDGE_UNAUTHORIZED,
+    ERROR_CODE_EDGE_UNKNOWN_CHALLENGE,
+    EdgeLaneError,
+)
 from ditto.api_server.endpoints.inference import InferenceDeclinedError
 from ditto.api_server.endpoints.retrieval import (
     AgentNotFoundError,
@@ -130,6 +142,12 @@ ERROR_CODE_BENCH_VERSION_RETIRED = 4002
 #                             allowance; it would not fit in a fresh grant
 #                             either. Distinct from 4104 because nothing has
 #                             been spent and the lease is still good.
+#   4110 COST_CEILING_EXHAUSTED -> 429. As 4104, but the run's dollar ceiling:
+#                             settled list-price ledger cost over every lane
+#                             already meets the grant's stamped ``enforce``
+#                             ceiling. Refuses both lanes. Ship the 4110-aware
+#                             scorer before enforcing: an old broker treats an
+#                             unknown 4110 as platform fault (#3271).
 #   4100 unattributed      -> 429. The deliberate remainder: an unknown grant id
 #                             or a failed bearer comparison, which are held
 #                             indistinguishable on purpose so an unauthenticated
@@ -153,6 +171,7 @@ ERROR_CODE_INFERENCE_NONCE_REPLAYED = 4106
 ERROR_CODE_INFERENCE_MODEL_NOT_PERMITTED = 4107
 ERROR_CODE_INFERENCE_GRANT_NOT_EXCHANGED = 4108
 ERROR_CODE_INFERENCE_RESERVATION_TOO_LARGE = 4109
+ERROR_CODE_INFERENCE_COST_CEILING_EXHAUSTED = 4110
 
 # Screener-side error codes (5xxx range). Surfaced to the screener worker
 # driving the uploaded -> evaluating promotion gate.
@@ -161,6 +180,20 @@ ERROR_CODE_AGENT_NOT_SCREENABLE = 5001
 # 5002 -> 409. The verified verdict violated a database constraint and its
 # transaction rolled back: definitively not applied, the attempt still running.
 ERROR_CODE_SCREEN_RESULT_CONSTRAINT_VIOLATION = 5002
+
+# Ditto Edge node error codes (6xxx range), defined beside the shadow lane in
+# ditto/api_server/edge_lane.py and listed here with every other range.
+EDGE_ERROR_CODES = (
+    ERROR_CODE_EDGE_UNAUTHORIZED,
+    ERROR_CODE_EDGE_LANE_OFF,
+    ERROR_CODE_EDGE_LANE_FULL,
+    ERROR_CODE_EDGE_NODE_INACTIVE,
+    ERROR_CODE_EDGE_NOT_ASSIGNED,
+    ERROR_CODE_EDGE_REVOKED,
+    ERROR_CODE_EDGE_UNKNOWN_CHALLENGE,
+    ERROR_CODE_EDGE_BAD_REQUEST,
+    ERROR_CODE_EDGE_STORAGE_UNAVAILABLE,
+)
 
 
 # Every terminal decline, in one table rather than a ladder of ifs. A ladder
@@ -202,6 +235,10 @@ _TERMINAL_DECLINE_RESPONSES: dict[InferenceDecline, tuple[int, str]] = {
     InferenceDecline.RESERVATION_TOO_LARGE: (
         ERROR_CODE_INFERENCE_RESERVATION_TOO_LARGE,
         "request exceeds the grant's entire token budget",
+    ),
+    InferenceDecline.COST_CEILING_EXHAUSTED: (
+        ERROR_CODE_INFERENCE_COST_CEILING_EXHAUSTED,
+        "grant has spent its cost ceiling",
     ),
 }
 
@@ -311,12 +348,15 @@ def register_exception_handlers(app: FastAPI) -> None:
                 503,
                 ERROR_CODE_INFERENCE_AT_CAPACITY,
                 f"{exc.lane} lane is at capacity",
-                headers={"Retry-After": "1"},
+                # Keep the authenticated ledger evidence the caller attached.
+                headers={**(exc.headers or {}), "Retry-After": "1"},
             )
         terminal = _TERMINAL_DECLINE_RESPONSES.get(exc.decline)
         if terminal is not None:
             error_code, message = terminal
-            return envelope_response(429, error_code, f"{exc.lane} {message}")
+            return envelope_response(
+                429, error_code, f"{exc.lane} {message}", headers=exc.headers or None
+            )
         # The deliberate remainder. The message says so rather than implying the
         # platform merely failed to have an opinion: an unnamed refusal that
         # reads like an oversight invites exactly the "retry until it works"
@@ -504,6 +544,10 @@ def register_exception_handlers(app: FastAPI) -> None:
             ERROR_CODE_BENCH_VERSION_RETIRED,
             "benchmark version is retired and can no longer be scored",
         )
+
+    @app.exception_handler(EdgeLaneError)
+    async def _edge_lane_handler(_request: Request, exc: EdgeLaneError) -> JSONResponse:
+        return envelope_response(exc.status, exc.code, exc.message)
 
     @app.exception_handler(ScreenerAuthError)
     async def _screener_auth_handler(

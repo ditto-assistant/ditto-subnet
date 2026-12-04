@@ -65,8 +65,11 @@ const outage = () => envelope('upstream exploded', 502)
 
 beforeEach(() => {
   process.env.DITTO_ADMIN_API_TOKEN = 'secret-admin-token'
+  process.env.BACKROOM_PLATFORM_OPERATOR_PROOF_SECRET =
+    'synthetic-bounty-proof-secret-for-unit-tests-only'
 })
 afterEach(() => {
+  delete process.env.BACKROOM_PLATFORM_OPERATOR_PROOF_SECRET
   vi.unstubAllGlobals()
 })
 
@@ -343,14 +346,118 @@ describe('bounty writes decide every outcome', () => {
 })
 
 describe('bounty write inputs', () => {
+  it('sends X-Backroom-Operator-Proof on every bounty write', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ bounty_id: BOUNTY, claims_paused: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    await setBountyClaimsPaused(ACTOR, { bountyId: BOUNTY, paused: true, reason, confirmation: `PAUSE BOUNTY CLAIMS ${REPO}#2942` })
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Admin-Actor')).toBe(ACTOR)
+    expect(headers.get('X-Backroom-Operator-Proof')).toMatch(/^[0-9]{10}:[0-9a-f]{64}$/)
+  })
+
   it.each([
-    ['dispatch', () => dispatchBountyObligation(ACTOR, { claimId: CLAIM, obligationId: OBLIGATION, round: 1, confirmation: 'x' })],
-    ['reconcile', () => reconcileBountyTransfer(ACTOR, { claimId: CLAIM, transferId: TRANSFER, confirmation: 'x' })],
-  ])('%s refuses an omitted rehearsal outcome before any request', async (_name, run) => {
+    [
+      'reconcile rejects rehearsalOutcome combined with receipt',
+      () => reconcileBountyTransfer(ACTOR, {
+        claimId: CLAIM,
+        transferId: TRANSFER,
+        rehearsalOutcome: 'confirmed',
+        receipt: { block_hash: `0x${'ab'.repeat(32)}`, block_number: 1234, extrinsic_index: 2 },
+        confirmation: `RECONCILE BOUNTY TRANSFER ${TRANSFER}`,
+      }),
+    ],
+    [
+      'reconcile rejects receipt combined with manualOutcome',
+      () => reconcileBountyTransfer(ACTOR, {
+        claimId: CLAIM,
+        transferId: TRANSFER,
+        receipt: { block_hash: `0x${'ab'.repeat(32)}`, block_number: 1234, extrinsic_index: 2 },
+        manualOutcome: 'failed',
+        reason,
+        confirmation: `ABANDON BOUNTY TRANSFER ${TRANSFER} NOT SENT`,
+      }),
+    ],
+    [
+      'reconcile rejects manualOutcome without reason',
+      () => reconcileBountyTransfer(ACTOR, {
+        claimId: CLAIM,
+        transferId: TRANSFER,
+        manualOutcome: 'failed',
+        confirmation: `ABANDON BOUNTY TRANSFER ${TRANSFER} NOT SENT`,
+      }),
+    ],
+    [
+      'reconcile rejects manualOutcome with reason shorter than 8 characters',
+      () => reconcileBountyTransfer(ACTOR, {
+        claimId: CLAIM,
+        transferId: TRANSFER,
+        manualOutcome: 'failed',
+        reason: 'too_short_trimmed'.slice(0, 5),
+        confirmation: `ABANDON BOUNTY TRANSFER ${TRANSFER} NOT SENT`,
+      }),
+    ],
+    [
+      'reconcile rejects manualOutcome with whitespace-padded short reason',
+      () => reconcileBountyTransfer(ACTOR, {
+        claimId: CLAIM,
+        transferId: TRANSFER,
+        manualOutcome: 'failed',
+        reason: '   abc   ',
+        confirmation: `ABANDON BOUNTY TRANSFER ${TRANSFER} NOT SENT`,
+      }),
+    ],
+  ])('%s before any request', async (_name, run) => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
     await expect(run()).rejects.toThrow()
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('supports live manual-chain dispatch (no rehearsalOutcome) and receipt reconciliation', async () => {
+    const receipt = { block_hash: `0x${'ab'.repeat(32)}`, block_number: 9500000, extrinsic_index: 3 }
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json(obligation({ transfers: [transfer('uncertain')] })))
+      .mockResolvedValueOnce(Response.json(obligation({ state: 'confirmed', transfers: [transfer('confirmed')] })))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const dispatched = await dispatchBountyObligation(ACTOR, {
+      claimId: CLAIM, obligationId: OBLIGATION, round: 1, confirmation: `DISPATCH BOUNTY OBLIGATION ${OBLIGATION} ROUND 1`,
+    })
+    expect(dispatched?.transfers[0]?.state).toBe('uncertain')
+    expect(sent(fetchMock, 0).body).toEqual({
+      round: 1,
+      confirmation: `DISPATCH BOUNTY OBLIGATION ${OBLIGATION} ROUND 1`,
+    })
+
+    const reconciled = await reconcileBountyTransfer(ACTOR, {
+      claimId: CLAIM, transferId: TRANSFER, receipt, confirmation: `RECONCILE BOUNTY TRANSFER ${TRANSFER}`,
+    })
+    expect(reconciled?.state).toBe('confirmed')
+    expect(sent(fetchMock, 1).body).toEqual({
+      receipt,
+      confirmation: `RECONCILE BOUNTY TRANSFER ${TRANSFER}`,
+    })
+  })
+
+  it('sends reason and abandon phrase for live manualOutcome reconciliation', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json(obligation({ state: 'failed', transfers: [transfer('failed')] })),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const abandoned = await reconcileBountyTransfer(ACTOR, {
+      claimId: CLAIM,
+      transferId: TRANSFER,
+      manualOutcome: 'failed',
+      reason: 'extrinsic never broadcast from custody wallet',
+      confirmation: `ABANDON BOUNTY TRANSFER ${TRANSFER} NOT SENT`,
+    })
+    expect(abandoned?.state).toBe('failed')
+    expect(sent(fetchMock, 0).body).toEqual({
+      manual_outcome: 'failed',
+      reason: 'extrinsic never broadcast from custody wallet',
+      confirmation: `ABANDON BOUNTY TRANSFER ${TRANSFER} NOT SENT`,
+    })
   })
 
   it('reads the audit newest first whatever order Platform lists it in', async () => {

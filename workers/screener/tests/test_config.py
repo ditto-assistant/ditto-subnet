@@ -32,6 +32,7 @@ def _base_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "SCREENER_REQUIRE_SIGNED_RUNTIME_LEASE",
         "SCREENER_SIGNED_RUNTIME_LEASE_MAX_AGE_SECONDS",
         "SCREENER_L2_MAX_COMPLETION_REQUEST_SECONDS",
+        "SCREENER_IDLE_EXIT_SECONDS",
         "NETUID",
     ):
         monkeypatch.delenv(k, raising=False)
@@ -90,6 +91,15 @@ def test_gpt6_models_are_valid_when_explicit(monkeypatch: pytest.MonkeyPatch) ->
     assert config.l2_review_model == "openai/gpt-6-sol"
     assert config.source_review_model == "openai/gpt-6-luna"
     assert config.l3_review_model == "openai/gpt-6-sol"
+
+
+def test_gpt61_sol_is_valid_for_l2_and_l3(monkeypatch: pytest.MonkeyPatch) -> None:
+    _base_env(monkeypatch)
+    monkeypatch.setenv("SCREENER_L2_REVIEW_MODEL", "openai/gpt-6.1-sol")
+    monkeypatch.setenv("SCREENER_L3_REVIEW_MODEL", "openai/gpt-6.1-sol")
+    config = parse_screener_config_from_env()
+    assert config.l2_review_model == "openai/gpt-6.1-sol"
+    assert config.l3_review_model == "openai/gpt-6.1-sol"
 
 
 def test_signed_runtime_lease_requires_explicit_opt_in(
@@ -374,3 +384,14 @@ def test_l2_turn_timeout_override_is_parsed(monkeypatch) -> None:
     _base_env(monkeypatch)
     monkeypatch.setenv("SCREENER_L2_MAX_COMPLETION_REQUEST_SECONDS", "240")
     assert parse_screener_config_from_env().l2_max_completion_request_seconds == 240
+
+
+def test_idle_exit_is_opt_in_and_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    _base_env(monkeypatch)
+    assert parse_screener_config_from_env().idle_exit_seconds is None
+    monkeypatch.setenv("SCREENER_IDLE_EXIT_SECONDS", "600")
+    assert parse_screener_config_from_env().idle_exit_seconds == 600
+    for invalid in ("30", "90000"):
+        monkeypatch.setenv("SCREENER_IDLE_EXIT_SECONDS", invalid)
+        with pytest.raises(ScreenerConfigError, match="IDLE_EXIT_SECONDS"):
+            parse_screener_config_from_env()

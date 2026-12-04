@@ -38,12 +38,20 @@ enable_screener_capacity_controller = true
 # Private VM that builds and runs miner generators for the shadow generator
 # competition. Its identity reads only generator-scorer-token-prod.
 enable_generator_scorer = true
+# CPM (model_context) scorer bearer container (cpm-scorer.tf). Off until its
+# activation: flipping it creates the empty model-context-scorer-token-prod and
+# Platform's read grant; cpm_scorer_aws_account_id (unset) federates the AWS
+# GPU host afterwards.
+enable_model_context_scorer_secret = false
 # Rehearsal VM is opt-in through the protected workflow and absent otherwise.
 enable_screener_fleet_dev_host = false
 # The bare-metal X.509 identity is live on subnet-screener-1. Preserve its
 # pool, provider, service account, and one-secret grants on routine plans.
 enable_screener_fleet_x509_identity       = true
 enable_screener_fleet_x509_node2_identity = false
+# DITTO-2594: the on-demand EC2 screener's WIF pool, review-key grants and
+# registration-grant secret are enabled through the protected apply workflow.
+enable_screener_aws_identity = true
 
 screener_fleet_min_replicas         = 0
 screener_fleet_max_replicas         = 6
@@ -53,3 +61,9 @@ screener_fleet_backlog_per_instance = 6
 # git fetch (uv cache + unbounded pm2 logs + relay trace spool). Provider 6.x
 # ForceNew on size: grow the live disks, then pin 100G here.
 app_boot_disk_gb = 100
+# AWS fast executor (aws-fast-executor): DNS-only A record so Caddy on the host
+# obtains its own certificate. The IP is aws-bootstrap's Elastic IP
+# (output fast_executor_public_ip), which aws-fast-executor associates with
+# its instance; it is stable across replacement and stop/start.
+fast_executor_hostname = "fast-executor.heyditto.ai"
+fast_executor_ipv4     = "184.73.174.241"

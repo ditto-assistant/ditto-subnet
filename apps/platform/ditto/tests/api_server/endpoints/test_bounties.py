@@ -340,7 +340,14 @@ async def test_every_admin_write_needs_the_token_and_a_named_actor(
     anonymous = await client.request(method, url, json={})
     assert anonymous.status_code == 401, anonymous.text
     unnamed = await client.request(method, url, headers=_ADMIN_TOKEN, json={})
-    assert unnamed.status_code == 422 and "X-Admin-Actor" in unnamed.text
+    assert unnamed.status_code == 403, unnamed.text
+    forged = await client.request(
+        method,
+        url,
+        headers={**_HEADERS, "X-Backroom-Operator-Proof": "1700000000:" + "00" * 32},
+        json={},
+    )
+    assert forged.status_code == 403, forged.text
     assert await bounty_rows(session_maker) == before
 
 

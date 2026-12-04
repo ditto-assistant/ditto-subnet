@@ -1,0 +1,130 @@
+{
+  "backend": "mlx",
+  "model": "t08-q4",
+  "device": "metal",
+  "dtype": "as-converted",
+  "k": 16,
+  "load_s": 2.35,
+  "loaded_footprint_gb": 0.996,
+  "peak_footprint_gb": 3.613,
+  "catalog": {
+    "7": {
+      "tools": 1817,
+      "catalog_s": 21.45,
+      "tools_per_s": 84.7
+    },
+    "42": {
+      "tools": 1450,
+      "catalog_s": 16.73,
+      "tools_per_s": 86.7
+    },
+    "1234": {
+      "tools": 1950,
+      "catalog_s": 21.82,
+      "tools_per_s": 89.4
+    },
+    "2026": {
+      "tools": 1982,
+      "catalog_s": 20.86,
+      "tools_per_s": 95.0
+    }
+  },
+  "query_s": {
+    "n": 200,
+    "p50": 0.0149,
+    "p95": 0.0206,
+    "mean": 0.0141
+  },
+  "groups": {
+    "all": {
+      "n": 186,
+      "gold_in@16": 1.0,
+      "recall@8": 1.0,
+      "recall@16": 1.0,
+      "recall@32": 1.0,
+      "recall@64": 1.0
+    },
+    "catalog_only": {
+      "n": 1,
+      "gold_in@16": 1.0,
+      "recall@8": 1.0,
+      "recall@16": 1.0,
+      "recall@32": 1.0,
+      "recall@64": 1.0
+    },
+    "core": {
+      "n": 114,
+      "gold_in@16": 1.0,
+      "recall@8": 1.0,
+      "recall@16": 1.0,
+      "recall@32": 1.0,
+      "recall@64": 1.0
+    },
+    "heldout": {
+      "n": 28,
+      "gold_in@16": 1.0,
+      "recall@8": 1.0,
+      "recall@16": 1.0,
+      "recall@32": 1.0,
+      "recall@64": 1.0
+    },
+    "novel": {
+      "n": 7,
+      "gold_in@16": 1.0,
+      "recall@8": 1.0,
+      "recall@16": 1.0,
+      "recall@32": 1.0,
+      "recall@64": 1.0
+    },
+    "seen": {
+      "n": 36,
+      "gold_in@16": 1.0,
+      "recall@8": 1.0,
+      "recall@16": 1.0,
+      "recall@32": 1.0,
+      "recall@64": 1.0
+    }
+  },
+  "parity_vs_ref": {
+    "tools-7": {
+      "min": 0.67291,
+      "mean": 0.961024,
+      "share_ge_0.999": 0.0
+    },
+    "queries-7": {
+      "min": 0.905463,
+      "mean": 0.952692,
+      "share_ge_0.999": 0.0
+    },
+    "tools-42": {
+      "min": 0.880702,
+      "mean": 0.962035,
+      "share_ge_0.999": 0.0
+    },
+    "queries-42": {
+      "min": 0.93006,
+      "mean": 0.960238,
+      "share_ge_0.999": 0.0
+    },
+    "tools-1234": {
+      "min": 0.673509,
+      "mean": 0.962774,
+      "share_ge_0.999": 0.0
+    },
+    "queries-1234": {
+      "min": 0.920548,
+      "mean": 0.957981,
+      "share_ge_0.999": 0.0
+    },
+    "tools-2026": {
+      "min": 0.673509,
+      "mean": 0.9629,
+      "share_ge_0.999": 0.0
+    },
+    "queries-2026": {
+      "min": 0.806374,
+      "mean": 0.956844,
+      "share_ge_0.999": 0.0
+    }
+  }
+}

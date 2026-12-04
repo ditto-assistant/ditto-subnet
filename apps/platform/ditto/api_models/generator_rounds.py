@@ -37,7 +37,9 @@ from ditto.api_models.generator_ledger import (
 from ditto.api_models.generator_round_validator import round_commitment_payload
 from ditto.api_models.name_claim import PublicNameHandle
 
-RoundStatus = Literal["committed", "generating", "running", "scoring", "scored", "void"]
+RoundStatus = Literal[
+    "committed", "generating", "running", "scoring", "scored", "skipped", "void"
+]
 CommitmentPublication = Literal["pending", "published", "failed", "disabled"]
 CommitmentPublicationStatus = Literal["claimed", "confirmed", "failed", "expired"]
 RoundCaseStatus = Literal[
@@ -85,6 +87,8 @@ class GeneratorRoundSchedule(RoundModel):
     next_round_epoch: int | None = None
     tempo: int | None = None
     block: int | None = None
+    next_epoch_block: int | None = None
+    """First block after ``block`` at which the chain steps the epoch."""
     observed_at: datetime | None = None
     last_error: str | None = None
 
@@ -102,6 +106,13 @@ class GeneratorRoundColumnView(RoundModel):
     trivial: int | None = None
     unsolved: int | None = None
     duplicate: int | None = None
+    frontier: int | None = None
+    """Cases no two panel owners solved that the frontier oracle answered and
+    no failed audit voided; they earn credit instead of the unsolved penalty
+    once the round's frontier lane settles."""
+    frontier_state: str | None = None
+    """The round's frontier lane (``oracle_pending``, ``audit_pending``,
+    ``settled``), or ``None`` when it has none."""
     name: str | None = None
     """The generator's public display name (``None`` when unnamed)."""
     name_handle: PublicNameHandle | None = None
@@ -157,6 +168,13 @@ class GeneratorRoundSummary(RoundModel):
     closed_at: datetime | None = None
     scored_at: datetime | None = None
     void_reason: str | None = None
+    skip_reason: str | None = None
+    """``skipped_unchanged`` for a ``skipped`` round: its columns, panel, bench
+    version, column size and score params matched the last scored round, so
+    it ran no generation or panel inference."""
+    carried_from_round: int | None = None
+    """The scored round a ``skipped`` round carries forward: the ledger keeps
+    paying that round's column scores and dates them from this skip."""
     revealed_at: datetime | None = None
     secret_hex: str | None = None
     """Revealed secret; ``RoundCommitment(round, secret)`` must equal
@@ -231,6 +249,8 @@ class GeneratorSubmissionRoundView(RoundModel):
     panel_size: int
     grading_bench_version: int | None = None
     """The pack grading policy the column's pack declared (13 when none)."""
+    frontier: int = 0
+    """Oracle-attested cases scored as frontier (after the round settled)."""
 
 
 class PublicGeneratorSubmissionDetail(RoundModel):
@@ -360,6 +380,9 @@ class AdminGeneratorRoundDetail(RoundModel):
     scorer_version: str | None
     standings: list[GeneratorRoundStandingView]
     columns_scored: list[GeneratorRoundColumnView]
+    frontier: GeneratorFrontierView | None = None
+    """The scored round's frontier lane (oracle, audits, applied credit), or
+    null when it had no frontier candidates."""
 
 
 class AdminGeneratorRoundListResponse(RoundModel):
@@ -455,6 +478,57 @@ class GeneratorRoundBenchContractPreview(RoundModel):
     advertised list, or v13 only when it advertised none)."""
 
 
+ChallengerQueueStatus = Literal[
+    "challenger", "counted", "in_flight", "owner_has_column", "waiting"
+]
+
+
+class GeneratorChallengerQueueEntry(RoundModel):
+    """One never-scored qualified miner generator in the challenger queue.
+
+    The public default generator is never in the queue: it only fills counted
+    columns no miner generator can fill.
+    """
+
+    queue_position: int | None
+    """1-based pick order; ``None`` while its column in an earlier round is in
+    flight (that round is already measuring it)."""
+    submission_id: UUID
+    miner_hotkey: str
+    owner_key: str
+    module: str
+    file_count: int
+    size_bytes: int
+    qualified_at: datetime | None
+    family: str
+    """The template family (one owner key, plus builds of one template under
+    other owners): the submission id of its earliest-qualified member."""
+    family_size: int
+    family_measured: int
+    """Family members already scored or holding a column in a round in
+    flight."""
+    family_position: int
+    """Measured family members plus the family's members ahead of this one;
+    the queue orders by this first."""
+    novelty: float | None = None
+    """Share of its probe cases (case fingerprints on the epoch's shared probe
+    seed) that no measured generator and no generator ahead of it emitted;
+    within a family position the queue orders by this after the pre-screen
+    result. ``None`` while it is in flight."""
+    prescreen_index: int | None = None
+    """Its latest pre-screen batch, if any (``list_generator_prescreens``)."""
+    prescreen_score: float | None = None
+    """Its column score there once the batch scored. Within a family position
+    a positive score goes first (best first), then the unscreened, then a
+    zero."""
+    status: ChallengerQueueStatus
+    """What a round opened now would do with it: a ``challenger`` or
+    ``counted`` column, skip it while ``in_flight``, skip it because its owner
+    already holds a column (``owner_has_column``), or leave it ``waiting``."""
+    column_id: str | None = None
+    in_flight_round: int | None = None
+
+
 class AdminGeneratorRoundPreview(RoundModel):
     """What a round opened now would freeze, and anything blocking it."""
 
@@ -466,6 +540,50 @@ class AdminGeneratorRoundPreview(RoundModel):
     blockers: list[str]
     skipped_panel_agents: list[GeneratorRoundSkippedAgent] = Field(default_factory=list)
     bench_contract: GeneratorRoundBenchContractPreview | None = None
+    challenger_queue: list[GeneratorChallengerQueueEntry] = Field(default_factory=list)
+    """Every never-scored qualified miner generator in pick order, with what
+    a round opened now would do with it."""
+
+
+PrescreenStatus = Literal["generating", "running", "scoring", "scored", "void"]
+
+
+class GeneratorPrescreenView(RoundModel):
+    """One pre-screen batch (``ditto.api_server.generator_prescreens``): a few
+    never-scored generators on a small panel, never paid, only ordering the
+    challenger queue."""
+
+    prescreen_index: int
+    """At or above ``PRESCREEN_INDEX_BASE`` (2**40), apart from round indexes."""
+    status: PrescreenStatus
+    opened_at: datetime
+    expires_at: datetime
+    """A batch not scored by then is void and its generators re-queued."""
+    closed_at: datetime | None = None
+    settings_revision: int
+    cases_per_column: int
+    bench_version: int
+    columns: list[GeneratorRoundColumnSlot]
+    panel: list[GeneratorRoundPanelSlot]
+    dataset_sha256: str | None = None
+    lease_attempts: int = 0
+    void_reason: str | None = None
+
+
+class AdminGeneratorPrescreenListResponse(RoundModel):
+    prescreens: list[GeneratorPrescreenView]
+    counts_by_status: dict[str, int]
+
+
+class GeneratorRoundSkipView(RoundModel):
+    """One round skipped because it would only repeat the last scored round."""
+
+    round_index: int
+    reason: str
+    """Always ``skipped_unchanged``."""
+    carried_from_round: int | None
+    """The scored round whose column scores the ledger keeps paying."""
+    skipped_at: datetime | None
 
 
 class GeneratorRoundLoopStatus(RoundModel):
@@ -617,3 +735,351 @@ class GeneratorRoundScoreResult(RoundModel):
 class GeneratorRoundAck(RoundModel):
     round_index: int
     status: RoundStatus
+
+
+# --- frontier cases (generator_frontier) -------------------------------------
+
+FrontierState = Literal["oracle_pending", "audit_pending", "settled"]
+FrontierAuditStatus = Literal["pending", "passed", "failed"]
+
+
+def frontier_audit_confirmation(round_index: int, column_id: str, valid: bool) -> str:
+    """The exact confirmation an operator types to rule one frontier audit."""
+    verdict = "VALID" if valid else "INVALID"
+    return f"RULE FRONTIER AUDIT {round_index} {column_id} {verdict}"
+
+
+def frontier_settle_confirmation(round_index: int) -> str:
+    """The exact confirmation an operator types to settle a round's frontier."""
+    return f"SETTLE GENERATOR FRONTIER {round_index}"
+
+
+def frontier_rerun_confirmation(round_index: int) -> str:
+    """The exact confirmation an operator types to re-run a round's frontier oracle."""
+    return f"RERUN GENERATOR FRONTIER {round_index}"
+
+
+def frontier_replace_settled_confirmation(round_index: int) -> str:
+    """The exact confirmation an operator types to replace a settled round's
+    frontier oracle."""
+    return f"REPLACE SETTLED GENERATOR FRONTIER {round_index}"
+
+
+class GeneratorFrontierOracleView(RoundModel):
+    """The oracle run's outcome on a round's frontier candidates."""
+
+    validator_hotkey: str
+    run_id: str
+    recorded_at: datetime
+    passed: int
+    """Candidates the oracle answered at or above ``solve_threshold``."""
+    failed: int
+    faulted: int
+    results: list[dict]
+    """Per-case ``{case_id, score, fault}`` exactly as the validator signed."""
+
+
+class GeneratorFrontierEscalationView(RoundModel):
+    """The escalation tier's re-check of the cases the oracle failed
+    (``frontier_escalation_agent_id``)."""
+
+    agent_id: UUID
+    solve_threshold: float
+    """Score the escalation agent needed on a case to attest it."""
+    oracle_failed: int
+    """Candidates the oracle answered and failed (faulted ones excluded)."""
+    selected: list[str]
+    """Round case ids the escalation agent re-checks: a capped sample drawn
+    from the secret round seed."""
+    skipped_columns: dict[str, str] = Field(default_factory=dict)
+    """Columns with oracle failures that were not escalated, with the reason
+    (for example too high a share of oracle failures)."""
+    attempts: int
+    deadline: datetime | None = None
+    """When the escalation is given up if it has not reported (while
+    running)."""
+    outcome: str
+    """``pending``, ``reported``, ``nothing selected``, ``escalation agent
+    sat on the round panel``, ``escalation timed out`` or ``escalation
+    attempts exhausted``."""
+    validator_hotkey: str | None = None
+    run_id: str | None = None
+    recorded_at: datetime | None = None
+    passed: list[str] = Field(default_factory=list)
+    """Selected cases the escalation agent passed: attested, then audited
+    like oracle passes."""
+    results: list[dict] = Field(default_factory=list)
+    """Per-case ``{case_id, score, fault}`` exactly as the validator signed."""
+
+
+class GeneratorFrontierAuditView(RoundModel):
+    """One column's sampled operator audit of its oracle-attested cases."""
+
+    round_index: int
+    column_id: str
+    submission_id: UUID | None
+    miner_hotkey: str | None
+    status: FrontierAuditStatus
+    sample: list[str]
+    """Round case ids drawn with ``challenge.FrontierAuditSample`` from the
+    secret round seed."""
+    attested_cases: int
+    invalid_case_ids: list[str] = Field(default_factory=list)
+    reason: str | None = None
+    actor: str | None = None
+    ruled_at: datetime | None = None
+    audit_deadline: datetime | None = None
+    """When the round's attestations apply anyway if still unruled."""
+
+
+class GeneratorFrontierView(RoundModel):
+    """A scored round's frontier lane: candidates, oracle, audits, outcome."""
+
+    round_index: int
+    state: FrontierState
+    oracle_agent_id: UUID
+    oracle_model: str | None = None
+    """The model the oracle and escalation runs answer on, frozen from the
+    round's ``frontier_oracle_model``; null runs them on the bench contract's
+    harness model."""
+    frontier_weight: float
+    audit_cases: int
+    candidates: list[str]
+    """Round case ids the panel left unsolved on miner columns."""
+    oracle_attempts: int
+    oracle_deadline: datetime | None
+    """When the round stops leasing and holds for operator action if the oracle
+    never reports (while ``oracle_pending``)."""
+    oracle: GeneratorFrontierOracleView | None
+    escalation: GeneratorFrontierEscalationView | None = None
+    """The escalation tier, when the round's policy ran one after the
+    oracle reported; null with escalation off."""
+    attested: dict[str, list[str]]
+    audits: list[GeneratorFrontierAuditView]
+    applied: dict[str, list[str]] | None = None
+    """Case ids that became ``frontier`` per column, once settled."""
+    column_scores: dict[str, float]
+    """Current column scores (frontier credit included once settled)."""
+    base_column_scores: dict[str, float] | None = None
+    """Column scores before frontier credit, once settled."""
+    created_at: datetime
+    settled_at: datetime | None = None
+    settle_reason: str | None = None
+    hold_reason: str | None = None
+    """Why auto-settlement is holding this lane for operator action (oracle
+    timeout/exhaustion, zero oracle attestations, or a skipped audit stage)."""
+
+
+class GeneratorFrontierAuditListResponse(RoundModel):
+    audits: list[GeneratorFrontierAuditView]
+    count: int
+    """Every audit matching the filter (the queue total)."""
+    returned: int
+    """Audits in this page."""
+    limit: int
+    offset: int
+    has_more: bool
+    """Another page exists past ``offset + returned``."""
+
+
+class GeneratorFrontierMemoryPair(RoundModel):
+    pair_id: str
+    timestamp: str
+    wave: int
+    prompt: str
+    response: str
+
+
+class GeneratorFrontierCaseView(RoundModel):
+    """One audited case as the generator wrote it, with its evidence, the
+    panel's and the oracle's outcomes, and the user's visible memory."""
+
+    case_id: str
+    question: str
+    expected_answer: str
+    answer_kind: str | None = None
+    answer_items: list[str] = Field(default_factory=list)
+    accept_any: list[str] = Field(default_factory=list)
+    distractor_answers: list[str] = Field(default_factory=list)
+    forbidden_answer: str | None = None
+    dump_guard: list[str] = Field(default_factory=list)
+    user_id: str = ""
+    run_after_wave: int = 0
+    evidence: list[GeneratorFrontierMemoryPair]
+    """The pairs the case cites as evidence."""
+    visible_pairs: int
+    """Pairs the case's user holds at or before ``run_after_wave``."""
+    memory_matches: list[GeneratorFrontierMemoryPair]
+    """Visible pairs containing the ``q`` search text (or every visible pair,
+    capped, when no search is given): check for a contradicting fact."""
+    memory_truncated: bool = False
+    panel_mean_score: float | None = None
+    panel_solvers: int | None = None
+    panel_size: int | None = None
+    oracle_score: float | None = None
+    oracle_fault: bool | None = None
+
+
+class GeneratorFrontierAuditDetail(RoundModel):
+    audit: GeneratorFrontierAuditView
+    cases: list[GeneratorFrontierCaseView]
+
+
+class GeneratorFrontierAuditRuling(BaseModel):
+    """An operator's ruling on one frontier audit sample."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    valid: bool
+    """True: every sampled case is a fair, unambiguous memory question with a
+    correct gold answer. False: name the invalid ones."""
+    invalid_case_ids: list[str] = Field(default_factory=list)
+    reason: Annotated[str, Field(min_length=8)]
+    actor: Annotated[str, Field(min_length=1, max_length=120)] = "admin_api"
+    confirmation: str
+    """``RULE FRONTIER AUDIT {round} {column} VALID|INVALID``."""
+
+
+class GeneratorFrontierSettleRequest(BaseModel):
+    """Settle a round's frontier lane now, applying what has survived."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    reason: Annotated[str, Field(min_length=8)]
+    actor: Annotated[str, Field(min_length=1, max_length=120)] = "admin_api"
+    confirmation: str
+    """``SETTLE GENERATOR FRONTIER {round}``."""
+
+
+class GeneratorFrontierRerunRequest(BaseModel):
+    """Re-run a held or zero-credit settled round's frontier oracle through the
+    normal oracle -> audit -> settle lifecycle, or replace a settled
+    nonzero-credit round when ``replace_settled`` is explicitly set."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    reason: Annotated[str, Field(min_length=8)]
+    actor: Annotated[str, Field(min_length=1, max_length=120)] = "admin_api"
+    confirmation: str
+    """``RERUN GENERATOR FRONTIER {round}``, or
+    ``REPLACE SETTLED GENERATOR FRONTIER {round}`` when ``replace_settled`` is true."""
+    replace_settled: bool = False
+    """Explicit opt-in to revert a settled nonzero-credit round back to its
+    pre-frontier ``base_columns`` snapshot before re-running the oracle."""
+
+
+FRONTIER_RESELECT_CONFIRMATION = "RESELECT FRONTIER AFFECTED DATASETS"
+MAX_FRONTIER_RESELECT_DATASETS = 20
+DEFAULT_FRONTIER_RESELECT_DATASETS = 5
+
+FrontierAffectedReason = Literal[
+    "frontier_held",
+    "zero_credit_settled",
+    "no_frontier_lane",
+]
+FrontierReselectDisposition = Literal[
+    "ready",
+    "reselected",
+    "capped",
+    "stale_guard",
+    "in_counted_top_n",
+    "already_queued",
+    "in_flight",
+    "owner_in_counted_top_n",
+    "owner_in_flight",
+    "owner_has_pending_submission",
+    "owner_already_selected",
+    "round_not_scored",
+    "outside_round_window",
+    "no_unsolved_cases",
+    "audit_failed",
+    "round_frontier_not_broken",
+    "not_eligible_submission",
+]
+
+
+class GeneratorFrontierAffectedDatasetView(RoundModel):
+    """One non-top-N generator dataset evaluated for broken-oracle recovery."""
+
+    submission_id: UUID
+    last_round_index: int | None = None
+    column_id: str | None = None
+    current_round_score: float | None = None
+    unsolved_cases: int = 0
+    column_cases: int = 0
+    unsolved_rate: float | None = None
+    frontier_state: FrontierState | None = None
+    frontier_hold_reason: str | None = None
+    frontier_settle_reason: str | None = None
+    affected_reason: FrontierAffectedReason | None = None
+    frontier_rerun_available: bool = False
+    disposition: FrontierReselectDisposition
+    detail: str | None = None
+
+
+class GeneratorFrontierAffectedReport(RoundModel):
+    """Dry-run or executed report of datasets excluded during a broken-oracle window."""
+
+    dry_run: bool
+    counted_columns: int
+    challenger_columns: int
+    top_n_cutoff_score: float | None = None
+    max_datasets: int
+    min_round_index: int | None = None
+    max_round_index: int | None = None
+    include_no_frontier_lane: bool = False
+    blockers: list[str] = Field(default_factory=list)
+    affected_count: int = 0
+    eligible_count: int = 0
+    selected_count: int = 0
+    capped_count: int = 0
+    items: list[GeneratorFrontierAffectedDatasetView] = Field(default_factory=list)
+
+
+class GeneratorFrontierReselectRequest(BaseModel):
+    """Dry-run or bounded re-selection of datasets penalized by a broken oracle.
+
+    ``dry_run`` defaults to ``True``: without an explicit ``false`` and the
+    exact confirmation phrase, nothing is modified and only the report is
+    returned.
+    """
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    dry_run: bool = True
+    max_datasets: Annotated[int, Field(ge=1, le=MAX_FRONTIER_RESELECT_DATASETS)] = (
+        DEFAULT_FRONTIER_RESELECT_DATASETS
+    )
+    min_round_index: Annotated[int, Field(ge=0)] | None = None
+    max_round_index: Annotated[int, Field(ge=0)] | None = None
+    include_no_frontier_lane: bool = False
+    submission_ids: (
+        Annotated[
+            list[Annotated[UUID, Field(strict=False)]],
+            Field(min_length=1, max_length=50),
+        ]
+        | None
+    ) = None
+    reason: Annotated[str, Field(min_length=8)]
+    actor: Annotated[str, Field(min_length=1, max_length=120)] = "admin_api"
+    confirmation: str | None = None
+    """Must equal ``RESELECT FRONTIER AFFECTED DATASETS`` when ``dry_run`` is false."""
+
+    @model_validator(mode="after")
+    def _valid_round_window(self) -> GeneratorFrontierReselectRequest:
+        if (
+            self.min_round_index is not None
+            and self.max_round_index is not None
+            and self.min_round_index > self.max_round_index
+        ):
+            raise ValueError("min_round_index must not exceed max_round_index")
+        if (
+            self.include_no_frontier_lane
+            and self.min_round_index is None
+            and self.max_round_index is None
+        ):
+            raise ValueError(
+                "include_no_frontier_lane requires an explicit round window "
+                "(min_round_index or max_round_index)"
+            )
+        return self

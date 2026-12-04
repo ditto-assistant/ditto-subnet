@@ -6,10 +6,12 @@ import asyncio
 import hashlib
 import json
 import os
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -32,6 +34,7 @@ from ditto_screener.heartbeat import (
     HostSpecs,
     ReviewSettingsStatus,
     ScreenerHeartbeatResponse,
+    SystemMetricsCollector,
 )
 from ditto_screener.l2_review import L2RunResult, L2Usage
 from ditto_screener.platform import PlatformClient
@@ -345,6 +348,54 @@ async def test_configured_instance_id_distinguishes_local_worker_heartbeat(
     assert platform.heartbeats[-1].instance_id == "subnet-screener-1-worker-2"
 
 
+async def test_heartbeat_metrics_collection_runs_off_event_loop(
+    make_config: Callable[..., ScreenerConfig],
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_docker_probe() -> DockerHealth:
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return DockerHealth(
+            status="healthy", running_containers=1, unhealthy_containers=0
+        )
+
+    collector = SystemMetricsCollector(
+        cpu_percent=lambda: 10.0,
+        virtual_memory=lambda: SimpleNamespace(percent=20.0),
+        disk_usage=lambda _path: SimpleNamespace(percent=30.0),
+        docker_probe=slow_docker_probe,
+    )
+    platform = _FakePlatform([])
+    worker = _worker(
+        make_config(),
+        platform,
+        _FakeGate(_decision(ScreeningOutcome.PASS)),
+        system_metrics=collector,
+    )
+
+    heartbeat_task = asyncio.create_task(
+        worker._report_heartbeat("polling", force=True)
+    )
+    other_task_ran = False
+
+    async def concurrent_task() -> None:
+        nonlocal other_task_ran
+        while not entered.is_set():
+            await asyncio.sleep(0.005)
+        other_task_ran = True
+        release.set()
+
+    await asyncio.wait_for(
+        asyncio.gather(heartbeat_task, concurrent_task()), timeout=2.0
+    )
+
+    assert other_task_ran is True
+    assert platform.heartbeats[-1].system_metrics is not None
+    assert platform.heartbeats[-1].system_metrics.docker.status == "healthy"
+
+
 async def test_fixture_heartbeat_capability_waits_for_platform_ack(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -446,6 +497,98 @@ async def test_healthy_rootless_executor_can_claim(
     assert await worker._sweep(asyncio.Event()) == 0
     assert platform.claim_calls == 1
     assert readiness.ready
+
+
+async def test_default_rootless_probe_waits_for_cold_boot_before_claiming(
+    make_config: Callable[..., ScreenerConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default pre-claim probe must target config.docker_host and verify rootless."""
+    platform = _FakePlatform([[_item(uuid4())]])
+    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
+    readiness = _FakeReadiness()
+    rootless_ready = False
+    observed_hosts: list[str | None] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> Any:
+        observed_hosts.append(kwargs["env"].get("DOCKER_HOST"))
+        if args[1] == "info":
+            if not rootless_ready:
+                return type(
+                    "Proc",
+                    (),
+                    {
+                        "returncode": 1,
+                        "stdout": "",
+                        "stderr": (
+                            'template: :1:7: executing "" at <.SecurityOptions>: '
+                            "reflect: indirection through nil pointer to embedded "
+                            "struct field Info"
+                        ),
+                    },
+                )()
+            return type(
+                "Proc",
+                (),
+                {"returncode": 0, "stdout": '["name=rootless"]', "stderr": ""},
+            )()
+        return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("SCREENER_DOCKER_HOST", raising=False)
+    monkeypatch.setattr("ditto_screener.heartbeat.subprocess.run", fake_run)
+
+    worker = _worker(
+        make_config(
+            require_rootless_docker=True,
+            docker_host="unix:///run/ditto-screener-docker/docker.sock",
+        ),
+        platform,
+        gate,
+        readiness=readiness,
+    )
+
+    assert await worker._sweep(asyncio.Event()) == 0
+    assert platform.claim_calls == 0
+    assert not readiness.ready
+
+    rootless_ready = True
+    assert await worker._sweep(asyncio.Event()) == 1
+    assert platform.claim_calls == 1
+    assert readiness.ready
+    assert observed_hosts == [
+        "unix:///run/ditto-screener-docker/docker.sock",
+        "unix:///run/ditto-screener-docker/docker.sock",
+        "unix:///run/ditto-screener-docker/docker.sock",
+    ]
+
+
+async def test_executor_isolation_unavailable_verdict_marks_readiness_unready(
+    make_config: Callable[..., ScreenerConfig],
+) -> None:
+    platform = _FakePlatform([[_item(uuid4())]])
+    gate = _FakeGate(
+        core_decision(
+            ScreeningOutcome.RETRYABLE_INFRA,
+            code="executor-isolation-unavailable",
+            summary="screener executor isolation is unavailable",
+            detail="screener error: rootless Docker isolation remained unavailable",
+        )
+    )
+    readiness = _FakeReadiness()
+    worker = _worker(
+        make_config(require_rootless_docker=True),
+        platform,
+        gate,
+        readiness=readiness,
+        executor_health_probe=lambda: DockerHealth(
+            status="healthy", running_containers=0, unhealthy_containers=0
+        ),
+    )
+
+    assert await worker._sweep(asyncio.Event()) == 1
+    assert not readiness.ready
+    assert platform.verdicts[0]["reason_code"] == "executor-isolation-unavailable"
 
 
 async def test_report_only_canary_emits_active_progress_and_clears_heartbeat(
@@ -1270,6 +1413,32 @@ async def test_local_build_failure_forwards_signed_private_miner_feedback(
     _signed_request(verdict)
 
 
+async def test_tool_catalog_rejection_forwards_private_miner_feedback(
+    make_config: Callable[..., ScreenerConfig],
+) -> None:
+    platform = _FakePlatform([])
+    gate = _FakeGate(
+        core_decision(
+            ScreeningOutcome.DETERMINISTIC_REJECT,
+            code="tool-catalog-context-overflow",
+            summary="harness request exceeds the scoring model context",
+            detail=(
+                "the harness forwarded 2000 tool definitions, at least 140035 "
+                "tokens; the scoring model accepts 131072"
+            ),
+        )
+    )
+    worker = _worker(make_config(), platform, gate)
+
+    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
+
+    verdict = platform.verdicts[0]
+    assert verdict["reason_code"] == "tool-catalog-context-overflow"
+    assert verdict["private_failure_detail"] is not None
+    assert "2000 tool definitions" in verdict["private_failure_detail"]
+    _signed_request(verdict)
+
+
 async def test_seed_probe_rejection_forwards_private_miner_feedback(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -1346,6 +1515,39 @@ def test_legacy_reason_ignores_shadow_seed_for_every_non_rejection(
         PolicyEvidence("stable-core", "seed-envelope-usage", "sandbox headroom"),
     )
     assert _verdict_reason_code(outcome, evidence) == reason
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason"),
+    [
+        (ScreenResultOutcome.PASS, "health-ok"),
+        (ScreenResultOutcome.QUARANTINE, "source-finding-held"),
+    ],
+)
+def test_legacy_reason_ignores_shadow_tool_catalog_records(
+    outcome: ScreenResultOutcome, reason: str
+) -> None:
+    evidence = (
+        PolicyEvidence("review", reason, "deciding result"),
+        PolicyEvidence(
+            "stable-core", "tool-catalog-context-overflow", "shadow overflow"
+        ),
+        PolicyEvidence("stable-core", "tool-catalog-request-size", "2000 tools"),
+    )
+    assert _verdict_reason_code(outcome, evidence) == reason
+    # The size record is never a reason, even on a rejection.
+    assert (
+        _verdict_reason_code(
+            ScreenResultOutcome.DETERMINISTIC_REJECT,
+            (
+                PolicyEvidence(
+                    "stable-core", "tool-catalog-context-overflow", "overflow"
+                ),
+                PolicyEvidence("stable-core", "tool-catalog-request-size", "size"),
+            ),
+        )
+        == "tool-catalog-context-overflow"
+    )
 
 
 @pytest.mark.parametrize(
@@ -2303,6 +2505,70 @@ async def test_run_forever_exits_immediately_when_stopped(
     stop = asyncio.Event()
     stop.set()
     await asyncio.wait_for(worker.run_forever(stop), timeout=2.0)
+
+
+async def test_idle_worker_exits_after_its_idle_bound(
+    make_config: Callable[..., ScreenerConfig],
+) -> None:
+    platform = _FakePlatform([])
+    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
+    worker = _worker(
+        make_config(idle_exit_seconds=0.05, poll_seconds=0.01), platform, gate
+    )
+
+    idle = await asyncio.wait_for(worker.run_forever(asyncio.Event()), timeout=2.0)
+
+    assert idle is True
+    assert platform.claim_calls >= 1
+
+
+async def test_screening_work_resets_the_idle_bound(
+    make_config: Callable[..., ScreenerConfig],
+) -> None:
+    agent = uuid4()
+    platform = _FakePlatform([[_item(agent)], []])
+    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
+    worker = _worker(
+        make_config(idle_exit_seconds=0.05, poll_seconds=0.01), platform, gate
+    )
+
+    idle = await asyncio.wait_for(worker.run_forever(asyncio.Event()), timeout=2.0)
+
+    # The claimed attempt finished with its signed verdict before the exit.
+    assert idle is True
+    assert gate.calls == [agent]
+    assert [verdict["agent_id"] for verdict in platform.verdicts] == [agent]
+
+
+async def test_requested_stop_wins_over_an_elapsed_idle_bound(
+    make_config: Callable[..., ScreenerConfig],
+) -> None:
+    platform = _FakePlatform([[]])
+    stop = asyncio.Event()
+    # The stop lands during a zero-work sweep after the idle bound elapsed.
+    platform.stop_after_queue = stop
+    worker = _worker(
+        make_config(idle_exit_seconds=0.000001, poll_seconds=0.01),
+        platform,
+        _FakeGate(_decision(ScreeningOutcome.PASS)),
+    )
+
+    assert await asyncio.wait_for(worker.run_forever(stop), timeout=2.0) is False
+
+
+async def test_worker_without_idle_bound_reports_a_plain_stop(
+    make_config: Callable[..., ScreenerConfig],
+) -> None:
+    platform = _FakePlatform([[], []])
+    stop = asyncio.Event()
+    platform.stop_after_queue = stop
+    worker = _worker(
+        make_config(poll_seconds=0.01),
+        platform,
+        _FakeGate(_decision(ScreeningOutcome.PASS)),
+    )
+
+    assert await asyncio.wait_for(worker.run_forever(stop), timeout=2.0) is False
 
 
 async def test_policy_below_floor_does_not_claim(

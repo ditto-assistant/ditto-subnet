@@ -144,6 +144,32 @@ class TestPublicRateLimitMiddleware:
     @pytest.mark.parametrize(
         "path",
         [
+            "/api/v1/coldkey/ditto-link/status",
+            "/api/v1/coldkey/ditto-link/start",
+        ],
+    )
+    async def test_coldkey_ditto_link_is_rate_limited_before_endpoint(self, path):
+        app = _build(_Clock(), per_minute=1)
+        calls = []
+        before = _refusals("coldkey")
+
+        @app.post(path)
+        async def coldkey_route():
+            calls.append(True)
+            return {}
+
+        async with _client(app) as client:
+            assert (await client.post(path)).status_code == 200
+            limited = await client.post(path)
+            assert limited.status_code == 429
+            assert limited.headers["Retry-After"] == "60"
+            assert limited.json()["error_code"] == ERROR_CODE_RATE_LIMITED
+            assert _refusals("coldkey") == before + 1
+        assert len(calls) == 1
+
+    @pytest.mark.parametrize(
+        "path",
+        [
             "/api/v1/public/github-link/fixture",
             "/api/v1/public/github-account/100",
             "/api/v1/public/cla/status/fixture",

@@ -1,0 +1,6 @@
+.git
+.env
+.env.*
+*.tgz
+*.tar.gz
+dittobench-frontier-oracle

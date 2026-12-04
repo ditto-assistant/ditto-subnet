@@ -132,7 +132,11 @@ async def test_policy_shows_the_once_only_late_result_retry(
     _install(app, maker)
     policy = (await _get(client))["policy"]
     assert "l2-late-result" in policy["auto_retry_reason_codes"]
-    assert policy["auto_retry_max_retries_by_code"] == {"l2-late-result": 1}
+    assert "executor-isolation-unavailable" in policy["auto_retry_reason_codes"]
+    assert policy["auto_retry_max_retries_by_code"] == {
+        "l2-late-result": 1,
+        "executor-isolation-unavailable": 3,
+    }
 
 
 async def test_mixed_queue_reports_every_state_and_breaker(

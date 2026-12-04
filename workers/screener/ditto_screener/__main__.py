@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import signal
@@ -18,7 +19,7 @@ import httpx
 from ditto_screener.config import parse_screener_config_from_env
 from ditto_screener.enrollment import ensure_node_credentials_from_env
 from ditto_screener.gate import BuildGate
-from ditto_screener.heartbeat import SystemMetricsCollector
+from ditto_screener.heartbeat import SystemMetricsCollector, probe_docker_health
 from ditto_screener.l2_review import L2_HARNESS_REVISION, l2_prompt_revision
 from ditto_screener.platform import PlatformClient
 from ditto_screener.policy import ReviewJournal, load_policy_engine
@@ -36,6 +37,12 @@ logger = logging.getLogger(__name__)
 # ``__package__`` stays ``"ditto_screener"`` in both that and the console-script
 # import path. The literal is only a last-resort fallback for direct-file exec.
 _PACKAGE_ROOT = (__package__ or "ditto_screener").split(".")[0]
+
+
+# Exit status of a worker that stopped because it stayed idle. The on-demand
+# host's unit lists it in RestartPreventExitStatus= so systemd leaves the
+# worker down and the idle-shutdown check can power the host off.
+IDLE_EXIT_STATUS = 85
 
 
 def _install_signal_handlers(
@@ -109,19 +116,26 @@ async def _amain() -> int:
             platform=platform,
             gate=gate,
             keypair=keypair,
-            system_metrics=SystemMetricsCollector(),
+            system_metrics=SystemMetricsCollector(
+                docker_probe=functools.partial(
+                    probe_docker_health,
+                    docker_host=config.docker_host,
+                    require_rootless=config.require_rootless_docker,
+                    docker_bin=config.docker_bin,
+                )
+            ),
             readiness=readiness,
         )
         _apply_ditto_logging()  # re-assert after bittensor init (see validator)
         if readiness is not None and not config.require_rootless_docker:
             readiness.set_ready()
         try:
-            await worker.run_forever(stop)
+            idle = await worker.run_forever(stop)
         finally:
             if readiness is not None:
                 readiness.stop()
     logger.info("screener worker stopped")
-    return 0
+    return IDLE_EXIT_STATUS if idle else 0
 
 
 def _make_readiness_server() -> ReadinessServer | None:

@@ -404,7 +404,10 @@ async def test_late_result_retries_once_then_parks_for_the_operator(
     A second consecutive late result is ``capped``: an artifact that makes the
     review slow can cost at most one extra screen.
     """
-    assert INFRA_AUTO_RETRY_MAX_RETRIES_BY_CODE == {_LATE_CODE: 1}
+    assert INFRA_AUTO_RETRY_MAX_RETRIES_BY_CODE == {
+        _LATE_CODE: 1,
+        "executor-isolation-unavailable": 3,
+    }
     now = datetime.now(UTC)
     first = uuid4()
     failed_at = now - timedelta(hours=2)
@@ -1716,3 +1719,110 @@ async def test_claimant_rule_holds_the_failing_provider_and_frees_others(
     assert await _claim(session_maker, now=held_at, hotkey=gcp_node) == []
     # ...while a worker on another provider is not.
     assert len(await _claim(session_maker, now=held_at, hotkey=_HETZNER_HOTKEY)) > 0
+
+
+async def test_executor_isolation_unavailable_retries_with_backoff_and_caps(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    code = "executor-isolation-unavailable"
+    now = datetime.now(UTC)
+    failed_at = now - timedelta(minutes=2)
+    agent_id = await _failing_agent(
+        session_maker, finished_at=failed_at, reason_code=code, lane="buildkit"
+    )
+
+    # First failure: held in per-artifact backoff, then automatically claimable.
+    early = await _plan(session_maker, now=now)
+    decision = early.decisions[agent_id]
+    assert decision.state == "backoff"
+    assert decision.streak == 1
+    assert agent_id not in early.claimable_agent_ids
+
+    after_backoff = decision.backoff_until + _SECOND
+    due_plan = await _plan(session_maker, now=after_backoff)
+    assert due_plan.decisions[agent_id].state == "due"
+    assert agent_id in due_plan.claimable_agent_ids
+    assert await _claim(session_maker, now=after_backoff) == [agent_id]
+
+    # Per-code cap allows 3 automatic retries; the 4th consecutive failure parks
+    # in the terminal capped state.
+    cap = INFRA_AUTO_RETRY_MAX_RETRIES_BY_CODE[code]
+    assert cap == 3
+    capped_agent = await _seed_agent(session_maker)
+    for index in range(cap):
+        await _infra_failure(
+            session_maker,
+            capped_agent,
+            finished_at=now - timedelta(hours=3) + timedelta(minutes=index * 5),
+            reason_code=code,
+            lane="buildkit",
+        )
+    third_plan = await _plan(session_maker, now=now)
+    assert third_plan.decisions[capped_agent].state == "due"
+    assert third_plan.decisions[capped_agent].streak == cap
+
+    await _infra_failure(
+        session_maker,
+        capped_agent,
+        finished_at=now - timedelta(hours=2),
+        reason_code=code,
+        lane="buildkit",
+    )
+    capped_plan = await _plan(session_maker, now=now)
+    assert capped_plan.decisions[capped_agent].state == "capped"
+    assert capped_plan.decisions[capped_agent].streak == cap + 1
+    assert capped_agent not in capped_plan.claimable_agent_ids
+    assert capped_agent not in await _claim(session_maker, now=now)
+
+
+@pytest.mark.parametrize("failure_lane", ["buildkit", "screening"])
+async def test_executor_isolation_breaker_closes_on_local_build_proof(
+    session_maker: async_sessionmaker[AsyncSession],
+    failure_lane: str,
+) -> None:
+    """New (buildkit) and legacy (screening) isolation breakers close on local build."""
+    code = "executor-isolation-unavailable"
+    t0 = datetime.now(UTC) - timedelta(hours=1)
+    agents = await _tripped_fleet(
+        session_maker, t0=t0, reason_code=code, lane=failure_lane
+    )
+    opened = _opened_at(t0)
+    sig = (code, _PROVIDER, failure_lane)
+
+    # A remote Platform image build does not prove the worker's local rootless
+    # daemon is healthy, so it must not close the breaker.
+    remote_attempt = await _follow_up(
+        session_maker,
+        agents[0],
+        status="passed",
+        at=opened + _SECOND,
+        hotkey=_SCREENER,
+        with_image=True,
+    )
+    async with session_maker() as session, session.begin():
+        session.add(
+            SubmissionImageBuild(
+                build_id=uuid4(),
+                agent_id=agents[0],
+                attempt_id=remote_attempt,
+                environment="prod",
+                artifact_sha256="e" * 64,
+                image_ref=f"ditto-screen/{agents[0]}-{remote_attempt}:latest",
+                output_key="builds/x",
+            )
+        )
+    mid_plan = await _plan(session_maker, now=opened + BREAKER_OPEN_DURATION)
+    assert mid_plan.breakers[sig].open
+
+    # A local worker build with a verified screened image proves _verify_executor
+    # succeeded and closes the breaker.
+    await _follow_up(
+        session_maker,
+        agents[1],
+        status="passed",
+        at=opened + timedelta(seconds=10),
+        hotkey=_SCREENER,
+        with_image=True,
+    )
+    closed_plan = await _plan(session_maker, now=opened + BREAKER_OPEN_DURATION)
+    assert not closed_plan.breakers[sig].open

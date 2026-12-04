@@ -123,7 +123,15 @@ class TestApplySettings:
             "embedding_per_ticket_requests_per_minute",
             "embedding_per_validator_requests_per_minute",
             "embedding_global_requests_per_minute",
+            "seed_model",
+            "seed_prompt_microusd_per_mtok",
+            "seed_completion_microusd_per_mtok",
+            "seed_cost_ceiling_microusd",
+            "seed_request_budget",
+            "seed_token_budget",
         }
+        assert overlaid.seed_model == "z-ai/glm-5.3-flash"
+        assert overlaid.seed_cost_ceiling_microusd == 500_000
         assert overlaid.request_budget == 4096
         assert overlaid.token_budget == 12_000_000
         assert overlaid.per_ticket_concurrency == 2

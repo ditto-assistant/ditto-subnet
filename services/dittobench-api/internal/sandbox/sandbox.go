@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -183,15 +184,19 @@ type RuntimeDiagnostics struct {
 	// HostMemAvailableMinBytes is the lowest host MemAvailable sampled in the
 	// window that ended when the container stopped (or now, if it is alive).
 	HostMemAvailableMinBytes *uint64 `json:"host_mem_available_min_bytes,omitempty"`
+	// MemoryCurrentBytes is the cgroup's memory.current at this sample: the
+	// usage the SN-500 percentiles are built from. Not part of the failure wire.
+	MemoryCurrentBytes *uint64 `json:"-"`
 }
 
 // Stable resource failure codes. docs/RUNTIME-ENVELOPE.md publishes each rule.
 const (
-	// CodeHarnessOOM is the miner's: the harness reached its own published cap
-	// while the host still had headroom.
+	// CodeHarnessOOM is the miner's: the harness's own cgroup hit its memory
+	// cap (proven by memory.events "oom"), or its peak reached the cap while
+	// the host still had headroom. A failed agent run, never an infra retry.
 	CodeHarnessOOM = "harness_oom"
 	// CodeHostMemoryPressure is the validator's: a kill the evidence cannot
-	// pin on the harness's own cap, or one taken while the host was short.
+	// pin on the harness's own cap. Genuine infrastructure; retried.
 	CodeHostMemoryPressure = "host_memory_pressure"
 	// CodeHarnessKilled137 is a SIGKILL with no OOM flag. Nothing proves who
 	// sent it, so it is infrastructure; Platform treats a repeat on a second
@@ -207,15 +212,25 @@ type ResourceFailure struct {
 	MinerFault bool
 }
 
-// ResourceFailure classifies a failed run from physical evidence alone. An
-// OOM is the miner's only when all three hold: the kernel flagged an OOM kill,
-// the cgroup reached its own cap (memory.peak within the published tolerance
-// of the limit, or memory.events counted an oom at the limit), and host
-// MemAvailable stayed above the published floor up to the kill. Missing
-// evidence never charges the miner.
+// ResourceFailure classifies a failed run from physical evidence alone.
+//
+// An OOM kill is the miner's -- a failed agent run, not an infra retry -- on
+// either of two kinds of proof:
+//
+//   - Proven: memory.events counted an "oom" in the harness's own cgroup. The
+//     kernel records that only when this cgroup reached its own memory.max;
+//     a host-wide OOM kill increments "oom_kill" without it. The harness's
+//     own cap killed it, so how much memory the host had left is irrelevant.
+//   - Inferred: memory.peak reached the cap within the published tolerance
+//     and host MemAvailable stayed above the published floor up to the kill.
+//     A host-wide kill of a harness near its cap looks the same, so the host
+//     must have had headroom.
+//
+// Every other OOM kill is host_memory_pressure, genuine validator
+// infrastructure. Missing evidence never charges the miner.
 func (d RuntimeDiagnostics) ResourceFailure() (ResourceFailure, bool) {
 	if d.OOMKilled || d.MemoryEvents["oom_kill"] > 0 {
-		if d.capReached() && d.hostHadHeadroom() {
+		if d.ownCgroupLimitReached() || (d.peakAtCap() && d.hostHadHeadroom()) {
 			return ResourceFailure{Code: CodeHarnessOOM, MinerFault: true}, true
 		}
 		return ResourceFailure{Code: CodeHostMemoryPressure}, true
@@ -230,14 +245,17 @@ func (d RuntimeDiagnostics) ResourceFailure() (ResourceFailure, bool) {
 	return ResourceFailure{}, false
 }
 
-func (d RuntimeDiagnostics) capReached() bool {
+// ownCgroupLimitReached is direct proof the harness hit its own cap:
+// memory.events "oom" counts only this cgroup reaching its own memory.max.
+func (d RuntimeDiagnostics) ownCgroupLimitReached() bool {
+	return d.MemoryEvents["oom"] > 0
+}
+
+// peakAtCap is the inferred form: the sampled peak came within the published
+// tolerance of the harness's limit.
+func (d RuntimeDiagnostics) peakAtCap() bool {
 	if d.MemoryLimitBytes == nil || *d.MemoryLimitBytes == 0 {
 		return false
-	}
-	// memory.events "oom" counts only this cgroup reaching its own limit; a
-	// host-wide OOM kill increments "oom_kill" without it.
-	if d.MemoryEvents["oom"] > 0 {
-		return true
 	}
 	tolerance := uint64(PublishedEnvelope.OOM.PeakToleranceMiB) * mib
 	return d.MemoryPeakBytes != nil && *d.MemoryPeakBytes+tolerance >= *d.MemoryLimitBytes
@@ -246,6 +264,15 @@ func (d RuntimeDiagnostics) capReached() bool {
 func (d RuntimeDiagnostics) hostHadHeadroom() bool {
 	floor := uint64(PublishedEnvelope.OOM.HostAvailableFloorMiB) * mib
 	return d.HostMemAvailableMinBytes != nil && *d.HostMemAvailableMinBytes > floor
+}
+
+// MemoryProfile is this run's memory summary (SN-500), or nil when the
+// sampler never ran. Read it before Stop: stopping freezes the sampler.
+func (h *Handle) MemoryProfile() *MemoryProfile {
+	if h == nil {
+		return nil
+	}
+	return h.watch.profile(h.memoryLimitBytes)
 }
 
 type memoryLimitKey struct{}
@@ -1178,6 +1205,10 @@ func parseRuntimeMetrics(diagnostics *RuntimeDiagnostics, output string) {
 			if err == nil && (diagnostics.MemoryPeakBytes == nil || value > *diagnostics.MemoryPeakBytes) {
 				diagnostics.MemoryPeakBytes = &value
 			}
+			if err == nil && section == "__memory_current__" {
+				current := value
+				diagnostics.MemoryCurrentBytes = &current
+			}
 		case "__tmpfs__":
 			fields := strings.Fields(line)
 			if len(fields) < 6 {
@@ -1317,14 +1348,28 @@ func (d *LocalDocker) mappedPort(ctx context.Context, containerID string) (strin
 	return strings.TrimSpace(first[idx+1:]), nil
 }
 
+func isDockerContainerMissing(output []byte) bool {
+	lower := strings.ToLower(string(output))
+	return strings.Contains(lower, "no such object") ||
+		strings.Contains(lower, "no such container")
+}
+
+func isDockerNetworkMissing(output []byte) bool {
+	lower := strings.ToLower(string(output))
+	return strings.Contains(lower, "no such network") ||
+		strings.Contains(lower, "not found")
+}
+
 // Stop force-removes the container and its request-scoped image tag. Errors are
-// ignored (best-effort cleanup); removing the container first lets Docker reclaim
+// logged (best-effort cleanup); removing the container first lets Docker reclaim
 // the image layers when no concurrent run still references them.
 func (d *LocalDocker) Stop(ctx context.Context, h *Handle) {
 	if h == nil {
 		return
 	}
-	_ = d.StopRetainingImage(ctx, h)
+	if err := d.StopRetainingImage(ctx, h); err != nil {
+		log.Printf("sandbox stop cleanup failed container=%s network=%s: %v", h.ContainerID, h.NetworkName, err)
+	}
 	d.Release(ctx, h.ImageRef)
 }
 
@@ -1335,17 +1380,15 @@ func (d *LocalDocker) StopRetainingImage(ctx context.Context, h *Handle) error {
 	h.watch.stop()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	removeOutput, removeErr := exec.CommandContext(ctx, "docker", "rm", "-f", h.ContainerID).CombinedOutput()
-	inspectOutput, inspectErr := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.Id}}", h.ContainerID).CombinedOutput()
+	removeOutput, removeErr := d.dockerOutput(ctx, "rm", "-f", h.ContainerID)
+	inspectOutput, inspectErr := d.dockerOutput(ctx, "inspect", "--format", "{{.Id}}", h.ContainerID)
 	if inspectErr == nil {
 		return fmt.Errorf("sandbox container removal was not confirmed")
 	}
-	missing := strings.Contains(string(inspectOutput), "No such object") ||
-		strings.Contains(string(inspectOutput), "No such container")
-	if !missing {
+	if !isDockerContainerMissing(inspectOutput) {
 		return fmt.Errorf("verify sandbox container removal: %w", inspectErr)
 	}
-	if removeErr != nil && !strings.Contains(string(removeOutput), "No such container") {
+	if removeErr != nil && !isDockerContainerMissing(removeOutput) {
 		return fmt.Errorf("remove sandbox container: %w", removeErr)
 	}
 	if h.NetworkName != "" {
@@ -1357,12 +1400,10 @@ func (d *LocalDocker) StopRetainingImage(ctx context.Context, h *Handle) error {
 		if networkInspectErr == nil {
 			return fmt.Errorf("sandbox network removal was not confirmed")
 		}
-		networkMissing := strings.Contains(string(networkInspectOutput), "No such network") ||
-			strings.Contains(string(networkInspectOutput), "not found")
-		if !networkMissing {
+		if !isDockerNetworkMissing(networkInspectOutput) {
 			return fmt.Errorf("verify sandbox network removal: %w", networkInspectErr)
 		}
-		if networkRemoveErr != nil && !strings.Contains(string(networkRemoveOutput), "No such network") {
+		if networkRemoveErr != nil && !isDockerNetworkMissing(networkRemoveOutput) {
 			return fmt.Errorf("remove sandbox network: %w", networkRemoveErr)
 		}
 	}

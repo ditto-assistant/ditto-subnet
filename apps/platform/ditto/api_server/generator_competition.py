@@ -56,8 +56,13 @@ from ditto.db.queries.generator import (
     lock_next_runnable_submission,
     lock_probe_epoch_if_current,
     new_seeds,
+    restore_superseded,
     start_run,
     upsert_probe_result,
+)
+from ditto.db.queries.generator_unreleased_copy import (
+    ensure_generator_items_indexed,
+    evaluate_and_record_generator_copy,
 )
 from ditto.db.queries.scores import emission_owner, list_eligible_ledger
 from ditto.generator_archive import ArchiveInfo, ArchiveRejected, inspect_archive
@@ -332,10 +337,21 @@ def _scorer_request_failure(payload: GeneratorResultRequest) -> str | None:
     return None
 
 
-def _reject(row: GeneratorSubmission, reason: str, *, now: datetime) -> None:
+async def _reject(
+    session: AsyncSession, row: GeneratorSubmission, reason: str, *, now: datetime
+) -> None:
+    """Reject a generator on its own evaluation.
+
+    A rejected active upload hands its hotkey back to the generator it
+    superseded (:func:`restore_superseded`), so a replacement made to fail
+    cannot freeze that generator's last round score (SN-487).
+    """
+    was_active = row.status == "active"
     row.status = "rejected"
     row.status_reason = reason[:1000]
     row.updated_at = now
+    if was_active:
+        await restore_superseded(session, row, now=now)
 
 
 async def record_result(
@@ -406,7 +422,7 @@ async def record_result(
     if failure is not None:
         outcome, detail = failure
         finish_run(run, status="invalid", outcome=outcome, now=now)
-        _reject(row, f"{outcome}: {detail}", now=now)
+        await _reject(session, row, f"{outcome}: {detail}", now=now)
         return RecordedResult("invalid", outcome, None, row.status)
 
     for seed in seeds:
@@ -431,6 +447,11 @@ async def record_result(
         finish_run(run, status="abandoned", outcome="probe_rotated", now=now)
         row.next_run_at = now
         return RecordedResult("abandoned", "probe_rotated", None, row.status)
+
+    # Complete any remaining unreleased-copy indexing BEFORE acquiring the
+    # global scoring advisory lock so a cold backlog never blocks other scorers.
+    if settings.unreleased_copy_mode != "off" and not row.public_default:
+        await ensure_generator_items_indexed(session, up_to=row.submitted_at)
 
     await session.execute(
         text("SELECT pg_advisory_xact_lock(:key)"), {"key": _SCORING_LOCK_KEY}
@@ -459,13 +480,36 @@ async def record_result(
                 "probe_epoch": run.probe_epoch,
             }
             finish_run(run, status="copy", outcome="behavioral_copy", now=now)
-            _reject(
+            await _reject(
+                session,
                 row,
                 f"behavioral_copy: reproduces {overlap:.0%} of submission "
                 f"{earlier.submission_id}'s cases on the probe seed",
                 now=now,
             )
             return RecordedResult("copy", "behavioral_copy", None, row.status)
+
+    copy_check = await evaluate_and_record_generator_copy(
+        session, row, settings=settings, now=now, ensure_indexed=False
+    )
+    if copy_check.outcome == "deferred:index_incomplete":
+        # Never score against an incomplete index; retry promptly once indexed.
+        finish_run(run, status="abandoned", outcome="copy_index_incomplete", now=now)
+        row.next_run_at = now
+        return RecordedResult("abandoned", "copy_index_incomplete", None, row.status)
+    if copy_check.held:
+        run.score_summary = {
+            "cases_per_seed": run.cases_per_seed,
+            "seeds": len(seeds),
+            "probe_epoch": run.probe_epoch,
+            "probe_cases": len(probe_fingerprints),
+            "unreleased_copy_hold": True,
+            "unreleased_copy_score": (
+                copy_check.signal.top_score if copy_check.signal is not None else None
+            ),
+        }
+        finish_run(run, status="qualified", outcome="unreleased_copy_hold", now=now)
+        return RecordedResult("qualified", "unreleased_copy_hold", None, row.status)
 
     run.score_summary = {
         "cases_per_seed": run.cases_per_seed,
@@ -573,6 +617,7 @@ def submission_summary(
 ) -> GeneratorSubmissionSummary:
     """A submission's public summary; ``identity`` adds its public name,
     avatar and version (operator views may omit it)."""
+    copy_held = row.status == "active" and row.copy_held_at is not None
     return GeneratorSubmissionSummary(
         submission_id=row.submission_id,
         miner_hotkey=row.miner_hotkey,
@@ -586,7 +631,7 @@ def submission_summary(
         status_reason=row.status_reason,
         next_run_at=(
             row.next_run_at
-            if row.status == "active" and row.qualified_at is None
+            if row.status == "active" and row.qualified_at is None and not copy_held
             else None
         ),
         submitted_at=row.submitted_at,
@@ -599,6 +644,8 @@ def submission_summary(
         name_handle=identity.name_handle if identity is not None else None,
         avatar_url=identity.avatar_url if identity is not None else None,
         version=identity.version if identity is not None else None,
+        copy_held=copy_held,
+        copy_held_at=row.copy_held_at if copy_held else None,
     )
 
 

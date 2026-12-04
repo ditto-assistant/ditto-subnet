@@ -1,6 +1,6 @@
 // The submission-pipeline page. The top is the pipeline theater: the same
 // flow told as three acts (a factory that builds each submission into its
-// Paper Ditto, airport-style screening, and the scoring arena), each with its
+// Ditto Pixel, airport-style screening, and the scoring arena), each with its
 // authoritative counts and cast. Beneath it the atlas map (board, rescreen
 // notice, deferred source review branch) stays as the stage-by-stage
 // manifest with every row, filter and link. Every panel consumes exactly ONE
@@ -15,6 +15,7 @@ import {
   RescreenNotice,
 } from "../components/operations/PipelineBoard";
 import type { FleetReportExt } from "../components/operations/fleet";
+import { SeasonNotice } from "../components/pipeline/SeasonNotice";
 import { PipelineTheater } from "../components/theater/PipelineTheater";
 import type { PipelineEntryExt } from "../components/operations/pipeline";
 import { operationsResource } from "../data/operations";
@@ -50,6 +51,7 @@ export function PipelinePage(
       <p class="atlas-note theater-snapshot" id="operations-snapshot" aria-live="polite">
         {snap.snapshotNote()}
       </p>
+      <SeasonNotice />
       <PipelineTheater
         entries={pipelineEntries()}
         statusCounts={statusCounts()}

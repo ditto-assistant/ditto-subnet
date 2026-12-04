@@ -22,6 +22,7 @@ import httpx
 from sqlalchemy import select
 
 from ditto.api_models.benchmark_contract import benchmark_contract
+from ditto.api_models.generator import FRONTIER_ORACLE_MODEL
 from ditto.db.models import (
     InferenceGrant,
     InferenceProviderRoute,
@@ -32,6 +33,7 @@ logger = logging.getLogger(__name__)
 AGGREGATE_PROVIDER = "openrouter"
 AGGREGATE_CALIBRATION_SAMPLES = 60
 V7_MODEL = "openai/gpt-oss-20b"
+V19_MODEL = "z-ai/glm-5.3-flash"
 V7_AGGREGATE_PROFILE_REVISION = "openrouter-route-a471cd87ae7df5b9-v1"
 V9_AGGREGATE_PROFILE_REVISION = "openrouter-route-6a097486af3c178d-v1"
 BENCH_V9_DEFAULT_REASONING_EFFORT = "medium"
@@ -45,6 +47,12 @@ def benchmark_reasoning(model: str) -> dict[str, Any] | None:
         # provider/default change cannot silently alter benchmark semantics,
         # latency, or token accounting. The trusted proxy strips reasoning
         # details from its public response, so exclude them upstream as well.
+        return {"effort": "medium", "exclude": True}
+    if model in {V19_MODEL, FRONTIER_ORACLE_MODEL}:
+        # Bench v19+ main model (z-ai/glm-5.3-flash) and frontier oracle (SN-496)
+        # share the same pinned contract: medium effort unless a v9+ caller picks
+        # low/medium/high, and reasoning excluded from the response, so neither
+        # provider defaults nor privacy drift.
         return {"effort": "medium", "exclude": True}
     return None
 
@@ -86,7 +94,17 @@ def aggregate_profile_revisions(model: str) -> tuple[str, ...]:
 
 
 def benchmark_model(bench_version: int) -> str:
+    if bench_version >= 19:
+        return V19_MODEL
     return V7_MODEL if bench_version >= 7 else "qwen/qwen3-32b"
+
+
+def aggregate_route_models() -> frozenset[str]:
+    """Models discovery keeps an aggregate OpenRouter route for: every shipped
+    bench contract's harness model (v7..v18 ``openai/gpt-oss-20b``, v19+
+    ``z-ai/glm-5.3-flash``), and the frontier oracle's pinned model (SN-496),
+    whose grants select that route in ``aggregate_throughput`` mode."""
+    return frozenset({benchmark_model(7), benchmark_model(19), FRONTIER_ORACLE_MODEL})
 
 
 def _profile_revision(model: str, provider: str, quantization: str | None) -> str:
@@ -514,7 +532,7 @@ class ProviderRouteRefresher:
                     ).all()
                 )
                 seen: set[tuple[str, str]] = set()
-                if model == benchmark_model(7):
+                if model in aggregate_route_models():
                     aggregate_active = any(
                         endpoint.get("status") == 0 for endpoint in deduped.values()
                     )

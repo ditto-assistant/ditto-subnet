@@ -141,6 +141,7 @@ def test_docker_probe_preserves_only_rootless_socket_selector(
         observed.update(kwargs)
         return SimpleNamespace(returncode=0, stdout="Up 5 minutes\n", stderr="")
 
+    monkeypatch.delenv("SCREENER_DOCKER_HOST", raising=False)
     monkeypatch.setenv("DOCKER_HOST", "unix:///run/ditto-screener-docker/docker.sock")
     monkeypatch.setenv("SCREENER_API_TOKEN", "must-not-reach-docker-cli")
     monkeypatch.setattr("ditto_screener.heartbeat.subprocess.run", fake_run)
@@ -153,6 +154,120 @@ def test_docker_probe_preserves_only_rootless_socket_selector(
         "PATH": os.environ.get("PATH", ""),
         "DOCKER_HOST": "unix:///run/ditto-screener-docker/docker.sock",
     }
+
+
+def test_docker_probe_prefers_screener_docker_host_when_docker_host_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> SimpleNamespace:
+        observed.append((list(args), dict(kwargs["env"])))  # type: ignore[arg-type]
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.setenv(
+        "SCREENER_DOCKER_HOST", "unix:///run/ditto-screener-docker/docker.sock"
+    )
+    monkeypatch.setenv("SCREENER_API_TOKEN", "must-not-reach-docker-cli")
+    monkeypatch.setattr("ditto_screener.heartbeat.subprocess.run", fake_run)
+
+    health = probe_docker_health()
+
+    assert health.status == "healthy"
+    assert observed == [
+        (
+            [
+                "docker",
+                "container",
+                "ls",
+                "--filter",
+                "status=running",
+                "--format",
+                "{{.Status}}",
+            ],
+            {
+                "PATH": os.environ.get("PATH", ""),
+                "DOCKER_HOST": "unix:///run/ditto-screener-docker/docker.sock",
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr"),
+    [
+        (
+            1,
+            "",
+            'template: :1:7: executing "" at <.SecurityOptions>: '
+            "reflect: indirection through nil pointer to embedded struct field Info",
+        ),
+        (0, '["name=seccomp,profile=builtin","name=cgroupns"]', ""),
+        (0, "not-json", ""),
+    ],
+)
+def test_rootless_docker_probe_fails_closed_until_rootless_info_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+) -> None:
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> SimpleNamespace:
+        calls.append((list(args), dict(kwargs["env"])))  # type: ignore[arg-type]
+        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("SCREENER_DOCKER_HOST", raising=False)
+    monkeypatch.setattr("ditto_screener.heartbeat.subprocess.run", fake_run)
+
+    health = probe_docker_health(
+        docker_host="unix:///run/ditto-screener-docker/docker.sock",
+        require_rootless=True,
+    )
+
+    assert health == DockerHealth(
+        status="unavailable", running_containers=0, unhealthy_containers=0
+    )
+    assert len(calls) == 1
+    assert calls[0][0] == ["docker", "info", "--format", "{{json .SecurityOptions}}"]
+    assert calls[0][1] == {
+        "PATH": os.environ.get("PATH", ""),
+        "DOCKER_HOST": "unix:///run/ditto-screener-docker/docker.sock",
+    }
+
+
+def test_rootless_docker_probe_reports_healthy_once_rootless_daemon_is_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **_kwargs: object) -> SimpleNamespace:
+        calls.append(list(args))
+        if args[1] == "info":
+            return SimpleNamespace(
+                returncode=0,
+                stdout='["name=seccomp,profile=builtin","name=rootless"]',
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="Up 2 seconds\n", stderr="")
+
+    monkeypatch.setattr("ditto_screener.heartbeat.subprocess.run", fake_run)
+
+    health = probe_docker_health(
+        docker_host="unix:///run/ditto-screener-docker/docker.sock",
+        require_rootless=True,
+    )
+
+    assert health == DockerHealth(
+        status="healthy", running_containers=1, unhealthy_containers=0
+    )
+    assert [call[:2] for call in calls] == [
+        ["docker", "info"],
+        ["docker", "container"],
+    ]
 
 
 def test_heartbeat_drops_arbitrary_private_host_fields() -> None:

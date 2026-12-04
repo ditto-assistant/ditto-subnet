@@ -122,3 +122,16 @@ condition = "AND"
 regexTarget = "secret"
 regexes = ['''^(?:[0-9a-f]{16}|[0-9a-f]{64})$''']
 paths = ['''^ditto/chain/audited_runtime_interfaces\.py$''']
+
+# Historical branch commit used the public Substrate development key //Eve
+# SS58 address as a bounty award source fixture before switching to runtime
+# Keypair derivation. An SS58 address is not a credential; pin to exact commit,
+# file, rule, and value.
+[[allowlists]]
+description = "Historical public //Eve dev SS58 address in test_bounty_live.py"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+commits = ["63ea970854d1518f4e65bd5c38a81bab18ac3918"]
+regexes = ['''^5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy$''']
+paths = ['''^(?:apps/platform/)?ditto/tests/api_server/endpoints/test_bounty_live\.py$''']

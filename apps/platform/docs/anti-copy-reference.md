@@ -173,9 +173,15 @@ have downloaded.
 often the newest recipient rather than the originator. An owner row that
 predates the reference and accounts for the shared content is proof the surface
 was already in that owner's hands, which no copy of the reference could produce.
-This reads the owner's *full* generation history (`list_anti_copy_history`), not
-the single representative row that survives owner reduction in the eligible
-ledger.
+This reads both the same-era generation history (`list_anti_copy_history`) and
+the finalizing owner's own clean lineage across benchmark eras and statuses
+(`list_owner_anti_copy_history`, covering `screening_passed`, `evaluating`,
+`scored`, and `live` — never rejected, banned, quarantined, or held rows), not
+only the single representative row that survives owner reduction in the eligible
+ledger. When pairwise strength ordering fails only because the lineage evolved
+past its predating generation, the gate also checks whether that predating
+generation already carried the observable shared lexical surface without leaving
+the matched reference's novel shingles present in the candidate.
 
 **Own origin.** The pairwise test above requires the owner's earlier row to
 resemble the candidate at least as much as the reference does. An owner whose

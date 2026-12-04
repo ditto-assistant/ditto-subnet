@@ -1,7 +1,7 @@
 // Stage → scene mapping for the pipeline theater.
 //
 // The theater tells the submission pipeline as one story in three acts:
-// a factory builds each agent into its Paper Ditto, airport security screens
+// a factory builds each agent into its Ditto Pixel, airport security screens
 // it, and the arena scores it. This module is the pure fold from the public
 // operations snapshot (plus the screener feed for live stages) to who stands
 // where in each act and which authoritative numbers each act's board shows.

@@ -48,6 +48,13 @@ const (
 	defaultDecisionPerTicketRPM             = 600
 	defaultDecisionPerValidatorRPM          = 2400
 	defaultDecisionGlobalRPM                = 6000
+	defaultSeedPerTicketConcurrency         = 16
+	defaultSeedPerValidatorConcurrency      = 64
+	defaultSeedGlobalConcurrency            = 256
+	maxSeedConcurrency                      = 512
+	defaultSeedPerTicketRPM                 = 960
+	defaultSeedPerValidatorRPM              = 3840
+	defaultSeedGlobalRPM                    = 15360
 	settingsRefreshInterval                 = 5 * time.Second
 )
 
@@ -71,9 +78,14 @@ type concurrencySettings struct {
 	// Decision is the nested decision_lane object. Enabled is a live kill
 	// switch here; the pinned model, price and walls are read from the grant.
 	Decision decisionLaneSettings
+	// Seed is the nested seed_lane object (SN-508). Enabled is a live kill
+	// switch here; the pinned model, prices, $0.50 cap and walls are read from
+	// the grant.
+	Seed seedLaneSettings
 	// ScoredProviderRouting mirrors scored_provider_routing: which OpenRouter
 	// provider preference the aggregate scored chat route sends.
 	ScoredProviderRouting string
+	DaniLabsPercent       int
 }
 
 // decisionLaneSettings mirrors DecisionLaneSettings' live fields.
@@ -162,6 +174,88 @@ func parseDecisionLane(raw json.RawMessage) (decisionLaneSettings, error) {
 	return out, nil
 }
 
+// seedLaneSettings mirrors SeedLaneSettings' live fields (SN-508).
+type seedLaneSettings struct {
+	Enabled                 bool
+	PerTicketConcurrency    int
+	PerValidatorConcurrency int
+	GlobalConcurrency       int
+	PerTicketRPM            int
+	PerValidatorRPM         int
+	GlobalRPM               int
+}
+
+func defaultSeedLaneSettings() seedLaneSettings {
+	return seedLaneSettings{
+		Enabled:                 true,
+		PerTicketConcurrency:    defaultSeedPerTicketConcurrency,
+		PerValidatorConcurrency: defaultSeedPerValidatorConcurrency,
+		GlobalConcurrency:       defaultSeedGlobalConcurrency,
+		PerTicketRPM:            defaultSeedPerTicketRPM,
+		PerValidatorRPM:         defaultSeedPerValidatorRPM,
+		GlobalRPM:               defaultSeedGlobalRPM,
+	}
+}
+
+func parseSeedLane(raw json.RawMessage) (seedLaneSettings, error) {
+	out := defaultSeedLaneSettings()
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return out, err
+	}
+	if rawEnabled, ok := fields["enabled"]; ok {
+		var enabled bool
+		if err := json.Unmarshal(rawEnabled, &enabled); err != nil {
+			return out, errors.New("seed_lane.enabled must be a boolean")
+		}
+		out.Enabled = enabled
+	}
+	if rawModel, ok := fields["model"]; ok && out.Enabled {
+		var model *string
+		if err := json.Unmarshal(rawModel, &model); err != nil || model == nil || *model == "" {
+			return out, errors.New("an enabled seed_lane must pin a model")
+		}
+	}
+	for _, field := range []struct {
+		key  string
+		dst  *int
+		maxv int64
+	}{
+		{"per_ticket_concurrency", &out.PerTicketConcurrency, maxSeedConcurrency},
+		{"per_validator_concurrency", &out.PerValidatorConcurrency, maxSeedConcurrency},
+		{"global_concurrency", &out.GlobalConcurrency, maxSeedConcurrency},
+		{"per_ticket_requests_per_minute", &out.PerTicketRPM, maxRequestsPerMinute},
+		{"per_validator_requests_per_minute", &out.PerValidatorRPM, maxRequestsPerMinute},
+		{"global_requests_per_minute", &out.GlobalRPM, maxRequestsPerMinute},
+	} {
+		rawValue, ok := fields[field.key]
+		if !ok {
+			continue
+		}
+		var num json.Number
+		dec := json.NewDecoder(bytes.NewReader(rawValue))
+		dec.UseNumber()
+		if err := dec.Decode(&num); err != nil {
+			return out, err
+		}
+		n, err := num.Int64()
+		if err != nil {
+			return out, err
+		}
+		if n < 1 || n > field.maxv {
+			return out, errors.New("out of range: seed_lane." + field.key)
+		}
+		*field.dst = int(n)
+	}
+	if out.PerTicketConcurrency > out.PerValidatorConcurrency || out.PerValidatorConcurrency > out.GlobalConcurrency {
+		return out, errors.New("seed concurrency hierarchy violated")
+	}
+	if out.PerTicketRPM > out.PerValidatorRPM || out.PerValidatorRPM > out.GlobalRPM {
+		return out, errors.New("seed requests-per-minute hierarchy violated")
+	}
+	return out, nil
+}
+
 func defaultConcurrencySettings() concurrencySettings {
 	return concurrencySettings{
 		ChatRequestBudget:                defaultChatRequestBudget,
@@ -179,6 +273,7 @@ func defaultConcurrencySettings() concurrencySettings {
 		EmbeddingPerValidatorRPM:         defaultEmbeddingPerValidatorRPM,
 		EmbeddingGlobalRPM:               defaultEmbeddingGlobalRPM,
 		Decision:                         defaultDecisionLaneSettings(),
+		Seed:                             defaultSeedLaneSettings(),
 		ScoredProviderRouting:            config.ScoredProviderRoutingThroughput,
 	}
 }
@@ -296,12 +391,26 @@ func parseConcurrencySettings(payload []byte) (concurrencySettings, error) {
 		}
 		out.Decision = decision
 	}
+	if rawSeed, ok := raw["seed_lane"]; ok {
+		seed, err := parseSeedLane(rawSeed)
+		if err != nil {
+			return defaultConcurrencySettings(), err
+		}
+		out.Seed = seed
+	}
 	if rawRouting, ok := raw["scored_provider_routing"]; ok {
 		var routing string
 		if err := json.Unmarshal(rawRouting, &routing); err != nil {
 			return defaultConcurrencySettings(), errors.New("scored_provider_routing must be a string")
 		}
 		out.ScoredProviderRouting = normalizeScoredProviderRouting(routing)
+	}
+	if value, ok := raw["danilabs_percent"]; ok {
+		var percent *int
+		if err := json.Unmarshal(value, &percent); err != nil || percent == nil || *percent < 0 || *percent > 100 {
+			return defaultConcurrencySettings(), errors.New("danilabs_percent must be an integer from 0 to 100")
+		}
+		out.DaniLabsPercent = *percent
 	}
 	return out, nil
 }
@@ -435,6 +544,14 @@ func applySettings(cfg config.InferenceProxyConfig, s concurrencySettings) confi
 	cfg.DecisionTicketRPM = s.Decision.PerTicketRPM
 	cfg.DecisionValidatorRPM = s.Decision.PerValidatorRPM
 	cfg.DecisionGlobalRPM = s.Decision.GlobalRPM
+	cfg.SeedEnabled = s.Seed.Enabled
+	cfg.SeedTicketConcurrency = s.Seed.PerTicketConcurrency
+	cfg.SeedValidatorConcurrency = s.Seed.PerValidatorConcurrency
+	cfg.SeedGlobalConcurrency = s.Seed.GlobalConcurrency
+	cfg.SeedTicketRPM = s.Seed.PerTicketRPM
+	cfg.SeedValidatorRPM = s.Seed.PerValidatorRPM
+	cfg.SeedGlobalRPM = s.Seed.GlobalRPM
 	cfg.ScoredProviderRouting = s.ScoredProviderRouting
+	cfg.DaniLabsPercent = s.DaniLabsPercent
 	return cfg
 }

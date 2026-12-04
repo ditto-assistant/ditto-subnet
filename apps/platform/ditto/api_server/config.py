@@ -54,6 +54,11 @@ from ditto.api_server.validator_names import (
 )
 from ditto.chain import ChainConfig, parse_chain_config_from_env
 from ditto.db import PostgresConfig, parse_postgres_config_from_env
+from ditto.first_seen_log import (
+    FirstSeenSigner,
+    parse_ed25519_public_key,
+    parse_ed25519_seed,
+)
 from ditto_screening_protocol.treasury import TreasuryEmissionPolicy
 from ditto_screening_protocol.treasury_approval import (
     TreasuryPolicyApproval,
@@ -100,6 +105,10 @@ class ScreenerAuthConfig:
     node_token_ttl_seconds: int = 6 * 60 * 60
     """Lifetime of a rotating per-node bearer token."""
 
+    node_reauth_max_dormancy_seconds: int = 30 * 24 * 60 * 60
+    """How long an on-demand node may sleep past its bearer expiry and still
+    rotate with that bearer plus a fresh hotkey signature; ``0`` disables it."""
+
     controller_lease_seconds: int = 180
     """Fencing lease renewed by the single normal capacity writer."""
 
@@ -122,6 +131,10 @@ class ValidatorCompatibilityConfig:
     minimum_software_version: str | None
     minimum_protocol_version: int
     heartbeat_max_age_seconds: int
+    require_source_free_screened_images: bool = False
+    """When true, refuse scoring tickets to validators that do not advertise
+    ``fresh_verified`` ``source_free_screened_images=true`` and never serve
+    source tarball URLs on validator artifact routes. Default off."""
 
 
 @dataclass(frozen=True)
@@ -188,9 +201,25 @@ class InferenceProxyConfig:
     decision_input_microusd_per_mtok: int = 0
     decision_request_budget: int = 0
     decision_token_budget: int = 0
+    # Dedicated POST /seed lane grant stamps (SN-508). Overlaid from the
+    # operator's ``seed_lane`` board (``apply_settings``).
+    seed_model: str | None = None
+    seed_prompt_microusd_per_mtok: int = 0
+    seed_completion_microusd_per_mtok: int = 0
+    seed_cost_ceiling_microusd: int = 0
+    seed_request_budget: int = 0
+    seed_token_budget: int = 0
     # The board's ``scored_provider_routing``; never read from env. The chat
     # endpoint resolves the canary mode per ticket before the provider call.
     scored_provider_routing: str = "throughput"
+    run_cost_ceiling_microusd: int | None = None
+    """Per-run ledger-cost ceiling stamped on new grants (#3271); overlaid from
+    the inference concurrency board, never an env var."""
+    cost_ceiling_mode: str = "off"
+    """``off`` / ``shadow`` / ``enforce``; overlaid from the board."""
+    embedding_price_microusd_per_token: float = 0.004
+    """Embedding list price stamped on new grants: $0.004 per 1M input tokens,
+    the catalog price the proxy has always settled embeddings at."""
 
 
 @dataclass(frozen=True)
@@ -266,6 +295,80 @@ class EfficiencyBonusConfig:
     """Static memory-mean floor ``M_min`` fallback
     (``DITTO_EFFICIENCY_BONUS_MEMORY_FLOOR``); superseded upward by 0.8 x the
     previous active cohort's median memory_mean once one exists."""
+
+
+DEFAULT_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS = 300
+MIN_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS = 10
+
+
+@dataclass(frozen=True)
+class FirstSeenLogConfig:
+    """Signed append-only first-seen commitment log knobs (SN-521).
+
+    Every feature flag lands default OFF: with ``enabled=False`` no log entry
+    is written on upload, no checkpoint publisher task starts, and behavior is
+    identical to before. Signing reuses either an explicit config-provided
+    Ed25519 seed (``DITTO_FIRST_SEEN_LOG_SIGNING_KEY``) or Platform's existing
+    moderation role key (``DITTO_MODERATION_AUDIT_SIGNING_KEY``) with strict
+    cryptographic domain separation — no new secrets infrastructure.
+    """
+
+    enabled: bool = False
+    """Master switch (``DITTO_FIRST_SEEN_LOG_ENABLED``) for upload commitment
+    logging and periodic signed Merkle checkpoint publication."""
+
+    authority_enabled: bool = False
+    """Separate switch (``DITTO_FIRST_SEEN_AUTHORITY_ENABLED``) letting
+    ``unreleased_copy`` and the generator copy check treat the first-seen log
+    as the authority for "uploaded strictly before"."""
+
+    first_seen_chain_anchor: bool = False
+    """Stub flag (``DITTO_FIRST_SEEN_CHAIN_ANCHOR``), default OFF. On-chain
+    anchoring is not implemented yet; enabling raises ``NotImplementedError``
+    in the anchor hook."""
+
+    checkpoint_interval_seconds: int = DEFAULT_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS
+    """Interval in seconds between periodic signed Merkle checkpoints
+    (``DITTO_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS``)."""
+
+    signing_key_hex: str | None = None
+    """32-byte Ed25519 signing seed (hex). Never logged or returned."""
+
+    previous_public_keys_hex: tuple[str, ...] = ()
+    """Rotated prior Ed25519 public keys (hex) kept for historical verification."""
+
+    owner_hmac_key_hex: str | None = None
+    """Optional 32-byte HMAC key (hex) for ``owner_commitment``; derived via
+    HKDF-SHA256 from ``signing_key_hex`` when unset."""
+
+    signing_key_source: str = "none"
+    """Non-secret provenance label: ``first_seen_env``, ``moderation_audit_env``,
+    or ``none``."""
+
+    def build_signer(self) -> FirstSeenSigner | None:
+        if not self.signing_key_hex:
+            return None
+        return FirstSeenSigner.from_seeds(
+            self.signing_key_hex,
+            owner_hmac_key_hex=self.owner_hmac_key_hex,
+            previous_public_keys_hex=self.previous_public_keys_hex,
+        )
+
+    def published_public_keys_hex(self) -> list[str]:
+        """Public Ed25519 keys trusted for verifying checkpoints and entries."""
+        keys: list[str] = []
+        if self.signing_key_hex:
+            try:
+                signer = self.build_signer()
+            except ValueError:
+                signer = None
+            if signer is not None:
+                return signer.published_public_keys_hex()
+        for item in self.previous_public_keys_hex:
+            cleaned = item.strip().lower()
+            if cleaned and cleaned not in keys:
+                keys.append(cleaned)
+        return keys
 
 
 @dataclass(frozen=True)
@@ -353,7 +456,11 @@ class ApiServerConfig:
             openrouter_api_key=None,
             perplexity_api_key=None,
             upstream_url="https://openrouter.ai/api/v1/chat/completions",
-            allowed_models=("qwen/qwen3-32b", "openai/gpt-oss-20b"),
+            allowed_models=(
+                "qwen/qwen3-32b",
+                "openai/gpt-oss-20b",
+                "z-ai/glm-5.3-flash",
+            ),
             provider="nebius",
             routing_mode="aggregate_throughput",
             request_budget=DEFAULT_CHAT_REQUEST_BUDGET,
@@ -397,6 +504,11 @@ class ApiServerConfig:
     """Bearer token the trusted generator-competition scorer presents to lease
     packs and post panel results. Unset disables the scorer endpoints (503)."""
 
+    model_context_scorer_token: str | None = None
+    """Bearer token the trusted CPM (model_context) scorer presents to lease
+    runs and post results (``DITTO_MODEL_CONTEXT_SCORER_TOKEN``). Unset
+    disables the scorer endpoints (503). Never logged."""
+
     ditto_link: DittoLinkConfig = field(
         default_factory=lambda: DittoLinkConfig(
             enabled=False,
@@ -411,6 +523,18 @@ class ApiServerConfig:
 
     github_link: GithubLinkConfig = field(default_factory=GithubLinkConfig)
     """Server-side GitHub OAuth; disabled until an identity-only app is configured."""
+
+    bounty_live_funding_enabled: bool = False
+    """Allow publishing/claiming live-funded bounties with Finney chain fee
+    verification and custody/manual-reconciled payouts
+    (``DITTO_BOUNTY_LIVE_FUNDING_ENABLED``). Off by default until explicit
+    operator authorization."""
+
+    bounty_award_funding_coldkey: str | None = None
+    """Configured SS58 coldkey (or proxy ``real``) expected as the source of
+    live bounty award transfers (``DITTO_BOUNTY_AWARD_FUNDING_COLDKEY``).
+    Refunds verify against each revision's ``fee_escrow_coldkey``; awards
+    verify against this coldkey and fail closed when unset."""
 
     dashboard_enabled: bool = True
     """Serve the public dashboard SPA (``dashboard/index.html``) at ``/``.
@@ -460,13 +584,14 @@ class ApiServerConfig:
         default_factory=SourceReviewQueueSloConfig
     )
     """Observability-only overdue thresholds for the ordinary source-review
-    queue-age SLO (ditto-subnet#2042). Both thresholds default unset."""
+    queue-age SLO (ditto-subnet#2042). The env parser ships defaults (SN-499)."""
 
     ath_review_queue_slo: AthReviewQueueSloConfig = field(
         default_factory=AthReviewQueueSloConfig
     )
     """Observability-only overdue thresholds for the ATH-hold and copy-review
-    queue-age SLO (ditto-subnet#2042, slice 2). Every threshold defaults unset."""
+    queue-age SLO (ditto-subnet#2042, slice 2). The env parser ships per-class
+    defaults (SN-499)."""
 
     source_emission_confirmation_enabled: bool = True
     """Allow verified payout attribution to arm the embargo; collection stays on."""
@@ -484,6 +609,9 @@ class ApiServerConfig:
     """Byte cap on any request body without a tighter route cap
     (``DITTO_REQUEST_BODY_MAX_BYTES``). See
     :mod:`ditto.api_server.middleware.request_body_limit`."""
+
+    first_seen_log: FirstSeenLogConfig = field(default_factory=FirstSeenLogConfig)
+    """Signed append-only first-seen commitment log knobs (SN-521); default-off."""
 
 
 _VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
@@ -548,9 +676,15 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         screener_controller_lease_seconds = int(
             os.environ.get("SCREENER_CONTROLLER_LEASE_SECONDS", "180")
         )
+        screener_node_reauth_max_dormancy_seconds = int(
+            os.environ.get(
+                "SCREENER_NODE_REAUTH_MAX_DORMANCY_SECONDS", str(30 * 24 * 60 * 60)
+            )
+        )
     except ValueError as error:
         raise ApiServerConfigError(
-            "screener bootstrap, node token, and controller lease TTLs must be integers"
+            "screener bootstrap, node token, controller lease, and node reauth "
+            "durations must be integers"
         ) from error
     try:
         screener_capacity_event_retention_days = int(
@@ -572,6 +706,12 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         )
     minimum_validator_version = (
         os.environ.get("DITTO_MIN_VALIDATOR_SOFTWARE_VERSION", "0.7.0").strip() or None
+    )
+    require_source_free_screened_images = (
+        os.environ.get("DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES", "false")
+        .strip()
+        .lower()
+        in _TRUTHY
     )
     try:
         minimum_validator_protocol = int(
@@ -610,7 +750,7 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
                 model.strip()
                 for model in os.environ.get(
                     "DITTO_INFERENCE_ALLOWED_MODELS",
-                    "qwen/qwen3-32b,openai/gpt-oss-20b",
+                    "qwen/qwen3-32b,openai/gpt-oss-20b,z-ai/glm-5.3-flash",
                 ).split(",")
                 if model.strip()
             ),
@@ -876,6 +1016,7 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
             controller_api_token=screener_controller_api_token,
             bootstrap_ttl_seconds=screener_bootstrap_ttl_seconds,
             node_token_ttl_seconds=screener_node_token_ttl_seconds,
+            node_reauth_max_dormancy_seconds=screener_node_reauth_max_dormancy_seconds,
             controller_lease_seconds=screener_controller_lease_seconds,
             capacity_event_retention_days=screener_capacity_event_retention_days,
         ),
@@ -884,12 +1025,23 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
             minimum_software_version=minimum_validator_version,
             minimum_protocol_version=minimum_validator_protocol,
             heartbeat_max_age_seconds=validator_heartbeat_max_age,
+            require_source_free_screened_images=require_source_free_screened_images,
         ),
         inference_proxy=inference_proxy,
         admin_api_token=os.environ.get("DITTO_ADMIN_API_TOKEN") or None,
         generator_scorer_token=os.environ.get("DITTO_GENERATOR_SCORER_TOKEN") or None,
+        model_context_scorer_token=(
+            os.environ.get("DITTO_MODEL_CONTEXT_SCORER_TOKEN") or None
+        ),
         ditto_link=parse_ditto_link_config_from_env(),
         github_link=parse_github_link_config_from_env(),
+        bounty_live_funding_enabled=(
+            os.environ.get("DITTO_BOUNTY_LIVE_FUNDING_ENABLED", "false").strip().lower()
+            in _TRUTHY
+        ),
+        bounty_award_funding_coldkey=(
+            os.environ.get("DITTO_BOUNTY_AWARD_FUNDING_COLDKEY", "").strip() or None
+        ),
         dashboard_enabled=dashboard_enabled,
         dashboard_wandb_url=dashboard_wandb_url,
         top5_backoff_base=top5_backoff_base,
@@ -900,6 +1052,7 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         ath_review_queue_slo=parse_ath_review_queue_slo_config_from_env(),
         public_rate_limit_per_minute=public_rate_limit_per_minute,
         request_body_max_bytes=request_body_max_bytes,
+        first_seen_log=parse_first_seen_log_config_from_env(),
     )
 
 
@@ -975,6 +1128,10 @@ def parse_ditto_link_config_from_env() -> DittoLinkConfig:
         ).strip(),
         scopes=os.environ.get("DITTO_LINK_SCOPES", "openid email").strip()
         or "openid email",
+        allow_spend_scope=(
+            os.environ.get("DITTO_LINK_ALLOW_SPEND_SCOPE", "false").strip().lower()
+            in _TRUTHY
+        ),
         timeout_seconds=timeout_seconds,
         callback_challenge_token=os.environ.get(
             "DITTO_CALLBACK_CHALLENGE_TOKEN", ""
@@ -1016,6 +1173,7 @@ def check_config(config: ApiServerConfig) -> None:
     check_private_preparation_config(config.private_preparation)
     check_ditto_link_config(config.ditto_link)
     check_github_link_config(config.github_link)
+    check_first_seen_log_config(config.first_seen_log)
     if not 1 <= config.port <= 65535:
         raise ApiServerConfigError(f"port out of range: {config.port}")
     if config.log_level not in _VALID_LOG_LEVELS:
@@ -1035,6 +1193,12 @@ def check_config(config: ApiServerConfig) -> None:
         )
     if auth.hotkey is not None and not _SS58_RE.fullmatch(auth.hotkey):
         raise ApiServerConfigError("SCREENER_HOTKEY is not a valid SS58 address")
+    if config.bounty_award_funding_coldkey is not None and not _SS58_RE.fullmatch(
+        config.bounty_award_funding_coldkey
+    ):
+        raise ApiServerConfigError(
+            "DITTO_BOUNTY_AWARD_FUNDING_COLDKEY is not a valid SS58 address"
+        )
     if auth.api_token is not None and len(auth.api_token) < 32:
         raise ApiServerConfigError("SCREENER_API_TOKEN must be at least 32 characters")
     if auth.controller_api_token is not None and len(auth.controller_api_token) < 32:
@@ -1048,6 +1212,10 @@ def check_config(config: ApiServerConfig) -> None:
     if not 900 <= auth.node_token_ttl_seconds <= 86_400:
         raise ApiServerConfigError(
             "SCREENER_NODE_TOKEN_TTL_SECONDS must be between 900 and 86400"
+        )
+    if not 0 <= auth.node_reauth_max_dormancy_seconds <= 90 * 24 * 60 * 60:
+        raise ApiServerConfigError(
+            "SCREENER_NODE_REAUTH_MAX_DORMANCY_SECONDS must be between 0 and 7776000"
         )
     if not 60 <= auth.controller_lease_seconds <= 900:
         raise ApiServerConfigError(
@@ -1063,6 +1231,13 @@ def check_config(config: ApiServerConfig) -> None:
     ):
         raise ApiServerConfigError(
             "DITTO_GENERATOR_SCORER_TOKEN must be at least 32 characters"
+        )
+    if (
+        config.model_context_scorer_token is not None
+        and len(config.model_context_scorer_token) < 32
+    ):
+        raise ApiServerConfigError(
+            "DITTO_MODEL_CONTEXT_SCORER_TOKEN must be at least 32 characters"
         )
     names = config.validator_names
     if (names.url is None) != (names.api_key is None):
@@ -1292,10 +1467,8 @@ def check_config(config: ApiServerConfig) -> None:
         or inference.embedding_response_body_bytes > 16 << 20
     ):
         raise ApiServerConfigError("embedding proxy limit exceeds its safety bound")
-    if not 1 <= inference.timeout_seconds <= 120:
-        raise ApiServerConfigError(
-            "inference timeout must be between 1 and 120 seconds"
-        )
+    if not 1 <= inference.timeout_seconds <= 95:
+        raise ApiServerConfigError("inference timeout must be between 1 and 95 seconds")
     efficiency = config.efficiency_bonus
     if efficiency.fold_enabled and not efficiency.enabled:
         raise ApiServerConfigError(
@@ -1406,4 +1579,110 @@ def check_github_link_config(config: GithubLinkConfig) -> None:
     if not 1 <= config.timeout_seconds <= 60:
         raise ApiServerConfigError(
             "GITHUB_LINK_TIMEOUT_SECONDS must be between 1 and 60"
+        )
+
+
+def parse_first_seen_log_config_from_env() -> FirstSeenLogConfig:
+    """Parse ``DITTO_FIRST_SEEN_*`` env knobs (all flags default OFF).
+
+    Reuses ``DITTO_FIRST_SEEN_LOG_SIGNING_KEY`` when set, otherwise falls back
+    to Platform's existing ``DITTO_MODERATION_AUDIT_SIGNING_KEY`` Ed25519 seed
+    with strict domain separation so no new secret infrastructure is required.
+    """
+    enabled = (
+        os.environ.get("DITTO_FIRST_SEEN_LOG_ENABLED", "false").strip().lower()
+        in _TRUTHY
+    )
+    authority_enabled = (
+        os.environ.get("DITTO_FIRST_SEEN_AUTHORITY_ENABLED", "false").strip().lower()
+        in _TRUTHY
+    )
+    first_seen_chain_anchor = (
+        os.environ.get("DITTO_FIRST_SEEN_CHAIN_ANCHOR", "false").strip().lower()
+        in _TRUTHY
+    )
+    raw_interval = os.environ.get(
+        "DITTO_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS",
+        str(DEFAULT_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS),
+    ).strip()
+    try:
+        checkpoint_interval_seconds = int(raw_interval)
+    except ValueError as error:
+        raise ApiServerConfigError(
+            "DITTO_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS must be an integer"
+        ) from error
+
+    dedicated_key = os.environ.get("DITTO_FIRST_SEEN_LOG_SIGNING_KEY", "").strip()
+    moderation_key = os.environ.get("DITTO_MODERATION_AUDIT_SIGNING_KEY", "").strip()
+    if dedicated_key:
+        signing_key_hex: str | None = dedicated_key
+        signing_key_source = "first_seen_env"
+        raw_prev = os.environ.get("DITTO_FIRST_SEEN_LOG_PREVIOUS_PUBLIC_KEYS", "")
+    elif moderation_key:
+        signing_key_hex = moderation_key
+        signing_key_source = "moderation_audit_env"
+        raw_prev = os.environ.get(
+            "DITTO_FIRST_SEEN_LOG_PREVIOUS_PUBLIC_KEYS",
+            os.environ.get("DITTO_MODERATION_AUDIT_PREVIOUS_PUBLIC_KEYS", ""),
+        )
+    else:
+        signing_key_hex = None
+        signing_key_source = "none"
+        raw_prev = os.environ.get("DITTO_FIRST_SEEN_LOG_PREVIOUS_PUBLIC_KEYS", "")
+
+    previous_public_keys_hex = tuple(
+        item.strip().lower() for item in raw_prev.split(",") if item.strip()
+    )
+    owner_hmac_key_hex = (
+        os.environ.get("DITTO_FIRST_SEEN_LOG_OWNER_HMAC_KEY", "").strip() or None
+    )
+    return FirstSeenLogConfig(
+        enabled=enabled,
+        authority_enabled=authority_enabled,
+        first_seen_chain_anchor=first_seen_chain_anchor,
+        checkpoint_interval_seconds=checkpoint_interval_seconds,
+        signing_key_hex=signing_key_hex,
+        previous_public_keys_hex=previous_public_keys_hex,
+        owner_hmac_key_hex=owner_hmac_key_hex,
+        signing_key_source=signing_key_source,
+    )
+
+
+def check_first_seen_log_config(config: FirstSeenLogConfig) -> None:
+    if config.checkpoint_interval_seconds < MIN_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS:
+        raise ApiServerConfigError(
+            "DITTO_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS must be at least "
+            f"{MIN_FIRST_SEEN_CHECKPOINT_INTERVAL_SECONDS}"
+        )
+    if config.signing_key_hex:
+        try:
+            parse_ed25519_seed(config.signing_key_hex)
+        except ValueError:
+            raise ApiServerConfigError(
+                "first-seen signing key must be a 32-byte (64-hex) Ed25519 seed"
+            ) from None
+    if config.owner_hmac_key_hex is not None:
+        try:
+            raw_hmac = bytes.fromhex(config.owner_hmac_key_hex)
+        except ValueError:
+            raise ApiServerConfigError(
+                "DITTO_FIRST_SEEN_LOG_OWNER_HMAC_KEY must be 64 hex characters"
+            ) from None
+        if len(raw_hmac) != 32:
+            raise ApiServerConfigError(
+                "DITTO_FIRST_SEEN_LOG_OWNER_HMAC_KEY must be 32 bytes (64 hex)"
+            )
+    for key_hex in config.previous_public_keys_hex:
+        try:
+            parse_ed25519_public_key(key_hex)
+        except ValueError:
+            raise ApiServerConfigError(
+                "first-seen previous public keys must be 32-byte (64-hex) Ed25519 keys"
+            ) from None
+    if not config.enabled:
+        return
+    if not config.signing_key_hex:
+        raise ApiServerConfigError(
+            "DITTO_FIRST_SEEN_LOG_ENABLED=true requires either "
+            "DITTO_FIRST_SEEN_LOG_SIGNING_KEY or DITTO_MODERATION_AUDIT_SIGNING_KEY"
         )

@@ -136,6 +136,7 @@ export async function publishBountyRevision(actor: string, rawInput: unknown) {
   const digest = input.confirmation.trim().split(/\s+/).at(-1) ?? ''
   const outcome = await platformAdminWrite(`${ADMIN}/revisions`, {
     actor,
+    operatorProof: true,
     body: { ...previewBody(input), reviewer_actor: input.reviewerActor, reason: input.reason, confirmation: input.confirmation },
   }, {
     parse: parsed(bountyRevisionSchema),
@@ -184,6 +185,7 @@ export async function setBountyClaimsPaused(actor: string, rawInput: unknown) {
   const kind = input.paused ? 'claims_paused' : 'claims_resumed'
   const outcome = await platformAdminWrite(`${ADMIN}/${input.bountyId}/claims-paused`, {
     actor,
+    operatorProof: true,
     body: { paused: input.paused, reason: input.reason, confirmation: input.confirmation },
   }, {
     parse: parsed(bountySummarySchema),
@@ -214,6 +216,7 @@ export async function reviewBountySubmission(actor: string, rawInput: unknown) {
   const input = bountyReviewInputSchema.parse(rawInput)
   const outcome = await platformAdminWrite(`${ADMIN}/claims/${input.claimId}/review`, {
     actor,
+    operatorProof: true,
     body: {
       claim_id: input.claimId,
       submission_id: input.submissionId,
@@ -262,6 +265,7 @@ export async function reassignBountyReviewer(actor: string, rawInput: unknown) {
   const input = bountyReassignInputSchema.parse(rawInput)
   const outcome = await platformAdminWrite(`${ADMIN}/${input.bountyId}/reviewer`, {
     actor,
+    operatorProof: true,
     body: { reviewer_actor: input.reviewerActor, reason: input.reason, confirmation: input.confirmation },
   }, {
     parse: parsed(bountySummarySchema),
@@ -292,6 +296,7 @@ export async function controlBountySlot(actor: string, rawInput: unknown) {
   const kind = input.action === 'cancel' ? 'slot_cancelled' : 'slot_reopened'
   const outcome = await platformAdminWrite(`${ADMIN}/slots/${input.slotId}/${input.action}`, {
     actor,
+    operatorProof: true,
     body: input.action === 'cancel'
       ? { kind: input.kind, reason: input.reason, confirmation: input.confirmation }
       : { reason: input.reason, confirmation: input.confirmation },
@@ -322,6 +327,7 @@ export async function decideBountyAppeal(actor: string, rawInput: unknown) {
   }
   const outcome = await platformAdminWrite(`${ADMIN}/appeals/${input.appealId}/decision`, {
     actor,
+    operatorProof: true,
     body: { upheld: input.upheld, reason: input.reason, restore_days: input.restoreDays ?? null, confirmation: input.confirmation },
   }, {
     parse: parsed(bountyClaimSchema),
@@ -356,6 +362,7 @@ export async function awardBountyClaim(actor: string, rawInput: unknown) {
   const input = bountyAwardInputSchema.parse(rawInput)
   const outcome = await platformAdminWrite(`${ADMIN}/claims/${input.claimId}/award`, {
     actor,
+    operatorProof: true,
     body: { amount_alpha_rao: input.amountAlphaRao, attribution: input.attribution, reason: input.reason, confirmation: input.confirmation },
   }, {
     parse: parsed(bountyClaimSchema),
@@ -381,6 +388,7 @@ export async function setBountyPayoutPolicy(actor: string, rawInput: unknown) {
   const target = input.expectedRevision + 1
   const outcome = await platformAdminWrite(`${ADMIN}/payout-policy`, {
     actor,
+    operatorProof: true,
     body: {
       expected_revision: input.expectedRevision,
       single_approver_max_alpha_rao: input.singleApproverMaxAlphaRao,
@@ -421,6 +429,7 @@ export async function approveBountyObligation(actor: string, rawInput: unknown) 
   const input = bountyApprovalInputSchema.parse(rawInput)
   const outcome = await platformAdminWrite(`${ADMIN}/obligations/${input.obligationId}/approve`, {
     actor,
+    operatorProof: true,
     body: {
       round: input.round,
       payee_coldkey: input.payeeColdkey,
@@ -451,7 +460,12 @@ export async function dispatchBountyObligation(actor: string, rawInput: unknown)
   const input = bountyDispatchInputSchema.parse(rawInput)
   const outcome = await platformAdminWrite(`${ADMIN}/obligations/${input.obligationId}/dispatch`, {
     actor,
-    body: { round: input.round, rehearsal_outcome: input.rehearsalOutcome, confirmation: input.confirmation },
+    operatorProof: true,
+    body: {
+      round: input.round,
+      ...(input.rehearsalOutcome !== undefined ? { rehearsal_outcome: input.rehearsalOutcome } : {}),
+      confirmation: input.confirmation,
+    },
   }, {
     parse: parsed(bountyObligationSchema),
     readBack: async () => {
@@ -469,16 +483,12 @@ export async function dispatchBountyObligation(actor: string, rawInput: unknown)
       if (dispatched.actor !== actor.trim()) {
         return { state: 'superseded', detail: `Round ${input.round} was already dispatched by ${dispatched.actor}` }
       }
-      // Only its dispatch and a reconciliation set a transfer's state, and
-      // every reconciliation is audited. Unreconciled, a rehearsal transfer is
-      // in the state its dispatch asked for, so one in the state this write
-      // asks for is this write or an identical earlier attempt. Platform
-      // records no outcome asked, so any other transfer may be this
-      // operator's earlier dispatch asking another one, or this one, faulted
-      // or reconciled since: none of those proves this write.
       const reconciled = view.audit.some((entry) =>
         entry.kind === 'transfer_reconciled' && entry.detail.startsWith(`transfer ${transfer.transfer_id} `))
-      if (!reconciled && transfer.state === DISPATCHED_STATE[input.rehearsalOutcome]) {
+      const expectedState = input.rehearsalOutcome !== undefined
+        ? DISPATCHED_STATE[input.rehearsalOutcome]
+        : 'uncertain'
+      if (!reconciled && transfer.state === expectedState) {
         return { state: 'applied', value: owed }
       }
       return { state: 'absent' }
@@ -490,9 +500,25 @@ export async function dispatchBountyObligation(actor: string, rawInput: unknown)
 
 export async function reconcileBountyTransfer(actor: string, rawInput: unknown) {
   const input = bountyReconcileInputSchema.parse(rawInput)
+  if (input.rehearsalOutcome !== undefined && (input.receipt !== undefined || input.manualOutcome !== undefined)) {
+    throw new Error('rehearsalOutcome cannot be combined with receipt or manualOutcome')
+  }
+  if (input.receipt !== undefined && input.manualOutcome !== undefined) {
+    throw new Error('provide either receipt or manualOutcome, not both')
+  }
+  if (input.manualOutcome !== undefined && (!input.reason?.trim() || input.reason.trim().length < 8)) {
+    throw new Error('manualOutcome requires a non-blank reason of at least 8 characters')
+  }
   const outcome = await platformAdminWrite(`${ADMIN}/transfers/${input.transferId}/reconcile`, {
     actor,
-    body: { rehearsal_outcome: input.rehearsalOutcome, confirmation: input.confirmation },
+    operatorProof: true,
+    body: {
+      ...(input.rehearsalOutcome !== undefined ? { rehearsal_outcome: input.rehearsalOutcome } : {}),
+      ...(input.receipt !== undefined ? { receipt: input.receipt } : {}),
+      ...(input.manualOutcome !== undefined ? { manual_outcome: input.manualOutcome } : {}),
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      confirmation: input.confirmation,
+    },
   }, {
     parse: parsed(bountyObligationSchema),
     readBack: async () => {
@@ -500,17 +526,13 @@ export async function reconcileBountyTransfer(actor: string, rawInput: unknown) 
       const owed = claim.obligations.find((item) => item.transfers.some((t) => t.transfer_id === input.transferId))
       const transfer = owed?.transfers.find((item) => item.transfer_id === input.transferId)
       if (!owed || !transfer) return { state: 'absent' }
-      // Every reconciliation is recorded with its operator, the state it left
-      // and, for a rehearsal, the outcome asked for. This write is always a
-      // rehearsal (a live executor refuses any outcome), so only an entry
-      // asking the same one can be it. Entries carry no id, so this
-      // operator's latest matching entry may be this write or an earlier
-      // identical one.
+      const asked = input.rehearsalOutcome ?? input.manualOutcome
       const own = latest(await fetchBounty({ bountyId: claim.bounty_id }), ['transfer_reconciled'], (entry) =>
         entry.actor === actor.trim() &&
         entry.detail.startsWith(`transfer ${input.transferId} `) &&
-        entry.detail.endsWith(` (asked ${input.rehearsalOutcome})`))
-      const left = own?.detail.match(/: (\w+) \(asked \w+\)$/)?.[1]
+        (asked ? entry.detail.endsWith(` (asked ${asked})`) : !entry.detail.includes(' (asked ')) &&
+        (input.reason === undefined || entry.reason === input.reason))
+      const left = own?.detail.match(/: (\w+)(?: \(asked .+\))?$/)?.[1]
       if (own && left === transfer.state) return { state: 'applied', value: owed }
       // A later settlement hides whether this write was the entry found.
       if (own || ['dispatched', 'uncertain'].includes(transfer.state)) return { state: 'absent' }
@@ -527,6 +549,7 @@ export async function recordBountyFact(actor: string, rawInput: unknown) {
   const input = bountyFactInputSchema.parse(rawInput)
   const outcome = await platformAdminWrite(`${ADMIN}/claims/${input.claimId}/facts`, {
     actor,
+    operatorProof: true,
     body: { kind: input.kind, reference: input.reference, confirmation: input.confirmation },
   }, {
     parse: parsed(bountyClaimSchema),
@@ -560,6 +583,7 @@ export async function recordBountyEvaluationEntry(actor: string, rawInput: unkno
   const input = bountyEvaluationEntryInputSchema.parse(rawInput)
   const outcome = await platformAdminWrite(`${ADMIN}/${input.bountyId}/evaluation/entries`, {
     actor,
+    operatorProof: true,
     body: {
       kind: input.kind,
       metric: input.metric,
@@ -594,6 +618,7 @@ export async function recordBountyEvaluationDecision(actor: string, rawInput: un
   const input = bountyEvaluationDecisionInputSchema.parse(rawInput)
   const outcome = await platformAdminWrite(`${ADMIN}/${input.bountyId}/evaluation/decisions`, {
     actor,
+    operatorProof: true,
     body: {
       decision: input.decision,
       integration_status: input.integrationStatus,

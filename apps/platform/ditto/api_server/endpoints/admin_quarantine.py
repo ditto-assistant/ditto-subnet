@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
+from ditto.api_models.admin_artifact_download import AdminArchiveChunk
 from ditto.api_models.admin_quarantine import (
     MANDATORY_V13_VERIFICATION_CHECKS,
     AdminAdjudicationAttemptTelemetry,
@@ -56,6 +57,8 @@ from ditto.api_models.admin_quarantine import (
     AdminQuarantineContext,
     AdminQuarantineItem,
     AdminQuarantineList,
+    AdminQuarantineReasonAmendRequest,
+    AdminQuarantineReasonAmendResponse,
     AdminQuarantineResolutionEvent,
     AdminQuarantineResolveRequest,
     AdminQuarantineResolveResponse,
@@ -113,6 +116,13 @@ from ditto.api_models.screener import (
 from ditto.api_models.screener_review_settings import ScreenerReviewSettings
 from ditto.api_models.ticket_status import TicketStatus
 from ditto.api_models.validator import ArtifactResponse
+from ditto.api_server.admin_artifact_download import (
+    DEFAULT_ARCHIVE_CHUNK_BYTES,
+    MAX_ARCHIVE_CHUNK_BYTES,
+    VERIFIED_TARBALLS,
+    cut_chunk,
+    verify_archive,
+)
 from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.benchmark_rollout import (
     PendingQualification,
@@ -152,7 +162,12 @@ from ditto.api_server.starter_kit import (
     strip_wrapping_root,
     wrapping_root,
 )
-from ditto.api_server.storage import ObjectDownloadFailedError, S3StorageClient
+from ditto.api_server.storage import (
+    ObjectDownloadFailedError,
+    ObjectNotFoundError,
+    S3StorageClient,
+)
+from ditto.api_server.submission_status import public_statuses
 from ditto.db.models import (
     Agent,
     BenchmarkDataset,
@@ -179,6 +194,7 @@ from ditto.db.models import (
 )
 from ditto.db.queries.artifact_fetch_audit import (
     ENDPOINT_ADMIN_SCREENING_ARTIFACT,
+    ENDPOINT_ADMIN_SCREENING_ARTIFACT_DOWNLOAD,
     ENDPOINT_ADMIN_SOURCE_FILE,
     ENDPOINT_ADMIN_SOURCE_FILES,
     ENDPOINT_ADMIN_SOURCE_SEARCH,
@@ -194,15 +210,17 @@ from ditto.db.queries.benchmark_admission import (
     benchmark_admission_predicate,
 )
 from ditto.db.queries.benchmark_rollout import (
-    DatasetPin as RolloutDatasetPin,
-)
-from ditto.db.queries.benchmark_rollout import (
+    SCORING_QUORUM,
     active_bench_version,
     append_rollout_member,
     historical_rescore_cohort,
     maybe_activate_rollout,
     open_rollout,
 )
+from ditto.db.queries.benchmark_rollout import (
+    DatasetPin as RolloutDatasetPin,
+)
+from ditto.db.queries.dueling_season_window import season_scope_predicate
 from ditto.db.queries.moderation_audit import (
     ACTION_PROVENANCE_REVOCATION,
     ACTION_REJECT,
@@ -228,7 +246,10 @@ from ditto.db.queries.terminal_quarantine_reconciliation import (
     terminal_reconciliation_record,
 )
 from ditto.db.queries.tickets import RETRY_COOLDOWN, ticket_attempt_cap
-from ditto.screener_policy_state import effective_screening_policy_version
+from ditto.screener_policy_state import (
+    effective_screening_policy_version,
+    lease_screening_policy_floor,
+)
 from ditto_screening_protocol import (
     AdjudicationCompletionReceipt,
     AdjudicationRunDiagnostic,
@@ -2059,6 +2080,63 @@ async def get_quarantine_context(
     return await _build_quarantine_context(quarantine_id, session)
 
 
+async def _released_agent_status(
+    session: AsyncSession, *, quarantine: ScreeningQuarantine, agent: Agent
+) -> AgentStatus:
+    """The status a ``release`` returns this submission to.
+
+    A release normally sends the submission to ``evaluating`` so validators can
+    score it. That is wrong for a scored or live agent whose *policy rescreen*
+    was quarantined: it already holds a complete active-era quorum, so no lane
+    will lease it again (the canonical lane sees a full quorum, the rollout
+    cohort lane leases only scored/live members) and it is stranded in
+    ``evaluating`` forever. Bench v17's priority member crown-v210 sat there
+    after its v14 rescreen quarantine was released on 2026-11-06.
+
+    The quarantine's opening review event recorded the status it displaced. When
+    that was ``scored`` or ``live`` and the active-era quorum is still complete,
+    restore it, exactly as the copy court restores ``previous_status`` on a
+    clear. Anything else (a first-time screen, an ATH hold, a quorum that no
+    longer counts) keeps the conservative ``evaluating`` default.
+    """
+    displaced = await session.scalar(
+        select(ScreeningReviewEvent.prior_agent_status)
+        .where(
+            ScreeningReviewEvent.quarantine_id == quarantine.quarantine_id,
+            ScreeningReviewEvent.resolution_id.is_(None),
+        )
+        .order_by(
+            ScreeningReviewEvent.created_at.asc(),
+            ScreeningReviewEvent.event_id.asc(),
+        )
+        .limit(1)
+    )
+    if displaced not in (AgentStatus.SCORED.value, AgentStatus.LIVE.value):
+        return AgentStatus.EVALUATING
+    bench_version = await active_bench_version(session)
+    # Count the quorum the ranked ledger counts: distinct validators, and on a
+    # dueling version (v16+) only rows inside the current season window, so
+    # an expired season's scores cannot restore a ledger position.
+    active_scores = int(
+        await session.scalar(
+            select(func.count(func.distinct(Score.validator_hotkey))).where(
+                Score.agent_id == agent.agent_id,
+                Score.bench_version == bench_version,
+                await season_scope_predicate(
+                    session,
+                    version_column=Score.bench_version,
+                    season_column=Score.dueling_season_id,
+                    bench_versions=(bench_version,),
+                ),
+            )
+        )
+        or 0
+    )
+    if active_scores < SCORING_QUORUM:
+        return AgentStatus.EVALUATING
+    return AgentStatus(displaced)
+
+
 @router.post(
     "/screening-quarantines/{quarantine_id}/resolve",
     response_model=AdminQuarantineResolveResponse,
@@ -2103,7 +2181,26 @@ async def resolve_quarantine(
             and agent.status == AgentStatus.REJECTED
             and payload.resolution == "release"
         )
-        if not is_initial_resolution and not is_rejection_correction:
+        # A release that stranded a scored rescreen in ``evaluating`` (before
+        # ``_released_agent_status`` existed) can be re-applied once to restore
+        # the displaced status. Fenced to exactly that state: the release is
+        # already the ruling, the agent is still waiting in ``evaluating``, and
+        # the restored status differs, so a second call is refused.
+        is_release_correction = (
+            quarantine.status == "resolved"
+            and quarantine.resolution == "release"
+            and agent.status == AgentStatus.EVALUATING
+            and payload.resolution == "release"
+            and await _released_agent_status(
+                session, quarantine=quarantine, agent=agent
+            )
+            != AgentStatus.EVALUATING
+        )
+        if (
+            not is_initial_resolution
+            and not is_rejection_correction
+            and not is_release_correction
+        ):
             if is_terminal_quarantine_ghost(quarantine, agent):
                 # This route has no exact identity fence, so it never closes
                 # an orphan behind a terminal ruling (ditto-subnet#2038).
@@ -2120,11 +2217,14 @@ async def resolve_quarantine(
             )
 
         prior_agent_status = agent.status
-        target = {
-            "release": AgentStatus.EVALUATING,
-            "rescreen": AgentStatus.SCREENING_FAILED,
-            "reject": AgentStatus.REJECTED,
-        }[payload.resolution]
+        target = (
+            await _released_agent_status(session, quarantine=quarantine, agent=agent)
+            if payload.resolution == "release"
+            else {
+                "rescreen": AgentStatus.SCREENING_FAILED,
+                "reject": AgentStatus.REJECTED,
+            }[payload.resolution]
+        )
         agent.status = target
         agent.screening_reason = payload.reason
         # The miner-facing pair must agree: ``screening_reason`` is the
@@ -2433,7 +2533,9 @@ async def release_verified_v13_court_clear(
         if not already_released:
             prior_agent_status = agent.status
             now = datetime.now(UTC)
-            agent.status = AgentStatus.EVALUATING
+            agent.status = await _released_agent_status(
+                session, quarantine=quarantine, agent=agent
+            )
             agent.screening_reason = payload.reason
             agent.screening_reason_code = resolution_reason_code("release")
             await _apply_dataset(session, agent, new_dataset)
@@ -2658,7 +2760,9 @@ async def resolve_screening_dispute(
         ):
             assert quarantine is not None
             prior_agent_status = agent.status
-            agent.status = AgentStatus.EVALUATING
+            agent.status = await _released_agent_status(
+                session, quarantine=quarantine, agent=agent
+            )
             agent.screening_reason = payload.reason
             agent.screening_reason_code = resolution_reason_code("release")
             await _apply_dataset(session, agent, new_dataset)
@@ -2773,6 +2877,7 @@ def _screening_submission(
     attempts: list[AdminScreeningAttempt],
     miner_coldkey: str | None = None,
     image_builds: list[AdminScreeningImageBuild] | None = None,
+    public_status: str | None = None,
 ) -> AdminScreeningSubmission:
     return AdminScreeningSubmission(
         agent_id=agent.agent_id,
@@ -2782,6 +2887,7 @@ def _screening_submission(
         agent_version=agent.version,
         artifact_sha256=agent.sha256,
         agent_status=agent.status,
+        public_status=public_status,
         screening_policy_version=agent.screening_policy_version,
         screening_reason=agent.screening_reason,
         screening_reason_code=agent.screening_reason_code,
@@ -2912,6 +3018,10 @@ async def list_screening_submissions(
     coldkeys = await get_miner_coldkeys_for_agents(
         session, agent_ids={agent.agent_id for agent in agents}
     )
+    # What each row's miner sees, bounded by this page (SN-483).
+    miner_statuses = await public_statuses(
+        session, agents=agents, active_version=active_version
+    )
     return AdminScreeningSubmissionList(
         count=total,
         generation=generation,
@@ -2921,6 +3031,7 @@ async def list_screening_submissions(
                 agent,
                 attempts_by_agent[agent.agent_id],
                 coldkeys.get(agent.agent_id),
+                public_status=miner_statuses.get(agent.agent_id),
             )
             for agent in agents
         ],
@@ -3040,8 +3151,17 @@ async def get_screening_submission(
         )
         for row in builds
     ]
+    miner_statuses = await public_statuses(
+        session,
+        agents=[agent],
+        active_version=await active_bench_version(session),
+    )
     return _screening_submission(
-        agent, attempts_by_agent[agent_id], coldkey, image_builds
+        agent,
+        attempts_by_agent[agent_id],
+        coldkey,
+        image_builds,
+        public_status=miner_statuses.get(agent_id),
     )
 
 
@@ -4158,6 +4278,157 @@ async def expire_running_screening(
     )
 
 
+@router.post(
+    "/screening-quarantines/{quarantine_id}/amend-reason",
+    response_model=AdminQuarantineReasonAmendResponse,
+)
+async def amend_quarantine_reject_reason(
+    quarantine_id: UUID,
+    payload: AdminQuarantineReasonAmendRequest,
+    _admin: AdminDep,
+    session: SessionDep,
+    x_admin_actor: Annotated[str | None, Header()] = None,
+) -> AdminQuarantineReasonAmendResponse:
+    """Correct the miner-visible reason on a resolved reject (SN-439).
+
+    The reject stands: status, decision-maker, moderation record and evidence
+    are untouched. The quarantine's resolution reason, the attempt's public
+    reason and the agent's screening reason -- wherever they still carry the
+    replaced text -- take the corrected text. The replaced text stays in the
+    append-only resolution history, seeded with the original decision when
+    the reject (an automated confirmed violation, say) wrote no history row.
+    """
+    if x_admin_actor is None or not 1 <= len(x_admin_actor) <= 120:
+        raise HTTPException(status_code=422, detail="X-Admin-Actor is required")
+    now = datetime.now(UTC)
+    async with session.begin():
+        quarantine = await session.scalar(
+            select(ScreeningQuarantine)
+            .where(ScreeningQuarantine.quarantine_id == quarantine_id)
+            .with_for_update()
+        )
+        if quarantine is None:
+            raise HTTPException(status_code=404, detail="quarantine not found")
+        agent = await session.scalar(
+            select(Agent).where(Agent.agent_id == quarantine.agent_id).with_for_update()
+        )
+        if agent is None:
+            raise HTTPException(status_code=404, detail="agent not found")
+        if (
+            agent.agent_id != payload.expected_agent_id
+            or agent.sha256 != payload.expected_artifact_sha256
+        ):
+            raise HTTPException(status_code=409, detail="submission identity changed")
+        if quarantine.attempt_id != payload.expected_attempt_id:
+            raise HTTPException(status_code=409, detail="screening attempt changed")
+        if (
+            quarantine.status != "resolved"
+            or quarantine.resolution != "reject"
+            or agent.status != AgentStatus.REJECTED
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="only a resolved reject on a rejected submission is amendable",
+            )
+        current = quarantine.resolution_reason or ""
+
+        def _amended(
+            previous: str, *, idempotent: bool
+        ) -> AdminQuarantineReasonAmendResponse:
+            return AdminQuarantineReasonAmendResponse(
+                quarantine_id=quarantine.quarantine_id,
+                agent_id=agent.agent_id,
+                attempt_id=quarantine.attempt_id,
+                previous_reason=previous,
+                reason=payload.reason,
+                resolved_by=quarantine.resolved_by,
+                idempotent=idempotent,
+            )
+
+        if current == payload.reason:
+            history = await _resolution_history(session, [quarantine.quarantine_id])
+            reasons = [
+                event.reason or ""
+                for event in history.get(quarantine.quarantine_id, [])
+                if event.resolution == "reject"
+                and (
+                    quarantine.resolved_at is None
+                    or event.created_at >= quarantine.resolved_at
+                )
+            ]
+            # The same reason may have been amended more than once. Confirm
+            # this request's transition was recorded rather than attributing
+            # an unrelated later transition to the replay.
+            if payload.expected_reason != current and not any(
+                previous == payload.expected_reason and amended == current
+                for previous, amended in zip(reasons, reasons[1:], strict=False)
+            ):
+                raise HTTPException(status_code=409, detail="public reason changed")
+            return _amended(payload.expected_reason, idempotent=True)
+        if current != payload.expected_reason:
+            raise HTTPException(status_code=409, detail="public reason changed")
+        attempt = await session.scalar(
+            select(ScreeningAttempt)
+            .where(
+                ScreeningAttempt.attempt_id == quarantine.attempt_id,
+                ScreeningAttempt.agent_id == agent.agent_id,
+            )
+            .with_for_update()
+        )
+        if attempt is None:
+            raise HTTPException(status_code=409, detail="screening attempt changed")
+        recorded_query = select(ScreeningQuarantineResolution).where(
+            ScreeningQuarantineResolution.quarantine_id == quarantine_id,
+            ScreeningQuarantineResolution.resolution == "reject",
+            ScreeningQuarantineResolution.reason == current,
+        )
+        # A prior screening decision with the same text is not evidence for
+        # this decision. A later non-reject event does not erase evidence that
+        # the current decision or an amendment was already recorded.
+        if quarantine.resolved_at is not None:
+            recorded_query = recorded_query.where(
+                ScreeningQuarantineResolution.created_at >= quarantine.resolved_at
+            )
+        recorded = await session.scalar(recorded_query.limit(1))
+        if recorded is None:
+            session.add(
+                ScreeningQuarantineResolution(
+                    resolution_id=uuid4(),
+                    quarantine_id=quarantine_id,
+                    resolution="reject",
+                    reason=current,
+                    actor=quarantine.resolved_by or "unknown",
+                    # Strictly before the amendment row, so history order never
+                    # rests on random resolution ids.
+                    created_at=quarantine.resolved_at or (now - timedelta(seconds=1)),
+                )
+            )
+        session.add(
+            ScreeningQuarantineResolution(
+                resolution_id=uuid4(),
+                quarantine_id=quarantine_id,
+                resolution="reject",
+                reason=payload.reason,
+                actor=x_admin_actor,
+                created_at=now,
+            )
+        )
+        quarantine.resolution_reason = payload.reason
+        if (attempt.public_reason or "") == current:
+            attempt.public_reason = payload.reason
+        if (agent.screening_reason or "") == current:
+            agent.screening_reason = payload.reason
+    logger.info(
+        "admin_actor=%s amended reject reason quarantine_id=%s agent_id=%s "
+        "attempt_id=%s",
+        x_admin_actor,
+        quarantine_id,
+        agent.agent_id,
+        quarantine.attempt_id,
+    )
+    return _amended(current, idempotent=False)
+
+
 def _reject_screening_blocked_detail(status: AgentStatus) -> str:
     if status == AgentStatus.QUARANTINED:
         return "submission is quarantined; use resolve_screening_quarantine"
@@ -4336,7 +4607,7 @@ async def _screened_image_rebuild_detail(
         blocking_reason = "submission already has an accepted active-version score"
     elif screening_attempt_active:
         blocking_reason = "screening attempt is active"
-    elif agent.screening_policy_version < effective_screening_policy_version():
+    elif agent.screening_policy_version < lease_screening_policy_floor(bench_version):
         blocking_reason = "submission is not on the current screening policy"
     elif agent.screened_image_sha256 is None or agent.screened_image_upload_id is None:
         blocking_reason = "submission has no complete screened image to replace"
@@ -5371,6 +5642,91 @@ async def get_screening_artifact(
         sha256=agent.sha256,
         download_url=url,
         expires_at=datetime.now(UTC) + timedelta(seconds=expires_in),
+    )
+
+
+@router.get(
+    "/screening-submissions/{agent_id}/artifact-bytes",
+    response_model=AdminArchiveChunk,
+)
+async def download_screening_artifact(
+    agent_id: UUID,
+    request: Request,
+    _admin: AdminDep,
+    session: SessionDep,
+    storage: StorageDep,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    max_bytes: Annotated[
+        int, Query(ge=1, le=MAX_ARCHIVE_CHUNK_BYTES)
+    ] = DEFAULT_ARCHIVE_CHUNK_BYTES,
+    x_admin_actor: Annotated[str | None, Header()] = None,
+) -> AdminArchiveChunk:
+    """Audited, digest-verified bytes of one agent's stored tarball.
+
+    Any status. Unlike the presigned URL, the bytes come back through the
+    operator connection itself, so a client without object-store egress can
+    still save and audit the exact artifact. Every chunk is cut from the whole
+    stored tarball after it matched ``Agent.sha256`` (verified on first read
+    and held briefly in a bounded cache keyed on that digest), and every chunk
+    leaves one audit row.
+    """
+    if x_admin_actor is None or not 1 <= len(x_admin_actor) <= 120:
+        raise HTTPException(status_code=422, detail="X-Admin-Actor is required")
+    agent = await session.get(Agent, agent_id)
+    if agent is None:
+        raise HTTPException(status_code=404, detail="agent not found")
+    # Paging reuses the bytes verified on the first chunk instead of
+    # re-reading the whole object from storage for every range.
+    tar_bytes = VERIFIED_TARBALLS.get(str(agent_id), agent.sha256)
+    if tar_bytes is None:
+        try:
+            fetched = await storage.get_object(
+                key=f"{agent_id}/agent.tar.gz", max_bytes=MAX_TARBALL_BYTES
+            )
+        except ObjectNotFoundError as error:
+            # Not a subclass of ObjectDownloadFailedError: a bounded read of a
+            # missing key raises it directly.
+            raise HTTPException(
+                status_code=404, detail="artifact is missing from storage"
+            ) from error
+        except ObjectDownloadFailedError as error:
+            raise HTTPException(
+                status_code=502, detail="artifact is unavailable in storage"
+            ) from error
+        await asyncio.to_thread(verify_archive, fetched, expected_sha256=agent.sha256)
+        VERIFIED_TARBALLS.put(str(agent_id), agent.sha256, fetched)
+        tar_bytes = fetched
+    chunk = await asyncio.to_thread(
+        cut_chunk, tar_bytes, offset=offset, max_bytes=max_bytes
+    )
+    await record_artifact_fetch(
+        session,
+        agent_id=agent_id,
+        endpoint=ENDPOINT_ADMIN_SCREENING_ARTIFACT_DOWNLOAD,
+        requester_kind="admin",
+        requester_id=x_admin_actor,
+        artifact_sha256=agent.sha256,
+        source_ip=client_ip(request),
+        detail=request_detail(
+            request,
+            offset=chunk.offset,
+            chunk_bytes=chunk.chunk_bytes,
+            size_bytes=chunk.size_bytes,
+        ),
+    )
+    return AdminArchiveChunk(
+        kind="agent_tarball",
+        submission_id=agent_id,
+        miner_hotkey=agent.miner_hotkey,
+        status=agent.status.value,
+        filename=f"ditto-agent-{agent_id}.tar.gz",
+        sha256=agent.sha256,
+        size_bytes=chunk.size_bytes,
+        offset=chunk.offset,
+        chunk_bytes=chunk.chunk_bytes,
+        chunk_sha256=chunk.chunk_sha256,
+        data_base64=chunk.data_base64,
+        next_offset=chunk.next_offset,
     )
 
 

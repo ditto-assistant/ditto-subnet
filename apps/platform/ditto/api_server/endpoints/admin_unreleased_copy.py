@@ -102,7 +102,12 @@ async def read_signal(
         if sentinel is not None:
             await sentinel.sync_worker_index()
         context = await load_context(
-            session, agent, overlap=sentinel.overlap if sentinel is not None else None
+            session,
+            agent,
+            overlap=sentinel.overlap if sentinel is not None else None,
+            use_first_seen_authority=(
+                request.app.state.config.first_seen_log.authority_enabled
+            ),
         )
         if context is None:
             live_reason = (

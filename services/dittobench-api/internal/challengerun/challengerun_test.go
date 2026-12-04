@@ -366,3 +366,259 @@ func TestExecuteIncludeRunsOnlySelectedCases(t *testing.T) {
 		t.Fatalf("harness saw %d runs and %d seeds, want 3 and %d", len(h.runs), len(h.seeded), len(p.MemoryWaves))
 	}
 }
+
+// A case Admit refuses never reaches the harness and comes back
+// BudgetExhausted with score 0, never as a fault.
+func TestExecuteSkipsCasesTheBudgetRefuses(t *testing.T) {
+	p := challenge.ReferencePack(4, testHotkey)
+	h := &fakeHarness{answer: answersByQuestion(p, gold)}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	admitted := 0
+	out, err := Execute(context.Background(), srv.URL, p, Options{Nonce: []byte("pinned"), Concurrency: 1, Admit: func() bool {
+		admitted++
+		return admitted <= 2
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran, refused := 0, 0
+	for _, o := range out {
+		switch {
+		case o.BudgetExhausted:
+			refused++
+			if o.Score != 0 || o.Fault {
+				t.Fatalf("refused case %+v", o)
+			}
+		default:
+			ran++
+		}
+	}
+	if ran != 2 || refused != len(p.Cases)-2 {
+		t.Fatalf("ran %d refused %d of %d", ran, refused, len(p.Cases))
+	}
+}
+
+// Once the budget is spent, later waves are not seeded; their cases still
+// come back BudgetExhausted.
+func TestExecuteSkipsSeedingOnceTheBudgetIsSpent(t *testing.T) {
+	p := challenge.ReferencePack(4, testHotkey)
+	h := &fakeHarness{answer: answersByQuestion(p, gold)}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	out, err := Execute(context.Background(), srv.URL, p, Options{
+		Nonce: []byte("pinned"), Concurrency: 1,
+		Admit:     func() bool { return false },
+		Exhausted: func() bool { return true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.seeded) != 0 || len(h.runs) != 0 {
+		t.Fatalf("a spent budget seeded %d waves and ran %d cases", len(h.seeded), len(h.runs))
+	}
+	for _, o := range out {
+		if !o.BudgetExhausted || o.Score != 0 || o.Fault {
+			t.Fatalf("refused case %+v", o)
+		}
+	}
+}
+
+func TestExecuteOracleSeedsOnlyEachCasesContext(t *testing.T) {
+	p := challenge.ReferencePack(4, testHotkey)
+	ids := []string{p.Cases[5].ID, p.Cases[0].ID}
+	h := &fakeHarness{answer: answersByQuestion(p, gold)}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	out, err := ExecuteOracle(context.Background(), srv.URL, p, ids, Options{Nonce: []byte("pinned")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 2 || out[0].CaseID != ids[0] || out[1].CaseID != ids[1] {
+		t.Fatalf("outcomes must follow caseIDs: %+v", out)
+	}
+	for _, o := range out {
+		if o.Fault || o.Score != 1 {
+			t.Fatalf("a gold answer grades 1 under the oracle: %+v", o)
+		}
+	}
+	// One seeding per case, each with that case's bounded context, under
+	// distinct opaque users, and only the requested cases ran.
+	if len(h.seeded) != 2 || len(h.runs) != 2 {
+		t.Fatalf("seeded %d graphs and ran %d cases", len(h.seeded), len(h.runs))
+	}
+	if h.seeded[0].UserID == h.seeded[1].UserID {
+		t.Fatal("each oracle case needs its own memory graph")
+	}
+	for _, w := range h.seeded {
+		if len(w.Pairs) == 0 || len(w.Pairs) > challenge.OracleMaxPairs {
+			t.Fatalf("an oracle graph holds 1..%d pairs, got %d", challenge.OracleMaxPairs, len(w.Pairs))
+		}
+	}
+	if _, err := ExecuteOracle(context.Background(), srv.URL, p, []string{"missing"}, Options{}); err == nil {
+		t.Fatal("an unknown oracle case must be refused")
+	}
+	bad := p
+	bad.Cases = append([]challenge.Case(nil), p.Cases...)
+	bad.Cases[0].EvidencePairIDs = nil
+	if _, err := ExecuteOracle(context.Background(), srv.URL, bad, ids, Options{}); err == nil {
+		t.Fatal("the source pack must still validate")
+	}
+}
+
+func TestExecuteRejectsOracleSingleDateDirective(t *testing.T) {
+	p := challenge.ReferencePack(4, testHotkey)
+	if _, err := Execute(context.Background(), "http://127.0.0.1:1", p, Options{OracleSingleDateDirective: true}); err == nil {
+		t.Fatal("Execute must refuse OracleSingleDateDirective")
+	}
+}
+
+func TestExecuteOracleSingleDateDirective(t *testing.T) {
+	p := challenge.ReferencePack(4, testHotkey)
+	// Append two fresh evidence pairs so existing ReferencePack cases keep their
+	// original grounding intact, then replace cases 0..2 with:
+	// [0] single AnswerDate (temporal-anchor first_after style, SN-508)
+	// [1] single ClaimKindDate claim
+	// [2] multi-claim case containing a ClaimKindDate plus another claim (must NOT get directive)
+	// [3] existing non-date case (must NOT get directive)
+	basePair := p.MemoryWaves[0].Pairs[0]
+	datePairA := protocol.MemoryPair{
+		PairID:    "sn508-ev-a",
+		SessionID: basePair.SessionID,
+		Timestamp: "2026-09-08T18:53:00Z",
+		Prompt:    "Yara had the baby on Tuesday, September 8, 2026.",
+		Response:  "Noted.",
+	}
+	datePairB := protocol.MemoryPair{
+		PairID:    "sn508-ev-b",
+		SessionID: basePair.SessionID,
+		Timestamp: "2026-09-09T11:59:00Z",
+		Prompt:    "Tikos Ferry confirmed at the Upper Deck, Thursday, September 10, 2026.",
+		Response:  "Noted.",
+	}
+	p.MemoryWaves[0].Pairs = append(p.MemoryWaves[0].Pairs, datePairA, datePairB)
+
+	p.Cases[0] = challenge.Case{
+		MemoryCase: protocol.MemoryCase{
+			ID:                "date-anchor",
+			QuestionID:        "date-anchor",
+			QuestionType:      "first_after",
+			Question:          "Date of Tikos Ferry's first concert after Yara had the baby?",
+			ExpectedAnswer:    "2026-09-10",
+			AnswerKind:        protocol.AnswerDate,
+			AcceptAny:         []string{"September 10, 2026"},
+			DistractorAnswers: []string{"2026-09-07", "2026-09-15"},
+		},
+		UserID:          p.MemoryWaves[0].UserID,
+		RunAfterWave:    0,
+		EvidencePairIDs: []string{datePairA.PairID, datePairB.PairID},
+	}
+	p.Cases[1] = challenge.Case{
+		MemoryCase: protocol.MemoryCase{
+			ID:                "date-single-claim",
+			QuestionID:        "date-single-claim",
+			QuestionType:      "first_after",
+			Question:          "When was the Tikos Ferry concert?",
+			ExpectedAnswer:    "2026-09-10",
+			AnswerKind:        protocol.AnswerValue,
+			AcceptAny:         []string{"September 10, 2026"},
+			DistractorAnswers: []string{"2026-09-07"},
+			Claims: []protocol.Claim{
+				{Kind: protocol.ClaimKindDate, Expected: "2026-09-10", Accept: []string{"September 10, 2026"}, Critical: true},
+			},
+		},
+		UserID:          p.MemoryWaves[0].UserID,
+		RunAfterWave:    0,
+		EvidencePairIDs: []string{datePairB.PairID},
+	}
+	p.Cases[2] = challenge.Case{
+		MemoryCase: protocol.MemoryCase{
+			ID:                "date-multi-claim",
+			QuestionID:        "date-multi-claim",
+			QuestionType:      "multi_claim",
+			Question:          "Which venue and date was Tikos Ferry confirmed for?",
+			ExpectedAnswer:    "Upper Deck, Thursday, September 10, 2026",
+			AnswerKind:        protocol.AnswerValue,
+			DistractorAnswers: []string{"Boiler Room"},
+			Claims: []protocol.Claim{
+				{Kind: protocol.ClaimKindValue, Expected: "Upper Deck", Critical: true},
+				{Kind: protocol.ClaimKindDate, Expected: "2026-09-10", Accept: []string{"September 10, 2026"}, Critical: true},
+			},
+		},
+		UserID:          p.MemoryWaves[0].UserID,
+		RunAfterWave:    0,
+		EvidencePairIDs: []string{datePairB.PairID},
+	}
+	if r := challenge.Validate(p); !r.Valid {
+		t.Fatalf("test pack invalid: %+v", r.Issues)
+	}
+	valueCase := p.Cases[3]
+	if strings.EqualFold(valueCase.AnswerKind, protocol.AnswerDate) {
+		t.Fatalf("expected non-date reference case at index 3, got %q", valueCase.AnswerKind)
+	}
+
+	ids := []string{p.Cases[0].ID, p.Cases[1].ID, p.Cases[2].ID, p.Cases[3].ID}
+	// Simulate a GLM-style oracle harness: cites the anchor date inline unless
+	// given the single-date directive.
+	h := &fakeHarness{answer: func(q string) (string, int) {
+		switch {
+		case strings.HasPrefix(q, p.Cases[0].Question):
+			if strings.Contains(q, oracleSingleDateDirectiveSuffix) {
+				return "Thursday, September 10, 2026", http.StatusOK
+			}
+			return "After Yara had the baby on September 8, 2026, Tikos Ferry's first concert was on Thursday, September 10, 2026.", http.StatusOK
+		case strings.HasPrefix(q, p.Cases[1].Question):
+			if strings.Contains(q, oracleSingleDateDirectiveSuffix) {
+				return "2026-09-10", http.StatusOK
+			}
+			return "Booked after September 8, 2026 for September 10, 2026.", http.StatusOK
+		case q == p.Cases[2].Question:
+			return "Upper Deck on September 10, 2026", http.StatusOK
+		case q == valueCase.Question:
+			return gold(valueCase), http.StatusOK
+		default:
+			return "", http.StatusBadRequest
+		}
+	}}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// Without the directive, inline anchor-date replies fail v13+ AnswerDate grading.
+	without, err := ExecuteOracle(context.Background(), srv.URL, p, ids, Options{Nonce: []byte("pinned"), Concurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if without[0].Score != 0 || !strings.Contains(strings.Join(without[0].Notes, " "), "inconsistent assertions") {
+		t.Fatalf("expected inline anchor-date reply to fail without directive, got %+v", without[0])
+	}
+	if without[1].Score != 0 {
+		t.Fatalf("expected single-claim date reply with anchor date to fail without directive, got %+v", without[1])
+	}
+
+	// With the directive, only single-date cases receive it; multi-claim and
+	// non-date cases keep verbatim questions, and single-date cases pass.
+	h.runs = nil
+	with, err := ExecuteOracle(context.Background(), srv.URL, p, ids, Options{
+		Nonce:                     []byte("pinned"),
+		Concurrency:               1,
+		OracleSingleDateDirective: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, o := range with {
+		if o.Fault || o.Score != 1 {
+			t.Fatalf("case %d (%s) with directive: got %+v, want score 1", i, o.CaseID, o)
+		}
+	}
+	if len(h.runs) != 4 {
+		t.Fatalf("got %d runs, want 4", len(h.runs))
+	}
+	if !strings.HasSuffix(h.runs[0].UserInput, oracleSingleDateDirectiveSuffix) ||
+		!strings.HasSuffix(h.runs[1].UserInput, oracleSingleDateDirectiveSuffix) {
+		t.Fatalf("single-date cases did not receive directive: %q / %q", h.runs[0].UserInput, h.runs[1].UserInput)
+	}
+	if h.runs[2].UserInput != p.Cases[2].Question || h.runs[3].UserInput != valueCase.Question {
+		t.Fatalf("non-single-date cases were mutated: %q / %q", h.runs[2].UserInput, h.runs[3].UserInput)
+	}
+}

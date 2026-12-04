@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/ditto-assistant/dittobench-api/internal/runner"
@@ -70,13 +71,51 @@ type Options struct {
 	// A dueling slice uses it to drop a case another column already claimed
 	// (challenge.SliceExecutionCases).
 	Include func(packCaseID string) bool
+	// Admit, when set, is asked before each included case starts, in pack
+	// order on the dispatching goroutine (never from a worker), so the cases
+	// it admits are a prefix of the dispatch order. A case it refuses is not
+	// sent to the harness and comes back BudgetExhausted (bench v18 per-run
+	// cost budget). Rounds and qualification leave it nil.
+	Admit func() bool
+	// RefusalNote, when set, is the note a refused case carries (the
+	// specific reason: a spent budget or a lost cost meter).
+	RefusalNote func() string
+	// Exhausted, when set, reports that Admit refuses every later case: a
+	// wave is then not seeded (it would only spend embeddings), and its cases
+	// still dispatch so they come back BudgetExhausted.
+	Exhausted func() bool
+	// SeedBudget, when set, enforces a cumulative /seed wall-clock budget
+	// across all waves of this execution (SN-508: 45m canonical, 30m generator
+	// rounds).
+	SeedBudget *runner.SeedBudget
+	// BeginSeedWave, when set, opens a wave-scoped POST /seed inference
+	// capability (SN-508) immediately before each /seed wave and returns its
+	// base URL plus a revoke function called immediately on return (2xx or
+	// error). Only Execute admits this; ExecuteOracle refuses it.
+	BeginSeedWave func() (seedBaseURL string, revoke func())
+	// OracleSingleDateDirective appends a brief single-date output directive to
+	// single-claim AnswerDate prompts during ExecuteOracle runs (SN-508).
+	// Frontier oracle models such as z-ai/glm-5.3-flash accurately identify the
+	// gold date on temporal-anchor ("first after") questions but cite the anchor
+	// event date inline in the same sentence, which the frozen v13+ AnswerDate
+	// grader rejects as inconsistent assertions. Only ExecuteOracle admits this
+	// option; Execute refuses it so panel and scored runs never receive it.
+	OracleSingleDateDirective bool
 }
+
+// oracleSingleDateDirectiveSuffix instructs a frontier oracle harness running
+// a single-date case not to include extraneous anchor or context dates in its
+// reply. It is appended only to the wire prompt sent to the oracle harness;
+// OracleContext hashing and MemoryCase grading keep the unmodified question.
+const oracleSingleDateDirectiveSuffix = "\n\nState only the requested date in your reply; do not mention any other dates."
 
 // CaseOutcome is one graded case: the panel result the scorer submits plus the
 // grader's notes for the audit trail.
 type CaseOutcome struct {
 	challenge.PanelCaseResult
 	Notes []string `json:"notes,omitempty"`
+	// BudgetExhausted marks a case Options.Admit refused: it never ran.
+	BudgetExhausted bool `json:"budget_exhausted,omitempty"`
 }
 
 // ErrHarnessUnavailable wraps a failure that prevents grading any case: the
@@ -95,6 +134,37 @@ func Execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Opti
 	if r := challenge.Validate(p); !r.Valid {
 		return nil, fmt.Errorf("challenge pack is invalid (%d issues)", len(r.Issues))
 	}
+	if opts.OracleSingleDateDirective {
+		return nil, errors.New("oracle single-date directive is only valid in ExecuteOracle")
+	}
+	return execute(ctx, harnessURL, p, opts)
+}
+
+// ExecuteOracle runs the frontier oracle on a validated source pack: it
+// derives challenge.OraclePack for caseIDs (one memory graph per case, seeded
+// with only that case's challenge.OracleContext) and executes it exactly like
+// Execute, graded at the source pack's declared policy. The derived pack is a
+// trusted derivation of a valid pack, so it is executed without re-running
+// pack validation (it holds one user and wave per case by design). Outcomes
+// are in caseIDs order and carry the source pack's case ids.
+func ExecuteOracle(ctx context.Context, harnessURL string, source challenge.Pack, caseIDs []string, opts Options) ([]CaseOutcome, error) {
+	if r := challenge.Validate(source); !r.Valid {
+		return nil, fmt.Errorf("challenge pack is invalid (%d issues)", len(r.Issues))
+	}
+	if opts.Include != nil {
+		return nil, errors.New("oracle execution selects cases by caseIDs, not Include")
+	}
+	if opts.BeginSeedWave != nil {
+		return nil, errors.New("seed inference lane is not valid in ExecuteOracle")
+	}
+	oracle, _, err := challenge.OraclePack(source, caseIDs)
+	if err != nil {
+		return nil, fmt.Errorf("oracle pack: %w", err)
+	}
+	return execute(ctx, harnessURL, oracle, opts)
+}
+
+func execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Options) ([]CaseOutcome, error) {
 	nonce := opts.Nonce
 	if len(nonce) == 0 {
 		nonce = make([]byte, 32)
@@ -120,7 +190,17 @@ func Execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Opti
 	}
 	err := runner.RunStagedWaves(ctx, waves, buckets,
 		func(ctx context.Context, _ int, wave protocol.SeedRequest) error {
-			_, err := runner.SeedForVersion(ctx, harnessURL, wave, opts.BenchVersion)
+			if opts.Exhausted != nil && opts.Exhausted() {
+				return nil
+			}
+			var revokeSeed func()
+			if opts.BeginSeedWave != nil {
+				wave.SeedInferenceBaseURL, revokeSeed = opts.BeginSeedWave()
+			}
+			if revokeSeed != nil {
+				defer revokeSeed()
+			}
+			_, err := runner.SeedForVersionWithBudget(ctx, harnessURL, wave, opts.BenchVersion, opts.SeedBudget)
 			return err
 		},
 		func(ctx context.Context, _ int, bucket []int) error {
@@ -130,8 +210,20 @@ func Execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Opti
 					run = append(run, i)
 				}
 			}
-			runBounded(len(run), concurrency, func(j int) {
+			runBoundedAdmitted(len(run), concurrency, opts.Admit, func(j int, admitted bool) {
 				i := run[j]
+				if !admitted {
+					note := protocol.RunBudgetExhaustedReason
+					if opts.RefusalNote != nil {
+						note = opts.RefusalNote()
+					}
+					outcomes[i] = CaseOutcome{
+						PanelCaseResult: challenge.PanelCaseResult{CaseID: p.Cases[i].ID},
+						Notes:           []string{note},
+						BudgetExhausted: true,
+					}
+					return
+				}
 				outcomes[i] = runCase(ctx, harnessURL, p.Cases[i], p.GradingCase(i), proj, opts)
 			})
 			return ctx.Err()
@@ -167,7 +259,8 @@ func runCase(ctx context.Context, harnessURL string, c challenge.Case, graded pr
 		caseOpts.ToolEndpoint = opts.ToolEndpoint(c.ID, opaqueID, opaqueUser)
 	}
 	out := CaseOutcome{PanelCaseResult: challenge.PanelCaseResult{CaseID: c.ID}}
-	resp, _, err := runner.RunCaseWithTelemetry(ctx, harnessURL, opaqueID, c.Question, opts.Tools, caseOpts)
+	prompt := wirePrompt(c, opts.OracleSingleDateDirective)
+	resp, _, err := runner.RunCaseWithTelemetry(ctx, harnessURL, opaqueID, prompt, opts.Tools, caseOpts)
 	if err != nil {
 		out.Fault = true
 		out.Notes = []string{"no response from harness (error or timeout); excluded as a fault"}
@@ -180,6 +273,20 @@ func runCase(ctx context.Context, harnessURL string, c challenge.Case, graded pr
 	out.Score = cs.Score
 	out.Notes = cs.Notes
 	return out
+}
+
+func isSingleDateCase(c challenge.Case) bool {
+	if len(c.Claims) > 0 {
+		return len(c.Claims) == 1 && strings.EqualFold(strings.TrimSpace(c.Claims[0].Kind), protocol.ClaimKindDate)
+	}
+	return len(c.AnswerItems) == 0 && strings.EqualFold(strings.TrimSpace(c.AnswerKind), protocol.AnswerDate)
+}
+
+func wirePrompt(c challenge.Case, oracleSingleDateDirective bool) string {
+	if oracleSingleDateDirective && isSingleDateCase(c) {
+		return c.Question + oracleSingleDateDirectiveSuffix
+	}
+	return c.Question
 }
 
 // withObservedCalls grades on the validator-observed trajectory whenever any
@@ -226,16 +333,24 @@ func (p *projection) waves(in []protocol.SeedRequest) []protocol.SeedRequest {
 }
 
 func runBounded(n, limit int, fn func(i int)) {
+	runBoundedAdmitted(n, limit, nil, func(i int, _ bool) { fn(i) })
+}
+
+// runBoundedAdmitted asks admit for case i on the dispatching goroutine after
+// its slot is acquired and before its worker starts, so admission follows
+// case order whatever order the workers finish in. A nil admit admits all.
+func runBoundedAdmitted(n, limit int, admit func() bool, fn func(i int, admitted bool)) {
 	sem := make(chan struct{}, limit)
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(i int) {
+		admitted := admit == nil || admit()
+		go func(i int, admitted bool) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			fn(i)
-		}(i)
+			fn(i, admitted)
+		}(i, admitted)
 	}
 	wg.Wait()
 }

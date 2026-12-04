@@ -40,7 +40,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models import ConfirmationScoreRecord, LedgerEntry, LedgerResponse
 from ditto.api_models.burn_settings import RANK_SHARES_PROTOCOL, BurnSettings
+from ditto.api_models.clean_board import CLEAN_BOARD_PROTOCOL, CleanBoardSettings
 from ditto.api_models.continual_retest_settings import (
+    CROWN_DUEL_PROTOCOL,
+    CROWN_DUEL_SEASONS,
     CROWN_GATE_PROTOCOL,
     CROWN_INCUMBENT_PROTOCOL,
     PROVISIONAL_INCUMBENT_PROTOCOL,
@@ -48,6 +51,7 @@ from ditto.api_models.continual_retest_settings import (
 )
 from ditto.api_models.emission_eligibility import AgentEmissionEligibility
 from ditto.api_models.generator_ledger import GeneratorLedgerResponse
+from ditto.api_models.model_context import ModelContextLedgerResponse
 from ditto.api_models.router_ledger import RouterLedgerResponse
 from ditto.api_models.track_share_settings import (
     TRACK_SHARES_PROTOCOL,
@@ -60,6 +64,7 @@ from ditto.api_models.validator import (
     V9BaseEvidence,
     V9ConfirmationReceipt,
 )
+from ditto.api_server.clean_board import unpaid_fractions as clean_board_fractions
 from ditto.api_server.config import EfficiencyBonusConfig
 from ditto.api_server.confirmation_seed_anchor import list_reign_seed_anchors
 from ditto.api_server.continual_retest_settings import (
@@ -97,6 +102,12 @@ from ditto.api_server.generator_competition import (
     load_settings as load_generator_settings,
 )
 from ditto.api_server.koth import CrownGate, crown_gate_marker
+from ditto.api_server.model_context_competition import (
+    build_ledger as build_model_context_ledger,
+)
+from ditto.api_server.model_context_competition import (
+    load_settings as load_model_context_settings,
+)
 from ditto.api_server.treasury_read_diagnostics import treasury_read_failure_kind
 from ditto.api_server.validator_request_outcomes import (
     ledger_outcome,
@@ -107,9 +118,11 @@ from ditto.chain.errors import (
 )
 from ditto.db.models import Score, ValidatorHeartbeat
 from ditto.db.queries.benchmark_rollout import active_bench_version
+from ditto.db.queries.clean_board import load_clean_board_facts
 from ditto.db.queries.confirmation_scores import (
     confirmation_composites_by_seed,
     confirmation_history_by_agent,
+    duel_history_by_agent,
 )
 from ditto.db.queries.emission_eligibility import (
     load_review_postures,
@@ -200,6 +213,7 @@ _STATISTICAL_BAND_CAP_PROTOCOL = 29
 # Served only once every recently-live weight setter reports it; a v33
 # validator would ignore the marker and walk the crown ungated.
 _CROWN_GATE_PROTOCOL = CROWN_GATE_PROTOCOL
+_CROWN_DUEL_PROTOCOL = CROWN_DUEL_PROTOCOL
 # The first validator protocol whose fold reads the served ``rank_shares``
 # payout curve. Withheld until every recently-live weight setter reports it, or
 # a mixed fleet would fold two curves in one epoch.
@@ -209,6 +223,10 @@ _RANK_SHARES_PROTOCOL = RANK_SHARES_PROTOCOL
 # shadow and would burn that share, so the map is withheld until every
 # recently-live weight setter reports it.
 _TRACK_SHARES_PROTOCOL = TRACK_SHARES_PROTOCOL
+# The first validator protocol whose fold reads ``unpaid_fractions`` (#2911).
+# Withheld until every recently-live weight setter reports it: an older
+# validator would pay the full slot and the fleet would submit two vectors.
+_CLEAN_BOARD_PROTOCOL = CLEAN_BOARD_PROTOCOL
 
 
 def _fleet_safe_efficiency_adjustments(
@@ -263,6 +281,13 @@ class _LedgerSnapshot:
     (validators fold their compiled memory-only split). Replayed on the stale
     path like ``burn_share``."""
     continual_retest_cohort_size: int = 5
+    unpaid_fractions: dict[UUID, float] | None = None
+    """The clean-board fractions served to the fleet (#2911), or ``None`` while
+    the policy is disabled or the fleet is not on protocol 36. Replayed on the
+    stale path like ``burn_share``."""
+    clean_board_fractions: dict[UUID, float] | None = None
+    """What the policy computes for this pool whether or not it is served: the
+    shadow rehearsal. Internal; frozen with a pin for public reads only."""
     requesting_validator_hotkey: str | None = None
     context: _LedgerContext | None = None
     crown_mode: Literal["incumbent"] | None = None
@@ -303,6 +328,7 @@ class _LedgerPolicy:
     whole resolved policy, not just the settings, so the revision and checksum a
     withheld artifact's record is bound to come from the same read."""
     track_shares: TrackShareSettings = TrackShareSettings()
+    clean_board: CleanBoardSettings = CleanBoardSettings()
     allocation_revision: int = 0
     """The emission allocation that supplied ``burn_share`` and the track map
     (0: the legacy settings did). The epoch pin refuses to insert if it moved,
@@ -322,10 +348,12 @@ class _LedgerContext:
     dethrone_band_clamp_fleet_ready: bool = False
     statistical_band_cap_fleet_ready: bool = False
     crown_gate_fleet_ready: bool = False
+    crown_duel_fleet_ready: bool = False
     crown_incumbent_fleet_ready: bool = False
     reward_eligibility_fleet_ready: bool = False
     rank_shares_fleet_ready: bool = False
     track_shares_fleet_ready: bool = False
+    clean_board_fleet_ready: bool = False
 
 
 def _composite_stderr(details: dict | None) -> float | None:
@@ -484,12 +512,19 @@ async def _resolve_ledger_policy(app_state: Any) -> _LedgerPolicy:
         if resolver is not None
         else DEFAULT_POLICY
     )
+    clean_board_resolver = getattr(app_state, "clean_board_settings", None)
+    clean_board = (
+        await clean_board_resolver.resolve(session_maker)
+        if clean_board_resolver is not None
+        else CleanBoardSettings()
+    )
     return _LedgerPolicy(
         efficiency=efficiency,
         continual_retest=continual_retest,
         burn=burn,
         reward_eligibility=eligibility,
         track_shares=track_shares,
+        clean_board=clean_board,
         allocation_revision=allocation.revision if allocation is not None else 0,
     )
 
@@ -543,6 +578,9 @@ async def resolve_ledger_context(
     crown_gate_fleet_ready = await live_weight_setter_fleet_supports_protocol(
         session, minimum_protocol=_CROWN_GATE_PROTOCOL, now=now
     )
+    crown_duel_fleet_ready = await live_weight_setter_fleet_supports_protocol(
+        session, minimum_protocol=_CROWN_DUEL_PROTOCOL, now=now
+    )
     rank_shares_fleet_ready = await live_weight_setter_fleet_supports_protocol(
         session, minimum_protocol=_RANK_SHARES_PROTOCOL, now=now
     )
@@ -552,6 +590,14 @@ async def resolve_ledger_context(
         policy.track_shares.track_shares_bps is not None
         and await live_weight_setter_fleet_supports_protocol(
             session, minimum_protocol=_TRACK_SHARES_PROTOCOL, now=now
+        )
+    )
+    # Read only while the policy is enabled: disabled is the default and
+    # serves nothing whatever the fleet runs.
+    clean_board_fleet_ready = (
+        policy.clean_board.enabled
+        and await live_weight_setter_fleet_supports_protocol(
+            session, minimum_protocol=_CLEAN_BOARD_PROTOCOL, now=now
         )
     )
     crown_incumbent_fleet_ready = await live_validator_fleet_supports_protocol(
@@ -576,10 +622,12 @@ async def resolve_ledger_context(
         dethrone_band_clamp_fleet_ready=dethrone_band_clamp_fleet_ready,
         statistical_band_cap_fleet_ready=statistical_band_cap_fleet_ready,
         crown_gate_fleet_ready=crown_gate_fleet_ready,
+        crown_duel_fleet_ready=crown_duel_fleet_ready,
         crown_incumbent_fleet_ready=crown_incumbent_fleet_ready,
         reward_eligibility_fleet_ready=reward_eligibility_fleet_ready,
         rank_shares_fleet_ready=rank_shares_fleet_ready,
         track_shares_fleet_ready=track_shares_fleet_ready,
+        clean_board_fleet_ready=clean_board_fleet_ready,
     )
 
 
@@ -672,6 +720,7 @@ def _fresh_response_from_snapshot(snapshot: _LedgerSnapshot) -> LedgerResponse:
         continual_retest_cohort_size=snapshot.continual_retest_cohort_size,
         burn_share=snapshot.burn_share,
         track_shares_bps=dict(snapshot.track_shares_bps or {}),
+        unpaid_fractions=dict(snapshot.unpaid_fractions or {}),
         # A live read carries the fleet's crown mode so the marker's readiness
         # is visible, but never an incumbent: only a pin has a previous epoch.
         crown_mode=None,
@@ -795,6 +844,7 @@ async def _ledger_entries(
     emit: Callable[[LedgerRow], bool] | None = None,
     registered_hotkeys: AbstractSet[str] | None = None,
     efficiency_projection: FrozenEfficiencyProjection | None = None,
+    duel_active: bool = False,
 ) -> tuple[list[LedgerRow], list[LedgerEntry]]:
     """Build the fold's ``LedgerEntry`` list from materialized rows.
 
@@ -817,6 +867,18 @@ async def _ledger_entries(
         session,
         agent_ids=[r.agent_id for r in rows],
         bench_version=canonical_version,
+    )
+    # Protocol 35: cross-season title-duel evidence, read only while the duel
+    # is served so every other ledger stays byte-identical.
+    duel_history = (
+        await duel_history_by_agent(
+            session,
+            agent_ids=[r.agent_id for r in rows],
+            bench_version=canonical_version,
+            seasons=CROWN_DUEL_SEASONS,
+        )
+        if duel_active
+        else {}
     )
     confirmation_by_seed = await confirmation_composites_by_seed(
         session,
@@ -934,6 +996,21 @@ async def _ledger_entries(
                 if continual_mean_active
                 and r.v9_confirmation is None
                 and r.agent_id in history
+                else None
+            ),
+            duel_history=(
+                [
+                    ConfirmationScoreRecord(
+                        seed=row.seed,
+                        composite=row.composite,
+                        validator_hotkey=row.validator_hotkey,
+                        bench_version=row.bench_version,
+                        signature=row.signature,
+                        dueling=_dueling_report(row.dueling),
+                    )
+                    for row in duel_history[r.agent_id]
+                ]
+                if r.v9_confirmation is None and duel_history.get(r.agent_id)
                 else None
             ),
             continual_aggregate_method=(
@@ -1183,12 +1260,25 @@ async def materialize_ledger_snapshot(
             anchor_block=anchor.anchor_block,
             anchor_block_hash=anchor.block_hash or "",
         )
+        # Bench v16+: the current dueling season's anchors only. The validator
+        # plans a reign from the FIRST served anchor matching its champion
+        # (oldest first), so serving the previous season's anchor too would
+        # plan the old family. A leased seed carries its own binding
+        # (bind_confirmation_seed searches every season), so no in-flight
+        # lease needs a previous-season pin here.
         for anchor in await list_reign_seed_anchors(
-            session, bench_version=canonical_version
+            session, bench_version=canonical_version, current_season_only=True
         )
         if anchor.block_hash is not None
     )
     registered_hotkeys = await _registered_miner_hotkeys(app_state)
+    # The crown gate this ledger serves, title duel (protocol 35) included.
+    served_gate = crown_gate_for(
+        continual_settings,
+        fleet_protocol_ready=ledger_context.crown_gate_fleet_ready,
+        duel_fleet_ready=ledger_context.crown_duel_fleet_ready,
+    )
+    duel_active = served_gate is not None and served_gate.duel_window is not None
     rows, entries = await _ledger_entries(
         session,
         rows,
@@ -1199,6 +1289,7 @@ async def materialize_ledger_snapshot(
         requesting_validator_hotkey=requesting_validator_hotkey,
         registered_hotkeys=registered_hotkeys,
         efficiency_projection=efficiency_projection,
+        duel_active=duel_active,
         emit=(
             lambda row: (
                 row.eligible
@@ -1211,6 +1302,34 @@ async def materialize_ledger_snapshot(
         if diagnostic_read_only
         else None,
     )
+    # ── Clean-board partial burn (#2911) ────────────────────────────────────
+    # Computed on the payable pool only (a provisional incumbent is unpaid
+    # whole). Always computed, so shadow publishes the same numbers enforce
+    # would serve; served only while enabled and the fleet folds protocol 36.
+    clean_board_settings = ledger_context.policy.clean_board
+    computed_fractions = clean_board_fractions(
+        (entry.agent_id for entry in entries),
+        await load_clean_board_facts(
+            session, [entry.agent_id for entry in entries], quorum=SCORING_QUORUM
+        ),
+        clean_board_settings,
+        now=now,
+    )
+    served_fractions = (
+        computed_fractions if ledger_context.clean_board_fleet_ready else {}
+    )
+    if computed_fractions:
+        # The map names every unattested ledger entry past grace; only those
+        # the fold pays actually burn anything.
+        logger.info(
+            "clean board (%s): %d unattested ledger entr(ies) past grace at %.4f; "
+            "those among the paid slots %s: %s",
+            "enforce" if served_fractions else "shadow",
+            len(computed_fractions),
+            clean_board_settings.unattested_slot_burn_share,
+            "burn that part" if served_fractions else "would burn that part",
+            ", ".join(str(agent_id) for agent_id in list(computed_fractions)[:10]),
+        )
     generated_at = datetime.now(UTC)
     crown_mode: Literal["incumbent"] | None = (
         "incumbent"
@@ -1249,6 +1368,7 @@ async def materialize_ledger_snapshot(
             ),
             registered_hotkeys=registered_hotkeys,
             efficiency_projection=efficiency_projection,
+            duel_active=duel_active,
         )
     return _LedgerSnapshot(
         efficiency_context=(
@@ -1273,10 +1393,7 @@ async def materialize_ledger_snapshot(
             )
             else None
         ),
-        crown_gate=crown_gate_for(
-            continual_settings,
-            fleet_protocol_ready=ledger_context.crown_gate_fleet_ready,
-        ),
+        crown_gate=served_gate,
         rank_shares=(
             burn_settings.rank_shares
             if ledger_context.rank_shares_fleet_ready
@@ -1289,6 +1406,8 @@ async def materialize_ledger_snapshot(
             else None
         ),
         continual_retest_cohort_size=continual_settings.retest_cohort_size,
+        unpaid_fractions=served_fractions or None,
+        clean_board_fractions=computed_fractions,
         requesting_validator_hotkey=requesting_validator_hotkey,
         context=ledger_context,
         confirmation_seed_anchors=confirmation_seed_anchors,
@@ -1313,10 +1432,12 @@ async def materialize_ledger_snapshot(
             "dethrone_band_clamp": ledger_context.dethrone_band_clamp_fleet_ready,
             "statistical_band_cap": ledger_context.statistical_band_cap_fleet_ready,
             "crown_gate": ledger_context.crown_gate_fleet_ready,
+            "crown_duel": ledger_context.crown_duel_fleet_ready,
             "crown_incumbent": ledger_context.crown_incumbent_fleet_ready,
             "reward_eligibility": ledger_context.reward_eligibility_fleet_ready,
             "rank_shares": ledger_context.rank_shares_fleet_ready,
             "track_shares": ledger_context.track_shares_fleet_ready,
+            "clean_board": ledger_context.clean_board_fleet_ready,
         },
     )
 
@@ -1457,7 +1578,14 @@ async def _require_statistical_cap_requester(
     split = bool(ledger.track_shares_bps)
     # And the crown gate: a sub-34 rejoiner walks the crown ungated.
     gated = ledger.crown_gate is not None
-    if not capped and not curved and not split and not gated:
+    # And the title duel: a sub-35 rejoiner folds one season's capped z-test.
+    dueled = (
+        ledger.crown_gate is not None
+        and ledger.crown_gate.duel_window_pairs is not None
+    )
+    # And the clean-board burn: a sub-36 rejoiner pays every slot in full.
+    unpaid = bool(ledger.unpaid_fractions)
+    if not capped and not curved and not split and not gated and not unpaid:
         return ledger
     heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
     seen_at = heartbeat.seen_at if heartbeat is not None else None
@@ -1488,6 +1616,16 @@ async def _require_statistical_cap_requester(
         raise HTTPException(
             status_code=428,
             detail="validator protocol 34 is required for the pinned crown gate",
+        )
+    if dueled and protocol < _CROWN_DUEL_PROTOCOL:
+        raise HTTPException(
+            status_code=428,
+            detail="validator protocol 35 is required for the pinned title duel",
+        )
+    if unpaid and protocol < _CLEAN_BOARD_PROTOCOL:
+        raise HTTPException(
+            status_code=428,
+            detail="validator protocol 36 is required for the pinned clean-board burn",
         )
     return ledger
 
@@ -1763,6 +1901,50 @@ async def generator_ledger(
 
 
 @router.get(
+    "/model-context-ledger",
+    response_model=ModelContextLedgerResponse,
+    responses={
+        401: {"description": "Missing/invalid validator auth."},
+        409: {"description": "Stale or replayed ledger request proof."},
+        503: {"description": "Chain unavailable, or nonce store unavailable."},
+    },
+)
+async def model_context_ledger(
+    request: Request,
+    response: Response,
+    chain: ChainDep,
+    session: SessionDep,
+    x_validator_hotkey: Annotated[str | None, Header()] = None,
+    x_validator_ledger_nonce: Annotated[UUID | None, Header()] = None,
+    x_validator_ledger_requested_at: Annotated[datetime | None, Header()] = None,
+    x_validator_ledger_signature: Annotated[str | None, Header()] = None,
+) -> ModelContextLedgerResponse:
+    """The model_context (CPM) ledger, behind the memory ledger's proof.
+
+    Platform is the competition's system of record, so this is a direct read
+    of the open season: each active submission's latest scored run, with
+    ``eligible`` when it clears its base's floor plus ``floor_margin``
+    (contract section 4.5), ranked by score then commitment block. The track
+    is not payable, so validators fold it in shadow; ``mode=off`` or no open
+    season serves an empty ledger.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    await _authorize_ledger_request(
+        request,
+        chain,
+        session,
+        x_validator_hotkey=x_validator_hotkey,
+        x_validator_ledger_nonce=x_validator_ledger_nonce,
+        x_validator_ledger_requested_at=x_validator_ledger_requested_at,
+        x_validator_ledger_signature=x_validator_ledger_signature,
+    )
+    resolved = await load_model_context_settings(session)
+    return await build_model_context_ledger(
+        session, resolved=resolved, now=datetime.now(UTC)
+    )
+
+
+@router.get(
     "/router-ledger",
     response_model=RouterLedgerResponse,
     responses={
@@ -1890,6 +2072,11 @@ def _serve_last_known(
             status_code=503,
             detail="scoring ledger unavailable; cannot verify protocol-33 requester",
         ) from error
+    if snapshot is not None and getattr(snapshot, "unpaid_fractions", None):
+        raise HTTPException(
+            status_code=503,
+            detail="scoring ledger unavailable; cannot verify protocol-36 requester",
+        ) from error
     if snapshot is None:
         logger.warning(
             "validator=%s ledger read failed and no cached snapshot to serve: %s",
@@ -1937,6 +2124,7 @@ def _serve_last_known(
                     "confirmation_composites": None,
                     "confirmation_seeds": None,
                     "confirmation_history": None,
+                    "duel_history": None,
                     "efficiency_factor": None,
                     "effective_composite": (
                         None if had_factor else entry.effective_composite
