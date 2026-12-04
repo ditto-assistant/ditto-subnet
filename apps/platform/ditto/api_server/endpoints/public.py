@@ -528,6 +528,9 @@ from ditto.db.queries.screening_infra_retry import (
 )
 from ditto.db.queries.screening_retry import failed_screening_retry_authorized
 from ditto.db.queries.screening_review_deadlines import POLICY_V13_DOCUMENT_DIGEST
+from ditto.db.queries.source_emission_collector import (
+    source_release_pipeline_paused_since,
+)
 from ditto.db.queries.source_review_queue_slo import (
     ORDINARY_REVIEW_ACTIONABLE_STATUSES,
     load_source_review_queue_slo_snapshot,
@@ -1207,6 +1210,7 @@ def _public_artifact_release(
     policy: ArtifactReleasePolicy,
     king_reveal: KingReveal | None,
     now: datetime,
+    pipeline_paused_since: datetime | None = None,
 ) -> PublicArtifactRelease:
     """Project source visibility without mutating a public GET request.
 
@@ -1219,6 +1223,12 @@ def _public_artifact_release(
     does not depend on the submission: under ``never`` every submission is
     withheld identically, and checking it first means a future branch added
     above the ladder cannot accidentally publish one.
+
+    ``pipeline_paused_since`` is when the stalled emission collector last
+    advanced (None while it is current). It marks only a crowned submission
+    still awaiting confirmed winner emissions, the one stage the collector
+    gates, so that row reads as a paused pipeline rather than a broken promise
+    (#2704). It never changes the status or the unlock time.
     """
     if not policy.releases_publicly:
         return PublicArtifactRelease(status="withheld", disclosure="never")
@@ -1260,8 +1270,15 @@ def _public_artifact_release(
     else:
         release_status = "available" if now >= available_at else "embargoed"
 
+    paused = (
+        pipeline_paused_since is not None
+        and release_status == "embargoed"
+        and emission_confirmed_at is None
+    )
     return PublicArtifactRelease(
         status=release_status,
+        pipeline_paused=paused,
+        pipeline_paused_since=pipeline_paused_since if paused else None,
         bench_version=(
             score_quorum.bench_version if score_quorum is not None else None
         ),
@@ -1284,12 +1301,15 @@ async def _artifact_release_snapshot(
     statuses: dict[UUID, AgentStatus],
     now: datetime,
     policy: ArtifactReleasePolicy | None = None,
+    netuid: int | None = None,
 ) -> dict[UUID, PublicArtifactRelease]:
     """Batch-load release metadata for a public response.
 
     Takes ``agent_id -> status`` rather than ORM rows so hot public endpoints
     can keep their narrow column selects instead of hydrating full ``Agent``
-    entities (which carry embeddings and fingerprint sketches).
+    entities (which carry embeddings and fingerprint sketches). With
+    ``netuid`` it also reads, once, whether the emission collector has stalled
+    (``pipeline_paused``).
     """
     score_quorums = await list_first_score_quorums(
         session,
@@ -1300,6 +1320,11 @@ async def _artifact_release_snapshot(
     # One policy read for the whole batch: the setting is subnet-wide, so there
     # is nothing per-agent to look up and no per-agent column to join.
     policy = policy or await artifact_release_policy(session)
+    paused_since = (
+        await source_release_pipeline_paused_since(session, netuid=netuid, now=now)
+        if netuid is not None and statuses
+        else None
+    )
     return {
         agent_id: _public_artifact_release(
             status=status,
@@ -1307,6 +1332,7 @@ async def _artifact_release_snapshot(
             policy=policy,
             king_reveal=king_reveals.get(agent_id),
             now=now,
+            pipeline_paused_since=paused_since,
         )
         for agent_id, status in statuses.items()
     }
@@ -8052,6 +8078,7 @@ async def activity(
         statuses={row.agent.agent_id: row.agent.status for row in rows},
         now=now,
         policy=release_policy,
+        netuid=request.app.state.config.chain.netuid,
     )
     ath_reviews, ath_composite = await _ath_review_public_snapshot(session, rows)
     review_inputs = await _public_review_inputs(session, rows, ath_reviews)
@@ -8337,6 +8364,7 @@ async def operations(
         statuses={row.agent.agent_id: row.agent.status for row in activity_rows},
         now=now,
         policy=release_policy,
+        netuid=request.app.state.config.chain.netuid,
     )
     ath_reviews, ath_composite = await _ath_review_public_snapshot(
         session, activity_rows
@@ -9518,6 +9546,7 @@ async def agent_pipeline(
                 session,
                 statuses={agent_id: agent.status},
                 now=now,
+                netuid=request.app.state.config.chain.netuid,
             )
         )[agent_id],
         status=pipeline_status,
@@ -9778,6 +9807,7 @@ async def agent_pipeline(
 
 @router.get("/submissions", response_model=PublicSubmissionsResponse)
 async def submissions(
+    request: Request,
     response: Response,
     session: SessionDep,
     limit: int = Query(default=50, ge=1, le=200),
@@ -9798,6 +9828,7 @@ async def submissions(
         session,
         statuses={row.agent_id: row.status for row in rows},
         now=now,
+        netuid=request.app.state.config.chain.netuid,
     )
     return PublicSubmissionsResponse(
         generated_at=now,
@@ -9816,6 +9847,7 @@ async def submissions(
 
 @router.get("/agent/{agent_id}/scores", response_model=PublicSubmissionScores)
 async def agent_scores(
+    request: Request,
     response: Response,
     session: SessionDep,
     agent_id: UUID,
@@ -9835,7 +9867,10 @@ async def agent_scores(
         raise HTTPException(status_code=404, detail="no public scores for this agent")
     artifact_release = (
         await _artifact_release_snapshot(
-            session, statuses={agent_id: row.status}, now=datetime.now(UTC)
+            session,
+            statuses={agent_id: row.status},
+            now=datetime.now(UTC),
+            netuid=request.app.state.config.chain.netuid,
         )
     )[agent_id]
     v9_confirmation = (

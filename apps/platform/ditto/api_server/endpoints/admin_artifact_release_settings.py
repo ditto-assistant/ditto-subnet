@@ -28,9 +28,6 @@ from ditto.api_models.receipt_diagnostics import ReceiptDiagnosticReport
 from ditto.api_models.source_disclosure import SourceDisclosure, release_confirmation
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
-from ditto.api_server.source_emission_collector import (
-    SOURCE_EMISSION_CURSOR_STALL_SECONDS,
-)
 from ditto.db.models import (
     Agent,
     AgentKingship,
@@ -47,6 +44,10 @@ from ditto.db.queries.artifact_release_settings import (
     latest_artifact_release_settings,
 )
 from ditto.db.queries.king_reign import SOURCE_RELEASE_GATE_VERSION
+from ditto.db.queries.source_emission_collector import (
+    SOURCE_EMISSION_CURSOR_STALL_SECONDS,
+    source_emission_cursor_stalled,
+)
 
 router = APIRouter(prefix="/admin/artifact-release-settings", tags=["admin"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
@@ -104,15 +105,12 @@ def _catch_up(cursor: Any) -> CatchUpStatus | None:
 def _cursor_stalled(cursor: Any, now: datetime) -> bool | None:
     """Whether the collector cursor has gone the stall window without moving.
 
-    Only a committed block moves ``updated_at``; a blocked sweep records its
-    reason and leaves it alone, so the age holds whatever the reason says, or
-    when there is none. It is age alone and reads no chain state: a paused
-    finalization reads as a stall too, which is still worth an operator's look.
+    The same predicate the public release read uses for ``pipeline_paused``
+    (``source_emission_cursor_stalled``); None without a cursor.
     """
     if cursor is None:
         return None
-    age = (now - cursor.updated_at).total_seconds()
-    return age > SOURCE_EMISSION_CURSOR_STALL_SECONDS
+    return source_emission_cursor_stalled(cursor.updated_at, now)
 
 
 @router.get("", response_model=AdminArtifactReleaseSettingsResponse)

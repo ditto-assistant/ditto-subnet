@@ -528,3 +528,114 @@ async def test_copy_before_actual_public_fetch_is_not_exempt(
             ],
         )
         assert decision.held is expected_hold
+
+
+class TestPipelinePaused:
+    """#2704: a stalled emission collector reads as a paused pipeline, publicly."""
+
+    _NETUID = 118
+    _NOW = datetime(2026, 8, 6, 12, 0, tzinfo=UTC)
+
+    async def _cursor(self, session: AsyncSession, *, age: timedelta) -> datetime:
+        from ditto.db.models import SourceEmissionCollectorCursor
+
+        updated_at = self._NOW - age
+        session.add(
+            SourceEmissionCollectorCursor(
+                netuid=self._NETUID,
+                block=9_200_000,
+                block_hash="0x" + "ab" * 32,
+                updated_at=updated_at,
+            )
+        )
+        await session.flush()
+        return updated_at
+
+    async def _snapshot(
+        self, session: AsyncSession, statuses: dict[UUID, AgentStatus]
+    ) -> dict:
+        from ditto.api_server.endpoints.public import _artifact_release_snapshot
+
+        return await _artifact_release_snapshot(
+            session,
+            statuses=statuses,
+            now=self._NOW,
+            policy=_PUBLIC_120H,
+            netuid=self._NETUID,
+        )
+
+    async def _three(self, session: AsyncSession) -> dict[UUID, AgentStatus]:
+        crowned = datetime(2026, 8, 5, 8, 0, tzinfo=UTC)
+        awaiting = await _submission(session, name="awaiting", crowned_at=crowned)
+        earned = await _submission(
+            session,
+            name="earned",
+            crowned_at=crowned,
+            emission_confirmed_at=crowned + timedelta(hours=1),
+        )
+        uncrowned = await _submission(session, name="uncrowned")
+        return {
+            awaiting: AgentStatus.SCORED,
+            earned: AgentStatus.SCORED,
+            uncrowned: AgentStatus.SCORED,
+        }
+
+    async def test_stalled_cursor_marks_only_the_crowned_unearned_row(
+        self, session: AsyncSession
+    ) -> None:
+        from ditto.db.queries.source_emission_collector import (
+            SOURCE_EMISSION_CURSOR_STALL_SECONDS,
+        )
+
+        statuses = await self._three(session)
+        awaiting, earned, uncrowned = statuses
+        since = await self._cursor(
+            session,
+            age=timedelta(seconds=SOURCE_EMISSION_CURSOR_STALL_SECONDS + 60),
+        )
+        releases = await self._snapshot(session, statuses)
+
+        assert releases[awaiting].status == "embargoed"
+        assert releases[awaiting].pipeline_paused is True
+        assert releases[awaiting].pipeline_paused_since == since
+        # The pause never changes the status, the clock or the download.
+        assert releases[awaiting].available_at is None
+        assert releases[awaiting].download_available is False
+        # Past the stage the collector gates, or never eligible: no pause.
+        for agent_id in (earned, uncrowned):
+            assert releases[agent_id].pipeline_paused is False
+            assert releases[agent_id].pipeline_paused_since is None
+
+    async def test_current_or_missing_cursor_is_not_a_pause(
+        self, session: AsyncSession
+    ) -> None:
+        from ditto.api_server.endpoints.public import _artifact_release_snapshot
+
+        statuses = await self._three(session)
+        awaiting = next(iter(statuses))
+        # No cursor yet: the collector has not started, not a stall.
+        assert (await self._snapshot(session, statuses))[
+            awaiting
+        ].pipeline_paused is False
+        await self._cursor(session, age=timedelta(minutes=30))
+        assert (await self._snapshot(session, statuses))[
+            awaiting
+        ].pipeline_paused is False
+        # A caller that passes no netuid reads no cursor (old behaviour).
+        unread = await _artifact_release_snapshot(
+            session, statuses=statuses, now=self._NOW, policy=_PUBLIC_120H
+        )
+        assert unread[awaiting].pipeline_paused is False
+
+    async def test_admin_and_public_share_the_stall_predicate(self) -> None:
+        from ditto.db.queries.source_emission_collector import (
+            SOURCE_EMISSION_CURSOR_STALL_SECONDS,
+            source_emission_cursor_stalled,
+        )
+
+        edge = self._NOW - timedelta(seconds=SOURCE_EMISSION_CURSOR_STALL_SECONDS)
+        assert source_emission_cursor_stalled(edge, self._NOW) is False
+        assert (
+            source_emission_cursor_stalled(edge - timedelta(seconds=1), self._NOW)
+            is True
+        )
