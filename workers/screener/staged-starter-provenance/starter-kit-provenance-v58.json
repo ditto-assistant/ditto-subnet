@@ -26,11 +26,11 @@
     "scripts/build-seed-user.py": "8c6da852ecca97247beb73309713a5815a1cd835b6e0ae1cc011437e52eac303",
     "scripts/local-rehearsal.py": "cdfdb4b7ecc95a4d086c5703b58edcb8e7405b138e7374df49dec8689e8c6a2a",
     "scripts/rehearsal_cost.py": "40de93c28bae1b2555e63e6ab228dc996e49bf299459ad10f4afa39a7641ff27",
-    "scripts/rehearsal_gates.py": "b1f229af8ca5b667ae614667e7456ceaf4260631901db4ec294ad0f1efee4e9c",
+    "scripts/rehearsal_gates.py": "3f5b2e584ae13d8925d1ff68ee73f65945854c0d601b7aea58cc63b37f75ba99",
     "scripts/span_unicode_tables.json": "09f9d31d0b334d02a197ff662b733ef487de6382f656eef79386cd0b4f0a3482",
     "scripts/submission-lab.py": "d6a422063e94e18317f98bbcd53e4002b4704ad84cf6a873aa2a53aa2a90cc6e",
     "scripts/submission-workbench.py": "2643d22f3d7674bf3d9f5a9c935d0e7488292b0dc3e9a4e4b4928daabf72d91b",
-    "scripts/test_local_rehearsal.py": "67e4acc4e1a2a76c319a5b1a76d1b943a4de57ec5cfe47e88abfd8d8f4756bbc",
+    "scripts/test_local_rehearsal.py": "5e4b72f8c9d2fae0f91aefa592a581004c528e63d50d648ff91c063f3ed5d10d",
     "scripts/test_submission_lab.py": "27459bbacf2f97b4f615c30e9ddd7e40b89a5d632a87a38db5e04ee9604cb1cf",
     "scripts/test_submission_workbench.py": "dfb39a8a2a45fecb8c7cd3eaf59db29ad830f907237a3f3e27008c0b1987bbc5",
     "src/baseline.rs": "dc4f031a589ceae097325913e05aa3ab84b52b475dbbb93f53688579ec316ae8",
@@ -57,6 +57,6 @@
     "tests/store_concurrency.rs": "7cf956ffa08d2632ecb400f1f5aa7580df6e684fa831861beca8ba947c8578cd"
   },
   "origin": "ditto-assistant/ditto-subnet/miners/dittobench-starter-kit",
-  "revision": "7b82e9fbbe2f2a3d2d892966d229699d52547c06",
+  "revision": "069716392c18fbcce9b90cc54f1353645f53b98b",
   "version": 1
 }
