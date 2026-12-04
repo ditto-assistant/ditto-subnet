@@ -50,7 +50,9 @@ describe("completed winner earnings source release", () => {
       pipeline_paused_since: "2026-09-17T09:00:00Z",
     });
     expect(paused).toMatchObject({ state: "unavailable", label: "Release pipeline paused" });
-    expect(paused?.detail).toContain("pipeline that confirms winner emissions has paused (last advanced 3h ago)");
+    expect(paused?.detail).toContain(
+      "pipeline that confirms winner emissions has paused (last advanced 3h ago)",
+    );
     expect(paused?.detail).toContain("48-hour privacy window");
     // An earned release is past the stage the pipeline gates: no pause copy.
     expect(
