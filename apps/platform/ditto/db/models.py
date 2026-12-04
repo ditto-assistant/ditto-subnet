@@ -16984,3 +16984,86 @@ class FirstSeenCheckpoint(Base):
         ),
         Index("ix_first_seen_checkpoints_published_at", "published_at"),
     )
+
+
+class GammaRouteSettingsRevision(Base):
+    """Append-only policy for the SN118 -> SN117 gamma-route controller.
+
+    Shaped like :class:`BurnSettingsRevision`. The migration also rejects
+    UPDATE and DELETE: "who switched routing to dry run, with which
+    watermarks, and why" must stay answerable. See
+    :mod:`ditto.api_models.gamma_route`.
+    """
+
+    __tablename__ = "gamma_route_settings_revisions"
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    settings: Mapped[dict] = mapped_column(_JSON_VARIANT, nullable=False)
+    checksum: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("length(checksum) = 64", name="checksum"),
+        CheckConstraint("parent_revision >= 0", name="parent_revision"),
+        CheckConstraint("length(trim(reason)) >= 8", name="reason"),
+        CheckConstraint("length(trim(actor)) BETWEEN 1 AND 120", name="actor"),
+        UniqueConstraint("parent_revision"),
+    )
+
+
+class GammaRouteDecision(Base):
+    """One audited gamma-route controller evaluation. Append-only.
+
+    ``everyframe_used_usd`` doubles as the spend-rate series: the controller
+    estimates Ditto's video spend from how that cumulative counter grew across
+    recent rows. ``signing_request`` is the unsigned call a human would sign;
+    Platform never signs it.
+    """
+
+    __tablename__ = "gamma_route_decisions"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    settings_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    mode: Mapped[str] = mapped_column(Text, nullable=False)
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    block_number: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    block_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    spec_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    current_bps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    target_bps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    desired_bps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reasons: Mapped[list] = mapped_column(_JSON_VARIANT, nullable=False)
+    reserve_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    chain_reserve_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    everyframe_remaining_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    everyframe_used_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    spend_usd_per_hour: Mapped[float | None] = mapped_column(Float, nullable=True)
+    accrual_usd_per_hour_per_bps: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+    forecast_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    earliest_change_block: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    signing_request: Mapped[dict | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    evidence: Mapped[dict] = mapped_column(_JSON_VARIANT, nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("mode IN ('off', 'dry_run')", name="mode"),
+        CheckConstraint("action IN ('hold', 'would_set', 'error')", name="action"),
+        CheckConstraint(
+            "(action = 'would_set') = (signing_request IS NOT NULL)",
+            name="signing_request",
+        ),
+        CheckConstraint("(action = 'error') = (error IS NOT NULL)", name="error"),
+        Index("ix_gamma_route_decisions_created_at", "created_at"),
+    )

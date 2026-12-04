@@ -776,6 +776,8 @@ describe('Backroom MCP tools', () => {
         'get_stranded_admissions',
         'list_readmissions',
         'get_burn_settings',
+        'get_gamma_route',
+        'set_gamma_route_settings',
         'get_clean_board_policy',
         'get_edge_lane_settings',
         'get_edge_lane_overview',
@@ -1259,7 +1261,10 @@ describe('Backroom MCP tools', () => {
     // reselect_generator_frontier_affected_datasets; one-line summaries,
     // detail in tool help) add ~1,870 bytes: measured ~265,320 bytes; keep
     // about 0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(266_000)
+    // The SN117 gamma-route pair (get_gamma_route, set_gamma_route_settings;
+    // one-line summaries, detail in tool help) adds ~2,650 bytes, mostly the
+    // bounded settings write schema: measured 267,969 bytes; keep about 0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(268_500)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
@@ -1334,7 +1339,8 @@ describe('Backroom MCP tools', () => {
       // The two one-line clean-board policy summaries (#2911) bring it to ~31,725;
       // the SN-522 validator fetch summary, SN-521 first-seen proof summary, and
       // SN-520 two generator unreleased-copy reads bring it to ~32,165; keep ~200 chars.
-      32_400,
+      // The two one-line SN117 gamma-route summaries measure 32,474; keep ~200 chars.
+      32_675,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
     expect(
@@ -4727,6 +4733,93 @@ describe('Backroom MCP tools', () => {
           reason: 'owner-approved emission burn change',
           actor: 'peyton@omniaura.ai',
           confirmation: 'APPLY BURN SETTINGS',
+        }),
+      }),
+    )
+
+    await client.close()
+    await server.close()
+  })
+
+  it('reads the gamma route and merges a partial policy write without signing', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const settings = {
+      mode: 'off',
+      target_netuid: 117,
+      service_hotkey: '5G9K4zDrdcAE8F1MaaZNxLGXuhMApR5ENZGTs2wAEhiptHEf',
+      balance_url: 'https://app.everyframe.studio/api/v1/gamma/balance',
+      reserve_hotkeys: [],
+      low_watermark_usd: 150,
+      high_watermark_usd: 600,
+      horizon_hours: 72,
+      cap_bps: 500,
+      step_bps: 25,
+      min_change_blocks: 7200,
+      conversion_efficiency: 0.95,
+      interval_seconds: 900,
+      emergency_stop: false,
+    }
+    const control = (mode: string, revision: number) => ({
+      current: [],
+      history: [],
+      default: settings,
+      effective: { ...settings, mode },
+      source: revision === 0 ? 'default' : 'revision',
+      apply_path: 'none',
+      loop: { running: true, state: mode, last_run_at: null, last_error: null },
+      decisions: [],
+    })
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(control('off', 0)))
+      .mockResolvedValueOnce(Response.json(control('off', 0)))
+      .mockResolvedValueOnce(
+        Response.json({
+          revision: 1,
+          parent_revision: 0,
+          settings: { ...settings, mode: 'dry_run' },
+          reason: 'observe the EveryFrame reserve first',
+          actor: 'peyton@omniaura.ai',
+          created_at: '2026-12-04T12:00:00Z',
+          checksum: 'ab'.repeat(32),
+        }),
+      )
+      .mockResolvedValueOnce(Response.json(control('dry_run', 1)))
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+
+    const read = await client.callTool({ name: 'get_gamma_route', arguments: {} })
+    expect(read.isError).not.toBe(true)
+    expect(readJsonResult(read)).toMatchObject({ apply_path: 'none', effective: { mode: 'off' } })
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      'https://platform-api.heyditto.ai/api/v1/admin/gamma-route?decision_limit=5',
+      expect.objectContaining({ method: 'GET' }),
+    )
+
+    const written = await client.callTool({
+      name: 'set_gamma_route_settings',
+      arguments: {
+        expectedRevision: 0,
+        settings: { mode: 'dry_run' },
+        reason: 'observe the EveryFrame reserve first',
+        confirmation: 'APPLY GAMMA ROUTE SETTINGS',
+      },
+    })
+    expect(written.isError).not.toBe(true)
+    expect(readJsonResult(written)).toMatchObject({ effective: { mode: 'dry_run' } })
+    // Omitted fields keep the effective policy rather than resetting it.
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      'https://platform-api.heyditto.ai/api/v1/admin/gamma-route',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          expected_revision: 0,
+          settings: { ...settings, mode: 'dry_run' },
+          reason: 'observe the EveryFrame reserve first',
+          actor: 'peyton@omniaura.ai',
+          confirmation: 'APPLY GAMMA ROUTE SETTINGS',
         }),
       }),
     )

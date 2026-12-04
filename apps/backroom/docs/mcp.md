@@ -745,6 +745,31 @@ what an airdrop pays and a reviewed live executor and funding source are
 wired in. `list_airdrop_runs` reports the caps, executors and funding source
 in force.
 
+### SN117 gamma route (EveryFrame video reserve)
+
+`get_gamma_route` (`backroom:read`) and `set_gamma_route_settings`
+(`backroom:write`) drive Platform's gamma-route controller
+(`/api/v1/admin/gamma-route`). It sizes the share of SN118 emission routed into
+SN117 gamma, which pays EveryFrame for Ditto's video, so the reserve stays
+between two USD watermarks without overpaying. Design and runbook:
+`docs/design/sn117-gamma-route.md`.
+
+The read returns the effective policy, `apply_path` (always `none`), the loop
+state and the newest decisions (`decisionLimit`, default 5). Each decision
+records the finalized block, the on-chain share (`current_bps`), `target_bps`,
+`reasons`, the reserve (SN117 deposits plus EveryFrame `remaining_usd`), the
+spend rate and the forecast. A `would_set` decision carries
+`signing_request`: the exact unsigned
+`AdminUtils.sudo_set_subnet_emission_weights_v2` call, its sha256 `digest` and
+the preconditions a signer re-checks.
+
+The write appends one policy revision. `settings` may be partial, and omitted
+fields keep their effective values. `mode` is `off` (reads nothing) or
+`dry_run` (records decisions). No mode signs or submits. `emergency_stop`
+makes the next decision a request to 0%, which a human still signs. It needs
+`expectedRevision`, a reason, and the confirmation
+`APPLY GAMMA ROUTE SETTINGS`.
+
 ## Bindings
 
 Beyond the console's own secrets (`docs/oauth.md`), the MCP needs:

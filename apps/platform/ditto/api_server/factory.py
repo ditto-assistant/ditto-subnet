@@ -84,6 +84,7 @@ from ditto.api_server.endpoints import (
     admin_emission_allocation_router,
     admin_emission_eligibility_router,
     admin_first_seen_router,
+    admin_gamma_route_router,
     admin_generator_competition_router,
     admin_generator_rounds_router,
     admin_harness_memory_router,
@@ -659,6 +660,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             if run_background_tasks:
                 await app.state.treasury_manual_loop.start()
 
+            from ditto.api_server.gamma_route import GammaRouteLoop
+
+            # Inert until an operator stores mode=dry_run; never signs.
+            app.state.gamma_route_loop = GammaRouteLoop(app.state)
+            stack.push_async_callback(app.state.gamma_route_loop.aclose)
+            if run_background_tasks:
+                await app.state.gamma_route_loop.start()
+
             validator_names = app.state.validator_names
             stack.push_async_callback(validator_names.aclose)
             # Built with the app (tests swap it); its pooled public lookup
@@ -973,6 +982,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_continual_retest_settings_router, prefix="/api/v1")
     app.include_router(admin_claim_provenance_router, prefix="/api/v1")
     app.include_router(admin_burn_settings_router, prefix="/api/v1")
+    app.include_router(admin_gamma_route_router, prefix="/api/v1")
     app.include_router(admin_clean_board_settings_router, prefix="/api/v1")
     app.include_router(admin_edge_lane_settings_router, prefix="/api/v1")
     app.include_router(admin_edge_lane_router, prefix="/api/v1")
