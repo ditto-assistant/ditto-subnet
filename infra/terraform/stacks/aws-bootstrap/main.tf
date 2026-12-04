@@ -67,9 +67,10 @@ locals {
   # exact names; "-??????" matches only Secrets Manager's 6-character suffix.
   fast_executor_role_name = "ditto-fast-executor"
   fast_executor_stack_tag = "aws-fast-executor"
-  # aws-fast-executor's boot code (prepare.py, cpm_server.py): too large for
-  # EC2 user data, so that root uploads it here and the host checks each
-  # object against the SHA-256 its user data pins.
+  # aws-fast-executor's boot code and config (prepare.py, cpm_server.py,
+  # docpointer_server.py, config.json): too large for EC2 user data, so that
+  # root uploads them here and the host checks each object against the
+  # SHA-256 its user data pins.
   fast_executor_files_bucket = "ditto-fast-executor-files-${local.account_id}"
   fast_executor_secret_arns = [
     for name in ["ditto-fast-executor/hippius-registry-read", "ditto-fast-executor/api-key"] :
@@ -270,7 +271,7 @@ locals {
   fast_executor_profile_arn = local.fast_executor_iam[1]
   # The only objects aws-fast-executor writes to its code bucket.
   fast_executor_boot_objects = [
-    for name in ["prepare.py", "cpm_server.py"] :
+    for name in ["prepare.py", "cpm_server.py", "docpointer_server.py", "config.json"] :
     "arn:aws:s3:::${local.fast_executor_files_bucket}/code/${name}"
   ]
   # A launch carrying the fast executor's profile is refused unless it has

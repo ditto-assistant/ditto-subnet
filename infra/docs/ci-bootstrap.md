@@ -99,8 +99,9 @@ region-scoped EC2 network/instance changes on resources carrying one of those
 roots' `stack` tags, read the `ditto-generator-scorer`, `ditto-screener-node`
 and `ditto-fast-executor` roles and instance profiles, pass those three roles
 to EC2 only, manage only the scorer's SSM transfer bucket and the fast
-executor's code bucket (objects: exactly `code/prepare.py` and
-`code/cpm_server.py`), and create, tag and delete only the fast executor's two
+executor's code bucket (objects: exactly `code/prepare.py`,
+`code/cpm_server.py`, `code/docpointer_server.py` and `code/config.json`), and
+create, tag and delete only the fast executor's two
 secret containers. It can write no IAM role or instance profile, and neither
 role can read, write or restage any Secrets Manager value. No CI grant
 authorizes ingress on any security group: the fast executor's one inbound rule
@@ -157,8 +158,10 @@ wraps `ditto-generator-scorer`.
 trust, `AmazonSSMManagedInstanceCore`, `secretsmanager:GetSecretValue` on
 exactly `ditto-fast-executor/hippius-registry-read-??????` and
 `ditto-fast-executor/api-key-??????`, and `s3:GetObject` on the executor's
-code bucket under `code/`) and its instance profile. Whoever can retrust that
-role can read both secrets, so the CI apply role is denied every IAM write on
+code bucket under `code/`) and its instance profile. Since the model pulls
+went anonymous (Hippius retires its Harbor registry on 2026-12-15) the host
+reads only the API key, but the read-key grant and secret stay in place.
+Whoever can retrust that role can read both secrets, so the CI apply role is denied every IAM write on
 it (`NeverWriteFastExecutorIdentity`), like the generator scorer's. The apply
 role can pass it to EC2 (see the trust boundary above), but only into a launch
 with the reviewed shape: an `aws-fast-executor`-tagged instance with IMDSv2

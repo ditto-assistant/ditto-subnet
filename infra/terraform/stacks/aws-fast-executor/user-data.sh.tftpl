@@ -1,14 +1,15 @@
 #!/bin/bash
 # First boot only (rendered by Terraform; cloud-init runs user data once per
-# instance). Installs everything the fast executor needs and enables five
+# instance). Installs everything the fast executor needs and enables six
 # units that run on every boot:
-#   ditto-fast-executor-prepare   secrets -> /run, model pulls (once), networks
-#   ditto-fast-executor-executor  vLLM chat completions (Code Mode executor)
-#   ditto-fast-executor-embed     vLLM /v1/embeddings (tools head)
-#   ditto-fast-executor-cpm       shadow CPM span packer (files/cpm_server.py)
-#   ditto-fast-executor-caddy     TLS + bearer on :443 -> the three servers
-# No secret is known to this script; prepare.py reads both at runtime through
-# the instance role. SSM (the AMI's agent) is the only operator access.
+#   ditto-fast-executor-prepare     API key -> /run, model pulls (once), networks
+#   ditto-fast-executor-executor    vLLM chat completions (Code Mode executor)
+#   ditto-fast-executor-embed       vLLM /v1/embeddings (tools head)
+#   ditto-fast-executor-cpm         shadow CPM span packer (files/cpm_server.py)
+#   ditto-fast-executor-docpointer  doc pointer encoders (files/docpointer_server.py)
+#   ditto-fast-executor-caddy       TLS + bearer on :443 -> the four servers
+# No secret is known to this script; prepare.py reads the API key at runtime
+# through the instance role. SSM (the AMI's agent) is the only operator access.
 # Progress: /var/log/ditto-fast-executor-bootstrap.log, journalctl -u 'ditto-fast-executor-*'.
 set -Eeuo pipefail
 
@@ -97,7 +98,7 @@ EOF
 systemctl enable docker
 systemctl restart docker
 
-# --- 4. hash-locked hippius-hub + boto3 venv ---------------------------------
+# --- 4. hash-locked huggingface_hub + boto3 venv -----------------------------
 install -d -m 0755 /opt/ditto-fast-executor
 python3 -m venv "$venv"
 cat >"$workdir/requirements.txt" <<'DITTO_REQUIREMENTS_EOF'
@@ -105,22 +106,23 @@ ${model_pull_requirements}
 DITTO_REQUIREMENTS_EOF
 "$venv/bin/pip" install --disable-pip-version-check --no-cache-dir \
   --require-hashes --no-deps --only-binary=:all: -r "$workdir/requirements.txt"
-"$venv/bin/hippius-hub" --version
+"$venv/bin/python" -I -c 'import boto3, huggingface_hub'
 
 # --- 5. runtime files --------------------------------------------------------
 install -d -m 0755 "$config_dir" "$lib_dir"
 install -d -m 0700 "$state_dir" "$state_dir/caddy"
-printf '%s' '${config_json_b64}' | base64 -d >"$workdir/config.json"
-install -m 0644 "$workdir/config.json" "$config_dir/config.json"
 
-# prepare.py and cpm_server.py come from this root's code bucket (together
-# they exceed EC2's 16 KiB user-data limit). Each must match the SHA-256
-# Terraform took from the reviewed source, or the boot stops.
+# prepare.py, the two Python servers and the boot config come from this
+# root's code bucket (together they exceed EC2's 16 KiB user-data limit). Each
+# must match the SHA-256 Terraform took from the reviewed source, or the boot
+# stops.
 "$venv/bin/python" -I - '${code_bucket}' "$lib_dir" <<'DITTO_FETCH_EOF'
 import hashlib, sys, time
 import boto3
 bucket, lib = sys.argv[1], sys.argv[2]
-want = {"prepare.py": "${prepare_py_sha256}", "cpm_server.py": "${cpm_server_py_sha256}"}
+want = {"prepare.py": "${prepare_py_sha256}", "cpm_server.py": "${cpm_server_py_sha256}",
+        "docpointer_server.py": "${docpointer_server_py_sha256}",
+        "config.json": "${config_json_sha256}"}
 s3 = boto3.client("s3", region_name="${region}")
 for name, digest in want.items():
     for attempt in range(10):
@@ -137,7 +139,9 @@ for name, digest in want.items():
     with open(f"{lib}/{name}", "wb") as handle:
         handle.write(body)
 DITTO_FETCH_EOF
-chmod 0644 "$lib_dir/prepare.py" "$lib_dir/cpm_server.py"
+chmod 0644 "$lib_dir/prepare.py" "$lib_dir/cpm_server.py" "$lib_dir/docpointer_server.py"
+install -m 0644 "$lib_dir/config.json" "$config_dir/config.json"
+rm -f "$lib_dir/config.json"
 
 # Model servers publish no port. Each joins only the internal (no egress)
 # network, where Caddy reaches it by alias on :8000. The key is read inside
@@ -218,6 +222,37 @@ exec /usr/bin/docker run --rm --name ditto-fast-executor-cpm \
   --dtype bfloat16 --gpu-memory-gib '${cpm_gpu_memory_gib}'
 DITTO_CPM_EOF
 
+# The doc pointer's two encoders (files/docpointer_server.py) in the same image,
+# under a hard PyTorch GPU cap and a hard host-memory cap: the host has little
+# RAM to spare beside three vLLM servers, and over its cap only this container
+# is killed (and restarted).
+cat >"$lib_dir/run-docpointer.sh" <<'DITTO_DOCPOINTER_EOF'
+#!/bin/bash
+set -euo pipefail
+test -f /run/ditto-fast-executor/ready
+models=/var/lib/ditto-fast-executor/models
+exec /usr/bin/docker run --rm --name ditto-fast-executor-docpointer \
+  --network ditto-fast-executor-internal --network-alias docpointer \
+  --runtime=nvidia --gpus all \
+  --memory '${docpointer_host_memory_mib}m' --memory-swap '${docpointer_host_memory_mib}m' \
+  --read-only --tmpfs /tmp -e HOME=/tmp -e HF_HUB_OFFLINE=1 \
+  -e MALLOC_ARENA_MAX=2 -e TOKENIZERS_PARALLELISM=false \
+  --security-opt no-new-privileges \
+  --health-cmd 'python3 -c "import urllib.request as u; u.urlopen(\"http://127.0.0.1:8000/health\", timeout=5)"' \
+  --health-interval 30s --health-timeout 10s --health-retries 3 --health-start-period 10m \
+  -v "$models/docpointer_base/current:/models/base:ro" \
+  -v "$models/docpointer_query/current:/models/query:ro" \
+  -v /usr/local/lib/ditto-fast-executor/docpointer_server.py:/opt/ditto/docpointer_server.py:ro \
+  -v /run/ditto-fast-executor/api-key:/run/secrets/executor-api-key:ro \
+  --entrypoint python3 \
+  '${vllm_image}' \
+  -I /opt/ditto/docpointer_server.py \
+  --model '${docpointer_base_served_name}=/models/base' \
+  --model '${docpointer_query_served_name}=/models/query' \
+  --api-key-file /run/secrets/executor-api-key \
+  --dtype bfloat16 --gpu-memory-gib '${docpointer_gpu_memory_gib}'
+DITTO_DOCPOINTER_EOF
+
 # Caddy: the only published port (443). Certificates persist on the root
 # volume so a restart does not re-issue.
 cat >"$lib_dir/run-caddy.sh" <<'DITTO_CADDY_EOF'
@@ -237,7 +272,7 @@ exec /usr/bin/docker run --rm --name ditto-fast-executor-caddy \
 DITTO_CADDY_EOF
 chmod 0755 "$lib_dir"/run-*.sh
 
-# prepare retries until both secret values are set and every pull succeeds;
+# prepare retries until the API key is set and every pull succeeds;
 # the servers retry until prepare has marked /run/ditto-fast-executor/ready.
 cat >/etc/systemd/system/ditto-fast-executor-prepare.service <<EOF
 [Unit]
@@ -261,7 +296,7 @@ WantedBy=multi-user.target
 EOF
 units=(ditto-fast-executor-prepare.service)
 # Each unit's container is named after the unit: ditto-fast-executor-<script>.
-for script in executor embed cpm caddy; do
+for script in executor embed cpm docpointer caddy; do
   container="ditto-fast-executor-$script"
   cat >"/etc/systemd/system/ditto-fast-executor-$script.service" <<EOF
 [Unit]

@@ -5,17 +5,20 @@ Runs as root in the hash-locked venv the first boot installs. It:
 1. reads the endpoint API key from Secrets Manager through the instance role
    and writes it, and a Caddyfile that requires it, to root-only files on
    /run (tmpfs, so neither survives a reboot);
-2. installs every configured model that is not already on disk: the three
-   Hippius Hub revisions (executor, tools head, CPM span adapter, whose files
-   are pinned by SHA-256) with the read-only Hippius key, and the CPM
-   adapter's public base from Hugging Face at a pinned commit with pinned file
-   hashes. Each pull is checked before it
-   is promoted, and promotion never removes the model in use (install());
+2. installs every configured model that is not already on disk, each pulled
+   anonymously through the Hugging Face Hub API and checked file by file
+   against its pinned SHA-256: the Hippius Hub revisions (executor, tools
+   head, CPM span adapter, doc pointer query encoder) from the public `ditto`
+   project at https://hub.hippius.com, and the public bases (the CPM
+   adapter's, the doc pointer's) from Hugging Face at pinned commits. Each
+   pull is checked before it is promoted, and promotion never removes the
+   model in use (install());
 3. creates the two Docker networks the containers use.
 
-No secret value is printed, logged, passed on a command line, or written to
-persistent disk. The Hippius login lives in a temporary HOME that is deleted
-as soon as the pulls finish. Every error message is a fixed string.
+The pulls need no credential: Hippius retires its Harbor registry, and the
+login the old client used, on 2026-12-15. No secret value is printed, logged,
+passed on a command line, or written to persistent disk. Every error message
+is a fixed string.
 """
 
 from __future__ import annotations
@@ -36,6 +39,11 @@ from pathlib import Path
 CONFIG = Path("/etc/ditto-fast-executor/config.json")
 # Written by the first boot from the code bucket after its SHA-256 check.
 CPM_SERVER = Path("/usr/local/lib/ditto-fast-executor/cpm_server.py")
+# Anonymous Hugging Face Hub API endpoints, one per model source.
+HUB_ENDPOINTS = {
+    "hippius": "https://hub.hippius.com",
+    "huggingface": "https://huggingface.co",
+}
 RUN_DIR = Path("/run/ditto-fast-executor")
 STATE_DIR = Path("/var/lib/ditto-fast-executor")
 MODELS_DIR = STATE_DIR / "models"
@@ -45,10 +53,17 @@ CURRENT = "current"
 INTERNAL_NETWORK = "ditto-fast-executor-internal"
 EDGE_NETWORK = "ditto-fast-executor-edge"
 # Network alias:port of each container on the internal network.
-UPSTREAMS = {"executor": "vllm:8000", "embeddings": "embed:8000", "cpm": "cpm:8000"}
+UPSTREAMS = {
+    "executor": "vllm:8000",
+    "embeddings": "embed:8000",
+    "cpm": "cpm:8000",
+    "docpointer": "docpointer:8000",
+}
 # The only routes Caddy forwards: method, path, upstream. Everything else,
 # including every vLLM route not listed (/metrics, /tokenize, /v1/completions,
-# /pooling, ...), is a 404 from Caddy.
+# /pooling, ...), is a 404 from Caddy. POST /v1/embeddings goes to the doc
+# pointer server when the body's "model" is one of its served names
+# (caddyfile() adds that route first) and to the tools head otherwise.
 ROUTES = (
     ("POST", "/v1/chat/completions", "executor"),
     ("GET", "/v1/models", "executor"),
@@ -56,13 +71,17 @@ ROUTES = (
     ("POST", "/v1/cpm/pack", "cpm"),
 )
 # Authenticated readiness, one per server: GET /health/<name> -> /health.
-HEALTH = ("executor", "embeddings", "cpm")
+HEALTH = ("executor", "embeddings", "cpm", "docpointer")
 
 # The key is embedded in a Caddyfile header matcher, so it is restricted to
 # characters that need no quoting there (no space, quote, brace or '*').
 API_KEY_RE = re.compile(r"[A-Za-z0-9._~-]{32,256}")
 HOSTNAME_RE = re.compile(r"([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 SLUG_RE = re.compile(r"[A-Za-z0-9._-]{1,200}")
+# A Content-Length of at least 4,000,000 bytes: request_body's 4MB cap.
+CONTENT_LENGTH_OVER_CAP = "^(?:[1-9][0-9]{7,}|[4-9][0-9]{6})$"
+# A served model name: safe unquoted inside the Caddyfile's CEL raw string.
+SERVED_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 # vLLM v0.32.0 registers both (vllm/model_executor/models/registry.py).
 QWEN35_ARCHITECTURES = frozenset(
@@ -74,19 +93,55 @@ SPAN_ADAPTER_FILES = (
     "span_head.safetensors",
     "head_meta.json",
 )
+# Every file the servers load matches one of these; nothing else is pulled.
 HF_ALLOW_PATTERNS = ["*.json", "*.safetensors", "merges.txt", "*.jinja"]
+# Qwen3-Embedding checkpoints served by docpointer_server.py: the files it
+# loads, every one of which must be pinned.
+QWEN3_EMBEDDING_ARCHITECTURES = frozenset({"Qwen3ForCausalLM", "Qwen3Model"})
+EMBEDDING_FILES = (
+    "config.json",
+    "model.safetensors",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "merges.txt",
+)
 
 
 class PrepareError(Exception):
     """A failure whose message is safe to log (never contains a secret)."""
 
 
-def caddyfile(hostname: str, api_key: str) -> str:
+def docpointer_matcher(names: list[str]) -> str:
+    """A CEL body matcher for the doc pointer's served names.
+
+    It matches `"model": "<name>"` with the closing quote, so a longer name
+    never matches. Inside a JSON string every quote is escaped, so input text
+    that merely mentions a name cannot match either. Reading the body for the
+    match is bounded by request_body max_size, and Caddy 2.11 answers a body
+    over it with 502 rather than 413 on this path. So caddyfile() answers a
+    declared Content-Length of 4 MB or more with 413 before any body is read;
+    only a chunked body over the cap still gets 502.
+    """
+    if not names or len(set(names)) != len(names):
+        raise PrepareError("doc pointer served names must be distinct and non-empty")
+    for name in names:
+        if not SERVED_NAME_RE.fullmatch(name):
+            raise PrepareError("a doc pointer served name has unsafe characters")
+    alternatives = "|".join(name.replace(".", r"\.") for name in names)
+    return (
+        "\t\texpression `{http.request.body}.matches("
+        f'r\'"model"\\s*:\\s*"({alternatives})"\')`\n'
+    )
+
+
+def caddyfile(hostname: str, api_key: str, docpointer_models: list[str]) -> str:
     """Render the edge config: TLS on 443 only, bearer first, exact routes."""
     if not HOSTNAME_RE.fullmatch(hostname):
         raise PrepareError("config hostname is not a lowercase DNS name")
     if not API_KEY_RE.fullmatch(api_key):
         raise PrepareError("api key is not 32-256 characters of [A-Za-z0-9._~-]")
+    body_match = docpointer_matcher(docpointer_models)
     proxy = (
         "\t\treverse_proxy {upstream} {{\n"
         "\t\t\thealth_uri /health\n"
@@ -98,7 +153,20 @@ def caddyfile(hostname: str, api_key: str) -> str:
         "\t\t\t}}\n"
         "\t\t}}\n"
     )
-    routes = ""
+    # Caddy runs handle blocks with named matchers in the order written, and
+    # only the first that matches: the doc pointer's body match precedes the
+    # tools head's plain POST /v1/embeddings, and an oversized body is refused
+    # before either reads it.
+    routes = (
+        "\t@embeddings_too_large {\n\t\tmethod POST\n\t\tpath /v1/embeddings\n"
+        f"\t\theader_regexp Content-Length {CONTENT_LENGTH_OVER_CAP}\n"
+        "\t}\n\thandle @embeddings_too_large {\n\t\trespond 413\n\t}\n\n"
+        "\t@docpointer {\n\t\tmethod POST\n\t\tpath /v1/embeddings\n"
+        + body_match
+        + "\t}\n\thandle @docpointer {\n"
+        + proxy.format(upstream=UPSTREAMS["docpointer"], timeout="60s")
+        + "\t}\n\n"
+    )
     for index, (method, path, name) in enumerate(ROUTES):
         timeout = "300s" if name == "executor" else "60s"
         routes += (
@@ -148,22 +216,6 @@ def caddyfile(hostname: str, api_key: str) -> str:
     )
 
 
-def hippius_credentials(raw: str) -> tuple[str, str]:
-    """Parse the Hippius secret: JSON {"username": ..., "password": ...}."""
-    try:
-        value = json.loads(raw)
-    except ValueError:
-        raise PrepareError("hippius secret is not JSON") from None
-    if not isinstance(value, dict):
-        raise PrepareError("hippius secret is not a JSON object")
-    username, password = value.get("username"), value.get("password")
-    if not isinstance(username, str) or not username.strip():
-        raise PrepareError("hippius secret has no username")
-    if not isinstance(password, str) or not password:
-        raise PrepareError("hippius secret has no password")
-    return username.strip(), password
-
-
 # --- checks --------------------------------------------------------------------
 
 
@@ -183,6 +235,21 @@ def check_checkpoint(model_dir: Path) -> None:
         )
     if not any(model_dir.glob("*.safetensors")):
         raise PrepareError("pulled revision has no .safetensors weights")
+
+
+def check_embedding_checkpoint(model_dir: Path) -> None:
+    """Refuse a doc pointer pull that is not a Qwen3 (embedding) checkpoint."""
+    try:
+        config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise PrepareError("pulled revision has no readable config.json") from None
+    architectures = config.get("architectures") if isinstance(config, dict) else None
+    if (
+        not isinstance(architectures, list)
+        or not QWEN3_EMBEDDING_ARCHITECTURES & set(architectures)
+        or config.get("model_type") != "qwen3"
+    ):
+        raise PrepareError("pulled revision is not a Qwen3 embedding checkpoint")
 
 
 def check_span_adapter(model_dir: Path, base_revision: str) -> None:
@@ -365,33 +432,28 @@ def install(
 
 
 @contextlib.contextmanager
-def hippius_login(username: str, password: str):
-    """Log hippius-hub in under a private HOME, deleted on exit."""
-    # RUN_DIR is tmpfs: an abrupt stop cannot leave the saved login on disk.
-    home = Path(tempfile.mkdtemp(dir=RUN_DIR, prefix=".hippius-home-"))
-    previous_home = os.environ.get("HOME")
-    try:
-        # hippius_hub resolves ~/.cache/hippius/hub when it is imported, so the
-        # private HOME is set first. Its saved login (a 0600 file) is deleted
-        # with that directory below.
-        os.environ["HOME"] = str(home)
-        os.environ["HIPPIUS_HUB_NO_UPDATE_CHECK"] = "1"
-        os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-        import hippius_hub
+def hub_home():
+    """A private, empty HF_HOME for one boot's pulls, deleted on exit.
 
-        try:
-            hippius_hub.login(username=username, password=password)
-        except Exception as error:
-            raise PrepareError(
-                f"hippius-hub login failed ({type(error).__name__})"
-            ) from None
-        yield hippius_hub
+    huggingface_hub reads HF_HOME when it is imported, so this is entered
+    before the first import. It holds only download caches (no token: every
+    pull is anonymous) and lives on the root volume, not tmpfs, because a
+    chunk cache can be large.
+    """
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    home = Path(tempfile.mkdtemp(dir=STATE_DIR, prefix=".hf-home-"))
+    saved = {k: os.environ.get(k) for k in ("HF_HOME", "HF_HUB_DISABLE_TELEMETRY")}
+    try:
+        os.environ["HF_HOME"] = str(home)
+        os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+        yield home
     finally:
         shutil.rmtree(home, ignore_errors=True)
-        if previous_home is None:
-            os.environ.pop("HOME", None)
-        else:
-            os.environ["HOME"] = previous_home
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def _guarded(label: str, pull: Callable[[], None]) -> None:
@@ -404,21 +466,12 @@ def _guarded(label: str, pull: Callable[[], None]) -> None:
         raise PrepareError(f"pull of {label} failed ({type(error).__name__})") from None
 
 
-def hippius_fetch(client, repository: str, revision: str):
+def hub_fetch(source: str, repository: str, revision: str):
+    """An anonymous Hugging Face Hub API pull of one revision (a tag or a
+    commit) from `source`'s endpoint, limited to HF_ALLOW_PATTERNS."""
+    endpoint = HUB_ENDPOINTS[source]
+
     def fetch(staging: Path) -> None:
-        _guarded(
-            f"{repository}:{revision}",
-            lambda: client.snapshot_download(
-                repo_id=repository, revision=revision, local_dir=staging
-            ),
-        )
-
-    return fetch
-
-
-def huggingface_fetch(repository: str, revision: str):
-    def fetch(staging: Path) -> None:
-        os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
         from huggingface_hub import snapshot_download
 
         _guarded(
@@ -426,6 +479,8 @@ def huggingface_fetch(repository: str, revision: str):
             lambda: snapshot_download(
                 repository,
                 revision=revision,
+                endpoint=endpoint,
+                token=False,
                 allow_patterns=HF_ALLOW_PATTERNS,
                 local_dir=staging,
             ),
@@ -456,12 +511,13 @@ def model_plan(config: dict) -> list[tuple[str, str, str, dict]]:
 
 
 def check_for(spec: dict, config: dict) -> Callable[[Path], None]:
+    """The check a pull must pass before promotion. Every kind pins its files
+    by SHA-256: tags on a public hub can be re-pushed, so the pins, not the
+    tag, decide what is served."""
     kind = spec["kind"]
-    if kind == "qwen35":
-        return check_checkpoint
+    pinned = spec.get("sha256") or {}
     if kind == "span_adapter":
         base = config["models"][spec["base"]]
-        pinned = spec.get("sha256") or {}
         # cpm_server.py's decoding rule belongs to one checkpoint: every file
         # it loads is pinned, so a re-pushed tag fails closed.
         if not set(SPAN_ADAPTER_FILES) <= set(pinned):
@@ -471,7 +527,16 @@ def check_for(spec: dict, config: dict) -> Callable[[Path], None]:
             check_hashes(path, pinned),
         )
     if kind == "qwen35_pinned":
-        return lambda path: (check_checkpoint(path), check_hashes(path, spec["sha256"]))
+        return lambda path: (check_checkpoint(path), check_hashes(path, pinned))
+    if kind == "qwen3_embedding":
+        if not set(EMBEDDING_FILES) <= set(pinned):
+            raise PrepareError(
+                "doc pointer revision files are not all pinned by sha256"
+            )
+        return lambda path: (
+            check_embedding_checkpoint(path),
+            check_hashes(path, pinned),
+        )
     raise PrepareError("model has an unknown kind")
 
 
@@ -486,9 +551,7 @@ def recover(key: str, ident: str) -> bool:
     return True
 
 
-def install_models(
-    config: dict, hippius_secret: Callable[[], str], cpm_server: Path = CPM_SERVER
-) -> None:
+def install_models(config: dict, cpm_server: Path = CPM_SERVER) -> None:
     # Every boot, before any pull: the server's rule must be the CPM
     # revision's (a recovered revision skips check_for).
     for spec in config["models"].values():
@@ -500,19 +563,11 @@ def install_models(
             print(f"ditto-fast-executor-prepare: {key} {ident} present")
         else:
             missing.append((key, source, ident, spec))
-    for key, source, ident, spec in missing:
-        if source != "huggingface":
-            continue
-        fetch = huggingface_fetch(spec["repository"], spec["revision"])
-        install(key, ident, fetch, check_for(spec, config))
-        print(f"ditto-fast-executor-prepare: installed {key} {ident}")
-    hippius = [item for item in missing if item[1] == "hippius"]
-    if not hippius:
+    if not missing:
         return
-    username, password = hippius_credentials(hippius_secret())
-    with hippius_login(username, password) as client:
-        for key, _, ident, spec in hippius:
-            fetch = hippius_fetch(client, spec["repository"], spec["revision"])
+    with hub_home():
+        for key, source, ident, spec in missing:
+            fetch = hub_fetch(source, spec["repository"], spec["revision"])
             install(key, ident, fetch, check_for(spec, config))
             print(f"ditto-fast-executor-prepare: installed {key} {ident}")
 
@@ -580,14 +635,12 @@ def main() -> int:
     (RUN_DIR / "ready").unlink(missing_ok=True)
 
     api_key = _secret(client, config["api_key_secret_id"], "api key").strip()
-    rendered = caddyfile(config["hostname"], api_key)
+    rendered = caddyfile(config["hostname"], api_key, config["docpointer_models"])
     write_private(RUN_DIR / "api-key", api_key)
     write_private(RUN_DIR / "Caddyfile", rendered)
 
     MODELS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    install_models(
-        config, lambda: _secret(client, config["hippius_secret_id"], "hippius")
-    )
+    install_models(config)
 
     ensure_networks()
     (RUN_DIR / "ready").write_text("ok\n", encoding="utf-8")

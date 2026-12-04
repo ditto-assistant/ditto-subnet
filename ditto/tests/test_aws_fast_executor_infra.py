@@ -15,6 +15,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -38,11 +39,7 @@ SECRET_NAMES = {
     "ditto-fast-executor/hippius-registry-read",
     "ditto-fast-executor/api-key",
 }
-# sha256 of hippius_hub-0.7.2-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
-# as published on PyPI.
-HIPPIUS_HUB_WHEEL_SHA256 = (
-    "41469938fa3e504bae7c1f31ae067e01c9f09f1fedd62bda6089166151e69b0a"
-)
+DOCPOINTER_MODELS = ["ditto/qwen3-emb-0.6b", "ditto/qwen3-emb-docpointer-q1"]
 
 
 def _load_prepare():
@@ -393,13 +390,15 @@ def test_code_bucket_names_match_and_ci_holds_no_wider_s3() -> None:
     assert "resources = local.fast_executor_boot_objects" in write
     assert "s3:*" not in write
     objects = re.search(r"fast_executor_boot_objects = \[(.*?)\n  \]", BOOTSTRAP, re.S)
-    assert objects and 'for name in ["prepare.py", "cpm_server.py"]' in objects.group(1)
+    names = '["prepare.py", "cpm_server.py", "docpointer_server.py", "config.json"]'
+    assert objects and f"for name in {names}" in objects.group(1)
     exact = '"arn:aws:s3:::${local.fast_executor_files_bucket}/code/${name}"'
     assert exact in objects.group(1)
     # Exactly the objects the root uploads.
     assert 'key          = "code/${each.key}"' in MAIN
-    assert re.search(r'"prepare\.py"\s+= file\(', MAIN)
-    assert re.search(r'"cpm_server\.py" = file\(', MAIN)
+    for name in ("prepare.py", "cpm_server.py", "docpointer_server.py"):
+        assert re.search(rf'"{re.escape(name)}"\s+= file\(', MAIN), name
+    assert re.search(r'"config\.json"\s+= jsonencode\(local\.executor_config\)', MAIN)
     no_wildcard = [
         body
         for sid, body in apply.items()
@@ -420,7 +419,9 @@ def test_lock_pins_every_wheel_by_hash() -> None:
         assert re.fullmatch(
             r"[a-z0-9-]+==[0-9][^ ]* --hash=sha256:[0-9a-f]{64}", line
         ), line
-    assert f"hippius-hub==0.7.2 --hash=sha256:{HIPPIUS_HUB_WHEEL_SHA256}" in lines
+    # Every pull is an anonymous Hugging Face Hub API call: the Harbor client
+    # (hippius-hub) is gone with the registry it logged in to.
+    assert not any(line.startswith("hippius-hub==") for line in lines)
     assert any(line.startswith("boto3==") for line in lines)
     assert any(line.startswith("huggingface-hub==") for line in lines)
     assert "--require-hashes --no-deps --only-binary=:all:" in USER_DATA
@@ -433,7 +434,11 @@ def _heredoc(name: str) -> str:
 
 def test_only_caddy_publishes_a_port_and_model_servers_are_internal_only() -> None:
     assert re.findall(r"^\s*-p \S+", USER_DATA, re.M) == ["  -p 443:443/tcp"]
-    for name, alias in (("DITTO_VLLM_EOF", '"$alias"'), ("DITTO_CPM_EOF", "cpm")):
+    for name, alias in (
+        ("DITTO_VLLM_EOF", '"$alias"'),
+        ("DITTO_CPM_EOF", "cpm"),
+        ("DITTO_DOCPOINTER_EOF", "docpointer"),
+    ):
         body = _heredoc(name)
         assert f"--network ditto-fast-executor-internal --network-alias {alias}" in body
         assert body.count("--network ") == 1
@@ -442,7 +447,12 @@ def test_only_caddy_publishes_a_port_and_model_servers_are_internal_only() -> No
         "DITTO_EXECUTOR_EOF"
     )
     assert "ditto-fast-executor-embed embed tools_head" in _heredoc("DITTO_EMBED_EOF")
-    assert set(prepare.UPSTREAMS.values()) == {"vllm:8000", "embed:8000", "cpm:8000"}
+    assert set(prepare.UPSTREAMS.values()) == {
+        "vllm:8000",
+        "embed:8000",
+        "cpm:8000",
+        "docpointer:8000",
+    }
     assert prepare.INTERNAL_NETWORK == "ditto-fast-executor-internal"
 
 
@@ -453,7 +463,7 @@ def test_each_unit_cleans_up_the_container_its_script_starts() -> None:
     loop = re.search(r"\nfor script in ([a-z ]+); do\n", USER_DATA)
     assert loop
     scripts = loop.group(1).split()
-    assert scripts == ["executor", "embed", "cpm", "caddy"]
+    assert scripts == ["executor", "embed", "cpm", "docpointer", "caddy"]
     assert 'container="ditto-fast-executor-$script"' in USER_DATA
     assert "ExecStartPre=-/usr/bin/docker rm -f $container" in USER_DATA
     assert "ExecStop=/usr/bin/docker stop -t 30 $container" in USER_DATA
@@ -461,6 +471,7 @@ def test_each_unit_cleans_up_the_container_its_script_starts() -> None:
         "executor": re.search(r"run-vllm\.sh (\S+) ", _heredoc("DITTO_EXECUTOR_EOF")),
         "embed": re.search(r"run-vllm\.sh (\S+) ", _heredoc("DITTO_EMBED_EOF")),
         "cpm": re.search(r"--name (\S+) ", _heredoc("DITTO_CPM_EOF")),
+        "docpointer": re.search(r"--name (\S+) ", _heredoc("DITTO_DOCPOINTER_EOF")),
         "caddy": re.search(r"--name (\S+) ", _heredoc("DITTO_CADDY_EOF")),
     }
     for script, match in started.items():
@@ -471,13 +482,17 @@ def test_each_unit_cleans_up_the_container_its_script_starts() -> None:
 def test_vllm_reads_the_key_into_its_environment_never_argv() -> None:
     vllm = _heredoc("DITTO_VLLM_EOF")
     assert 'export VLLM_API_KEY="$(cat /run/secrets/executor-api-key)"' in vllm
-    # Only the CPM server's --api-key-file (a path) appears; never the key.
-    assert re.findall(r"--api-key\S*", USER_DATA) == ["--api-key-file"]
+    # Only the Python servers' --api-key-file (a path) appears; never the key.
+    assert set(re.findall(r"--api-key\S*", USER_DATA)) == {"--api-key-file"}
     # Not in Docker metadata either: no -e/--env carries it.
     assert "-e VLLM_API_KEY" not in USER_DATA and "--env" not in USER_DATA
-    cpm = _heredoc("DITTO_CPM_EOF")
-    assert "--api-key-file /run/secrets/executor-api-key" in cpm
-    assert "--read-only" in cpm
+    for name in ("DITTO_CPM_EOF", "DITTO_DOCPOINTER_EOF"):
+        body = _heredoc(name)
+        assert "--api-key-file /run/secrets/executor-api-key" in body
+        assert (
+            "/run/ditto-fast-executor/api-key:/run/secrets/executor-api-key:ro" in body
+        )
+        assert "--read-only" in body
 
 
 def test_servers_get_the_serving_contract_and_an_explicit_memory_split() -> None:
@@ -507,13 +522,32 @@ def test_servers_get_the_serving_contract_and_an_explicit_memory_split() -> None
     assert "--enable-log-requests" not in USER_DATA
     cpm = _heredoc("DITTO_CPM_EOF")
     assert "--dtype bfloat16 --gpu-memory-gib '${cpm_gpu_memory_gib}'" in cpm
+    docpointer = _heredoc("DITTO_DOCPOINTER_EOF")
+    for flag in (
+        "--model '${docpointer_base_served_name}=/models/base'",
+        "--model '${docpointer_query_served_name}=/models/query'",
+        "--dtype bfloat16 --gpu-memory-gib '${docpointer_gpu_memory_gib}'",
+        # A hard host-memory cap: the host has little RAM beside three vLLMs.
+        "--memory '${docpointer_host_memory_mib}m' "
+        "--memory-swap '${docpointer_host_memory_mib}m'",
+        '-v "$models/docpointer_base/current:/models/base:ro"',
+        '-v "$models/docpointer_query/current:/models/query:ro"',
+    ):
+        assert flag in docpointer, flag
 
 
 def test_boot_code_is_fetched_and_checked_against_pinned_hashes() -> None:
     fetch = _heredoc("DITTO_FETCH_EOF")
     assert '"prepare.py": "${prepare_py_sha256}"' in fetch
     assert '"cpm_server.py": "${cpm_server_py_sha256}"' in fetch
+    assert '"docpointer_server.py": "${docpointer_server_py_sha256}"' in fetch
+    assert '"config.json": "${config_json_sha256}"' in fetch
     assert "hashlib.sha256(body).hexdigest() != digest" in fetch
+    # The checked config is what prepare.py reads.
+    assert (
+        'install -m 0644 "$lib_dir/config.json" "$config_dir/config.json"' in USER_DATA
+    )
+    assert "config_json_b64" not in USER_DATA
     assert (
         'prepare_py_sha256                = sha256(local.boot_code["prepare.py"])'
         in MAIN
@@ -523,6 +557,11 @@ def test_boot_code_is_fetched_and_checked_against_pinned_hashes() -> None:
         in MAIN
     )
     assert "content      = each.value" in MAIN
+    for name in ("docpointer_server.py", "config.json"):
+        key = name.replace(".", "_")
+        assert re.search(
+            rf'{key}_sha256\s+= sha256\(local\.boot_code\["{re.escape(name)}"\]\)', MAIN
+        ), name
 
 
 def test_boot_script_never_sees_a_secret_value() -> None:
@@ -538,9 +577,16 @@ KEY = "k" * 40
 
 
 def test_caddyfile_requires_the_bearer_and_forwards_exact_routes() -> None:
-    rendered = prepare.caddyfile("executor.example.com", KEY)
-    assert rendered.index("@unauthorized") < rendered.index("@route0")
-    assert rendered.rindex("respond 404") > rendered.rindex("@health_cpm")
+    rendered = prepare.caddyfile("executor.example.com", KEY, DOCPOINTER_MODELS)
+    assert rendered.index("@unauthorized") < rendered.index("@embeddings_too_large")
+    # Caddy runs the first matching handle in written order: the size check,
+    # then the doc pointer's body match, then the tools head's plain route.
+    assert (
+        rendered.index("@embeddings_too_large")
+        < rendered.index("@docpointer")
+        < rendered.index("@route0")
+    )
+    assert rendered.rindex("respond 404") > rendered.rindex("@health_docpointer")
     assert f'not header Authorization "Bearer {KEY}"' in rendered
     for index, (method, path, name) in enumerate(prepare.ROUTES):
         block = rendered[rendered.index(f"@route{index} {{") :]
@@ -554,10 +600,26 @@ def test_caddyfile_requires_the_bearer_and_forwards_exact_routes() -> None:
         ("POST", "/v1/embeddings"),
         ("POST", "/v1/cpm/pack"),
     ]
-    for name in ("executor", "embeddings", "cpm"):
+    for name in ("executor", "embeddings", "cpm", "docpointer"):
         assert f"path /health/{name}\n" in rendered
-    assert rendered.count("rewrite * /health") == 3
-    assert rendered.count("reverse_proxy") == len(prepare.ROUTES) + 3
+    assert rendered.count("rewrite * /health") == 4
+    assert rendered.count("reverse_proxy") == len(prepare.ROUTES) + 1 + 4
+    docpointer = rendered[rendered.index("\t@docpointer {") :]
+    docpointer = docpointer[
+        : docpointer.index("\n\t}\n\n", docpointer.index("handle @"))
+    ]
+    assert "method POST\n" in docpointer and "path /v1/embeddings\n" in docpointer
+    assert (
+        "expression `{http.request.body}.matches("
+        'r\'"model"\\s*:\\s*"(ditto/qwen3-emb-0\\.6b|ditto/qwen3-emb-docpointer-q1)"\')`'
+        in docpointer
+    )
+    assert "reverse_proxy docpointer:8000 {" in docpointer
+    too_large = rendered[rendered.index("\t@embeddings_too_large {") :]
+    too_large = too_large[: too_large.index("respond 413")]
+    assert (
+        f"header_regexp Content-Length {prepare.CONTENT_LENGTH_OVER_CAP}" in too_large
+    )
     assert (
         "disable_http_challenge" in rendered
         and "auto_https disable_redirects" in rendered
@@ -578,7 +640,7 @@ def test_caddyfile_requires_the_bearer_and_forwards_exact_routes() -> None:
 )
 def test_caddyfile_rejects_unsafe_keys_without_echoing_them(key: str) -> None:
     with pytest.raises(prepare.PrepareError) as error:
-        prepare.caddyfile("executor.example.com", key)
+        prepare.caddyfile("executor.example.com", key, DOCPOINTER_MODELS)
     assert key not in str(error.value)
 
 
@@ -587,25 +649,120 @@ def test_caddyfile_rejects_unsafe_keys_without_echoing_them(key: str) -> None:
 )
 def test_caddyfile_rejects_bad_hostnames(hostname: str) -> None:
     with pytest.raises(prepare.PrepareError):
-        prepare.caddyfile(hostname, KEY)
+        prepare.caddyfile(hostname, KEY, DOCPOINTER_MODELS)
 
 
-def test_hippius_credentials_parse_and_fail_without_echoing() -> None:
-    assert prepare.hippius_credentials(
-        '{"username": " robot$ditto+x ", "password": "p"}'
-    ) == (
-        "robot$ditto+x",
-        "p",
-    )
-    for raw in (
-        "not json secret-123",
-        '["secret-123"]',
-        '{"username": "u"}',
-        '{"password": "secret-123"}',
+def test_the_size_check_matches_only_bodies_over_the_cap() -> None:
+    over = re.compile(prepare.CONTENT_LENGTH_OVER_CAP)
+    for length in ("4000000", "4100000", "9999999", "10000000", "123456789"):
+        assert over.fullmatch(length), length
+    for length in ("0", "3999999", "400000", "64000"):
+        assert not over.fullmatch(length), length
+
+
+def test_the_doc_pointer_match_is_exact_and_safe() -> None:
+    line = prepare.docpointer_matcher(DOCPOINTER_MODELS)
+    pattern = re.search(r"matches\(r'(.*)'\)`", line)
+    assert pattern
+    match = re.compile(pattern.group(1)).search  # RE2 and Python agree here
+    assert match('{"model": "ditto/qwen3-emb-0.6b", "input": ["a"]}')
+    assert match('{"input":["a"],"model":"ditto/qwen3-emb-docpointer-q1"}')
+    for body in (
+        '{"model": "ditto/qwen35-tools-head-t08", "input": ["a"]}',
+        '{"model": "ditto/qwen3-emb-0x6b"}',  # the dot is literal
+        '{"model": "ditto/qwen3-emb-0.6b-v2"}',  # no prefix match
+        # Input text naming the model: its quotes are escaped inside a string.
+        '{"model": "t", "input": ["{\\"model\\": \\"ditto/qwen3-emb-0.6b\\"}"]}',
     ):
-        with pytest.raises(prepare.PrepareError) as error:
-            prepare.hippius_credentials(raw)
-        assert "secret-123" not in str(error.value)
+        assert not match(body), body
+    for names in ([], ["a", "a"], ["it's"], ["a b"], ["a`b"], ["a)|.*(b"]):
+        with pytest.raises(prepare.PrepareError):
+            prepare.docpointer_matcher(names)
+
+
+def test_the_boot_reads_only_the_api_key_secret() -> None:
+    # Every pull is anonymous: the Hippius read key's container stays in
+    # place (aws-bootstrap still grants it) but nothing on the host reads it.
+    source = (ROOT / "files" / "prepare.py").read_text()
+    assert source.count("_secret(client, config[") == 1
+    assert 'config["api_key_secret_id"]' in source
+    assert "hippius_secret_id" not in source and "hippius_secret_id" not in MAIN
+    assert "hippius_hub" not in source and "login(" not in source
+
+
+def test_embedding_checkpoint_must_be_qwen3(tmp_path: Path) -> None:
+    config = {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3"}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    prepare.check_embedding_checkpoint(tmp_path)
+    for bad in (
+        {**config, "model_type": "qwen3_5"},
+        {**config, "architectures": ["Qwen3_5ForCausalLM"]},
+        {"model_type": "qwen3"},
+    ):
+        (tmp_path / "config.json").write_text(json.dumps(bad))
+        with pytest.raises(prepare.PrepareError, match="Qwen3 embedding"):
+            prepare.check_embedding_checkpoint(tmp_path)
+
+
+def test_the_doc_pointer_pulls_are_pinned_file_by_file(tmp_path: Path) -> None:
+    config = {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3"}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    for name in prepare.EMBEDDING_FILES[1:]:
+        (tmp_path / name).write_text(name)
+    digest = {
+        name: hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
+        for name in prepare.EMBEDDING_FILES
+    }
+    spec = {"kind": "qwen3_embedding", "sha256": digest}
+    prepare.check_for(spec, {"models": {}})(tmp_path)
+    (tmp_path / "model.safetensors").write_text("re-pushed")
+    with pytest.raises(prepare.PrepareError, match="pinned sha256"):
+        prepare.check_for(spec, {"models": {}})(tmp_path)
+    unpinned = {k: v for k, v in digest.items() if k != "tokenizer.json"}
+    with pytest.raises(prepare.PrepareError, match="not all pinned"):
+        prepare.check_for({**spec, "sha256": unpinned}, {"models": {}})
+
+
+def test_every_model_is_pinned_by_sha256_in_terraform() -> None:
+    # Tags on a public hub can be re-pushed: every pull, Hippius or Hugging
+    # Face, checks every file it fetches against a reviewed pin.
+    models = re.search(r"\n    models = \{\n(.*?)\n    \}\n", MAIN, re.S)
+    assert models
+    lines = [line.strip() for line in models.group(1).splitlines()]
+    assert [line.split()[0] for line in lines] == [
+        "executor",
+        "tools_head",
+        "cpm",
+        "cpm_base",
+        "docpointer_base",
+        "docpointer_query",
+    ]
+    for line in lines:
+        assert "sha256 = " in line, line
+        assert 'kind = "qwen35"' not in line, line  # the unpinned kind is gone
+    for variable in (
+        "executor_model_sha256",
+        "tools_head_sha256",
+        "docpointer_query_sha256",
+    ):
+        block = re.search(
+            rf'variable "{variable}" \{{.*?default = \{{(.*?)\n  \}}', VARS, re.S
+        )
+        assert block, variable
+        names = re.findall(r'"([\w./-]+)"\s+= "[0-9a-f]{64}"', block.group(1))
+        assert "config.json" in names and len(names) == 10, variable
+    base = re.search(r"docpointer_base_sha256 = \{(.*?)\n  \}", MAIN, re.S)
+    assert base
+    base_names = set(re.findall(r'"([\w./-]+)"\s+= "[0-9a-f]{64}"', base.group(1)))
+    assert set(prepare.EMBEDDING_FILES) <= base_names and len(base_names) == 10
+    assert (
+        '"model.safetensors"                 = '
+        '"0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd"' in MAIN
+    )
+    assert (
+        'docpointer_base_revision   = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"'
+        in MAIN
+    )
 
 
 def test_checkpoint_must_be_qwen35_with_weights(tmp_path: Path) -> None:
@@ -765,14 +922,17 @@ def test_the_rule_check_needs_a_pin_and_a_literal_rule(tmp_path: Path) -> None:
         prepare.check_cpm_rule(CPM_SPEC, tmp_path / "missing.py")
 
 
-def test_every_boot_checks_the_rule_before_any_pull(models_dir: Path) -> None:
+def _no_pull(*_args: object) -> None:
+    raise AssertionError("nothing may be pulled here")
+
+
+def test_every_boot_checks_the_rule_before_any_pull(
+    models_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     config = {"models": {"cpm": {**CPM_SPEC, "revision": "recall-r60-m4-t6"}}}
-
-    def no_secret() -> str:
-        raise AssertionError("nothing is pulled when the rule is refused")
-
+    monkeypatch.setattr(prepare, "hub_fetch", _no_pull)
     with pytest.raises(prepare.PrepareError, match="another CPM revision"):
-        prepare.install_models(config, no_secret, ROOT / "files" / "cpm_server.py")
+        prepare.install_models(config, ROOT / "files" / "cpm_server.py")
     assert not models_dir.exists() or not any(models_dir.iterdir())
 
 
@@ -960,12 +1120,14 @@ def test_a_crash_mid_download_keeps_the_old_model(
     assert _current(models_dir) == "B" and len(fetch.calls) == 1
 
 
-def test_present_models_need_no_hippius_secret(models_dir: Path) -> None:
+def test_present_models_are_not_pulled_again(
+    models_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     config = {
         "models": {
             "executor": {
                 "source": "hippius",
-                "kind": "qwen35",
+                "kind": "qwen35_pinned",
                 "repository": "ditto/x",
                 "revision": "v3",
             }
@@ -973,12 +1135,68 @@ def test_present_models_need_no_hippius_secret(models_dir: Path) -> None:
     }
     ident = "hippius:ditto/x:v3"
     prepare.install("executor", ident, _writer("E"), _accept)
-
-    def no_secret() -> str:
-        raise AssertionError("the hippius secret must not be read")
-
-    prepare.install_models(config, no_secret)
+    monkeypatch.setattr(prepare, "hub_fetch", _no_pull)
+    monkeypatch.setattr(prepare, "hub_home", _no_pull)
+    prepare.install_models(config)
     assert _current(models_dir, "executor") == "E"
+
+
+class _FakeHub:
+    """Stands in for huggingface_hub: records each snapshot_download call."""
+
+    def __init__(self, fail: Exception | None = None) -> None:
+        self.calls: list[tuple[tuple, dict]] = []
+        self.fail = fail
+
+    def snapshot_download(self, *args, **kwargs) -> str:
+        self.calls.append((args, kwargs))
+        if self.fail:
+            raise self.fail
+        return str(kwargs["local_dir"])
+
+
+@pytest.mark.parametrize(
+    ("source", "endpoint"),
+    [("hippius", "https://hub.hippius.com"), ("huggingface", "https://huggingface.co")],
+)
+def test_pulls_are_anonymous_hub_api_downloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, endpoint: str
+) -> None:
+    hub = _FakeHub()
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    prepare.hub_fetch(source, "ditto/x", "q1-merged")(tmp_path)
+    ((args, kwargs),) = hub.calls
+    assert args == ("ditto/x",)
+    assert kwargs == {
+        "revision": "q1-merged",
+        "endpoint": endpoint,
+        "token": False,  # never a stored or ambient token
+        "allow_patterns": prepare.HF_ALLOW_PATTERNS,
+        "local_dir": tmp_path,
+    }
+
+
+def test_a_failed_pull_is_a_fixed_prepare_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub = _FakeHub(fail=RuntimeError("401 for https://x/?token=secret-123"))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    with pytest.raises(prepare.PrepareError) as error:
+        prepare.hub_fetch("hippius", "ditto/x", "v3")(tmp_path)
+    assert str(error.value) == "pull of ditto/x@v3 failed (RuntimeError)"
+
+
+def test_hub_home_is_private_and_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(prepare, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setenv("HF_HOME", "/elsewhere")
+    with prepare.hub_home() as home:
+        assert os.environ["HF_HOME"] == str(home)
+        assert os.environ["HF_HUB_DISABLE_TELEMETRY"] == "1"
+        assert home.parent == tmp_path / "state" and home.is_dir()
+    assert not home.exists()
+    assert os.environ["HF_HOME"] == "/elsewhere"
 
 
 def test_model_keys_must_be_directory_safe() -> None:

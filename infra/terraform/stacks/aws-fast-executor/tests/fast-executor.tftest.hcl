@@ -56,7 +56,8 @@ run "merging_creates_nothing" {
     condition = (
       output.fast_executor_base_url == "" && output.fast_executor_public_ip == "" &&
       output.fast_executor_api_key_secret_name == "" && output.fast_executor_instance_id == "" &&
-      output.fast_executor_tools_head_model == "" && output.fast_executor_cpm_model == ""
+      output.fast_executor_tools_head_model == "" && output.fast_executor_cpm_model == "" &&
+      length(output.fast_executor_docpointer_models) == 0
     )
     error_message = "Disabled outputs are empty."
   }
@@ -136,8 +137,12 @@ run "enabled_executor_shape" {
     error_message = "The code bucket is the one aws-bootstrap grants (fast_executor_files_bucket)."
   }
   assert {
-    condition     = toset(keys(aws_s3_object.code)) == toset(["prepare.py", "cpm_server.py"]) && alltrue([for o in aws_s3_object.code : startswith(o.key, "code/")])
-    error_message = "Exactly the two boot files, under code/ (the instance role reads code/*)."
+    condition     = toset(keys(aws_s3_object.code)) == toset(["prepare.py", "cpm_server.py", "docpointer_server.py", "config.json"]) && alltrue([for o in aws_s3_object.code : startswith(o.key, "code/")])
+    error_message = "Exactly the four boot files aws-bootstrap grants, under code/ (the instance role reads code/*)."
+  }
+  assert {
+    condition     = aws_s3_object.code["config.json"].content == jsonencode(local.executor_config) && aws_s3_object.code["config.json"].content_type == "application/json"
+    error_message = "The boot config rides the code bucket as JSON."
   }
   assert {
     condition     = aws_s3_bucket_public_access_block.code[0].block_public_policy && aws_s3_bucket_public_access_block.code[0].restrict_public_buckets
@@ -156,14 +161,30 @@ run "enabled_executor_shape" {
     error_message = "The embeddings and CPM model ids are published."
   }
   assert {
+    condition     = jsonencode(output.fast_executor_docpointer_models) == jsonencode(["ditto/qwen3-emb-0.6b", "ditto/qwen3-emb-docpointer-q1"]) && jsonencode(local.executor_config.docpointer_models) == jsonencode(output.fast_executor_docpointer_models)
+    error_message = "The doc pointer's served names (backend DocPointerBaseModel, DocPointerQueryModel) are published and routed."
+  }
+  assert {
+    condition     = !contains(keys(local.executor_config), "hippius_secret_id") && local.executor_config.api_key_secret_id == "ditto-fast-executor/api-key"
+    error_message = "The boot reads only the API key secret; every pull is anonymous."
+  }
+  assert {
     condition = (
       local.executor_config.models.executor.revision == "v3" &&
       local.executor_config.models.tools_head.revision == "t08-merged" &&
       local.executor_config.models.cpm.revision == "recall-r48-m4-t6" &&
       local.executor_config.models.cpm.sha256["span_head.safetensors"] == "66b2d6655daab1313f23121d74acab24d19a676002cbc03bfb8a5965a1d090b1" &&
-      local.executor_config.models.cpm_base.revision == "2fc06364715b967f1860aea9cf38778875588b17"
+      local.executor_config.models.cpm_base.revision == "2fc06364715b967f1860aea9cf38778875588b17" &&
+      local.executor_config.models.docpointer_base.revision == "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3" &&
+      local.executor_config.models.docpointer_base.sha256["model.safetensors"] == "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd" &&
+      local.executor_config.models.docpointer_query.revision == "q1-merged" &&
+      local.executor_config.models.docpointer_query.sha256["model.safetensors"] == "45222fbf2236acfb9e86c02886882a94a05b512a8f1bcd6337f236b156eca0b3"
     )
-    error_message = "The boot pulls executor v3, tools head t08-merged and CPM recall-r48-m4-t6 (files pinned) on the pinned base."
+    error_message = "The boot pulls executor v3, tools head t08-merged, CPM recall-r48-m4-t6 on its pinned base, and both doc pointer encoders, files pinned."
+  }
+  assert {
+    condition     = alltrue([for m in values(local.executor_config.models) : length(m.sha256) > 0 && contains(["hippius", "huggingface"], m.source)])
+    error_message = "Every model is pulled from a known hub with every file pinned."
   }
 }
 
@@ -188,9 +209,11 @@ run "user_data_serves_the_contract" {
       "--served-model-name 'ditto/qwen35-tools-head-t08'", "--runner pooling --convert embed",
       "--pooler-config '{\"pooling_type\": \"LAST\", \"use_activation\": true}'",
       "--model-name 'ditto/qwen35-cpm-span-recall-r48-m4-t6'", "--gpu-memory-gib '4'",
+      "--model 'ditto/qwen3-emb-0.6b=/models/base'", "--model 'ditto/qwen3-emb-docpointer-q1=/models/query'",
+      "--gpu-memory-gib '2.5'", "--memory '2560m' --memory-swap '2560m'",
       "export VLLM_API_KEY=\"$(cat /run/secrets/executor-api-key)\"",
     ] : strcontains(local.user_data, flag)])
-    error_message = "The three servers get their contract flags, the memory split, and a file-sourced key."
+    error_message = "The four servers get their contract flags, the memory split, and a file-sourced key."
   }
   assert {
     condition     = !strcontains(local.user_data, "--api-key ") && !strcontains(local.user_data, "--api-key=")
@@ -199,9 +222,11 @@ run "user_data_serves_the_contract" {
   assert {
     condition = (
       strcontains(local.user_data, sha256(file("${path.module}/files/prepare.py"))) &&
-      strcontains(local.user_data, sha256(file("${path.module}/files/cpm_server.py")))
+      strcontains(local.user_data, sha256(file("${path.module}/files/cpm_server.py"))) &&
+      strcontains(local.user_data, sha256(file("${path.module}/files/docpointer_server.py"))) &&
+      strcontains(local.user_data, sha256(jsonencode(local.executor_config)))
     )
-    error_message = "The boot checks both code files against the reviewed source's SHA-256."
+    error_message = "The boot checks the three code files and the config against the reviewed SHA-256."
   }
   assert {
     condition     = strcontains(local.user_data, "'${var.vllm_image}'") && strcontains(local.user_data, "'${var.caddy_image}'")
@@ -213,8 +238,8 @@ run "user_data_serves_the_contract" {
     error_message = "Only Caddy's 443 is published on the host."
   }
   assert {
-    condition     = strcontains(local.user_data, "--require-hashes --no-deps --only-binary=:all:") && strcontains(local.user_data, "hippius-hub==0.7.2 --hash=sha256:")
-    error_message = "hippius-hub 0.7.2 and its dependencies install only from hash-pinned wheels."
+    condition     = strcontains(local.user_data, "--require-hashes --no-deps --only-binary=:all:") && strcontains(local.user_data, "huggingface-hub==1.33.0 --hash=sha256:") && !strcontains(local.user_data, "hippius-hub")
+    error_message = "huggingface_hub and its dependencies install only from hash-pinned wheels; the retired Harbor client is gone."
   }
   assert {
     condition     = !strcontains(local.user_data, "GetSecretValue") && !strcontains(local.user_data, "--password")
@@ -264,7 +289,7 @@ run "rejects_a_cpm_cap_out_of_range" {
   expect_failures = [var.cpm_gpu_memory_gib]
 }
 
-# The defaults, stated: 16.6 of 22 GiB at peak, and both start guards hold.
+# The defaults, stated: 19.6 of 22 GiB at peak, and both start guards hold.
 run "accepts_the_default_memory_split" {
   command = plan
   variables {
@@ -273,22 +298,70 @@ run "accepts_the_default_memory_split" {
     executor_kv_cache_gib        = 4
     embed_kv_cache_gib           = 0.5
     cpm_gpu_memory_gib           = 4
+    docpointer_gpu_memory_gib    = 2.5
   }
 
   assert {
-    condition     = strcontains(local.user_data, "--kv-cache-memory-bytes '4294967296'") && strcontains(local.user_data, "--gpu-memory-gib '4'")
+    condition     = strcontains(local.user_data, "--kv-cache-memory-bytes '4294967296'") && strcontains(local.user_data, "--gpu-memory-gib '4'") && strcontains(local.user_data, "--gpu-memory-gib '2.5'")
     error_message = "The default split reaches the servers."
   }
 }
 
-# A larger executor cache still fits: 20.6 of 22 GiB, starts 7.5 and 17.5.
+# A larger executor cache still fits: 20.6 of 22 GiB, starts 10.5 and 17.5.
 run "accepts_a_larger_split_that_fits" {
   command = plan
   variables {
-    executor_kv_cache_gib = 8
+    executor_kv_cache_gib = 5
     embed_kv_cache_gib    = 0.5
     cpm_gpu_memory_gib    = 4
   }
+}
+
+# The executor's old 8 GiB cache no longer fits beside the doc pointer:
+# with the other three at peak the tools head could not start (19.5 > 17.6).
+run "rejects_the_old_executor_cache_beside_the_doc_pointer" {
+  command = plan
+  variables {
+    executor_kv_cache_gib = 8
+  }
+  expect_failures = [var.cpm_gpu_memory_gib]
+}
+
+# A doc pointer cap that leaves the executor no room to start: 14 > 11 GiB.
+run "rejects_a_doc_pointer_cap_that_starves_the_executor_start" {
+  command = plan
+  variables {
+    docpointer_gpu_memory_gib = 6
+  }
+  expect_failures = [var.cpm_gpu_memory_gib]
+}
+
+run "rejects_a_doc_pointer_host_memory_cap_out_of_range" {
+  command = plan
+  variables {
+    docpointer_host_memory_gib = 8
+  }
+  expect_failures = [var.docpointer_host_memory_gib]
+}
+
+run "rejects_a_doc_pointer_revision_without_its_weights_pinned" {
+  command = plan
+  variables {
+    docpointer_query_sha256 = {
+      "config.json" = "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9"
+    }
+  }
+  expect_failures = [var.docpointer_query_sha256]
+}
+
+# The doc pointer's names must not shadow the tools head's: Caddy would route
+# every tools-head request to the doc pointer.
+run "rejects_a_doc_pointer_name_that_shadows_the_tools_head" {
+  command = plan
+  variables {
+    docpointer_base_served_name = "ditto/qwen35-tools-head-t08"
+  }
+  expect_failures = [var.docpointer_query_served_name]
 }
 
 # Each value is in its own range, but together they need 24 + 8.1 GiB.
