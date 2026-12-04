@@ -3062,6 +3062,14 @@ describe('Backroom MCP tools', () => {
         ],
         available_target_versions: [12],
         active_contract_candidates: [],
+        payout_receipt_coverage: {
+          bench_version: 11,
+          score_rows: 30,
+          score_rows_with_receipt: 12,
+          score_rows_without_receipt: 18,
+          required_protocol: 37,
+          fleet_supports_protocol: true,
+        },
       }),
     )
     vi.stubGlobal('fetch', fetchMock)
@@ -3077,6 +3085,11 @@ describe('Backroom MCP tools', () => {
       active_version: 11,
       desired_version: 11,
       available_target_versions: [12],
+      payout_receipt_coverage: {
+        bench_version: 11,
+        score_rows_with_receipt: 12,
+        fleet_supports_protocol: true,
+      },
     })
     expect(fetchMock).toHaveBeenCalledWith(
       'https://platform-api.heyditto.ai/api/v1/admin/benchmark-rollout',

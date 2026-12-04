@@ -4930,7 +4930,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Get benchmark rollout control',
       description:
-        'Read the SN118 operator rollout console: active and desired bench versions, open-rollout status, frozen cohort members with score counts, shipped contracts with capable_validator_count / start_ready / start_blockers, available_target_versions, and active_contract_candidates. A contract is start_ready only when at least one validator advertises it and inference-proxy start blockers are empty. This never opens, expands, supersedes, or activates a rollout. Read it before start_benchmark_rollout. Requires backroom:read.',
+        'Read the SN118 operator rollout console: active and desired bench versions, open-rollout status, frozen cohort members with score counts, shipped contracts with capable_validator_count / start_ready / start_blockers, available_target_versions, and active_contract_candidates. A contract is start_ready only when at least one validator advertises it and inference-proxy start blockers are empty. payout_receipt_coverage (#2661) counts score_rows of the active version and score_rows_with_receipt and says whether every live scorer of it reports protocol 37 (fleet_supports_protocol): the evidence for setting the validator payout-receipt floor. This never opens, expands, supersedes, or activates a rollout. Read it before start_benchmark_rollout. Requires backroom:read.',
       annotations: toolAnnotations('read'),
     },
     async () =>

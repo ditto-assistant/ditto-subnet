@@ -1391,6 +1391,28 @@ describe('benchmark rollout admin service', () => {
     )
   })
 
+  it('parses payout receipt coverage and tolerates a Platform without it', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
+    const coverage = {
+      bench_version: 5,
+      score_rows: 15,
+      score_rows_with_receipt: 6,
+      score_rows_without_receipt: 9,
+      required_protocol: 37,
+      fleet_supports_protocol: false,
+    }
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({ ...benchmarkRollout, payout_receipt_coverage: coverage }),
+      )
+      .mockResolvedValueOnce(Response.json(benchmarkRollout))
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect((await fetchBenchmarkRolloutControl()).payout_receipt_coverage).toEqual(coverage)
+    expect((await fetchBenchmarkRolloutControl()).payout_receipt_coverage).toBeNull()
+  })
+
   it('retries a transient status timeout once instead of failing the page', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'secret'
     const fetchMock = vi

@@ -70,10 +70,12 @@ from ditto.db.queries.benchmark_rollout import (
     select_active_bench_version,
     supersede_open_rollout,
 )
+from ditto.db.queries.heartbeats import live_validator_fleet_supports_protocol
 from ditto.db.queries.inference_concurrency_settings import (
     latest_inference_concurrency_settings_revision,
 )
 from ditto.db.queries.retry_state import classify_agent_retry_states
+from ditto.db.queries.scores import payout_receipt_coverage
 from ditto.db.queries.stranded_admission import (
     StrandedAgentNotFoundError,
     stranded_admission_confirmation,
@@ -129,6 +131,40 @@ class AdminActiveContractRequest(BaseModel):
     actor: _Actor = "admin_api"
     confirmation: str
     expected_active_version: int
+
+
+# Heartbeat protocol 37 is the first validator release that signs a payout
+# receipt with every score (#2661). Platform gates nothing on it; the console
+# reports it so an operator can tell when a bench version's scores all carry
+# receipts and the validator-side floor is safe to set.
+PAYOUT_RECEIPT_PROTOCOL = 37
+
+
+async def _payout_receipt_coverage(
+    session: AsyncSession, *, bench_version: int
+) -> dict[str, object]:
+    """Receipt coverage of one bench version's canonical scores (#2661).
+
+    ``MIN_PAYOUT_RECEIPT_BENCH_VERSION`` is a validator constant, so readiness is
+    two facts: whether every live scorer of the version signs receipts, and
+    whether its stored scores carry them. Report-only.
+    """
+    score_rows, with_receipt = await payout_receipt_coverage(
+        session, bench_version=bench_version
+    )
+    return {
+        "bench_version": bench_version,
+        "score_rows": score_rows,
+        "score_rows_with_receipt": with_receipt,
+        "score_rows_without_receipt": score_rows - with_receipt,
+        "required_protocol": PAYOUT_RECEIPT_PROTOCOL,
+        "fleet_supports_protocol": await live_validator_fleet_supports_protocol(
+            session,
+            minimum_protocol=PAYOUT_RECEIPT_PROTOCOL,
+            bench_version=bench_version,
+            now=datetime.now(UTC),
+        ),
+    }
 
 
 def _remaining(deadline: float) -> float:
@@ -483,6 +519,18 @@ async def get_rollout_control(
             ),
         ) from exc
     active = int(state["active_version"])
+    degraded: list[str] = []
+    # Bounded on its own, before the heavy qualification loop, so a slow
+    # qualification read cannot starve it; an overrun names the section.
+    payout_coverage: dict[str, object] | None = None
+    try:
+        async with asyncio.timeout(_remaining(deadline)):
+            payout_coverage = await _payout_receipt_coverage(
+                session, bench_version=active
+            )
+    except TimeoutError:
+        await session.invalidate()
+        degraded.append("payout_receipt_coverage")
     # Above the active version AND at or above the floor. The second half is
     # not redundant when the ledger has no activation on record: `active` then
     # falls back to the floor, but a console that listed every shipped contract
@@ -493,7 +541,6 @@ async def get_rollout_control(
         for contract in contracts
         if contract.version > active and contract.version >= MIN_SCOREABLE_BENCH_VERSION
     ]
-    degraded: list[str] = []
     candidates: list[dict[str, object]] = []
     start_readiness: dict[int, tuple[bool, list[str]]] = {}
     lane_settings_cache: dict[str, InferenceConcurrencySettings] = {}
@@ -553,7 +600,7 @@ async def get_rollout_control(
         await session.invalidate()
         candidates = []
         start_readiness = {}
-        degraded = ["active_contract_candidates", "start_readiness"]
+        degraded.extend(["active_contract_candidates", "start_readiness"])
     return {
         **state,
         "contracts": [
@@ -571,6 +618,7 @@ async def get_rollout_control(
         ],
         "available_target_versions": targets,
         "active_contract_candidates": candidates,
+        "payout_receipt_coverage": payout_coverage,
         "degraded_sections": degraded,
     }
 

@@ -8429,6 +8429,20 @@ export const activeContractCandidateSchema = z.object({
   blocked_reason: z.string().nullable(),
 })
 
+// Payout receipt coverage of the active bench version (ditto-subnet #2661).
+// Report-only evidence for setting the validator's
+// MIN_PAYOUT_RECEIPT_BENCH_VERSION floor: how many canonical score rows carry a
+// verified payout receipt, and whether every live scorer of the version
+// reports heartbeat protocol 37 (the release that signs them).
+export const payoutReceiptCoverageSchema = z.object({
+  bench_version: z.number().int().positive(),
+  score_rows: z.number().int().nonnegative(),
+  score_rows_with_receipt: z.number().int().nonnegative(),
+  score_rows_without_receipt: z.number().int().nonnegative(),
+  required_protocol: z.number().int().positive(),
+  fleet_supports_protocol: z.boolean(),
+})
+
 export const benchmarkRolloutControlSchema = benchmarkRolloutStateSchema.extend({
   retry_diagnostics: z.array(z.object({
     agent_id: z.string().uuid(),
@@ -8444,6 +8458,9 @@ export const benchmarkRolloutControlSchema = benchmarkRolloutStateSchema.extend(
   contracts: z.array(benchmarkContractSchema),
   available_target_versions: z.array(z.number().int().positive()),
   active_contract_candidates: z.array(activeContractCandidateSchema),
+  // Nullish so an older Platform still parses; null with
+  // "payout_receipt_coverage" in degraded_sections when the read overran.
+  payout_receipt_coverage: payoutReceiptCoverageSchema.nullish().default(null),
   // Sections the platform bounded out of a slow read. Optional because a
   // platform deployed before the bounded read simply never sends it, and an
   // absent key means "nothing was omitted", not "unknown".

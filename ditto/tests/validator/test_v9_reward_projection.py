@@ -475,6 +475,7 @@ async def test_v9_receipt_survives_serialized_http_ledger_round_trip() -> None:
     config = SimpleNamespace(
         platform_api_url="https://platform.test",
         validator_hotkey=caller.ss58_address,
+        netuid=118,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         received = await PlatformClient(config, http, caller).get_ledger()  # type: ignore[arg-type]
@@ -612,6 +613,7 @@ async def test_v9_efficiency_factor_survives_serialized_http_ledger_round_trip()
     config = SimpleNamespace(
         platform_api_url="https://platform.test",
         validator_hotkey=caller.ss58_address,
+        netuid=118,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         received = await PlatformClient(config, http, caller).get_ledger()  # type: ignore[arg-type]
@@ -793,6 +795,7 @@ async def _served_ledger(
     config = SimpleNamespace(
         platform_api_url="https://platform.test",
         validator_hotkey=caller.ss58_address,
+        netuid=118,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         return await PlatformClient(config, http, caller).get_ledger()  # type: ignore[arg-type]
