@@ -145,8 +145,10 @@ locals {
       var.tools_head_v2_served_name,
     ] : [var.docpointer_base_served_name, var.docpointer_query_served_name]
     models = merge(
+      var.enable_executor ? {
+        executor = { source = "hippius", kind = "qwen35_pinned", repository = var.executor_model_repository, revision = var.executor_model_revision, sha256 = var.executor_model_sha256 }
+      } : {},
       {
-        executor         = { source = "hippius", kind = "qwen35_pinned", repository = var.executor_model_repository, revision = var.executor_model_revision, sha256 = var.executor_model_sha256 }
         tools_head       = { source = "hippius", kind = "qwen35_pinned", repository = var.tools_head_repository, revision = var.tools_head_revision, sha256 = var.tools_head_sha256 }
         cpm              = { source = "hippius", kind = "span_adapter", repository = var.cpm_repository, revision = var.cpm_revision, base = "cpm_base", sha256 = var.cpm_sha256, rule_sha256 = var.cpm_rule_sha256 }
         cpm_base         = { source = "huggingface", kind = "qwen35_pinned", repository = local.cpm_base_repository, revision = local.cpm_base_revision, sha256 = local.cpm_base_sha256 }

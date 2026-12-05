@@ -461,12 +461,13 @@ run "docpointer_v2_prod_shape" {
   }
   assert {
     condition = (
+      !contains(keys(local.executor_config.models), "executor") &&
       local.executor_config.models.docpointer_v2.revision == "v2-4b-merged" &&
       local.executor_config.models.docpointer_v2.sha256["model.safetensors.index.json"] == "dc1f9b1f04f580c196828b455251ec7f8f5d6521a90c9efeb03377ebc9945cee" &&
       local.executor_config.models.tools_head_v2.revision == "v2-0.6b-merged" &&
       local.executor_config.models.tools_head_v2.sha256["model.safetensors"] == "e7ff538e5e57f705320473aa908ab6355a2dec09c8708f9caad83ce6ec4cb777"
     )
-    error_message = "DocPointer v2 and Tools Head v2 are pinned file-by-file."
+    error_message = "DocPointer v2 and Tools Head v2 are pinned file-by-file, and the disabled executor is omitted."
   }
   assert {
     condition = (

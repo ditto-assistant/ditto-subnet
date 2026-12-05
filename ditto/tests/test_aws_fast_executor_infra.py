@@ -761,13 +761,17 @@ def test_sharded_doc_pointer_pulls_are_pinned_file_by_file(tmp_path: Path) -> No
 def test_every_model_is_pinned_by_sha256_in_terraform() -> None:
     # Tags on a public hub can be re-pushed: every pull, Hippius or Hugging
     # Face, checks every file it fetches against a reviewed pin.
-    base_models = re.search(r"models = merge\(\n\s*\{\n(.*?)\n\s*\},", MAIN, re.S)
+    exec_model = re.search(
+        r"var\.enable_executor \? \{\n(.*?)\n\s*\} : \{\},", MAIN, re.S
+    )
+    assert exec_model
+    base_models = re.search(r"\} : \{\},\n\s*\{\n(.*?)\n\s*\},", MAIN, re.S)
     assert base_models
     v2_models = re.search(r"docpointer_v2_models = \{\n(.*?)\n  \}\n", MAIN, re.S)
     assert v2_models
     lines = [
         line.strip()
-        for block in (base_models.group(1), v2_models.group(1))
+        for block in (exec_model.group(1), base_models.group(1), v2_models.group(1))
         for line in block.splitlines()
         if line.strip()
     ]
