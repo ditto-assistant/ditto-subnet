@@ -6307,7 +6307,9 @@ class TestPublicActivity:
         # one open-rollout read for the dueling-season gate on waiting rows,
         # and one page-bound lookup that labels finalized previous-era rows
         # era_changed (SN-485) instead of testing all history in the projection.
-        assert len(statements) <= 39
+        # Plus one primary-key read of the emission collector cursor, so a
+        # stalled pipeline marks crowned rows pipeline_paused (#2704).
+        assert len(statements) <= 40
         body = response.json()
         assert body["active_bench_version"] == _ERA
         assert body["desired_bench_version"] == _NEXT_ERA

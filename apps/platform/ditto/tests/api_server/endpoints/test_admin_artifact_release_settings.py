@@ -544,12 +544,10 @@ async def test_release_gate_flags_a_cursor_that_stopped_moving(
     """#2704: a stalled collector must read differently from a current one."""
     from sqlalchemy import update
 
-    from ditto.api_server.source_emission_collector import (
-        SOURCE_EMISSION_CURSOR_STALL_SECONDS,
-        SourceEmissionCollector,
-    )
+    from ditto.api_server.source_emission_collector import SourceEmissionCollector
     from ditto.db.models import SourceEmissionCollectorCursor
     from ditto.db.queries.source_emission_collector import (
+        SOURCE_EMISSION_CURSOR_STALL_SECONDS,
         advance_source_emission_cursor,
     )
 

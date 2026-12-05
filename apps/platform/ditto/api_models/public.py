@@ -685,6 +685,30 @@ class PublicArtifactRelease(BaseModel):
             ),
         ),
     ] = "public"
+    pipeline_paused: Annotated[
+        bool,
+        Field(
+            default=False,
+            description=(
+                "True while the subnet-wide pipeline that confirms winner "
+                "emissions has paused (its chain cursor has not advanced for "
+                "an hour), for a crowned submission still awaiting that "
+                "confirmation. The release clock cannot start until the "
+                "pipeline resumes; nothing is wrong with this submission. "
+                "False otherwise, including on a Platform that predates the "
+                "field."
+            ),
+        ),
+    ] = False
+    pipeline_paused_since: Annotated[
+        datetime | None,
+        Field(
+            default=None,
+            description=(
+                "When the paused pipeline last advanced. Set only with pipeline_paused."
+            ),
+        ),
+    ] = None
     bench_version: Annotated[int | None, Field(default=None, ge=1)] = None
     score_quorum: Annotated[int, Field(default=3, ge=1)] = 3
     embargo_hours: Annotated[int, Field(default=6, ge=1)] = 6
