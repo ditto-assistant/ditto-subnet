@@ -65,6 +65,9 @@ from ditto.api_models.validator_confirmation import (
     V9ConfirmationScorerRequest,
     V9ConfirmationScorerResult,
 )
+from ditto.validator.cathedral_attestation import (
+    verify_score_report_enclave_attestation,
+)
 from ditto.validator.config import (
     LEASE_REPORT_MARGIN_SECONDS,
     lease_budget_seconds,
@@ -1810,6 +1813,7 @@ class DittobenchClient:
         ticket_deadline: datetime | None = None,
         benchmark_runtime: BenchmarkRuntimeSettings | None = None,
         dueling_slice: DuelingSlice | None = None,
+        expected_relay_receipt_set_sha256: str | None = None,
     ) -> ScoreReport:
         """Score a submission by its presigned tarball URL (mode B).
 
@@ -1874,6 +1878,13 @@ class DittobenchClient:
             expected_bench_version=bench_version,
             ticket_deadline=ticket_deadline,
             dueling_slice=dueling_slice,
+            expected_agent_id=(
+                str(inference_agent_id) if inference_agent_id is not None else None
+            ),
+            expected_screened_image_sha256=screened_image_sha256 or tarball_sha256,
+            expected_dataset_sha256=dataset_sha256,
+            expected_seed=seed,
+            expected_relay_receipt_set_sha256=expected_relay_receipt_set_sha256,
         )
 
     async def run_generator_round(
@@ -2182,6 +2193,11 @@ class DittobenchClient:
         expected_bench_version: int,
         ticket_deadline: datetime | None = None,
         dueling_slice: DuelingSlice | None = None,
+        expected_agent_id: str | None = None,
+        expected_screened_image_sha256: str | None = None,
+        expected_dataset_sha256: str | None = None,
+        expected_seed: int | str | None = None,
+        expected_relay_receipt_set_sha256: str | None = None,
     ) -> ScoreReport:
         """:meth:`_poll` plus dueling verification, with a failed run's
         harness memory on its error.
@@ -2203,6 +2219,59 @@ class DittobenchClient:
                 verify_dueling_report(
                     report, dueling_slice, bench_version=expected_bench_version
                 )
+            attest_mode = getattr(self._config, "cathedral_attestation_mode", "off")
+            if attest_mode in {"shadow", "enforce"}:
+                verdict = verify_score_report_enclave_attestation(
+                    report,
+                    cert_bundle_path=self._config.cathedral_cert_bundle_path,
+                    approved_measurements_path=(
+                        self._config.cathedral_approved_measurements_path
+                    ),
+                    expected_bench_version=expected_bench_version,
+                    expected_agent_id=expected_agent_id,
+                    expected_screened_image_sha256=expected_screened_image_sha256,
+                    expected_dataset_sha256=expected_dataset_sha256,
+                    expected_seed=expected_seed,
+                    expected_egress_policy_sha256=(
+                        self._config.cathedral_egress_policy_sha256
+                    ),
+                    expected_relay_receipt_set_sha256=(
+                        expected_relay_receipt_set_sha256
+                    ),
+                    pinned_ark_sha256=self._config.cathedral_ark_sha256,
+                    pinned_measurements_pubkey_hex=(
+                        self._config.cathedral_measurements_pubkey_hex
+                    ),
+                    expected_dueling_slice_sha256=(
+                        dueling_slice.expected_slice_sha256
+                        if dueling_slice is not None
+                        else ""
+                    ),
+                )
+                if verdict.passed:
+                    logger.info(
+                        "run %s: cathedral enclave attestation PASS (%s) "
+                        "hotel=%s commitment=%s",
+                        run_id,
+                        attest_mode,
+                        verdict.hotel_id,
+                        verdict.commitment_sha256,
+                    )
+                else:
+                    logger.warning(
+                        "run %s: cathedral enclave attestation FAIL (%s) "
+                        "code=%s detail=%s",
+                        run_id,
+                        attest_mode,
+                        verdict.code,
+                        verdict.detail,
+                    )
+                    if attest_mode == "enforce":
+                        raise ValidatorInfrastructureError(
+                            f"cathedral enclave attestation failed: "
+                            f"{verdict.code}: {verdict.detail}",
+                            code="enclave_attestation_failed",
+                        )
             return report
         except DittobenchError as failed:
             failed.harness_memory = self._harness_memory.pop(run_id, None)
