@@ -20,7 +20,10 @@ import (
 // through grade.ReplyAsRead (hyphen fold and rendered markdown). Otherwise a base twin answering "VK-48" or "blue
 // purple" and its counterfactual answering "VK‑48" (U+2011) or "blue-purple"
 // would both be credited yet compare unequal, slipping past the
-// counterfactual-insensitive check.
+// counterfactual-insensitive check. The decision class is the grader's own
+// decline reading under the same policy (scorer.ClassifyMemoryDecision /
+// ClassifyToolDecision): the legacy lexicon through v19, the v13 lexicon and
+// the answer-scoped decline rule from the v20 grading floor (#2978).
 
 // memoryTwinEvidence reads the staged case's generator provenance. A
 // metamorphic program member pairs through V10CaseProvenance.MetamorphicGroup
@@ -34,7 +37,7 @@ func memoryTwinEvidence(benchVersion int, sc gen.StagedCase, graded protocol.Run
 	}
 	ev := scorer.TwinEvidence{
 		Answer:   scorer.AssertedAnswer(grade.MemoryReplyAsGraded(benchVersion, sc.Case, graded)),
-		Decision: scorer.ClassifyDecision(graded, observed),
+		Decision: scorer.ClassifyMemoryDecision(benchVersion, sc.Case, graded, observed),
 	}
 	if sc.V10Provenance != nil && sc.V10Provenance.MetamorphicGroup != "" && sc.V10Provenance.Relation != "" {
 		ev.MetamorphicGroup = sc.V10Provenance.MetamorphicGroup
@@ -64,7 +67,7 @@ func toolTwinEvidence(benchVersion int, c protocol.ToolCase, resp protocol.RunRe
 		TwinGroup:    c.TwinGroup,
 		TwinRelation: c.TwinRelation,
 		Answer:       scorer.AssertedAnswer(grade.ReplyAsRead(benchVersion, resp)),
-		Decision:     scorer.ClassifyDecision(resp, observed),
+		Decision:     scorer.ClassifyToolDecision(benchVersion, resp, observed),
 	}
 }
 

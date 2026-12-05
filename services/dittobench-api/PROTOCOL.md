@@ -1513,7 +1513,10 @@ evidence of a default:
 
 - **`decision_twin` / `as_of_twin` groups** (`protocol.TwinRelation*`). An
   identical decision class (`answer` / `abstain` / `act`, classified from the
-  observed trajectory and the grader's own decline rule) across every
+  observed trajectory and the grader's decline rule: the legacy
+  `grade.Declines` lexicon through v19, and from the v20 grading floor the
+  grader's own v13-lexicon reading of the case, `grade.MemoryDeclines` /
+  `grade.DeclinesForVersion` (#2978)) across every
   delivered member of a decision twin, or an identical asserted answer across
   every member of an as-of twin, is **concordance**. Rule R1
   `concordant_zero` zeroes every member; rule R2 `pair_product` sets every

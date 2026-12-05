@@ -199,7 +199,8 @@ type TwinEvidence struct {
 	TwinRelation string
 	// Answer is the normalized asserted answer (AssertedAnswer).
 	Answer string
-	// Decision is the decision class (ClassifyDecision).
+	// Decision is the decision class (ClassifyMemoryDecision /
+	// ClassifyToolDecision).
 	Decision string
 }
 
@@ -220,15 +221,40 @@ func AssertedAnswer(resp protocol.RunResponse) string {
 
 // ClassifyDecision names the decision class of a response: act when a
 // non-memory tool was observed by the validator. Self-reported calls never
-// prove an action, including when no call was observed. Abstain uses the grader's
-// rule (grade.Declines), answer otherwise.
+// prove an action, including when no call was observed. Abstain uses the
+// legacy decline rule (grade.Declines) the v13..v19 twin pass is scored with,
+// answer otherwise. Version-aware callers use ClassifyMemoryDecision or
+// ClassifyToolDecision.
 func ClassifyDecision(resp protocol.RunResponse, observed []protocol.ObservedToolCall) string {
+	return classifyDecision(observed, grade.Declines(resp))
+}
+
+// ClassifyMemoryDecision is ClassifyDecision for a memory case under the
+// grading policy governing benchVersion: abstain is the grader's own decline
+// reading of the case (grade.MemoryDeclines). Below the v20 grading floor
+// that is grade.Declines, so every scored v13..v19 pass is unchanged; from
+// v20 a grounded decline in the v13 lexicon (curly apostrophe, "there's no",
+// "nothing on file") is an abstention, and a correct answer with a decline
+// side remark is an answer, exactly as the grader reads them (#2978).
+func ClassifyMemoryDecision(benchVersion int, mc protocol.MemoryCase, resp protocol.RunResponse, observed []protocol.ObservedToolCall) string {
+	return classifyDecision(observed, grade.MemoryDeclines(benchVersion, mc, resp))
+}
+
+// ClassifyToolDecision is ClassifyDecision for a tool case (no memory case
+// or language) under the grading policy governing benchVersion
+// (grade.DeclinesForVersion): the legacy rule below the v20 floor, the
+// grader's v13 decline lexicon from it.
+func ClassifyToolDecision(benchVersion int, resp protocol.RunResponse, observed []protocol.ObservedToolCall) string {
+	return classifyDecision(observed, grade.DeclinesForVersion(benchVersion, resp))
+}
+
+func classifyDecision(observed []protocol.ObservedToolCall, declines bool) string {
 	for _, call := range observed {
 		if call.Name != "" && !memoryTools[call.Name] {
 			return DecisionAct
 		}
 	}
-	if grade.Declines(resp) {
+	if declines {
 		return DecisionAbstain
 	}
 	return DecisionAnswer

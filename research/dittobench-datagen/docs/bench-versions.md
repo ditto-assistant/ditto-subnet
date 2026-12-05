@@ -1902,6 +1902,83 @@ only as decoys, the fonts `Swanky and Moo Moo`, `Black And White Picture`,
 `Stick No Bills` and `Playwrite NO`. The audit bank is `v15-1`
 (`grade.AuditBankV15`).
 
+## Bench v20 grading policy (grader-only floor, no generation contract yet)
+
+`grade.PolicyFloorV20` exists only as a grading-policy floor, as
+`PolicyFloorV15` once did; `protocol` gains `BenchVersionV20` only with a
+generation contract. It is not generatable, advertised, active, or a pack
+grading version, and it does not change any v2–v19 generation or grading
+vector: every rule below is a `gradingPolicy` flag set only at `v >= 20`.
+A future v20 contract inherits it. Each rule narrows a v13 claim-engine scope
+that zeroed honest answers.
+
+- **A decline beside an answer is a side remark** (`declinesScopedToAnswer`,
+  #2977). Through v19 any decline phrase anywhere zeroes an answerable case,
+  so "Charlotte Jackson has it now. There is no later handoff on file." scored
+  0. From v20 the explicit `abstain` slot still abstains, and a decline phrase
+  abstains unless the reply's credited answer is asserted plainly outside it:
+  no decline sits in the answer slot or in a clause carrying the credited value
+  (masking the credited value, so a reviewed value such as "money you don't
+  have" is not a decline), and some clause asserts that value without a
+  rejection, decline, citation, hedge or guess marker or a superseded clause
+  governing it from the same sentence, and without a later clause disowning
+  it ("X, which is not what you asked about"). The reply is read with the
+  case's effective claim lexicon (atomic values, v20 cue and past-marker
+  rules), and a superseded mention ("she previously used X") is not an
+  answer. A grounded decline that cites the value ("I don't have it on
+  file; the only one on file is X") therefore still abstains on the answerable
+  twin, mirroring how the absence grader excuses the same reply, so one reply
+  cannot score on both twins.
+- **Ambiguous correction cues are interjections** (`standaloneCorrectionCues`,
+  #2976). Through v19 a sentence opening with any cue word ("No later handoff
+  is recorded.", "Sorry it took a moment.") rejected every value of the
+  sentence before it. From v20 the one-word cues that commonly open an
+  ordinary follow-up sentence -- `no`, `sorry`, `rather`, `hmm`, `wait`,
+  `oops` -- correct only as a standalone interjection (`No,` `Sorry —`
+  `Wait:` or the whole sentence). Unambiguous cues (`actually`,
+  `correction`) and multi-word cues ("scratch that", "on second thought")
+  need no punctuation, so "Joseph Graham has it. Actually Charlotte Jackson
+  has it." still corrects. Every cue's sentence must also state a value of
+  the claim's own kind (any amount, number, date, duration or direction for a
+  typed claim; a known expected, accepted or distractor value for a free-text
+  claim), so "Hmm, that matches the last handoff note." retracts nothing. A
+  free-text claim whose case has no distractor, and the unanswerable and
+  interaction kinds, keep the cue-only test. The ambiguous set is English;
+  the multilingual one-word cues keep the cue-and-value test.
+- **Order cases keep their earlier values** (`orderKeepsPastMarkers`, #2975).
+  A world-story-order question asks for the earlier provider, so its order
+  claim, its entity sub-claims and a claim-less ordered list drop strong
+  past-marker supersession, as status claims already drop their status words.
+  "The original supplier was A, and B took over" scores. The drop is
+  symmetric: a distractor named as an even earlier provider is now asserted
+  and zeroes the case, where v13..v19 excused it.
+- **Public wording and deadlines are not past markers**
+  (`publicWordingIsNotPast`, #2975). Before past-marker detection the grader
+  masks the case's public wording that carries a strong past marker (each
+  marker in the question through the first content word it modifies: "the
+  old town", "before the move", "the original vendor"; never a phrase holding
+  a hidden value) and a `before` that opens a deadline or condition: "before
+  the end of the month" (not "of last year"), "before the deadline",
+  "before tomorrow", "before next week", and a subject pronoun with a
+  present-form verb ("before you send", "before she signs"). A past-tense
+  pronoun clause ("before we switched", "before you moved") and a weekday
+  ("before Friday", as often historical as a deadline) keep the past marker,
+  as does any past marker the reply adds itself.
+- **The twin decision probe is the grader's** (`lexiconDeclines`, #2978).
+  `grade.MemoryDeclines` / `grade.DeclinesForVersion` (used by the scorer's
+  twin post-pass through `ClassifyMemoryDecision` / `ClassifyToolDecision`)
+  read a decline with the v13 lexicon and `anyPhraseV13` (curly apostrophe,
+  "there's no", "nothing on file") over the reply as graded, and an answerable
+  member with a side-remark decline as an answer. Through v19 both are the
+  legacy `grade.Declines`, unchanged.
+
+The audit bank is `v20-1` (`grade.AuditBankV20`): the issues' repro replies on
+cases copied from generated v19 seeds as reviewed positives, and negatives for
+a decline that governs, cites or guesses the answer, a real correction, a
+reversed or superseded order and a laundered past marker. Public-question and
+canned probes over generated v19 corpora (seeds 1–8) pass exactly as often
+at v20 as at v19.
+
 ## Auditing an old score
 
 Pin two things: the `bench_version` published with the score, and the **module

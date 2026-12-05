@@ -720,3 +720,22 @@ func TestSyntheticRobustnessV15BankIsClean(t *testing.T) {
 		t.Fatalf("v15 bank not clean: failed=%v report=%+v", report.FailedChecks, report)
 	}
 }
+
+// TestSyntheticRobustnessV20BankIsClean runs the v20 bank under the v20
+// policy: the #2975/#2976/#2977 repro replies score and their negatives (a
+// decline governing, citing or guessing the answer, a real correction, a
+// reversed or superseded order, a laundered past marker) stay at 0, on top of
+// every v15 check.
+func TestSyntheticRobustnessV20BankIsClean(t *testing.T) {
+	report, err := syntheticRobustnessAudit(grade.PolicyFloorV20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bank := grade.AuditBankV20()
+	if report.BankVersion != bank.Version || report.ReviewedPositives != len(bank.Positives) || report.NegativeChecks != len(bank.Negatives) {
+		t.Fatalf("wrong or partial bank: %+v", report)
+	}
+	if !report.CoverageOK || !report.WithinLimits || report.NegativeFailures != 0 || report.ReviewedPositiveFailures != 0 || report.PositiveFailures != 0 {
+		t.Fatalf("v20 bank not clean: failed=%v report=%+v", report.FailedChecks, report)
+	}
+}

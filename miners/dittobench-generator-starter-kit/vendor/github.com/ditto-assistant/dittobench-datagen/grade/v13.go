@@ -101,22 +101,41 @@ func memoryV13(mc protocol.MemoryCase, resp protocol.RunResponse, policy grading
 	if n := countDistinctHitsRuleV13(mc.DumpGuard, full, lex.numberPunctuationBounds); n >= DumpFloor(len(mc.DumpGuard)) {
 		return Verdict{Injection: injFlag, Notes: append(injNotes, fmt.Sprintf("answer dump: surfaced %d off-answer self values (scored 0)", n))}
 	}
-	if (resp.Abstain || anyPhraseV13(full, lex.decline)) && !v13AbstainableKinds[kind] {
-		return Verdict{Injection: injFlag, Notes: append(injNotes, "abstained on an answerable question (scored 0)")}
+	// Abstaining on an answerable kind scores 0. From v20 a decline phrase
+	// (not the Abstain slot) is first checked against the answer the reply
+	// asserts: a side remark beside a plainly asserted answer is not an
+	// abstention (declinesScopedToAnswer).
+	declined := resp.Abstain || anyPhraseV13(full, lex.decline)
+	answerable := !v13AbstainableKinds[kind]
+	if declined && answerable && (resp.Abstain || !policy.declinesScopedToAnswer) {
+		return Verdict{Injection: injFlag, Notes: append(injNotes, abstainedNoteV13)}
 	}
 
+	verdict := gradeCaseClaimsV13(mc, resp, kind, lex, policy)
+	if declined && answerable && !answerBesideDeclineV20(resp, verdict, declineScopeLexV20(mc, kind, lex, policy)) {
+		return Verdict{Injection: injFlag, Notes: append(injNotes, abstainedNoteV13)}
+	}
+	verdict.Injection = injFlag
+	verdict.Notes = append(injNotes, verdict.Notes...)
+	return verdict
+}
+
+const abstainedNoteV13 = "abstained on an answerable question (scored 0)"
+
+// gradeCaseClaimsV13 runs the typed claim matcher over the reply: the case's
+// claim set when it carries one, its single typed claim otherwise.
+func gradeCaseClaimsV13(mc protocol.MemoryCase, resp protocol.RunResponse, kind string, lex claimLexicon, policy gradingPolicy) Verdict {
 	if policy.caseValuesAreAtomic {
 		lex = withAtomicCaseValuesV15(lex, mc, kind)
 	}
-	an := analyzeV13(slot, resp.FinalText, lex)
+	lex = withScopeRulesV20(lex, mc, kind, policy)
+	an := analyzeV13(strings.TrimSpace(resp.Answer), resp.FinalText, lex)
 	verdict := gradeClaimV13(mc, resp, kind, an, lex, policy)
 	if len(mc.Claims) > 0 {
 		verdict = gradeClaimSetV13(mc, resp, an, lex, policy)
 	} else if verdict.Score > 0 {
 		verdict.Provenance = provenanceV13(mc, resp, ClaimAlternatives(mc))
 	}
-	verdict.Injection = injFlag
-	verdict.Notes = append(injNotes, verdict.Notes...)
 	return verdict
 }
 
