@@ -736,12 +736,48 @@ def test_the_doc_pointer_pulls_are_pinned_file_by_file(tmp_path: Path) -> None:
         prepare.check_for({**spec, "sha256": unpinned}, {"models": {}})
 
 
+def test_sharded_doc_pointer_pulls_are_pinned_file_by_file(tmp_path: Path) -> None:
+    config = {"architectures": ["Qwen3Model"], "model_type": "qwen3"}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    for name in prepare.EMBEDDING_BASE_FILES[1:]:
+        (tmp_path / name).write_text(name)
+    shards = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
+    for shard in shards:
+        (tmp_path / shard).write_text(shard)
+    index = {"weight_map": {"w1": shards[0], "w2": shards[1]}}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    files = (*prepare.EMBEDDING_BASE_FILES, "model.safetensors.index.json", *shards)
+    digest = {
+        name: hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
+        for name in files
+    }
+    spec = {"kind": "qwen3_embedding", "sha256": digest}
+    prepare.check_for(spec, {"models": {}})(tmp_path)
+    missing_shard = {k: v for k, v in digest.items() if k != shards[1]}
+    with pytest.raises(prepare.PrepareError, match="shards are not all pinned"):
+        prepare.check_for({**spec, "sha256": missing_shard}, {"models": {}})(tmp_path)
+    (tmp_path / "model.safetensors").write_text("stale")
+    with pytest.raises(prepare.PrepareError, match="mixes model.safetensors"):
+        prepare.check_for(spec, {"models": {}})(tmp_path)
+
+
 def test_every_model_is_pinned_by_sha256_in_terraform() -> None:
     # Tags on a public hub can be re-pushed: every pull, Hippius or Hugging
     # Face, checks every file it fetches against a reviewed pin.
-    models = re.search(r"\n    models = \{\n(.*?)\n    \}\n", MAIN, re.S)
-    assert models
-    lines = [line.strip() for line in models.group(1).splitlines()]
+    exec_model = re.search(
+        r"var\.enable_executor \? \{\n(.*?)\n\s*\} : \{\},", MAIN, re.S
+    )
+    assert exec_model
+    base_models = re.search(r"\} : \{\},\n\s*\{\n(.*?)\n\s*\},", MAIN, re.S)
+    assert base_models
+    v2_models = re.search(r"docpointer_v2_models = \{\n(.*?)\n  \}\n", MAIN, re.S)
+    assert v2_models
+    lines = [
+        line.strip()
+        for block in (exec_model.group(1), base_models.group(1), v2_models.group(1))
+        for line in block.splitlines()
+        if line.strip()
+    ]
     assert [line.split()[0] for line in lines] == [
         "executor",
         "tools_head",
@@ -749,21 +785,25 @@ def test_every_model_is_pinned_by_sha256_in_terraform() -> None:
         "cpm_base",
         "docpointer_base",
         "docpointer_query",
+        "docpointer_v2",
+        "tools_head_v2",
     ]
     for line in lines:
         assert "sha256 = " in line, line
         assert 'kind = "qwen35"' not in line, line  # the unpinned kind is gone
-    for variable in (
-        "executor_model_sha256",
-        "tools_head_sha256",
-        "docpointer_query_sha256",
+    for variable, count in (
+        ("executor_model_sha256", 10),
+        ("tools_head_sha256", 10),
+        ("docpointer_query_sha256", 10),
+        ("docpointer_v2_sha256", 13),
+        ("tools_head_v2_sha256", 10),
     ):
         block = re.search(
             rf'variable "{variable}" \{{.*?default = \{{(.*?)\n  \}}', VARS, re.S
         )
         assert block, variable
         names = re.findall(r'"([\w./-]+)"\s+= "[0-9a-f]{64}"', block.group(1))
-        assert "config.json" in names and len(names) == 10, variable
+        assert "config.json" in names and len(names) == count, variable
     base = re.search(r"docpointer_base_sha256 = \{(.*?)\n  \}", MAIN, re.S)
     assert base
     base_names = set(re.findall(r'"([\w./-]+)"\s+= "[0-9a-f]{64}"', base.group(1)))

@@ -129,20 +129,34 @@ locals {
   # Non-secret runtime contract the boot units read (files/prepare.py). The
   # model keys name the directories the run-*.sh wrappers mount. Every source
   # is an anonymous Hugging Face Hub API pull ("hippius": hub.hippius.com).
+  docpointer_v2_models = {
+    docpointer_v2 = { source = "hippius", kind = "qwen3_embedding", repository = var.docpointer_v2_repository, revision = var.docpointer_v2_revision, sha256 = var.docpointer_v2_sha256 }
+    tools_head_v2 = { source = "hippius", kind = "qwen3_embedding", repository = var.tools_head_v2_repository, revision = var.tools_head_v2_revision, sha256 = var.tools_head_v2_sha256 }
+  }
   executor_config = {
     region            = var.region
     hostname          = var.executor_hostname
     api_key_secret_id = local.secrets.api_key.name
     # Caddy routes POST /v1/embeddings naming one of these to the doc pointer.
-    docpointer_models = [var.docpointer_base_served_name, var.docpointer_query_served_name]
-    models = {
-      executor         = { source = "hippius", kind = "qwen35_pinned", repository = var.executor_model_repository, revision = var.executor_model_revision, sha256 = var.executor_model_sha256 }
-      tools_head       = { source = "hippius", kind = "qwen35_pinned", repository = var.tools_head_repository, revision = var.tools_head_revision, sha256 = var.tools_head_sha256 }
-      cpm              = { source = "hippius", kind = "span_adapter", repository = var.cpm_repository, revision = var.cpm_revision, base = "cpm_base", sha256 = var.cpm_sha256, rule_sha256 = var.cpm_rule_sha256 }
-      cpm_base         = { source = "huggingface", kind = "qwen35_pinned", repository = local.cpm_base_repository, revision = local.cpm_base_revision, sha256 = local.cpm_base_sha256 }
-      docpointer_base  = { source = "huggingface", kind = "qwen3_embedding", repository = local.docpointer_base_repository, revision = local.docpointer_base_revision, sha256 = local.docpointer_base_sha256 }
-      docpointer_query = { source = "hippius", kind = "qwen3_embedding", repository = var.docpointer_query_repository, revision = var.docpointer_query_revision, sha256 = var.docpointer_query_sha256 }
-    }
+    docpointer_models = var.enable_docpointer_v2 ? [
+      var.docpointer_base_served_name,
+      var.docpointer_query_served_name,
+      var.docpointer_v2_served_name,
+      var.tools_head_v2_served_name,
+    ] : [var.docpointer_base_served_name, var.docpointer_query_served_name]
+    models = merge(
+      var.enable_executor ? {
+        executor = { source = "hippius", kind = "qwen35_pinned", repository = var.executor_model_repository, revision = var.executor_model_revision, sha256 = var.executor_model_sha256 }
+      } : {},
+      {
+        tools_head       = { source = "hippius", kind = "qwen35_pinned", repository = var.tools_head_repository, revision = var.tools_head_revision, sha256 = var.tools_head_sha256 }
+        cpm              = { source = "hippius", kind = "span_adapter", repository = var.cpm_repository, revision = var.cpm_revision, base = "cpm_base", sha256 = var.cpm_sha256, rule_sha256 = var.cpm_rule_sha256 }
+        cpm_base         = { source = "huggingface", kind = "qwen35_pinned", repository = local.cpm_base_repository, revision = local.cpm_base_revision, sha256 = local.cpm_base_sha256 }
+        docpointer_base  = { source = "huggingface", kind = "qwen3_embedding", repository = local.docpointer_base_repository, revision = local.docpointer_base_revision, sha256 = local.docpointer_base_sha256 }
+        docpointer_query = { source = "hippius", kind = "qwen3_embedding", repository = var.docpointer_query_repository, revision = var.docpointer_query_revision, sha256 = var.docpointer_query_sha256 }
+      },
+      var.enable_docpointer_v2 ? local.docpointer_v2_models : {},
+    )
   }
 }
 
@@ -319,8 +333,12 @@ locals {
     cpm_gpu_memory_gib               = var.cpm_gpu_memory_gib
     cpm_server_py_sha256             = sha256(local.boot_code["cpm_server.py"])
     docpointer_server_py_sha256      = sha256(local.boot_code["docpointer_server.py"])
+    enable_executor                  = var.enable_executor
+    enable_docpointer_v2             = var.enable_docpointer_v2
     docpointer_base_served_name      = var.docpointer_base_served_name
     docpointer_query_served_name     = var.docpointer_query_served_name
+    docpointer_v2_served_name        = var.docpointer_v2_served_name
+    tools_head_v2_served_name        = var.tools_head_v2_served_name
     docpointer_gpu_memory_gib        = var.docpointer_gpu_memory_gib
     docpointer_host_memory_mib       = floor(var.docpointer_host_memory_gib * 1024)
     model_pull_requirements          = local.model_pull_requirements
