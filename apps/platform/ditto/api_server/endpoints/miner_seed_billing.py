@@ -32,7 +32,9 @@ from ditto.db.queries.miner_seed_billing import (
     get_seed_billing_settings,
     latest_miner_seed_balance_exhaustion,
     list_recent_seed_runs,
+    lock_miner_seed_billing_user,
     resolve_active_ditto_link_for_hotkey,
+    sum_miner_billed_seed_committed,
     sum_miner_billed_seed_spend,
     upsert_seed_billing_settings,
 )
@@ -65,6 +67,7 @@ async def _build_response(
     per_run_cap = platform_cap
     daily_cap: int | None = None
     spent_24h = 0
+    committed_24h = 0
     runs_24h = 0
     spent_30d = 0
     runs_30d = 0
@@ -87,6 +90,12 @@ async def _build_response(
             ditto_user_id=link.ditto_user_id,
             since=now - timedelta(hours=24),
         )
+        committed_24h = await sum_miner_billed_seed_committed(
+            session,
+            ditto_user_id=link.ditto_user_id,
+            since=now - timedelta(hours=24),
+            now=now,
+        )
         spent_30d, runs_30d = await sum_miner_billed_seed_spend(
             session,
             ditto_user_id=link.ditto_user_id,
@@ -108,7 +117,7 @@ async def _build_response(
             ineligible_reason = "spend_consent_missing"
         elif per_run_cap <= 0:
             ineligible_reason = "per_run_cap_zero"
-        elif daily_cap is not None and spent_24h >= daily_cap:
+        elif daily_cap is not None and committed_24h >= daily_cap:
             ineligible_reason = "daily_cap_reached"
 
     recent_records = await list_recent_seed_runs(
@@ -216,13 +225,12 @@ async def update_my_seed_billing(
                 status_code=409,
                 detail="link a Ditto account before configuring POST /seed spend caps",
             )
+        await lock_miner_seed_billing_user(session, ditto_user_id=link.ditto_user_id)
         await upsert_seed_billing_settings(
             session,
             ditto_user_id=link.ditto_user_id,
             per_run_cap_microusd=(
-                body.per_run_cap_microusd
-                if update_per_run and body.per_run_cap_microusd is not None
-                else platform_cap
+                body.per_run_cap_microusd if update_per_run else platform_cap
             ),
             daily_cap_microusd=body.daily_cap_microusd if update_daily else None,
             updated_by_hotkey=row.miner_hotkey,

@@ -89,9 +89,9 @@ class MinerSeedBillingUpdateRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    per_run_cap_microusd: (
-        Annotated[int, Field(ge=0, le=MAX_SEED_COST_CEILING_MICROUSD)] | None
-    ) = None
+    per_run_cap_microusd: Annotated[
+        int, Field(ge=0, le=MAX_SEED_COST_CEILING_MICROUSD)
+    ] = 0
     daily_cap_microusd: (
         Annotated[int, Field(ge=0, le=MAX_SEED_DAILY_CAP_MICROUSD)] | None
     ) = None
@@ -105,9 +105,4 @@ class MinerSeedBillingUpdateRequest(BaseModel):
             raise ValueError(
                 "at least one of per_run_cap_microusd or daily_cap_microusd is required"
             )
-        if (
-            "per_run_cap_microusd" in self.model_fields_set
-            and self.per_run_cap_microusd is None
-        ):
-            raise ValueError("per_run_cap_microusd cannot be null")
         return self

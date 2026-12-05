@@ -58,42 +58,43 @@ _BILLING_CHECK_SQL = (
 
 
 def upgrade() -> None:
-    op.create_table(
-        "miner_seed_billing_settings",
-        sa.Column("ditto_user_id", sa.Text(), nullable=False),
-        sa.Column(
-            "per_run_cap_microusd",
-            sa.BigInteger(),
-            nullable=False,
-            server_default=sa.text("500000"),
-        ),
-        sa.Column("daily_cap_microusd", sa.BigInteger(), nullable=True),
-        sa.Column(
-            "updated_at",
-            sa.TIMESTAMP(timezone=True),
-            nullable=False,
-            server_default=sa.func.now(),
-        ),
-        sa.Column("updated_by_hotkey", sa.Text(), nullable=True),
-        sa.PrimaryKeyConstraint(
-            "ditto_user_id", name=op.f("pk_miner_seed_billing_settings")
-        ),
-        sa.CheckConstraint(
-            "length(ditto_user_id) BETWEEN 1 AND 128",
-            name=op.f("ck_miner_seed_billing_settings_user_id_len"),
-        ),
-        sa.CheckConstraint(
-            "per_run_cap_microusd >= 0 AND per_run_cap_microusd <= 10000000",
-            name=op.f("ck_miner_seed_billing_settings_per_run_cap"),
-        ),
-        sa.CheckConstraint(
-            "daily_cap_microusd IS NULL OR "
-            "(daily_cap_microusd >= 0 AND daily_cap_microusd <= 1000000000)",
-            name=op.f("ck_miner_seed_billing_settings_daily_cap"),
-        ),
-    )
-
     bind = op.get_bind()
+    if not sa.inspect(bind).has_table("miner_seed_billing_settings"):
+        op.create_table(
+            "miner_seed_billing_settings",
+            sa.Column("ditto_user_id", sa.Text(), nullable=False),
+            sa.Column(
+                "per_run_cap_microusd",
+                sa.BigInteger(),
+                nullable=False,
+                server_default=sa.text("500000"),
+            ),
+            sa.Column("daily_cap_microusd", sa.BigInteger(), nullable=True),
+            sa.Column(
+                "updated_at",
+                sa.TIMESTAMP(timezone=True),
+                nullable=False,
+                server_default=sa.func.now(),
+            ),
+            sa.Column("updated_by_hotkey", sa.Text(), nullable=True),
+            sa.PrimaryKeyConstraint(
+                "ditto_user_id", name=op.f("pk_miner_seed_billing_settings")
+            ),
+            sa.CheckConstraint(
+                "length(ditto_user_id) BETWEEN 1 AND 128",
+                name=op.f("ck_miner_seed_billing_settings_user_id_len"),
+            ),
+            sa.CheckConstraint(
+                "per_run_cap_microusd >= 0 AND per_run_cap_microusd <= 10000000",
+                name=op.f("ck_miner_seed_billing_settings_per_run_cap"),
+            ),
+            sa.CheckConstraint(
+                "daily_cap_microusd IS NULL OR "
+                "(daily_cap_microusd >= 0 AND daily_cap_microusd <= 1000000000)",
+                name=op.f("ck_miner_seed_billing_settings_daily_cap"),
+            ),
+        )
+
     adds = ", ".join(
         f"ADD COLUMN IF NOT EXISTS {name} {sql}" for name, sql in _GRANT_COLUMNS
     )

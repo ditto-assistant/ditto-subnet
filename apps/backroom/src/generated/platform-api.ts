@@ -34806,8 +34806,11 @@ export interface components {
         MinerSeedBillingUpdateRequest: {
             /** Daily Cap Microusd */
             daily_cap_microusd?: number | null;
-            /** Per Run Cap Microusd */
-            per_run_cap_microusd?: number | null;
+            /**
+             * Per Run Cap Microusd
+             * @default 0
+             */
+            per_run_cap_microusd: number;
         };
         /** MinerSessionView */
         MinerSessionView: {

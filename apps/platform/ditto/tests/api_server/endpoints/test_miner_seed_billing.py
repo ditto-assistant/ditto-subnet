@@ -569,6 +569,25 @@ async def test_me_seed_billing_get_put_and_cost_history(
         assert cleared.status_code == 200
         assert cleared.json()["balance_paused"] is False
 
+        # Live reservation (300k ceiling + 68.8k settled = 368.8k) triggers
+        # daily_cap_reached at 350k even though settled spend is 68.87k.
+        cap_hit = await client.put(
+            "/api/v1/me/seed-billing",
+            headers=headers,
+            json={"daily_cap_microusd": 350_000},
+        )
+        assert cap_hit.status_code == 200, cap_hit.text
+        assert cap_hit.json()["paid_seeding_eligible"] is False
+        assert cap_hit.json()["ineligible_reason"] == "daily_cap_reached"
+
+        # Explicit null per_run_cap_microusd is rejected at schema validation (422).
+        null_per_run = await client.put(
+            "/api/v1/me/seed-billing",
+            headers=headers,
+            json={"per_run_cap_microusd": None},
+        )
+        assert null_per_run.status_code == 422
+
         # Setting per_run_cap_microusd=0 pauses paid seeding cleanly.
         paused = await client.put(
             "/api/v1/me/seed-billing",

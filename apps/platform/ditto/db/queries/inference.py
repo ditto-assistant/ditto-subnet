@@ -163,6 +163,9 @@ async def _resolve_seed_grant_stamps(
     link = await resolve_active_ditto_link_for_agent(session, agent_id=ticket.agent_id)
     if link is None or not link.credits_spend_enabled:
         return {}
+    # Serialize settings reads and daily-cap reservations per payer against
+    # both concurrent grant mints and PUT /me/seed-billing cap updates.
+    await lock_miner_seed_billing_user(session, ditto_user_id=link.ditto_user_id)
     settings = await get_seed_billing_settings(
         session, ditto_user_id=link.ditto_user_id
     )
@@ -175,10 +178,6 @@ async def _resolve_seed_grant_stamps(
     if effective_cap <= 0:
         return {}
     if settings is not None and settings.daily_cap_microusd is not None:
-        # Serialize concurrent grant mints for this payer and count both
-        # settled 24h spend AND outstanding live grant ceilings so concurrent
-        # validators cannot double-book the same remaining daily allowance.
-        await lock_miner_seed_billing_user(session, ditto_user_id=link.ditto_user_id)
         committed_24h = await sum_miner_billed_seed_committed(
             session,
             ditto_user_id=link.ditto_user_id,
