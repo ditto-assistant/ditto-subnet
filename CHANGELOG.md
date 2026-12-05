@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.527.0 (2026-12-05)
+
+### Bug Fixes
+
+- **screener**: Retry transient Platform faults on post-claim artifact, lineage, revision, and
+  receipt calls ([#3707](https://github.com/ditto-assistant/ditto-subnet/pull/3707),
+  [`7228644`](https://github.com/ditto-assistant/ditto-subnet/commit/7228644116915775beb4829bed4d8cfc5fe9cbf5))
+
+### Features
+
+- **infra**: Serve DocPointer v2 (4B) and Tools Head v2 (0.6B) on aws-fast-executor
+  ([#3706](https://github.com/ditto-assistant/ditto-subnet/pull/3706),
+  [`7b84ab1`](https://github.com/ditto-assistant/ditto-subnet/commit/7b84ab1e78788b8649f25c2856770e5b07280f6e))
+
+
 ## v0.526.2 (2026-12-05)
 
 ### Bug Fixes
