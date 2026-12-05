@@ -1141,10 +1141,16 @@ def parse_validator_config_from_env() -> ValidatorConfig:
         or not os.path.isabs(config.cathedral_cert_bundle_path)
         or not config.cathedral_approved_measurements_path
         or not os.path.isabs(config.cathedral_approved_measurements_path)
+        or len(config.cathedral_egress_policy_sha256) != 64
+        or any(
+            character not in "0123456789abcdef"
+            for character in config.cathedral_egress_policy_sha256
+        )
     ):
         raise ValidatorConfigError(
             "cathedral attestation verification requires absolute "
             "VALIDATOR_CATHEDRAL_CERT_BUNDLE_PATH and "
-            "VALIDATOR_CATHEDRAL_APPROVED_MEASUREMENTS_PATH"
+            "VALIDATOR_CATHEDRAL_APPROVED_MEASUREMENTS_PATH, and a "
+            "64-hex VALIDATOR_CATHEDRAL_EGRESS_POLICY_SHA256"
         )
     return config

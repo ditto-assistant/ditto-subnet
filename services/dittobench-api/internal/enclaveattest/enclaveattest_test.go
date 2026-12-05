@@ -178,3 +178,45 @@ func TestAttachEvidenceOverCathedralHTTPAndMismatchRefusal(t *testing.T) {
 		t.Fatal("expected mismatch error when hotel echoes wrong REPORT_DATA")
 	}
 }
+
+func TestAttachEvidenceRejectsMissingGeneratedAt(t *testing.T) {
+	var nonce [32]byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		rd, _ := hex.DecodeString(req["report_data_hex"])
+		rawReport := make([]byte, sevSNPReportMinBytes)
+		copy(rawReport[sevSNPReportDataStart:sevSNPReportDataEnd], rd)
+		_ = json.NewEncoder(w).Encode(AttestationResponse{
+			ReportB64:   base64.StdEncoding.EncodeToString(rawReport),
+			Measurement: strings.Repeat("c", 96),
+			HotelID:     "ditto-sn118-hotel-1",
+			SandboxID:   "sbx-ded-1",
+			GeneratedAt: "   ",
+		})
+	}))
+	defer srv.Close()
+
+	att := &CathedralHTTPAttestor{
+		BaseURL:   srv.URL,
+		SandboxID: "sbx-ded-1",
+		HotelID:   "ditto-sn118-hotel-1",
+		Client:    srv.Client(),
+	}
+	if _, err := AttachEvidence(context.Background(), att, sampleReport(), sampleInputs(""), &nonce); err == nil {
+		t.Fatal("expected error when hotel omits generated_at")
+	}
+}
+
+func TestComputeScoreReportSHA256HTMLEscapingGolden(t *testing.T) {
+	report := sampleReport()
+	report.RunID = "run-a&b<c>d\u2028\u2029"
+	got, err := ComputeScoreReportSHA256(report)
+	if err != nil {
+		t.Fatalf("ComputeScoreReportSHA256: %v", err)
+	}
+	const want = "7332cfb924d26de7426c683ea0cd9abce5499e63e380af6cf674513a06d17bbe"
+	if got != want {
+		t.Fatalf("html-escaped score_sha256 drift: got %s want %s", got, want)
+	}
+}

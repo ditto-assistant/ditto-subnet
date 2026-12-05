@@ -1813,6 +1813,7 @@ class DittobenchClient:
         ticket_deadline: datetime | None = None,
         benchmark_runtime: BenchmarkRuntimeSettings | None = None,
         dueling_slice: DuelingSlice | None = None,
+        expected_relay_receipt_set_sha256: str | None = None,
     ) -> ScoreReport:
         """Score a submission by its presigned tarball URL (mode B).
 
@@ -1877,6 +1878,13 @@ class DittobenchClient:
             expected_bench_version=bench_version,
             ticket_deadline=ticket_deadline,
             dueling_slice=dueling_slice,
+            expected_agent_id=(
+                str(inference_agent_id) if inference_agent_id is not None else None
+            ),
+            expected_screened_image_sha256=screened_image_sha256 or tarball_sha256,
+            expected_dataset_sha256=dataset_sha256,
+            expected_seed=seed,
+            expected_relay_receipt_set_sha256=expected_relay_receipt_set_sha256,
         )
 
     async def run_generator_round(
@@ -2185,6 +2193,11 @@ class DittobenchClient:
         expected_bench_version: int,
         ticket_deadline: datetime | None = None,
         dueling_slice: DuelingSlice | None = None,
+        expected_agent_id: str | None = None,
+        expected_screened_image_sha256: str | None = None,
+        expected_dataset_sha256: str | None = None,
+        expected_seed: int | str | None = None,
+        expected_relay_receipt_set_sha256: str | None = None,
     ) -> ScoreReport:
         """:meth:`_poll` plus dueling verification, with a failed run's
         harness memory on its error.
@@ -2214,17 +2227,25 @@ class DittobenchClient:
                     approved_measurements_path=(
                         self._config.cathedral_approved_measurements_path
                     ),
+                    expected_bench_version=expected_bench_version,
+                    expected_agent_id=expected_agent_id,
+                    expected_screened_image_sha256=expected_screened_image_sha256,
+                    expected_dataset_sha256=expected_dataset_sha256,
+                    expected_seed=expected_seed,
+                    expected_egress_policy_sha256=(
+                        self._config.cathedral_egress_policy_sha256
+                    ),
+                    expected_relay_receipt_set_sha256=(
+                        expected_relay_receipt_set_sha256
+                    ),
                     pinned_ark_sha256=self._config.cathedral_ark_sha256,
                     pinned_measurements_pubkey_hex=(
                         self._config.cathedral_measurements_pubkey_hex
                     ),
-                    expected_egress_policy_sha256=(
-                        self._config.cathedral_egress_policy_sha256
-                    ),
                     expected_dueling_slice_sha256=(
                         dueling_slice.expected_slice_sha256
                         if dueling_slice is not None
-                        else None
+                        else ""
                     ),
                 )
                 if verdict.passed:
