@@ -742,3 +742,252 @@ async def test_rollout_tail_ready_fallback_does_not_starve_unreserved_priority(
     assert second.json()["agent_id"] == str(tail_agent)
     assert second.json()["expected_slice_sha256"] == slice_sha
     assert generator.generate.await_count == 1
+
+
+async def _seed_evaluating_v16_agent(
+    session: AsyncSession,
+    *,
+    name: str,
+    miner_hotkey: str,
+    created_at: datetime,
+    block_hash: str = _BLOCK_HASH,
+) -> UUID:
+    agent_id = uuid4()
+    session.add(
+        Agent(
+            agent_id=agent_id,
+            miner_hotkey=miner_hotkey,
+            name=name,
+            sha256=_SHA256,
+            status=AgentStatus.EVALUATING,
+            created_at=created_at,
+            screening_policy_version=SCREENING_POLICY_VERSION,
+            screened_image_sha256="1" * 64,
+            screened_image_size_bytes=1024,
+            screened_image_id="sha256:" + "1" * 64,
+            screened_image_ref="registry.example/ditto:v16",
+            screened_image_upload_id=uuid4(),
+            screened_image_verified_at=created_at,
+            dataset_seed=42,
+            dataset_sha256="2" * 64,
+            dataset_run_size="full",
+            dataset_seed_block=1000,
+            dataset_seed_block_hash=block_hash,
+        )
+    )
+    await session.flush()
+    session.add(
+        BenchmarkDataset(
+            agent_id=agent_id,
+            bench_version=_V16,
+            seed=42,
+            sha256="2" * 64,
+            run_size="full",
+            seed_block=1000,
+            seed_block_hash=block_hash,
+        )
+    )
+    return agent_id
+
+
+async def test_active_queue_dispatches_ready_slice_when_head_slice_already_pending(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """In the active v16+ queue, an unreserved queue head still reserves its
+    slice on the first poll so it never starves; on the next poll, once that
+    head slice is pending, the validator leases an eligible ready-slice
+    submission instead of idling behind the slice build queue."""
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain(app)
+    _install_storage(app)
+    generator = _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    await _seed_activated_era(
+        session_maker, version=_V16, activated_at=now - timedelta(hours=1)
+    )
+    caps = _v16_capabilities(now=now)
+    for kp in _KEYPAIRS:
+        await _seed_validator_heartbeat(
+            session_maker,
+            keypair=kp,
+            protocol_version=30,
+            capabilities=caps,
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+    season_id = await _open_v16_season(session_maker, now=now)
+    raw_slice = b'{"slice":"active-queue-ready"}'
+    slice_sha = hashlib.sha256(raw_slice).hexdigest()
+
+    async with session_maker() as session, session.begin():
+        head_agent = await _seed_evaluating_v16_agent(
+            session,
+            name="head-unreserved",
+            miner_hotkey="5HeadMiner11111111111111111111111111111111111111",
+            created_at=now - timedelta(minutes=20),
+        )
+        ready_agent = await _seed_evaluating_v16_agent(
+            session,
+            name="second-ready",
+            miner_hotkey="5ReadyMiner2222222222222222222222222222222222222",
+            created_at=now - timedelta(minutes=10),
+        )
+        session.add(
+            DuelingSlicePreparation(
+                id=uuid4(),
+                season_id=season_id,
+                run_seed=derive_validator_seed(
+                    _BLOCK_HASH, ready_agent, _VALIDATOR_HOTKEY
+                ),
+                status="ready",
+                slice_bytes=raw_slice,
+                slice_sha256=slice_sha,
+                attempts=1,
+                requested_by="lease",
+                created_at=now - timedelta(minutes=5),
+                ready_at=now - timedelta(minutes=1),
+            )
+        )
+
+    # Poll 1: unreserved head reserves its slice (503) without calling generate.
+    first = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert first.status_code == 503, first.text
+    assert generator.generate.await_count == 0
+    head_seed = derive_validator_seed(_BLOCK_HASH, head_agent, _VALIDATOR_HOTKEY)
+    async with session_maker() as session:
+        head_slice = await session.scalar(
+            select(DuelingSlicePreparation).where(
+                DuelingSlicePreparation.season_id == season_id,
+                DuelingSlicePreparation.run_seed == head_seed,
+            )
+        )
+    assert head_slice is not None and head_slice.status == "pending"
+
+    # Poll 2: head slice is pending, so the validator leases ready_agent now.
+    second = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["agent_id"] == str(ready_agent)
+    assert second.json()["expected_slice_sha256"] == slice_sha
+    assert generator.generate.await_count == 1
+
+
+async def test_active_queue_falls_back_to_pending_head_when_ready_blocked_by_owner(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Ready-slice fallback must never bypass owner serialization and must
+    return 503 (slice pending) rather than a false 204 when no ready candidate
+    clears the fairness rails."""
+    from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+    from ditto.db.models import ValidatorTicket
+
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain(app)
+    _install_storage(app)
+    generator = _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    await _seed_activated_era(
+        session_maker, version=_V16, activated_at=now - timedelta(hours=1)
+    )
+    caps = _v16_capabilities(now=now)
+    for kp in _KEYPAIRS:
+        await _seed_validator_heartbeat(
+            session_maker,
+            keypair=kp,
+            protocol_version=30,
+            capabilities=caps,
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+    season_id = await _open_v16_season(session_maker, now=now)
+    raw_slice = b'{"slice":"owner-blocked-ready"}'
+    slice_sha = hashlib.sha256(raw_slice).hexdigest()
+    busy_owner = "5BusyOwner33333333333333333333333333333333333333"
+
+    async with session_maker() as session, session.begin():
+        head_agent = await _seed_evaluating_v16_agent(
+            session,
+            name="head-pending",
+            miner_hotkey="5HeadOwner44444444444444444444444444444444444444",
+            created_at=now - timedelta(minutes=30),
+        )
+        busy_sibling = await _seed_evaluating_v16_agent(
+            session,
+            name="busy-sibling",
+            miner_hotkey=busy_owner,
+            created_at=now - timedelta(minutes=25),
+        )
+        blocked_ready = await _seed_evaluating_v16_agent(
+            session,
+            name="blocked-ready",
+            miner_hotkey=busy_owner,
+            created_at=now - timedelta(minutes=15),
+        )
+        # Another validator holds a live lease on busy_sibling, so busy_owner's
+        # second submission (blocked_ready) is owner-serialized.
+        session.add_all(
+            [
+                ValidatorTicket(
+                    agent_id=busy_sibling,
+                    validator_hotkey=_KEYPAIRS[1].ss58_address,
+                    slot_id="slot-0",
+                    status=TicketStatus.ISSUED,
+                    purpose=TicketPurpose.CANONICAL_QUORUM,
+                    purpose_revision=1,
+                    issued_at=now - timedelta(minutes=5),
+                    deadline=now + timedelta(hours=1),
+                    bench_version=_V16,
+                    attempt_count=1,
+                    manual_retry_grants=0,
+                ),
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=season_id,
+                    run_seed=derive_validator_seed(
+                        _BLOCK_HASH, head_agent, _VALIDATOR_HOTKEY
+                    ),
+                    status="pending",
+                    attempts=0,
+                    requested_by="lease",
+                    created_at=now - timedelta(minutes=2),
+                ),
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=season_id,
+                    run_seed=derive_validator_seed(
+                        _BLOCK_HASH, blocked_ready, _VALIDATOR_HOTKEY
+                    ),
+                    status="ready",
+                    slice_bytes=raw_slice,
+                    slice_sha256=slice_sha,
+                    attempts=1,
+                    requested_by="lease",
+                    created_at=now - timedelta(minutes=5),
+                    ready_at=now - timedelta(minutes=1),
+                ),
+            ]
+        )
+
+    resp = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert resp.status_code == 503, resp.text
+    assert "dueling slice preparation pending" in resp.text
+    assert generator.generate.await_count == 0
