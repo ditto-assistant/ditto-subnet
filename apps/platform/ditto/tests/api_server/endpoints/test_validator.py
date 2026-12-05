@@ -9634,6 +9634,72 @@ class TestTranscriptPublication:
         assert response.status_code == 409
         storage.put_object.assert_not_awaited()
 
+    async def test_submit_transcript_selects_matching_run_across_bench_versions(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Rollout cohort agents hold scores on multiple bench versions by the
+        same validator; transcript upload must match by ``run_id`` instead of
+        raising MultipleResultsFound."""
+        _install_db(app, session_maker)
+        _install_chain(app)
+        storage = _install_storage(app)
+        storage.public_bucket = "ditto-public"
+        storage.put_object = AsyncMock()
+        storage.object_exists = AsyncMock(return_value=False)
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.SCORED)
+        v19_transcript = b'{"run_id":"run_v19","bench_version":19,"cases":[]}'
+        v19_digest = hashlib.sha256(v19_transcript).hexdigest()
+        now = datetime.now(UTC)
+        async with session_maker() as session, session.begin():
+            session.add(
+                Score(
+                    agent_id=agent_id,
+                    validator_hotkey=_VALIDATOR_HOTKEY,
+                    bench_version=18,
+                    run_id="run_v18",
+                    seed=101,
+                    composite=0.41,
+                    tool_mean=0.41,
+                    memory_mean=0.41,
+                    median_ms=100.0,
+                    n=10,
+                    details={"transcript_sha256": self._digest},
+                    generated_at=now - timedelta(hours=1),
+                )
+            )
+            session.add(
+                Score(
+                    agent_id=agent_id,
+                    validator_hotkey=_VALIDATOR_HOTKEY,
+                    bench_version=19,
+                    run_id="run_v19",
+                    seed=202,
+                    composite=0.45,
+                    tool_mean=0.45,
+                    memory_mean=0.45,
+                    median_ms=100.0,
+                    n=10,
+                    details={"transcript_sha256": v19_digest},
+                    generated_at=now,
+                )
+            )
+
+        response = await client.put(
+            f"/api/v1/validator/agent/{agent_id}/transcript/run_v19",
+            content=v19_transcript,
+            headers={"X-Validator-Hotkey": _VALIDATOR_HOTKEY},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["transcript_sha256"] == v19_digest
+        storage.put_object.assert_awaited_once_with(
+            key=f"transcripts/{v19_digest}.json",
+            body=v19_transcript,
+            content_type="application/json",
+        )
+
     async def test_publish_record_carries_transcript_refs(
         self,
         app: FastAPI,

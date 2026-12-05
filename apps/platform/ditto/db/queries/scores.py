@@ -1054,16 +1054,26 @@ async def get_score_for_validator(
     *,
     agent_id: UUID,
     validator_hotkey: str,
+    run_id: str | None = None,
 ) -> Score | None:
     """One validator's recorded score row for an agent, or ``None``.
 
     Backs the transcript upload path: the declared ``transcript_sha256`` in
     this row's details is what an uploaded artifact's bytes must hash to.
+    When an agent has been scored across multiple benchmark eras by the same
+    validator (e.g. a rollout cohort member scored on both v18 and v19),
+    ``run_id`` selects the exact score row whose transcript is being uploaded.
     """
     stmt = select(Score).where(
         Score.agent_id == agent_id,
         Score.validator_hotkey == validator_hotkey,
     )
+    if run_id is not None:
+        stmt = (
+            stmt.where(Score.run_id == run_id)
+            .order_by(Score.bench_version.desc())
+            .limit(1)
+        )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 

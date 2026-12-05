@@ -8943,7 +8943,10 @@ async def submit_transcript(
     digest = hashlib.sha256(body).hexdigest()
 
     score = await get_score_for_validator(
-        session, agent_id=agent_id, validator_hotkey=validator
+        session,
+        agent_id=agent_id,
+        validator_hotkey=validator,
+        run_id=run_id,
     )
     if score is None or score.run_id != run_id:
         raise HTTPException(

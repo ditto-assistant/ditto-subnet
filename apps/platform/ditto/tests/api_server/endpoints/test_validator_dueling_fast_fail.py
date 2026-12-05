@@ -27,9 +27,12 @@ from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.screener import SCREENING_POLICY_VERSION
 from ditto.api_server.dependencies import get_dataset_generator
 from ditto.api_server.inference_routing import benchmark_model
+from ditto.api_server.onchain_seed import derive_validator_seed
 from ditto.db.models import (
     Agent,
     BenchmarkDataset,
+    BenchmarkRollout,
+    BenchmarkRolloutMember,
     DuelingSeason,
     DuelingSlicePreparation,
     InferenceGrant,
@@ -470,4 +473,272 @@ async def test_top5_confirmation_skips_generate_when_dueling_or_slot_unavailable
     )
     assert leased.status_code == 200, leased.text
     assert leased.json()["expected_slice_sha256"] == slice_sha
+    assert generator.generate.await_count == 1
+
+
+async def _seed_rollout_agent(
+    session: AsyncSession,
+    *,
+    name: str,
+    now: datetime,
+    block_hash: str = _BLOCK_HASH,
+) -> UUID:
+    agent_id = uuid4()
+    session.add(
+        Agent(
+            agent_id=agent_id,
+            miner_hotkey=_MINER_HOTKEY,
+            name=name,
+            sha256=_SHA256,
+            status=AgentStatus.SCORED,
+            created_at=now - timedelta(hours=2),
+            screening_policy_version=SCREENING_POLICY_VERSION,
+            screened_image_sha256="1" * 64,
+            screened_image_size_bytes=1024,
+            screened_image_id="sha256:" + "1" * 64,
+            screened_image_ref="registry.example/ditto:v16",
+            screened_image_upload_id=uuid4(),
+            screened_image_verified_at=now - timedelta(hours=2),
+            dataset_seed=42,
+            dataset_sha256="2" * 64,
+            dataset_run_size="full",
+            dataset_seed_block=1000,
+            dataset_seed_block_hash=block_hash,
+        )
+    )
+    await session.flush()
+    session.add(
+        BenchmarkDataset(
+            agent_id=agent_id,
+            bench_version=_V16,
+            seed=42,
+            sha256="2" * 64,
+            run_size="full",
+            seed_block=1000,
+            seed_block_hash=block_hash,
+        )
+    )
+    return agent_id
+
+
+async def test_rollout_prefers_ready_dueling_slice_over_pending_zero_score_member(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """When a rollout priority member already has a ready dueling slice for
+    this validator, lease it instead of 503-ing behind a 0-score member whose
+    slice is still pending preparation."""
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain(app)
+    _install_storage(app)
+    generator = _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    await _seed_activated_era(
+        session_maker, version=_V16 - 1, activated_at=now - timedelta(days=1)
+    )
+    caps = _v16_capabilities(now=now)
+    for kp in _KEYPAIRS:
+        await _seed_validator_heartbeat(
+            session_maker,
+            keypair=kp,
+            protocol_version=30,
+            capabilities=caps,
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+    season_id = await _open_v16_season(session_maker, now=now)
+    raw_slice = b'{"slice":"ready-priority"}'
+    slice_sha = hashlib.sha256(raw_slice).hexdigest()
+
+    async with session_maker() as session, session.begin():
+        agent_a = await _seed_rollout_agent(session, name="pos-1-ready", now=now)
+        agent_b = await _seed_rollout_agent(session, name="pos-2-pending", now=now)
+        rollout = BenchmarkRollout(
+            rollout_id=uuid4(),
+            from_version=_V16 - 1,
+            desired_version=_V16,
+            status="collecting",
+            created_at=now - timedelta(minutes=30),
+        )
+        session.add(rollout)
+        await session.flush()
+        session.add_all(
+            [
+                BenchmarkRolloutMember(
+                    rollout_id=rollout.rollout_id,
+                    agent_id=agent_a,
+                    position=1,
+                    frozen_miner_hotkey=_MINER_HOTKEY,
+                    frozen_composite=0.55,
+                ),
+                BenchmarkRolloutMember(
+                    rollout_id=rollout.rollout_id,
+                    agent_id=agent_b,
+                    position=2,
+                    frozen_miner_hotkey=_MINER_HOTKEY,
+                    frozen_composite=0.50,
+                ),
+                # agent_a already has 1 score from another validator so raw
+                # (occupancy, position) ordering would prefer agent_b (0 scores).
+                Score(
+                    agent_id=agent_a,
+                    validator_hotkey=_KEYPAIRS[1].ss58_address,
+                    bench_version=_V16,
+                    run_id="other-val-run",
+                    seed=1,
+                    composite=0.5,
+                    tool_mean=0.5,
+                    memory_mean=0.5,
+                    median_ms=100,
+                    n=400,
+                    dueling_season_id=season_id,
+                    generated_at=now - timedelta(minutes=5),
+                ),
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=season_id,
+                    run_seed=derive_validator_seed(
+                        _BLOCK_HASH, agent_a, _VALIDATOR_HOTKEY
+                    ),
+                    status="ready",
+                    slice_bytes=raw_slice,
+                    slice_sha256=slice_sha,
+                    attempts=1,
+                    requested_by="lease",
+                    created_at=now - timedelta(minutes=10),
+                    ready_at=now - timedelta(minutes=5),
+                ),
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=season_id,
+                    run_seed=derive_validator_seed(
+                        _BLOCK_HASH, agent_b, _VALIDATOR_HOTKEY
+                    ),
+                    status="pending",
+                    attempts=0,
+                    requested_by="lease",
+                    created_at=now - timedelta(minutes=2),
+                ),
+            ]
+        )
+
+    leased = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert leased.status_code == 200, leased.text
+    assert leased.json()["agent_id"] == str(agent_a)
+    assert leased.json()["expected_slice_sha256"] == slice_sha
+    assert generator.generate.await_count == 1
+
+
+async def test_rollout_tail_ready_fallback_does_not_starve_unreserved_priority(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """An unreserved priority member still claims the first poll so its slice
+    gets queued; once that priority slice is pending, a ready tail slice can
+    be leased instead of spinning on 503."""
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain(app)
+    _install_storage(app)
+    generator = _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    await _seed_activated_era(
+        session_maker, version=_V16 - 1, activated_at=now - timedelta(days=1)
+    )
+    caps = _v16_capabilities(now=now)
+    for kp in _KEYPAIRS:
+        await _seed_validator_heartbeat(
+            session_maker,
+            keypair=kp,
+            protocol_version=30,
+            capabilities=caps,
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+    season_id = await _open_v16_season(session_maker, now=now)
+    raw_slice = b'{"slice":"ready-tail"}'
+    slice_sha = hashlib.sha256(raw_slice).hexdigest()
+
+    async with session_maker() as session, session.begin():
+        priority_agent = await _seed_rollout_agent(session, name="pos-1-prio", now=now)
+        tail_agent = await _seed_rollout_agent(session, name="pos-2-tail", now=now)
+        rollout = BenchmarkRollout(
+            rollout_id=uuid4(),
+            from_version=_V16 - 1,
+            desired_version=_V16,
+            status="collecting",
+            created_at=now - timedelta(minutes=30),
+        )
+        session.add(rollout)
+        await session.flush()
+        session.add_all(
+            [
+                BenchmarkRolloutMember(
+                    rollout_id=rollout.rollout_id,
+                    agent_id=priority_agent,
+                    position=1,
+                    frozen_miner_hotkey=_MINER_HOTKEY,
+                    frozen_composite=0.55,
+                ),
+                BenchmarkRolloutMember(
+                    rollout_id=rollout.rollout_id,
+                    agent_id=tail_agent,
+                    position=6,
+                    frozen_miner_hotkey=_MINER_HOTKEY,
+                    frozen_composite=0.45,
+                ),
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=season_id,
+                    run_seed=derive_validator_seed(
+                        _BLOCK_HASH, tail_agent, _VALIDATOR_HOTKEY
+                    ),
+                    status="ready",
+                    slice_bytes=raw_slice,
+                    slice_sha256=slice_sha,
+                    attempts=1,
+                    requested_by="lease",
+                    created_at=now - timedelta(minutes=10),
+                    ready_at=now - timedelta(minutes=5),
+                ),
+            ]
+        )
+
+    # First poll: priority member has no slice yet, so it reserves its slice (503).
+    first = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert first.status_code == 503, first.text
+    assert generator.generate.await_count == 0
+    prio_seed = derive_validator_seed(_BLOCK_HASH, priority_agent, _VALIDATOR_HOTKEY)
+    async with session_maker() as session:
+        prio_slice = await session.scalar(
+            select(DuelingSlicePreparation).where(
+                DuelingSlicePreparation.season_id == season_id,
+                DuelingSlicePreparation.run_seed == prio_seed,
+            )
+        )
+    assert prio_slice is not None and prio_slice.status == "pending"
+
+    # Second poll: priority slice is already queued, so the validator leases the
+    # ready tail slice instead of spinning on 503.
+    second = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["agent_id"] == str(tail_agent)
+    assert second.json()["expected_slice_sha256"] == slice_sha
     assert generator.generate.await_count == 1
