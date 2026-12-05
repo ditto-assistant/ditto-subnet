@@ -1,0 +1,22 @@
+---
+# Converge the SN118 generator-competition scorer on a Hippius FR Large SSD VM.
+# Reuses the exact `base` and `generator_scorer` roles; uses the dedicated
+# `hippius_generator_scorer` group so GCP IAP group_vars never leak in.
+#
+#   ansible-playbook -i infra/ansible/inventory/hippius-workers.yml \
+#     infra/ansible/playbooks/hippius-generator-scorer.yml \
+#     -e generator_scorer_revision=<released commit> --check --diff
+- ansible.builtin.import_playbook: require-hosts.yml
+  vars:
+    required_group: hippius_generator_scorer
+
+- name: Converge the generator competition scorer on Hippius FR
+  hosts: hippius_generator_scorer
+  become: true
+  gather_facts: true
+  pre_tasks:
+    - name: Verify Hippius FR private overlay SSH and strict host-key pinning
+      ansible.builtin.import_tasks: ../tasks/assert-hippius-private-ssh.yml
+  roles:
+    - base
+    - generator_scorer
