@@ -475,7 +475,9 @@ async def get_rollout_control(
             )
             season_gate = await dueling_season_gate(
                 session,
-                schedule=round_schedule(request.app.state),
+                schedule=(
+                    round_schedule(request.app.state) if request is not None else None
+                ),
                 now=datetime.now(UTC),
                 active_version=int(state["active_version"]),
             )
