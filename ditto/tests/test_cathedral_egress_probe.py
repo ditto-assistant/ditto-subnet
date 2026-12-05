@@ -161,3 +161,77 @@ def test_probe_requires_dedicated_hotel_when_tenancy_is_dedicated() -> None:
     client = FakeCathedralClient(probe_output=_clean_probes(include_relay=False))
     with pytest.raises(ValueError, match="dedicated_hotel is required"):
         probe.run_probe(client, tenancy="dedicated", dedicated_hotel=None)
+
+
+def test_probe_create_failure_reports_unconfirmed_deletion() -> None:
+    class FailingCreateClient(FakeCathedralClient):
+        def request(self, method, path, **kwargs):
+            if method == "POST" and path == "/v1/sandboxes":
+                return 502, {"error": "bad gateway"}
+            return super().request(method, path, **kwargs)
+
+    client = FailingCreateClient(probe_output=_clean_probes(include_relay=False))
+    report = probe.run_probe(
+        client,
+        tenancy="dedicated",
+        dedicated_hotel="ditto-sn118-hotel-1",
+        poll_interval=0.0,
+    )
+    assert report.verdict == "FAIL"
+    assert report.deleted is False
+    assert report.sandbox_id is None
+
+
+def test_client_request_catches_transport_and_malformed_json_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.error
+
+    client = probe.CathedralClient("https://cathedral.test", "secret-key")
+
+    def raise_url_error(*_args: Any, **_kwargs: Any) -> Any:
+        raise urllib.error.URLError("connection reset")
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", raise_url_error)
+    status, body = client.request("GET", "/v1/sandboxes/sbx-1")
+    assert status == 599
+    assert "transport_error" in body
+
+    class BadJsonResponse:
+        status = 200
+
+        def read(self) -> bytes:
+            return b"<html>gateway error</html>"
+
+        def __enter__(self) -> BadJsonResponse:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    monkeypatch.setattr(
+        probe.urllib.request, "urlopen", lambda *_a, **_kw: BadJsonResponse()
+    )
+    status2, body2 = client.request("GET", "/v1/sandboxes/sbx-1")
+    assert status2 == 599
+    assert "parse_error" in body2
+
+
+def test_probe_delete_failure_emits_fail_report_with_deleted_false() -> None:
+    class StuckDeleteClient(FakeCathedralClient):
+        def request(self, method, path, **kwargs):
+            if method == "DELETE":
+                return 599, {"transport_error": "URLError: timed out"}
+            return super().request(method, path, **kwargs)
+
+    client = StuckDeleteClient(probe_output=_clean_probes(include_relay=False))
+    report = probe.run_probe(
+        client,
+        tenancy="dedicated",
+        dedicated_hotel="ditto-sn118-hotel-1",
+        poll_interval=0.0,
+        delete_timeout=0.0,
+    )
+    assert report.verdict == "FAIL"
+    assert report.deleted is False
+    assert any("not confirmed deleted" in f for f in report.failures)

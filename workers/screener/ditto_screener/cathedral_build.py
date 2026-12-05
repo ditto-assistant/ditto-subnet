@@ -293,7 +293,9 @@ def merge_evidence_pages(
             if isinstance(page.get("guest_receipts"), dict)
             else {}
         )
-        more = list(page_guest.get("receipts") or []) if isinstance(guest, dict) else []
+        if not isinstance(guest, dict) and isinstance(page.get("guest_receipts"), dict):
+            guest = page_guest
+        more = list(page_guest.get("receipts") or [])
         held = {guest_key(r) for r in guest_receipts}
         more = [r for r in more if guest_key(r) not in held]
         receipts += new
@@ -426,11 +428,14 @@ class CathedralBuilder:
             headers["Idempotency-Key"] = idempotency
         if content is not None:
             headers["Content-Type"] = "application/octet-stream"
-        # A read is retried on a dropped connection or a gateway error, so one
-        # network blip during a long build poll does not throw the build away.
-        # Writes are not retried here: their Idempotency-Key makes a caller
-        # retry safe, but that is the caller's decision.
-        attempts = _GET_ATTEMPTS if method == "GET" else 1
+        # Reads and idempotent room creation are retried on a dropped connection
+        # or gateway error so a lost create response does not strand a running
+        # room without returning its ID for cleanup.
+        attempts = (
+            _GET_ATTEMPTS
+            if method == "GET" or (method == "POST" and path == "/v1/sandboxes")
+            else 1
+        )
         for attempt in range(1, attempts + 1):
             try:
                 response = await client.request(
@@ -561,9 +566,20 @@ class CathedralBuilder:
             receipt_path: str | None = None
             try:
                 if sandbox_id is not None:
-                    deleted = await self._cleanup(client, key, sandbox_id, attempt_key)
+                    cleanup_task = asyncio.create_task(
+                        self._cleanup(client, key, sandbox_id, attempt_key)
+                    )
+                    cancelled = False
+                    while not cleanup_task.done():
+                        try:
+                            await asyncio.shield(cleanup_task)
+                        except asyncio.CancelledError:
+                            cancelled = True
+                    deleted = cleanup_task.result()
                     if deleted:
                         self._rooms.pop(attempt_key, None)
+                    if cancelled:
+                        raise asyncio.CancelledError
                     if result_bytes is not None:
                         if not deleted:
                             logger.warning(
