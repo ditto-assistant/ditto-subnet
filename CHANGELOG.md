@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.525.1 (2026-12-05)
+
+### Bug Fixes
+
+- **platform,backroom**: Fail fast on dueling leases before dataset generation and accept v14
+  verification receipts ([#3698](https://github.com/ditto-assistant/ditto-subnet/pull/3698),
+  [`510456c`](https://github.com/ditto-assistant/ditto-subnet/commit/510456c9eb8cc5cb8730024a084ab85f2e596e5a))
+
+
 ## v0.525.0 (2026-12-04)
 
 ### Bug Fixes
