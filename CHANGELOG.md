@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.525.3 (2026-12-05)
+
+### Bug Fixes
+
+- **platform**: Preview validator queue against open rollout desired version instead of active
+  version ([#3700](https://github.com/ditto-assistant/ditto-subnet/pull/3700),
+  [`7c964aa`](https://github.com/ditto-assistant/ditto-subnet/commit/7c964aadec45aac59d88c5b3817cf5c6b21486e2))
+
+
 ## v0.525.2 (2026-12-05)
 
 ### Bug Fixes
