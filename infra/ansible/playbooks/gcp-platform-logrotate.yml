@@ -1,0 +1,26 @@
+---
+# Day-two convergence for bounded Platform API / relay pm2 log rotation only.
+# Never reads Secret Manager, never modifies .env, and never restarts pm2.
+#
+#   GCP_OSLOGIN_USER="$(gcloud compute os-login describe-profile --format='value(posixAccounts[0].username)')" \
+#     ansible-playbook -i infra/ansible/inventory/gcp.yml \
+#     infra/ansible/playbooks/gcp-platform-logrotate.yml \
+#     --limit ditto-platform-prod --check --diff
+- ansible.builtin.import_playbook: require-hosts.yml
+  vars:
+    required_group: role_platform_app
+
+- name: Configure bounded logrotate for ditto-platform pm2 logs
+  hosts: role_platform_app
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Load platform_app role defaults
+      tags: [always]
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../roles/platform_app/defaults/main.yml"
+
+    - name: Converge Platform pm2 logrotate configuration and hourly timer
+      tags: [always]
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/../roles/platform_app/tasks/logrotate.yml"

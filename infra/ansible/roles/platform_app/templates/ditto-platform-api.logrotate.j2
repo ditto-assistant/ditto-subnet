@@ -1,0 +1,24 @@
+# Managed by Ansible (platform_app role). Do not edit on the host.
+# Rotates pm2-owned Platform API and Go relay logs in place via copytruncate
+# so fork-mode uvicorn/relay processes keep their open file descriptors.
+{% for path in platform_logrotate_paths %}
+{{ path }}
+{% endfor %}
+{
+    su {{ platform_owner }} {{ platform_group }}
+    {{ platform_logrotate_frequency }}
+    maxsize {{ platform_logrotate_maxsize }}
+    rotate {{ platform_logrotate_rotate }}
+    maxage {{ platform_logrotate_maxage }}
+    copytruncate
+    missingok
+    notifempty
+{% if platform_logrotate_compress | bool %}
+    compress
+{% if platform_logrotate_delaycompress | bool %}
+    delaycompress
+{% endif %}
+{% endif %}
+    dateext
+    dateformat -%Y%m%d-%H%M%S
+}
