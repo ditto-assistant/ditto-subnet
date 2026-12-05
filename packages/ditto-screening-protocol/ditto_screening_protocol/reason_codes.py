@@ -238,7 +238,9 @@ _REGISTRY: Final[tuple[ScreeningReasonCode, ...]] = (
     ScreeningReasonCode("replay-image-load-failed", _O, _WORKER),
     ScreeningReasonCode("screened-image-export-failed", _O, _WORKER),
     ScreeningReasonCode("image-upload-failed", _O, _WORKER),
-    ScreeningReasonCode(CATHEDRAL_BUILD_INFRASTRUCTURE, _O, _WORKER, "build"),
+    # OPERATOR_RETRY codes intentionally leave admission lane unset (lanes are
+    # reserved for INFRA_AUTO_RETRY / PROVIDER_BACKOFF codes).
+    ScreeningReasonCode(CATHEDRAL_BUILD_INFRASTRUCTURE, _O, _WORKER),
     # --- AGENT_FAULT: deterministic, miner-owned rejections.
     ScreeningReasonCode("docker-build", _A, _WORKER),
     ScreeningReasonCode("docker-build-timeout", _A, _WORKER),
