@@ -182,10 +182,15 @@ class Engine:
             torch.cuda.set_per_process_memory_fraction(
                 min(1.0, memory_gib * 2**30 / total)
             )
-        dirs = list(models.values())
-        if not all(same_files(dirs[0], d) for d in dirs[1:]):
-            raise RuntimeError("the encoders do not share one tokenizer")
-        self.tok = AutoTokenizer.from_pretrained(str(dirs[0]), padding_side="left")
+        self.toks = {}
+        loaded_toks: list[tuple[Path, object]] = []
+        for name, path in models.items():
+            tok = next((t for d, t in loaded_toks if same_files(d, path)), None)
+            if tok is None:
+                tok = AutoTokenizer.from_pretrained(str(path), padding_side="left")
+                loaded_toks.append((path, tok))
+            self.toks[name] = tok
+        self.tok = self.toks[next(iter(models))]
         run_dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16}[dtype]
         self.nets, self.shared_embeddings = {}, 0
         # On the GPU each checkpoint loads straight to the device (accelerate,
@@ -197,7 +202,10 @@ class Engine:
             )
             net = net.to(device).eval()
             for other in self.nets.values():
-                if torch.equal(net.embed_tokens.weight, other.embed_tokens.weight):
+                if (
+                    net.embed_tokens.weight.shape == other.embed_tokens.weight.shape
+                    and torch.equal(net.embed_tokens.weight, other.embed_tokens.weight)
+                ):
                     net.embed_tokens = other.embed_tokens
                     self.shared_embeddings += 1
                     break
@@ -208,9 +216,16 @@ class Engine:
     def tokenize(self, inputs: list[str], truncate: int | None) -> list[list[int]]:
         return tokenize(self.tok, inputs, truncate)
 
+    def tokenize_for(
+        self, model: str, inputs: list[str], truncate: int | None
+    ) -> list[list[int]]:
+        return tokenize(self.toks[model], inputs, truncate)
+
     def forward(self, model: str, rows: list[list[int]]) -> list[list[float]]:
         torch = self.torch
-        batch = self.tok.pad({"input_ids": rows}, padding=True, return_tensors="pt")
+        batch = self.toks[model].pad(
+            {"input_ids": rows}, padding=True, return_tensors="pt"
+        )
         try:
             with torch.inference_mode():
                 hidden = self.nets[model](
@@ -274,7 +289,11 @@ class Service:
         if not self.admit.acquire(blocking=False):
             raise RequestError(503, "busy; retry later")
         try:
-            rows = self.engine.tokenize(request.inputs, request.truncate)
+            tokenize_for = getattr(self.engine, "tokenize_for", None)
+            if tokenize_for is not None:
+                rows = tokenize_for(request.model, request.inputs, request.truncate)
+            else:
+                rows = self.engine.tokenize(request.inputs, request.truncate)
             vectors: list = [None] * len(rows)
             for batch in plan_batches([len(r) for r in rows]):
                 if not self.gpu.acquire(timeout=self.queue_timeout):
@@ -415,7 +434,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--api-key-file is empty")
     engine = Engine(models, args.device, args.dtype, args.gpu_memory_gib)
     for name in models:  # first-call kernels and allocator warm-up
-        engine.forward(name, engine.tokenize(["warm up"], 16))
+        engine.forward(name, engine.tokenize_for(name, ["warm up"], 16))
     service = Service(engine, models, api_key, args.queue_timeout)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(service))
     server.daemon_threads = True

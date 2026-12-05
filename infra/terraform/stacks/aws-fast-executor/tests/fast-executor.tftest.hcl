@@ -35,6 +35,10 @@ variables {
   enable_fast_executor_secrets = false
   enable_fast_executor         = false
   executor_hostname            = "executor.test.heyditto.ai"
+  enable_executor              = true
+  enable_docpointer_v2         = false
+  docpointer_gpu_memory_gib    = 2.5
+  docpointer_host_memory_gib   = 2.5
 }
 
 run "merging_creates_nothing" {
@@ -433,4 +437,53 @@ run "rejects_an_unhashed_cpm_rule_pin" {
     cpm_rule_sha256 = "recall-r48-m4-t6"
   }
   expect_failures = [var.cpm_rule_sha256]
+}
+
+run "docpointer_v2_prod_shape" {
+  command = plan
+  variables {
+    enable_fast_executor_secrets = true
+    enable_fast_executor         = true
+    enable_executor              = false
+    enable_docpointer_v2         = true
+    docpointer_gpu_memory_gib    = 12.5
+    docpointer_host_memory_gib   = 4
+  }
+
+  assert {
+    condition = jsonencode(output.fast_executor_docpointer_models) == jsonencode([
+      "ditto/qwen3-emb-0.6b",
+      "ditto/qwen3-emb-docpointer-q1",
+      "ditto/qwen3-emb-docpointer-v2",
+      "ditto/qwen3-emb-toolshead-v2",
+    ])
+    error_message = "DocPointer v2 publishes and routes all four embedding models."
+  }
+  assert {
+    condition = (
+      local.executor_config.models.docpointer_v2.revision == "v2-4b-merged" &&
+      local.executor_config.models.docpointer_v2.sha256["model.safetensors.index.json"] == "dc1f9b1f04f580c196828b455251ec7f8f5d6521a90c9efeb03377ebc9945cee" &&
+      local.executor_config.models.tools_head_v2.revision == "v2-0.6b-merged" &&
+      local.executor_config.models.tools_head_v2.sha256["model.safetensors"] == "e7ff538e5e57f705320473aa908ab6355a2dec09c8708f9caad83ce6ec4cb777"
+    )
+    error_message = "DocPointer v2 and Tools Head v2 are pinned file-by-file."
+  }
+  assert {
+    condition = (
+      strcontains(local.user_data, "--model 'ditto/qwen3-emb-docpointer-v2=/models/v2'") &&
+      strcontains(local.user_data, "--model 'ditto/qwen3-emb-toolshead-v2=/models/toolshead_v2'") &&
+      strcontains(local.user_data, "--gpu-memory-gib '12.5'") &&
+      strcontains(local.user_data, "--memory '4096m' --memory-swap '4096m'")
+    )
+    error_message = "DocPointer v2 mounts and serves both v2 encoders with the expanded GPU and host caps."
+  }
+}
+
+run "rejects_docpointer_v2_with_executor" {
+  command = plan
+  variables {
+    enable_executor      = true
+    enable_docpointer_v2 = true
+  }
+  expect_failures = [var.enable_docpointer_v2]
 }

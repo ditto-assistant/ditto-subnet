@@ -242,6 +242,10 @@ exec /usr/bin/docker run --rm --name ditto-fast-executor-docpointer \
   --health-interval 30s --health-timeout 10s --health-retries 3 --health-start-period 10m \
   -v "$models/docpointer_base/current:/models/base:ro" \
   -v "$models/docpointer_query/current:/models/query:ro" \
+%{ if enable_docpointer_v2 ~}
+  -v "$models/docpointer_v2/current:/models/v2:ro" \
+  -v "$models/tools_head_v2/current:/models/toolshead_v2:ro" \
+%{ endif ~}
   -v /usr/local/lib/ditto-fast-executor/docpointer_server.py:/opt/ditto/docpointer_server.py:ro \
   -v /run/ditto-fast-executor/api-key:/run/secrets/executor-api-key:ro \
   --entrypoint python3 \
@@ -249,6 +253,10 @@ exec /usr/bin/docker run --rm --name ditto-fast-executor-docpointer \
   -I /opt/ditto/docpointer_server.py \
   --model '${docpointer_base_served_name}=/models/base' \
   --model '${docpointer_query_served_name}=/models/query' \
+%{ if enable_docpointer_v2 ~}
+  --model '${docpointer_v2_served_name}=/models/v2' \
+  --model '${tools_head_v2_served_name}=/models/toolshead_v2' \
+%{ endif ~}
   --api-key-file /run/secrets/executor-api-key \
   --dtype bfloat16 --gpu-memory-gib '${docpointer_gpu_memory_gib}'
 DITTO_DOCPOINTER_EOF
@@ -317,6 +325,9 @@ TimeoutStartSec=1h
 [Install]
 WantedBy=multi-user.target
 EOF
+  if [ "$script" = "executor" ] && [ '${enable_executor}' != 'true' ]; then
+    continue
+  fi
   units+=("ditto-fast-executor-$script.service")
 done
 systemctl daemon-reload
