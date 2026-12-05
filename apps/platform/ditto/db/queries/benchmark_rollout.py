@@ -40,6 +40,7 @@ from ditto.db.models import (
 from ditto.db.queries.dueling_season_window import (
     DuelingSeasonWindow,
     dueling_season_window,
+    dueling_slice_states_for_agents,
     season_scope_predicate,
 )
 from ditto_screening_protocol.dueling import is_dueling_bench_version
@@ -2167,72 +2168,23 @@ async def _rollout_dueling_slice_states(
     rollout: BenchmarkRollout,
     validator_hotkey: str,
 ) -> tuple[set[UUID], set[UUID]]:
-    """Return ``(ready_agent_ids, pending_agent_ids)`` for this validator's open season.
-
-    Below the dueling floor, or when no season is open for ``rollout.desired_version``,
-    both sets are empty and candidate ordering falls back unchanged to
-    ``(occupancy, position)``.
-    """
+    """Return ``(ready_agent_ids, pending_agent_ids)`` for this validator's
+    open season."""
     if not is_dueling_bench_version(rollout.desired_version):
         return set(), set()
-    from ditto.api_server.onchain_seed import derive_validator_seed
-    from ditto.db.models import DuelingSeason, DuelingSlicePreparation
-
-    season_id = await session.scalar(
-        select(DuelingSeason.id).where(
-            DuelingSeason.bench_version == rollout.desired_version,
-            DuelingSeason.status == "open",
-            DuelingSeason.season_seed.is_not(None),
+    member_ids = list(
+        await session.scalars(
+            select(BenchmarkRolloutMember.agent_id).where(
+                BenchmarkRolloutMember.rollout_id == rollout.rollout_id
+            )
         )
     )
-    if season_id is None:
-        return set(), set()
-    seed_rows = (
-        await session.execute(
-            select(
-                BenchmarkRolloutMember.agent_id,
-                BenchmarkDataset.seed_block_hash,
-                Agent.dataset_seed_block_hash,
-            )
-            .join(Agent, Agent.agent_id == BenchmarkRolloutMember.agent_id)
-            .outerjoin(
-                BenchmarkDataset,
-                (BenchmarkDataset.agent_id == BenchmarkRolloutMember.agent_id)
-                & (BenchmarkDataset.bench_version == rollout.desired_version),
-            )
-            .where(BenchmarkRolloutMember.rollout_id == rollout.rollout_id)
-        )
-    ).all()
-    agents_by_seed: dict[int, list[UUID]] = {}
-    for agent_id, ds_block_hash, agent_block_hash in seed_rows:
-        block_hash = ds_block_hash or agent_block_hash
-        if not block_hash:
-            continue
-        run_seed = derive_validator_seed(block_hash, agent_id, validator_hotkey)
-        agents_by_seed.setdefault(run_seed, []).append(agent_id)
-    if not agents_by_seed:
-        return set(), set()
-    slice_rows = (
-        await session.execute(
-            select(
-                DuelingSlicePreparation.run_seed,
-                DuelingSlicePreparation.status,
-                DuelingSlicePreparation.slice_bytes.is_not(None),
-            ).where(
-                DuelingSlicePreparation.season_id == season_id,
-                DuelingSlicePreparation.run_seed.in_(agents_by_seed.keys()),
-            )
-        )
-    ).all()
-    ready_agent_ids: set[UUID] = set()
-    pending_agent_ids: set[UUID] = set()
-    for run_seed, status, has_bytes in slice_rows:
-        for agent_id in agents_by_seed.get(run_seed, ()):
-            if status == "ready" and has_bytes:
-                ready_agent_ids.add(agent_id)
-            elif status in ("pending", "leased"):
-                pending_agent_ids.add(agent_id)
-    return ready_agent_ids, pending_agent_ids
+    return await dueling_slice_states_for_agents(
+        session,
+        bench_version=rollout.desired_version,
+        validator_hotkey=validator_hotkey,
+        agent_ids=member_ids,
+    )
 
 
 async def _issue_rollout_member_ticket(

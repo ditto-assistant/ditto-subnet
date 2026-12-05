@@ -148,3 +148,79 @@ async def season_scope_predicate(
         return true()
     windows = await dueling_season_windows(session, versions)
     return season_scoped(version_column, season_column, windows, planning=planning)
+
+
+async def dueling_slice_states_for_agents(
+    session: AsyncSession,
+    *,
+    bench_version: int,
+    validator_hotkey: str,
+    agent_ids: Iterable[UUID],
+) -> tuple[set[UUID], set[UUID]]:
+    """Return ``(ready_agent_ids, pending_agent_ids)`` for this validator's open season.
+
+    Below the dueling floor, or when no season is open for ``bench_version``,
+    both sets are empty so dispatch order is completely unchanged.
+    """
+    if not is_dueling_bench_version(bench_version):
+        return set(), set()
+    unique_ids = list(dict.fromkeys(agent_ids))
+    if not unique_ids:
+        return set(), set()
+    from ditto.api_server.onchain_seed import derive_validator_seed
+    from ditto.db.models import Agent, BenchmarkDataset, DuelingSlicePreparation
+
+    season_id = await session.scalar(
+        select(DuelingSeason.id).where(
+            DuelingSeason.bench_version == bench_version,
+            DuelingSeason.status == "open",
+            DuelingSeason.season_seed.is_not(None),
+        )
+    )
+    if season_id is None:
+        return set(), set()
+    seed_rows = (
+        await session.execute(
+            select(
+                Agent.agent_id,
+                BenchmarkDataset.seed_block_hash,
+                Agent.dataset_seed_block_hash,
+            )
+            .outerjoin(
+                BenchmarkDataset,
+                (BenchmarkDataset.agent_id == Agent.agent_id)
+                & (BenchmarkDataset.bench_version == bench_version),
+            )
+            .where(Agent.agent_id.in_(unique_ids))
+        )
+    ).all()
+    agents_by_seed: dict[int, list[UUID]] = {}
+    for agent_id, ds_block_hash, agent_block_hash in seed_rows:
+        block_hash = ds_block_hash or agent_block_hash
+        if not block_hash:
+            continue
+        run_seed = derive_validator_seed(block_hash, agent_id, validator_hotkey)
+        agents_by_seed.setdefault(run_seed, []).append(agent_id)
+    if not agents_by_seed:
+        return set(), set()
+    slice_rows = (
+        await session.execute(
+            select(
+                DuelingSlicePreparation.run_seed,
+                DuelingSlicePreparation.status,
+                DuelingSlicePreparation.slice_bytes.is_not(None),
+            ).where(
+                DuelingSlicePreparation.season_id == season_id,
+                DuelingSlicePreparation.run_seed.in_(agents_by_seed.keys()),
+            )
+        )
+    ).all()
+    ready_agent_ids: set[UUID] = set()
+    pending_agent_ids: set[UUID] = set()
+    for run_seed, status, has_bytes in slice_rows:
+        for agent_id in agents_by_seed.get(run_seed, ()):
+            if status == "ready" and has_bytes:
+                ready_agent_ids.add(agent_id)
+            elif status in ("pending", "leased"):
+                pending_agent_ids.add(agent_id)
+    return ready_agent_ids, pending_agent_ids
