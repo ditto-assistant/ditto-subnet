@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.526.0 (2026-12-05)
+
+### Documentation
+
+- **research**: Add SN118 local-model product bridge contract [DITTO-3569]
+  ([#3701](https://github.com/ditto-assistant/ditto-subnet/pull/3701),
+  [`8dbfd79`](https://github.com/ditto-assistant/ditto-subnet/commit/8dbfd799c773007d9eefeee55cec53ee56b52985))
+
+### Features
+
+- **inference**: Add miner-billed POST /seed via linked Ditto credits (SN-508)
+  ([#3702](https://github.com/ditto-assistant/ditto-subnet/pull/3702),
+  [`51f13e7`](https://github.com/ditto-assistant/ditto-subnet/commit/51f13e78c522d503faa74f243164f3e3a58a569d))
+
+
 ## v0.525.3 (2026-12-05)
 
 ### Bug Fixes
