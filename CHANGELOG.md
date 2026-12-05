@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.526.2 (2026-12-05)
+
+### Bug Fixes
+
+- **platform**: Prefer ready dueling slices in active and fresh queue dispatch
+  ([#3704](https://github.com/ditto-assistant/ditto-subnet/pull/3704),
+  [`30de652`](https://github.com/ditto-assistant/ditto-subnet/commit/30de65230c139a79f8c195f4bff016ff8f52b373))
+
+### Documentation
+
+- Add SN118 product-harvest Wave 3 addendum (2026-12-05)
+  ([#3705](https://github.com/ditto-assistant/ditto-subnet/pull/3705),
+  [`895cc31`](https://github.com/ditto-assistant/ditto-subnet/commit/895cc31b5402963842c1398b8cdb7b455ef22132))
+
+
 ## v0.526.1 (2026-12-05)
 
 ### Bug Fixes
