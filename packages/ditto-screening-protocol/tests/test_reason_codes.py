@@ -152,6 +152,14 @@ def test_tool_catalog_probe_codes() -> None:
     assert "tool-catalog-context-overflow" not in ADMISSION_LANE_BY_REASON_CODE
 
 
+def test_cathedral_build_infrastructure_is_in_build_admission_lane() -> None:
+    assert (
+        reason_code_class("cathedral-build-infrastructure")
+        == ReasonCodeClass.OPERATOR_RETRY
+    )
+    assert ADMISSION_LANE_BY_REASON_CODE["cathedral-build-infrastructure"] == "build"
+
+
 def test_unregistered_codes_stay_unclassified() -> None:
     assert reason_code_class(None) is None
     assert reason_code_class("l2-model-inconclusive") is None

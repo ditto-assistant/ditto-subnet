@@ -153,7 +153,15 @@ class CathedralClient:
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
                 raw = resp.read().decode("utf-8", "replace")
-                return resp.status, (json.loads(raw) if raw.strip() else {})
+                if not raw.strip():
+                    return resp.status, {}
+                try:
+                    parsed = json.loads(raw)
+                except ValueError as exc:
+                    return 599, {"parse_error": str(exc), "raw_body": raw[:500]}
+                if not isinstance(parsed, dict):
+                    return 599, {"parse_error": "expected JSON object"}
+                return resp.status, parsed
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", "replace")
             try:
@@ -161,6 +169,8 @@ class CathedralClient:
             except ValueError:
                 parsed = {"raw_error": raw[:500]}
             return exc.code, parsed
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return 599, {"transport_error": f"{type(exc).__name__}: {exc}"}
 
 
 def evaluate_probe_results(
@@ -258,7 +268,7 @@ def run_probe(
                 relay_url=relay_url,
                 probes={},
                 failures=failures,
-                deleted=True,
+                deleted=False,
             )
         sandbox_id = body.get("id")
         if not isinstance(sandbox_id, str) or not sandbox_id:

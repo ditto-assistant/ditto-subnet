@@ -1077,3 +1077,135 @@ def test_dedicated_hotel_config_validation(
         ScreenerConfigError, match="SCREENER_CATHEDRAL_TENANCY=dedicated"
     ):
         parse_screener_config_from_env()
+
+
+def test_collect_evidence_preserves_guest_receipts_when_first_page_omits_them() -> None:
+    pages = [
+        {
+            "schema": cathedral_build.EVIDENCE_SCHEMA,
+            "sandbox_id": _SANDBOX,
+            "cathedral_receipts": {
+                "receipts": [{"n": 1, "action": "sandbox.create"}],
+                "next_after": 1,
+                "head": "h1",
+            },
+        },
+        {
+            "schema": cathedral_build.EVIDENCE_SCHEMA,
+            "sandbox_id": _SANDBOX,
+            "cathedral_receipts": {
+                "receipts": [{"n": 2, "action": "sandbox.delete"}],
+                "next_after": None,
+                "head": "h2",
+            },
+            "guest_receipts": {
+                "receipts": [{"receipt_id": "g1", "action": "delete"}],
+                "next_offset": None,
+                "head": "gh1",
+            },
+        },
+    ]
+    calls = 0
+
+    def fetch(_after: int, _offset: int) -> dict[str, Any]:
+        nonlocal calls
+        page = pages[calls]
+        calls += 1
+        return page
+
+    merged = cathedral_build.merge_evidence_pages(fetch, _SANDBOX)
+    assert cathedral_build.evidence_has_terminal_delete(merged) is True
+    assert len(merged["guest_receipts"]["receipts"]) == 1
+
+
+async def test_create_room_retries_with_same_idempotency_key_after_lost_response(
+    make_config: Callable[..., ScreenerConfig], tmp_path: Path
+) -> None:
+    tarball = _valid_tar()
+    fake = FakeCathedral(tarball)
+    create_keys: list[str | None] = []
+    dropped_once = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal dropped_once
+        if request.method == "POST" and request.url.path == "/v1/sandboxes":
+            create_keys.append(request.headers.get("Idempotency-Key"))
+            if not dropped_once:
+                dropped_once = True
+                raise httpx.ReadTimeout("lost create response")
+        return fake.handler(request)
+
+    cfg = _config(make_config, tmp_path)
+    gate = _gate_with(cfg, _ok_run(), tarball=tarball)
+    _wire(gate, fake)
+    await gate._cathedral_client.aclose()
+    gate._cathedral_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async with gate._client:
+        result = await _screen(gate, fake.source_sha256, build_only=True)
+    await gate._cathedral_client.aclose()
+    assert result.outcome == ScreeningOutcome.PASS
+    assert len(create_keys) == 2
+    assert create_keys[0] is not None and create_keys[0] == create_keys[1]
+    assert fake.deleted is True
+
+
+async def test_cleanup_is_shielded_from_task_cancellation(
+    make_config: Callable[..., ScreenerConfig], tmp_path: Path
+) -> None:
+    tarball = _valid_tar()
+    fake = FakeCathedral(tarball)
+    cfg = _config(make_config, tmp_path)
+    tar_file = tmp_path / "src.tgz"
+    tar_file.write_bytes(tarball)
+
+    entered_cleanup = asyncio.Event()
+    allow_cleanup_finish = asyncio.Event()
+    client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
+    settings = cathedral_build.CathedralBuildSettings(
+        api_url=cfg.cathedral_api_url,
+        api_key_file=cfg.cathedral_api_key_file,
+        builder_image=cfg.cathedral_builder_image,
+        builder_digest=cfg.cathedral_builder_digest,
+        template=cfg.cathedral_template,
+        max_spend_usd=cfg.cathedral_max_spend_usd,
+        memory="7g",
+        receipt_dir=cfg.cathedral_receipt_dir,
+    )
+    builder = CathedralBuilder(
+        settings,
+        client=client,
+        poll_interval=0.0,
+        retry_delay=0.0,
+    )
+    real_cleanup = builder._cleanup
+
+    async def slow_cleanup(*args: Any, **kwargs: Any) -> bool:
+        entered_cleanup.set()
+        await allow_cleanup_finish.wait()
+        return await real_cleanup(*args, **kwargs)
+
+    async def fail_exec(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("boom during exec")
+
+    builder._cleanup = slow_cleanup  # type: ignore[method-assign]
+    builder._run_exec = fail_exec  # type: ignore[method-assign]
+
+    task = asyncio.create_task(
+        builder.build(
+            str(tar_file),
+            agent_id="agent-1",
+            attempt_id="attempt-1",
+            timeout=60.0,
+            max_archive_bytes=10_000_000,
+            disk_reserve_bytes=0,
+        )
+    )
+    await entered_cleanup.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    allow_cleanup_finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await client.aclose()
+    assert fake.deleted is True
+    assert builder._rooms == {}
