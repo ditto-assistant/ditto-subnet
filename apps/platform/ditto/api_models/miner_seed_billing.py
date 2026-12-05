@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ditto.api_models.inference_concurrency_settings import (
     MAX_SEED_COST_CEILING_MICROUSD,
@@ -82,11 +82,34 @@ class MinerSeedBillingResponse(BaseModel):
 
 
 class MinerSeedBillingUpdateRequest(BaseModel):
-    """Update miner-chosen per-run and optional rolling 24h POST /seed caps."""
+    """Atomic partial or full update of POST /seed caps.
+
+    Omitted fields keep their stored value on the server so concurrent CLI/UI
+    updates to different caps cannot clobber each other. Passing
+    ``daily_cap_microusd=None`` explicitly clears the daily cap.
+    """
 
     model_config = ConfigDict(extra="ignore")
 
-    per_run_cap_microusd: Annotated[int, Field(ge=0, le=MAX_SEED_COST_CEILING_MICROUSD)]
+    per_run_cap_microusd: (
+        Annotated[int, Field(ge=0, le=MAX_SEED_COST_CEILING_MICROUSD)] | None
+    ) = None
     daily_cap_microusd: (
         Annotated[int, Field(ge=0, le=MAX_SEED_DAILY_CAP_MICROUSD)] | None
     ) = None
+
+    @model_validator(mode="after")
+    def _validate_partial_fields(self) -> MinerSeedBillingUpdateRequest:
+        if (
+            "per_run_cap_microusd" not in self.model_fields_set
+            and "daily_cap_microusd" not in self.model_fields_set
+        ):
+            raise ValueError(
+                "at least one of per_run_cap_microusd or daily_cap_microusd is required"
+            )
+        if (
+            "per_run_cap_microusd" in self.model_fields_set
+            and self.per_run_cap_microusd is None
+        ):
+            raise ValueError("per_run_cap_microusd cannot be null")
+        return self

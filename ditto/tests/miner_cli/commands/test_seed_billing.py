@@ -102,7 +102,6 @@ def test_seed_billing_status_prints_402_warning_and_recent_runs(capsys) -> None:
 def test_seed_billing_set_updates_per_run_and_daily_caps() -> None:
     client = MagicMock()
     client.__enter__.return_value = client
-    client.get_seed_billing.return_value = _response()
     client.update_seed_billing.return_value = _response(
         per_run_cap_microusd=250_000, daily_cap_microusd=3_000_000, balance_paused=False
     )
@@ -116,6 +115,7 @@ def test_seed_billing_set_updates_per_run_and_daily_caps() -> None:
         assert (
             run(_args(seed_billing_command="set", per_run_cap=0.25, daily_cap=3.0)) == 0
         )
+    client.get_seed_billing.assert_not_called()
     client.update_seed_billing.assert_called_once_with(
         token="ditto_ms_abc",
         body=MinerSeedBillingUpdateRequest(
@@ -127,7 +127,6 @@ def test_seed_billing_set_updates_per_run_and_daily_caps() -> None:
 def test_seed_billing_set_clear_daily_cap() -> None:
     client = MagicMock()
     client.__enter__.return_value = client
-    client.get_seed_billing.return_value = _response(per_run_cap_microusd=400_000)
     client.update_seed_billing.return_value = _response(
         per_run_cap_microusd=400_000, daily_cap_microusd=None
     )
@@ -139,9 +138,9 @@ def test_seed_billing_set_clear_daily_cap() -> None:
         patch("ditto.miner_cli.commands.seed_billing.ApiClient", return_value=client),
     ):
         assert run(_args(seed_billing_command="set", clear_daily_cap=True)) == 0
-    client.update_seed_billing.assert_called_once_with(
-        token="ditto_ms_abc",
-        body=MinerSeedBillingUpdateRequest(
-            per_run_cap_microusd=400_000, daily_cap_microusd=None
-        ),
-    )
+    # Must send ONLY daily_cap_microusd=None without a stale GET read.
+    client.get_seed_billing.assert_not_called()
+    sent_body = client.update_seed_billing.call_args.kwargs["body"]
+    assert sent_body.model_dump(mode="json", exclude_unset=True) == {
+        "daily_cap_microusd": None
+    }

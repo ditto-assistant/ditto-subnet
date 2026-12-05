@@ -8042,12 +8042,12 @@ export interface paths {
         };
         /**
          * Get My Seed Billing
-         * @description Return this miner's POST /seed billing posture, spend caps, and recent run costs.
+         * @description Return this miner's POST /seed billing posture, caps, and recent run costs.
          */
         get: operations["get_my_seed_billing_api_v1_me_seed_billing_get"];
         /**
          * Update My Seed Billing
-         * @description Update per-run and optional rolling 24h POST /seed caps for the linked Ditto account.
+         * @description Update per-run and optional rolling 24h POST /seed caps for the Ditto link.
          */
         put: operations["update_my_seed_billing_api_v1_me_seed_billing_put"];
         post?: never;
@@ -34797,13 +34797,17 @@ export interface components {
         };
         /**
          * MinerSeedBillingUpdateRequest
-         * @description Update miner-chosen per-run and optional rolling 24h POST /seed caps.
+         * @description Atomic partial or full update of POST /seed caps.
+         *
+         *     Omitted fields keep their stored value on the server so concurrent CLI/UI
+         *     updates to different caps cannot clobber each other. Passing
+         *     ``daily_cap_microusd=None`` explicitly clears the daily cap.
          */
         MinerSeedBillingUpdateRequest: {
             /** Daily Cap Microusd */
             daily_cap_microusd?: number | null;
             /** Per Run Cap Microusd */
-            per_run_cap_microusd: number;
+            per_run_cap_microusd?: number | null;
         };
         /** MinerSessionView */
         MinerSessionView: {

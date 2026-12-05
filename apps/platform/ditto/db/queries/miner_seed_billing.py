@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import case, desc, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
 from ditto.db.models import (
@@ -138,7 +138,14 @@ async def upsert_seed_billing_settings(
     daily_cap_microusd: int | None,
     updated_by_hotkey: str | None,
     now: datetime,
+    update_per_run: bool = True,
+    update_daily: bool = True,
 ) -> MinerSeedBillingSettings:
+    """Atomically insert or partially update miner POST /seed caps.
+
+    When ``update_per_run`` or ``update_daily`` is False, an existing row keeps
+    its stored value for that column instead of overwriting it from a stale read.
+    """
     insert_stmt = insert(MinerSeedBillingSettings).values(
         ditto_user_id=ditto_user_id,
         per_run_cap_microusd=per_run_cap_microusd,
@@ -146,16 +153,32 @@ async def upsert_seed_billing_settings(
         updated_at=now,
         updated_by_hotkey=updated_by_hotkey,
     )
+    conflict_set: dict[str, object] = {
+        "updated_at": insert_stmt.excluded.updated_at,
+        "updated_by_hotkey": insert_stmt.excluded.updated_by_hotkey,
+    }
+    if update_per_run:
+        conflict_set["per_run_cap_microusd"] = insert_stmt.excluded.per_run_cap_microusd
+    if update_daily:
+        conflict_set["daily_cap_microusd"] = insert_stmt.excluded.daily_cap_microusd
     upsert_stmt = insert_stmt.on_conflict_do_update(
         index_elements=[MinerSeedBillingSettings.ditto_user_id],
-        set_={
-            "per_run_cap_microusd": insert_stmt.excluded.per_run_cap_microusd,
-            "daily_cap_microusd": insert_stmt.excluded.daily_cap_microusd,
-            "updated_at": insert_stmt.excluded.updated_at,
-            "updated_by_hotkey": insert_stmt.excluded.updated_by_hotkey,
-        },
+        set_=conflict_set,
     ).returning(MinerSeedBillingSettings)
     return (await session.execute(upsert_stmt)).scalar_one()
+
+
+async def lock_miner_seed_billing_user(
+    session: AsyncSession, *, ditto_user_id: str
+) -> None:
+    """Acquire a transaction-scoped advisory lock per payer for daily-cap minting."""
+    await session.execute(
+        select(
+            func.pg_advisory_xact_lock(
+                func.hashtextextended(f"seed_billing:{ditto_user_id}", 0)
+            )
+        )
+    )
 
 
 async def sum_miner_billed_seed_spend(
@@ -179,6 +202,47 @@ async def sum_miner_billed_seed_spend(
     return int(row[0] or 0), int(row[1] or 0)
 
 
+async def sum_miner_billed_seed_committed(
+    session: AsyncSession,
+    *,
+    ditto_user_id: str,
+    since: datetime,
+    now: datetime,
+) -> int:
+    """Return committed 24h exposure: settled spend + live grant reservations.
+
+    Live grants (``status IN ('pending', 'active')``, unexpired, not 402-paused,
+    with ``seed_model IS NOT NULL``) count at ``GREATEST(seed_cost_microusd,
+    seed_cost_ceiling_microusd)`` so concurrent mints cannot double-book the
+    same remaining daily cap. Once a grant expires, is revoked, exhausts, or
+    hits 402, its unused reservation releases automatically and only settled
+    ``seed_cost_microusd`` remains counted.
+    """
+    is_live_reservation = (
+        InferenceGrant.seed_model.is_not(None)
+        & InferenceGrant.status.in_(("pending", "active"))
+        & (InferenceGrant.expires_at > now)
+        & InferenceGrant.seed_balance_exhausted_at.is_(None)
+    )
+    committed_expr = case(
+        (
+            is_live_reservation,
+            func.greatest(
+                InferenceGrant.seed_cost_microusd,
+                InferenceGrant.seed_cost_ceiling_microusd,
+            ),
+        ),
+        else_=InferenceGrant.seed_cost_microusd,
+    )
+    total = await session.scalar(
+        select(func.coalesce(func.sum(committed_expr), 0)).where(
+            InferenceGrant.seed_billing_ditto_user_id == ditto_user_id,
+            InferenceGrant.created_at >= since,
+        )
+    )
+    return int(total or 0)
+
+
 async def latest_miner_seed_balance_exhaustion(
     session: AsyncSession,
     *,
@@ -188,8 +252,9 @@ async def latest_miner_seed_balance_exhaustion(
     """Return ``(balance_paused, last_balance_exhausted_at)`` for a Ditto user.
 
     ``balance_paused`` is True when the most recent miner-billed seed grant
-    created since ``since`` hit HTTP 402 (so once the miner tops up and a newer
-    run completes without hitting 402, the banner clears automatically).
+    that actually exercised paid seeding (either hit HTTP 402 or settled
+    non-zero paid seed tokens) ended in HTTP 402. Newly minted, still-in-flight
+    grants with zero settled tokens never prematurely clear an active 402 banner.
     """
     latest = (
         await session.execute(
@@ -198,6 +263,14 @@ async def latest_miner_seed_balance_exhaustion(
                 InferenceGrant.seed_billing_ditto_user_id == ditto_user_id,
                 InferenceGrant.seed_model.is_not(None),
                 InferenceGrant.created_at >= since,
+                or_(
+                    InferenceGrant.seed_balance_exhausted_at.is_not(None),
+                    (
+                        InferenceGrant.seed_prompt_tokens
+                        + InferenceGrant.seed_completion_tokens
+                    )
+                    > 0,
+                ),
             )
             .order_by(desc(InferenceGrant.created_at))
             .limit(1)
@@ -288,8 +361,10 @@ __all__ = [
     "get_seed_billing_settings",
     "latest_miner_seed_balance_exhaustion",
     "list_recent_seed_runs",
+    "lock_miner_seed_billing_user",
     "resolve_active_ditto_link_for_agent",
     "resolve_active_ditto_link_for_hotkey",
+    "sum_miner_billed_seed_committed",
     "sum_miner_billed_seed_spend",
     "upsert_seed_billing_settings",
 ]

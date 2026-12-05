@@ -115,11 +115,33 @@ def upgrade() -> None:
         )
         bind.exec_driver_sql("SET lock_timeout = '30s'")
         try:
-            bind.exec_driver_sql(
-                f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {_BILLING_INDEX} "
-                "ON inference_grants (seed_billing_ditto_user_id, created_at DESC) "
-                "WHERE seed_billing_ditto_user_id IS NOT NULL"
+            index_state_sql = sa.text(
+                "SELECT i.indisvalid FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = current_schema() AND c.relname = :name"
             )
+            state = bind.execute(
+                index_state_sql, {"name": _BILLING_INDEX}
+            ).scalar_one_or_none()
+            if state is False:
+                bind.exec_driver_sql(
+                    f"DROP INDEX CONCURRENTLY IF EXISTS {_BILLING_INDEX}"
+                )
+                state = None
+            if state is None:
+                bind.exec_driver_sql(
+                    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {_BILLING_INDEX} "
+                    "ON inference_grants (seed_billing_ditto_user_id, created_at DESC) "
+                    "WHERE seed_billing_ditto_user_id IS NOT NULL"
+                )
+            state = bind.execute(
+                index_state_sql, {"name": _BILLING_INDEX}
+            ).scalar_one_or_none()
+            if state is not True:
+                raise RuntimeError(
+                    f"{_BILLING_INDEX} did not come up valid; re-run the migration"
+                )
         finally:
             bind.exec_driver_sql("RESET lock_timeout")
 

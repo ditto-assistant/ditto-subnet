@@ -292,21 +292,27 @@ async def test_miner_billed_grant_mint_gating_and_caps(
         assert g_paid1.seed_billing_ditto_user_id == "ditto-paying-user"
         assert g_paid1.seed_cost_ceiling_microusd == 200_000
 
-        # 4. After spending 180k on run 1, remaining daily headroom (120k) clamps run 2!
-        g_paid1.seed_cost_microusd = 180_000
-        await session.flush()
+        # 4. Before run 1 settles, its live 200k ceiling is reserved against the
+        #    300k daily cap, so run 2 only gets the remaining 100k (never 200k)!
         _, t_paid2 = await _make_agent_and_ticket(session, miner_hotkey=linked_hk)
         g_paid2 = await ensure_inference_grant(session, ticket=t_paid2, config=cfg)
         assert g_paid2 is not None
-        assert g_paid2.seed_cost_ceiling_microusd == 120_000
+        assert g_paid2.seed_cost_ceiling_microusd == 100_000
 
-        # 5. Once daily cap (300k) is reached, run 3 gets no paid seed lane!
-        g_paid2.seed_cost_microusd = 120_000
-        await session.flush()
+        # 5. With 300k reserved across live runs 1 + 2, run 3 gets no paid seed lane!
         _, t_paid3 = await _make_agent_and_ticket(session, miner_hotkey=linked_hk)
         g_paid3 = await ensure_inference_grant(session, ticket=t_paid3, config=cfg)
         assert g_paid3 is not None
         assert g_paid3.seed_model is None
+
+        # 5b. Reconciling run 1 (revoked after settling 50k) frees 150k headroom!
+        g_paid1.seed_cost_microusd = 50_000
+        g_paid1.status = "revoked"
+        await session.flush()
+        _, t_paid4 = await _make_agent_and_ticket(session, miner_hotkey=linked_hk)
+        g_paid4 = await ensure_inference_grant(session, ticket=t_paid4, config=cfg)
+        assert g_paid4 is not None
+        assert g_paid4.seed_cost_ceiling_microusd == 150_000
 
         # 6. Coldkey link fallback works when hotkey itself is not directly linked!
         await upsert_coldkey_link(
@@ -489,6 +495,79 @@ async def test_me_seed_billing_get_put_and_cost_history(
         assert len(body["recent_runs"]) == 1
         assert body["recent_runs"][0]["run_kind"] == "continual_retest"
         assert body["recent_runs"][0]["balance_exhausted"] is True
+
+        # Partial PUT updates only the supplied field (prevents lost-update races).
+        only_daily = await client.put(
+            "/api/v1/me/seed-billing",
+            headers=headers,
+            json={"daily_cap_microusd": 1_500_000},
+        )
+        assert only_daily.status_code == 200, only_daily.text
+        assert only_daily.json()["per_run_cap_microusd"] == 250_000
+        assert only_daily.json()["daily_cap_microusd"] == 1_500_000
+
+        only_per_run = await client.put(
+            "/api/v1/me/seed-billing",
+            headers=headers,
+            json={"per_run_cap_microusd": 300_000},
+        )
+        assert only_per_run.status_code == 200, only_per_run.text
+        assert only_per_run.json()["per_run_cap_microusd"] == 300_000
+        assert only_per_run.json()["daily_cap_microusd"] == 1_500_000
+
+        # A newly minted in-flight grant with zero settled tokens must NOT clear
+        # the 402 balance_paused warning from the earlier grant!
+        async with session_maker() as session, session.begin():
+            agent2, ticket2 = await _make_agent_and_ticket(
+                session, miner_hotkey=keypair.ss58_address
+            )
+            in_flight = InferenceGrant(
+                grant_id=uuid4(),
+                agent_id=agent2.agent_id,
+                bench_version=18,
+                validator_hotkey=ticket2.validator_hotkey,
+                slot_id="slot-0",
+                ticket_deadline=ticket2.deadline,
+                status="pending",
+                allowed_models=["openai/gpt-oss-20b"],
+                request_budget=16384,
+                token_budget=25_000_000,
+                embedding_model="perplexity/pplx-embed-v1-0.6b",
+                embedding_profile="dittobench-v7-openrouter-pplx-embed-v1-0.6b-768-v1",
+                embedding_provider="Perplexity",
+                embedding_dimensions=768,
+                embedding_request_budget=100_000,
+                embedding_token_budget=1_000_000_000,
+                seed_model="z-ai/glm-5.3-flash",
+                seed_prompt_microusd_per_mtok=52_500,
+                seed_completion_microusd_per_mtok=81_500,
+                seed_cost_ceiling_microusd=300_000,
+                seed_request_budget=4_096,
+                seed_token_budget=20_000_000,
+                seed_billing_mode="miner_ditto_balance",
+                seed_billing_ditto_user_id="ditto-miner-42",
+                expires_at=ticket2.deadline,
+                created_at=now + timedelta(seconds=10),
+            )
+            session.add(in_flight)
+
+        still_paused = await client.get("/api/v1/me/seed-billing", headers=headers)
+        assert still_paused.status_code == 200
+        assert still_paused.json()["balance_paused"] is True
+
+        # Once that newer grant settles paid seed tokens without 402, banner clears!
+        async with session_maker() as session, session.begin():
+            fresh = await session.get(InferenceGrant, in_flight.grant_id)
+            assert fresh is not None
+            fresh.status = "active"
+            fresh.seed_request_count = 1
+            fresh.seed_prompt_tokens = 1_000
+            fresh.seed_completion_tokens = 200
+            fresh.seed_cost_microusd = 70
+
+        cleared = await client.get("/api/v1/me/seed-billing", headers=headers)
+        assert cleared.status_code == 200
+        assert cleared.json()["balance_paused"] is False
 
         # Setting per_run_cap_microusd=0 pauses paid seeding cleanly.
         paused = await client.put(

@@ -780,7 +780,7 @@ class ApiClient:
             "PUT",
             "/api/v1/me/seed-billing",
             headers={"authorization": f"Bearer {token}"},
-            json=body.model_dump(mode="json"),
+            json=body.model_dump(mode="json", exclude_unset=True),
         )
         if response.status_code != 200:
             raise self._seed_billing_error(response)

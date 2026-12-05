@@ -189,28 +189,24 @@ def run(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     return 2
-                current = client.get_seed_billing(token=token)
+                update_fields: dict[str, int | None] = {}
                 try:
-                    per_run_microusd = (
-                        _usd_to_microusd(per_run_arg, flag="--per-run-cap")
-                        if per_run_arg is not None
-                        else current.per_run_cap_microusd
-                    )
+                    if per_run_arg is not None:
+                        update_fields["per_run_cap_microusd"] = _usd_to_microusd(
+                            per_run_arg, flag="--per-run-cap"
+                        )
                     if clear_daily:
-                        daily_microusd = None
+                        update_fields["daily_cap_microusd"] = None
                     elif daily_arg is not None:
-                        daily_microusd = _usd_to_microusd(daily_arg, flag="--daily-cap")
-                    else:
-                        daily_microusd = current.daily_cap_microusd
+                        update_fields["daily_cap_microusd"] = _usd_to_microusd(
+                            daily_arg, flag="--daily-cap"
+                        )
                 except ValueError as exc:
                     print(str(exc), file=sys.stderr)
                     return 2
                 updated = client.update_seed_billing(
                     token=token,
-                    body=MinerSeedBillingUpdateRequest(
-                        per_run_cap_microusd=per_run_microusd,
-                        daily_cap_microusd=daily_microusd,
-                    ),
+                    body=MinerSeedBillingUpdateRequest(**update_fields),
                 )
                 _print_status(updated, as_json=as_json)
                 return 0

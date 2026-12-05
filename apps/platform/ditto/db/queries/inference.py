@@ -30,8 +30,9 @@ from ditto.db.models import (
 )
 from ditto.db.queries.miner_seed_billing import (
     get_seed_billing_settings,
+    lock_miner_seed_billing_user,
     resolve_active_ditto_link_for_agent,
-    sum_miner_billed_seed_spend,
+    sum_miner_billed_seed_committed,
 )
 from ditto.metrics import (
     INFERENCE_ADMISSION_AT_CAPACITY,
@@ -174,12 +175,17 @@ async def _resolve_seed_grant_stamps(
     if effective_cap <= 0:
         return {}
     if settings is not None and settings.daily_cap_microusd is not None:
-        spent_24h, _runs = await sum_miner_billed_seed_spend(
+        # Serialize concurrent grant mints for this payer and count both
+        # settled 24h spend AND outstanding live grant ceilings so concurrent
+        # validators cannot double-book the same remaining daily allowance.
+        await lock_miner_seed_billing_user(session, ditto_user_id=link.ditto_user_id)
+        committed_24h = await sum_miner_billed_seed_committed(
             session,
             ditto_user_id=link.ditto_user_id,
             since=now - timedelta(hours=24),
+            now=now,
         )
-        remaining_daily = settings.daily_cap_microusd - spent_24h
+        remaining_daily = settings.daily_cap_microusd - committed_24h
         if remaining_daily <= 0:
             return {}
         effective_cap = min(effective_cap, remaining_daily)

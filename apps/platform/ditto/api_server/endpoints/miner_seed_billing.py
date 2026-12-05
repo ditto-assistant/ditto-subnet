@@ -190,7 +190,13 @@ async def update_my_seed_billing(
     """Update per-run and optional rolling 24h POST /seed caps for the Ditto link."""
     concurrency = await _resolve_concurrency_settings(request)
     platform_cap = concurrency.seed_lane.cost_ceiling_microusd
-    if body.per_run_cap_microusd > platform_cap:
+    update_per_run = "per_run_cap_microusd" in body.model_fields_set
+    update_daily = "daily_cap_microusd" in body.model_fields_set
+    if (
+        update_per_run
+        and body.per_run_cap_microusd is not None
+        and body.per_run_cap_microusd > platform_cap
+    ):
         raise HTTPException(
             status_code=422,
             detail=(
@@ -213,10 +219,16 @@ async def update_my_seed_billing(
         await upsert_seed_billing_settings(
             session,
             ditto_user_id=link.ditto_user_id,
-            per_run_cap_microusd=body.per_run_cap_microusd,
-            daily_cap_microusd=body.daily_cap_microusd,
+            per_run_cap_microusd=(
+                body.per_run_cap_microusd
+                if update_per_run and body.per_run_cap_microusd is not None
+                else platform_cap
+            ),
+            daily_cap_microusd=body.daily_cap_microusd if update_daily else None,
             updated_by_hotkey=row.miner_hotkey,
             now=now,
+            update_per_run=update_per_run,
+            update_daily=update_daily,
         )
         return await _build_response(
             session,
