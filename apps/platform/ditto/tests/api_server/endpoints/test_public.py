@@ -7790,6 +7790,72 @@ class TestPublicActivity:
         assert by_id[stranded_id]["validator_queue_gate"] == "previous_generation"
         assert body["status_counts"]["waiting_validator"] == 1
 
+    async def test_collecting_rollout_ranks_desired_era_ahead_of_source_backfill(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """During an open forward rollout, desired-era submissions are queued."""
+        rollout_started = datetime(2026, 7, 18, 14, 30, tzinfo=UTC)
+        old_version = _ERA
+        desired_version = _ERA + 1
+        # Pre-rollout submission holds only the active-era dataset.
+        pre_rollout_id = await _seed_agent(
+            session_maker,
+            miner=_MINER_A,
+            status=AgentStatus.EVALUATING,
+            name="pre-rollout-active",
+            created_at=rollout_started - timedelta(hours=2),
+            screening_policy_version=SCREENING_POLICY_VERSION,
+        )
+        # Post-rollout submission holds only the desired-era dataset.
+        post_rollout_id = await _seed_agent(
+            session_maker,
+            miner=_MINER_B,
+            status=AgentStatus.EVALUATING,
+            name="post-rollout-desired",
+            created_at=rollout_started + timedelta(hours=1),
+            screening_policy_version=SCREENING_POLICY_VERSION,
+        )
+        async with session_maker() as session, session.begin():
+            from sqlalchemy import delete
+
+            await session.execute(
+                delete(BenchmarkDataset).where(
+                    BenchmarkDataset.agent_id == UUID(post_rollout_id)
+                )
+            )
+            session.add(
+                _dataset_pin(UUID(post_rollout_id), bench_version=desired_version)
+            )
+            session.add(
+                BenchmarkRollout(
+                    rollout_id=uuid4(),
+                    from_version=old_version,
+                    desired_version=desired_version,
+                    status="collecting",
+                    cohort_size=5,
+                    created_at=rollout_started,
+                )
+            )
+        _install_db(app, session_maker)
+
+        for path in ("/api/v1/public/activity", "/api/v1/public/operations"):
+            payload = (await client.get(path)).json()
+            entries = (
+                payload["activity"]["entries"]
+                if path.endswith("/operations")
+                else payload["entries"]
+            )
+            by_id = {entry["agent_id"]: entry for entry in entries}
+            assert by_id[post_rollout_id]["validator_queue_gate"] is None
+            assert by_id[post_rollout_id]["validator_queue_rank"] == 1
+            assert (
+                by_id[pre_rollout_id]["validator_queue_gate"] == "previous_generation"
+            )
+            assert by_id[pre_rollout_id]["validator_queue_rank"] == 2
+
     async def test_exposes_queue_priority_with_provisional_composites(
         self,
         app: FastAPI,
