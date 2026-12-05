@@ -85,6 +85,10 @@ from ditto.api_models.miner_ditto_link import (
 from ditto.api_models.miner_logs import (
     MinerHarnessLogsResponse,
 )
+from ditto.api_models.miner_seed_billing import (
+    MinerSeedBillingResponse,
+    MinerSeedBillingUpdateRequest,
+)
 from ditto.miner_cli.errors import (
     AgentNotFoundError,
     ApiResponseError,
@@ -751,6 +755,36 @@ class ApiClient:
         )
         if response.status_code not in (200, 204):
             raise self._ditto_link_error(response)
+
+    # ---- /me/seed-billing (miner-billed POST /seed controls) -------------
+
+    def _seed_billing_error(self, response: httpx.Response) -> ApiResponseError:
+        if response.status_code == 401:
+            return LoginRequiredError("miner session is invalid or expired")
+        return ApiResponseError(_format_error(response, prefix="seed-billing"))
+
+    def get_seed_billing(self, *, token: str) -> MinerSeedBillingResponse:
+        response = self._request(
+            "GET",
+            "/api/v1/me/seed-billing",
+            headers={"authorization": f"Bearer {token}"},
+        )
+        if response.status_code != 200:
+            raise self._seed_billing_error(response)
+        return MinerSeedBillingResponse.model_validate(response.json())
+
+    def update_seed_billing(
+        self, *, token: str, body: MinerSeedBillingUpdateRequest
+    ) -> MinerSeedBillingResponse:
+        response = self._request(
+            "PUT",
+            "/api/v1/me/seed-billing",
+            headers={"authorization": f"Bearer {token}"},
+            json=body.model_dump(mode="json"),
+        )
+        if response.status_code != 200:
+            raise self._seed_billing_error(response)
+        return MinerSeedBillingResponse.model_validate(response.json())
 
     # ---- /coldkey/ditto-link (coldkey-signed Sign in with Ditto) ---------
 

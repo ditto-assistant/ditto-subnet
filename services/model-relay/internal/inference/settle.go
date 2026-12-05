@@ -14,22 +14,23 @@ import (
 
 // finishParams are the inputs of finish_inference_request.
 type finishParams struct {
-	grantID            uuid.UUID
-	nonce              uuid.UUID
-	generation         int64
-	status             string // "completed" | "failed"
-	promptTokens       int64
-	completionTokens   int64
-	costMicrousd       int64
-	usageAvailable     bool
-	now                time.Time
-	upstreamProvider   pgtype.Text
-	timedOut           bool
-	latencyMs          int32
-	upstreamAttempts   int32
-	openrouterAttempts int32
-	fallbackPhase      int32
-	terminalErrorCode  pgtype.Text
+	grantID                  uuid.UUID
+	nonce                    uuid.UUID
+	generation               int64
+	status                   string // "completed" | "failed"
+	promptTokens             int64
+	completionTokens         int64
+	costMicrousd             int64
+	usageAvailable           bool
+	now                      time.Time
+	upstreamProvider         pgtype.Text
+	timedOut                 bool
+	latencyMs                int32
+	upstreamAttempts         int32
+	openrouterAttempts       int32
+	fallbackPhase            int32
+	terminalErrorCode        pgtype.Text
+	markSeedBalanceExhausted bool
 }
 
 // finishInferenceRequest reproduces ditto/db/queries/inference.py::
@@ -211,6 +212,15 @@ func finishInferenceRequest(ctx context.Context, q *postgres.Queries, p finishPa
 		})
 		if err != nil {
 			return false, nil, err
+		}
+		if p.markSeedBalanceExhausted {
+			updated, err = q.MarkGrantSeedBalanceExhausted(ctx, postgres.MarkGrantSeedBalanceExhaustedParams{
+				Now:     pgTime(p.now),
+				GrantID: pgUUID(p.grantID),
+			})
+			if err != nil {
+				return false, nil, err
+			}
 		}
 	} else {
 		active := grant.EmbeddingActiveRequests

@@ -134,10 +134,25 @@ func (d *Deps) handleSeedChatCompletions(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	bearer := strings.TrimPrefix(headers.authorization, "Bearer ")
+	// Miner-billed POST /seed (SN-508): require the Ditto Router seed lane
+	// before admitting a request row — NEVER fall back to our OpenRouter key.
+	// Only check after bearer verification so unauthenticated callers always
+	// receive the anonymous 4100 refusal from beginInferenceRequest.
+	if grantSnapshot.SeedBillingMode == seedBillingModeMinerDitto &&
+		grantSnapshot.BearerDigest.Valid &&
+		constantTimeEqual(grantSnapshot.BearerDigest.String, bearerDigest(bearer)) &&
+		!d.Cfg.DittoRouter.RoutesLane(config.DittoRouterLaneSeed) {
+		metrics.SeedRequests.WithLabelValues("miner_billing_upstream_unavailable").Inc()
+		relayhttp.WriteHTTPError(w, r, http.StatusServiceUnavailable,
+			"miner-billed seed inference upstream is unavailable", nil)
+		return
+	}
+
 	result, decline, err := beginInferenceRequest(ctx, tx, q, beginParams{
 		grantID:             headers.grant,
 		nonce:               headers.nonce,
-		bearer:              strings.TrimPrefix(headers.authorization, "Bearer "),
+		bearer:              bearer,
 		model:               model,
 		tokenReservation:    int64(maxTokens) + estimatedTokens(body),
 		maxChargeableTokens: maxChargeableTokens(body, int64(maxTokens)),
@@ -158,7 +173,12 @@ func (d *Deps) handleSeedChatCompletions(w http.ResponseWriter, r *http.Request)
 		if result != nil {
 			setSeedCostHeaders(w, &result.grant)
 		}
-		relayhttp.WriteDecline(w, r, *decline, relayhttp.LaneInference)
+		lane := relayhttp.LaneInference
+		if *decline == relayhttp.DeclineSeedBalanceExhausted {
+			lane = relayhttp.LaneSeed
+			w.Header().Set(headerSeedBalanceExhausted, "true")
+		}
+		relayhttp.WriteDecline(w, r, *decline, lane)
 		return
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -170,6 +190,8 @@ func (d *Deps) handleSeedChatCompletions(w http.ResponseWriter, r *http.Request)
 	result.recordAdmissionCommitted()
 
 	reservedGrant := result.grant
+	minerBilled := reservedGrant.SeedBillingMode == seedBillingModeMinerDitto
+	onBehalfOf := result.seedOnBehalfOf
 	// Keep aggregate ZDR throughput routing for the seed model (never apply
 	// GPT-OSS-20B-specific bf16 provider preferences).
 	cfg.ScoredProviderRouting = config.ScoredProviderRoutingThroughput
@@ -206,13 +228,22 @@ func (d *Deps) handleSeedChatCompletions(w http.ResponseWriter, r *http.Request)
 	}
 	defer settle()
 
-	recovered, exhausted := completeChatWithRecovery(ctx, d.Upstream, cfg, upstreamPayload, model,
-		"openrouter", "", nil, nil, d.sleep())
+	var recovered *chatCompletionResult
+	var exhausted *chatProviderExhausted
+	if minerBilled {
+		// Strictly route miner-billed /seed through Ditto Router on behalf of
+		// the miner's verified Ditto account — never fall back to OpenRouter.
+		recovered, exhausted = completeChatViaDittoRouter(ctx, d.Upstream, cfg,
+			d.Cfg.DittoRouter.SeedConfig(), upstreamPayload, model, onBehalfOf, d.sleep())
+	} else {
+		recovered, exhausted = completeChatWithRecovery(ctx, d.Upstream, cfg, upstreamPayload, model,
+			"openrouter", "", nil, nil, d.sleep())
+	}
 
 	var raw []byte
 	var providerFailure *httpError
+	balanceExhausted := false
 	if exhausted != nil {
-		metrics.SeedRequests.WithLabelValues("provider_unavailable").Inc()
 		outcome.upstreamAttempts = exhausted.upstreamAttempts
 		outcome.openrouterAttempts = exhausted.openrouterAttempts
 		outcome.fallbackPhase = exhausted.fallbackPhase
@@ -221,7 +252,17 @@ func (d *Deps) handleSeedChatCompletions(w http.ResponseWriter, r *http.Request)
 		if exhausted.upstreamProvider != "" {
 			outcome.upstreamProvider = textValue(exhausted.upstreamProvider)
 		}
-		providerFailure = chatProviderFailure(exhausted)
+		if minerBilled && exhausted.terminalErrorCode == "ditto_router_payment_required" {
+			// Preserve HTTP 402 Payment Required directly (never translate to
+			// 429) and stamp seed_balance_exhausted_at so naive harnesses
+			// short-circuit locally without spamming Ditto Router or hurting QA.
+			metrics.SeedRequests.WithLabelValues("declined_seed_balance_exhausted").Inc()
+			outcome.markSeedBalanceExhausted = true
+			balanceExhausted = true
+		} else {
+			metrics.SeedRequests.WithLabelValues("provider_unavailable").Inc()
+			providerFailure = chatProviderFailure(exhausted)
+		}
 	} else {
 		metrics.SeedRequests.WithLabelValues("completed").Inc()
 		raw = recovered.raw
@@ -241,6 +282,11 @@ func (d *Deps) handleSeedChatCompletions(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	setSeedCostHeaders(w, settledGrant)
+	if balanceExhausted {
+		w.Header().Set(headerSeedBalanceExhausted, "true")
+		relayhttp.WriteDecline(w, r, relayhttp.DeclineSeedBalanceExhausted, relayhttp.LaneSeed)
+		return
+	}
 	if providerFailure != nil {
 		writeHTTPError(w, r, providerFailure)
 		return

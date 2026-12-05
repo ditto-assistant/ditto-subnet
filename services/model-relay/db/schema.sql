@@ -5709,6 +5709,9 @@ CREATE TABLE public.inference_grants (
     seed_completion_tokens bigint DEFAULT 0 NOT NULL,
     seed_cost_microusd bigint DEFAULT 0 NOT NULL,
     seed_active_requests integer DEFAULT 0 NOT NULL,
+    seed_billing_mode text DEFAULT 'platform'::text NOT NULL,
+    seed_billing_ditto_user_id text,
+    seed_balance_exhausted_at timestamp with time zone,
     CONSTRAINT ck_inference_grants_inference_grants_active_requests CHECK ((active_requests >= 0)),
     CONSTRAINT ck_inference_grants_inference_grants_cost_ceiling_microusd CHECK (((cost_ceiling_microusd IS NULL) OR (cost_ceiling_microusd > 0))),
     CONSTRAINT ck_inference_grants_inference_grants_cost_ceiling_mode CHECK ((cost_ceiling_mode = ANY (ARRAY['off'::text, 'shadow'::text, 'enforce'::text]))),
@@ -5722,6 +5725,7 @@ CREATE TABLE public.inference_grants (
     CONSTRAINT ck_inference_grants_inference_grants_ledger_cost_microusd CHECK ((ledger_cost_microusd >= 0)),
     CONSTRAINT ck_inference_grants_inference_grants_request_budget CHECK ((request_budget > 0)),
     CONSTRAINT ck_inference_grants_inference_grants_seed_accounting CHECK (((seed_prompt_microusd_per_mtok >= 0) AND (seed_completion_microusd_per_mtok >= 0) AND (seed_cost_ceiling_microusd >= 0) AND (seed_request_budget >= 0) AND (seed_token_budget >= 0) AND (seed_request_count >= 0) AND (seed_prompt_tokens >= 0) AND (seed_completion_tokens >= 0) AND (seed_cost_microusd >= 0) AND (seed_active_requests >= 0) AND ((seed_model IS NULL) OR ((seed_cost_ceiling_microusd > 0) AND (seed_request_budget > 0) AND (seed_token_budget > 0))))),
+    CONSTRAINT ck_inference_grants_inference_grants_seed_billing CHECK (((seed_billing_mode = ANY (ARRAY['platform'::text, 'miner_ditto_balance'::text])) AND ((seed_billing_mode <> 'miner_ditto_balance'::text) OR (seed_model IS NULL) OR ((seed_billing_ditto_user_id IS NOT NULL) AND ((length(seed_billing_ditto_user_id) >= 1) AND (length(seed_billing_ditto_user_id) <= 128)))))),
     CONSTRAINT ck_inference_grants_inference_grants_status CHECK ((status = ANY (ARRAY['pending'::text, 'active'::text, 'revoked'::text, 'exhausted'::text]))),
     CONSTRAINT ck_inference_grants_inference_grants_token_budget CHECK ((token_budget > 0))
 );
@@ -6124,6 +6128,22 @@ CREATE TABLE public.miner_profiles (
     CONSTRAINT ck_miner_profiles_miner_profiles_discord_len CHECK (((discord_handle IS NULL) OR ((length(discord_handle) >= 2) AND (length(discord_handle) <= 32)))),
     CONSTRAINT ck_miner_profiles_miner_profiles_github_url_len CHECK (((github_url IS NULL) OR ((length(github_url) >= 8) AND (length(github_url) <= 200)))),
     CONSTRAINT ck_miner_profiles_miner_profiles_x_url_len CHECK (((x_url IS NULL) OR ((length(x_url) >= 8) AND (length(x_url) <= 200))))
+);
+
+
+--
+-- Name: miner_seed_billing_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.miner_seed_billing_settings (
+    ditto_user_id text NOT NULL,
+    per_run_cap_microusd bigint DEFAULT 500000 NOT NULL,
+    daily_cap_microusd bigint,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_by_hotkey text,
+    CONSTRAINT ck_miner_seed_billing_settings_daily_cap CHECK (((daily_cap_microusd IS NULL) OR ((daily_cap_microusd >= 0) AND (daily_cap_microusd <= 1000000000)))),
+    CONSTRAINT ck_miner_seed_billing_settings_per_run_cap CHECK (((per_run_cap_microusd >= 0) AND (per_run_cap_microusd <= 10000000))),
+    CONSTRAINT ck_miner_seed_billing_settings_user_id_len CHECK (((length(ditto_user_id) >= 1) AND (length(ditto_user_id) <= 128)))
 );
 
 
@@ -11706,6 +11726,14 @@ ALTER TABLE ONLY public.miner_github_operator_revocations
 
 
 --
+-- Name: miner_seed_billing_settings pk_miner_seed_billing_settings; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.miner_seed_billing_settings
+    ADD CONSTRAINT pk_miner_seed_billing_settings PRIMARY KEY (ditto_user_id);
+
+
+--
 -- Name: model_context_operator_actions pk_model_context_operator_actions; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -14323,6 +14351,13 @@ CREATE INDEX ix_first_seen_log_entries_tree_sha256 ON public.first_seen_log_entr
 --
 
 CREATE INDEX ix_gamma_route_decisions_created_at ON public.gamma_route_decisions USING btree (created_at);
+
+
+--
+-- Name: ix_inference_grants_seed_billing_user_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_inference_grants_seed_billing_user_created ON public.inference_grants USING btree (seed_billing_ditto_user_id, created_at DESC) WHERE (seed_billing_ditto_user_id IS NOT NULL);
 
 
 --

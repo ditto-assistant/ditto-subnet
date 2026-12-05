@@ -320,6 +320,9 @@ type InferenceGrant struct {
 	SeedCompletionTokens           int64              `json:"seedCompletionTokens"`
 	SeedCostMicrousd               int64              `json:"seedCostMicrousd"`
 	SeedActiveRequests             int32              `json:"seedActiveRequests"`
+	SeedBillingMode                string             `json:"seedBillingMode"`
+	SeedBillingDittoUserID         pgtype.Text        `json:"seedBillingDittoUserId"`
+	SeedBalanceExhaustedAt         pgtype.Timestamptz `json:"seedBalanceExhaustedAt"`
 }
 
 type InferenceProviderRoute struct {

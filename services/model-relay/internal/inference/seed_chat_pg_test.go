@@ -332,3 +332,178 @@ func TestExchangeSeedFieldsPositiveAndNonpositiveOmission(t *testing.T) {
 		t.Fatalf("unexpected exchange seed fields: %s", w.Body.String())
 	}
 }
+
+func TestMinerBilledSeedChatRoutesViaDittoRouterPreserves402AndNeverFallsBackToOpenRouter(t *testing.T) {
+	var openRouterCalls atomic.Int32
+	openRouterSrv := seedChatUpstream(t, 50, 200, 0.000010, &openRouterCalls, nil)
+
+	var routerCalls atomic.Int32
+	var return402 atomic.Bool
+	var capturedOnBehalfOf string
+	var capturedAuth string
+	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		routerCalls.Add(1)
+		capturedOnBehalfOf = r.Header.Get("X-Ditto-On-Behalf-Of")
+		capturedAuth = r.Header.Get("Authorization")
+		if return402.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = w.Write([]byte(`{"error":{"message":"insufficient credits"}}`))
+			return
+		}
+		resp := map[string]any{
+			"id":      "gen-ditto-seed-1",
+			"object":  "chat.completion",
+			"created": 1755000000,
+			"model":   seedModelPin,
+			"choices": []map[string]any{
+				{"index": 0, "message": map[string]any{"role": "assistant", "content": `{"ok":true}`, "refusal": nil}, "finish_reason": "stop", "logprobs": nil},
+			},
+			"usage": map[string]any{
+				"prompt_tokens":     100,
+				"completion_tokens": 50,
+				"total_tokens":      150,
+				"cost":              0.000010,
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	t.Cleanup(routerSrv.Close)
+
+	f := seedFixture(t, openRouterSrv.URL, 500_000, 18, true)
+	f.deps.Cfg.DittoRouter.Enabled = true
+	f.deps.Cfg.DittoRouter.SeedURL = routerSrv.URL
+	f.deps.Cfg.DittoRouter.SeedAPIKey = "seed-router-key"
+	f.deps.Cfg.DittoRouter.OnBehalfOfHeader = "X-Ditto-On-Behalf-Of"
+	f.deps.Cfg.DittoRouter.Lanes = []string{"seed"}
+
+	// Link the agent's miner hotkey with credits:spend enabled and stamp miner-billed grant.
+	var minerHotkey string
+	if err := f.pool.QueryRow(t.Context(), `SELECT miner_hotkey FROM agents WHERE agent_id = $1`, f.agentID).Scan(&minerHotkey); err != nil {
+		t.Fatalf("read miner_hotkey: %v", err)
+	}
+	testutil.SeedSQL(t, f.pool,
+		`INSERT INTO miner_ditto_links (miner_hotkey, ditto_user_id, ditto_email, granted_scopes, credits_spend_enabled, linked_via)
+		 VALUES ($1, 'ditto-miner-99', 'miner99@example.com', 'openid email credits:spend', true, 'cli')`,
+		minerHotkey)
+	testutil.SeedSQL(t, f.pool,
+		`UPDATE inference_grants
+		    SET seed_billing_mode = 'miner_ditto_balance',
+		        seed_billing_ditto_user_id = 'ditto-miner-99'
+		  WHERE grant_id = $1`,
+		f.grantID)
+
+	// 1. Happy path: routes ONLY to Ditto Router with X-Ditto-On-Behalf-Of, zero OpenRouter calls.
+	w1 := postSeedChat(f, uuid.New())
+	if w1.Code != http.StatusOK {
+		t.Fatalf("first miner-billed seed call status=%d body=%s", w1.Code, w1.Body.String())
+	}
+	if routerCalls.Load() != 1 || openRouterCalls.Load() != 0 {
+		t.Fatalf("expected 1 Ditto Router call and 0 OpenRouter calls, got router=%d openrouter=%d", routerCalls.Load(), openRouterCalls.Load())
+	}
+	if capturedOnBehalfOf != "ditto-miner-99" || capturedAuth != "Bearer seed-router-key" {
+		t.Fatalf("unexpected router headers: onBehalfOf=%q auth=%q", capturedOnBehalfOf, capturedAuth)
+	}
+
+	// 2. Ditto Router returns 402 Payment Required -> relay returns HTTP 402 (NOT 429!) with 4111
+	//    and X-Ditto-Seed-Balance-Exhausted: true, stamps seed_balance_exhausted_at, keeps QA grant active!
+	return402.Store(true)
+	w2 := postSeedChat(f, uuid.New())
+	if w2.Code != http.StatusPaymentRequired {
+		t.Fatalf("router 402 must return HTTP 402 Payment Required (not 429), got %d body=%s", w2.Code, w2.Body.String())
+	}
+	if !strings.Contains(w2.Body.String(), "4111") {
+		t.Fatalf("expected 4111 code on 402 response, got %s", w2.Body.String())
+	}
+	if w2.Header().Get(headerSeedBalanceExhausted) != "true" {
+		t.Fatalf("expected %s=true header", headerSeedBalanceExhausted)
+	}
+	if openRouterCalls.Load() != 0 {
+		t.Fatalf("402 must never fall back to OpenRouter; calls=%d", openRouterCalls.Load())
+	}
+
+	var status string
+	var exhaustedAt pgtype.Timestamptz
+	var qaLedger int64
+	if err := f.pool.QueryRow(t.Context(),
+		`SELECT status, seed_balance_exhausted_at, ledger_cost_microusd
+		   FROM inference_grants WHERE grant_id = $1`, f.grantID).
+		Scan(&status, &exhaustedAt, &qaLedger); err != nil {
+		t.Fatalf("read grant after 402: %v", err)
+	}
+	if status != "active" || !exhaustedAt.Valid || qaLedger != 0 {
+		t.Fatalf("expected active grant with seed_balance_exhausted_at set and 0 QA spend; status=%q exhausted=%v qaLedger=%d", status, exhaustedAt.Valid, qaLedger)
+	}
+
+	// 3. Subsequent seed call on the same grant short-circuits locally with HTTP 402 WITHOUT hitting Ditto Router!
+	w3 := postSeedChat(f, uuid.New())
+	if w3.Code != http.StatusPaymentRequired || w3.Header().Get(headerSeedBalanceExhausted) != "true" {
+		t.Fatalf("short-circuited call must return HTTP 402 + header, got %d body=%s", w3.Code, w3.Body.String())
+	}
+	if routerCalls.Load() != 2 || openRouterCalls.Load() != 0 {
+		t.Fatalf("short-circuited call must not hit upstream; router=%d openrouter=%d", routerCalls.Load(), openRouterCalls.Load())
+	}
+}
+
+func TestMinerBilledSeedChatFailsClosedOnMissingUpstreamRevokedConsentAndDailyCap(t *testing.T) {
+	var openRouterCalls atomic.Int32
+	openRouterSrv := seedChatUpstream(t, 50, 200, 0.000010, &openRouterCalls, nil)
+
+	var routerCalls atomic.Int32
+	routerSrv := seedChatUpstream(t, 50, 200, 0.000010, &routerCalls, nil)
+
+	f := seedFixture(t, openRouterSrv.URL, 500_000, 18, true)
+	var minerHotkey string
+	if err := f.pool.QueryRow(t.Context(), `SELECT miner_hotkey FROM agents WHERE agent_id = $1`, f.agentID).Scan(&minerHotkey); err != nil {
+		t.Fatalf("read miner_hotkey: %v", err)
+	}
+	testutil.SeedSQL(t, f.pool,
+		`INSERT INTO miner_ditto_links (miner_hotkey, ditto_user_id, ditto_email, granted_scopes, credits_spend_enabled, linked_via)
+		 VALUES ($1, 'ditto-miner-cap', 'cap@example.com', 'openid email credits:spend', true, 'cli')`,
+		minerHotkey)
+	testutil.SeedSQL(t, f.pool,
+		`UPDATE inference_grants
+		    SET seed_billing_mode = 'miner_ditto_balance',
+		        seed_billing_ditto_user_id = 'ditto-miner-cap'
+		  WHERE grant_id = $1`,
+		f.grantID)
+
+	// 1. Ditto Router seed lane NOT enabled -> 503, ZERO OpenRouter fallback!
+	wUnconfigured := postSeedChat(f, uuid.New())
+	if wUnconfigured.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured seed Router must return 503, got %d body=%s", wUnconfigured.Code, wUnconfigured.Body.String())
+	}
+	if openRouterCalls.Load() != 0 {
+		t.Fatalf("must never fall back to OpenRouter when Router seed lane is off")
+	}
+
+	// Enable Ditto Router seed lane.
+	f.deps.Cfg.DittoRouter.Enabled = true
+	f.deps.Cfg.DittoRouter.SeedURL = routerSrv.URL
+	f.deps.Cfg.DittoRouter.SeedAPIKey = "seed-key"
+	f.deps.Cfg.DittoRouter.OnBehalfOfHeader = "X-Ditto-On-Behalf-Of"
+	f.deps.Cfg.DittoRouter.Lanes = []string{"seed"}
+
+	// 2. Daily cap reached across miner's grants -> 429 (4110), ZERO upstream calls!
+	testutil.SeedSQL(t, f.pool,
+		`INSERT INTO miner_seed_billing_settings (ditto_user_id, per_run_cap_microusd, daily_cap_microusd)
+		 VALUES ('ditto-miner-cap', 500000, 10)`)
+	testutil.SeedSQL(t, f.pool,
+		`UPDATE inference_grants SET seed_cost_microusd = 10 WHERE grant_id = $1`, f.grantID)
+	wDaily := postSeedChat(f, uuid.New())
+	if wDaily.Code != http.StatusTooManyRequests || !strings.Contains(wDaily.Body.String(), "4110") {
+		t.Fatalf("daily cap reached must decline 429/4110, got %d body=%s", wDaily.Code, wDaily.Body.String())
+	}
+
+	// 3. Revoked spend consent mid-run -> HTTP 402 (4111), ZERO upstream calls!
+	testutil.SeedSQL(t, f.pool,
+		`UPDATE miner_ditto_links SET credits_spend_enabled = false WHERE miner_hotkey = $1`, minerHotkey)
+	wRevoked := postSeedChat(f, uuid.New())
+	if wRevoked.Code != http.StatusPaymentRequired || !strings.Contains(wRevoked.Body.String(), "4111") {
+		t.Fatalf("revoked consent must return HTTP 402/4111, got %d body=%s", wRevoked.Code, wRevoked.Body.String())
+	}
+	if routerCalls.Load() != 0 || openRouterCalls.Load() != 0 {
+		t.Fatalf("declined calls must not hit any upstream; router=%d openrouter=%d", routerCalls.Load(), openRouterCalls.Load())
+	}
+}

@@ -31,6 +31,10 @@ const (
 	// cost ceiling headers so QA and seeding meters never cross.
 	headerSeedCostSpentMicrousd   = "X-Ditto-Seed-Cost-Spent-Microusd"
 	headerSeedCostCeilingMicrousd = "X-Ditto-Seed-Cost-Ceiling-Microusd"
+	headerSeedBalanceExhausted    = "X-Ditto-Seed-Balance-Exhausted"
+
+	seedBillingModePlatform   = "platform"
+	seedBillingModeMinerDitto = "miner_ditto_balance"
 
 	// maxLedgerCostMicrousd clamps one request's ledger cost to the largest
 	// integer a float64 carries exactly.
@@ -108,6 +112,9 @@ func setSeedCostHeaders(w http.ResponseWriter, g *postgres.InferenceGrant) {
 	}
 	w.Header().Set(headerSeedCostSpentMicrousd, strconv.FormatInt(g.SeedCostMicrousd, 10))
 	w.Header().Set(headerSeedCostCeilingMicrousd, strconv.FormatInt(g.SeedCostCeilingMicrousd, 10))
+	if g.SeedBalanceExhaustedAt.Valid {
+		w.Header().Set(headerSeedBalanceExhausted, "true")
+	}
 }
 
 // seedLedgerCostMicrousd prices one seeding-lane call at the higher of the
