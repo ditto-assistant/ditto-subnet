@@ -780,6 +780,188 @@ async def test_get_artifact_parses_url(
     assert str(art.download_url).startswith("https://storage.test/")
 
 
+async def test_get_artifact_waits_out_a_platform_restart(
+    make_config: Callable[..., ScreenerConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Production 2026-12-05: a Platform deploy reloaded the single ditto-api
+    # process 111ms before an in-flight claim returned 200; nginx answered 502
+    # with an empty body for ~29s and get_artifact failed the screen on try 1.
+    attempt_id = uuid4()
+    calls = 0
+    slept: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+    restart_502s = 5
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        assert request.url.path == f"/api/v1/screener/agent/{_AGENT}/artifact"
+        assert request.url.params.get("attempt_id") == str(attempt_id)
+        _assert_auth(request)
+        calls += 1
+        if calls <= restart_502s:
+            return httpx.Response(502, text="")
+        return httpx.Response(
+            200,
+            json={
+                "agent_id": str(_AGENT),
+                "sha256": "de" * 32,
+                "download_url": "https://storage.test/a.tar.gz",
+                "expires_at": datetime.now(UTC).isoformat(),
+            },
+        )
+
+    client, http = _make_client(make_config(), handler)
+    async with http:
+        art = await client.get_artifact(_AGENT, attempt_id=attempt_id)
+    assert str(art.download_url) == "https://storage.test/a.tar.gz"
+    assert calls == restart_502s + 1
+    assert slept == list(_TRANSIENT_PLATFORM_RETRY_DELAYS[:restart_502s])
+
+
+async def test_get_artifact_exhausts_retries_on_transport_error(
+    make_config: Callable[..., ScreenerConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    slept: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ConnectError("connection refused", request=request)
+
+    client, http = _make_client(make_config(), handler)
+    async with http:
+        with pytest.raises(PlatformError, match="artifact fetch failed") as raised:
+            await client.get_artifact(_AGENT, attempt_id=uuid4())
+    assert isinstance(raised.value.__cause__, httpx.ConnectError)
+    assert calls == len(_TRANSIENT_PLATFORM_RETRY_DELAYS) + 1
+    assert slept == list(_TRANSIENT_PLATFORM_RETRY_DELAYS)
+
+
+@pytest.mark.parametrize("status_code", [401, 404, 409, 422])
+async def test_get_artifact_does_not_retry_non_transient_status(
+    make_config: Callable[..., ScreenerConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+) -> None:
+    calls = 0
+    slept: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(status_code, text="rejected")
+
+    client, http = _make_client(make_config(), handler)
+    async with http:
+        with pytest.raises(
+            PlatformError, match=rf"artifact rejected \({status_code}\)"
+        ):
+            await client.get_artifact(_AGENT, attempt_id=uuid4())
+    assert calls == 1
+    assert slept == []
+
+
+async def test_get_artifact_does_not_retry_missing_signing_key(
+    make_config: Callable[..., ScreenerConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200)
+
+    client, http = _make_client(make_config(), handler)
+
+    async def missing_key() -> dict[str, str]:
+        raise PlatformAuthUnavailable(
+            "enrolled node cannot rotate without its signing key"
+        )
+
+    monkeypatch.setattr(client, "_auth_headers", missing_key)
+    async with http:
+        with pytest.raises(PlatformAuthUnavailable):
+            await client.get_artifact(_AGENT, attempt_id=uuid4())
+    assert calls == 0
+
+
+async def test_post_claim_reads_and_receipts_retry_502_but_not_409(
+    make_config: Callable[..., ScreenerConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slept: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+    revision_calls = 0
+    receipt_calls = 0
+    lineage_calls = 0
+    expected_settings = bootstrap_review_settings(make_config()).model_copy(
+        update={"revision": 41}
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal revision_calls, receipt_calls, lineage_calls
+        if request.url.path.endswith("/review-settings/revisions/41"):
+            revision_calls += 1
+            if revision_calls == 1:
+                return httpx.Response(502, text="")
+            return httpx.Response(200, json=expected_settings.model_dump(mode="json"))
+        if request.url.path.endswith("/verification-receipts"):
+            receipt_calls += 1
+            if receipt_calls == 1:
+                return httpx.Response(502, text="")
+            return httpx.Response(204)
+        if request.url.path.endswith("/review-lineage"):
+            lineage_calls += 1
+            if lineage_calls == 1:
+                return httpx.Response(502, text="")
+            return httpx.Response(409, text="no lineage parent")
+        raise AssertionError(request.url)
+
+    client, http = _make_client(make_config(), handler)
+    async with http:
+        received = await client.get_review_settings_revision(41)
+        await client.record_verification_receipt(
+            _AGENT,
+            attempt_id=uuid4(),
+            artifact_sha256="ab" * 32,
+            policy_version=14,
+            check_code="archive_sha",
+            evidence_sha256="cd" * 32,
+        )
+        with pytest.raises(PlatformError, match=r"lineage packet rejected \(409\)"):
+            await client.get_review_lineage(
+                _AGENT, attempt_id=uuid4(), artifact_sha256="ab" * 32
+            )
+
+    assert received == expected_settings
+    assert revision_calls == 2
+    assert receipt_calls == 2
+    assert lineage_calls == 2
+    assert slept == [_TRANSIENT_PLATFORM_RETRY_DELAYS[0]] * 3
+
+
 async def test_submit_result_posts_signed_verdict(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:

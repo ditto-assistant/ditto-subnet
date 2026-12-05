@@ -380,6 +380,76 @@ class PlatformClient:
             self._review_settings_fetched_at = now
             return bootstrap
 
+    async def _request_with_transient_retries(
+        self,
+        method: str,
+        url: str,
+        *,
+        operation: str,
+        accepted_status: int = 200,
+        transport_verb: str = "fetch",
+        include_error_body: bool = True,
+        include_transport_detail: bool = True,
+        retry_delays: tuple[float, ...] | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """Retry an idempotent post-claim Platform request across transient faults.
+
+        Production 2026-12-05: a Platform deploy reloaded the single ditto-api
+        process 111ms before an in-flight ``POST /claim`` returned 200. The
+        worker's immediate ``GET /agent/{id}/artifact`` hit nginx 502 with zero
+        retries and parked the submission as ``worker-platform-request-failed``,
+        while ``submit_result`` waited out the exact same 29s restart to deliver
+        that failure.
+        """
+        delays = (
+            _TRANSIENT_PLATFORM_RETRY_DELAYS if retry_delays is None else retry_delays
+        )
+        last_error = f"{operation} did not run"
+        last_cause: BaseException | None = None
+        for retry_index in range(len(delays) + 1):
+            try:
+                headers = await self._auth_headers()
+            except PlatformAuthUnavailable:
+                raise
+            except PlatformError as error:
+                last_error = f"{operation} auth refresh failed: {error}"
+                last_cause = error
+                transient = True
+            else:
+                try:
+                    resp = await self._client.request(
+                        method,
+                        url,
+                        headers=headers,
+                        **kwargs,
+                    )
+                except httpx.HTTPError as error:
+                    last_error = (
+                        f"{operation} {transport_verb} failed: {error}"
+                        if include_transport_detail
+                        else f"{operation} {transport_verb} failed"
+                    )
+                    last_cause = error
+                    transient = True
+                else:
+                    if resp.status_code == accepted_status:
+                        return resp
+                    body_suffix = f": {resp.text[:200]}" if include_error_body else ""
+                    last_error = (
+                        f"{operation} rejected ({resp.status_code}){body_suffix}"
+                    )
+                    last_cause = None
+                    transient = _is_transient_platform_status(resp.status_code)
+            if not transient or retry_index >= len(delays):
+                if last_cause is not None:
+                    raise PlatformError(last_error) from last_cause
+                raise PlatformError(last_error)
+            delay = delays[retry_index]
+            logger.warning("%s; retrying in %.0fs", last_error, delay)
+            await asyncio.sleep(delay)
+        raise PlatformError(last_error)  # pragma: no cover
+
     async def get_review_settings_revision(
         self, revision: int
     ) -> EffectiveReviewSettings:
@@ -390,17 +460,11 @@ class PlatformClient:
         bound into its lease or it fails closed.
         """
         url = f"{self._base}{_PREFIX}/review-settings/revisions/{revision}"
-        try:
-            response = await self._client.get(url, headers=await self._auth_headers())
-        except httpx.HTTPError as error:
-            raise PlatformError(
-                f"review settings revision fetch failed: {error}"
-            ) from error
-        if response.status_code != 200:
-            raise PlatformError(
-                "review settings revision rejected "
-                f"({response.status_code}): {response.text[:200]}"
-            )
+        response = await self._request_with_transient_retries(
+            "GET",
+            url,
+            operation="review settings revision",
+        )
         try:
             return EffectiveReviewSettings.model_validate_json(response.text)
         except ValueError as error:
@@ -574,18 +638,12 @@ class PlatformClient:
         else is refused so a stale or crossed packet can never scope a review.
         """
         url = f"{self._base}{_PREFIX}/agent/{agent_id}/review-lineage"
-        try:
-            resp = await self._client.post(
-                url,
-                headers=await self._auth_headers(),
-                params={"attempt_id": str(attempt_id)},
-            )
-        except httpx.HTTPError as e:
-            raise PlatformError(f"lineage packet fetch failed: {e}") from e
-        if resp.status_code != 200:
-            raise PlatformError(
-                f"lineage packet rejected ({resp.status_code}): {resp.text[:200]}"
-            )
+        resp = await self._request_with_transient_retries(
+            "POST",
+            url,
+            operation="lineage packet",
+            params={"attempt_id": str(attempt_id)},
+        )
         try:
             packet = ReviewLineagePacket.model_validate(resp.json())
         except (ValueError, ValidationError) as error:
@@ -610,16 +668,12 @@ class PlatformClient:
         """
         url = f"{self._base}{_PREFIX}/agent/{agent_id}/artifact"
         params = {"attempt_id": str(attempt_id)} if attempt_id is not None else None
-        try:
-            resp = await self._client.get(
-                url, headers=await self._auth_headers(), params=params
-            )
-        except httpx.HTTPError as e:
-            raise PlatformError(f"artifact fetch failed: {e}") from e
-        if resp.status_code != 200:
-            raise PlatformError(
-                f"artifact rejected ({resp.status_code}): {resp.text[:200]}"
-            )
+        resp = await self._request_with_transient_retries(
+            "GET",
+            url,
+            operation="artifact",
+            params=params,
+        )
         return ArtifactResponse.model_validate(resp.json())
 
     async def claim_l2_report_canary(
@@ -720,26 +774,24 @@ class PlatformClient:
         A rejected or lost write leaves the Platform readiness view as
         `not_recorded`; it never creates a synthetic pass.
         """
-        try:
-            response = await self._client.post(
-                f"{self._base}{_PREFIX}/agent/{agent_id}/verification-receipts",
-                json={
-                    "attempt_id": str(attempt_id),
-                    "artifact_sha256": artifact_sha256,
-                    "policy_version": policy_version,
-                    "check_code": check_code,
-                    "evidence_sha256": evidence_sha256,
-                    "image_sha256": image_sha256,
-                },
-                headers=await self._auth_headers(),
-                timeout=30,
-            )
-        except httpx.HTTPError as error:
-            raise PlatformError("verification receipt transport failed") from error
-        if response.status_code != 204:
-            raise PlatformError(
-                f"verification receipt rejected ({response.status_code})"
-            )
+        await self._request_with_transient_retries(
+            "POST",
+            f"{self._base}{_PREFIX}/agent/{agent_id}/verification-receipts",
+            operation="verification receipt",
+            accepted_status=204,
+            transport_verb="transport",
+            include_error_body=False,
+            include_transport_detail=False,
+            json={
+                "attempt_id": str(attempt_id),
+                "artifact_sha256": artifact_sha256,
+                "policy_version": policy_version,
+                "check_code": check_code,
+                "evidence_sha256": evidence_sha256,
+                "image_sha256": image_sha256,
+            },
+            timeout=30,
+        )
 
     async def submit_result(
         self,
