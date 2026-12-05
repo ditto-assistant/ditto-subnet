@@ -756,6 +756,9 @@ def test_sharded_doc_pointer_pulls_are_pinned_file_by_file(tmp_path: Path) -> No
     missing_shard = {k: v for k, v in digest.items() if k != shards[1]}
     with pytest.raises(prepare.PrepareError, match="shards are not all pinned"):
         prepare.check_for({**spec, "sha256": missing_shard}, {"models": {}})(tmp_path)
+    (tmp_path / "model.safetensors").write_text("stale")
+    with pytest.raises(prepare.PrepareError, match="mixes model.safetensors"):
+        prepare.check_for(spec, {"models": {}})(tmp_path)
 
 
 def test_every_model_is_pinned_by_sha256_in_terraform() -> None:

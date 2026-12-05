@@ -265,7 +265,12 @@ def check_embedding_checkpoint(
     ):
         raise PrepareError("pulled revision is not a Qwen3 embedding checkpoint")
     index_path = model_dir / "model.safetensors.index.json"
-    if not (model_dir / "model.safetensors").is_file() and index_path.is_file():
+    has_single = (model_dir / "model.safetensors").is_file()
+    if has_single and index_path.is_file():
+        raise PrepareError(
+            "pulled revision mixes model.safetensors with model.safetensors.index.json"
+        )
+    if not has_single and index_path.is_file():
         try:
             index = json.loads(index_path.read_text(encoding="utf-8"))
             weight_map = index.get("weight_map") if isinstance(index, dict) else None
