@@ -11,6 +11,7 @@ import pytest
 
 from ditto_screening_protocol import reason_codes as registry
 from ditto_screening_protocol.reason_codes import (
+    ADMISSION_LANE_BY_REASON_CODE,
     INFRA_AUTO_RETRY_REASON_CODES,
     ReasonCodeClass,
     ReasonCodeProducer,
@@ -43,12 +44,14 @@ def test_fleet_infra_codes_all_come_from_the_worker() -> None:
     )
 
 
-def test_cathedral_build_infrastructure_is_in_build_admission_lane() -> None:
+def test_cathedral_build_infrastructure_is_operator_retry_without_auto_retry_lane() -> (
+    None
+):
     assert (
         reason_code_class("cathedral-build-infrastructure")
         == ReasonCodeClass.OPERATOR_RETRY
     )
-    assert ADMISSION_LANE_BY_REASON_CODE["cathedral-build-infrastructure"] == "build"
+    assert "cathedral-build-infrastructure" not in ADMISSION_LANE_BY_REASON_CODE
 
 
 def test_unregistered_codes_stay_unclassified() -> None:
