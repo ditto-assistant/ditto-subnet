@@ -5833,6 +5833,75 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
+  it('reads validator run health against peers and defaults it for an older Platform', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const validator = (hotkey: string, runHealth?: Record<string, unknown>) => ({
+      validator_hotkey: hotkey,
+      seen_at: '2026-12-04T00:00:00Z',
+      bench_serviceability: 'serving',
+      admission: 'accepting',
+      issuance_paused: false,
+      configured_slots: 8,
+      serviceable_slots: 8,
+      claimed_slots: 0,
+      assignments: [],
+      ...(runHealth === undefined ? {} : { run_health: runHealth }),
+    })
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        generated_at: '2026-12-04T00:00:00Z',
+        active_bench_version: 19,
+        online_window_seconds: 300,
+        live_validator_count: 2,
+        serviceable_validator_count: 2,
+        serviceable_slots: 16,
+        claimed_slots: 0,
+        active_assignment_count: 0,
+        estimated_remaining_slot_minutes: 0,
+        unestimated_assignment_count: 0,
+        eligible_unleased_count: 0,
+        oldest_eligible_unleased_age_seconds: null,
+        relay: [],
+        run_health_window_hours: 48,
+        run_health_flagged_validator_count: 1,
+        validators: [
+          validator('5CFtzzb4vym9eysfeF9cxxp6D7gksuUVTKYNq1mchnrMs118', {
+            scored_runs: 13,
+            shared_agent_runs: 12,
+            median_run_seconds: 1734,
+            median_peer_run_ratio: 2.04,
+            dropped_leases: 5,
+            drop_rate: 0.2778,
+            seed_deadline_expiries: 5,
+            reasons: ['slow_runs', 'peer_scored_expiries', 'seed_deadline_expiries'],
+          }),
+          // An older Platform sends no run_health at all.
+          validator('5HEouuDaRiUAQcL1bGAa8rUGzXZvWBYgSsQkXQh5tJfYvKVc'),
+        ],
+        validators_truncated: false,
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const response = await client.callTool({ name: 'get_validator_capacity', arguments: {} })
+
+    expect(response.isError).not.toBe(true)
+    const body = readJsonResult(response) as {
+      run_health_flagged_validator_count: number
+      validators: { run_health: { median_peer_run_ratio: number | null; reasons: string[] } | null }[]
+    }
+    expect(body.run_health_flagged_validator_count).toBe(1)
+    expect(body.validators[0]?.run_health).toMatchObject({
+      median_peer_run_ratio: 2.04,
+      reasons: ['slow_runs', 'peer_scored_expiries', 'seed_deadline_expiries'],
+    })
+    expect(body.validators[1]?.run_health).toBeNull()
+
+    await client.close()
+    await server.close()
+  })
+
   it('reads per-validator request outcomes through the admin endpoint', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const fetchMock = vi.fn().mockResolvedValue(
