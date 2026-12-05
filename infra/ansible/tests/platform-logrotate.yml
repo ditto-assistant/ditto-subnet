@@ -1,0 +1,48 @@
+---
+# Render-only assertion for the Platform pm2 logrotate policy and systemd timer.
+- name: Assert Platform pm2 logrotate templates and defaults
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    role_dir: "{{ playbook_dir }}/../roles/platform_app"
+    defaults: "{{ lookup('file', role_dir ~ '/defaults/main.yml') | from_yaml }}"
+    platform_owner: deploy
+    platform_group: ditto
+    platform_checkout_root: /opt/ditto-subnet
+    platform_root: /opt/ditto-subnet/apps/platform
+    platform_logrotate_enabled: "{{ defaults.platform_logrotate_enabled }}"
+    platform_logrotate_config_path: "{{ defaults.platform_logrotate_config_path }}"
+    platform_logrotate_unit: "{{ defaults.platform_logrotate_unit }}"
+    platform_logrotate_frequency: "{{ defaults.platform_logrotate_frequency }}"
+    platform_logrotate_maxsize: "{{ defaults.platform_logrotate_maxsize }}"
+    platform_logrotate_rotate: "{{ defaults.platform_logrotate_rotate }}"
+    platform_logrotate_maxage: "{{ defaults.platform_logrotate_maxage }}"
+    platform_logrotate_compress: "{{ defaults.platform_logrotate_compress }}"
+    platform_logrotate_delaycompress: "{{ defaults.platform_logrotate_delaycompress }}"
+    platform_logrotate_paths:
+      - /opt/ditto-subnet/apps/platform/logs/*.log
+      - /opt/ditto-platform/logs/*.log
+    rendered_conf: "{{ lookup('template', role_dir ~ '/templates/ditto-platform-api.logrotate.j2') }}"
+    rendered_service: "{{ lookup('template', role_dir ~ '/templates/ditto-platform-logrotate.service.j2') }}"
+    rendered_timer: "{{ lookup('template', role_dir ~ '/templates/ditto-platform-logrotate.timer.j2') }}"
+  tasks:
+    - name: Rendered logrotate config uses copytruncate and bounded retention
+      ansible.builtin.assert:
+        that:
+          - "'/opt/ditto-subnet/apps/platform/logs/*.log' in rendered_conf"
+          - "'/opt/ditto-platform/logs/*.log' in rendered_conf"
+          - "'su deploy ditto' in rendered_conf"
+          - "'copytruncate' in rendered_conf"
+          - "'maxsize 250M' in rendered_conf"
+          - "'rotate 14' in rendered_conf"
+          - "'maxage 14' in rendered_conf"
+          - "'compress' in rendered_conf"
+          - "'delaycompress' in rendered_conf"
+          - "'missingok' in rendered_conf"
+          - "'notifempty' in rendered_conf"
+          - "'/usr/sbin/logrotate /etc/logrotate.d/ditto-platform-api' in rendered_service"
+          - "'Nice=10' in rendered_service"
+          - "'IOSchedulingClass=idle' in rendered_service"
+          - "'OnCalendar=hourly' in rendered_timer"
+          - "'Persistent=true' in rendered_timer"

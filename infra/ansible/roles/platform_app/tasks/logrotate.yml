@@ -1,0 +1,105 @@
+---
+# Bounded logrotate policy for pm2-managed Platform API and relay logs.
+# Uses copytruncate so fork-mode uvicorn/Go processes never lose their open FDs,
+# plus an hourly systemd timer so `maxsize` bounds intra-day log bursts.
+
+- name: Reject an unbounded or malformed Platform logrotate policy
+  tags: [platform-logrotate]
+  ansible.builtin.assert:
+    that:
+      - platform_logrotate_frequency in ['hourly', 'daily', 'weekly']
+      - platform_logrotate_rotate | int >= 1
+      - platform_logrotate_rotate | int <= 30
+      - platform_logrotate_maxage | int >= 1
+      - platform_logrotate_maxage | int <= 30
+      - platform_logrotate_maxsize is match('^[1-9][0-9]*[kMG]$')
+      - platform_logrotate_paths | length >= 1
+      - platform_logrotate_paths | select('match', '^/[A-Za-z0-9_./*-]+\\.log$') | list | length == platform_logrotate_paths | length
+      - platform_logrotate_paths | select('search', '\\.\\.') | list | length == 0
+    fail_msg: >-
+      Invalid Platform logrotate bounds: frequency must be hourly|daily|weekly,
+      rotate and maxage must be 1-30, maxsize must match ^[1-9][0-9]*[kMG]$,
+      and every path must be an absolute .log pattern without '..'.
+    quiet: true
+  when: platform_logrotate_enabled | bool
+
+- name: Ensure logrotate is installed
+  tags: [platform-logrotate]
+  ansible.builtin.apt:
+    name: logrotate
+    state: present
+  when: platform_logrotate_enabled | bool
+
+- name: Install Platform pm2 logrotate configuration
+  tags: [platform-logrotate]
+  ansible.builtin.template:
+    src: ditto-platform-api.logrotate.j2
+    dest: "{{ platform_logrotate_config_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+    validate: "/usr/sbin/logrotate -d %s"
+  when: platform_logrotate_enabled | bool
+
+- name: Install hourly Platform logrotate service and timer
+  tags: [platform-logrotate]
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: ditto-platform-logrotate.service.j2, dest: "{{ platform_logrotate_unit }}.service" }
+    - { src: ditto-platform-logrotate.timer.j2, dest: "{{ platform_logrotate_unit }}.timer" }
+  when: platform_logrotate_enabled | bool
+
+- name: Enable and start hourly Platform logrotate timer
+  tags: [platform-logrotate]
+  ansible.builtin.systemd:
+    name: "{{ platform_logrotate_unit }}.timer"
+    enabled: true
+    state: started
+    daemon_reload: true
+  register: platform_logrotate_timer
+  failed_when:
+    - platform_logrotate_timer.failed | default(false)
+    - not (ansible_check_mode and 'Could not find' in (platform_logrotate_timer.msg | default('')))
+  when: platform_logrotate_enabled | bool
+
+- name: Inspect an installed Platform logrotate timer when disabled
+  tags: [platform-logrotate]
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ platform_logrotate_unit }}.timer"
+  register: platform_logrotate_timer_file
+  when: not (platform_logrotate_enabled | bool)
+
+- name: Stop and disable Platform logrotate timer when disabled
+  tags: [platform-logrotate]
+  ansible.builtin.systemd:
+    name: "{{ platform_logrotate_unit }}.timer"
+    enabled: false
+    state: stopped
+  when:
+    - not (platform_logrotate_enabled | bool)
+    - platform_logrotate_timer_file.stat.exists
+
+- name: Remove Platform logrotate configuration and units when disabled
+  tags: [platform-logrotate]
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ platform_logrotate_config_path }}"
+    - "/etc/systemd/system/{{ platform_logrotate_unit }}.service"
+    - "/etc/systemd/system/{{ platform_logrotate_unit }}.timer"
+  register: platform_logrotate_removed_files
+  when: not (platform_logrotate_enabled | bool)
+
+- name: Reload systemd after removing disabled Platform logrotate units
+  tags: [platform-logrotate]
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when:
+    - not (platform_logrotate_enabled | bool)
+    - platform_logrotate_removed_files is changed
