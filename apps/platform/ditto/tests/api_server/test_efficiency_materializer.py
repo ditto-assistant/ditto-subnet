@@ -166,3 +166,69 @@ async def test_disabled_policy_does_not_poll_or_materialize(
 
     load.assert_not_awaited()
     materialize.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_coalesce_watermark_when_poll_seconds_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_watermark(_session: object) -> EfficiencyEvidenceWatermark:
+        started.set()
+        await release.wait()
+        return _WATERMARK
+
+    load = AsyncMock(side_effect=slow_watermark)
+    materialize = AsyncMock()
+    monkeypatch.setattr(efficiency, "_efficiency_evidence_watermark", load)
+    monkeypatch.setattr(efficiency, "ensure_efficiency_state", materialize)
+    coordinator = EfficiencyStateMaterializer(poll_seconds=0)
+
+    leader = asyncio.create_task(coordinator.ensure(_session(), _ENABLED, now=_NOW))
+    await started.wait()
+    waiters = [
+        asyncio.create_task(coordinator.ensure(_session(), _ENABLED, now=_NOW))
+        for _ in range(10)
+    ]
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(leader, *waiters)
+
+    load.assert_awaited_once()
+    materialize.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_leader_cancellation_hands_off_to_waiting_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+    calls = 0
+
+    async def watermark(_session: object) -> EfficiencyEvidenceWatermark:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await asyncio.sleep(60)
+        return _WATERMARK
+
+    load = AsyncMock(side_effect=watermark)
+    materialize = AsyncMock()
+    monkeypatch.setattr(efficiency, "_efficiency_evidence_watermark", load)
+    monkeypatch.setattr(efficiency, "ensure_efficiency_state", materialize)
+    coordinator = EfficiencyStateMaterializer(poll_seconds=0)
+
+    leader = asyncio.create_task(coordinator.ensure(_session(), _ENABLED, now=_NOW))
+    await started.wait()
+    waiter = asyncio.create_task(coordinator.ensure(_session(), _ENABLED, now=_NOW))
+    await asyncio.sleep(0)
+    leader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await leader
+    await waiter
+
+    assert load.await_count == 2
+    materialize.assert_awaited_once()
