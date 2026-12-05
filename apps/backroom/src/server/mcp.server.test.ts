@@ -3062,6 +3062,13 @@ describe('Backroom MCP tools', () => {
         ],
         available_target_versions: [12],
         active_contract_candidates: [],
+        dueling_season: {
+          bench_version: 19,
+          open: false,
+          next_round_epoch: 104900,
+          next_opens_at: '2026-12-05T05:40:00+00:00',
+          scheduled: true,
+        },
       }),
     )
     vi.stubGlobal('fetch', fetchMock)
@@ -3077,6 +3084,13 @@ describe('Backroom MCP tools', () => {
       active_version: 11,
       desired_version: 11,
       available_target_versions: [12],
+      dueling_season: {
+        bench_version: 19,
+        open: false,
+        next_round_epoch: 104900,
+        next_opens_at: '2026-12-05T05:40:00+00:00',
+        scheduled: true,
+      },
     })
     expect(fetchMock).toHaveBeenCalledWith(
       'https://platform-api.heyditto.ai/api/v1/admin/benchmark-rollout',
