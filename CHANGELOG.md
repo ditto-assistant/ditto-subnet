@@ -2,6 +2,16 @@
 
 <!-- version list -->
 
+## v0.525.2 (2026-12-05)
+
+### Bug Fixes
+
+- **backroom,platform**: Preserve dueling_season in rollout control schema and prioritize public
+  default generator qualification
+  ([#3699](https://github.com/ditto-assistant/ditto-subnet/pull/3699),
+  [`d65911e`](https://github.com/ditto-assistant/ditto-subnet/commit/d65911e1a94a3543a36989fc518b1ef566f7420a))
+
+
 ## v0.525.1 (2026-12-05)
 
 ### Bug Fixes
