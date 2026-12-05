@@ -126,22 +126,87 @@ def protected_file(directory, name):
     return file
 
 
+class S3OperationError(RuntimeError):
+    """Redacted S3 error carrying only target label, operation, and HTTP status."""
+
+    def __init__(self, label: str, op: str, status_code: int | None = None) -> None:
+        self.label = label
+        self.op = op
+        self.status_code = status_code
+        detail = f"http-{status_code}" if status_code is not None else "error"
+        super().__init__(f"{label} {op} failed ({detail})")
+
+
+def load_mirror_config(directory: Path) -> dict | None:
+    """Load optional off-provider DR mirror metadata (no secrets inside JSON)."""
+    config_file = directory / "mirror.json"
+    if not config_file.exists():
+        return None
+    protected_file(directory, "mirror.json")
+    raw = json.loads(config_file.read_text())
+    if not isinstance(raw, dict):
+        raise RuntimeError("invalid mirror configuration")
+    endpoint = str(raw.get("endpoint", "")).strip()
+    bucket = str(raw.get("bucket", "")).strip()
+    region = str(raw.get("region", "auto")).strip() or "auto"
+    label = str(raw.get("label", "mirror")).strip() or "mirror"
+    required = raw.get("required", True)
+    if not isinstance(required, bool):
+        raise RuntimeError("mirror required must be a boolean")
+    if not endpoint.startswith("https://"):
+        raise RuntimeError("mirror endpoint must use https")
+    if "hippius.com" in endpoint.lower():
+        raise RuntimeError("off-provider DR mirror must not target Hippius")
+    if not bucket or "/" in bucket or " " in bucket:
+        raise RuntimeError("invalid mirror bucket")
+    if any(
+        any(
+            secret_word in str(k).lower()
+            for secret_word in ("secret", "key", "token", "password", "credential")
+        )
+        for k in raw
+    ):
+        raise RuntimeError("mirror.json must not contain credentials")
+    allowed_keys = {"endpoint", "bucket", "region", "label", "required"}
+    if not set(raw).issubset(allowed_keys):
+        raise RuntimeError("mirror.json contains unexpected keys")
+    return {
+        "endpoint": endpoint.rstrip("/"),
+        "bucket": bucket,
+        "region": region,
+        "label": label,
+        "required": required,
+    }
+
+
 class S3:
     """Presign every operation; never emit the URL, response body, or credentials."""
 
-    def __init__(self, directory):
+    def __init__(
+        self,
+        directory,
+        *,
+        bucket=BUCKET,
+        endpoint=ENDPOINT,
+        region="decentralized",
+        label="Hippius",
+        access_key_file="access-key-id",
+        secret_key_file="secret-access-key",
+    ):
         import boto3
         import requests
         from botocore.config import Config
 
+        self.bucket = bucket
+        self.label = label
         self.client = boto3.client(
             "s3",
-            endpoint_url=ENDPOINT,
-            region_name="decentralized",
-            aws_access_key_id=protected_file(directory, "access-key-id")
+            endpoint_url=endpoint,
+            region_name=region,
+            aws_access_key_id=protected_file(directory, access_key_file)
             .read_text()
             .strip(),
-            aws_secret_access_key=protected_file(directory, "secret-access-key")
+            aws_secret_access_key=protected_file(directory, secret_key_file)
             .read_text()
             .strip(),
             config=Config(
@@ -155,17 +220,20 @@ class S3:
         self.http.trust_env = False
 
     def request(self, op, method, params, **kwargs):
+        bucket = getattr(self, "bucket", BUCKET)
+        label = getattr(self, "label", "Hippius")
         url = self.client.generate_presigned_url(
             op,
-            Params={"Bucket": BUCKET, **params},
+            Params={"Bucket": bucket, **params},
             ExpiresIn=300,
         )
         response = self.http.request(
             method, url, timeout=(30, 300), allow_redirects=False, **kwargs
         )
         if response.status_code >= 300:
+            code = response.status_code
             response.close()
-            raise RuntimeError("Hippius operation failed")
+            raise S3OperationError(label, op, code)
         return response
 
     def list(self, prefix):
@@ -305,6 +373,23 @@ def encrypted_dump(command, recipient_file, destination):
                 dump.wait()
 
 
+def _ship_and_prune(target_s3, prefixes, started, files):
+    for prefix in prefixes:
+        base = prefix + started.strftime("%Y/%m/%d/")
+        # Manifest is the commit marker, always uploaded/verified last.
+        for file in files:
+            target_s3.upload(base + file.name, file)
+    inventory = target_s3.list("daily/") + target_s3.list("monthly/")
+    for key in retention_keys([item["key"] for item in inventory]):
+        target_s3.delete(key)
+
+
+def _error_tag(error: Exception) -> str:
+    if isinstance(error, S3OperationError) and error.status_code is not None:
+        return f"http-{error.status_code}"
+    return type(error).__name__
+
+
 def backup(
     directory=Path("/etc/ditto-pg-backup"),
     staging_base=Path("/var/tmp"),
@@ -312,6 +397,7 @@ def backup(
 ):
     os.umask(0o077)
     recipient = protected_file(directory, "age-recipient")
+    mirror_cfg = load_mirror_config(directory)
     # tempfile is explicitly on the disk, never the VM's RAM-backed /tmp.
     started = utcnow()
     stamp = started.strftime("%Y%m%dT%H%M%SZ")
@@ -354,6 +440,21 @@ def backup(
         metadata = json.loads(transaction.stdout.readline())
         guard_space(metadata["database_bytes"], staging_base)
         s3 = S3(directory)
+        mirror_s3 = None
+        mirror_error = None
+        if mirror_cfg is not None:
+            try:
+                mirror_s3 = S3(
+                    directory,
+                    bucket=mirror_cfg["bucket"],
+                    endpoint=mirror_cfg["endpoint"],
+                    region=mirror_cfg["region"],
+                    label=mirror_cfg["label"],
+                    access_key_file="mirror-access-key-id",
+                    secret_key_file="mirror-secret-access-key",
+                )
+            except Exception as err:
+                mirror_error = err
         with tempfile.TemporaryDirectory(
             prefix="ditto-pg-backup-", dir=staging_base
         ) as scratch:
@@ -405,17 +506,51 @@ def backup(
             manifest_file = staging / f"manifest-{stamp}.json"
             manifest_file.write_text(json.dumps(manifest, sort_keys=True) + "\n")
             prefixes = ["daily/"] + (["monthly/"] if started.day == 1 else [])
-            for prefix in prefixes:
-                base = prefix + started.strftime("%Y/%m/%d/")
-                # Manifest is the commit marker, always uploaded/verified last.
-                for file in (dump, globals_file, manifest_file):
-                    s3.upload(base + file.name, file)
-            inventory = s3.list("daily/") + s3.list("monthly/")
-            for key in retention_keys([item["key"] for item in inventory]):
-                s3.delete(key)
+            files = (dump, globals_file, manifest_file)
+
+            primary_error = None
+            try:
+                _ship_and_prune(s3, prefixes, started, files)
+            except Exception as err:
+                primary_error = err
+
+            # Always attempt the off-provider DR mirror even when primary fails
+            # (e.g., an expired Hippius sub-token must not block DR uploads).
+            if mirror_s3 is not None:
+                try:
+                    _ship_and_prune(mirror_s3, prefixes, started, files)
+                except Exception as err:
+                    mirror_error = err
+
             state.mkdir(mode=0o700, exist_ok=True)
+            manifest_digest = sha256(manifest_file)
+            now_epoch = int(utcnow().timestamp())
+            if mirror_s3 is not None and mirror_error is None:
+                pending_mirror = state / "last_mirror_success.pending"
+                pending_mirror.write_text(f"{now_epoch} {manifest_digest}\n")
+                pending_mirror.replace(state / "last_mirror_success")
+
+            if primary_error is not None:
+                mirror_state = (
+                    "disabled"
+                    if mirror_cfg is None
+                    else (
+                        "ok"
+                        if mirror_s3 is not None and mirror_error is None
+                        else _error_tag(mirror_error)
+                    )
+                )
+                raise RuntimeError(
+                    f"primary={_error_tag(primary_error)} mirror={mirror_state}"
+                ) from None
+
+            if mirror_error is not None and mirror_cfg["required"]:
+                raise RuntimeError(
+                    f"primary=ok mirror={_error_tag(mirror_error)}"
+                ) from None
+
             pending = state / "last_success.pending"
-            pending.write_text(f"{int(utcnow().timestamp())} {sha256(manifest_file)}\n")
+            pending.write_text(f"{now_epoch} {manifest_digest}\n")
             pending.replace(state / "last_success")
     finally:
         if transaction.poll() is None:
@@ -423,15 +558,26 @@ def backup(
             transaction.wait()
 
 
+class BackupInterrupted(BaseException):
+    """Raised on SIGTERM so provider Exception handlers never swallow shutdown."""
+
+
 if __name__ == "__main__":
 
     def interrupted(_signum, _frame):
-        raise RuntimeError("backup interrupted")
+        raise BackupInterrupted("backup interrupted")
 
     signal.signal(signal.SIGTERM, interrupted)
     try:
         backup()
-    except Exception:
+    except BackupInterrupted:
+        print(
+            "ditto-pg-backup: FAILED (BackupInterrupted)", file=__import__("sys").stderr
+        )
+        raise SystemExit(143) from None
+    except Exception as exc:
         # Provider exceptions can carry presigned URLs or globals password hashes.
-        print("ditto-pg-backup: FAILED", file=__import__("sys").stderr)
+        # Emit only our fixed redacted summary tag when available.
+        tag = str(exc) if str(exc).startswith("primary=") else type(exc).__name__
+        print(f"ditto-pg-backup: FAILED ({tag})", file=__import__("sys").stderr)
         raise SystemExit(1) from None

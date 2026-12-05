@@ -87,3 +87,62 @@
         state: started
         daemon_reload: true
       when: not ansible_check_mode
+
+- name: Configure optional off-provider encrypted DR mirror
+  when: postgres_backup_enabled | bool and postgres_backup_mirror_enabled | bool
+  block:
+    - name: Validate off-provider DR mirror configuration
+      ansible.builtin.assert:
+        that:
+          - postgres_backup_mirror_endpoint is match('^https://.+')
+          - "'hippius.com' not in (postgres_backup_mirror_endpoint | lower)"
+          - postgres_backup_mirror_bucket | trim | length > 0
+          - "'/' not in postgres_backup_mirror_bucket"
+          - "' ' not in postgres_backup_mirror_bucket"
+          - postgres_backup_mirror_secret_ids | length == 2
+          - (postgres_backup_mirror_secret_ids.keys() | sort) == ['mirror-access-key-id', 'mirror-secret-access-key']
+          - postgres_backup_mirror_secret_ids['mirror-access-key-id'] | trim | length > 0
+          - postgres_backup_mirror_secret_ids['mirror-secret-access-key'] | trim | length > 0
+        fail_msg: "Off-provider DR mirror requires an https non-Hippius endpoint, valid bucket, and two secret ids."
+        quiet: true
+
+    - name: Fetch off-provider mirror writer credentials on controller
+      delegate_to: localhost
+      become: false
+      ansible.builtin.command:
+        argv: [gcloud, secrets, versions, access, latest, "--project={{ postgres_backup_secret_project }}", "--secret={{ item.value }}"]
+      loop: "{{ postgres_backup_mirror_secret_ids | dict2items }}"
+      register: postgres_backup_mirror_secret_reads
+      changed_when: false
+      no_log: true
+      when: not ansible_check_mode
+
+    - name: Materialize protected off-provider mirror credentials
+      ansible.builtin.copy:
+        content: "{{ item.stdout }}\n"
+        dest: "/etc/ditto-pg-backup/{{ item.item.key }}"
+        owner: root
+        group: root
+        mode: "0600"
+      loop: "{{ postgres_backup_mirror_secret_reads.results }}"
+      no_log: true
+      when: not ansible_check_mode
+
+    - name: Write non-secret off-provider mirror metadata
+      ansible.builtin.copy:
+        content: "{{ {'endpoint': postgres_backup_mirror_endpoint, 'bucket': postgres_backup_mirror_bucket, 'region': postgres_backup_mirror_region, 'label': postgres_backup_mirror_label, 'required': (postgres_backup_mirror_required | bool)} | to_nice_json }}\n"
+        dest: /etc/ditto-pg-backup/mirror.json
+        owner: root
+        group: root
+        mode: "0600"
+      when: not ansible_check_mode
+
+- name: Remove off-provider DR mirror configuration when disabled
+  when: not (postgres_backup_enabled | bool) or not (postgres_backup_mirror_enabled | bool)
+  ansible.builtin.file:
+    path: "/etc/ditto-pg-backup/{{ item }}"
+    state: absent
+  loop:
+    - mirror.json
+    - mirror-access-key-id
+    - mirror-secret-access-key
