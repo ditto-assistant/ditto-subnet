@@ -16,7 +16,7 @@ from sqlalchemy import and_, event, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ditto.api_models.ticket_status import TicketStatus
+from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.api_server.inference_routing import (
     AGGREGATE_PROVIDER,
     benchmark_model,
@@ -27,6 +27,12 @@ from ditto.db.models import (
     InferenceProviderRoute,
     InferenceRequest,
     ValidatorTicket,
+)
+from ditto.db.queries.miner_seed_billing import (
+    get_seed_billing_settings,
+    lock_miner_seed_billing_user,
+    resolve_active_ditto_link_for_agent,
+    sum_miner_billed_seed_committed,
 )
 from ditto.metrics import (
     INFERENCE_ADMISSION_AT_CAPACITY,
@@ -86,6 +92,9 @@ def _seed_grant_stamps(
     config: InferenceProxyConfig,
     *,
     is_model_override: bool,
+    effective_cost_ceiling_microusd: int | None = None,
+    billing_mode: str = "platform",
+    billing_ditto_user_id: str | None = None,
 ) -> dict[str, object]:
     """Dedicated POST /seed lane columns for a new grant (SN-508).
 
@@ -95,14 +104,98 @@ def _seed_grant_stamps(
     """
     if ticket.bench_version < 18 or not config.seed_model or is_model_override:
         return {}
+    ceiling = (
+        config.seed_cost_ceiling_microusd
+        if effective_cost_ceiling_microusd is None
+        else effective_cost_ceiling_microusd
+    )
+    if ceiling <= 0:
+        return {}
+    if billing_mode == "miner_ditto_balance" and not billing_ditto_user_id:
+        return {}
     return {
         "seed_model": config.seed_model,
         "seed_prompt_microusd_per_mtok": config.seed_prompt_microusd_per_mtok,
         "seed_completion_microusd_per_mtok": config.seed_completion_microusd_per_mtok,
-        "seed_cost_ceiling_microusd": config.seed_cost_ceiling_microusd,
+        "seed_cost_ceiling_microusd": ceiling,
         "seed_request_budget": config.seed_request_budget,
         "seed_token_budget": config.seed_token_budget,
+        "seed_billing_mode": billing_mode,
+        "seed_billing_ditto_user_id": (
+            billing_ditto_user_id if billing_mode == "miner_ditto_balance" else None
+        ),
     }
+
+
+async def _resolve_seed_grant_stamps(
+    session: AsyncSession,
+    *,
+    ticket: ValidatorTicket,
+    config: InferenceProxyConfig,
+    is_model_override: bool,
+    now: datetime,
+) -> dict[str, object]:
+    """Resolve POST /seed grant stamps, enforcing miner Ditto billing when active.
+
+    When ``config.seed_billing_mode == "miner_ditto_balance"`` (excluding
+    internal ``benchmark_canary`` tickets, which must never charge a miner's
+    personal credits):
+      - Unlinked miners or links without ``credits:spend`` consent receive no
+        paid ``/seed`` LLM lane (``seed_model = NULL``, zero free-tier subsidy),
+        while wider SN118 participation remains unaffected.
+      - Miner-configured ``per_run_cap_microusd`` (0 pauses seeding cleanly)
+        clamps the platform ceiling.
+      - Miner-configured ``daily_cap_microusd`` enforces a rolling 24h cap
+        across all hotkeys, initial quorum runs, retests, and dueling rounds.
+    """
+    if ticket.bench_version < 18 or not config.seed_model or is_model_override:
+        return {}
+    if (
+        config.seed_billing_mode != "miner_ditto_balance"
+        or ticket.purpose == TicketPurpose.BENCHMARK_CANARY
+    ):
+        return _seed_grant_stamps(
+            ticket,
+            config,
+            is_model_override=is_model_override,
+            billing_mode="platform",
+        )
+    link = await resolve_active_ditto_link_for_agent(session, agent_id=ticket.agent_id)
+    if link is None or not link.credits_spend_enabled:
+        return {}
+    # Serialize settings reads and daily-cap reservations per payer against
+    # both concurrent grant mints and PUT /me/seed-billing cap updates.
+    await lock_miner_seed_billing_user(session, ditto_user_id=link.ditto_user_id)
+    settings = await get_seed_billing_settings(
+        session, ditto_user_id=link.ditto_user_id
+    )
+    miner_per_run = (
+        settings.per_run_cap_microusd
+        if settings is not None
+        else config.seed_cost_ceiling_microusd
+    )
+    effective_cap = min(miner_per_run, config.seed_cost_ceiling_microusd)
+    if effective_cap <= 0:
+        return {}
+    if settings is not None and settings.daily_cap_microusd is not None:
+        committed_24h = await sum_miner_billed_seed_committed(
+            session,
+            ditto_user_id=link.ditto_user_id,
+            since=now - timedelta(hours=24),
+            now=now,
+        )
+        remaining_daily = settings.daily_cap_microusd - committed_24h
+        if remaining_daily <= 0:
+            return {}
+        effective_cap = min(effective_cap, remaining_daily)
+    return _seed_grant_stamps(
+        ticket,
+        config,
+        is_model_override=is_model_override,
+        effective_cost_ceiling_microusd=effective_cap,
+        billing_mode="miner_ditto_balance",
+        billing_ditto_user_id=link.ditto_user_id,
+    )
 
 
 CHAT_MODE = "chat"
@@ -460,6 +553,13 @@ async def ensure_inference_grant(
                     if config.cost_ceiling_mode in COST_CEILING_ACTIVE_MODES
                     else None
                 )
+                seed_stamps = await _resolve_seed_grant_stamps(
+                    session,
+                    ticket=ticket,
+                    config=config,
+                    is_model_override=is_model_override,
+                    now=datetime.now(UTC),
+                )
                 grant = InferenceGrant(
                     grant_id=uuid4(),
                     agent_id=ticket.agent_id,
@@ -490,9 +590,7 @@ async def ensure_inference_grant(
                     embedding_cost_microusd=0,
                     embedding_active_requests=0,
                     **_decision_grant_stamps(ticket, config),
-                    **_seed_grant_stamps(
-                        ticket, config, is_model_override=is_model_override
-                    ),
+                    **seed_stamps,
                     request_count=0,
                     usage_accounting_version=USAGE_ACCOUNTING_VERSION,
                     prompt_tokens=0,

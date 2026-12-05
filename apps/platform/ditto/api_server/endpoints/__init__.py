@@ -234,6 +234,9 @@ from ditto.api_server.endpoints.miner_ditto_link import (
 )
 from ditto.api_server.endpoints.miner_mcp import router as miner_mcp_router
 from ditto.api_server.endpoints.miner_me import router as miner_me_router
+from ditto.api_server.endpoints.miner_seed_billing import (
+    router as miner_seed_billing_router,
+)
 from ditto.api_server.endpoints.model_context import router as model_context_router
 from ditto.api_server.endpoints.model_context_scorer import (
     router as model_context_scorer_router,
@@ -338,6 +341,7 @@ __all__ = [
     "miner_auth_router",
     "miner_avatars_router",
     "miner_ditto_link_router",
+    "miner_seed_billing_router",
     "miner_github_link_router",
     "contributor_cla_router",
     "bounties_admin_router",

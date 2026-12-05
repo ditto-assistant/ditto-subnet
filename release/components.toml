@@ -79,6 +79,7 @@ paths = [
   "ditto/api_models/miner_avatar.py",
   "ditto/api_models/miner_ditto_link.py",
   "ditto/api_models/miner_logs.py",
+  "ditto/api_models/miner_seed_billing.py",
   "ditto/api_models/miner_session.py",
   "ditto/api_models/name_claim.py",
   "ditto/api_models/retrieval.py",

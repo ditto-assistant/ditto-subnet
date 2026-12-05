@@ -8033,6 +8033,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/seed-billing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get My Seed Billing
+         * @description Return this miner's POST /seed billing posture, caps, and recent run costs.
+         */
+        get: operations["get_my_seed_billing_api_v1_me_seed_billing_get"];
+        /**
+         * Update My Seed Billing
+         * @description Update per-run and optional rolling 24h POST /seed caps for the Ditto link.
+         */
+        put: operations["update_my_seed_billing_api_v1_me_seed_billing_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/submissions": {
         parameters: {
             query?: never;
@@ -34646,6 +34670,148 @@ export interface components {
              */
             outcome: "cleared" | "rejected" | "held_for_operator_review";
         };
+        /**
+         * MinerSeedBillingResponse
+         * @description Current miner POST /seed billing state, spend controls, and cost history.
+         */
+        MinerSeedBillingResponse: {
+            /**
+             * Balance Paused
+             * @default false
+             */
+            balance_paused: boolean;
+            /**
+             * Billing Mode
+             * @enum {string}
+             */
+            billing_mode: "platform" | "miner_ditto_balance";
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
+            /** Daily Cap Microusd */
+            daily_cap_microusd?: number | null;
+            /** Ditto Email */
+            ditto_email?: string | null;
+            /** Ditto User Id */
+            ditto_user_id?: string | null;
+            /** Ineligible Reason */
+            ineligible_reason?: ("seed_lane_disabled" | "unlinked" | "spend_consent_missing" | "per_run_cap_zero" | "daily_cap_reached") | null;
+            /** Last Balance Exhausted At */
+            last_balance_exhausted_at?: string | null;
+            /** Link Source */
+            link_source?: ("coldkey" | "hotkey") | null;
+            /** Linked */
+            linked: boolean;
+            /**
+             * Ongoing Spend Notice
+             * @default Active agents incur POST /seed inference runs not only during initial 3-validator quorum scoring, but also on continual retests and generator/dueling panel rounds. Set a per-run cap (or $0 to pause paid seeding) and an optional rolling 24h daily cap to bound ongoing spend.
+             */
+            ongoing_spend_notice: string;
+            /**
+             * Paid Seeding Eligible
+             * @default false
+             */
+            paid_seeding_eligible: boolean;
+            /** Per Run Cap Microusd */
+            per_run_cap_microusd: number;
+            /** Platform Default Per Run Cap Microusd */
+            platform_default_per_run_cap_microusd: number;
+            /** Platform Max Per Run Cap Microusd */
+            platform_max_per_run_cap_microusd: number;
+            /** Recent Runs */
+            recent_runs?: components["schemas"]["MinerSeedBillingRunView"][];
+            /**
+             * Runs 24H
+             * @default 0
+             */
+            runs_24h: number;
+            /**
+             * Runs 30D
+             * @default 0
+             */
+            runs_30d: number;
+            /** Seed Lane Enabled */
+            seed_lane_enabled: boolean;
+            /** Seed Model */
+            seed_model?: string | null;
+            /**
+             * Spent 24H Microusd
+             * @default 0
+             */
+            spent_24h_microusd: number;
+            /**
+             * Spent 30D Microusd
+             * @default 0
+             */
+            spent_30d_microusd: number;
+        };
+        /**
+         * MinerSeedBillingRunView
+         * @description One scoring run's POST /seed inference spend summary.
+         */
+        MinerSeedBillingRunView: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Agent Name */
+            agent_name?: string | null;
+            /** Balance Exhausted */
+            balance_exhausted: boolean;
+            /** Balance Exhausted At */
+            balance_exhausted_at?: string | null;
+            /** Bench Version */
+            bench_version: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Grant Id
+             * Format: uuid
+             */
+            grant_id: string;
+            /** Run Kind */
+            run_kind: string;
+            /**
+             * Seed Billing Mode
+             * @enum {string}
+             */
+            seed_billing_mode: "platform" | "miner_ditto_balance";
+            /** Seed Completion Tokens */
+            seed_completion_tokens: number;
+            /** Seed Cost Ceiling Microusd */
+            seed_cost_ceiling_microusd: number;
+            /** Seed Cost Microusd */
+            seed_cost_microusd: number;
+            /** Seed Model */
+            seed_model: string;
+            /** Seed Prompt Tokens */
+            seed_prompt_tokens: number;
+            /** Seed Requests */
+            seed_requests: number;
+        };
+        /**
+         * MinerSeedBillingUpdateRequest
+         * @description Atomic partial or full update of POST /seed caps.
+         *
+         *     Omitted fields keep their stored value on the server so concurrent CLI/UI
+         *     updates to different caps cannot clobber each other. Passing
+         *     ``daily_cap_microusd=None`` explicitly clears the daily cap.
+         */
+        MinerSeedBillingUpdateRequest: {
+            /** Daily Cap Microusd */
+            daily_cap_microusd?: number | null;
+            /**
+             * Per Run Cap Microusd
+             * @default 0
+             */
+            per_run_cap_microusd: number;
+        };
         /** MinerSessionView */
         MinerSessionView: {
             /**
@@ -47706,6 +47872,12 @@ export interface components {
          *     RPM, and the ``enabled`` kill-switch are live admission rails at the relay.
          */
         SeedLaneSettings: {
+            /**
+             * Billing Mode
+             * @default platform
+             * @enum {string}
+             */
+            billing_mode: "platform" | "miner_ditto_balance";
             /**
              * Completion Microusd Per Mtok
              * @default 81500
@@ -69772,6 +69944,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MinerMeReviewsResponse"];
+                };
+            };
+        };
+    };
+    get_my_seed_billing_api_v1_me_seed_billing_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerSeedBillingResponse"];
+                };
+            };
+        };
+    };
+    update_my_seed_billing_api_v1_me_seed_billing_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MinerSeedBillingUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerSeedBillingResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

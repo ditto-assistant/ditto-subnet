@@ -3864,6 +3864,7 @@ export const DEFAULT_DECISION_LANE_SETTINGS = {
 export const seedLaneSettingsSchema = z
   .object({
     enabled: z.boolean(),
+    billing_mode: z.enum(['platform', 'miner_ditto_balance']).optional(),
     model: z
       .string()
       .regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/)
@@ -3930,6 +3931,7 @@ export const seedLaneSettingsSchema = z
 
 export const DEFAULT_SEED_LANE_SETTINGS = {
   enabled: true,
+  billing_mode: 'platform' as const,
   model: 'z-ai/glm-5.3-flash',
   prompt_microusd_per_mtok: 52_500,
   completion_microusd_per_mtok: 81_500,

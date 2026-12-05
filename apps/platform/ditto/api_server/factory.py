@@ -149,6 +149,7 @@ from ditto.api_server.endpoints import (
     miner_github_link_router,
     miner_mcp_router,
     miner_me_router,
+    miner_seed_billing_router,
     model_context_router,
     model_context_scorer_router,
     name_claims_router,
@@ -891,6 +892,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(miner_auth_router, prefix="/api/v1")
     app.include_router(miner_me_router, prefix="/api/v1")
     app.include_router(miner_ditto_link_router, prefix="/api/v1")
+    app.include_router(miner_seed_billing_router, prefix="/api/v1")
     app.include_router(miner_github_link_router, prefix="/api/v1")
     app.include_router(contributor_cla_router, prefix="/api/v1")
     app.include_router(bounties_public_router, prefix="/api/v1")

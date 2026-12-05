@@ -171,6 +171,48 @@ func TestV18SeedLaneCap4110PassesThroughWithoutFailingRunOrTouchingQA(t *testing
 	}
 }
 
+func TestV18SeedLane402BalanceExhaustedPassesThroughWithoutTouchingQA(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(headerSeedCostSpentMicrousd, "125000")
+		w.Header().Set(headerSeedCostCeilingMicrousd, "500000")
+		w.Header().Set(headerSeedBalanceExhausted, "true")
+		writeJSON(w, http.StatusPaymentRequired, map[string]any{
+			"error_code": 4111,
+			"message":    "seed balance exhausted; top up linked Ditto credits to resume",
+		})
+	}))
+	defer upstream.Close()
+
+	broker := newInferenceBroker(1)
+	proxyURL := configureBrokerUpstream(broker, upstream)
+	sessionID := setupSeedBrokerSession(t, broker, proxyURL, "192.0.2.86", protocol.BenchVersionV18, "z-ai/glm-5.3-flash")
+
+	seedBaseURL, revoke := broker.beginSeedWave(sessionID)
+	defer revoke()
+	waveToken := strings.TrimPrefix(seedBaseURL, "http://broker.local/v1/inference/seed/")
+
+	resp := callSeedChat(broker, "192.0.2.86", waveToken, "chat/completions", `{"model":"z-ai/glm-5.3-flash","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.Code != http.StatusPaymentRequired {
+		t.Fatalf("seed 402 status=%d, want 402 Payment Required; body=%s", resp.Code, resp.Body.String())
+	}
+	if resp.Header().Get(headerSeedBalanceExhausted) != "true" {
+		t.Fatalf("expected %s=true header to pass through", headerSeedBalanceExhausted)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil || payload["error_code"] != float64(4111) {
+		t.Fatalf("expected 4111 pass-through, got %s", resp.Body.String())
+	}
+
+	broker.mu.RLock()
+	session := broker.sessions[sessionID]
+	broker.mu.RUnlock()
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.grantDenials != 0 || session.grantAgentDeclines != 0 {
+		t.Fatalf("seed 402 must never increment QA denials: denials=%d agent=%d", session.grantDenials, session.grantAgentDeclines)
+	}
+}
+
 func TestV18SeedLaneCancelsInFlightCallImmediatelyOnRevoke(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})

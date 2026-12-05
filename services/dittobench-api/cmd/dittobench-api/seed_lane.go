@@ -56,6 +56,7 @@ const (
 	// Seed cost pacing headers passed back verbatim from model-relay.
 	headerSeedCostSpentMicrousd   = "X-Ditto-Seed-Cost-Spent-Microusd"
 	headerSeedCostCeilingMicrousd = "X-Ditto-Seed-Cost-Ceiling-Microusd"
+	headerSeedBalanceExhausted    = "X-Ditto-Seed-Balance-Exhausted"
 )
 
 // usesSeedLane reports whether a bench version admits the dedicated /seed lane.
@@ -252,6 +253,9 @@ func (b *inferenceBroker) handleSeedRoute(w http.ResponseWriter, r *http.Request
 	}
 	if ceiling := response.Header.Get(headerSeedCostCeilingMicrousd); ceiling != "" {
 		w.Header().Set(headerSeedCostCeilingMicrousd, ceiling)
+	}
+	if balanceExhausted := response.Header.Get(headerSeedBalanceExhausted); balanceExhausted != "" {
+		w.Header().Set(headerSeedBalanceExhausted, balanceExhausted)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(response.StatusCode)

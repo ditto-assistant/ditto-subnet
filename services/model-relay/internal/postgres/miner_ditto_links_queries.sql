@@ -23,3 +23,8 @@ LEFT JOIN coldkey_ditto_links cl
    AND cl.revoked_at IS NULL
 WHERE a.agent_id = sqlc.arg(agent_id)::uuid
   AND (hl.ditto_user_id IS NOT NULL OR cl.ditto_user_id IS NOT NULL);
+
+-- name: GetMinerSeedBillingSettings :one
+SELECT ditto_user_id, per_run_cap_microusd, daily_cap_microusd
+FROM miner_seed_billing_settings
+WHERE ditto_user_id = sqlc.arg(ditto_user_id)::text;
