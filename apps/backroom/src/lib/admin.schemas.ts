@@ -8429,6 +8429,14 @@ export const activeContractCandidateSchema = z.object({
   blocked_reason: z.string().nullable(),
 })
 
+export const duelingSeasonGateSchema = z.object({
+  bench_version: z.number().int().positive(),
+  open: z.boolean(),
+  next_round_epoch: z.number().int().nonnegative().nullable().default(null),
+  next_opens_at: z.string().nullable().default(null),
+  scheduled: z.boolean().default(true),
+})
+
 export const benchmarkRolloutControlSchema = benchmarkRolloutStateSchema.extend({
   retry_diagnostics: z.array(z.object({
     agent_id: z.string().uuid(),
@@ -8444,6 +8452,9 @@ export const benchmarkRolloutControlSchema = benchmarkRolloutStateSchema.extend(
   contracts: z.array(benchmarkContractSchema),
   available_target_versions: z.array(z.number().int().positive()),
   active_contract_candidates: z.array(activeContractCandidateSchema),
+  // Dueling-season gate for the rollout's target bench version (v16+), or null
+  // on pre-dueling versions / platforms before this field shipped.
+  dueling_season: duelingSeasonGateSchema.nullable().optional().default(null),
   // Sections the platform bounded out of a slow read. Optional because a
   // platform deployed before the bounded read simply never sends it, and an
   // absent key means "nothing was omitted", not "unknown".

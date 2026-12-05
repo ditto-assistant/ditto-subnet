@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -27,6 +28,10 @@ from ditto.api_server.storage.errors import (
     ObjectNotFoundError,
 )
 from ditto.db.models import GeneratorOperatorAction, GeneratorSubmission
+from ditto.db.queries.generator import (
+    insert_submission,
+    lock_next_runnable_submission,
+)
 from ditto.tests.api_server.endpoints.test_generator_competition import (
     _ADMIN,
     _archive,
@@ -204,3 +209,57 @@ async def test_upload_needs_storage_and_an_actor(
     app.state.traces_hippius = _StubStore()
     no_actor = await client.post(_UPLOAD_URL, headers=_ADMIN)
     assert no_actor.status_code == 422
+
+
+async def test_public_default_prioritized_for_qualification(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    _install(app, session_maker)
+    store = _StubStore()
+    app.state.traces_hippius = store
+    older = datetime.now(UTC) - timedelta(hours=2)
+    miner_raw = _archive("older-miner")
+    async with session_maker() as session:
+        miner_row = await insert_submission(
+            session,
+            miner_hotkey=_VALIDATOR.ss58_address,
+            owner_key=_VALIDATOR.ss58_address,
+            source_sha256=hashlib.sha256(miner_raw).hexdigest(),
+            tree_sha256=hashlib.sha256(b"older-miner-tree").hexdigest(),
+            source_bytes=miner_raw,
+            module="example.com/miner",
+            go_version="1.27",
+            file_count=2,
+            now=older,
+        )
+        await session.commit()
+        miner_id = miner_row.submission_id
+
+    key = await _issue(client)
+    default_raw = _archive("newer-default")
+    store.objects[key] = default_raw
+    resp = await client.post(
+        _REGISTER_URL,
+        headers=_ACTOR_HEADERS,
+        json=_register_body(default_raw, key),
+    )
+    assert resp.status_code == 200, resp.text
+    default_id = resp.json()["submission_id"]
+
+    async with session_maker() as session:
+        first = await lock_next_runnable_submission(
+            session, now=datetime.now(UTC) + timedelta(seconds=5)
+        )
+        assert first is not None
+        assert str(first.submission_id) == default_id
+        assert first.public_default is True
+        first.qualified_at = datetime.now(UTC)
+        await session.flush()
+
+        second = await lock_next_runnable_submission(
+            session, now=datetime.now(UTC) + timedelta(seconds=5)
+        )
+        assert second is not None
+        assert second.submission_id == miner_id
