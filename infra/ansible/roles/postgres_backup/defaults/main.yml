@@ -13,3 +13,16 @@ postgres_backup_secret_ids:
   age-recipient: platform-pg-backup-age-recipient
 
 postgres_backup_secret_project: ditto-subnet
+
+# Optional off-provider encrypted DR mirror (e.g., Backblaze B2 or GCS S3-interop).
+# Disabled by default; activation requires reviewed host vars + Secret Manager
+# versions in ditto-subnet. Refuses Hippius endpoints so DR stays off-provider.
+postgres_backup_mirror_enabled: false
+postgres_backup_mirror_label: off-provider-dr
+postgres_backup_mirror_endpoint: ""
+postgres_backup_mirror_bucket: ""
+postgres_backup_mirror_region: auto
+postgres_backup_mirror_required: true
+postgres_backup_mirror_secret_ids:
+  mirror-access-key-id: platform-pg-backup-mirror-access-key-id
+  mirror-secret-access-key: platform-pg-backup-mirror-secret-access-key

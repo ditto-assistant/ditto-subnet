@@ -357,6 +357,90 @@ class BackupTest(unittest.TestCase):
                 data, "20261004T063000Z", now - timedelta(seconds=1)
             )
 
+    def test_mirror_config_rejects_hippius_plain_http_and_embedded_secrets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            self.assertIsNone(backup.load_mirror_config(base))
+            cfg = base / "mirror.json"
+            bad_payloads = (
+                {"endpoint": "https://s3.hippius.com", "bucket": "dr"},
+                {"endpoint": "http://s3.us-west-004.backblazeb2.com", "bucket": "dr"},
+                {
+                    "endpoint": "https://s3.us-west-004.backblazeb2.com",
+                    "bucket": "bad/bucket",
+                },
+                {
+                    "endpoint": "https://s3.us-west-004.backblazeb2.com",
+                    "bucket": "dr",
+                    "secret_key": "never-store-here",
+                },
+            )
+            for payload in bad_payloads:
+                cfg.write_text(backup.json.dumps(payload))
+                cfg.chmod(0o600)
+                with self.assertRaises(RuntimeError):
+                    backup.load_mirror_config(base)
+            cfg.write_text(
+                backup.json.dumps(
+                    {
+                        "endpoint": "https://s3.us-west-004.backblazeb2.com/",
+                        "bucket": "ditto-pg-dr",
+                        "region": "us-west-004",
+                        "label": "b2-dr",
+                        "required": True,
+                    }
+                )
+            )
+            cfg.chmod(0o600)
+            loaded = backup.load_mirror_config(base)
+            self.assertEqual(
+                loaded["endpoint"], "https://s3.us-west-004.backblazeb2.com"
+            )
+            self.assertEqual(loaded["bucket"], "ditto-pg-dr")
+            self.assertEqual(loaded["label"], "b2-dr")
+            self.assertTrue(loaded["required"])
+
+    def test_load_mirror_config_rejects_aws_credentials_and_unknown_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg = base / "mirror.json"
+            for bad in (
+                {
+                    "endpoint": "https://s3.us-west-004.backblazeb2.com",
+                    "bucket": "ditto-pg-dr",
+                    "aws_access_key_id": "AKIA...",
+                },
+                {
+                    "endpoint": "https://s3.us-west-004.backblazeb2.com",
+                    "bucket": "ditto-pg-dr",
+                    "secret_access_key": "nope",
+                },
+                {
+                    "endpoint": "https://s3.us-west-004.backblazeb2.com",
+                    "bucket": "ditto-pg-dr",
+                    "unexpected_field": 123,
+                },
+                {
+                    "endpoint": "https://s3.us-west-004.backblazeb2.com",
+                    "bucket": "ditto-pg-dr",
+                    "required": "false",
+                },
+            ):
+                cfg.write_text(backup.json.dumps(bad))
+                cfg.chmod(0o600)
+                with self.assertRaises(RuntimeError):
+                    backup.load_mirror_config(base)
+
+    def test_backup_interrupted_bypasses_exception_handlers(self):
+        self.assertTrue(issubclass(backup.BackupInterrupted, BaseException))
+        self.assertFalse(issubclass(backup.BackupInterrupted, Exception))
+
+    def test_s3_operation_error_redacts_urls_and_keeps_http_status(self):
+        err = backup.S3OperationError("Hippius", "list_objects_v2", 403)
+        self.assertEqual(backup._error_tag(err), "http-403")
+        self.assertIn("http-403", str(err))
+        self.assertNotIn("https://", str(err))
+
 
 if __name__ == "__main__":
     unittest.main()
