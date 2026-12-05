@@ -569,7 +569,9 @@ def check_for(spec: dict, config: dict) -> Callable[[Path], None]:
         has_sharded = "model.safetensors.index.json" in pinned and any(
             name.endswith(".safetensors") for name in pinned
         )
-        if not (set(EMBEDDING_BASE_FILES) <= set(pinned) and (has_single or has_sharded)):
+        if not (
+            set(EMBEDDING_BASE_FILES) <= set(pinned) and (has_single or has_sharded)
+        ):
             raise PrepareError(
                 "doc pointer revision files are not all pinned by sha256"
             )
