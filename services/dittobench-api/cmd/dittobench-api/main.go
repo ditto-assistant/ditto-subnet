@@ -2880,6 +2880,16 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 			runID, pricedCost.Result, pricedCost.Posture, pricedCost.CostNanoUSD, pricedCost.NormalizedCostNanoUSD,
 			pricedCost.RatioBPS, pricedCost.FactorBPS, pricedCost.AppliedFactorBPS)
 	}
+	enclaveSliceSHA := ""
+	if slice != nil {
+		enclaveSliceSHA = slice.sha256
+	}
+	if attested, attErr := s.attachEnclaveAttestation(ctx, report, req, enclaveSliceSHA, relayExecution); attErr != nil {
+		s.store.Fail(runID, "enclave attestation failed: "+attErr.Error())
+		return
+	} else {
+		report = attested
+	}
 	// Before Finish, so the validator never reads a done run without it.
 	s.store.SetHarnessMemory(runID, harnessMemory(handle))
 	s.store.Finish(runID, report)
