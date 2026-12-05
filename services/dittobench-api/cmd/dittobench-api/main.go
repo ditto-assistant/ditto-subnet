@@ -2330,6 +2330,10 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 			}
 			cs.CaseID = transcriptID
 		}
+		// From the v20 scoring floor a harness error or timeout marks the case
+		// Undelivered, as the memory loop does, so the twin post-pass and the
+		// group metrics never read a transport failure as a decision (#2960).
+		cs = scorer.MarkToolUndeliveredForVersion(req.BenchVersion, cs, runErr == nil)
 		toolTranscripts[i] = transcriptCase{CaseID: transcriptID, Kind: protocol.KindTool, Response: transcriptResponse, Observed: transcriptObserved, Execution: execution}
 		toolResults[i] = cs
 		s.store.AppendPartial(runID, cs) // store append is mutex-guarded
@@ -2498,9 +2502,10 @@ func (s *server) runSizeJob(ctx context.Context, runID string, req submitRequest
 				// The case still scores 0 on its own accuracy (an empty response
 				// grades 0); this only tells the group metrics to drop it, so a
 				// timeout is never read as phrasing brittleness or a failed audit
-				// pair. The tool loop has captured runErr all along; memory did not.
+				// pair. The tool loop marks it too from the v20 scoring floor
+				// (scorer.MarkToolUndeliveredForVersion, #2960).
 				cs.Undelivered = true
-				cs.Notes = append(cs.Notes, "no response from harness (error or timeout)")
+				cs.Notes = append(cs.Notes, scorer.UndeliveredNote)
 			}
 			if len(observedCalls) > 0 {
 				// The graded response's ToolCalls (and thus cs.Called) are the

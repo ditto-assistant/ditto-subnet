@@ -7,6 +7,29 @@ starter kit **byte-for-byte**.
 
 All payloads are JSON over HTTP.
 
+## Bench v20 scoring floor (scorer-only, no contract yet)
+
+`scorer.V20ScoringFloor` gates scorer fixes that would change the telemetry or
+gate values of a contract that has already scored. No version at or above it
+is advertised or supported, so every v2–v19 report is unchanged; a future v20
+contract inherits both rules.
+
+- **A timed-out tool case is undelivered** (#2960). When the harness call
+  fails or times out, the tool loop marks the case `undelivered` with the
+  note `no response from harness (error or timeout)`, as the memory loop has
+  since #506. The case still scores 0. The twin post-pass, the group metrics
+  and the model population drop it, so a timed-out decision-twin member is no
+  longer a delivered `answer` that makes the group concordant (observe) or
+  zeroes the sibling that answered (enforce). Through v19 a tool case is never
+  `undelivered`.
+- **The invalid-identity placeholder is not an over-call** (#2961). A memory
+  case zeroed for an invalid v9 identity carries only the placeholder
+  `invalid_v9_identity_capability` in `called`. It now sits outside the memory
+  over-call rate (neither numerator nor denominator), because the projection
+  replaced its calls and it carries no evidence either way; the case's own
+  zero is its penalty. A real non-memory name beside the placeholder still
+  counts. Through v19 the placeholder counts as a non-memory over-call.
+
 ## Bench v18 per-run cost budget
 
 From bench_version 18 a canonical scoring run has a **cost budget**
@@ -1529,7 +1552,8 @@ evidence of a default:
   capped at 0.5 of the group and one honest miss recovers 0.5
   (`TestTwinPostPassCounterfactualZeroesOnlyThePair` (#1835)).
 - Groups with an undelivered member or a mixed relation are skipped, exactly
-  as `MetamorphicConsistency` skips them. `TwinRelation` pairs are never read
+  as `MetamorphicConsistency` skips them. A tool case is marked undelivered
+  only from the v20 scoring floor (#2960). `TwinRelation` pairs are never read
   by the metamorphic-consistency fold.
 - `DITTOBENCH_V13_TWIN_POSTURE` defaults to **observe**: cases receive the
   exact marker notes `twin_concordant` / `counterfactual_insensitive` plus a
