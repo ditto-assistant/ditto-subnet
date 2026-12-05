@@ -7,12 +7,20 @@ from typing import Any
 
 import pytest
 
+from ditto.api_models.gamma_route import (
+    CATHEDRAL_BALANCE_URL,
+    CATHEDRAL_NETUID,
+    CATHEDRAL_SERVICE_HOTKEY,
+    GammaRouteSettings,
+    cathedral_default_target_settings,
+)
 from ditto.chain_gamma_route.apply_path import (
     CALL_FUNCTION,
     ApplyPathUnavailable,
     RefusingApplyPath,
     build_signing_request,
 )
+from ditto.chain_gamma_route.balance import parse_gamma_service_balance
 from ditto.chain_gamma_route.controller import (
     ControllerInputs,
     ControllerParams,
@@ -33,6 +41,7 @@ from ditto.chain_gamma_route.split import (
     bps_to_parts,
     parts_to_bps,
     route_split,
+    route_splits,
 )
 
 # SN118's split read from Finney block 9,650,554 (runtime 498): owner 18%,
@@ -417,3 +426,93 @@ def test_everyframe_balance_parses_exact_strings() -> None:
 def test_everyframe_balance_rejects_untrustworthy_bodies(body) -> None:
     with pytest.raises(EveryFrameBalanceError):
         parse_everyframe_balance(body, hotkey="hk")
+
+
+# --- multi-target gamma routing (SN117 + SN94 + SN75) ----------------------
+
+
+def test_route_splits_coordinates_multiple_targets_atomically() -> None:
+    routed = route_splits(
+        LIVE_SN118,
+        {117: 300, 94: 75, 75: 25},
+        max_total_gamma_bps=1_000,
+        min_owner_bps=1_200,
+    )
+    assert routed.total() == EMISSION_WEIGHT_ONE
+    assert [netuid for netuid, _ in routed.gamma] == [75, 94, 117]
+    assert routed.gamma_parts(75) == bps_to_parts(25)
+    assert routed.gamma_parts(94) == bps_to_parts(75)
+    assert routed.gamma_parts(117) == bps_to_parts(300)
+    expected_owner = (
+        LIVE_SN118.owner - bps_to_parts(25) - bps_to_parts(75) - bps_to_parts(300)
+    )
+    assert routed.owner == expected_owner
+    for slot in ("burn", "recycle", "validator", "miner"):
+        assert getattr(routed, slot) == getattr(LIVE_SN118, slot)
+
+
+def test_route_splits_enforces_aggregate_cap_and_owner_floor() -> None:
+    with pytest.raises(SplitError, match="aggregate cap"):
+        route_splits(
+            LIVE_SN118,
+            {117: 600, 94: 100, 75: 400},
+            max_total_gamma_bps=1_000,
+        )
+    with pytest.raises(SplitError, match="below floor"):
+        route_splits(
+            LIVE_SN118,
+            {117: 500, 94: 100},
+            min_owner_bps=1_300,
+        )
+
+
+def test_btcli_hint_renders_all_active_gamma_targets() -> None:
+    with_117 = route_split(LIVE_SN118, target=117, share_bps=300)
+    req = build_signing_request(
+        source_netuid=118,
+        target_netuid=CATHEDRAL_NETUID,
+        current_split=with_117,
+        target_bps=75,
+        block=9_654_037,
+        block_hash="0x" + "cd" * 32,
+        spec_version=498,
+        owner_coldkey=OWNER_CK_SS58,
+        owner_hotkey=OWNER_HK_SS58,
+        earliest_block=None,
+        freeze_window_blocks=10,
+        max_total_gamma_bps=1_000,
+    )
+    assert "--gamma 94=0.0075 --gamma 117=0.0300" in req.btcli_hint
+    assert "# SN94 gamma 0.75%" in req.btcli_hint
+
+
+def test_cathedral_preset_and_v13_balance_parsing() -> None:
+    preset = cathedral_default_target_settings()
+    assert preset.target_netuid == CATHEDRAL_NETUID == 94
+    assert preset.service_hotkey == CATHEDRAL_SERVICE_HOTKEY
+    assert preset.balance_url == CATHEDRAL_BALANCE_URL
+    assert preset.low_watermark_usd == 100.0
+    assert preset.high_watermark_usd == 300.0
+    assert preset.cap_bps == 100
+    assert preset.step_bps == 25
+    assert preset.mode == "off"
+
+    # Settings reject duplicate target_netuid entries.
+    with pytest.raises(ValueError, match="duplicate target_netuid"):
+        GammaRouteSettings(targets=(preset, preset))
+
+    # Forward-compatible V1.3 payload with extra fields from Cathedral.
+    bal = parse_gamma_service_balance(
+        {
+            "hotkey": OWNER_HK_SS58,
+            "credited_usd": "240.50",
+            "used_usd": "40.25",
+            "remaining_usd": "200.25",
+            "unconverted_usd": "0.00",
+            "chain_synced_at": "2026-12-05T18:00:00Z",
+        },
+        hotkey=OWNER_HK_SS58,
+    )
+    assert bal.credited_usd == pytest.approx(240.50)
+    assert bal.used_usd == pytest.approx(40.25)
+    assert bal.remaining_usd == pytest.approx(200.25)

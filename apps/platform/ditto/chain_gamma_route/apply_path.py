@@ -72,13 +72,20 @@ class SigningRequest:
     def btcli_hint(self) -> str:
         """Human cross-check only. Sign the exact call above, not this."""
         percent = f"{self.target_bps / 100:.2f}%"
+        gamma_flags = " ".join(
+            f"--gamma {netuid}={parts_to_bps(parts) / 10_000:.4f}"
+            for netuid, parts in self.proposed_split.gamma
+        )
+        if not gamma_flags:
+            gamma_flags = f"--gamma {self.target_netuid}=0.0000"
         return (
             f"btcli subnets emission set --netuid {self.source_netuid} "
             f"--owner {parts_to_bps(self.proposed_split.owner) / 10_000:.4f} "
             f"--validator {parts_to_bps(self.proposed_split.validator) / 10_000:.4f} "
             f"--miner {parts_to_bps(self.proposed_split.miner) / 10_000:.4f} "
-            f"--gamma {self.target_netuid}={self.target_bps / 10_000:.4f}"
-            f"  # gamma {percent}; verify the exact u64 split before signing"
+            f"{gamma_flags}"
+            f"  # SN{self.target_netuid} gamma {percent}; "
+            "verify the exact u64 split before signing"
         )
 
     @property
@@ -118,8 +125,14 @@ def build_signing_request(
     owner_hotkey: str,
     earliest_block: int | None,
     freeze_window_blocks: int,
+    max_total_gamma_bps: int | None = None,
 ) -> SigningRequest:
-    proposed = route_split(current_split, target=target_netuid, share_bps=target_bps)
+    proposed = route_split(
+        current_split,
+        target=target_netuid,
+        share_bps=target_bps,
+        max_total_gamma_bps=max_total_gamma_bps,
+    )
     preconditions = (
         f"sign with the SN118 owner coldkey {owner_coldkey} or its Owner proxy",
         f"runtime spec_version is still {spec_version}",

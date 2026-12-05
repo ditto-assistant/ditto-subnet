@@ -28537,6 +28537,8 @@ export interface components {
             spend_usd_per_hour: number | null;
             /** Target Bps */
             target_bps: number | null;
+            /** Target Netuid */
+            target_netuid?: number | null;
         };
         /** GammaRouteLoopStatus */
         GammaRouteLoopStatus: {
@@ -28552,6 +28554,10 @@ export interface components {
         /**
          * GammaRouteSettings
          * @description The complete controller policy stored per revision.
+         *
+         *     Supports both legacy single-target SN117 fields and an explicit
+         *     multi-target ``targets`` tuple (e.g. SN117 + SN94 + SN75) bounded by
+         *     ``max_total_gamma_bps`` (combined cap across all Gamma targets).
          */
         GammaRouteSettings: {
             /**
@@ -28595,6 +28601,11 @@ export interface components {
              */
             low_watermark_usd: number;
             /**
+             * Max Total Gamma Bps
+             * @default 1000
+             */
+            max_total_gamma_bps: number;
+            /**
              * Min Change Blocks
              * @default 7200
              */
@@ -28625,6 +28636,11 @@ export interface components {
              * @default 117
              */
             target_netuid: number;
+            /**
+             * Targets
+             * @default []
+             */
+            targets: components["schemas"]["GammaRouteTargetSettings"][];
         };
         /** GammaRouteSettingsRevision */
         GammaRouteSettingsRevision: {
@@ -28644,6 +28660,75 @@ export interface components {
             /** Revision */
             revision: number;
             settings: components["schemas"]["GammaRouteSettings"];
+        };
+        /**
+         * GammaRouteTargetSettings
+         * @description Per-target reserve policy for any Gamma Integration Standard V1.3 subnet
+         *     (e.g. SN117 EveryFrame, SN94 Cathedral, SN75 Hippius).
+         */
+        GammaRouteTargetSettings: {
+            /** Balance Url */
+            balance_url: string;
+            /**
+             * Cap Bps
+             * @default 500
+             */
+            cap_bps: number;
+            /**
+             * Conversion Efficiency
+             * @default 0.95
+             */
+            conversion_efficiency: number;
+            /**
+             * Emergency Stop
+             * @default false
+             */
+            emergency_stop: boolean;
+            /**
+             * High Watermark Usd
+             * @default 600
+             */
+            high_watermark_usd: number;
+            /**
+             * Horizon Hours
+             * @default 72
+             */
+            horizon_hours: number;
+            /**
+             * Label
+             * @default gamma
+             */
+            label: string;
+            /**
+             * Low Watermark Usd
+             * @default 150
+             */
+            low_watermark_usd: number;
+            /**
+             * Min Change Blocks
+             * @default 7200
+             */
+            min_change_blocks: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "dry_run";
+            /**
+             * Reserve Hotkeys
+             * @default []
+             */
+            reserve_hotkeys: string[];
+            /** Service Hotkey */
+            service_hotkey: string;
+            /**
+             * Step Bps
+             * @default 25
+             */
+            step_bps: number;
+            /** Target Netuid */
+            target_netuid: number;
         };
         /**
          * GeneratorBuildResult
