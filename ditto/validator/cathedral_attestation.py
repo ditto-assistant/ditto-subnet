@@ -157,7 +157,7 @@ def parse_sev_snp_report(raw: bytes) -> SevSnpReport:
     host_data = raw[0xC0:0xE0]
     (reported_tcb_u64,) = struct.unpack_from("<Q", raw, 0x180)
     chip_id = raw[0x1A0:0x1E0]
-    (committed_tcb_u64,) = struct.unpack_from("<Q", raw, 0x1E8)
+    (committed_tcb_u64,) = struct.unpack_from("<Q", raw, 0x1E0)
     (launch_tcb_u64,) = struct.unpack_from("<Q", raw, 0x1F8)
 
     # AMD SEV-SNP ABI: ECDSA-P384 r and s are 72-byte little-endian unsigned ints
@@ -203,9 +203,15 @@ def _scale_micros(value: float, name: str) -> int:
 
 
 def _canonical_json_bytes(obj: Mapping[str, Any]) -> bytes:
-    return json.dumps(
-        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+        .encode("utf-8")
+    )
 
 
 def compute_score_report_sha256(
@@ -348,6 +354,7 @@ def verify_amd_cert_chain_and_report_signature(
     ask_cert: x509.Certificate,
     vcek_cert: x509.Certificate,
     pinned_ark_sha256: str = DEFAULT_AMD_GENOA_ARK_SHA256,
+    now: datetime | None = None,
 ) -> None:
     """Verify pinned ARK -> ASK -> VCEK -> AMD SEV-SNP ECDSA-P384 signature."""
     ark_der = ark_cert.public_bytes(serialization.Encoding.DER)
@@ -357,6 +364,19 @@ def verify_amd_cert_chain_and_report_signature(
             f"ARK fingerprint mismatch: got {actual_ark}, want {pinned_ark_sha256}",
             code="amd_ark_mismatch",
         )
+    check_at = now or datetime.now(UTC)
+    if check_at.tzinfo is None or check_at.utcoffset() is None:
+        raise EnclaveAttestationError(
+            "certificate check time must be timezone-aware",
+            code="amd_chain_invalid",
+        )
+    for label, cert in (("ASK", ask_cert), ("VCEK", vcek_cert)):
+        if cert.not_valid_before_utc > check_at or cert.not_valid_after_utc < check_at:
+            raise EnclaveAttestationError(
+                f"{label} certificate outside validity window at "
+                f"{check_at.isoformat()}",
+                code="amd_chain_invalid",
+            )
     _verify_cert_signed_by(ark_cert, ark_cert, label="ARK self-signature")
     _verify_cert_signed_by(ask_cert, ark_cert, label="ASK->ARK")
     _verify_cert_signed_by(vcek_cert, ask_cert, label="VCEK->ASK")
@@ -459,12 +479,30 @@ def verify_approved_measurements_release(
         ) from exc
 
     check_at = now or datetime.now(UTC)
-    valid_from = datetime.fromisoformat(
-        str(release.get("valid_from", "")).replace("Z", "+00:00")
-    )
-    valid_until = datetime.fromisoformat(
-        str(release.get("valid_until", "")).replace("Z", "+00:00")
-    )
+    if check_at.tzinfo is None or check_at.utcoffset() is None:
+        raise EnclaveAttestationError(
+            "measurements check time must be timezone-aware",
+            code="measurements_malformed",
+        )
+
+    def _parse_release_time(field: str) -> datetime:
+        raw_ts = str(release.get(field, "")).replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(raw_ts)
+        except ValueError as exc:
+            raise EnclaveAttestationError(
+                f"measurements release has invalid {field}: {raw_ts!r}",
+                code="measurements_malformed",
+            ) from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise EnclaveAttestationError(
+                f"measurements release {field} must be timezone-aware",
+                code="measurements_malformed",
+            )
+        return parsed
+
+    valid_from = _parse_release_time("valid_from")
+    valid_until = _parse_release_time("valid_until")
     if check_at < valid_from or check_at > valid_until:
         raise EnclaveAttestationError(
             f"approved measurements release outside validity window "
@@ -531,6 +569,7 @@ def verify_enclave_attestation(
     *,
     evidence: Mapping[str, Any],
     score_report_fields: Mapping[str, Any],
+    expected_agent_id: str,
     expected_screened_image_sha256: str,
     expected_dataset_sha256: str,
     expected_dueling_slice_sha256: str,
@@ -571,6 +610,7 @@ def verify_enclave_attestation(
         ask_cert=ask_cert,
         vcek_cert=vcek_cert,
         pinned_ark_sha256=pinned_ark_sha256,
+        now=now,
     )
     verify_sev_snp_posture(report, tcb_floor=tcb_floor)
 
@@ -600,9 +640,42 @@ def verify_enclave_attestation(
             code="measurement_not_approved",
         )
 
+    auth_agent_id = expected_agent_id.strip()
+    if not auth_agent_id:
+        raise EnclaveAttestationError(
+            "expected_agent_id is required", code="expected_input_missing"
+        )
+    claimed_agent_id = str(evidence.get("agent_id") or "").strip()
+    if claimed_agent_id and claimed_agent_id != auth_agent_id:
+        raise EnclaveAttestationError(
+            f"evidence agent_id {claimed_agent_id!r} does not match expected "
+            f"{auth_agent_id!r}",
+            code="evidence_claim_mismatch",
+        )
+    auth_seed = str(expected_seed).strip()
+    if str(score_report_fields.get("seed", "")).strip() != auth_seed:
+        raise EnclaveAttestationError(
+            "score report seed does not match expected validator seed",
+            code="evidence_claim_mismatch",
+        )
+    for claim_field, expected_val in (
+        ("screened_image_sha256", expected_screened_image_sha256.strip().lower()),
+        ("dataset_sha256", expected_dataset_sha256.strip().lower()),
+        ("dueling_slice_sha256", expected_dueling_slice_sha256.strip().lower()),
+        ("egress_policy_sha256", expected_egress_policy_sha256.strip().lower()),
+        ("relay_receipt_set_sha256", expected_relay_receipt_set_sha256.strip().lower()),
+    ):
+        claimed = str(evidence.get(claim_field) or "").strip().lower()
+        if claimed and claimed != expected_val:
+            raise EnclaveAttestationError(
+                f"evidence {claim_field} {claimed!r} does not match expected "
+                f"{expected_val!r}",
+                code="evidence_claim_mismatch",
+            )
+
     score_sha = compute_score_report_sha256(
         run_id=str(score_report_fields["run_id"]),
-        seed=score_report_fields["seed"],
+        seed=auth_seed,
         bench_version=int(score_report_fields["bench_version"]),
         composite=float(score_report_fields["composite"]),
         composite_stderr=float(score_report_fields.get("composite_stderr") or 0.0),
@@ -615,11 +688,11 @@ def verify_enclave_attestation(
     commitment = compute_enclave_commitment(
         EnclaveCommitmentInputs(
             bench_version=int(score_report_fields["bench_version"]),
-            agent_id=str(evidence.get("agent_id") or ""),
+            agent_id=auth_agent_id,
             screened_image_sha256=expected_screened_image_sha256,
             dataset_sha256=expected_dataset_sha256,
             dueling_slice_sha256=expected_dueling_slice_sha256,
-            seed=expected_seed,
+            seed=auth_seed,
             egress_policy_sha256=expected_egress_policy_sha256,
             relay_receipt_set_sha256=expected_relay_receipt_set_sha256,
             score_report_sha256=score_sha,
@@ -684,15 +757,25 @@ def verify_score_report_enclave_attestation(
     *,
     cert_bundle_path: str,
     approved_measurements_path: str,
+    expected_bench_version: int,
+    expected_agent_id: str | None,
+    expected_screened_image_sha256: str | None,
+    expected_dataset_sha256: str | None,
+    expected_seed: int | str | None,
+    expected_egress_policy_sha256: str,
+    expected_relay_receipt_set_sha256: str | None,
     pinned_ark_sha256: str = DEFAULT_AMD_GENOA_ARK_SHA256,
     pinned_measurements_pubkey_hex: str = DEFAULT_CATHEDRAL_MEASUREMENTS_PUBKEY_HEX,
-    expected_egress_policy_sha256: str = "",
-    expected_dueling_slice_sha256: str | None = None,
+    expected_dueling_slice_sha256: str = "",
     now: datetime | None = None,
 ) -> EnclaveVerificationResult:
     """Verify ``report.details['enclave_attestation']`` from offline trust files.
 
-    Designed for both ``shadow`` (log-only) and ``enforce`` validator postures.
+    All commitment inputs (agent ID, screened image digest, dataset digest,
+    seed, egress policy digest, dueling slice digest, and relay receipt-set
+    digest) MUST come from validator-owned run/lease/config records — never
+    from ``details`` or ``enclave_attestation`` claims. Missing authoritative
+    inputs fail closed.
     """
     details = (
         report.details if isinstance(getattr(report, "details", None), dict) else {}
@@ -704,6 +787,39 @@ def verify_score_report_enclave_attestation(
             code="enclave_attestation_missing",
             detail="score report carries no details.enclave_attestation block",
         )
+
+    missing: list[str] = []
+    if not (expected_agent_id and expected_agent_id.strip()):
+        missing.append("expected_agent_id")
+    if not (expected_screened_image_sha256 and expected_screened_image_sha256.strip()):
+        missing.append("expected_screened_image_sha256")
+    if not (expected_dataset_sha256 and expected_dataset_sha256.strip()):
+        missing.append("expected_dataset_sha256")
+    if expected_seed is None or not str(expected_seed).strip():
+        missing.append("expected_seed")
+    if not (expected_egress_policy_sha256 and expected_egress_policy_sha256.strip()):
+        missing.append("expected_egress_policy_sha256")
+    if not (
+        expected_relay_receipt_set_sha256 and expected_relay_receipt_set_sha256.strip()
+    ):
+        missing.append("expected_relay_receipt_set_sha256")
+    if missing:
+        return EnclaveVerificationResult(
+            passed=False,
+            code="expected_input_missing",
+            detail=(
+                "validator cannot anchor enclave attestation without authoritative "
+                f"inputs: {', '.join(missing)}"
+            ),
+            hotel_id=str(raw_ev.get("hotel_id") or "") or None,
+        )
+
+    assert expected_agent_id is not None
+    assert expected_screened_image_sha256 is not None
+    assert expected_dataset_sha256 is not None
+    assert expected_seed is not None
+    assert expected_relay_receipt_set_sha256 is not None
+
     try:
         from pathlib import Path
 
@@ -711,25 +827,12 @@ def verify_score_report_enclave_attestation(
         release = json.loads(
             Path(approved_measurements_path).read_text(encoding="utf-8")
         )
-        dataset_sha = str(
-            details.get("dataset_sha256") or raw_ev.get("dataset_sha256") or ""
-        )
-        slice_sha = (
-            expected_dueling_slice_sha256
-            if expected_dueling_slice_sha256 is not None
-            else str(raw_ev.get("dueling_slice_sha256") or "")
-        )
-        egress_sha = expected_egress_policy_sha256 or str(
-            raw_ev.get("egress_policy_sha256") or ""
-        )
         return verify_enclave_attestation(
             evidence=raw_ev,
             score_report_fields={
                 "run_id": report.run_id,
                 "seed": report.seed,
-                "bench_version": details.get("bench_version")
-                or raw_ev.get("bench_version")
-                or 0,
+                "bench_version": expected_bench_version,
                 "composite": report.composite,
                 "composite_stderr": getattr(report, "composite_stderr", 0.0) or 0.0,
                 "tool_mean": report.tool_mean,
@@ -738,16 +841,13 @@ def verify_score_report_enclave_attestation(
                 "base_evidence_sha256": getattr(report, "base_evidence_sha256", "")
                 or "",
             },
-            expected_screened_image_sha256=str(
-                raw_ev.get("screened_image_sha256") or ""
-            ),
-            expected_dataset_sha256=dataset_sha,
-            expected_dueling_slice_sha256=slice_sha,
-            expected_seed=str(report.seed),
-            expected_egress_policy_sha256=egress_sha,
-            expected_relay_receipt_set_sha256=str(
-                raw_ev.get("relay_receipt_set_sha256") or ""
-            ),
+            expected_agent_id=expected_agent_id,
+            expected_screened_image_sha256=expected_screened_image_sha256,
+            expected_dataset_sha256=expected_dataset_sha256,
+            expected_dueling_slice_sha256=expected_dueling_slice_sha256,
+            expected_seed=str(expected_seed),
+            expected_egress_policy_sha256=expected_egress_policy_sha256,
+            expected_relay_receipt_set_sha256=expected_relay_receipt_set_sha256,
             ark_cert=ark,
             ask_cert=ask,
             vcek_cert=vcek,

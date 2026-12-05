@@ -197,8 +197,8 @@ func AttachEvidence(
 		RelayReceiptSetSHA256: strings.ToLower(strings.TrimSpace(inputs.RelayReceiptSetSHA256)),
 		ScoreReportSHA256:     scoreSHA,
 	}
-	if ev.GeneratedAt == "" {
-		ev.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
+	if strings.TrimSpace(resp.GeneratedAt) == "" {
+		return protocol.ScoreReport{}, fmt.Errorf("attestation response missing generated_at")
 	}
 	report.Details.EnclaveAttestation = ev
 	return report, nil
