@@ -206,7 +206,7 @@ def run(args: argparse.Namespace) -> int:
                     return 2
                 updated = client.update_seed_billing(
                     token=token,
-                    body=MinerSeedBillingUpdateRequest(**update_fields),
+                    body=MinerSeedBillingUpdateRequest.model_validate(update_fields),
                 )
                 _print_status(updated, as_json=as_json)
                 return 0
