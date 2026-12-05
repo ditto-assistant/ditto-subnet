@@ -1182,3 +1182,70 @@ async def test_start_still_succeeds_when_the_generator_ships_the_target(
         member.agent_id for member in members
     }
     assert await _rollout_count(session_maker) == 1
+
+
+async def test_rollout_control_reports_dueling_season_gate(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Operators reading rollout control see whether the active/desired dueling
+    season is open before or during a v16+ rollout."""
+    from ditto.db.models import BenchmarkRollout, DuelingSeason
+
+    _install(app, session_maker)
+    now = datetime.now(UTC)
+    async with session_maker() as session, session.begin():
+        session.add(
+            BenchmarkRollout(
+                rollout_id=uuid4(),
+                from_version=18,
+                desired_version=19,
+                status="collecting",
+                cohort_size=5,
+                created_at=now,
+            )
+        )
+
+    closed = await client.get("/api/v1/admin/benchmark-rollout", headers=_HEADERS)
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["dueling_season"] == {
+        "bench_version": 19,
+        "open": False,
+        "next_round_epoch": None,
+        "next_opens_at": None,
+        "scheduled": False,
+    }
+
+    async with session_maker() as session, session.begin():
+        session.add(
+            DuelingSeason(
+                id=uuid4(),
+                bench_version=19,
+                season_index=1,
+                shadow=True,
+                status="open",
+                commitment="a" * 64,
+                secret=b"\x01" * 32,
+                anchor_block=100,
+                anchor_block_hash="0x" + "c" * 64,
+                season_seed="b" * 64,
+                columns=[{"column_id": "c0"}],
+                committed_at=now,
+                opened_at=now,
+                rounds_per_season=1,
+                closes_at_round=2,
+                settings_revision=1,
+                commitment_publication="disabled",
+            )
+        )
+
+    opened = await client.get("/api/v1/admin/benchmark-rollout", headers=_HEADERS)
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["dueling_season"] == {
+        "bench_version": 19,
+        "open": True,
+        "next_round_epoch": None,
+        "next_opens_at": None,
+        "scheduled": True,
+    }

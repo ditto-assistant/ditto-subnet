@@ -4178,6 +4178,7 @@ async def request_job(
             # Phase B2: a season-seeded rotation re-score keeps its duel seed
             # and the season anchor's binding; the validator re-derives it.
             season_binding = await season_seed_binding(session, ticket)
+            needs_dataset_sha = False
             if season_binding is not None:
                 if ticket.dataset_sha256 is None:
                     if generator.run_size is None:
@@ -4189,31 +4190,39 @@ async def request_job(
                             "is unavailable",
                         )
                     assert ticket.seed is not None
-                    ticket.dataset_sha256 = await lease_dataset_sha(
-                        request,
-                        generator,
-                        seed=ticket.seed,
-                        bench_version=ticket.bench_version,
-                    )
+                    needs_dataset_sha = True
             elif seed_block_hash is not None and generator.run_size is not None:
                 expected_seed = derive_validator_seed(
                     seed_block_hash, agent.agent_id, payload.validator_hotkey
                 )
                 if ticket.seed is None:
                     ticket.seed = expected_seed
-                    ticket.dataset_sha256 = await lease_dataset_sha(
-                        request,
-                        generator,
-                        seed=expected_seed,
-                        bench_version=ticket.bench_version,
-                    )
                     ticket.seed_block = seed_block
                     ticket.seed_block_hash = seed_block_hash
+                    needs_dataset_sha = True
                 elif ticket.seed != expected_seed:
                     raise HTTPException(
                         status_code=409,
                         detail="ticket seed does not match its validator identity",
                     )
+            # Check dueling-slice availability and inference capability BEFORE
+            # calling the external generate service (`lease_dataset_sha`). When
+            # no dueling season is open (e.g. a rollout waiting for its shadow
+            # season boundary) or a slice is still pending preparation, failing
+            # fast avoids holding the global dispatch lock for 4-7s per poll on
+            # a transaction that immediately rolls back.
+            dueling_fields = await _dueling_lease_fields(
+                request,
+                session,
+                ticket=ticket,
+                agent=agent,
+                run_seed=(
+                    ticket.seed
+                    if ticket.seed is not None
+                    else (dataset.seed if dataset is not None else agent.dataset_seed)
+                ),
+                now=now,
+            )
             contract = benchmark_contract(ticket.bench_version)
             historical_source_ticket = (
                 source_backfill_rollout is not None
@@ -4253,18 +4262,14 @@ async def request_job(
                     status_code=503,
                     detail="ticket inference capability is unavailable",
                 )
-            dueling_fields = await _dueling_lease_fields(
-                request,
-                session,
-                ticket=ticket,
-                agent=agent,
-                run_seed=(
-                    ticket.seed
-                    if ticket.seed is not None
-                    else (dataset.seed if dataset is not None else agent.dataset_seed)
-                ),
-                now=now,
-            )
+            if needs_dataset_sha:
+                assert ticket.seed is not None
+                ticket.dataset_sha256 = await lease_dataset_sha(
+                    request,
+                    generator,
+                    seed=ticket.seed,
+                    bench_version=ticket.bench_version,
+                )
             job = JobResponse(
                 **dueling_fields,
                 agent_id=agent.agent_id,
@@ -6456,34 +6461,6 @@ async def _issue_continual_retest_job(
                 status_code=503,
                 detail="top-5 confirmation dataset generation is unavailable",
             )
-        confirmation_datasets = [
-            ConfirmationDatasetPin(
-                seed=selected_wave_seed,
-                dataset_sha256=await lease_dataset_sha(
-                    request,
-                    generator,
-                    seed=selected_wave_seed,
-                    bench_version=canonical_version,
-                ),
-                run_size=generator.run_size,
-                anchor_agent_id=(
-                    seed_binding.anchor_agent_id if seed_binding is not None else None
-                ),
-                seed_index=(
-                    seed_binding.seed_index if seed_binding is not None else None
-                ),
-                seed_block=(
-                    seed_binding.seed_block if seed_binding is not None else None
-                ),
-                seed_block_hash=(
-                    seed_binding.seed_block_hash if seed_binding is not None else None
-                ),
-            )
-        ]
-    for pin in confirmation_datasets:
-        pin.private_dataset_mode = await _private_dataset_mode(
-            session, pin.dataset_sha256, heartbeat
-        )
     # Place this retest on a real execution slot. The lane occupies one
     # slot exactly like a canonical lease, so it answers the same two
     # questions the canonical lane already answers: which slots is this
@@ -6522,10 +6499,8 @@ async def _issue_continual_retest_job(
         now=now,
         ttl=ticket_ttl,
         bench_version=canonical_version,
-        seed=(selected_wave_seed if confirmation_datasets else None),
-        dataset_sha256=(
-            confirmation_datasets[0].dataset_sha256 if confirmation_datasets else None
-        ),
+        seed=(selected_wave_seed if canonical_version >= 3 else None),
+        dataset_sha256=None,
         slot_id=retest_slot,
     )
     if ticket is None:
@@ -6557,6 +6532,20 @@ async def _issue_continual_retest_job(
     dataset = await session.get(
         BenchmarkDataset, (agent.agent_id, ticket.bench_version)
     )
+    # Resolve the dueling slice and inference grant BEFORE calling the external
+    # generate service (`lease_dataset_sha`), mirroring ``request_job``.
+    dueling_fields = await _dueling_lease_fields(
+        request,
+        session,
+        ticket=ticket,
+        agent=agent,
+        run_seed=(
+            ticket.seed
+            if ticket.seed is not None
+            else (dataset.seed if dataset is not None else agent.dataset_seed)
+        ),
+        now=now,
+    )
     contract = benchmark_contract(ticket.bench_version)
     inference_grant = await ensure_inference_grant(
         session,
@@ -6576,18 +6565,43 @@ async def _issue_continual_retest_job(
             status_code=503,
             detail="ticket inference capability is unavailable",
         )
-    dueling_fields = await _dueling_lease_fields(
-        request,
-        session,
-        ticket=ticket,
-        agent=agent,
-        run_seed=(
-            ticket.seed
-            if ticket.seed is not None
-            else (dataset.seed if dataset is not None else agent.dataset_seed)
-        ),
-        now=now,
-    )
+    if canonical_version >= 3:
+        assert generator.run_size is not None
+        dataset_sha256 = (
+            ticket.dataset_sha256
+            if ticket.seed == selected_wave_seed and ticket.dataset_sha256 is not None
+            else await lease_dataset_sha(
+                request,
+                generator,
+                seed=selected_wave_seed,
+                bench_version=canonical_version,
+            )
+        )
+        if ticket.seed == selected_wave_seed and ticket.dataset_sha256 is None:
+            ticket.dataset_sha256 = dataset_sha256
+        confirmation_datasets = [
+            ConfirmationDatasetPin(
+                seed=selected_wave_seed,
+                dataset_sha256=dataset_sha256,
+                run_size=generator.run_size,
+                anchor_agent_id=(
+                    seed_binding.anchor_agent_id if seed_binding is not None else None
+                ),
+                seed_index=(
+                    seed_binding.seed_index if seed_binding is not None else None
+                ),
+                seed_block=(
+                    seed_binding.seed_block if seed_binding is not None else None
+                ),
+                seed_block_hash=(
+                    seed_binding.seed_block_hash if seed_binding is not None else None
+                ),
+            )
+        ]
+    for pin in confirmation_datasets:
+        pin.private_dataset_mode = await _private_dataset_mode(
+            session, pin.dataset_sha256, heartbeat
+        )
     job = JobResponse(
         **dueling_fields,
         agent_id=agent.agent_id,

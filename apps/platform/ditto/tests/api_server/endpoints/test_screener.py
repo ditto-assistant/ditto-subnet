@@ -1251,6 +1251,63 @@ async def test_v13_mechanical_receipt_is_exact_lease_bound_and_idempotent(
     assert checks["private_metamorphic"] == "not_recorded"
 
 
+async def test_policy_v14_verification_receipt_accepted_and_pre_v13_rejected(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    from ditto_screening_protocol import (
+        SCREENING_POLICY_VERSION as PROTOCOL_POLICY_VERSION,
+    )
+
+    assert PROTOCOL_POLICY_VERSION >= 14
+    agent_id = await _seed_agent(session_maker, status=AgentStatus.SCREENING)
+    attempt_id = uuid4()
+    now = datetime.now(UTC)
+    async with session_maker() as session, session.begin():
+        session.add(
+            ScreeningAttempt(
+                attempt_id=attempt_id,
+                agent_id=agent_id,
+                artifact_sha256=_SHA256,
+                screener_hotkey=_SCREENER_HOTKEY,
+                policy_version=PROTOCOL_POLICY_VERSION,
+                status="running",
+                started_at=now - timedelta(minutes=1),
+                deadline=now + timedelta(minutes=9),
+            )
+        )
+    _install_db(app, session_maker)
+    path = f"/api/v1/screener/agent/{agent_id}/verification-receipts"
+    base = {
+        "attempt_id": str(attempt_id),
+        "artifact_sha256": _SHA256,
+        "check_code": "archive_sha",
+        "evidence_sha256": mechanical_evidence_sha256(
+            check_code="archive_sha", artifact_sha256=_SHA256
+        ),
+    }
+    accepted = await client.post(
+        path, json={**base, "policy_version": PROTOCOL_POLICY_VERSION}
+    )
+    mismatched = await client.post(path, json={**base, "policy_version": 13})
+    below_floor = await client.post(path, json={**base, "policy_version": 12})
+
+    assert accepted.status_code == 204, accepted.text
+    assert mismatched.status_code == 409
+    assert below_floor.status_code == 422
+    async with session_maker() as session:
+        rows = (
+            await session.scalars(
+                select(ScreeningVerificationReceipt).where(
+                    ScreeningVerificationReceipt.attempt_id == attempt_id
+                )
+            )
+        ).all()
+    assert len(rows) == 1
+    assert rows[0].policy_version == PROTOCOL_POLICY_VERSION
+
+
 async def test_v13_receipt_refuses_completed_attempt(
     app: FastAPI,
     client: httpx.AsyncClient,

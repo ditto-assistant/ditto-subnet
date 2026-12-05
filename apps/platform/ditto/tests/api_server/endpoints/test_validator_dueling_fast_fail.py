@@ -1,0 +1,473 @@
+"""Dueling-era leases must fail fast before calling the external generate service.
+
+When no dueling season is open (e.g. a rollout waiting for its shadow season
+boundary) or a slice is still pending preparation, ``POST /validator/job`` and
+``POST /validator/top5-confirmation-job`` roll back their lease transaction
+with 503 + ``Retry-After``. Calling ``lease_dataset_sha`` beforehand holds the
+global dispatch advisory lock for 4-7 seconds on every poll and discards the
+result on rollback.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ditto.api_models.agent_status import AgentStatus
+from ditto.api_models.screener import SCREENING_POLICY_VERSION
+from ditto.api_server.dependencies import get_dataset_generator
+from ditto.api_server.inference_routing import benchmark_model
+from ditto.db.models import (
+    Agent,
+    BenchmarkDataset,
+    DuelingSeason,
+    DuelingSlicePreparation,
+    InferenceGrant,
+    InferenceProviderRoute,
+    InferenceRoutingPolicy,
+    Score,
+    ValidatorHeartbeat,
+)
+from ditto.tests.api_server.endpoints.test_validator import (
+    _ACCEPTING_CAPACITY,
+    _AUTH_HEADER,
+    _KEYPAIRS,
+    _MINER_HOTKEY,
+    _SHA256,
+    _SLOT_ID,
+    _V7_CALIBRATION_MANIFEST,
+    _V7_ROUTE_PROFILE,
+    _V7_STACK,
+    _VALIDATOR_HOTKEY,
+    _auto_top5_job_payload,
+    _install_chain,
+    _install_chain_with_block,
+    _install_db,
+    _install_storage,
+    _job_payload,
+    _scorer_capable_capabilities,
+    _seed_activated_era,
+    _seed_validator_heartbeat,
+    _v9_score_overrides,
+)
+from ditto_screening_protocol.dueling import (
+    DuelingColumnAggregate,
+    DuelingReport,
+)
+
+pytestmark = pytest.mark.anyio
+
+_V16 = 16
+_BLOCK_HASH = "0x" + "ab" * 32
+
+
+def _v16_capabilities(*, now: datetime) -> dict[str, Any]:
+    caps: dict[str, Any] = _scorer_capable_capabilities(now=now, versions=(7, 13, _V16))
+    scorer = dict(caps["scorer_benchmarks"])
+    revision = str(scorer["source_revision"])
+    keys = ["DITTOBENCH_DB", "DITTOBENCH_DECISIONS_URL", "DITTOBENCH_MODEL"]
+    material = f"scored-runtime-env-v1\n{_V16}\n{revision}\n" + "\n".join(keys)
+    scorer["deterministic_v13_datasets"] = True
+    scorer["dueling_slice_bench_versions"] = [_V16]
+    scorer["v16_scored_runtime_env"] = {
+        "bench_version": _V16,
+        "scope": "scorer-injected-env-only",
+        "source_revision": revision,
+        "injected_keys": keys,
+        "sha256": hashlib.sha256(material.encode()).hexdigest(),
+    }
+    caps["scorer_benchmarks"] = scorer
+    return caps
+
+
+def _counting_generator(app: FastAPI) -> MagicMock:
+    generator = MagicMock(run_size="full")
+    generator.generate = AsyncMock(
+        side_effect=lambda seed, *, bench_version: hashlib.sha256(
+            f"{bench_version}:{seed}".encode()
+        ).hexdigest()
+    )
+    app.dependency_overrides[get_dataset_generator] = lambda: generator
+    return generator
+
+
+async def _install_v16_inference(
+    app: FastAPI, maker: async_sessionmaker[AsyncSession]
+) -> None:
+    now = datetime.now(UTC)
+    model = benchmark_model(_V16)
+    async with maker() as session, session.begin():
+        session.add(
+            InferenceRoutingPolicy(
+                model=model,
+                enabled=True,
+                speed_weight=0.65,
+                cost_weight=0.25,
+                exploration_weight=0.10,
+                exploration_ticket_budget=3,
+                min_tool_accuracy=0.55,
+                min_composite=0.15,
+                min_calibration_samples=20,
+                max_error_rate=0.25,
+                max_timeout_rate=0.15,
+                cooldown_seconds=30,
+                ewma_alpha=0.20,
+                updated_at=now,
+            )
+        )
+        session.add(
+            InferenceProviderRoute(
+                model=model,
+                provider="openrouter",
+                profile_revision=_V7_ROUTE_PROFILE,
+                status="healthy",
+                calibration_status="eligible",
+                calibration_tool_accuracy=0.65,
+                calibration_composite=0.20,
+                calibration_sample_count=60,
+                calibration_manifest_sha256=_V7_CALIBRATION_MANIFEST,
+                ewma_error_rate=0,
+                ewma_timeout_rate=0,
+                sample_count=60,
+                selected_ticket_count=0,
+                exploration_ticket_count=0,
+                discovered_at=now,
+                last_observed_at=now,
+                updated_at=now,
+            )
+        )
+    app.state.config = replace(
+        app.state.config,
+        inference_proxy=replace(
+            app.state.config.inference_proxy,
+            enabled=True,
+            openrouter_api_key="test-only",
+            allowed_models=(model,),
+            routing_mode="adaptive",
+        ),
+    )
+
+
+async def _open_v16_season(
+    maker: async_sessionmaker[AsyncSession], *, now: datetime
+) -> UUID:
+    season_id = uuid4()
+    async with maker() as session, session.begin():
+        session.add(
+            DuelingSeason(
+                id=season_id,
+                bench_version=_V16,
+                season_index=1,
+                shadow=False,
+                status="open",
+                commitment="a" * 64,
+                secret=b"\x01" * 32,
+                anchor_block=100,
+                anchor_block_hash=_BLOCK_HASH,
+                season_seed="b" * 64,
+                columns=[{"column_id": "c0"}],
+                committed_at=now,
+                opened_at=now,
+                rounds_per_season=1,
+                closes_at_round=2,
+                settings_revision=1,
+                commitment_publication="disabled",
+            )
+        )
+    return season_id
+
+
+async def test_request_job_skips_generate_when_dueling_unavailable(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain(app)
+    _install_storage(app)
+    generator = _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    app.state.config = replace(app.state.config, top5_backoff_base=1)
+    await _seed_activated_era(
+        session_maker, version=_V16, activated_at=now - timedelta(hours=1)
+    )
+    caps = _v16_capabilities(now=now)
+    for kp in _KEYPAIRS:
+        await _seed_validator_heartbeat(
+            session_maker,
+            keypair=kp,
+            protocol_version=30,
+            capabilities=caps,
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+
+    agent_id = uuid4()
+    async with session_maker() as session, session.begin():
+        session.add(
+            Agent(
+                agent_id=agent_id,
+                miner_hotkey=_MINER_HOTKEY,
+                name="duel-fast-fail",
+                sha256=_SHA256,
+                status=AgentStatus.EVALUATING,
+                created_at=now - timedelta(minutes=5),
+                screening_policy_version=SCREENING_POLICY_VERSION,
+                screened_image_sha256="1" * 64,
+                screened_image_size_bytes=1024,
+                screened_image_id="sha256:" + "1" * 64,
+                screened_image_ref="registry.example/ditto:v16",
+                screened_image_upload_id=uuid4(),
+                screened_image_verified_at=now - timedelta(minutes=4),
+                dataset_seed=42,
+                dataset_sha256="2" * 64,
+                dataset_run_size="full",
+                dataset_seed_block=1000,
+                dataset_seed_block_hash=_BLOCK_HASH,
+            )
+        )
+        await session.flush()
+        session.add(
+            BenchmarkDataset(
+                agent_id=agent_id,
+                bench_version=_V16,
+                seed=42,
+                sha256="2" * 64,
+                run_size="full",
+                seed_block=1000,
+                seed_block_hash=_BLOCK_HASH,
+            )
+        )
+
+    # 1. No open dueling season: 503 with Retry-After, zero generate calls, zero grants.
+    closed = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert closed.status_code == 503, closed.text
+    assert "no dueling season is open for bench v16" in closed.text
+    assert closed.headers["Retry-After"] == "60"
+    assert generator.generate.await_count == 0
+    async with session_maker() as session:
+        grant_count = await session.scalar(
+            select(func.count()).select_from(InferenceGrant)
+        )
+    assert grant_count == 0
+
+    # 2. Season open, slice pending: 503 reserves the slice without calling generate.
+    season_id = await _open_v16_season(session_maker, now=now)
+    pending = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert pending.status_code == 503, pending.text
+    assert "dueling slice preparation pending" in pending.text
+    assert generator.generate.await_count == 0
+    async with session_maker() as session:
+        grant_count = await session.scalar(
+            select(func.count()).select_from(InferenceGrant)
+        )
+        slices = list(await session.scalars(select(DuelingSlicePreparation)))
+    assert grant_count == 0
+    assert len(slices) == 1
+    assert slices[0].season_id == season_id
+    assert slices[0].status == "pending"
+
+    # 3. Once the slice is ready: lease succeeds and calls generate exactly once.
+    raw_slice = b'{"slice":1}'
+    slice_sha = hashlib.sha256(raw_slice).hexdigest()
+    async with session_maker() as session, session.begin():
+        row = await session.get(DuelingSlicePreparation, slices[0].id)
+        assert row is not None
+        row.status = "ready"
+        row.slice_bytes = raw_slice
+        row.slice_sha256 = slice_sha
+        row.ready_at = now
+
+    leased = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert leased.status_code == 200, leased.text
+    assert leased.json()["expected_slice_sha256"] == slice_sha
+    assert generator.generate.await_count == 1
+    async with session_maker() as session:
+        grant_count = await session.scalar(
+            select(func.count()).select_from(InferenceGrant)
+        )
+    assert grant_count == 1
+
+
+async def test_top5_confirmation_skips_generate_when_dueling_or_slot_unavailable(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ditto.api_server import crn as crn_mod
+
+    now = datetime.now(UTC)
+    # Disable block-anchored CRN gating to exercise the v16 lease path directly.
+    monkeypatch.setattr(crn_mod, "CRN_BLOCK_BINDING_MIN_BENCH_VERSION", 99)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain_with_block(app, block_number=1)
+    _install_storage(app)
+    generator = _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    app.state.config = replace(app.state.config, top5_backoff_base=1)
+
+    season_id = await _open_v16_season(session_maker, now=now)
+    await _seed_activated_era(
+        session_maker, version=_V16, activated_at=now - timedelta(hours=2)
+    )
+    caps = _v16_capabilities(now=now)
+    for kp in _KEYPAIRS:
+        await _seed_validator_heartbeat(
+            session_maker,
+            keypair=kp,
+            protocol_version=30,
+            capabilities=caps,
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+
+    v9_details = _v9_score_overrides()["details"]
+    composites = [0.90, 0.88, 0.86, 0.84, 0.82, 0.80]
+    async with session_maker() as session, session.begin():
+        for rank, composite in enumerate(composites):
+            aid = uuid4()
+            miner = f"5TopV16Miner{rank}"
+            dueling_report = DuelingReport(
+                season_id=str(season_id),
+                season_index=1,
+                slice_sha256="ab" * 32,
+                owner_key=miner,
+                datagen_raw=composite,
+                datagen_gate=1.0,
+                column_weight=0.1,
+                composite_stderr=0.03,
+                columns=[
+                    DuelingColumnAggregate(
+                        column_id=f"c{i}",
+                        owner_key="",
+                        n=35,
+                        sum=composite * 35,
+                        sum_sq=composite * composite * 35,
+                    )
+                    for i in range(5)
+                ],
+            ).model_dump(mode="json")
+            session.add(
+                Agent(
+                    agent_id=aid,
+                    miner_hotkey=miner,
+                    name=f"top5-v16-{rank}",
+                    sha256=f"{rank + 10:02d}" * 32,
+                    status=AgentStatus.SCORED,
+                    created_at=now - timedelta(days=10 - rank),
+                    screening_policy_version=SCREENING_POLICY_VERSION,
+                    screened_image_sha256="1" * 64,
+                    screened_image_size_bytes=1024,
+                    screened_image_id="sha256:" + "1" * 64,
+                    screened_image_ref="registry.example/ditto:v16",
+                    screened_image_upload_id=uuid4(),
+                    screened_image_verified_at=now - timedelta(days=10 - rank),
+                    dataset_seed=rank + 1,
+                    dataset_sha256="2" * 64,
+                    dataset_run_size="full",
+                )
+            )
+            await session.flush()
+            for idx, kp in enumerate(_KEYPAIRS):
+                session.add(
+                    Score(
+                        agent_id=aid,
+                        bench_version=_V16,
+                        validator_hotkey=kp.ss58_address,
+                        run_id=f"top5-v16-{aid}-{idx}",
+                        signature=None,
+                        seed=idx,
+                        composite=composite,
+                        tool_mean=composite,
+                        memory_mean=composite,
+                        median_ms=100,
+                        n=400,
+                        dueling_season_id=season_id,
+                        dueling=dueling_report,
+                        details={
+                            **v9_details,
+                            "bench_version": _V16,
+                            "composite_stderr": 0.03,
+                            "dueling": dueling_report,
+                        },
+                        generated_at=now - timedelta(hours=1),
+                    )
+                )
+
+    # 1. Pending slice on open season: 503 without calling generate.
+    pending = await client.post(
+        "/api/v1/validator/top5-confirmation-job",
+        headers=_AUTH_HEADER,
+        json=_auto_top5_job_payload(_SLOT_ID),
+    )
+    assert pending.status_code == 503, pending.text
+    assert "dueling slice preparation pending" in pending.text
+    assert generator.generate.await_count == 0
+
+    # Mark the reserved slice ready.
+    raw_slice = b'{"slice":2}'
+    slice_sha = hashlib.sha256(raw_slice).hexdigest()
+    async with session_maker() as session, session.begin():
+        [row] = list(await session.scalars(select(DuelingSlicePreparation)))
+        row.status = "ready"
+        row.slice_bytes = raw_slice
+        row.slice_sha256 = slice_sha
+        row.ready_at = now
+
+    # 2. Unhealthy/unavailable slot: 204 without calling generate.
+    async with session_maker() as session, session.begin():
+        hb = await session.get(ValidatorHeartbeat, _VALIDATOR_HOTKEY)
+        assert hb is not None
+        hb.benchmark_capacity = {
+            "configured_slots": 1,
+            "healthy_slots": [],
+            "admission": "accepting",
+            "active": [],
+        }
+    no_slot = await client.post(
+        "/api/v1/validator/top5-confirmation-job",
+        headers=_AUTH_HEADER,
+        json=_auto_top5_job_payload(_SLOT_ID),
+    )
+    assert no_slot.status_code == 204, no_slot.text
+    assert generator.generate.await_count == 0
+
+    # 3. Restore healthy slot: 200 and calls generate exactly once.
+    async with session_maker() as session, session.begin():
+        hb = await session.get(ValidatorHeartbeat, _VALIDATOR_HOTKEY)
+        assert hb is not None
+        hb.benchmark_capacity = _ACCEPTING_CAPACITY
+    leased = await client.post(
+        "/api/v1/validator/top5-confirmation-job",
+        headers=_AUTH_HEADER,
+        json=_auto_top5_job_payload(_SLOT_ID),
+    )
+    assert leased.status_code == 200, leased.text
+    assert leased.json()["expected_slice_sha256"] == slice_sha
+    assert generator.generate.await_count == 1
