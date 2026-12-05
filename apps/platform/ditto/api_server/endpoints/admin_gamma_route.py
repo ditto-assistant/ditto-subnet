@@ -65,10 +65,13 @@ def _revision(row: RevisionRow) -> GammaRouteSettingsRevision:
 
 
 def _decision(row: GammaRouteDecision) -> GammaRouteDecisionRecord:
+    evidence = row.evidence or {}
+    raw_target = evidence.get("target_netuid") if isinstance(evidence, dict) else None
     return GammaRouteDecisionRecord(
         id=row.id,
         created_at=row.created_at,
         settings_revision=row.settings_revision,
+        target_netuid=int(raw_target) if isinstance(raw_target, int) else None,
         mode=row.mode,  # type: ignore[arg-type]
         action=row.action,  # type: ignore[arg-type]
         block_number=row.block_number,
