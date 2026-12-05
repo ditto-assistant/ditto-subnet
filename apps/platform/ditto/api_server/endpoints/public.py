@@ -7020,8 +7020,15 @@ async def queue_preview_for_rows(
     ):
         preview_version = collecting_rollout.desired_version
         preview_rollout: BenchmarkRollout | None = collecting_rollout
-        preview_continuation_floor: float | None = None
-        preview_provisional_floor: float | None = None
+        (
+            preview_continuation_floor,
+            preview_provisional_floor,
+        ) = await get_score_priority_floors(
+            session,
+            bench_version=preview_version,
+            now=now,
+            active_version=bench_version,
+        )
     else:
         preview_version = bench_version
         preview_rollout = rollout
