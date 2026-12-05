@@ -1450,6 +1450,10 @@ type RunDetails struct {
 	// priced-cost budget and where it stopped the run (run_budget.go). nil for
 	// every earlier contract.
 	RunBudget *RunBudgetSummary `json:"run_budget,omitempty"`
+	// EnclaveAttestation is opt-in Dedicated AMD SEV-SNP hotel attestation
+	// evidence binding this ScoreReport to a chip-rooted REPORT_DATA hash.
+	// nil on ordinary validator hosts.
+	EnclaveAttestation *EnclaveAttestationEvidence `json:"enclave_attestation,omitempty"`
 }
 
 // TokenUsage is validator-observed model consumption for one isolated run.
