@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.526.1 (2026-12-05)
+
+### Bug Fixes
+
+- **platform**: Coalesce efficiency watermark checks, fix multi-era transcript 500, and prefer ready
+  dueling slices ([#3703](https://github.com/ditto-assistant/ditto-subnet/pull/3703),
+  [`5a6c7e7`](https://github.com/ditto-assistant/ditto-subnet/commit/5a6c7e7f0e4172de23cf09aa1eb97d310be6a7e7))
+
+
 ## v0.526.0 (2026-12-05)
 
 ### Documentation
