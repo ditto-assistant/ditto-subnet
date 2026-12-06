@@ -254,7 +254,7 @@ variable "cpm_repository" {
 variable "cpm_revision" {
   description = "Hippius Hub tag of the CPM span model. files/cpm_server.py's RECALL_* decoding rule was calibrated for this checkpoint; change them together."
   type        = string
-  default     = "recall-r48-m4-t6"
+  default     = "v2-r16-warm"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.cpm_revision))
@@ -266,10 +266,10 @@ variable "cpm_sha256" {
   description = "SHA-256 of every file cpm_server.py loads from cpm_revision. prepare.py refuses a pull that differs, so a re-pushed tag fails closed. Change with cpm_revision."
   type        = map(string)
   default = {
-    "adapter_config.json"       = "153ae334ef6e464c171fadac80c3c94e16479b47261cc7c4fa26eecb02a9cdba"
-    "adapter_model.safetensors" = "df93495c137e0ccbfadcf59f37403bdde47dd67a97c37e669112761104bae8fe"
-    "head_meta.json"            = "1d9628ed81f69de6051f0746fbce5094d970c9dc5ed76702be58e1896d6853a7"
-    "span_head.safetensors"     = "66b2d6655daab1313f23121d74acab24d19a676002cbc03bfb8a5965a1d090b1"
+    "adapter_config.json"       = "bcd6cdeab7a9974f72b77c7dcfb7b4c0577be47c2c4306b970fac8e645cf6d35"
+    "adapter_model.safetensors" = "c5d01297e86924ab395d315223decb38ada4f25f6b7f5f08f1a0d9cd9f108db8"
+    "head_meta.json"            = "9f42820ba40b85e52096fd2e123ccc1307420021992ba0273879dabbe62b7b20"
+    "span_head.safetensors"     = "2a472fd876af360437ad6319a2b6fb0620624b61938eed2923c448496f2658d7"
   }
 
   validation {
@@ -284,7 +284,7 @@ variable "cpm_sha256" {
 variable "cpm_rule_sha256" {
   description = "SHA-256 (canonical JSON, sorted keys) of files/cpm_server.py's RECALL_RULE, the decoding rule calibrated for cpm_revision. prepare.py refuses to serve unless the deployed server's rule names cpm_repository:cpm_revision and hashes to this value. A literal reviewed beside cpm_revision, never computed from the file: change all three together."
   type        = string
-  default     = "6d73aafe67ea39b88cc4966433597fd219e6e98d2dc96342dd0afe0b93b9a322"
+  default     = "dde3f495ff4ec8ba34be309cc99da1c22542f7148a7fd0e95d6ed3904afa66e2"
 
   validation {
     condition     = can(regex("^[0-9a-f]{64}$", var.cpm_rule_sha256))
@@ -295,7 +295,7 @@ variable "cpm_rule_sha256" {
 variable "cpm_served_name" {
   description = "Model id the CPM packer reports in its responses."
   type        = string
-  default     = "ditto/qwen35-cpm-span-recall-r48-m4-t6"
+  default     = "ditto/qwen35-cpm-span-v2-r16-warm"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$", var.cpm_served_name))
