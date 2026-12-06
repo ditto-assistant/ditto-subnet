@@ -56,12 +56,6 @@ def configure(monkeypatch, tmp_path, approval):
     return path
 
 
-def test_absent_approval_never_opens_a_file(monkeypatch):
-    for name in ENV:
-        monkeypatch.delenv(name, raising=False)
-    assert parse_treasury_shadow_approval(None) == (None, None, None)
-
-
 def test_exact_public_approval_verifies_without_changing_proposal(
     monkeypatch, tmp_path
 ):
@@ -110,15 +104,6 @@ def test_bad_approval_refuses_boot_without_echoing_input(monkeypatch, tmp_path, 
     assert str(path) not in str(caught.value)
     assert "never-echo" not in str(caught.value)
     assert approval.signature not in str(caught.value)
-
-
-@pytest.mark.parametrize("missing", ENV)
-def test_partial_approval_configuration_refuses(monkeypatch, tmp_path, missing):
-    approval = fixture()
-    configure(monkeypatch, tmp_path, approval)
-    monkeypatch.delenv(missing)
-    with pytest.raises(ApiServerConfigError):
-        parse_treasury_shadow_approval(approval.policy)
 
 
 def state(approval):

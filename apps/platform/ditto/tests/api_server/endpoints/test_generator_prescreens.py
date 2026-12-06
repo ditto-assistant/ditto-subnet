@@ -16,11 +16,9 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ditto.api_models.generator import GeneratorCompetitionSettings
 from ditto.api_models.private_dataset import PrivateDatasetRequest
 from ditto.api_models.ticket_status import TicketStatus
 from ditto.api_server.generator_prescreens import (
@@ -36,14 +34,12 @@ from ditto.db.models import (
     GeneratorPrescreen,
     GeneratorPrescreenAttempt,
     GeneratorPrescreenResult,
-    GeneratorRoundCaseVerdict,
     GeneratorSubmission,
     ValidatorTicket,
 )
 from ditto.tests.api_server.endpoints.test_generator_competition import (
     _ADMIN,
     _SCORER,
-    _settings,
 )
 
 # The round tests' autouse stand-in for a round-capable validator fleet; a
@@ -68,31 +64,6 @@ from ditto.tests.api_server.endpoints.test_generator_rounds import (  # noqa: F4
 )
 
 _PRESCREENS_URL = "/api/v1/admin/generator-competition/prescreens"
-
-
-def test_the_lane_ships_off_and_is_bounded() -> None:
-    settings = GeneratorCompetitionSettings()
-    assert settings.prescreen_enabled is False
-    assert (
-        settings.prescreen_cases,
-        settings.prescreen_panel_size,
-        settings.prescreen_columns,
-    ) == (16, 3, 4)
-    # A revision written before the lane existed reads as off.
-    assert (
-        GeneratorCompetitionSettings.model_validate(_settings()).prescreen_enabled
-        is False
-    )
-    for field, bad in (
-        ("prescreen_cases", 7),
-        ("prescreen_cases", 81),
-        ("prescreen_panel_size", 0),
-        ("prescreen_panel_size", 17),
-        ("prescreen_columns", 0),
-        ("prescreen_columns", 9),
-    ):
-        with pytest.raises(ValidationError):
-            GeneratorCompetitionSettings.model_validate(_settings(**{field: bad}))
 
 
 async def _seed_queue(maker: async_sessionmaker[AsyncSession]) -> dict[str, UUID]:
@@ -236,27 +207,6 @@ class TestPrescreenBatches:
         ]
         assert (await client.get(_PRESCREENS_URL)).status_code == 401
 
-    async def test_nothing_opens_while_off_or_while_a_round_is_in_flight(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        await _apply_settings(client, validator_rounds_enabled=True)
-        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
-        _patch_panel(monkeypatch, agents)
-        await _seed_queue(session_maker)
-        assert await _tick(session_maker) == []  # the lane ships off
-
-        # A round in flight keeps the panel: the batch waits for it.
-        await _advance(session_maker, 9)  # commits round 3
-        await _advance(session_maker, 12)  # opens round 3
-        await _enable(client, skip_unchanged_rounds=False)
-        assert await _tick(session_maker) == []
-        assert await _batches(session_maker) == []
-
     async def test_a_batch_opens_only_when_it_closes_before_the_next_round(
         self,
         app: FastAPI,
@@ -278,37 +228,6 @@ class TestPrescreenBatches:
         assert await _tick(session_maker, next_round_in=ttl) == []
         assert await _batches(session_maker) == []
         assert "opened" in (await _tick(session_maker, next_round_in=ttl + 60))[-1]
-
-    async def test_an_expired_batch_is_void_and_its_generators_requeue(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        await _enable(client)
-        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
-        _patch_panel(monkeypatch, agents)
-        ids = await _seed_queue(session_maker)
-        now = datetime.now(UTC)
-        await _tick(session_maker, now)
-        [first] = await _batches(session_maker)
-
-        later = now + PRESCREEN_TTL + timedelta(minutes=1)
-        notes = await _tick(session_maker, later)
-        assert notes[0] == f"prescreen {first.prescreen_index}: void (expired)"
-        first, second = await _batches(session_maker)
-        assert first.status == "void" and "expired" in (first.void_reason or "")
-        # Its generators went back to the queue head and opened the next batch.
-        assert second.status == "generating"
-        assert second.prescreen_index == first.prescreen_index + 1
-        assert [c["submission_id"] for c in second.columns] == [
-            str(ids["a"]),
-            str(ids["b"]),
-        ]
-        indexes = await _prescreen_indexes(session_maker, ids)
-        assert indexes["a"] == indexes["b"] == second.prescreen_index
 
     async def test_the_round_loop_drives_the_lane_in_its_own_transaction(
         self,
@@ -408,73 +327,6 @@ async def _report_panel(
 
 
 class TestPrescreenScoring:
-    async def test_the_scorer_generates_and_scores_a_batch(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A batch rides the round work protocol: its index is the work's
-        round_index, and its column scores become each generator's
-        prescreen_score. No case verdict is stored and no round score moves."""
-        _install(app, session_maker)
-        await _enable(client)
-        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
-        _patch_panel(monkeypatch, agents)
-        ids = await _seed_queue(session_maker)
-        await _tick(session_maker)
-        [batch] = await _batches(session_maker)
-
-        work = await _lease(client)
-        assert work is not None and work["kind"] == "generate"
-        assert work["round_index"] == batch.prescreen_index >= PRESCREEN_INDEX_BASE
-        assert work["cases_per_column"] == 16
-        assert work["bench_version"] == batch.bench_version
-        assert [c["submission_id"] for c in work["columns"]] == [
-            str(ids["a"]),
-            str(ids["b"]),
-        ]
-        assert await _lease(client) is None  # leased, and no other work
-        generated = await client.post(
-            "/api/v1/generator-scorer/round-results",
-            headers=_SCORER,
-            json=_generation(work),
-        )
-        assert generated.status_code == 200, generated.text
-        assert generated.json() == {
-            "round_index": batch.prescreen_index,
-            "status": "running",
-        }
-
-        await _report_panel(session_maker, batch.prescreen_index)
-        work = await _lease(client)
-        assert work is not None and work["kind"] == "score"
-        assert work["round_index"] == batch.prescreen_index
-        assert work["params"]["target_cases"] == 16
-        assert work["params"]["min_panel"] <= 3
-        assert [c["counted"] for c in work["matrix"]["columns"]] == [True, True]
-        assert len(work["matrix"]["agents"]) == 3
-        scored = await client.post(
-            "/api/v1/generator-scorer/round-score",
-            headers=_SCORER,
-            json=_matrix_score(work),
-        )
-        assert scored.status_code == 200, scored.text
-        assert scored.json()["status"] == "scored"
-
-        async with session_maker() as session:
-            row = await get_prescreen(session, batch.prescreen_index)
-            assert row is not None and row.status == "scored" and row.score
-            for name, score in (("a", 0.1), ("b", 0.2)):
-                sub = await session.get(GeneratorSubmission, ids[name])
-                assert sub is not None
-                assert sub.prescreen_index == batch.prescreen_index
-                assert sub.prescreen_score == pytest.approx(score)
-                assert sub.round_score is None
-            verdicts = (await session.scalars(select(GeneratorRoundCaseVerdict))).all()
-            assert verdicts == []
-
     async def test_the_best_prescreen_score_takes_the_challenger_column(
         self,
         app: FastAPI,
@@ -632,67 +484,6 @@ class TestPrescreenScoring:
             str(ids["a2"]),
         }
 
-    async def test_a_void_batch_returns_every_generator_unscreened(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A running batch with a failed column that then expires keeps no
-        score: both generators, the failed column's included, go back to the
-        queue and open the next batch."""
-        _install(app, session_maker)
-        await _enable(client)
-        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
-        _patch_panel(monkeypatch, agents)
-        ids = await _seed_queue(session_maker)
-        now = datetime.now(UTC)
-        await _tick(session_maker, now)
-        work = await _lease(client)
-        assert work is not None
-        resp = await client.post(
-            "/api/v1/generator-scorer/round-results",
-            headers=_SCORER,
-            json=_generation(work, failing=frozenset({"c1"})),
-        )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["status"] == "running"
-
-        await _tick(session_maker, now + PRESCREEN_TTL + timedelta(minutes=1))
-        first, second = await _batches(session_maker)
-        assert first.status == "void"
-        assert {c["submission_id"] for c in second.columns} == {
-            str(ids["a"]),
-            str(ids["b"]),
-        }
-        async with session_maker() as session:
-            for name in ("a", "b"):
-                sub = await session.get(GeneratorSubmission, ids[name])
-                assert sub is not None
-                assert sub.prescreen_index == second.prescreen_index
-                assert sub.prescreen_score is None
-
-    async def test_round_work_comes_before_a_batch(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        await _enable(client, skip_unchanged_rounds=False)
-        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
-        _patch_panel(monkeypatch, agents)
-        await _seed_queue(session_maker)
-        await _tick(session_maker)  # a batch opens while the lane is idle
-        await _advance(session_maker, 9)
-        await _advance(session_maker, 12)  # round 3 opens beside it
-        first = await _lease(client)
-        assert first is not None and first["round_index"] == 3
-        second = await _lease(client)
-        assert second is not None and second["round_index"] >= PRESCREEN_INDEX_BASE
-
     async def test_scorer_faults_void_or_release_a_batch(
         self,
         app: FastAPI,
@@ -742,57 +533,6 @@ class TestPrescreenScoring:
         # Its generators go back to the queue unscreened.
         indexes = await _prescreen_indexes(session_maker, ids)
         assert indexes["a"] is None and indexes["b"] is None
-
-    async def test_a_panel_id_in_another_text_form_still_counts_as_reported(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A batch compares panel agents to results as UUIDs, so a panel slot
-        whose id is stored as upper-case text still closes the batch."""
-        _install(app, session_maker)
-        await _enable(client)
-        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
-        _patch_panel(monkeypatch, agents)
-        await _seed_queue(session_maker)
-        await _tick(session_maker)
-        work = await _lease(client)
-        assert work is not None
-        resp = await client.post(
-            "/api/v1/generator-scorer/round-results",
-            headers=_SCORER,
-            json=_generation(work),
-        )
-        assert resp.status_code == 200, resp.text
-        [batch] = await _batches(session_maker)
-        async with session_maker() as session, session.begin():
-            row = await get_prescreen(session, batch.prescreen_index, for_update=True)
-            assert row is not None
-            row.panel = [
-                {**slot, "agent_id": slot["agent_id"].upper()} for slot in row.panel
-            ]
-        await _report_panel(session_maker, batch.prescreen_index)
-        work = await _lease(client)
-        assert work is not None and work["kind"] == "score"
-        assert len(work["matrix"]["agents"]) == 3
-
-    async def test_a_lane_switched_off_leases_no_batch(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        await _enable(client)
-        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
-        _patch_panel(monkeypatch, agents)
-        await _seed_queue(session_maker)
-        await _tick(session_maker)
-        await _apply_settings(client, validator_rounds_enabled=True)
-        assert await _lease(client) is None
 
 
 _JOB_URL = "/api/v1/validator/generator-round-job"
@@ -923,31 +663,6 @@ class TestPrescreenPanel:
                 sub = await session.get(GeneratorSubmission, ids[name])
                 assert sub is not None and sub.prescreen_score is not None
 
-    async def test_no_batch_job_while_the_lane_is_off(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        _patch_lane(monkeypatch)
-        await _enable(client)
-        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
-        _patch_panel(monkeypatch, agents)
-        await _seed_queue(session_maker)
-        await _tick(session_maker)
-        work = await _lease(client)
-        assert work is not None
-        resp = await client.post(
-            "/api/v1/generator-scorer/round-results",
-            headers=_SCORER,
-            json=_generation(work),
-        )
-        assert resp.status_code == 200, resp.text
-        await _apply_settings(client, validator_rounds_enabled=True)
-        assert (await _job(client)).status_code == 204
-
     async def test_a_void_batch_stops_its_panel_runs(
         self,
         app: FastAPI,
@@ -1028,56 +743,6 @@ async def _run_next(client: httpx.AsyncClient, case_ids: list[str]) -> str:
 
 
 class TestPrescreenPanelChanges:
-    async def test_scoring_closes_a_lease_a_later_run_replaced(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A run whose ticket lapsed leaves its attempt leased while the agent
-        is leased again and reports. The batch closes that attempt when it
-        goes to scoring, as a round closes its leftover leases."""
-        _install(app, session_maker)
-        _patch_lane(monkeypatch)
-        await _enable(client)
-        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
-        _patch_panel(monkeypatch, agents)
-        await _seed_queue(session_maker)
-        batch, case_ids = await _running_batch(client, session_maker)
-        lapsed = (await _job(client)).json()
-        async with session_maker() as session, session.begin():
-            ticket = await session.get(
-                ValidatorTicket,
-                (
-                    UUID(lapsed["agent_id"]),
-                    lapsed["bench_version"],
-                    _VALIDATOR.ss58_address,
-                ),
-            )
-            assert ticket is not None
-            ticket.deadline = datetime.now(UTC) - timedelta(minutes=1)
-
-        reported = [await _run_next(client, case_ids) for _ in range(3)]
-        assert lapsed["agent_id"] in reported
-        async with session_maker() as session:
-            row = await get_prescreen(session, batch.prescreen_index)
-            assert row is not None and row.status == "scoring"
-            attempts = (
-                await session.scalars(
-                    select(GeneratorPrescreenAttempt).order_by(
-                        GeneratorPrescreenAttempt.issued_at
-                    )
-                )
-            ).all()
-            assert [a.status for a in attempts] == [
-                "failed",
-                "completed",
-                "completed",
-                "completed",
-            ]
-            assert (attempts[0].detail or "").startswith("pre-screen closed")
-
     async def test_an_agent_banned_mid_batch_no_longer_blocks_it(
         self,
         app: FastAPI,

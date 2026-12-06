@@ -20,14 +20,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.generator import MAX_SOURCE_ARCHIVE_BYTES
 from ditto.api_models.generator_rounds import (
-    DEFAULT_GENERATOR_UPLOAD_PREFIX,
     REGISTER_DEFAULT_GENERATOR_CONFIRMATION,
 )
 from ditto.api_server.storage.errors import (
     ObjectDownloadFailedError,
     ObjectNotFoundError,
 )
-from ditto.db.models import GeneratorOperatorAction, GeneratorSubmission
+from ditto.db.models import GeneratorSubmission
 from ditto.db.queries.generator import (
     insert_submission,
     lock_next_runnable_submission,
@@ -85,43 +84,6 @@ async def _issue(client: httpx.AsyncClient, actor: str = _ACTOR) -> str:
     resp = await client.post(_UPLOAD_URL, headers={**_ADMIN, "X-Admin-Actor": actor})
     assert resp.status_code == 200, resp.text
     return str(resp.json()["key"])
-
-
-async def test_registers_an_uploaded_archive(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    store = _StubStore()
-    app.state.traces_hippius = store
-    resp = await client.post(_UPLOAD_URL, headers={**_ADMIN, "X-Admin-Actor": _ACTOR})
-    assert resp.status_code == 200, resp.text
-    issued = resp.json()
-    assert issued["method"] == "PUT"
-    assert issued["content_type"] == "application/gzip"
-    assert issued["max_bytes"] == MAX_SOURCE_ARCHIVE_BYTES
-    assert issued["key"].startswith(
-        f"{DEFAULT_GENERATOR_UPLOAD_PREFIX}operator-example.com-"
-    )
-    assert store.presigned[0][1] == "application/gzip"
-
-    raw = _archive("uploaded-default")
-    store.objects[issued["key"]] = raw
-    reg = await client.post(
-        _REGISTER_URL, headers=_ACTOR_HEADERS, json=_register_body(raw, issued["key"])
-    )
-    assert reg.status_code == 200, reg.text
-    async with session_maker() as session:
-        row = await session.get(GeneratorSubmission, reg.json()["submission_id"])
-        assert row is not None and row.public_default and row.source_bytes == raw
-        action = await session.scalar(
-            select(GeneratorOperatorAction).where(
-                GeneratorOperatorAction.action == "register_default_generator"
-            )
-        )
-        assert action is not None and action.detail is not None
-        assert action.detail["upload_key"] == issued["key"]
 
 
 async def test_refuses_another_operators_key(

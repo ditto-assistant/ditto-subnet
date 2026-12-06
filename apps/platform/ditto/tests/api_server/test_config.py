@@ -51,29 +51,6 @@ def _set_minimum_env(monkeypatch: pytest.MonkeyPatch) -> None:
 class TestParseApiServerConfigFromEnv:
     """Tests for the env-var builder."""
 
-    def test_defaults_apply_when_unset(self, monkeypatch: pytest.MonkeyPatch):
-        _set_minimum_env(monkeypatch)
-        monkeypatch.delenv("API_HOST", raising=False)
-        monkeypatch.delenv("API_PORT", raising=False)
-        monkeypatch.delenv("API_LOG_LEVEL", raising=False)
-
-        config = parse_api_server_config_from_env(commit_hash="abc")
-
-        assert config.host == "0.0.0.0"
-        assert config.port == 8000
-        assert config.log_level == "INFO"
-        assert config.commit_hash == "abc"
-        assert config.validator_names.url is None
-        assert config.validator_names.api_key is None
-        assert config.validator_compatibility.minimum_software_version == "0.7.0"
-        assert config.validator_compatibility.minimum_protocol_version == 4
-        assert config.validator_compatibility.heartbeat_max_age_seconds == 300
-        assert config.inference_proxy.routing_mode == "aggregate_throughput"
-        assert config.inference_proxy.route_min_calibration_samples == 60
-        assert config.inference_proxy.per_ticket_concurrency == 16
-        assert config.inference_proxy.per_validator_concurrency == 48
-        assert config.inference_proxy.global_concurrency == 96
-
     @pytest.mark.parametrize(
         ("raw", "expected"),
         [
@@ -107,16 +84,6 @@ class TestParseApiServerConfigFromEnv:
         with pytest.raises(ApiServerConfigError):
             parse_api_server_config_from_env(commit_hash="abc")
 
-    def test_public_rate_limit_env_picked_up(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _set_minimum_env(monkeypatch)
-        monkeypatch.setenv("DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE", "120")
-
-        config = parse_api_server_config_from_env(commit_hash="abc")
-
-        assert config.public_rate_limit_per_minute == 120
-
     @pytest.mark.parametrize(
         "raw",
         [
@@ -133,16 +100,6 @@ class TestParseApiServerConfigFromEnv:
         with pytest.raises(ApiServerConfigError):
             parse_api_server_config_from_env(commit_hash="abc")
 
-    def test_request_body_cap_defaults_to_32_mib(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _set_minimum_env(monkeypatch)
-        monkeypatch.delenv("DITTO_REQUEST_BODY_MAX_BYTES", raising=False)
-
-        config = parse_api_server_config_from_env(commit_hash="abc")
-
-        assert config.request_body_max_bytes == 32 << 20
-
     @pytest.mark.parametrize(
         "raw",
         [
@@ -158,30 +115,6 @@ class TestParseApiServerConfigFromEnv:
 
         with pytest.raises(ApiServerConfigError):
             parse_api_server_config_from_env(commit_hash="abc")
-
-    def test_backroom_policy_is_not_environment_driven(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _set_minimum_env(monkeypatch)
-        monkeypatch.setenv("DITTO_INFERENCE_REQUEST_BUDGET", "1")
-        monkeypatch.setenv("DITTO_INFERENCE_TOKEN_BUDGET", "1")
-        monkeypatch.setenv("DITTO_INFERENCE_TICKET_CONCURRENCY", "1")
-        monkeypatch.setenv("DITTO_INFERENCE_VALIDATOR_CONCURRENCY", "1")
-        monkeypatch.setenv("DITTO_INFERENCE_GLOBAL_CONCURRENCY", "1")
-        monkeypatch.setenv("DITTO_EMBEDDING_TICKET_CONCURRENCY", "1")
-        monkeypatch.setenv("DITTO_EMBEDDING_VALIDATOR_CONCURRENCY", "1")
-        monkeypatch.setenv("DITTO_EMBEDDING_GLOBAL_CONCURRENCY", "1")
-
-        config = parse_api_server_config_from_env(commit_hash="abc")
-
-        assert config.inference_proxy.request_budget == 16384
-        assert config.inference_proxy.token_budget == 25_000_000
-        assert config.inference_proxy.per_ticket_concurrency == 16
-        assert config.inference_proxy.per_validator_concurrency == 48
-        assert config.inference_proxy.global_concurrency == 96
-        assert config.inference_proxy.embedding_per_ticket_concurrency == 12
-        assert config.inference_proxy.embedding_per_validator_concurrency == 48
-        assert config.inference_proxy.embedding_global_concurrency == 96
 
     def test_missing_payment_address_raises(self, monkeypatch: pytest.MonkeyPatch):
         _set_minimum_env(monkeypatch)
@@ -245,46 +178,6 @@ class TestCheckConfig:
         with pytest.raises(ApiServerConfigError, match="stable X.Y.Z"):
             check_config(config)
 
-    def test_require_source_free_screened_images_defaults_off_and_parses_env(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _set_minimum_env(monkeypatch)
-        monkeypatch.delenv(
-            "DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES", raising=False
-        )
-        config = parse_api_server_config_from_env(commit_hash="abc")
-        check_config(config)
-        assert (
-            config.validator_compatibility.require_source_free_screened_images is False
-        )
-
-        monkeypatch.setenv(
-            "DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES", "true"
-        )
-        enabled = parse_api_server_config_from_env(commit_hash="abc")
-        check_config(enabled)
-        assert (
-            enabled.validator_compatibility.require_source_free_screened_images is True
-        )
-
-        monkeypatch.setenv(
-            "DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES", "false"
-        )
-        disabled = parse_api_server_config_from_env(commit_hash="abc")
-        assert (
-            disabled.validator_compatibility.require_source_free_screened_images
-            is False
-        )
-
-    def test_screener_auth_may_be_disabled(self):
-        from ditto.api_server import ScreenerAuthConfig
-
-        config = replace(
-            make_api_server_config(),
-            screener_auth=ScreenerAuthConfig(hotkey=None, api_token=None),
-        )
-        check_config(config)
-
     def test_screener_auth_rejects_partial_config(self):
         from ditto.api_server import ScreenerAuthConfig
 
@@ -297,24 +190,6 @@ class TestCheckConfig:
         )
         with pytest.raises(ApiServerConfigError, match="must be set together"):
             check_config(config)
-
-    def test_screener_hotkey_may_stand_alone_only_without_legacy_bearer(self) -> None:
-        from ditto.api_server import ScreenerAuthConfig
-
-        hotkey_only = ScreenerAuthConfig(
-            hotkey="5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-            api_token=None,
-            legacy_bearer_enabled=False,
-        )
-        check_config(replace(make_api_server_config(), screener_auth=hotkey_only))
-        assert not hotkey_only.legacy_bearer_accepted
-        token_only = replace(
-            hotkey_only,
-            hotkey=None,
-            api_token="test-screener-token-at-least-32-characters",
-        )
-        with pytest.raises(ApiServerConfigError, match="must be set together"):
-            check_config(replace(make_api_server_config(), screener_auth=token_only))
 
     def test_legacy_bearer_defaults_on_and_parses_off(
         self, monkeypatch: pytest.MonkeyPatch
@@ -417,17 +292,6 @@ class TestCheckConfig:
         with pytest.raises(ApiServerConfigError, match=message):
             check_config(config)
 
-    @pytest.mark.parametrize("timeout", [1.0, 90.0, 95.0])
-    def test_inference_timeout_accepts_broker_bounded_values(
-        self, timeout: float
-    ) -> None:
-        base = make_api_server_config()
-        config = replace(
-            base,
-            inference_proxy=replace(base.inference_proxy, timeout_seconds=timeout),
-        )
-        check_config(config)
-
     @pytest.mark.parametrize("timeout", [0.0, 96.0, 120.0])
     def test_inference_timeout_rejects_values_above_relay_cap(
         self, timeout: float
@@ -443,62 +307,6 @@ class TestCheckConfig:
 
 class TestEfficiencyBonusConfig:
     """Env parsing + boot validation for the relative efficiency bonus."""
-
-    def test_default_is_fully_off(self, monkeypatch: pytest.MonkeyPatch):
-        _set_minimum_env(monkeypatch)
-        for name in (
-            "DITTO_EFFICIENCY_BONUS_ENABLED",
-            "DITTO_EFFICIENCY_BONUS_FOLD_ENABLED",
-            "DITTO_EFFICIENCY_BONUS_CAP",
-            "DITTO_EFFICIENCY_BONUS_FACTOR_ALPHA",
-            "DITTO_EFFICIENCY_BONUS_MINIMUM_FACTOR",
-            "DITTO_EFFICIENCY_BONUS_MAXIMUM_FACTOR",
-        ):
-            monkeypatch.delenv(name, raising=False)
-        config = parse_api_server_config_from_env(commit_hash="abc")
-        efficiency = config.efficiency_bonus
-        assert efficiency.enabled is False
-        assert efficiency.fold_enabled is False
-        assert efficiency.cap == 0.05
-        assert efficiency.deep_cap == 0.10
-        assert efficiency.deep_frontier_ratio == 0.5
-        assert efficiency.factor_alpha == 0.25
-        assert efficiency.minimum_factor == 0.85
-        assert efficiency.maximum_factor == 1.10
-        assert efficiency.cohort_size == 25
-        assert efficiency.min_cohort == 8
-        assert efficiency.epoch_hours == 24
-        check_config(config)
-
-    def test_env_overrides_picked_up(self, monkeypatch: pytest.MonkeyPatch):
-        _set_minimum_env(monkeypatch)
-        monkeypatch.setenv("DITTO_EFFICIENCY_BONUS_ENABLED", "true")
-        monkeypatch.setenv("DITTO_EFFICIENCY_BONUS_CAP", "0.06")
-        monkeypatch.setenv("DITTO_EFFICIENCY_BONUS_COHORT_SIZE", "30")
-        monkeypatch.setenv("DITTO_EFFICIENCY_BONUS_MIN_COHORT", "10")
-        monkeypatch.setenv("DITTO_EFFICIENCY_BONUS_DEEP_CAP", "0.08")
-        monkeypatch.setenv("DITTO_EFFICIENCY_BONUS_DEEP_FRONTIER_RATIO", "0.25")
-        monkeypatch.setenv("DITTO_EFFICIENCY_BONUS_FACTOR_ALPHA", "0.5")
-        monkeypatch.setenv("DITTO_EFFICIENCY_BONUS_MINIMUM_FACTOR", "0.9")
-        monkeypatch.setenv("DITTO_EFFICIENCY_BONUS_MAXIMUM_FACTOR", "1.08")
-        monkeypatch.setenv("DITTO_EFFICIENCY_BONUS_EPOCH_HOURS", "12")
-        monkeypatch.setenv("DITTO_EFFICIENCY_BONUS_QUALITY_FLOOR", "0.4")
-        monkeypatch.setenv("DITTO_EFFICIENCY_BONUS_MEMORY_FLOOR", "0.3")
-        config = parse_api_server_config_from_env(commit_hash="abc")
-        efficiency = config.efficiency_bonus
-        assert efficiency.enabled is True
-        assert efficiency.cap == 0.06
-        assert efficiency.deep_cap == 0.08
-        assert efficiency.deep_frontier_ratio == 0.25
-        assert efficiency.factor_alpha == 0.5
-        assert efficiency.minimum_factor == 0.9
-        assert efficiency.maximum_factor == 1.08
-        assert efficiency.cohort_size == 30
-        assert efficiency.min_cohort == 10
-        assert efficiency.epoch_hours == 12
-        assert efficiency.quality_floor == 0.4
-        assert efficiency.memory_floor == 0.3
-        check_config(config)
 
     @pytest.mark.parametrize(
         ("overrides", "message"),

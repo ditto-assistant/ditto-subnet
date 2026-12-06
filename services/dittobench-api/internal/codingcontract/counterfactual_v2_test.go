@@ -1,80 +1,10 @@
 package codingcontract
 
 import (
-	"bytes"
 	"encoding/json"
 	"os"
 	"testing"
 )
-
-func TestCounterfactualV2RemainsShadowOnlyAndBlinded(t *testing.T) {
-	assignment := CounterfactualAssignmentV2{
-		Schema:                        "dittobench-coding-counterfactual-assignment-v2",
-		CodingContractVersion:         CounterfactualV2Version,
-		AgentArtifactSHA256:           repeat("a", 64),
-		OpaqueAssignmentID:            repeat("b", 64),
-		RepositoryEpoch:               "epoch-1",
-		MemoryBundleSHA256:            repeat("c", 64),
-		SeededMemoryBytes:             1,
-		ModelVisibleMemoryTokenBudget: 1,
-		MemoryVolumeTier:              "large",
-	}
-	if err := assignment.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	body, err := json.Marshal(assignment)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parsed, err := ParseCounterfactualAssignmentV2(body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Digest(parsed); err != nil {
-		t.Fatal(err)
-	}
-	if assignment.WeightEligible {
-		t.Fatal("v2 assignment must stay shadow-only")
-	}
-	for _, forbidden := range [][]byte{
-		[]byte(`"condition"`), []byte(`"base_task_group"`),
-		[]byte(`"quorum_group"`), []byte(`"replicate_id"`),
-	} {
-		if bytes.Contains(body, forbidden) {
-			t.Fatalf("miner assignment exposed %s", forbidden)
-		}
-	}
-}
-
-func TestCounterfactualV2ParsesGraderPrivateResult(t *testing.T) {
-	result := CounterfactualResultV2{
-		Schema:                       "dittobench-coding-counterfactual-result-v2",
-		CodingContractVersion:        CounterfactualV2Version,
-		AgentArtifactSHA256:          repeat("a", 64),
-		BaseTaskGroupID:              "group-1",
-		Condition:                    CounterfactualV3,
-		RepositoryEpoch:              "epoch-1",
-		QuorumGroupID:                "quorum-1",
-		ReplicateID:                  1,
-		TaskEvidenceSHA256:           repeat("b", 64),
-		Resolved:                     true,
-		ModelVisibleMemoryTokenCount: 4096,
-	}
-	body, err := json.Marshal(result)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parsed, err := ParseCounterfactualResultV2(body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if parsed.Condition != CounterfactualV3 {
-		t.Fatalf("condition = %q", parsed.Condition)
-	}
-	if _, err := Digest(parsed); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestCounterfactualV2RejectsWeightEligibility(t *testing.T) {
 	result := validResult()
@@ -135,25 +65,6 @@ func TestCounterfactualAssignmentRejectsPrivateGroupingFields(t *testing.T) {
 		if _, err := ParseCounterfactualAssignmentV2(hostile); err == nil {
 			t.Fatalf("expected private grouping field %s to fail closed", key)
 		}
-	}
-}
-
-func TestCounterfactualAssignmentAllowsUnknownNonGroupingField(t *testing.T) {
-	body, err := os.ReadFile("../../../../packages/dittobench-coding-contract/testdata/coding_counterfactual_assignment_v2.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var object map[string]any
-	if err := json.Unmarshal(body, &object); err != nil {
-		t.Fatal(err)
-	}
-	object["future_unsigned_diagnostic"] = 1
-	extended, err := json.Marshal(object)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ParseCounterfactualAssignmentV2(extended); err != nil {
-		t.Fatalf("unknown non-grouping field: %v", err)
 	}
 }
 

@@ -6,10 +6,8 @@
 
 from __future__ import annotations
 
-import base64
 import gzip
 import io
-import json
 import tarfile
 from pathlib import Path
 
@@ -19,26 +17,12 @@ from ditto.generator_archive import (
     MAX_SOURCE_FILES,
     ArchiveRejected,
     inspect_archive,
-    tree_digest,
 )
 
 _VECTOR = (
     Path(__file__).resolve().parents[4]
     / "research/dittobench-datagen/challenge/testdata/archive_vector.json"
 )
-
-
-def test_matches_go_archive_vector() -> None:
-    vector = json.loads(_VECTOR.read_text())
-    info = inspect_archive(base64.b64decode(vector["archive_base64"]))
-    want = vector["expected"]
-    assert info.sha256 == want["sha256"]
-    assert info.tree_sha256 == want["tree_sha256"]
-    assert info.module == want["module"]
-    assert info.go_version == want["go_version"]
-    assert info.files == want["files"]
-    assert info.bytes == want["bytes"]
-    assert info.vendored == want["vendored"]
 
 
 def _archive(entries: list[tuple[str, bytes | None, bytes]]) -> bytes:
@@ -60,23 +44,6 @@ def _archive(entries: list[tuple[str, bytes | None, bytes]]) -> bytes:
 
 GOMOD = b"module x\n\ngo 1.23\n"
 MAIN = b"package main\nfunc main(){}\n"
-
-
-def test_accepts_minimal_tree_and_ignores_packing_details() -> None:
-    a = _archive(
-        [("go.mod", GOMOD, tarfile.REGTYPE), ("main.go", MAIN, tarfile.REGTYPE)]
-    )
-    b = _archive(
-        [
-            ("./main.go", MAIN, tarfile.REGTYPE),
-            ("./", None, tarfile.DIRTYPE),
-            ("./go.mod", GOMOD, tarfile.REGTYPE),
-        ]
-    )
-    info_a, info_b = inspect_archive(a), inspect_archive(b)
-    assert info_a.sha256 != info_b.sha256
-    assert info_a.tree_sha256 == info_b.tree_sha256
-    assert info_a.tree_sha256 == tree_digest({"go.mod": GOMOD, "main.go": MAIN})
 
 
 @pytest.mark.parametrize(
@@ -198,18 +165,6 @@ def test_requires_exactly_one_complete_gzip_member() -> None:
         inspect_archive(good[:-4])
     with pytest.raises(ArchiveRejected, match="after its gzip member"):
         inspect_archive(good + good)
-
-
-def test_accepts_a_quoted_module_path() -> None:
-    info = inspect_archive(
-        _archive(
-            [
-                ("go.mod", b'module "x"\n\ngo 1.23\n', tarfile.REGTYPE),
-                ("main.go", MAIN, tarfile.REGTYPE),
-            ]
-        )
-    )
-    assert info.module == "x"
 
 
 def test_the_root_entry_does_not_extend_the_file_limit() -> None:

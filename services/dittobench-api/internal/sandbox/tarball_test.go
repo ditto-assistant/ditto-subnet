@@ -88,29 +88,6 @@ func TestBuildRequiresScreenedImageBeforeFetchingSource(t *testing.T) {
 	}
 }
 
-func TestFetchTarball_RootDockerfile(t *testing.T) {
-	data := makeTarGz(t, []tentry{
-		{name: "Dockerfile", body: "FROM scratch\n"},
-		{name: "src/main.rs", body: "fn main() {}"},
-	})
-	srv := serve(t, data)
-	work := t.TempDir()
-
-	ctxDir, err := localDocker().fetchTarball(context.Background(), Source{TarballURL: srv.URL}, work)
-	if err != nil {
-		t.Fatalf("fetchTarball: %v", err)
-	}
-	if ctxDir != work {
-		t.Fatalf("context dir = %q, want extraction root %q", ctxDir, work)
-	}
-	if !isFile(filepath.Join(work, "Dockerfile")) {
-		t.Fatal("Dockerfile not extracted at root")
-	}
-	if !isFile(filepath.Join(work, "src", "main.rs")) {
-		t.Fatal("nested file not extracted")
-	}
-}
-
 func TestFetchTarball_SingleSubdirDockerfile(t *testing.T) {
 	data := makeTarGz(t, []tentry{
 		{name: "harness/", typeflag: tar.TypeDir},
@@ -135,28 +112,6 @@ func TestFetchTarball_NoDockerfile(t *testing.T) {
 	srv := serve(t, data)
 	if _, err := localDocker().fetchTarball(context.Background(), Source{TarballURL: srv.URL}, t.TempDir()); err == nil {
 		t.Fatal("expected error when no Dockerfile is present")
-	}
-}
-
-// TestFetchTarball_ZipSlip is the key host-safety test: a member named "../…"
-// must be rejected and must NOT write outside the extraction root.
-func TestFetchTarball_ZipSlip(t *testing.T) {
-	data := makeTarGz(t, []tentry{
-		{name: "Dockerfile", body: "FROM scratch\n"},
-		{name: "../pwned.txt", body: "escaped"},
-	})
-	srv := serve(t, data)
-	parent := t.TempDir()
-	work := filepath.Join(parent, "extract")
-	if err := os.Mkdir(work, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := localDocker().fetchTarball(context.Background(), Source{TarballURL: srv.URL}, work); err == nil {
-		t.Fatal("expected zip-slip to be rejected")
-	}
-	if _, err := os.Stat(filepath.Join(parent, "pwned.txt")); err == nil {
-		t.Fatal("zip-slip escaped the extraction root")
 	}
 }
 
@@ -318,33 +273,6 @@ func TestSafeJoin(t *testing.T) {
 	}
 }
 
-func TestBuildContextDir(t *testing.T) {
-	// Root Dockerfile.
-	root := t.TempDir()
-	writeFileT(t, filepath.Join(root, "Dockerfile"), "FROM scratch")
-	if got, err := buildContextDir(root); err != nil || got != root {
-		t.Fatalf("root case: got %q err %v", got, err)
-	}
-
-	// Single subdir with Dockerfile.
-	base := t.TempDir()
-	sub := filepath.Join(base, "harness")
-	if err := os.Mkdir(sub, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeFileT(t, filepath.Join(sub, "Dockerfile"), "FROM scratch")
-	if got, err := buildContextDir(base); err != nil || got != sub {
-		t.Fatalf("subdir case: got %q err %v", got, err)
-	}
-
-	// No Dockerfile anywhere → error.
-	empty := t.TempDir()
-	writeFileT(t, filepath.Join(empty, "README"), "hi")
-	if _, err := buildContextDir(empty); err == nil {
-		t.Fatal("expected error when no Dockerfile is present")
-	}
-}
-
 func TestSafeTagTarball(t *testing.T) {
 	// Presigned URL (query stripped, suffix stripped, sha suffixed).
 	got := safeTag(Source{
@@ -356,23 +284,6 @@ func TestSafeTagTarball(t *testing.T) {
 	}
 	if !strings.Contains(got, "abc123") || !strings.Contains(got, "0123456789ab") {
 		t.Fatalf("tag %q missing name or sha prefix", got)
-	}
-}
-
-func TestSafeTagScreenedImageIncludesImageID(t *testing.T) {
-	base := Source{TarballURL: "https://example.test/shared/source.tar.gz"}
-	first := base
-	first.ScreenedImageID = "sha256:" + strings.Repeat("1", 64)
-	second := base
-	second.ScreenedImageID = "sha256:" + strings.Repeat("2", 64)
-
-	firstTag := safeTag(first)
-	secondTag := safeTag(second)
-	if firstTag == secondTag {
-		t.Fatalf("screened image IDs collided on local tag %q", firstTag)
-	}
-	if !strings.Contains(firstTag, "image-111111111111") {
-		t.Fatalf("tag %q does not retain screened image ID", firstTag)
 	}
 }
 

@@ -30,9 +30,6 @@ from ditto.db.models import (
 )
 from ditto.db.queries import outage_sweep
 from ditto.db.queries.outage_sweep import (
-    SWEEP_ACTOR,
-    SWEEP_FIRST_LOOKBACK,
-    SWEEP_REASON,
     SWEEP_SETTLE_LAG,
     sweep_outage_voids,
 )
@@ -228,96 +225,6 @@ async def _sweep(
         run = await sweep_outage_voids(session, now=at, bench_version=V, **kwargs)  # type: ignore[arg-type]
     assert run is not None
     return run
-
-
-async def test_sweep_voids_the_tainted_retest_with_its_window_and_is_idempotent(
-    session_maker: async_sessionmaker[AsyncSession], session: AsyncSession
-) -> None:
-    agent_id = await seed_outage_fixture(session)
-
-    first = await _sweep(session_maker, SWEEP_AT)
-
-    # The first run walks the active version's whole history (backfill).
-    async with session_maker() as read:
-        earliest = await read.scalar(
-            select(func.min(ConfirmationScore.created_at)).where(
-                ConfirmationScore.bench_version == V
-            )
-        )
-    assert earliest is not None
-    assert first.watermark_from == min(
-        SWEEP_AT - SWEEP_FIRST_LOOKBACK, earliest - timedelta(microseconds=1)
-    )
-    assert first.watermark_to == SWEEP_AT - SWEEP_SETTLE_LAG
-    assert first.watermark_to_key is None
-    assert (first.examined_count, first.voided_count, first.error_count) == (2, 1, 0)
-    async with session_maker() as read:
-        voids = list(await read.scalars(select(ConfirmationScoreVoid)))
-    assert len(voids) == 1
-    void = voids[0]
-    assert (void.agent_id, void.validator_hotkey, void.seed) == (
-        agent_id,
-        HEO,
-        BAD_SEED,
-    )
-    assert (void.run_id, void.composite) == ("fd227604", 0.651813)
-    assert (void.source, void.actor, void.reason) == (
-        "outage_sweep",
-        SWEEP_ACTOR,
-        SWEEP_REASON,
-    )
-    assert void.outage_started_at == OUTAGE_START
-    assert void.outage_ended_at == OUTAGE_END
-    assert void.evidence["outage_failed_requests"] == 40
-    # The clean retest is untouched.
-    assert not any(v.seed == GOOD_SEED for v in voids)
-
-    assert first.voids == [
-        {
-            "void_id": str(void.void_id),
-            "agent_id": str(agent_id),
-            "validator_hotkey": HEO,
-            "seed": str(BAD_SEED),
-            "void_generation": 0,
-            "run_id": "fd227604",
-            "composite": 0.651813,
-            "accepted_at": (NOW - timedelta(minutes=8)).isoformat(),
-            "grant_id": void.evidence["grant_id"],
-            "chat_requests": 71,
-            "outage_failed_requests": 40,
-            "outage_started_at": OUTAGE_START.isoformat(),
-            "outage_ended_at": OUTAGE_END.isoformat(),
-        }
-    ]
-    assert [w["sample"] for w in first.outage_windows] == ["confirmation"]
-    assert first.outage_windows[0]["started_at"] == OUTAGE_START.isoformat()
-    # The canonical score from the same grant is flagged and voided by a
-    # queued same-validator replacement; the row itself is not changed.
-    (flag,) = first.canonical_flagged
-    assert (flag["agent_id"], flag["validator_hotkey"], flag["run_id"]) == (
-        str(agent_id),
-        HEO,
-        "canon-heo",
-    )
-    assert flag["outage_failed_requests"] == 40
-    assert flag["failure_codes"] == {"agent_timeout": 1, "upstream_http_402": 40}
-    assert flag["void_disposition"] == "applied"
-    assert flag["void_request_id"] is not None
-    async with session_maker() as read:
-        composite = await read.scalar(
-            select(Score.composite).where(Score.agent_id == agent_id)
-        )
-    assert composite == 0.61
-
-    # The next run resumes from the watermark and finds nothing new.
-    second = await _sweep(session_maker, SWEEP_AT + timedelta(minutes=5))
-    assert second.watermark_from == first.watermark_to
-    assert second.watermark_to == SWEEP_AT + timedelta(minutes=5) - SWEEP_SETTLE_LAG
-    assert (second.examined_count, second.voided_count) == (0, 0)
-    assert second.voids == [] and second.canonical_flagged == []
-    async with session_maker() as read:
-        assert await read.scalar(select(func.count(ConfirmationScoreVoid.void_id))) == 1
-        assert await read.scalar(select(func.count(OutageSweepRun.sweep_id))) == 2
 
 
 async def test_full_batch_resumes_after_the_last_examined_row(

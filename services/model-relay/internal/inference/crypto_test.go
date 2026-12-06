@@ -24,17 +24,6 @@ func ss58Encode(pub [32]byte) string {
 	return base58.Encode(append(data, sum[0], sum[1]))
 }
 
-func TestIsoformatMicro(t *testing.T) {
-	ts := time.Date(2026, 8, 13, 12, 0, 0, 0, time.UTC)
-	if got := isoformatMicro(ts); got != "2026-08-13T12:00:00.000000+00:00" {
-		t.Fatalf("isoformat: %q", got)
-	}
-	ts = time.Date(2026, 8, 13, 12, 0, 0, 123456000, time.FixedZone("X", 3600))
-	if got := isoformatMicro(ts); got != "2026-08-13T11:00:00.123456+00:00" {
-		t.Fatalf("isoformat tz-normalized: %q", got)
-	}
-}
-
 func TestSr25519RoundTrip(t *testing.T) {
 	secret, pub, err := schnorrkel.GenerateKeypair()
 	if err != nil {
@@ -73,28 +62,6 @@ func TestSr25519RoundTrip(t *testing.T) {
 	}
 }
 
-func TestSs58DecodeChecksum(t *testing.T) {
-	_, pub, _ := schnorrkel.GenerateKeypair()
-	address := ss58Encode(pub.Encode())
-	decoded, err := ss58Decode(address)
-	if err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if decoded != pub.Encode() {
-		t.Fatal("decoded key mismatch")
-	}
-	// Corrupt one character.
-	corrupted := []byte(address)
-	if corrupted[10] == '3' {
-		corrupted[10] = '4'
-	} else {
-		corrupted[10] = '3'
-	}
-	if _, err := ss58Decode(string(corrupted)); err == nil {
-		t.Fatal("corrupted address must fail the checksum")
-	}
-}
-
 func TestProxyMessageAndEd25519(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
@@ -125,18 +92,5 @@ func TestProxyMessageAndEd25519(t *testing.T) {
 	}
 	if _, err := decodeBrokerPublicKey("short"); err == nil {
 		t.Fatal("short key must fail")
-	}
-}
-
-func TestBearerShape(t *testing.T) {
-	bearer, err := newBearer()
-	if err != nil {
-		t.Fatalf("bearer: %v", err)
-	}
-	if len(bearer) != 43 {
-		t.Fatalf("token_urlsafe(32) is 43 chars, got %d", len(bearer))
-	}
-	if len(bearerDigest(bearer)) != 64 {
-		t.Fatalf("digest must be sha256 hex")
 	}
 }

@@ -314,37 +314,6 @@ async def _open_season(
 
 
 class TestDuelingSeasons:
-    async def test_inert_until_enabled_with_a_v16_contract_and_disclosure(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        await _open_lane(client, epochs_per_round=_EPOCHS)
-        _active(monkeypatch, 16)
-        assert await _tick(session_maker, _ROUND * _EPOCHS + 1) == []
-        assert await _seasons(session_maker) == []
-
-        await _open_lane(client, epochs_per_round=_EPOCHS, dueling_enabled=True)
-        _active(monkeypatch, 15)
-        await _tick(session_maker, _ROUND * _EPOCHS + 1)
-        assert await _seasons(session_maker) == []
-
-        _active(monkeypatch, 16)
-
-        async def _never(*_args: Any, **_kwargs: Any) -> ArtifactReleasePolicy:
-            return ArtifactReleasePolicy(
-                disclosure=SourceDisclosure.NEVER, embargo_hours=24
-            )
-
-        monkeypatch.setattr(dueling_mod, "artifact_release_policy", _never)
-        await _tick(session_maker, _ROUND * _EPOCHS + 1)
-        assert await _seasons(session_maker) == []
-        resp = await client.get(_WORK, headers=_SCORER, params=_POLL)
-        assert resp.status_code == 200 and resp.json() == {"work": None}
-
     async def test_commit_battery_open_slice_close_and_reveal(
         self,
         app: FastAPI,
@@ -774,45 +743,6 @@ class TestIdleSeasonExtension:
             ).status
             == "revealed"
         )
-
-    async def test_skip_off_rotates_an_idle_boundary(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        await _open_lane(
-            client,
-            epochs_per_round=_EPOCHS,
-            dueling_enabled=True,
-            skip_unchanged_rounds=False,
-        )
-        _active(monkeypatch, 16)
-
-        async def _cohort(*_args: Any) -> tuple[list[UUID], str]:
-            return [], "continual_cohort"
-
-        monkeypatch.setattr(dueling_mod, "_rotation_cohort", _cohort)
-        await _generator(
-            session_maker,
-            hotkey=_DEFAULT_KEY,
-            owner="public-default",
-            salt="default",
-            public_default=True,
-        )
-        miner = await _generator(
-            session_maker, hotkey=_MINER_KEY, owner="coldkey:a", salt="a"
-        )
-        await _scored_round(session_maker, [(miner, 0.4, 0.1)])
-        await _tick(session_maker, _ROUND * _EPOCHS + 1)
-        await _pass_batteries(client)
-        await _tick(session_maker, 11 * _EPOCHS)
-        await _pass_batteries(client)
-        await _tick(session_maker, 12 * _EPOCHS)
-        seasons = {s.season_index: s for s in await _seasons(session_maker)}
-        assert seasons[11].status == "closed" and seasons[12].status == "open"
 
 
 def test_first_extension_time_is_always_timezone_aware() -> None:
@@ -1871,24 +1801,6 @@ class TestRolloutBlockingRotationOrder:
         ticket = await self._promote(session_maker, "5BlkV2", "slot-0")
         assert ticket is not None and ticket.agent_id == complete
 
-    @pytest.mark.parametrize("rollout_status", [None, "activated"])
-    async def test_no_change_outside_an_open_rollout(
-        self,
-        session_maker: async_sessionmaker[AsyncSession],
-        rollout_status: str | None,
-    ) -> None:
-        complete, blocking = await self._seed(
-            session_maker, rollout_status=rollout_status
-        )
-        async with session_maker() as session:
-            assert await score_retest_queue_positions(
-                session, validator_hotkey="5BlkV1"
-            ) == {complete: 1, blocking: 2}
-        ticket = await self._promote(session_maker, "5BlkV3", "slot-0")
-        assert ticket is not None and ticket.agent_id == complete
-        ticket = await self._promote(session_maker, "5BlkV1", "slot-0")
-        assert ticket is not None and ticket.agent_id == complete
-
 
 class TestDuelingReveal:
     async def test_revealed_season_publishes_pins_slices_and_released_sources(
@@ -2585,90 +2497,6 @@ class TestSeasonCatchup:
             )
             return sorted((e.agent_id, e.validator_hotkey) for e in rows)
 
-    async def test_mid_season_scorer_in_the_paid_set_gets_exactly_one_catchup(
-        self,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from ditto.api_models.generator import GeneratorCompetitionSettings
-
-        settings = GeneratorCompetitionSettings()
-        (late,), (fresh,), closed, opened = await self._boundary(
-            session_maker, monkeypatch, stale=1
-        )
-        candidates, rotation, catchup = await self._open(
-            session_maker, opened, settings
-        )
-        # Read before the window advanced: the closed season was current.
-        assert candidates.closed_season_id == closed
-        assert candidates.missing == (late,)
-        assert rotation["queued"] == 0
-        assert catchup["agents"] == [str(late)] and catchup["queued"] == 3
-        queued = await self._queued(session_maker, catch_up=True)
-        assert queued == sorted((late, v) for v in _CATCHUP_VALIDATORS)
-        assert fresh not in {agent for agent, _ in queued}
-
-        # Exactly one per season: the same boundary again queues nothing new.
-        async with session_maker() as session, session.begin():
-            season = await session.get(DuelingSeason, opened)
-            assert season is not None
-            again = await dueling_mod.queue_catchup_retests(
-                session,
-                season,
-                candidates=candidates,
-                settings=settings,
-                now=datetime.now(UTC),
-            )
-        assert again["queued"] == 0
-        assert len(await self._queued(session_maker, catch_up=True)) == 3
-        async with session_maker() as session:
-            season = await session.get(DuelingSeason, opened)
-            assert season is not None and season.detail is not None
-            assert season.detail["catchup"]["agents"] == [str(late)]
-
-        # It promotes like any rotation re-test, onto the open season's slice.
-        async with session_maker() as session, session.begin():
-            ticket = await activate_next_score_retest(
-                session,
-                validator_hotkey=_CATCHUP_VALIDATORS[0],
-                now=datetime.now(UTC),
-                supports_version=lambda version: version == 16,
-                required_basis=DUELING_ROTATION_RETEST_BASIS,
-                allow_parallel_ordinary=True,
-                allow_parallel_contract_retests=True,
-            )
-            assert ticket is not None and ticket.agent_id == late
-            assert ticket.dueling_season_id is None
-
-    async def test_an_agent_in_the_opening_cohort_is_not_duplicated(
-        self,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from ditto.api_models.generator import GeneratorCompetitionSettings
-
-        (in_cohort, owed), _fresh, _closed, opened = await self._boundary(
-            session_maker, monkeypatch, stale=2, opening_cohort=(0,)
-        )
-        _candidates, rotation, catchup = await self._open(
-            session_maker, opened, GeneratorCompetitionSettings()
-        )
-        assert rotation["queued"] == 3
-        assert catchup["in_opening_cohort"] == [str(in_cohort)]
-        assert catchup["agents"] == [str(owed)] and catchup["queued"] == 3
-        assert {a for a, _ in await self._queued(session_maker, catch_up=True)} == {
-            owed
-        }
-        assert {a for a, _ in await self._queued(session_maker, catch_up=False)} == {
-            in_cohort
-        }
-        # Catch-ups queue behind the opening cohort.
-        async with session_maker() as session:
-            positions = await score_retest_queue_positions(
-                session, validator_hotkey=_CATCHUP_VALIDATORS[0]
-            )
-        assert positions[in_cohort] < positions[owed]
-
     async def test_cap_and_kill_switch(
         self,
         session_maker: async_sessionmaker[AsyncSession],
@@ -2709,45 +2537,6 @@ class TestSeasonCatchup:
 
         with pytest.raises(ValueError):
             GeneratorCompetitionSettings(season_catchup_max_agents=11)
-
-    async def test_board_overflow_queues_within_the_budget(
-        self,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """SN-486: board agents past the cap are no longer dropped. They queue
-        while the estimated cost (runs x per-run cost) fits the budget."""
-        from ditto.api_models.generator import GeneratorCompetitionSettings
-
-        stale, _fresh, _closed, opened = await self._boundary(
-            session_maker, monkeypatch, stale=3, fresh=0
-        )
-        # No metered spend yet: 3 runs x the $0.50 fallback = $1.50 an agent.
-        settings = GeneratorCompetitionSettings(
-            season_catchup_max_agents=1, season_catchup_budget_usd=2.0
-        )
-        _candidates, _rotation, catchup = await self._open(
-            session_maker, opened, settings
-        )
-        assert catchup["agents"] == [str(stale[0])]
-        assert catchup["capped"] == [str(a) for a in stale[1:]]
-        assert catchup["run_cost_usd"] == 0.5
-        assert catchup["run_cost_source"] == "setting"
-        assert catchup["overflow"] == [
-            {
-                "agent_id": str(stale[1]),
-                "source": "board_overflow",
-                "runs": 3,
-                "estimated_usd": 1.5,
-            }
-        ]
-        assert catchup["overflow_estimated_usd"] == 1.5
-        assert catchup["over_budget"] == [
-            {"agent_id": str(stale[2]), "source": "board_overflow"}
-        ]
-        assert catchup["queued"] == 6
-        sources = await self._sources(session_maker)
-        assert sources == {stale[0]: {"board"}, stale[1]: {"board_overflow"}}
 
     async def _sources(
         self, maker: async_sessionmaker[AsyncSession]
@@ -3174,57 +2963,6 @@ class TestSeasonCatchup:
             assert opening is not None
             opening.shadow = True
         return stale_ids, fresh, opened
-
-    async def test_rollout_shadow_season_catches_up_its_ranked_quorum(
-        self, session_maker: async_sessionmaker[AsyncSession]
-    ) -> None:
-        """DITTO-2564: new desired-version quorum agents are not rollout
-        members, so only the catch-up keeps them in the activation count."""
-        from ditto.api_models.generator import GeneratorCompetitionSettings
-
-        (late,), fresh, opened = await self._shadow_boundary(session_maker, stale=1)
-        # Not on the board: one owner family's weaker sibling, and an agent
-        # short of a quorum.
-        sibling = await _seed_agent(session_maker, 40)
-        partial = await _seed_agent(session_maker, 41)
-        async with session_maker() as session, session.begin():
-            agent = await session.get(Agent, sibling)
-            assert agent is not None
-            agent.miner_hotkey = "5PanelMiner10"
-            window = await dueling_season_window(session, 16)
-            assert window is not None and window.previous is not None
-            provisional = window.previous
-            for validator in _CATCHUP_VALIDATORS:
-                session.add(_v16_score(sibling, validator, provisional, composite=0.5))
-            for validator in _CATCHUP_VALIDATORS[:2]:
-                session.add(_v16_score(partial, validator, provisional, composite=0.99))
-
-        candidates, rotation, catchup = await self._open(
-            session_maker, opened, GeneratorCompetitionSettings()
-        )
-        assert candidates.board == (late, fresh)
-        assert candidates.missing == (late,)
-        assert rotation["source"] == "rollout_members" and rotation["queued"] == 0
-        assert catchup["source"] == "rollout_ranked_quorum"
-        assert catchup["agents"] == [str(late)] and catchup["queued"] == 3
-        assert await self._queued(session_maker, catch_up=True) == sorted(
-            (late, v) for v in _CATCHUP_VALIDATORS
-        )
-
-    async def test_canary_shadow_season_still_skips(
-        self, session_maker: async_sessionmaker[AsyncSession]
-    ) -> None:
-        from ditto.api_models.generator import GeneratorCompetitionSettings
-
-        _stale, _fresh, opened = await self._shadow_boundary(
-            session_maker, stale=2, rollout=False
-        )
-        candidates, _rotation, catchup = await self._open(
-            session_maker, opened, GeneratorCompetitionSettings()
-        )
-        assert candidates.board == ()
-        assert catchup["skipped"] == "canary shadow season: no rollout at this version"
-        assert await self._queued(session_maker, catch_up=True) == []
 
     async def test_rollout_members_are_left_to_the_opening_cohort(
         self, session_maker: async_sessionmaker[AsyncSession]

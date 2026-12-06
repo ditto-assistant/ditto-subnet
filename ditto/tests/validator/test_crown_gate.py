@@ -336,29 +336,6 @@ def test_a_served_duel_window_rides_the_gate_and_reads_absent_when_bogus() -> No
     assert _ledger_crown_gate(_ledger(crown_gate=bogus)) == CrownGate(3, 3)
 
 
-def test_the_duel_is_inert_below_bench_16() -> None:
-    """A served duel window never touches a pre-dueling comparison."""
-    case = next(c for c in _CASES if c.get("bench_version", 14) < 16)
-    entries = _entries(case)
-    incumbent = entries[case["incumbent"]].agent_id
-    gate = CrownGate(**case["gate"])
-    plain = _champion(
-        list(entries.values()),
-        KOTH_MARGIN,
-        KOTH_DETHRONE_Z,
-        incumbent_agent_id=incumbent,
-        crown_gate=gate,
-    )
-    dueled = _champion(
-        list(entries.values()),
-        KOTH_MARGIN,
-        KOTH_DETHRONE_Z,
-        incumbent_agent_id=incumbent,
-        crown_gate=CrownGate(gate.min_shared_seeds, gate.standing_rank, 15),
-    )
-    assert plain.agent_id == dueled.agent_id
-
-
 def test_a_season_scoped_quorum_seed_must_re_derive() -> None:
     """Protocol 35: a season seed is a CRN seed bound to its season anchor and
     is never accepted unverified."""

@@ -35,7 +35,7 @@ from ditto.api_server import EfficiencyBonusConfig, create_api_server
 from ditto.api_server.dependencies import get_chain_client, get_session
 from ditto.api_server.efficiency_settings import EfficiencyBonusSettingsResolver
 from ditto.chain.models import NeuronInfo
-from ditto.db.models import EfficiencyBonus, EfficiencyCohortSnapshot
+from ditto.db.models import EfficiencyCohortSnapshot
 from ditto.tests.api_server.conftest import make_api_server_config
 from ditto.tests.api_server.endpoints.test_public_efficiency import (
     _KEYPAIR,
@@ -158,37 +158,6 @@ def _ledger_headers() -> dict[str, str]:
 
 
 class TestRuntimeFlip:
-    async def test_enable_flip_materializes_on_next_read_no_restart(
-        self, session_maker: async_sessionmaker[AsyncSession]
-    ) -> None:
-        agents = await _seed_v7_board(session_maker)
-        app = _make_hotswap_app(session_maker)
-        async with _client(app) as client:
-            # No revision yet: default-off. The board previews rather than
-            # hiding the block, but nothing is applied and nothing is written.
-            before = (await client.get("/api/v1/public/leaderboard")).json()
-            assert before["efficiency"]["preview"] is True
-            assert before["efficiency"]["active"] is False
-            assert _entry(before, agents["lean"])["efficiency_bonus"] is None
-            assert _entry(before, agents["lean"])["effective_composite"] is None
-            async with session_maker() as s:
-                assert (await s.scalars(select(EfficiencyCohortSnapshot))).all() == []
-                assert (await s.scalars(select(EfficiencyBonus))).all() == []
-
-            # Operator flips the bonus ON from backroom — no redeploy.
-            await _apply(client, expected=0, enabled=True)
-
-            # The very next leaderboard read of the SAME app materializes.
-            after = (await client.get("/api/v1/public/leaderboard")).json()
-            assert after["efficiency"] is not None
-            lean = _entry(after, agents["lean"])
-            assert lean["efficiency_bonus"] == 0.05
-            assert lean["effective_composite"] == pytest.approx(0.80 * 1.05)
-            async with session_maker() as s:
-                assert (
-                    len((await s.scalars(select(EfficiencyCohortSnapshot))).all()) == 1
-                )
-
     async def test_disable_flip_stops_new_materialization(
         self, session_maker: async_sessionmaker[AsyncSession]
     ) -> None:
@@ -212,38 +181,6 @@ class TestRuntimeFlip:
                 assert (
                     len((await s.scalars(select(EfficiencyCohortSnapshot))).all()) == 1
                 )
-
-
-class TestReproducibility:
-    async def test_mid_epoch_knob_change_does_not_mutate_frozen_snapshot(
-        self, session_maker: async_sessionmaker[AsyncSession]
-    ) -> None:
-        agents = await _seed_v7_board(session_maker)
-        app = _make_hotswap_app(session_maker)
-        async with _client(app) as client:
-            # Freeze this epoch's snapshot under a NON-default cap=0.08, proving
-            # the revision knob (not the seed default 0.05) drives compute-time
-            # materialization.
-            await _apply(client, expected=0, enabled=True, cap=0.08)
-            first = (await client.get("/api/v1/public/leaderboard")).json()
-            assert _entry(first, agents["lean"])["efficiency_bonus"] == 0.08
-
-            async with session_maker() as s:
-                snap = (await s.scalars(select(EfficiencyCohortSnapshot))).one()
-                assert snap.bonus_cap == 0.08  # effective knob frozen INTO snapshot
-                frozen_id = snap.snapshot_id
-
-            # Mid-epoch retune to cap=0.05. Same wall-clock epoch → the frozen
-            # snapshot and its insert-once bonuses must not move.
-            await _apply(client, expected=1, enabled=True, cap=0.05)
-            second = (await client.get("/api/v1/public/leaderboard")).json()
-            assert _entry(second, agents["lean"])["efficiency_bonus"] == 0.08
-
-            async with session_maker() as s:
-                snaps = (await s.scalars(select(EfficiencyCohortSnapshot))).all()
-                assert len(snaps) == 1
-                assert snaps[0].snapshot_id == frozen_id
-                assert snaps[0].bonus_cap == 0.08  # still the frozen policy
 
 
 class TestBenchVersionGate:

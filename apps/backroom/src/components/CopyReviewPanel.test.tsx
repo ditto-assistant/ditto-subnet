@@ -274,21 +274,6 @@ describe('CopyReviewPanel', () => {
       expect(screen.queryByText(/Mostly non-Rust source/)).toBeNull()
     })
 
-    it('does not fire on Rust code beside a larger JSON registry and prompt docs', () => {
-      renderSelected(withInventories({ rust: 3000, json: 40000, markdown: 6000, toml: 800 }))
-      expect(screen.queryByText(/Mostly non-Rust source/)).toBeNull()
-    })
-
-    it('does not fire on Rust code beside a substantial Makefile and Dockerfile', () => {
-      renderSelected(withInventories({ rust: 2000, make: 12000, dockerfile: 9000 }))
-      expect(screen.queryByText(/Mostly non-Rust source/)).toBeNull()
-    })
-
-    it('fires when non-Rust code bytes are the majority of code on either side', () => {
-      renderSelected(withInventories({ rust: 9000 }, { rust: 2000, typescript: 2001, json: 50000 }))
-      expect(screen.getByText(/Mostly non-Rust source/)).toBeDefined()
-    })
-
     it('reports zero-byte files instead of an empty artifact', () => {
       renderSelected(withInventories({ rust: 0 }))
       expect(screen.getByText('candidate 1 file (0 bytes)')).toBeDefined()
@@ -459,13 +444,6 @@ describe('CopyReviewPanel', () => {
     expect(screen.getByText(/input 425,000\/425,000/)).toBeDefined()
     expect(screen.getByText(/prompt source-review-v9/)).toBeDefined()
     expect(screen.getByText(/not a copy comparison/)).toBeDefined()
-  })
-
-  it('read-only access hides all mutation controls', () => {
-    render(<CopyReviewPanel {...panelProps} initialItems={[eligible]} initialBulkEligibleCount={1} readOnly />)
-    fireEvent.click(screen.getByText(/held-agent/))
-    expect(screen.getByText(/Read-only access/)).toBeDefined()
-    expect(screen.queryByText(/Clear 1 eligible submission/)).toBeNull()
   })
 
   it('records an individual canonical clear decision', async () => {

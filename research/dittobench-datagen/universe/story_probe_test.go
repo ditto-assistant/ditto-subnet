@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"testing"
 
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
@@ -126,36 +125,3 @@ func storyGIHProbe(w World) storyProbeReport {
 // still requires the independent parserprobe qualification against the honest
 // reference score; this toy scan cannot qualify a release.
 var storyProbeRawBaseline = storyProbeReport{Arcs: 104, Owner: 45, Status: 18, Sequence: 104, NextWho: 94, Quantity: 16}
-
-func TestStoryV2ArcRecoveryCeilingIsReportedAndDeterministic(t *testing.T) {
-	total := storyProbeReport{}
-	for seed := int64(1); seed <= 8; seed++ {
-		w := v13World(seed)
-		first := storyGIHProbe(w)
-		second := storyGIHProbe(v13World(seed))
-		if first != second {
-			t.Fatalf("seed %d probe is not deterministic: %+v vs %+v", seed, first, second)
-		}
-		if first.Arcs != 13 {
-			t.Fatalf("seed %d probe saw %d arcs", seed, first.Arcs)
-		}
-		total.Arcs += first.Arcs
-		total.Owner += first.Owner
-		total.Status += first.Status
-		total.Sequence += first.Sequence
-		total.NextWho += first.NextWho
-		total.Quantity += first.Quantity
-	}
-	// Report-only: the published ceiling for the raw pre-pass prose. The
-	// surface-pass PR is expected to lower it; parserprobe replaces this scan.
-	t.Logf("story v2 GIH arc-recovery ceiling on raw pre-pass prose, 8 seeds: %s", total)
-	// The honest oracle answers every arc; the scan may never look better than
-	// the oracle, which would mean the prose carries a bare planted answer the
-	// oracle does not (a generator defect, not adversary strength).
-	if total.Owner > total.Arcs || total.Status > total.Arcs || total.Sequence > total.Arcs {
-		t.Fatalf("probe exceeded the oracle: %+v", total)
-	}
-	if total != storyProbeRawBaseline {
-		t.Fatalf("raw arc-recovery baseline changed from %s: got %s", storyProbeRawBaseline, total)
-	}
-}

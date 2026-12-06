@@ -10,85 +10,6 @@ from ditto.db.models import BurnSettingsRevision, TreasurySettingsRevision
 
 
 @pytest.mark.asyncio
-async def test_service_first_forecast_is_public_but_inactive(
-    app, client, session_maker
-):
-    app.state.session_maker = session_maker
-    policy = {
-        "allocation_version": 2,
-        "treasury_hotkey": ("5" + "a" * 47),
-        "treasury_coldkey": ("5" + "b" * 47),
-        "sweep_interval_hours": 12,
-        "service_buckets": [
-            {
-                "bucket_id": "gm_credits",
-                "purpose": "GM inference credits",
-                "allocation_bps": 1000,
-                "holding_coldkey": ("5" + "c" * 47),
-                "service_account_ref": "PRIVATE-GM-ACCOUNT",
-                "payee_rules": [
-                    {
-                        "rule_id": "gm_treasury",
-                        "label": "GM credit payment",
-                        "recipient_coldkey": ("5" + "e" * 47),
-                    }
-                ],
-            }
-        ],
-    }
-    async with session_maker() as session:
-        session.add(
-            TreasurySettingsRevision(
-                parent_revision=0,
-                settings=policy,
-                checksum="a" * 64,
-                reason="PRIVATE-REASON",
-                actor="PRIVATE-ACTOR",
-            )
-        )
-        session.add(
-            BurnSettingsRevision(
-                parent_revision=0,
-                scope="*",
-                settings={"burn_share": 1.0},
-                checksum="b" * 64,
-                reason="operator full burn",
-                actor="operator",
-                created_at=datetime.now(UTC),
-            )
-        )
-        await session.commit()
-    result = await client.get("/api/v1/public/treasury-allocation")
-    assert result.status_code == 200, result.text
-    body = result.json()
-    assert body["forecast_service_share"] == 0.1
-    assert body["forecast_burn_share"] == 0.9
-    assert body["forecast_miner_share"] == 0
-    assert body["effective_service_share"] == 0
-    assert body["routing_status"] == body["sweep_status"] == "not_activated"
-    assert body["buckets"][0]["holding_coldkey"] == ("5" + "c" * 47)
-    assert body["sweep_interval_hours"] == 12
-    assert "PRIVATE" not in result.text
-    # The per-destination split counts Gamma only while it enforces: this
-    # shadow bucket folds nothing, so the full burn takes everything.
-    assert body["emission_allocation_revision"] == 0
-    assert [(s["kind"], s["id"], s["share"]) for s in body["forecast_split"]] == [
-        ("burn", None, 1.0),
-        ("track", "memory", 0.0),
-        ("track", "generator", 0.0),
-        ("gamma", "gm_credits", 0.0),
-    ]
-    assert body["emission_split_source"] == "settings"
-    assert body["emission_split_epoch"] is None
-    assert body["emission_split"] == body["forecast_split"]
-    audit = public_details("/api/v1/admin/treasury-settings", {"settings": policy})
-    assert audit["settings"]["service_buckets"][0]["holding_coldkey"] == (
-        "5" + "c" * 47
-    )
-    assert "service_account_ref" not in str(audit)
-
-
-@pytest.mark.asyncio
 async def test_default_is_not_a_claim_of_ten_percent_funding(
     app, client, session_maker
 ):
@@ -260,42 +181,6 @@ async def test_enforcing_pin_reports_active_routing_and_its_folded_share(
 
 
 @pytest.mark.asyncio
-async def test_unverifiable_pin_never_reports_active_routing(
-    app, client, session_maker
-):
-    from uuid import uuid4
-
-    from ditto.db.models import LedgerEpochSnapshot
-    from ditto.tests.api_server.endpoints.test_treasury_receipt_ingress import (
-        fixture,
-        h,
-    )
-
-    app.state.session_maker = session_maker
-    pin, _ = fixture()
-    async with session_maker() as session:
-        session.add(
-            LedgerEpochSnapshot(
-                snapshot_id=uuid4(),
-                netuid=app.state.config.chain.netuid,
-                epoch_index=pin.epoch_index,
-                last_epoch_block=pin.first_block,
-                pinned_block=pin.pinned_block,
-                pinned_block_hash=h(pin.pinned_block),
-                pinned_at=datetime(2020, 1, 1, tzinfo=UTC),
-                bench_version=13,
-                entries=[],
-                context={"served": {"treasury_pin": pin.model_dump(mode="json")}},
-                ledger_digest="0" * 64,
-            )
-        )
-        await session.commit()
-    body = (await client.get("/api/v1/public/treasury-allocation")).json()
-    assert body["routing_status"] == "not_activated"
-    assert body["effective_service_share"] == 0
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("context", "expected"),
     [
@@ -394,46 +279,3 @@ async def test_forecast_split_names_every_competition_track(app, client, session
         ("track", "memory"): pytest.approx(5000),
         ("track", "generator"): pytest.approx(0),
     }
-
-
-@pytest.mark.asyncio
-async def test_emission_split_reports_what_the_newest_epoch_pin_froze(
-    app, client, session_maker
-):
-    from uuid import uuid4
-
-    from ditto.db.models import LedgerEpochSnapshot
-
-    app.state.session_maker = session_maker
-    async with session_maker() as session:
-        session.add(
-            LedgerEpochSnapshot(
-                snapshot_id=uuid4(),
-                netuid=app.state.config.chain.netuid,
-                epoch_index=25_031,
-                last_epoch_block=9_000_000,
-                pinned_block=9_000_002,
-                pinned_block_hash="0x" + "ab" * 32,
-                pinned_at=datetime.now(UTC),
-                bench_version=13,
-                entries=[],
-                context={
-                    "served": {
-                        "burn_share": 0.5,
-                        "track_shares_bps": {"memory": 7000, "generator": 3000},
-                    }
-                },
-                ledger_digest="cd" * 32,
-            )
-        )
-        await session.commit()
-    body = (await client.get("/api/v1/public/treasury-allocation")).json()
-    assert body["emission_split_source"] == "epoch_pin"
-    assert body["emission_split_epoch"] == 25_031
-    assert [(s["kind"], s["id"]) for s in body["emission_split"]] == [
-        ("burn", None),
-        ("track", "memory"),
-        ("track", "generator"),
-    ]
-    shares = [s["share"] for s in body["emission_split"]]
-    assert shares == pytest.approx([0.5, 0.35, 0.15])

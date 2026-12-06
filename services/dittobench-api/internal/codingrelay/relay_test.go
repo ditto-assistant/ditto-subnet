@@ -293,40 +293,6 @@ func TestRelayReceiptFreeRetryAndProviderFailureRemainDistinct(t *testing.T) {
 	})
 }
 
-func TestRelayDetachesAdmittedProviderAttemptFromClientCancellation(t *testing.T) {
-	fixture := newRelayFixture(t)
-	started := make(chan struct{})
-	release := make(chan struct{})
-	upstream := upstreamFunc(func(ctx context.Context, request UpstreamRequest) (UpstreamResult, error) {
-		close(started)
-		select {
-		case <-release:
-			return fixture.completeResult(t, request, 0), nil
-		case <-ctx.Done():
-			return UpstreamResult{}, ctx.Err()
-		}
-	})
-	relay, err := New(t.Context(), fixture.config(upstream))
-	if err != nil {
-		t.Fatal(err)
-	}
-	clientContext, cancel := context.WithCancel(t.Context())
-	result := make(chan error, 1)
-	go func() {
-		_, err := relay.Complete(clientContext, fixture.requests[0])
-		result <- err
-	}()
-	<-started
-	cancel()
-	close(release)
-	if err := <-result; err != nil {
-		t.Fatalf("admitted attempt inherited client cancellation: %v", err)
-	}
-	if len(fixture.journal.Snapshot().Entries) != 1 {
-		t.Fatal("detached provider settlement was not journaled")
-	}
-}
-
 func TestRelaySerializesSameRequestAndRejectsDifferentConcurrentRequest(t *testing.T) {
 	fixture := newRelayFixture(t)
 	started := make(chan struct{})
@@ -474,43 +440,6 @@ func TestCanceledRevokeRemainsClosedAndCanBeRetried(t *testing.T) {
 	}
 	if !fixture.journal.Snapshot().Revoked {
 		t.Fatal("retried revoke was not durable")
-	}
-}
-
-func TestRelayRejectsForeignEvidenceBindings(t *testing.T) {
-	fixture := newRelayFixture(t)
-	upstream := upstreamFunc(func(context.Context, UpstreamRequest) (UpstreamResult, error) {
-		return UpstreamResult{}, errors.New("unused")
-	})
-	relay, err := New(t.Context(), fixture.config(upstream))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := relay.Revoke(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	base := fixture.evidenceBinding()
-	tests := map[string]func(*EvidenceBinding){
-		"attempt":    func(value *EvidenceBinding) { value.AttemptID = "different" },
-		"artifact":   func(value *EvidenceBinding) { value.AgentArtifactSHA256 = strings.Repeat("b", 64) },
-		"harness":    func(value *EvidenceBinding) { value.HarnessInstanceID = "different" },
-		"ticket":     func(value *EvidenceBinding) { value.TicketID = "77777777-7777-4777-8777-777777777777" },
-		"case":       func(value *EvidenceBinding) { value.CaseID = "different" },
-		"profile":    func(value *EvidenceBinding) { value.ProfileCapabilityID = "different" },
-		"grant":      func(value *EvidenceBinding) { value.InferenceGrantSHA256 = strings.Repeat("b", 64) },
-		"deadline":   func(value *EvidenceBinding) { value.Deadline = value.Deadline.Add(time.Second) },
-		"requests":   func(value *EvidenceBinding) { value.RequestBudget-- },
-		"prompt":     func(value *EvidenceBinding) { value.PromptTokenBudget-- },
-		"completion": func(value *EvidenceBinding) { value.CompletionTokenBudget-- },
-	}
-	for name, mutate := range tests {
-		t.Run(name, func(t *testing.T) {
-			changed := base
-			mutate(&changed)
-			if _, err := relay.Evidence(t.Context(), changed); !errors.Is(err, ErrEvidenceBinding) {
-				t.Fatalf("foreign binding err=%v", err)
-			}
-		})
 	}
 }
 

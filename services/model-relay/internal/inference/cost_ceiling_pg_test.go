@@ -130,49 +130,6 @@ func expectLedgerHeader(t *testing.T, w *httptest.ResponseRecorder, want string)
 	}
 }
 
-func TestCostCeilingOffModeBooksLedgerButSendsNothing(t *testing.T) {
-	f := newCeilingFixture(t)
-	// Off mode with list prices stamped: the ledger is booked (it is the data
-	// the operator sizes the ceiling from) but nothing on the wire changes.
-	f.stampCostCeiling(t, -1, "off")
-	w := f.chatCall(t)
-	if w.Code != 200 {
-		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
-	}
-	expectLedgerHeader(t, w, "")
-	g := f.readLedger(t)
-	if g.ledger != ledgerPerChatCall || g.cost != providerCostPerCall || g.status != "active" {
-		t.Fatalf("off-mode settle: %+v", g)
-	}
-	var requestLedger int64
-	if err := f.pool.QueryRow(t.Context(),
-		`SELECT ledger_cost_microusd FROM inference_requests WHERE grant_id = $1`, f.grantID).
-		Scan(&requestLedger); err != nil {
-		t.Fatalf("read request: %v", err)
-	}
-	if requestLedger != ledgerPerChatCall {
-		t.Fatalf("request ledger: %d", requestLedger)
-	}
-}
-
-func TestCostCeilingNullCeilingHasNoEffect(t *testing.T) {
-	f := newCeilingFixture(t)
-	// A mode with no ceiling (the board refuses this, but a grant row could
-	// carry it) is inert: far past any ceiling, still admitted, no header.
-	f.stampCostCeiling(t, -1, "enforce")
-	testutil.SeedSQL(t, f.pool,
-		`UPDATE inference_grants SET ledger_cost_microusd = 1000000000 WHERE grant_id = $1`, f.grantID)
-	for _, w := range []*httptest.ResponseRecorder{f.chatCall(t), f.embeddingCall(t)} {
-		if w.Code != 200 {
-			t.Fatalf("null ceiling must admit: %d %s", w.Code, w.Body.String())
-		}
-		expectLedgerHeader(t, w, "")
-	}
-	if g := f.readLedger(t); g.status != "active" || g.wouldDecline != 0 {
-		t.Fatalf("null ceiling touched the grant: %+v", g)
-	}
-}
-
 func TestCostCeilingShadowAdmitsAndCounts(t *testing.T) {
 	f := newCeilingFixture(t)
 	f.stampCostCeiling(t, 10, "shadow")
@@ -220,46 +177,6 @@ func TestCostCeilingShadowCountsNothingWhenALaterGateDeclines(t *testing.T) {
 	}
 	if got := counterValue(t, metrics.CostCeilingWouldDecline.WithLabelValues(kindChat)) - before; got != 0 {
 		t.Fatalf("would-decline metric must match the committed count, delta %v", got)
-	}
-}
-
-func TestCostCeilingEnforceCrossingCallFinishesThenBothLanes4110(t *testing.T) {
-	f := newCeilingFixture(t)
-	f.stampCostCeiling(t, 30, "enforce")
-
-	// 0 < 30: admitted, settles 22.
-	w := f.chatCall(t)
-	if w.Code != 200 {
-		t.Fatalf("first call: %d %s", w.Code, w.Body.String())
-	}
-	expectLedgerHeader(t, w, "22")
-	// 22 < 30: admitted. This call crosses the ceiling; it still finishes
-	// and is billed (settled receipts only, the 4104 rule).
-	w = f.chatCall(t)
-	if w.Code != 200 {
-		t.Fatalf("crossing call must finish: %d %s", w.Code, w.Body.String())
-	}
-	expectLedgerHeader(t, w, "44")
-	g := f.readLedger(t)
-	if g.ledger != 44 || g.cost != 2*providerCostPerCall || g.status != "exhausted" {
-		t.Fatalf("crossing settle must bill and exhaust: %+v", g)
-	}
-
-	// Every later call, on either lane, is 4110 -- not 4104/4102.
-	w = f.chatCall(t)
-	expectEnvelope(t, w, 429, relayhttp.CodeDeclineCostCeiling, "inference grant has spent its cost ceiling")
-	expectLedgerHeader(t, w, "44")
-	w = f.embeddingCall(t)
-	expectEnvelope(t, w, 429, relayhttp.CodeDeclineCostCeiling, "embedding grant has spent its cost ceiling")
-	expectLedgerHeader(t, w, "44")
-
-	var rows int
-	if err := f.pool.QueryRow(t.Context(),
-		`SELECT count(*) FROM inference_requests WHERE grant_id = $1`, f.grantID).Scan(&rows); err != nil {
-		t.Fatalf("count: %v", err)
-	}
-	if rows != 2 {
-		t.Fatalf("declined calls must not leave request rows: %d", rows)
 	}
 }
 

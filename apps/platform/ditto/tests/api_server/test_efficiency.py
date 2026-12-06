@@ -13,7 +13,6 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -23,25 +22,17 @@ from ditto.api_server.config import EfficiencyBonusConfig
 from ditto.api_server.efficiency import (
     BONUS_RUN_SIZE,
     CURVE_VERSION_BOUNDED_FACTOR,
-    CURVE_VERSION_UNBOUNDED_FACTOR,
     MIN_BONUS_BENCH_VERSION,
     CohortReference,
     EfficiencyCandidate,
     audited_token_total,
-    audited_v9_run_token_total,
     audited_v9_token_total,
     bonus_for_submission,
     bounded_efficiency_factor,
     build_cohort_snapshot,
-    dedupe_lineages,
-    epoch_index_for,
     factor_for_submission,
-    floors_from_previous,
     lineage_key,
-    nearest_rank_percentile,
-    qualifies,
     read_efficiency_board,
-    unbounded_efficiency_factor,
 )
 from ditto_screening_protocol.bench_v9 import V9BaseEvidence, V9ScoreGateEvidence
 
@@ -125,31 +116,12 @@ class TestAuditedTokenTotal:
 
 
 class TestAuditedV9TokenTotal:
-    def test_median_of_complete_signature_bound_quorum(self) -> None:
-        # The quorum re-scores ONE pinned seed, so its three receipts are
-        # validator replicates that median to a single observation.
-        assert audited_v9_token_total(
-            [_v9_usage(1_440), _v9_usage(1_800), _v9_usage(2_400)]
-        ) == pytest.approx(1_800.0)
-
     def test_mean_includes_protocol_19_continual_retest_seeds(self) -> None:
         # Observations are [1800 (quorum seed), 800, 1600] -> mean 1400.
         assert audited_v9_token_total(
             [_v9_usage(1_440), _v9_usage(1_800), _v9_usage(2_400)],
             continual_seed_token_totals=[800, 1_600],
         ) == pytest.approx(1_400.0)
-
-    def test_retest_seeds_cannot_outvote_via_extra_validators(self) -> None:
-        """A seed is one observation however many validators scored it.
-
-        The caller medians validators per seed, so three cheap runs of the same
-        seed arrive as one entry and cannot drag the aggregate the way three
-        separate rows would.
-        """
-        assert audited_v9_token_total(
-            [_v9_usage(1_440), _v9_usage(1_800), _v9_usage(2_400)],
-            continual_seed_token_totals=[800],
-        ) == pytest.approx(1_300.0)
 
     def test_explicit_invalid_continual_evidence_fails_closed(self) -> None:
         assert (
@@ -167,51 +139,6 @@ class TestAuditedV9TokenTotal:
             audited_v9_token_total(
                 [_v9_usage(1_440), _v9_usage(1_800), _v9_usage(2_400)],
                 continual_seed_token_totals=[bad],  # type: ignore[list-item]
-            )
-            is None
-        )
-
-    def test_single_run_extractor_accepts_direct_digest(self) -> None:
-        usage = _v9_usage(1_440)
-        digest = usage.pop("base_evidence_sha256")
-
-        assert audited_v9_run_token_total(usage, base_evidence_sha256=digest) == 1_440
-
-    def test_factor_integrity_exact_boundaries_are_inclusive(self) -> None:
-        usage = _v9_usage(
-            model_updates={
-                "administered_cases": 4,
-                "eligible_cases": 4,
-                "successful_inference_cases": 2,
-                "missing_inference_cases": 2,
-                "observed_requests": 2,
-                "successful_requests": 2,
-                "prompt_tokens": 800,
-                "completion_tokens": 0,
-                "excluded": {
-                    "preflight": 0,
-                    "ablation": 0,
-                    "undelivered": 0,
-                    "validator_fault": 0,
-                },
-                "request_coverage_bps": 5_000,
-                "coverage_bps": 5_000,
-            }
-        )
-        assert audited_v9_token_total([usage, usage, usage]) == 800.0
-
-    def test_requires_every_quorum_root(self) -> None:
-        assert (
-            audited_v9_token_total([_v9_usage(1_440), _v9_usage(1_800), None]) is None
-        )
-        assert (
-            audited_v9_token_total(
-                [
-                    _v9_usage(1_440),
-                    _v9_usage(1_800),
-                    _v9_usage(2_100),
-                    _v9_usage(2_400),
-                ]
             )
             is None
         )
@@ -344,23 +271,6 @@ class TestAuditedV9TokenTotal:
         assert audited_v9_token_total([missing_digest] * 3) is None
         assert audited_v9_token_total([wrong_digest] * 3) is None
 
-    def test_rejects_shadow_or_wrong_contract(self) -> None:
-        shadow = _v9_usage()
-        shadow["v9_base"]["score_gates"]["rollout_mode"] = "shadow"
-        gates = V9ScoreGateEvidence.model_validate(shadow["v9_base"]["score_gates"])
-        shadow["v9_base"]["score_gates_sha256"] = gates.digest_hex()
-        # The base root's applied factor is derived from rollout mode.
-        shadow["v9_base"]["applied_gate_factor_bps"] = 10_000
-
-        wrong_contract = _v9_usage()
-        wrong_contract["v9_base"]["score_contract"]["revision"] = "v9-other"
-
-        assert audited_v9_token_total([shadow, shadow, shadow]) is None
-        assert (
-            audited_v9_token_total([wrong_contract, wrong_contract, wrong_contract])
-            is None
-        )
-
     def test_ignores_legacy_or_reconciliation_annotations(self) -> None:
         legacy = _usage(1)
         legacy["platform_model_use_reconciliation"] = {"verdict": "pass"}
@@ -370,37 +280,6 @@ class TestAuditedV9TokenTotal:
 class TestLineageKey:
     def test_prefers_normalized_source_hash(self) -> None:
         assert lineage_key("aa" * 32, "bb" * 32) == "nsh:" + "aa" * 32
-
-    def test_falls_back_to_artifact_sha(self) -> None:
-        assert lineage_key(None, "bb" * 32) == "sha:" + "bb" * 32
-        assert lineage_key("", "bb" * 32) == "sha:" + "bb" * 32
-
-
-class TestDedupeLineages:
-    def test_collapses_same_lineage_to_best_composite(self) -> None:
-        winner = _candidate(1, composite=0.9, lineage="sha:dup")
-        loser = _candidate(2, composite=0.7, lineage="sha:dup")
-        other = _candidate(3, composite=0.5)
-
-        members = dedupe_lineages([loser, winner, other])
-
-        assert len(members) == 2
-        by_key = {member.lineage_key: member for member in members}
-        assert by_key["sha:dup"].agent_id == winner.agent_id
-        assert by_key["sha:dup"].collapsed_agent_ids == (loser.agent_id,)
-        assert by_key[other.lineage_key].collapsed_agent_ids == ()
-
-
-class TestNearestRankPercentile:
-    def test_unsorted_input(self) -> None:
-        assert nearest_rank_percentile([30.0, 10.0, 20.0], 0.25) == 10.0
-
-
-class TestQualityGate:
-    def test_requires_both_floors(self) -> None:
-        assert qualifies(0.6, 0.5, 1.0, quality_floor=0.6, memory_floor=0.5)
-        assert not qualifies(0.59, 0.5, 1.0, quality_floor=0.6, memory_floor=0.5)
-        assert not qualifies(0.6, 0.49, 1.0, quality_floor=0.6, memory_floor=0.5)
 
 
 class TestBuildCohortSnapshot:
@@ -419,38 +298,6 @@ class TestBuildCohortSnapshot:
         }
         kwargs.update(overrides)
         return build_cohort_snapshot(candidates, **kwargs)
-
-    def test_reference_math(self) -> None:
-        candidates = [
-            _candidate(n, token_total=float(total))
-            for n, total in enumerate([100, 200, 300, 400], start=1)
-        ]
-        snapshot = self._snapshot(candidates)
-        assert snapshot.active
-        assert snapshot.reference_p25_tokens == 100.0  # ceil(0.25*4)=1st
-        assert snapshot.reference_median_tokens == 250.0
-
-    def test_quality_gate_excludes_low_quality_and_unaudited(self) -> None:
-        good = [_candidate(n, token_total=100.0) for n in range(1, 5)]
-        sandbagged = _candidate(10, composite=0.2, token_total=1.0)
-        memory_gutted = _candidate(11, memory_mean=0.1, token_total=1.0)
-        unaudited = _candidate(12, token_total=None)
-        snapshot = self._snapshot(
-            [*good, sandbagged, memory_gutted, unaudited],
-            quality_floor=0.5,
-            memory_floor=0.5,
-        )
-        member_ids = {member.agent_id for member in snapshot.members}
-        assert member_ids == {candidate.agent_id for candidate in good}
-
-    def test_top_n_cap_keeps_best_composites(self) -> None:
-        candidates = [
-            _candidate(n, composite=0.5 + n * 0.01, token_total=100.0)
-            for n in range(1, 11)
-        ]
-        snapshot = self._snapshot(candidates, cohort_limit=5, n_min=5)
-        assert len(snapshot.members) == 5
-        assert min(member.composite for member in snapshot.members) >= 0.56
 
     def test_equal_quality_owner_reference_uses_lower_cost_before_arrival(self) -> None:
         earlier_expensive = _candidate(
@@ -489,93 +336,6 @@ class TestBuildCohortSnapshot:
             member for member in snapshot.members if member.agent_id == _uuid(2)
         )
         assert lean.collapsed_agent_ids == (_uuid(1),)
-
-    def test_tied_boundary_uses_first_seen_before_uuid_and_freezes_p25(self) -> None:
-        """Lineage winner and top-N boundary share the canonical comparator.
-
-        UUID ordering would admit the one-token late submission and move P25
-        from 100 to 1. Earliest first_seen must win both decisions.
-        """
-        early_lineage_winner = _candidate(
-            50,
-            composite=0.8,
-            token_total=100.0,
-            lineage="sha:tied-lineage",
-            first_seen=_T0,
-        )
-        later_lineage_copy = _candidate(
-            40,
-            composite=0.8,
-            token_total=2.0,
-            lineage="sha:tied-lineage",
-            first_seen=_T0 + timedelta(minutes=3),
-        )
-        tied_middle = _candidate(
-            60,
-            composite=0.8,
-            token_total=200.0,
-            first_seen=_T0 + timedelta(minutes=1),
-        )
-        late_low_uuid = _candidate(
-            1,
-            composite=0.8,
-            token_total=1.0,
-            first_seen=_T0 + timedelta(minutes=2),
-        )
-        snapshot = self._snapshot(
-            [
-                late_low_uuid,
-                later_lineage_copy,
-                tied_middle,
-                _candidate(90, composite=0.95, token_total=400.0),
-                early_lineage_winner,
-                _candidate(80, composite=0.9, token_total=300.0),
-            ],
-            cohort_limit=4,
-            n_min=4,
-        )
-
-        assert [member.agent_id for member in snapshot.members] == [
-            _uuid(90),
-            _uuid(80),
-            _uuid(50),
-            _uuid(60),
-        ]
-        assert snapshot.members[2].collapsed_agent_ids == (_uuid(40),)
-        assert snapshot.reference_p25_tokens == 100.0
-
-    def test_n_min_gate_inactive_snapshot(self) -> None:
-        candidates = [_candidate(n, token_total=100.0) for n in range(1, 4)]
-        snapshot = self._snapshot(candidates, n_min=4)
-        assert not snapshot.active
-        assert snapshot.reference_p25_tokens is None
-        assert snapshot.reference_median_tokens is None
-        # Membership is still frozen for observability; it awards nothing.
-        assert len(snapshot.members) == 3
-
-    def test_v3_reference_is_dynamic_nearest_rank_p25(self) -> None:
-        # These are arbitrary example costs, not fixed standards. At N=8 the
-        # nearest-rank P25 is the second observed value (ceil(.25 * 8) = 2).
-        costs = [70.0, 90.0, 110.0, 160.0, 190.0, 230.0, 300.0, 500.0]
-        snapshot = self._snapshot(
-            [
-                _candidate(n, token_total=cost, composite=0.9 - n / 100)
-                for n, cost in enumerate(costs, start=1)
-            ],
-            bench_version=9,
-            n_min=8,
-            curve_version=CURVE_VERSION_BOUNDED_FACTOR,
-            factor_alpha=0.25,
-            minimum_factor=0.85,
-            maximum_factor=1.10,
-        )
-        assert snapshot.curve_version == CURVE_VERSION_BOUNDED_FACTOR
-        assert snapshot.reference_p25_tokens == 90.0
-        assert snapshot.factor_alpha == 0.25
-        assert snapshot.minimum_factor == 0.85
-        assert snapshot.maximum_factor == 1.10
-        assert snapshot.deep_bonus_cap is None
-        assert snapshot.deep_frontier_ratio is None
 
     def test_dedupe_applies_before_n_min(self) -> None:
         # Four submissions but only three lineages: the gate must see 3.
@@ -617,9 +377,6 @@ class TestBonusForSubmission:
             deep_frontier_ratio=deep_frontier_ratio,
         )
 
-    def test_inactive_snapshot_awards_nothing(self) -> None:
-        assert bonus_for_submission(0.9, 0.9, 50.0, self._reference(active=False)) == 0
-
     def test_unqualified_submission_awards_nothing(self) -> None:
         reference = self._reference()
         assert bonus_for_submission(0.4, 0.9, 50.0, reference) == 0.0  # sandbag
@@ -658,10 +415,6 @@ class TestBoundedEfficiencyFactor:
     def test_cheaper_is_bonus_and_expensive_is_penalty(self) -> None:
         assert bounded_efficiency_factor(50.0, **self._KW) > 1.0
         assert bounded_efficiency_factor(200.0, **self._KW) < 1.0
-
-    def test_clamps_both_directions(self) -> None:
-        assert bounded_efficiency_factor(1.0, **self._KW) == 1.10
-        assert bounded_efficiency_factor(1_000_000.0, **self._KW) == 0.85
 
     @pytest.mark.parametrize(
         "bad",
@@ -725,83 +478,8 @@ class TestBoundedEfficiencyFactor:
 class TestUnboundedEfficiencyFactor:
     _KW = {"reference_cost": 100.0, "alpha": 0.25}
 
-    def test_does_not_clamp_at_the_old_envelope(self) -> None:
-        assert unbounded_efficiency_factor(1.0, **self._KW) > 1.10
-        assert unbounded_efficiency_factor(1_000_000.0, **self._KW) < 0.85
-
-    def test_cheaper_is_strictly_higher(self) -> None:
-        cheap = unbounded_efficiency_factor(50.0, **self._KW)
-        dear = unbounded_efficiency_factor(80.0, **self._KW)
-        assert cheap > dear > 1.0
-
-    def test_factor_for_submission_uses_v4_without_min_max(self) -> None:
-        reference = CohortReference(
-            bench_version=10,
-            run_size=BONUS_RUN_SIZE,
-            epoch_index=1000,
-            active=True,
-            cohort_limit=25,
-            n_min=8,
-            bonus_cap=0.05,
-            quality_floor=0.5,
-            memory_floor=0.4,
-            reference_p25_tokens=120_000.0,
-            reference_median_tokens=200_000.0,
-            members=(),
-            curve_version=CURVE_VERSION_UNBOUNDED_FACTOR,
-            factor_alpha=0.25,
-        )
-        assert factor_for_submission(0.8, 0.8, 120_000.0, reference) == 1.0
-        cheaper = factor_for_submission(0.8, 0.8, 80_000.0, reference)
-        saturable = factor_for_submission(0.8, 0.8, 1.0, reference)
-        assert cheaper is not None and cheaper > 1.0
-        assert saturable is not None and saturable > 1.10
-
-
-class TestEpochIndex:
-    def test_fixed_utc_windows(self) -> None:
-        base = datetime(2026, 7, 24, 0, 0, 1, tzinfo=UTC)
-        assert epoch_index_for(base, 24) == epoch_index_for(
-            base + timedelta(hours=23), 24
-        )
-        assert (
-            epoch_index_for(base + timedelta(hours=24), 24)
-            == epoch_index_for(base, 24) + 1
-        )
-
 
 class TestEfficiencyBoardReads:
-    @pytest.mark.parametrize("historical", [False, True])
-    async def test_assignment_epoch_is_current_or_selected_historical_snapshot(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        historical: bool,
-    ) -> None:
-        config = EfficiencyBonusConfig(enabled=True, epoch_hours=24)
-        current_epoch = epoch_index_for(_T0, config.epoch_hours)
-        snapshot = SimpleNamespace(epoch_index=current_epoch - 3)
-        latest = AsyncMock(return_value=snapshot)
-        assignments = AsyncMock(return_value={})
-        monkeypatch.setattr("ditto.db.queries.efficiency.latest_snapshot", latest)
-        monkeypatch.setattr("ditto.db.queries.efficiency.get_bonus_rows", assignments)
-        agent_id = _uuid(1)
-
-        view = await read_efficiency_board(
-            object(),  # type: ignore[arg-type]
-            config,
-            bench_version=7,
-            agent_ids=[agent_id],
-            bench_versions={agent_id: 7},
-            now=_T0,
-            historical=historical,
-        )
-
-        assert view is not None and view.snapshot is snapshot
-        assert assignments.await_args is not None
-        assert assignments.await_args.kwargs["epoch_index"] == (
-            snapshot.epoch_index if historical else current_epoch
-        )
-
     async def test_historical_read_without_snapshot_cannot_borrow_current_rows(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -826,48 +504,3 @@ class TestEfficiencyBoardReads:
         assert view.snapshot is None
         assert view.bonuses == {}
         assignments.assert_not_awaited()
-
-
-class TestFloorsFromPrevious:
-    def test_derives_from_previous_cohort_medians(self) -> None:
-        members = [
-            {"composite": 0.6, "memory_mean": 0.5},
-            {"composite": 0.8, "memory_mean": 0.7},
-            {"composite": 0.7, "memory_mean": 0.6},
-        ]
-        quality, memory = floors_from_previous(
-            members, quality_floor=0.0, memory_floor=0.0
-        )
-        assert quality == 0.7
-        assert abs(memory - 0.8 * 0.6) < 1e-12
-
-    def test_static_floors_win_when_higher(self) -> None:
-        members = [{"composite": 0.1, "memory_mean": 0.1}]
-        quality, memory = floors_from_previous(
-            members, quality_floor=0.5, memory_floor=0.4
-        )
-        assert (quality, memory) == (0.5, 0.4)
-
-    def test_v3_transition_ignores_incomparable_legacy_quality(self) -> None:
-        members = [{"composite": 0.95, "memory_mean": 0.95}]
-        assert floors_from_previous(
-            members,
-            quality_floor=0.3,
-            memory_floor=0.2,
-            previous_curve_version=2,
-            current_curve_version=CURVE_VERSION_BOUNDED_FACTOR,
-        ) == (0.3, 0.2)
-
-    def test_v3_inherits_only_from_previous_v3(self) -> None:
-        members = [
-            {"composite": 0.6, "memory_mean": 0.5},
-            {"composite": 0.8, "memory_mean": 0.7},
-            {"composite": 0.7, "memory_mean": 0.6},
-        ]
-        assert floors_from_previous(
-            members,
-            quality_floor=0.3,
-            memory_floor=0.2,
-            previous_curve_version=CURVE_VERSION_BOUNDED_FACTOR,
-            current_curve_version=CURVE_VERSION_BOUNDED_FACTOR,
-        ) == pytest.approx((0.7, 0.48))

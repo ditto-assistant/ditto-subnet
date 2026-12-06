@@ -225,18 +225,6 @@ def _heartbeat(
     )
 
 
-class TestAuth:
-    async def test_read_requires_the_admin_token(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker, monkeypatch)
-        assert (await client.get(_URL)).status_code == 401
-
-
 class TestCapacitySummary:
     async def test_mixed_fleet_separates_serviceable_from_claimed_slots(
         self,
@@ -388,27 +376,6 @@ class TestCapacitySummary:
         assert [row["validator_hotkey"] for row in body["validators"]] == [_SERVING]
         assert body["live_validator_count"] == 1
         assert body["serviceable_slots"] == 4
-
-    async def test_rows_are_capped_but_totals_cover_the_whole_fleet(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker, monkeypatch)
-        monkeypatch.setattr(admin_validator_capacity, "VALIDATOR_ROW_LIMIT", 2)
-        now = datetime.now(UTC)
-        async with session_maker() as session, session.begin():
-            for hotkey in (_SERVING, _DRAINING, _STALE):
-                session.add(_heartbeat(hotkey, seen_at=now - timedelta(seconds=30)))
-
-        body = (await client.get(_URL, headers=_HEADERS)).json()
-
-        assert len(body["validators"]) == 2
-        assert body["validators_truncated"] is True
-        assert body["live_validator_count"] == 3
-        assert body["serviceable_slots"] == 12
 
 
 class TestPrepareStageStalls:

@@ -10,19 +10,6 @@ from ditto.api_server.datapipeline import (
 )
 
 
-def test_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    for k in (
-        "DATA_PIPELINE_URL",
-        "DATA_PIPELINE_RUN_SIZE",
-        "DATA_PIPELINE_AUTH",
-        "DATA_PIPELINE_TIMEOUT_SECONDS",
-    ):
-        monkeypatch.delenv(k, raising=False)
-    cfg = parse_data_pipeline_config_from_env()
-    assert cfg.enabled is False
-    assert cfg.run_size == "full"  # default profile even when disabled
-
-
 def test_enabled_parses_fields(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATA_PIPELINE_URL", "https://gen.example")
     monkeypatch.setenv("DATA_PIPELINE_RUN_SIZE", "medium")

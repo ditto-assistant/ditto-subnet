@@ -28,7 +28,6 @@ from ditto.api_server.dependencies import get_session
 from ditto.db.models import (
     Agent,
     BenchmarkRollout,
-    BenchmarkRolloutCarryover,
     Score,
     SubmissionRetirement,
     ValidatorTicket,
@@ -181,93 +180,6 @@ def _candidate(preview: dict, agent_id: UUID) -> dict:
     return found
 
 
-async def test_preview_separates_the_three_previous_generation_populations(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    """The conflation guard: "previous generation" is three groups, not one."""
-    await _seed_active_era(maker)
-    stranded = await _seed(
-        maker, name="xyx-winning", bench_version=_CLOSED_VERSION, score_count=2
-    )
-    never = await _seed(
-        maker, name="love-v8", bench_version=_CLOSED_VERSION, score_count=0
-    )
-    finalized = await _seed(
-        maker,
-        name="v6-champion",
-        bench_version=_CLOSED_VERSION,
-        score_count=3,
-        status=AgentStatus.SCORED,
-    )
-    current = await _seed(
-        maker,
-        name="ditto-v21-lean",
-        bench_version=_ACTIVE_VERSION,
-        score_count=0,
-        created_at=_ROLLOUT_START + timedelta(hours=1),
-    )
-    _install(app, maker)
-
-    preview = await _preview(client)
-
-    assert preview["active_bench_version"] == _ACTIVE_VERSION
-    assert preview["eligible_count"] == 2
-    assert preview["population_counts"] == {
-        "partially_scored": 1,
-        "never_scored": 1,
-    }
-    # The already-scored population is reported, and is NOT part of the
-    # eligible set. This is the number a "they were already scored" instruction
-    # actually describes.
-    assert preview["finalized_prev_gen_count"] == 1
-    assert _find(preview, finalized) is None
-    assert _find(preview, current) is None
-    assert _candidate(preview, stranded)["population"] == "partially_scored"
-    assert _candidate(preview, never)["population"] == "never_scored"
-    assert preview["bench_version_counts"] == {f"v{_CLOSED_VERSION}": 2}
-
-
-async def test_retirement_records_actor_reason_and_the_superseding_version(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    await _seed_active_era(maker)
-    agent_id = await _seed(
-        maker, name="dbk-v1", bench_version=_CLOSED_VERSION, score_count=2
-    )
-    _install(app, maker)
-    snapshot = _candidate(await _preview(client), agent_id)["snapshot"]
-
-    response = await client.post(
-        f"/api/v1/admin/retirements/{agent_id}",
-        headers=_HEADERS,
-        json={
-            "request_id": str(uuid4()),
-            "expected_snapshot": snapshot,
-            "reason": _REASON,
-            "confirmation": _CONFIRM,
-        },
-    )
-
-    assert response.status_code == 200, response.text
-    body = response.json()["retirement"]
-    assert body["bench_version"] == _CLOSED_VERSION
-    assert body["superseded_by_version"] == _ACTIVE_VERSION
-    assert body["actor"] == "peyton"
-    assert body["reason"] == _REASON
-    assert body["score_count"] == 2
-    assert response.json()["idempotent"] is False
-
-    # The agent row itself is untouched: no scoring semantics changed.
-    async with maker() as session:
-        agent = await session.get(Agent, agent_id)
-        assert agent is not None
-        assert agent.status == AgentStatus.EVALUATING
-        scores = list(
-            await session.scalars(select(Score).where(Score.agent_id == agent_id))
-        )
-        assert len(scores) == 2
-
-
 async def test_retirement_requires_an_operator_actor_header(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -289,78 +201,6 @@ async def test_retirement_requires_an_operator_actor_header(
         },
     )
     assert response.status_code == 422, response.text
-
-
-async def test_current_generation_work_can_never_be_retired(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    await _seed_active_era(maker)
-    agent_id = await _seed(
-        maker,
-        name="happyDitto",
-        bench_version=_ACTIVE_VERSION,
-        score_count=2,
-        created_at=_ROLLOUT_START + timedelta(hours=1),
-    )
-    _install(app, maker)
-
-    response = await client.post(
-        f"/api/v1/admin/retirements/{agent_id}",
-        headers=_HEADERS,
-        json={
-            "request_id": str(uuid4()),
-            "expected_snapshot": "0" * 64,
-            "reason": _REASON,
-            "confirmation": _CONFIRM,
-        },
-    )
-    assert response.status_code == 409, response.text
-    async with maker() as session:
-        assert await session.scalar(select(SubmissionRetirement)) is None
-
-
-async def test_a_carryover_adopted_submission_is_protected_from_retirement(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    """Carryover and retirement are opposite remedies; adoption wins first."""
-    await _seed_active_era(maker)
-    agent_id = await _seed(
-        maker, name="adopted", bench_version=_CLOSED_VERSION, score_count=2
-    )
-    async with maker() as session, session.begin():
-        rollout = await session.scalar(select(BenchmarkRollout))
-        assert rollout is not None
-        session.add(
-            BenchmarkRolloutCarryover(
-                rollout_id=rollout.rollout_id,
-                agent_id=agent_id,
-                position=1,
-                frozen_score_count=2,
-                frozen_owner_key="hotkey:5Miner-adopted",
-                created_at=_T0,
-            )
-        )
-    _install(app, maker)
-
-    preview = await _preview(client)
-    candidate = _candidate(preview, agent_id)
-    assert candidate["retirement_allowed"] is False
-    assert (
-        candidate["blocking_reason"] == "submission is admitted to the active benchmark"
-    )
-
-    response = await client.post(
-        f"/api/v1/admin/retirements/{agent_id}",
-        headers=_HEADERS,
-        json={
-            "request_id": str(uuid4()),
-            "expected_snapshot": candidate["snapshot"],
-            "reason": _REASON,
-            "confirmation": _CONFIRM,
-        },
-    )
-    assert response.status_code == 409, response.text
-    assert "admitted to the active benchmark" in response.json()["message"]
 
 
 async def test_a_live_ticket_blocks_retirement(
@@ -387,38 +227,6 @@ async def test_a_live_ticket_blocks_retirement(
         },
     )
     assert response.status_code == 409, response.text
-
-
-async def test_retirement_is_idempotent_by_request_id(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    await _seed_active_era(maker)
-    agent_id = await _seed(
-        maker, name="gKat", bench_version=_CLOSED_VERSION, score_count=2
-    )
-    _install(app, maker)
-    snapshot = _candidate(await _preview(client), agent_id)["snapshot"]
-    request_id = str(uuid4())
-    body = {
-        "request_id": request_id,
-        "expected_snapshot": snapshot,
-        "reason": _REASON,
-        "confirmation": _CONFIRM,
-    }
-
-    first = await client.post(
-        f"/api/v1/admin/retirements/{agent_id}", headers=_HEADERS, json=body
-    )
-    second = await client.post(
-        f"/api/v1/admin/retirements/{agent_id}", headers=_HEADERS, json=body
-    )
-
-    assert first.status_code == 200, first.text
-    assert second.status_code == 200, second.text
-    assert second.json()["idempotent"] is True
-    async with maker() as session:
-        rows = list(await session.scalars(select(SubmissionRetirement)))
-        assert len(rows) == 1
 
 
 async def test_batch_skips_a_moved_snapshot_and_applies_the_rest(

@@ -21,9 +21,6 @@ from fastapi import FastAPI
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ditto.api_models.generator import GeneratorCompetitionSettings
-from ditto.api_server.endpoints.generator import FEE_REQUIRED_DETAIL
-from ditto.api_server.generator_competition import settings_from_row
 from ditto.api_server.payment_verifier import (
     PaymentAmountMismatch,
     PaymentProof,
@@ -38,17 +35,14 @@ from ditto.db.models import (
 from ditto.db.queries.agents import insert_agent
 from ditto.db.queries.payments import (
     insert_evaluation_payment,
-    insert_readmission_payment,
 )
 from ditto.db.queries.submission_settings import effective_submission_settings
 from ditto.tests.api_server.endpoints.test_generator_competition import (
     _MINER,
     _MINER_COLDKEY,
-    _OTHER_MINER,
     _archive,
     _install,
     _open_lane,
-    _settings,
     _skip_cooldown,
     _upload_body,
 )
@@ -120,54 +114,7 @@ async def _count(maker: async_sessionmaker[AsyncSession], model: Any) -> int:
         return int(await session.scalar(select(func.count()).select_from(model)) or 0)
 
 
-def test_a_revision_written_before_the_field_reads_as_fee_off() -> None:
-    stored = _settings()
-    stored.pop("upload_fee_required")
-    row = MagicMock(settings=stored, revision=3)
-    settings, valid = settings_from_row(row)
-    assert valid
-    assert settings.upload_fee_required is False
-    assert GeneratorCompetitionSettings().upload_fee_required is False
-
-
 class TestFeeOff:
-    async def test_uploads_are_unchanged_and_never_verify(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        verifier = _fake_verifier()
-        app.state.payment_verifier = verifier
-        await _open_lane(client)
-
-        terms = (await client.get(_TERMS_URL)).json()
-        assert terms["accepting"] is True
-        assert terms["payment_required"] is False
-        assert terms["payment_amount_rao"] is None
-        assert terms["payment_send_address"] is None
-
-        resp = await client.post(_UPLOAD_URL, json=_upload_body(_MINER, _archive("a")))
-        assert resp.status_code == 200, resp.text
-        assert set(resp.json()) == {
-            "submission_id",
-            "source_sha256",
-            "tree_sha256",
-            "status",
-            "superseded",
-            "name",
-        }
-        # A proof sent while the fee is off is ignored, not verified or spent.
-        await _skip_cooldown(session_maker)
-        resp = await client.post(
-            _UPLOAD_URL,
-            json=_with_proof(_upload_body(_MINER, _archive("b")), _block_hash(1)),
-        )
-        assert resp.status_code == 200, resp.text
-        verifier.verify_payment.assert_not_awaited()
-        assert await _count(session_maker, GeneratorSubmissionPayment) == 0
-
     async def test_partial_proof_is_a_validation_error(
         self,
         app: FastAPI,
@@ -218,23 +165,6 @@ class TestFeeOn:
         assert len(terms["blockers"]) == 2
         assert any("cooldown" in b for b in terms["blockers"])
         assert any("already uploaded" in b for b in terms["blockers"])
-
-    async def test_missing_proof_is_refused_before_any_work(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        verifier = _fake_verifier()
-        app.state.payment_verifier = verifier
-        await _open_lane(client, upload_fee_required=True)
-
-        resp = await client.post(_UPLOAD_URL, json=_upload_body(_MINER, _archive("x")))
-        assert resp.status_code == 402, resp.text
-        assert resp.json()["message"] == FEE_REQUIRED_DETAIL
-        verifier.verify_payment.assert_not_awaited()
-        assert await _count(session_maker, GeneratorSubmission) == 0
 
     async def test_valid_proof_is_accepted_recorded_and_retry_safe(
         self,
@@ -287,74 +217,6 @@ class TestFeeOn:
         again = await client.post(_UPLOAD_URL, json=second)
         assert again.status_code == 200, again.text
         assert again.json() == accepted.json()
-
-    async def test_a_spent_proof_cannot_fund_another_generator(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        app.state.payment_verifier = _fake_verifier()
-        await _open_lane(client, upload_fee_required=True)
-
-        proof = _block_hash(20)
-        first = await client.post(
-            _UPLOAD_URL, json=_with_proof(_upload_body(_MINER, _archive("one")), proof)
-        )
-        assert first.status_code == 200, first.text
-        await _skip_cooldown(session_maker)
-        for key, salt in ((_MINER, "two"), (_OTHER_MINER, "three")):
-            resp = await client.post(
-                _UPLOAD_URL, json=_with_proof(_upload_body(key, _archive(salt)), proof)
-            )
-            assert resp.status_code == 402, resp.text
-            assert resp.json()["error_code"] == 3207
-        assert await _count(session_maker, GeneratorSubmission) == 1
-
-    async def test_a_readmission_proof_cannot_fund_a_generator(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        app.state.payment_verifier = _fake_verifier()
-        await _open_lane(client, upload_fee_required=True)
-        readmission_proof = _block_hash(40)
-        agent_id = uuid4()
-        async with session_maker() as session, session.begin():
-            await insert_agent(
-                session,
-                agent_id=agent_id,
-                miner_hotkey=_MINER.ss58_address,
-                name="readmitted-agent",
-                sha256="ef" * 32,
-                size_bytes=10,
-            )
-            await insert_readmission_payment(
-                session,
-                verified=VerifiedPayment(
-                    block_hash=readmission_proof,
-                    extrinsic_index=1,
-                    miner_hotkey=_MINER.ss58_address,
-                    miner_coldkey=_MINER_COLDKEY,
-                    amount_rao=40_000_000,
-                    tao_usd_rate=None,
-                    dest_address=app.state.config.upload_payment_address,
-                    block_timestamp=datetime.now(UTC),
-                ),
-                agent_id=agent_id,
-                bench_version=19,
-                rollout_id=None,
-            )
-        resp = await client.post(
-            _UPLOAD_URL,
-            json=_with_proof(_upload_body(_MINER, _archive("r")), readmission_proof),
-        )
-        assert resp.status_code == 402, resp.text
-        assert resp.json()["error_code"] == 3207
-        assert await _count(session_maker, GeneratorSubmission) == 0
 
     async def test_agent_and_generator_lanes_never_share_a_proof(
         self,

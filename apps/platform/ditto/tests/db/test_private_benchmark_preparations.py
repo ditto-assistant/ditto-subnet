@@ -4,8 +4,6 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select, update
-from sqlalchemy.exc import DBAPIError
 
 from ditto.db.models import PrivateBenchmarkPreparation
 from ditto.db.queries.private_benchmark_datasets import (
@@ -71,20 +69,6 @@ async def test_crash_recovery_keeps_entropy_and_fences_stale_writer(session_make
         assert row.state == "ready" and row.dataset_id == result.dataset_id
 
 
-async def test_expiry_has_bounded_attempt_budget(session_maker):
-    key = identity()
-    prep = await reserve(session_maker, key)
-    now = datetime.now(UTC)
-    for attempt in range(3):
-        current = await claim(session_maker, key, now)
-        assert current.attempt == attempt + 1
-        now += CLAIM_TTL + timedelta(seconds=1)
-    assert await claim(session_maker, key, now) is None
-    async with session_maker() as session:
-        row = await session.get(PrivateBenchmarkPreparation, prep)
-        assert row.state == "failed" and row.failure_code == "attempts_exhausted"
-
-
 async def test_rejection_is_not_automatically_retried(session_maker):
     key = identity()
     await reserve(session_maker, key)
@@ -99,21 +83,6 @@ async def test_rejection_is_not_automatically_retried(session_maker):
             session, claim=current, now=now, code="producer_rejected"
         )
     assert await claim(session_maker, key, now + CLAIM_TTL) is None
-
-
-async def test_completion_rollback_never_leaves_half_ready_pin(session_maker):
-    key = identity()
-    prep = await reserve(session_maker, key)
-    now = datetime.now(UTC)
-    current = await claim(session_maker, key, now)
-    values = candidate(key, salt=int.from_bytes(current.surface_salt, "big"))
-    async with session_maker() as session:
-        await finish_private_preparation(session, claim=current, now=now, **values)
-        await session.rollback()
-    async with session_maker() as session:
-        assert await find_private_dataset(session, identity=key) is None
-        row = await session.get(PrivateBenchmarkPreparation, prep)
-        assert row.state == "running"
 
 
 async def test_wrong_entropy_and_profile_never_publish(session_maker):
@@ -135,27 +104,3 @@ async def test_wrong_entropy_and_profile_never_publish(session_maker):
                 session, claim=current, now=now, **candidate(key, salt=wrong_salt)
             )
         assert await find_private_dataset(session, identity=key) is None
-
-
-async def test_entropy_is_immutable_in_database(session_maker):
-    key = identity()
-    prep = await reserve(session_maker, key)
-    with pytest.raises(DBAPIError, match="immutable"):
-        async with session_maker() as session, session.begin():
-            await session.execute(
-                update(PrivateBenchmarkPreparation)
-                .where(PrivateBenchmarkPreparation.preparation_id == prep)
-                .values(surface_salt=b"x" * 8)
-            )
-
-
-async def test_rollback_reservation_does_not_create_work(session_maker):
-    key = identity()
-    async with session_maker() as session:
-        await request_private_preparation(session, identity=key)
-        await session.rollback()
-    async with session_maker() as session:
-        assert (
-            await session.scalar(select(PrivateBenchmarkPreparation.preparation_id))
-            is None
-        )

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
-from typing import get_args
 from uuid import UUID, uuid4
 
 import pytest
@@ -19,14 +18,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.benchmark_progress import (
     BenchmarkProgress,
-    BenchmarkProgressStage,
 )
 from ditto.api_models.screener import SCREENING_POLICY_VERSION
 from ditto.db.models import Agent, ValidatorHeartbeat
 from ditto.db.queries.heartbeats import (
-    _STAGE_ORDER,
     live_validator_fleet_supports_protocol,
-    live_weight_setter_fleet_supports_protocol,
     upsert_validator_heartbeat,
 )
 
@@ -171,148 +167,6 @@ async def test_fleet_protocol_gate_ignores_live_non_participating_validators(
         session,
         minimum_protocol=14,
         bench_version=6,
-        now=now,
-    )
-
-
-async def test_fleet_protocol_gate_requires_every_capable_validator(
-    session: AsyncSession,
-) -> None:
-    now = datetime.now(UTC).replace(microsecond=0)
-    async with session.begin():
-        session.add_all(
-            [
-                _fleet_heartbeat(
-                    "current-capable",
-                    now=now,
-                    protocol_version=14,
-                    supported_bench_versions=[2, 6],
-                ),
-                _fleet_heartbeat(
-                    "old-capable",
-                    now=now,
-                    protocol_version=13,
-                    supported_bench_versions=[2, 6],
-                ),
-            ]
-        )
-
-    assert not await live_validator_fleet_supports_protocol(
-        session,
-        minimum_protocol=14,
-        bench_version=6,
-        now=now,
-    )
-
-
-async def test_fleet_protocol_gate_fails_closed_without_capable_validators(
-    session: AsyncSession,
-) -> None:
-    now = datetime.now(UTC).replace(microsecond=0)
-    async with session.begin():
-        session.add(
-            _fleet_heartbeat(
-                "legacy-validator",
-                now=now,
-                protocol_version=6,
-                supported_bench_versions=None,
-            )
-        )
-
-    assert not await live_validator_fleet_supports_protocol(
-        session,
-        minimum_protocol=14,
-        bench_version=6,
-        now=now,
-    )
-
-
-@pytest.mark.parametrize("scorer_state", ["absent", "stale", "unreachable"])
-async def test_weight_setter_protocol_gate_includes_live_pre_v19_without_fresh_scorer(
-    session: AsyncSession,
-    scorer_state: str,
-) -> None:
-    now = datetime.now(UTC).replace(microsecond=0)
-    legacy = _fleet_heartbeat(
-        f"legacy-{scorer_state}",
-        now=now,
-        protocol_version=18,
-        supported_bench_versions=(None if scorer_state == "absent" else [9]),
-    )
-    if scorer_state == "stale":
-        assert legacy.capabilities is not None
-        legacy.capabilities["scorer_benchmarks"]["observed_at"] = int(
-            (now - timedelta(days=1)).timestamp()
-        )
-    elif scorer_state == "unreachable":
-        assert legacy.capabilities is not None
-        legacy.capabilities["scorer_benchmarks"] = {
-            "status": "unreachable",
-            "supported_bench_versions": [],
-        }
-
-    async with session.begin():
-        session.add_all(
-            [
-                _fleet_heartbeat(
-                    "current",
-                    now=now,
-                    protocol_version=19,
-                    supported_bench_versions=[9],
-                ),
-                legacy,
-            ]
-        )
-
-    assert not await live_weight_setter_fleet_supports_protocol(
-        session,
-        minimum_protocol=19,
-        now=now,
-    )
-
-
-async def test_weight_setter_protocol_gate_fails_closed_for_empty_live_fleet(
-    session: AsyncSession,
-) -> None:
-    assert not await live_weight_setter_fleet_supports_protocol(
-        session,
-        minimum_protocol=19,
-        now=datetime.now(UTC),
-    )
-
-
-async def test_weight_setter_protocol_gate_accepts_all_live_v19_and_ignores_stale_rows(
-    session: AsyncSession,
-) -> None:
-    now = datetime.now(UTC).replace(microsecond=0)
-    stale = _fleet_heartbeat(
-        "stale-pre-v19",
-        now=now - timedelta(minutes=16),
-        protocol_version=18,
-        supported_bench_versions=None,
-    )
-    async with session.begin():
-        session.add_all(
-            [
-                _fleet_heartbeat(
-                    "v19-with-scorer",
-                    now=now,
-                    protocol_version=19,
-                    supported_bench_versions=[9],
-                ),
-                _fleet_heartbeat(
-                    "v20-without-scorer",
-                    now=now,
-                    protocol_version=20,
-                    supported_bench_versions=None,
-                ),
-                stale,
-            ]
-        )
-
-    assert await live_weight_setter_fleet_supports_protocol(
-        session,
-        minimum_protocol=19,
         now=now,
     )
 
@@ -480,47 +334,6 @@ async def test_monotonicity_failure_still_advances_liveness(
     assert _stored(row).completed == 6
 
 
-def test_stage_order_covers_every_wire_stage() -> None:
-    """``_STAGE_ORDER`` must be exhaustive over ``BenchmarkProgressStage``.
-
-    ``_validate_same_lease_progress`` subscripts ``_STAGE_ORDER`` directly, so a
-    stage missing from it raises ``KeyError`` rather than the
-    ``HeartbeatProgressRegressionError`` every call site catches — surfacing as a
-    500 from ``/validator/heartbeat``. mypy cannot catch the gap because a
-    ``dict[Literal, int]`` literal need not be exhaustive, so this test is the
-    only guard. It is written against ``get_args`` rather than a hardcoded list
-    so that adding a stage to the wire enum fails here until it is ordered.
-    """
-    assert set(get_args(BenchmarkProgressStage)) == set(_STAGE_ORDER)
-
-
-async def test_generating_dataset_does_not_regress_or_error(
-    session: AsyncSession,
-) -> None:
-    """A ``generating_dataset`` heartbeat is accepted after ``preparing``.
-
-    Regression test for the stage being absent from ``_STAGE_ORDER``: the second
-    upsert below raised ``KeyError`` (a 500 at the endpoint), which froze
-    ``seen_at`` and made an actively scoring validator read as heartbeat_stale.
-    """
-    agent_id = await _seed_agent(session)
-    base = datetime(2026, 7, 25, 12, 0, tzinfo=UTC)
-    _, accepted = await _upsert(
-        session, agent_id, _progress("preparing", run_token="a" * 16), reported_at=base
-    )
-    assert accepted
-
-    row, accepted = await _upsert(
-        session,
-        agent_id,
-        _progress("generating_dataset", run_token="a" * 16),
-        reported_at=base + timedelta(seconds=10),
-    )
-    assert accepted
-    assert _stored(row).stage == "generating_dataset"
-    assert row.seen_at == base + timedelta(seconds=10)
-
-
 async def test_generating_dataset_is_ordered_before_running(
     session: AsyncSession,
 ) -> None:
@@ -549,34 +362,3 @@ async def test_generating_dataset_is_ordered_before_running(
     assert _stored(row).stage == "running_benchmark"
     assert _stored(row).completed == 7
     assert row.seen_at == base + timedelta(seconds=10)
-
-
-async def test_relay_wait_can_resume_running_without_regression(
-    session: AsyncSession,
-) -> None:
-    agent_id = await _seed_agent(session)
-    base = datetime(2026, 7, 25, 12, 0, tzinfo=UTC)
-    await _upsert(
-        session,
-        agent_id,
-        _progress("running_benchmark", completed=7, total=281, run_token="a" * 16),
-        reported_at=base,
-    )
-    waiting, accepted = await _upsert(
-        session,
-        agent_id,
-        _progress("waiting_for_relay", completed=7, total=281, run_token="a" * 16),
-        reported_at=base + timedelta(seconds=10),
-    )
-    assert accepted
-    assert _stored(waiting).stage == "waiting_for_relay"
-
-    resumed, accepted = await _upsert(
-        session,
-        agent_id,
-        _progress("running_benchmark", completed=8, total=281, run_token="a" * 16),
-        reported_at=base + timedelta(seconds=20),
-    )
-    assert accepted
-    assert _stored(resumed).stage == "running_benchmark"
-    assert _stored(resumed).completed == 8

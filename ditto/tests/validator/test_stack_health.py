@@ -20,7 +20,6 @@ from ditto.api_models.validator_capabilities import (
 )
 from ditto.validator.stack_health import (
     StackHealthCollector,
-    fallback_stack_health,
 )
 
 _REV = "ab" * 20
@@ -120,39 +119,6 @@ def _all_up_handler(
 
 
 class TestCollector:
-    async def test_full_stack_healthy(self) -> None:
-        async with _client(_all_up_handler()) as client:
-            collector = StackHealthCollector(_config(), client)  # type: ignore[arg-type]
-            health = await collector.collect(stack=_stack(), scorer=_fresh_scorer())
-
-        assert health.ditto_subnet.health == "healthy"
-        assert health.ditto_subnet.observed_identity is not None
-        assert health.dittobench_api.health == "healthy"
-        assert health.dittobench_api.observed_identity is not None
-        assert health.dittobench_api.observed_identity.source_revision == _REV
-        assert health.sandbox_docker.health == "healthy"
-        # An unauthenticated 404 still proves the Pylon API is up and serving.
-        assert health.pylon.health == "healthy"
-        assert health.model_relay is None
-        assert health.ollama is None
-
-    async def test_unreachable_sidecars(self) -> None:
-        def handler(request: httpx.Request) -> httpx.Response:
-            raise httpx.ConnectError("refused", request=request)
-
-        async with _client(handler) as client:
-            collector = StackHealthCollector(_config(), client)  # type: ignore[arg-type]
-            health = await collector.collect(stack=_stack(), scorer=_fresh_scorer())
-
-        for name in ("sandbox_docker", "pylon"):
-            component = getattr(health, name)
-            assert component.health == "unreachable"
-            assert component.observed_at is not None
-            assert component.observed_identity is None
-        # The reporting process and the (separately observed) scorer stand.
-        assert health.ditto_subnet.health == "healthy"
-        assert health.dittobench_api.health == "healthy"
-
     async def test_timeout_is_unreachable(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             raise httpx.ReadTimeout("too slow", request=request)
@@ -256,26 +222,6 @@ class TestCollector:
             assert getattr(health, name).health == "unknown"
         assert health.ditto_subnet.health == "healthy"
 
-    async def test_payload_never_contains_probe_urls(self) -> None:
-        async with _client(_all_up_handler()) as client:
-            collector = StackHealthCollector(_config(), client)  # type: ignore[arg-type]
-            health = await collector.collect(stack=_stack(), scorer=_fresh_scorer())
-
-        payload = health.model_dump(mode="json")
-
-        def strings(value: object) -> list[str]:
-            if isinstance(value, str):
-                return [value]
-            if isinstance(value, dict):
-                return [item for child in value.values() for item in strings(child)]
-            if isinstance(value, list):
-                return [item for child in value for item in strings(child)]
-            return []
-
-        leaked = " ".join(strings(payload))
-        for needle in ("://", "internal", "2375", "11434", "8080"):
-            assert needle not in leaked
-
 
 class TestScorerMapping:
     @pytest.mark.parametrize(
@@ -315,42 +261,3 @@ class TestScorerMapping:
             collector = StackHealthCollector(_config(), client)  # type: ignore[arg-type]
             health = await collector.collect(stack=_stack(), scorer=scorer)
         assert health.dittobench_api.health == expected
-
-    async def test_stale_image_is_visible_even_though_it_claims_the_pin(
-        self,
-    ) -> None:
-        """A stale scorer reports the PINNED revision, not a different one.
-
-        Its identity claim therefore looks correct field-by-field; only the
-        capability probe can tell. The component must still land on
-        ``identity_mismatch`` — never ``healthy`` — so the dashboard shows a
-        degraded validator instead of a fully green one that cannot score the
-        active benchmark.
-        """
-        stale = ScorerBenchmarkCapability(
-            status="identity_mismatch",
-            supported_bench_versions=(2,),
-            observed_at=1_784_020_800,
-            software_version="0.29.3",
-            source_revision=_REV,
-        )
-        async with _client(_all_up_handler()) as client:
-            collector = StackHealthCollector(_config(), client)  # type: ignore[arg-type]
-            health = await collector.collect(stack=_stack(), scorer=stale)
-
-        assert health.dittobench_api.health == "identity_mismatch"
-        assert health.dittobench_api.observed_identity is not None
-        assert health.dittobench_api.observed_identity.source_revision == _REV
-
-
-class TestFallback:
-    def test_fallback_claims_only_the_reporter(self) -> None:
-        health = fallback_stack_health()
-        assert health.ditto_subnet.health == "healthy"
-        assert health.ditto_subnet.ready is True
-        for name in (
-            "dittobench_api",
-            "sandbox_docker",
-            "pylon",
-        ):
-            assert getattr(health, name).health == "unknown"

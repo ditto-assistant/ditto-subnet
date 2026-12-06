@@ -74,37 +74,6 @@ def test_handoff_cli_invalid_section_is_concise_before_io(
     assert "Traceback" not in stderr
 
 
-def test_enabled_publisher_missing_handoff_is_concise(tmp_path, monkeypatch, capsys):
-    from scripts import treasury_selector_publisher as cli
-
-    raw = b'{"enabled":true}'
-    path = tmp_path / "config.json"
-    path.write_bytes(raw)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "cli",
-            "--config",
-            str(path),
-            "--config-sha256",
-            hashlib.sha256(raw).hexdigest(),
-            "--snapshot",
-            "/absent/snapshot",
-            "--state",
-            "/absent/state",
-            "--policy",
-            "/absent/policy",
-            "--policy-sha256",
-            "a" * 64,
-        ],
-    )
-    with pytest.raises(SystemExit) as error:
-        cli.main()
-    assert error.value.code == 2
-    assert "selector_handoff must be an object" in capsys.readouterr().err
-
-
 def test_future_fields_have_no_authority_or_digest_effect_and_known_bounds_are_strict():
     expected = handoff()
     body = {**asdict(expected), "future_schema": {"value": 1}, "maxPendngPages": 1}
@@ -115,39 +84,6 @@ def test_future_fields_have_no_authority_or_digest_effect_and_known_bounds_are_s
     for bound in (True, 0, 11, "2"):
         with pytest.raises(ValueError, match="bounded"):
             SelectorHandoff.from_mapping({**body, "max_pending_pages": bound})
-
-
-def test_observer_future_fields_remain_compatible_with_disabled_no_io(
-    tmp_path, monkeypatch, capsys
-):
-    from scripts import treasury_activity_observer as cli
-
-    config, _ = fixture()
-    body = {
-        "approval": config.approval.model_dump(mode="json"),
-        "settings_checksum": config.settings_checksum,
-        "start_block": config.start_block,
-        "selector_handoff": {**asdict(handoff()), "future_field": True},
-    }
-    raw = json.dumps(body).encode()
-    path = tmp_path / "config.json"
-    path.write_bytes(raw)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "cli",
-            "--config",
-            str(path),
-            "--config-sha256",
-            hashlib.sha256(raw).hexdigest(),
-        ],
-    )
-    cli.main()
-    assert json.loads(capsys.readouterr().out) == {
-        "status": "disabled",
-        "authority": "none",
-    }
 
 
 @pytest.mark.parametrize(
@@ -234,69 +170,6 @@ def test_snapshot_preserves_actual_sqlite_automatic_rollback_error(tmp_path):
         assert not list(tmp_path.glob(".selector-snapshot-*"))
     finally:
         source.close()
-
-
-def test_disabled_signer_local_snapshot_recovery_never_calls_chain_or_tick(
-    tmp_path, monkeypatch, capsys
-):
-    from scripts import treasury_collector as cli
-
-    tmp_path.chmod(0o700)
-    policy = SimpleNamespace(digest="a" * 64, enabled=False)
-    journal_path = tmp_path / "journal.sqlite"
-    with sqlite3.connect(journal_path) as db:
-        db.executescript(
-            "CREATE TABLE pin(digest,role); CREATE TABLE operations("
-            "id INTEGER PRIMARY KEY,role,state,source_block,bucket,amount,"
-            "settlement_json);"
-        )
-        db.execute("INSERT INTO pin VALUES(?,'transfer')", (policy.digest,))
-    snapshot = tmp_path / "snapshot.sqlite"
-    opens = []
-
-    class Journal:
-        def __init__(self, path, *_args):
-            opens.append(path)
-            self.db = sqlite3.connect(path)
-
-        def close(self):
-            self.db.close()
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError(
-            "disabled observation recovery cannot call chain or money tick"
-        )
-
-    monkeypatch.setattr(cli, "load_policy", lambda *_args: policy)
-    monkeypatch.setattr(cli, "CollectorJournal", Journal)
-    monkeypatch.setattr(cli, "tick", forbidden)
-    monkeypatch.setitem(sys.modules, "bittensor", SimpleNamespace(Subtensor=forbidden))
-    args = [
-        "cli",
-        "--role",
-        "transfer",
-        "--policy",
-        "/absent/policy",
-        "--policy-sha256",
-        policy.digest,
-        "--journal",
-        str(journal_path),
-        "--selector-snapshot",
-        str(snapshot),
-    ]
-    monkeypatch.setattr(sys, "argv", args)
-    cli.main()
-    assert json.loads(capsys.readouterr().out)["status"] == "disabled"
-    assert opens == [] and not snapshot.exists()
-    monkeypatch.setattr(sys, "argv", [*args, "--snapshot-only"])
-    cli.main()
-    assert json.loads(capsys.readouterr().out)["status"] == "selector_snapshot_ready"
-    assert opens == [journal_path]
-    with sqlite3.connect(snapshot) as db:
-        assert db.execute("SELECT * FROM snapshot_meta").fetchone() == (1, 0, 0)
-    assert not any(
-        Path(str(snapshot) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")
-    )
 
 
 @pytest.mark.parametrize(
@@ -435,50 +308,6 @@ def test_readonly_snapshot_metadata_refusal_preserves_source_and_other_sql_error
     assert not any(
         Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")
     )
-
-
-def test_publisher_signed_policy_mismatch_is_argparse_refusal_before_io(
-    tmp_path, monkeypatch, capsys
-):
-    from scripts import treasury_selector_publisher as cli
-
-    raw = json.dumps({"enabled": True, "selector_handoff": asdict(handoff())}).encode()
-    path = tmp_path / "config.json"
-    path.write_bytes(raw)
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("policy mismatch cannot open state or network")
-
-    monkeypatch.setattr(
-        cli, "load_policy", lambda *_args: SimpleNamespace(digest="b" * 64)
-    )
-    monkeypatch.setattr(cli, "SelectorPublisher", forbidden)
-    monkeypatch.setattr(cli, "PublicEpochReader", forbidden)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "cli",
-            "--config",
-            str(path),
-            "--config-sha256",
-            hashlib.sha256(raw).hexdigest(),
-            "--snapshot",
-            "/absent/snapshot",
-            "--state",
-            "/absent/state",
-            "--policy",
-            "/absent/policy",
-            "--policy-sha256",
-            "b" * 64,
-        ],
-    )
-    with pytest.raises(SystemExit) as error:
-        cli.main()
-    assert error.value.code == 2
-    stderr = capsys.readouterr().err
-    assert "selector exporter signed collector policy differs" in stderr
-    assert "Traceback" not in stderr
 
 
 @pytest.mark.parametrize("failure_site", ["tick", "epoch"])

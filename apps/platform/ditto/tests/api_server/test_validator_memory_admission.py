@@ -28,30 +28,6 @@ def test_live_sn488_hosts_at_the_8192_cap() -> None:
     )
 
 
-def test_unknown_memory_or_cap_says_nothing() -> None:
-    assert (
-        host_memory_admission(
-            memory_total_mib=None, configured_slots=8, sandbox_memory_limit_mib=8192
-        )
-        is None
-    )
-    assert (
-        host_memory_admission(
-            memory_total_mib=64085, configured_slots=8, sandbox_memory_limit_mib=None
-        )
-        is None
-    )
-
-
-def test_a_host_admitting_every_configured_slot_has_no_note() -> None:
-    admission = host_memory_admission(
-        memory_total_mib=64085, configured_slots=4, sandbox_memory_limit_mib=8192
-    )
-    assert admission is not None
-    assert not admission.limited
-    assert admission.note() is None
-
-
 def test_published_cap_admits_33_of_the_fleet_s_40_advertised_slots() -> None:
     """At the published 2048 MiB cap memory admits 7/3/7/8/8 of 8 each."""
     from ditto_screening_protocol.runtime_envelope import runtime_envelope

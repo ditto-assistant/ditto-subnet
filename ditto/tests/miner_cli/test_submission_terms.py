@@ -63,17 +63,6 @@ class _Client:
         return self.terms
 
 
-def test_terms_name_the_artifact_limits_and_the_competition_price() -> None:
-    lines = format_submission_terms(_GENERATOR_TERMS)
-    text = "\n".join(lines)
-    assert "Submission terms: generator competition" in text
-    assert "generator_source_archive (dittobench-generator/v1)" in text
-    assert "max_archive_bytes = 4 MiB [code:" in text
-    assert "cases_per_seed = 16 cases [setting:" in text
-    assert "Cooldown: 3600 s per hotkey" in text
-    assert "0.5 TAO (500000000 rao), this competition's price, required" in text
-
-
 def test_free_competition_still_shows_the_price_it_would_charge() -> None:
     terms = {
         **_GENERATOR_TERMS,

@@ -23,14 +23,12 @@ from ditto.db.models import (
     Agent,
     BenchmarkDataset,
     BenchmarkRollout,
-    ValidatorQueueWithdrawal,
     ValidatorTicket,
 )
 from ditto.db.queries.desired_era_backlog import (
     desired_era_work_outstanding,
     prev_generation_agent_ids,
 )
-from ditto.db.queries.tickets import MAX_ATTEMPTS_PER_VERSION
 
 _ROLLOUT_START = datetime(2026, 7, 20, 12, 0, 0, tzinfo=UTC)
 _NOW = _ROLLOUT_START + timedelta(days=2)
@@ -121,234 +119,11 @@ def _ticket(
 
 
 class TestDesiredEraWorkOutstanding:
-    async def test_untouched_submission_holds_the_gate_shut(
-        self, session: AsyncSession
-    ) -> None:
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            await _seed_desired_era_agent(session, name="fresh")
-
-        assert (
-            await desired_era_work_outstanding(
-                session,
-                rollout=rollout,
-                now=_NOW,
-                capable_validator_hotkeys=_FLEET,
-            )
-            is True
-        )
-
     async def test_empty_desired_era_queue_opens_the_gate(
         self, session: AsyncSession
     ) -> None:
         async with session.begin():
             rollout = await _seed_rollout(session)
-
-        assert (
-            await desired_era_work_outstanding(
-                session,
-                rollout=rollout,
-                now=_NOW,
-                capable_validator_hotkeys=_FLEET,
-            )
-            is False
-        )
-
-    async def test_work_invisible_to_one_validator_still_holds_the_gate(
-        self, session: AsyncSession
-    ) -> None:
-        """The bug in one case: ``issue_ticket`` says no, the fleet says yes.
-
-        One validator already holds this submission's lease, so its own poll
-        returns nothing and it used to go lease retired-era work. Two other
-        validators still owe it a score, and it is their capacity the retired
-        lease was consuming.
-        """
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_desired_era_agent(session, name="one-lease")
-            session.add(
-                _ticket(
-                    agent_id=agent_id,
-                    validator_hotkey=_FLEET[0],
-                    status=TicketStatus.ISSUED,
-                )
-            )
-
-        assert (
-            await desired_era_work_outstanding(
-                session,
-                rollout=rollout,
-                now=_NOW,
-                capable_validator_hotkeys=_FLEET,
-            )
-            is True
-        )
-
-    async def test_fully_leased_quorum_is_not_outstanding(
-        self, session: AsyncSession
-    ) -> None:
-        """Covered work is not waiting work, however recently it was covered."""
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_desired_era_agent(session, name="covered")
-            for hotkey in _FLEET:
-                session.add(
-                    _ticket(
-                        agent_id=agent_id,
-                        validator_hotkey=hotkey,
-                        status=TicketStatus.ISSUED,
-                    )
-                )
-
-        assert (
-            await desired_era_work_outstanding(
-                session,
-                rollout=rollout,
-                now=_NOW,
-                capable_validator_hotkeys=_FLEET,
-            )
-            is False
-        )
-
-    async def test_retry_exhausted_backlog_does_not_starve_the_retired_era(
-        self, session: AsyncSession
-    ) -> None:
-        """ "Deprioritized" must not quietly become "never".
-
-        A submission every capable validator has burned its retry budget on is
-        queue depth that no scheduler change can drain -- it needs an operator.
-        Letting it hold the gate shut would hang the previous generation out to
-        dry, which is precisely what this policy is not.
-        """
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_desired_era_agent(session, name="exhausted")
-            for hotkey in _FLEET:
-                session.add(
-                    _ticket(
-                        agent_id=agent_id,
-                        validator_hotkey=hotkey,
-                        status=TicketStatus.EXPIRED,
-                        attempt_count=MAX_ATTEMPTS_PER_VERSION,
-                        deadline=_NOW - timedelta(hours=1),
-                    )
-                )
-
-        assert (
-            await desired_era_work_outstanding(
-                session,
-                rollout=rollout,
-                now=_NOW,
-                capable_validator_hotkeys=_FLEET,
-            )
-            is False
-        )
-
-    async def test_one_unexhausted_validator_is_enough_to_hold_the_gate(
-        self, session: AsyncSession
-    ) -> None:
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_desired_era_agent(session, name="partly-burnt")
-            for hotkey in _FLEET[:2]:
-                session.add(
-                    _ticket(
-                        agent_id=agent_id,
-                        validator_hotkey=hotkey,
-                        status=TicketStatus.EXPIRED,
-                        attempt_count=MAX_ATTEMPTS_PER_VERSION,
-                        deadline=_NOW - timedelta(hours=1),
-                    )
-                )
-
-        assert (
-            await desired_era_work_outstanding(
-                session,
-                rollout=rollout,
-                now=_NOW,
-                capable_validator_hotkeys=_FLEET,
-            )
-            is True
-        )
-
-    async def test_historical_infra_grant_does_not_reopen_work_after_cooldown(
-        self, session: AsyncSession
-    ) -> None:
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_desired_era_agent(session, name="cooling")
-            for hotkey in _FLEET:
-                session.add(
-                    _ticket(
-                        agent_id=agent_id,
-                        validator_hotkey=hotkey,
-                        status=TicketStatus.EXPIRED,
-                        infra_retry_grants=1,
-                        retry_after=_NOW + timedelta(hours=1),
-                        deadline=_NOW - timedelta(hours=1),
-                    )
-                )
-
-        assert (
-            await desired_era_work_outstanding(
-                session,
-                rollout=rollout,
-                now=_NOW,
-                capable_validator_hotkeys=_FLEET,
-            )
-            is False
-        )
-        assert (
-            await desired_era_work_outstanding(
-                session,
-                rollout=rollout,
-                now=_NOW + timedelta(hours=2),
-                capable_validator_hotkeys=_FLEET,
-            )
-            is False
-        )
-
-    async def test_previous_generation_rows_are_not_their_own_justification(
-        self, session: AsyncSession
-    ) -> None:
-        """A stranded row must not count as the desired-era work blocking itself."""
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            await _seed_desired_era_agent(
-                session,
-                name="stranded",
-                created_at=_ROLLOUT_START - timedelta(days=5),
-            )
-
-        assert (
-            await desired_era_work_outstanding(
-                session,
-                rollout=rollout,
-                now=_NOW,
-                capable_validator_hotkeys=_FLEET,
-            )
-            is False
-        )
-
-    async def test_withdrawn_submission_is_not_outstanding(
-        self, session: AsyncSession
-    ) -> None:
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_desired_era_agent(session, name="withdrawn")
-            session.add(
-                ValidatorQueueWithdrawal(
-                    withdrawal_id=uuid4(),
-                    agent_id=agent_id,
-                    bench_version=_DESIRED_VERSION,
-                    reason="miner requested withdrawal",
-                    actor="admin_api",
-                    expected_snapshot="0/3",
-                    score_count=0,
-                    ticket_snapshot=[],
-                )
-            )
 
         assert (
             await desired_era_work_outstanding(

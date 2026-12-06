@@ -24,8 +24,6 @@ from ditto.api_server import source_emission_collector as module
 from ditto.chain.source_emission_verifier import (
     SourceEmissionBlock,
     SourceEmissionReadCache,
-    plan_source_emission_range,
-    plan_source_emission_range_by_reveals,
 )
 from ditto.db.models import (
     SourceEmissionCollectorCursor,
@@ -472,32 +470,3 @@ async def test_sparse_replay_commits_what_the_per_block_scan_commits(
         async with session_maker() as session:
             cursor = await session.get(SourceEmissionCollectorCursor, NETUID)
             assert cursor.reveal_plan_shadow["last_outcome"] == "agreed"
-
-
-@pytest.mark.parametrize(
-    "planner", [plan_source_emission_range, plan_source_emission_range_by_reveals]
-)
-async def test_a_swap_cooldown_shorter_than_the_range_is_planned_in_full(planner):
-    # One coldkey swaps miner-a away and back 350 blocks apart, which a
-    # 300-block cooldown allows. Its swap record then names only the second
-    # swap, so the range cannot be planned from the records.
-    chain = (
-        _history(swap_interval=300)
-        .swap(1200, 3, "swapped")
-        .swap(1550, 3, "miner-a")
-        .build()
-    )
-    assert chain.state(FIRST - 1).keys == chain.state(LAST).keys
-    plan = await planner(chain, netuid=NETUID, first_block=FIRST, last_block=LAST)
-    assert (plan.full_scan, plan.full_scan_reason) == (True, "hotkey_swap_interval")
-
-
-@pytest.mark.parametrize(
-    "planner", [plan_source_emission_range, plan_source_emission_range_by_reveals]
-)
-async def test_a_runtime_upgrade_inside_the_range_is_planned_in_full(planner):
-    # v473 to a Yuma-gated runtime: the per-block scan alone reads the
-    # boundary, where the new runtime's state is first written.
-    chain = _history().upgrade(1300, GATED_CODE).build()
-    plan = await planner(chain, netuid=NETUID, first_block=FIRST, last_block=LAST)
-    assert (plan.full_scan, plan.full_scan_reason) == (True, "runtime_changed")

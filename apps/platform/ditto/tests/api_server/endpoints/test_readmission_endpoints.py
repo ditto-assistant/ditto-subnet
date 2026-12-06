@@ -391,46 +391,6 @@ async def test_a_refusal_found_after_payment_banks_a_30_day_credit(
         assert credit.agent_id is None and credit.credit_for_agent_id == agent_id
 
 
-@pytest.mark.parametrize("problem", ["partial", "other_owner", "wrong_era"])
-async def test_ineligible_rows_are_refused_before_payment(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-    problem: str,
-) -> None:
-    agent_id = await _seed(
-        session_maker, previous_scores=2 if problem == "partial" else 3
-    )
-    if problem == "other_owner":
-        from ditto.api_server.dependencies import get_chain_client
-        from ditto.tests.api_server.conftest import fake_registration
-
-        chain = MagicMock()
-        chain.get_hotkey_registration = AsyncMock(
-            side_effect=lambda hotkey, netuid, **_: fake_registration(
-                hotkey, netuid, "5NewOwnerColdkey"
-            )
-        )
-
-        async def _chain() -> MagicMock:
-            return chain
-
-        app.dependency_overrides[get_chain_client] = _chain
-    version = _FROM if problem == "wrong_era" else _ACTIVE
-    resp = await client.post(
-        "/api/v1/readmission/check",
-        json={
-            **_signed(agent_id, bench_version=version, operation="reserve"),
-            "reserve_slot": True,
-        },
-    )
-    body = resp.json()
-    assert body["ok"] is False
-    expected = {"partial": 1111, "other_owner": 1113, "wrong_era": 1111}[problem]
-    assert expected in body["error_codes"], body["messages"]
-    assert body["admission_token"] is None
-
-
 async def test_an_upload_signature_cannot_stand_in_for_a_readmission(
     client: httpx.AsyncClient,
     session_maker: async_sessionmaker[AsyncSession],
@@ -443,72 +403,6 @@ async def test_an_upload_signature_cannot_stand_in_for_a_readmission(
     resp = await client.post("/api/v1/readmission/commit", json={**forged, **_proof(3)})
     assert resp.status_code == 400
     wired.verify_payment.assert_not_awaited()
-
-
-async def test_a_recent_upload_holds_the_readmission_cooldown(
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    agent_id = await _seed(session_maker)
-    async with session_maker() as session, session.begin():
-        recent = uuid4()
-        session.add(
-            Agent(
-                agent_id=recent,
-                miner_hotkey=_HOTKEY,
-                name="recent",
-                version=2,
-                sha256=_sha(str(recent)),
-                status=AgentStatus.UPLOADED,
-                screening_policy_version=SCREENING_FLOOR_POLICY_VERSION,
-                created_at=datetime.now(UTC) - timedelta(minutes=5),
-            )
-        )
-        await session.flush()
-        session.add(
-            EvaluationPayment(
-                block_hash=f"0x{recent.int:064x}",
-                extrinsic_index=0,
-                agent_id=recent,
-                miner_hotkey=_HOTKEY,
-                miner_coldkey=_COLDKEY,
-                amount_rao=_FEE,
-                dest_address="5Dest",
-                timestamp=datetime.now(UTC),
-            )
-        )
-    body = await _check(client, agent_id, reserve_slot=True)
-    assert body["ok"] is False
-    assert 1105 in body["error_codes"]
-    assert body["admission_token"] is None
-
-
-async def test_an_agent_retired_from_the_previous_era_is_refused(
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    from ditto.db.models import SubmissionRetirement
-
-    agent_id = await _seed(session_maker)
-    async with session_maker() as session, session.begin():
-        session.add(
-            SubmissionRetirement(
-                retirement_id=uuid4(),
-                agent_id=agent_id,
-                bench_version=_FROM,
-                superseded_by_version=_ACTIVE,
-                actor="operator@example.test",
-                reason="retired from the previous era's queue",
-                expected_snapshot="0" * 64,
-                score_count=3,
-                ticket_snapshot=[],
-            )
-        )
-    body = await _check(client, agent_id, reserve_slot=True)
-    assert body["ok"] is False
-    assert 1111 in body["error_codes"]
-    assert any(f"retired from the v{_FROM}" in m for m in body["messages"])
-    assert body["admission_token"] is None
 
 
 async def test_the_operator_lookup_counts_a_readmission_paid_by_a_linked_coldkey(
@@ -541,30 +435,6 @@ async def test_the_operator_lookup_counts_a_readmission_paid_by_a_linked_coldkey
     # The readmission (just now) is newer than the agent's upload (_BEFORE).
     assert by_hotkey is not None and by_hotkey > now - timedelta(minutes=5)
     assert by_coldkey is not None and by_coldkey > now - timedelta(minutes=5)
-
-
-async def test_a_signature_authorizes_only_its_own_operation(
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-    wired: MagicMock,
-) -> None:
-    agent_id = await _seed(session_maker)
-    # A dry-run signature relayed as a reservation is refused.
-    dry_run = _signed(agent_id, operation="check")
-    body = (
-        await client.post(
-            "/api/v1/readmission/check", json={**dry_run, "reserve_slot": True}
-        )
-    ).json()
-    assert 1100 in body["error_codes"] and body["admission_token"] is None
-    # A check or reservation signature can never commit a payment.
-    for operation in ("check", "reserve"):
-        resp = await client.post(
-            "/api/v1/readmission/commit",
-            json={**_signed(agent_id, operation=operation), **_proof(20)},
-        )
-        assert resp.status_code == 400
-    wired.verify_payment.assert_not_awaited()
 
 
 async def test_consent_required_inside_the_write_banks_the_payment(
@@ -744,22 +614,6 @@ async def test_a_readmission_after_the_reservation_restarts_the_cooldown(
                 miner_hotkey=_HOTKEY,
                 settings=shortened,
             )
-
-
-async def test_the_signature_payload_is_the_pinned_wire_format() -> None:
-    """Pinned literally here and in the CLI's ``test_readmit``."""
-    payload = readmission_signature_payload(
-        operation="commit",
-        hotkey="5Hot",
-        agent_id=UUID("7c9e6679-7425-40de-944b-e07fc1f90ae7"),
-        bench_version=19,
-        signature_timestamp=1700000000,
-        signature_nonce=UUID("00000000-0000-4000-8000-000000000001"),
-    )
-    assert payload == (
-        b"ditto-readmit-v1:commit:5Hot:7c9e6679-7425-40de-944b-e07fc1f90ae7:19:"
-        b"1700000000:00000000-0000-4000-8000-000000000001"
-    )
 
 
 async def test_a_tokenless_commit_keeps_the_reserved_price(

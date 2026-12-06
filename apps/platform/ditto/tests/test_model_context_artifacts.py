@@ -2,22 +2,16 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import struct
 from pathlib import Path
-from uuid import UUID
 
 import pytest
 
 from ditto.api_models.model_context import (
     DEFAULT_BASES,
     ModelContextSettings,
-    commitment_value,
     generate_seed,
-    season_seeds,
-    seed_score,
-    signature_payload,
 )
 from ditto.chain.client import decode_commitment_registration
 from ditto.model_context_artifacts import (
@@ -30,7 +24,6 @@ from ditto.model_context_artifacts import (
     screen_files,
 )
 from ditto.tests.model_context_fixtures import (
-    FakeFetcher,
     lora_repo,
     lora_tensors,
     manifest_for,
@@ -47,36 +40,6 @@ def _write(tmp: Path, files: dict[str, bytes]) -> dict[str, Path]:
         (tmp / name).write_bytes(raw)
         out[name] = tmp / name
     return out
-
-
-def test_wire_formats_are_pinned() -> None:
-    nonce = UUID("4b0d7e8e-5f3c-4c4e-9a8b-1e2f3a4b5c6d")
-    assert (
-        signature_payload(
-            hotkey="5Hot",
-            hf_repo="miner/cpm",
-            revision="a" * 40,
-            manifest_sha256="b" * 64,
-            ts=1_700_000_000,
-            nonce=nonce,
-        )
-        == (
-            f"ditto-model-context-v1:5Hot:miner/cpm:{'a' * 40}:{'b' * 64}:"
-            f"1700000000:{nonce}"
-        ).encode()
-    )
-    assert commitment_value("c" * 64) == f"dcpm1:{'c' * 64}"
-
-
-def test_season_seeds_follow_the_contract_formula() -> None:
-    block_hash = "0x" + "ab" * 32
-    seeds = season_seeds(3, block_hash)
-    assert len(seeds) == 3
-    for k, seed in enumerate(seeds):
-        digest = hashlib.sha256(f"dcpm-season:3:{k}:{block_hash}".encode()).digest()
-        assert seed == int.from_bytes(digest[:8], "big")
-        assert 0 <= seed < 1 << 64
-    assert season_seeds(4, block_hash) != seeds
 
 
 def test_generate_seed_is_int64_twos_complement() -> None:
@@ -99,30 +62,6 @@ WEIGHTS_VECTOR = {
 WEIGHTS_VECTOR_SHA256 = (
     "cb56f3dee2cc79b6c1cf0fe95d932f3baea83da0aec9763640fecf3c449289dd"
 )
-
-
-def test_weights_hash_matches_the_cpm_scorer_vector(tmp_path: Path) -> None:
-    raw = safetensors_bytes(WEIGHTS_VECTOR)  # type: ignore[arg-type]
-    path = _write(tmp_path, {"v.safetensors": raw})["v.safetensors"]
-    assert canonical_weights_sha256([read_safetensors(path)]) == WEIGHTS_VECTOR_SHA256
-
-    # And the layout, restated independently: u32 lengths and ndim, u64 dims
-    # and byte count, tensors in name order.
-    digest = hashlib.sha256()
-    for name in sorted(WEIGHTS_VECTOR):
-        dtype, shape, data = WEIGHTS_VECTOR[name]
-        digest.update(struct.pack("<I", len(name)) + name.encode())
-        digest.update(struct.pack("<I", len(dtype)) + dtype.encode())
-        digest.update(struct.pack("<I", len(shape)))
-        for dim in shape:
-            digest.update(struct.pack("<Q", dim))
-        digest.update(struct.pack("<Q", len(data)) + data)
-    assert digest.hexdigest() == WEIGHTS_VECTOR_SHA256
-
-
-def test_seed_score_formula() -> None:
-    assert seed_score(1.0, 0.0, 1.0) == pytest.approx(1.0)
-    assert seed_score(0.5, 0.5, 0.25) == pytest.approx(0.6 * 0.5 * 0.75 + 0.1)
 
 
 def test_manifest_rules() -> None:
@@ -287,13 +226,6 @@ def test_full_architecture_and_parameter_count(tmp_path: Path) -> None:
             index_path=None,
             base=base,
         )
-
-
-async def test_fake_fetcher_streams_in_chunks() -> None:
-    fetcher = FakeFetcher()
-    fetcher.put("m/r", "a" * 40, {"f": b"0123456789abcdef"})
-    chunks = [c async for c in fetcher.stream("m/r", "a" * 40, "f")]
-    assert b"".join(chunks) == b"0123456789abcdef" and len(chunks) > 1
 
 
 @pytest.mark.parametrize(

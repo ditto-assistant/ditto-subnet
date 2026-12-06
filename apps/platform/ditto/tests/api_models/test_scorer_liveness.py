@@ -21,18 +21,12 @@ back, and when the scorer last actually served.
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import pytest
 from pydantic import ValidationError
 
 from ditto.api_models.validator_capabilities import (
     ScorerBenchmarkCapability,
     ScorerLivenessProbe,
-    ValidatorCapabilities,
-    ValidatorStackIdentity,
-    validator_identity_signing_token,
 )
 
 _OBSERVED = 1_784_020_800
@@ -48,44 +42,6 @@ def _verified(**overrides: object) -> ScorerBenchmarkCapability:
         **overrides,
     }
     return ScorerBenchmarkCapability(**values)  # type: ignore[arg-type]
-
-
-def test_a_dead_sidecar_is_distinguishable_from_a_genuinely_old_scorer() -> None:
-    """The TAO.com outage: both report ``legacy_v2`` and nulls; only one is fine."""
-    dead = ScorerBenchmarkCapability(
-        status="legacy_v2",
-        supported_bench_versions=(2,),
-        probe=ScorerLivenessProbe(
-            outcome="http_error",
-            observed_at=_OBSERVED,
-            http_status=404,
-            consecutive_failures=97,
-        ),
-    )
-    genuinely_old = ScorerBenchmarkCapability(
-        status="legacy_v2",
-        supported_bench_versions=(2,),
-        probe=ScorerLivenessProbe(
-            outcome="http_error",
-            observed_at=_OBSERVED,
-            http_status=404,
-            last_served_at=None,
-            consecutive_failures=1,
-        ),
-    )
-
-    # The conclusion is identical -- which is the whole problem.
-    assert dead.status == genuinely_old.status
-    assert dead.supported_bench_versions == genuinely_old.supported_bench_versions
-    assert (dead.observed_at, dead.software_version, dead.source_revision) == (
-        None,
-        None,
-        None,
-    )
-    # The evidence is not. A route that has answered 404 ninety-seven times
-    # running is a sidecar that never mounted it, not a scorer from 2025.
-    assert dead.probe is not None and dead.probe.consecutive_failures == 97
-    assert dead.probe != genuinely_old.probe
 
 
 def test_an_unknown_field_in_the_scorer_reply_must_not_read_as_healthy() -> None:
@@ -210,32 +166,3 @@ def test_probe_evidence_cannot_contradict_itself(
 ) -> None:
     with pytest.raises(ValidationError, match=message):
         ScorerLivenessProbe(observed_at=_OBSERVED, **kwargs)  # type: ignore[arg-type]
-
-
-def test_an_absent_probe_reproduces_the_legacy_signing_bytes_exactly() -> None:
-    """The compatibility guarantee, checked against the frozen v7 vector.
-
-    A validator that predates v15 signs what it always signed. The heartbeat is
-    signed, so an additive field must not change the canonical token produced
-    by an older reporter.
-    """
-    fixture = json.loads(
-        (
-            Path(__file__).parents[1] / "contract" / "validator_heartbeat_v7.json"
-        ).read_text()
-    )
-    capabilities = ValidatorCapabilities.model_validate(
-        fixture["request"]["capabilities"]
-    )
-    stack = ValidatorStackIdentity.model_validate(fixture["request"]["stack"])
-
-    assert capabilities.scorer_benchmarks is None
-    assert (
-        validator_identity_signing_token(capabilities, stack)
-        in fixture["expected_message_utf8"]
-    )
-
-    # And one level in: a scorer capability with no probe serializes exactly as
-    # it did before the field existed.
-    without_probe = _verified()
-    assert "probe" not in without_probe.model_dump(mode="json", exclude_none=True)

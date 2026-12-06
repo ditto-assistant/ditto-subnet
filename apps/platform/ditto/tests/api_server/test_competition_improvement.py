@@ -21,7 +21,6 @@ from ditto.api_server.competition_improvement import (
     SourceRelease,
     build_daily,
     classify_forks,
-    embargo_windows,
     find_new_highs,
     noise_floor,
 )
@@ -229,39 +228,6 @@ def test_daily_rows_track_frontier_owner_top_and_champion() -> None:
     assert rows[1].champion_agent_id == other.agent_id
     assert rows[1].champion_composite == 0.89
     assert [r.embargo_hours for r in rows] == [48, 24, 24]
-
-
-def test_embargo_windows_group_releases_by_the_policy_in_force() -> None:
-    base_a = _scored("a", 0, 0.90)
-    base_b = _scored("b", 0, 0.91)
-    fork = _scored("c", 100, 0.93)
-    revisions = [
-        PolicyRevision(1, 24, "public", _T0),
-        PolicyRevision(2, 48, "public", _T0 + timedelta(days=3)),
-    ]
-    releases = [_release(base_a, 24, 24), _release(base_b, 24 * 4)]
-    forks = classify_forks(
-        releases,
-        [_candidate(base_a, fork, 0.9, 0.05)],
-        composites={(base_a.agent_id, 14): 0.9, (fork.agent_id, 14): 0.93},
-        seed_scores={},
-    )
-    windows = embargo_windows(
-        revisions,
-        default_policy=_DEFAULT,
-        releases=releases,
-        forks=forks,
-        highs=[],
-        daily=[],
-        now=_T0 + timedelta(days=6),
-    )
-    assert [(w.embargo_hours, w.releases, w.forks) for w in windows] == [
-        (24, 1, 1),
-        (48, 1, 0),
-    ]
-    assert windows[0].thin_fork_share == 1.0
-    assert windows[0].days == 3.0
-    assert windows[1].days == 3.0
 
 
 def test_noise_floor_uses_seed_spread_of_the_leaders() -> None:

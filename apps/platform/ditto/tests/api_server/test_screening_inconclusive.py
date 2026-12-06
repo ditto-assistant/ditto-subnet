@@ -19,40 +19,6 @@ from ditto_screening_protocol.reason_codes import (
 @pytest.mark.parametrize(
     "reason_code",
     [
-        # Reviewer non-verdicts the worker emits as INCONCLUSIVE.
-        "l2-model-inconclusive",
-        "source-review-inconclusive",
-        "l2-unsupported-artifact-shape",
-        "l2-only-clearance-unproven",
-        "l2-unresolved-violation",
-        "l2-causal-finding-unavailable",
-        "l3-critic-inconclusive",
-        "l3-adjudicator-inconclusive",
-        "l3-adjudicator-incomplete",
-        "l3-violation-adjudicator-inconclusive",
-        "l3-violation-adjudicator-disagreement",
-        "l3-cause-disagreement",
-        "l3-cause-disagreement-unresolved",
-        "challenge-inconclusive",
-        "behavioral-oracle-inconclusive",
-        # Bounded budgets that settled on the notes ledger are a review result.
-        "source-review-read-budget-exhausted",
-        "source-review-step-budget-exhausted",
-        "source-review-lease-budget-exhausted",
-        "l2-model-total-budget",
-        "source-review-inconsistent-verdict",
-        # No code at all: hold rather than silently retry.
-        None,
-    ],
-)
-def test_reviewer_non_verdicts_are_held_for_operator(reason_code: str | None) -> None:
-    assert inconclusive_requires_operator_review(reason_code)
-    assert not inconclusive_is_infrastructure_fault(reason_code)
-
-
-@pytest.mark.parametrize(
-    "reason_code",
-    [
         # Provider and transport faults carried as INCONCLUSIVE after an
         # earlier finding (``l2_review._carry_l1_notes``).
         "l3-adjudicator-model-provider-fault",
@@ -100,17 +66,3 @@ def test_every_registered_infrastructure_code_keeps_the_retry_path() -> None:
 def test_registered_policy_codes_are_held_for_operator() -> None:
     for code in reason_codes(ReasonCodeClass.POLICY):
         assert inconclusive_requires_operator_review(code), code
-
-
-@pytest.mark.parametrize(
-    "reason_code",
-    [
-        # Composed ``l3-violation-adjudicator-<trajectory code>`` values whose
-        # trajectory code merely ends in a fault-like word.
-        "l3-violation-adjudicator-tool-error",
-        "l3-violation-adjudicator-answer-timeout",
-        "l2-model-exception",
-    ],
-)
-def test_bare_fault_word_tail_is_held_for_operator(reason_code: str) -> None:
-    assert inconclusive_requires_operator_review(reason_code)

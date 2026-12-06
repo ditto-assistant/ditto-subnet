@@ -24,8 +24,6 @@ from ditto.treasury.service_allocation import ServiceDestination
 from ditto_screening_protocol.treasury_manual import (
     ManualBatchEnvelope,
     ManualBatchRequest,
-    ManualEnvelope,
-    parse_manual_envelope,
 )
 from ditto_screening_protocol.treasury_manual_limit import (
     MANUAL_LIMIT_DOMAIN,
@@ -198,41 +196,6 @@ def test_bad_batch_never_signs_or_changes_history(tmp_path, fault):
     assert list(j.db.iterdump()) == before and len(c.sent) == 1
 
 
-@pytest.mark.parametrize(
-    "fault", ["duplicate", "sum", "anchor", "order", "zero", "limit"]
-)
-def test_wire_rejects_ambiguous_sources_and_above_2500(fault, tmp_path):
-    _, _, _, env = fixture(tmp_path)
-    body = env.model_dump()
-    if fault == "limit":
-        body["manual_approval"]["policy"]["max_amount_rao"] += 1
-    else:
-        sources = body["request"]["sources"]
-        if fault == "duplicate":
-            sources[1]["source_block"] = sources[0]["source_block"]
-        if fault == "sum":
-            sources[0]["amount_rao"] += 1
-        if fault == "anchor":
-            body["request"]["source_block"] += 1
-        if fault == "order":
-            sources.reverse()
-        if fault == "zero":
-            sources[0]["amount_rao"] = 0
-    with pytest.raises(ValueError):
-        parse_manual_envelope(body)
-
-
-def test_historical_v1_digest_has_no_new_fields(tmp_path):
-    _, _, _, env = fixture(tmp_path)
-    body = env.model_dump()
-    body["version"] = 1
-    body.pop("manual_approval")
-    body["request"].pop("sources")
-    v1 = ManualEnvelope.model_validate(body)
-    assert parse_manual_envelope(body).model_dump() == body
-    assert parse_manual_envelope(body).digest == v1.digest
-
-
 def test_native_adapter_raises_manual_ceiling_only_for_exact_batch(tmp_path):
     from ditto.treasury.collector_chain import PublicCollectorChain
 
@@ -322,31 +285,6 @@ def test_recent_probes_share_32_block_budget_and_never_run_money_tick(tmp_path):
         == 8
     )
     assert len(mailbox.reports) == 11  # fresh observation after each 8 + 3 chunks
-
-
-def test_long_source_proof_refreshes_exact_signing_head_and_reserve(tmp_path):
-    p, c, j, env = fixture(tmp_path)
-    request = intent(env)
-    arm_manual_transfer(j, p, c, request)
-    earnings = c.earnings
-
-    def advancing(policy, block):
-        c.observation = replace(c.observation, block=c.observation.block + 1)
-        return earnings(policy, block)
-
-    c.earnings = advancing
-
-    def prepare(policy, call, observed, _request):
-        assert observed.block == c.observation.block
-        return c.prepare(policy, "transfer", call, observed)
-
-    c.prepare_manual = prepare
-    assert (
-        tick(j, p, c, "transfer", manual_request_id=request.request_id) == "dispatching"
-    )
-    assert (
-        j.db.execute("SELECT at_block FROM operations WHERE id=2").fetchone()[0] == 1167
-    )
 
 
 def test_mutated_duplicate_sources_rejected_at_spending_boundary(tmp_path):

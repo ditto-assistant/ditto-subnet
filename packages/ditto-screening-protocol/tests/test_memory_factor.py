@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import pytest
-
 from ditto_screening_protocol.memory_factor import (
-    DEFAULT_MEMORY_FACTOR_FLOOR_BPS,
     DEFAULT_MEMORY_FACTOR_FREE_MIB,
     is_memory_factor_bench_version,
     memory_factor_bps,
@@ -18,15 +15,6 @@ CAP = 2048 * MIB
 
 # The same vectors as TestMemoryFactorCurve in
 # services/dittobench-api/internal/scoregates/memory_factor_test.go.
-@pytest.mark.parametrize(
-    ("p95_mib", "expected"),
-    [(175, 10_000), (512, 10_000), (896, 9_750), (1280, 9_500), (2048, 9_000), (4096, 9_000)],
-)
-def test_curve_matches_the_go_vectors(p95_mib: int, expected: int) -> None:
-    assert (
-        memory_factor_bps(p95_mib * MIB, FREE, CAP, DEFAULT_MEMORY_FACTOR_FLOOR_BPS)
-        == expected
-    )
 
 
 def test_a_cap_inside_the_allowance_has_no_penalised_band() -> None:

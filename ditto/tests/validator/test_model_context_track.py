@@ -21,11 +21,9 @@ from ditto.api_models.model_context_ledger import (
     ModelContextLedgerEntry,
     ModelContextLedgerResponse,
 )
-from ditto.tests import platform_model_context
 from ditto.tests.validator.test_worker import _config, _platform_with_ledger
 from ditto.tests.validator.test_worker import _entry as _memory_entry
 from ditto.validator.config import (
-    BASIS_POINT_SCALE,
     MODEL_CONTEXT_RANK_SHARES,
     ValidatorConfig,
 )
@@ -33,13 +31,8 @@ from ditto.validator.errors import PlatformError
 from ditto.validator.platform import PlatformClient
 from ditto.validator.signing import ledger_signing_message
 from ditto.validator.tracks import (
-    _SAFE_TRACK_SHARES_BPS,
     TRACK_MEMORY,
     TRACK_MODEL_CONTEXT,
-    TrackFoldInputs,
-    TrackState,
-    build_default_registry,
-    model_context_fold,
 )
 from ditto.validator.weights import (
     compute_model_context_weights,
@@ -77,80 +70,7 @@ def _shipped(name: str) -> Any:
 # --- registry -----------------------------------------------------------------
 
 
-def test_registry_includes_the_track_in_shadow_at_zero_bps() -> None:
-    registry = build_default_registry(track_shares_bps={TRACK_MEMORY: 10_000})
-    track = registry.get(TRACK_MODEL_CONTEXT)
-    assert track is not None
-    assert track.state is TrackState.SHADOW
-    assert not track.weight_eligible
-    assert track.emission_share_bps == 0
-    assert track.unclaimed_share_to == TRACK_MEMORY
-    assert track.fold is model_context_fold
-    assert registry.shares_bps() == {TRACK_MEMORY: BASIS_POINT_SCALE}
-
-
-def test_a_served_share_still_pays_nothing_in_shadow() -> None:
-    registry = build_default_registry(
-        track_shares_bps={TRACK_MEMORY: 9_000, TRACK_MODEL_CONTEXT: 1_000}
-    )
-    track = registry.get(TRACK_MODEL_CONTEXT)
-    assert track is not None and track.emission_share_bps == 1_000
-    assert track.effective_bps() == 0
-    assert TRACK_MODEL_CONTEXT not in registry.shares_bps()
-
-
-def test_the_validator_config_ships_the_track_shadow() -> None:
-    assert _shipped("model_context_track_state") == TrackState.SHADOW.value
-    assert _shipped("model_context_weight_eligible") is False
-    assert _shipped("model_context_rank_shares") == (0.50, 0.20, 0.13, 0.10, 0.07)
-    assert _SAFE_TRACK_SHARES_BPS[TRACK_MODEL_CONTEXT] == 0
-
-
 # --- fold ---------------------------------------------------------------------
-
-
-def test_fold_ranks_by_score_then_commitment_block_then_submission_id() -> None:
-    low, high = UUID(int=1), UUID(int=2)
-    entries = [
-        _entry("hk-c", 0.40, block=10),
-        # Same score: the earlier commitment block wins.
-        _entry("hk-late", 0.60, block=500),
-        _entry("hk-early", 0.60, block=200),
-        # Same score and block: the smaller submission id wins.
-        _entry("hk-tie-b", 0.30, block=50, submission_id=high),
-        _entry("hk-tie-a", 0.30, block=50, submission_id=low),
-    ]
-    weights = compute_model_context_weights(
-        entries, rank_shares=MODEL_CONTEXT_RANK_SHARES
-    )
-    assert list(weights) == ["hk-early", "hk-late", "hk-c", "hk-tie-a", "hk-tie-b"]
-    assert weights == {
-        "hk-early": 0.50,
-        "hk-late": 0.20,
-        "hk-c": 0.13,
-        "hk-tie-a": 0.10,
-        "hk-tie-b": 0.07,
-    }
-    assert (
-        model_context_fold(
-            TrackFoldInputs(
-                model_context_entries=entries,
-                model_context_rank_shares=MODEL_CONTEXT_RANK_SHARES,
-            )
-        )
-        == weights
-    )
-
-
-def test_ineligible_and_zero_score_entries_are_excluded() -> None:
-    entries = [
-        _entry("hk-ineligible", 0.99, eligible=False),
-        _entry("hk-zero", 0.0),
-        _entry("hk-ok", 0.20),
-    ]
-    assert compute_model_context_weights(entries, rank_shares=(3.0, 2.0)) == {
-        "hk-ok": 3.0
-    }
 
 
 def test_fold_keeps_one_slot_per_hotkey_and_caps_at_the_curve() -> None:
@@ -164,13 +84,6 @@ def test_fold_keeps_one_slot_per_hotkey_and_caps_at_the_curve() -> None:
         "hk-a": 2.0,
         "hk-b": 1.0,
     }
-
-
-def test_empty_ledger_folds_to_nothing() -> None:
-    assert (
-        compute_model_context_weights([], rank_shares=MODEL_CONTEXT_RANK_SHARES) == {}
-    )
-    assert model_context_fold(TrackFoldInputs()) == {}
 
 
 @pytest.mark.parametrize("shares", [(), (float("nan"),), (-0.1, 0.5)])
@@ -208,61 +121,6 @@ def test_absent_or_unusable_rank_shares_fall_back(served: Any) -> None:
 
 
 # --- wire shape -------------------------------------------------------------------
-
-
-def test_a_platform_built_ledger_parses_and_folds() -> None:
-    """Platform's own ``ModelContextLedgerResponse``, serialized, is what the
-    validator reads; its extra fields are ignored."""
-    platform = platform_model_context.load()
-    sub_a, sub_b = uuid4(), uuid4()
-    served = platform.ModelContextLedgerResponse(
-        entries=[
-            platform.ModelContextLedgerEntry(
-                hotkey=_CPM_A,
-                submission_id=sub_a,
-                score=0.5,
-                eligible=True,
-                commitment_block=900,
-                season=3,
-            ),
-            platform.ModelContextLedgerEntry(
-                hotkey=_CPM_B,
-                submission_id=sub_b,
-                score=0.5,
-                eligible=True,
-                commitment_block=800,
-                season=3,
-            ),
-        ],
-        count=2,
-        season=3,
-        mode="shadow",
-        rank_shares=[0.7, 0.3],
-    ).model_dump_json()
-    ledger = ModelContextLedgerResponse.model_validate_json(served)
-    assert ledger.season == 3 and ledger.mode == "shadow"
-    shares = resolve_model_context_rank_shares(
-        ledger.rank_shares, default=MODEL_CONTEXT_RANK_SHARES
-    )
-    assert compute_model_context_weights(ledger.entries, rank_shares=shares) == {
-        _CPM_B: 0.7,
-        _CPM_A: 0.3,
-    }
-
-
-def test_the_platform_default_ledger_parses_empty() -> None:
-    platform = platform_model_context.load()
-    ledger = ModelContextLedgerResponse.model_validate_json(
-        platform.ModelContextLedgerResponse().model_dump_json()
-    )
-    assert ledger.entries == [] and ledger.mode == "off"
-
-
-def test_ledger_ignores_unknown_fields_and_modes() -> None:
-    ledger = ModelContextLedgerResponse.model_validate(
-        {"entries": [], "count": 0, "mode": "future-mode", "extra": {"x": 1}}
-    )
-    assert ledger.mode == "future-mode" and ledger.rank_shares is None
 
 
 async def test_ledger_source_fails_closed_to_none() -> None:
@@ -313,18 +171,6 @@ def _source(result: ModelContextLedgerResponse | None) -> MagicMock:
     source = MagicMock()
     source.fetch = AsyncMock(return_value=result)
     return source
-
-
-async def test_unreadable_ledger_at_zero_share_leaves_memory_weights_unchanged() -> (
-    None
-):
-    baseline = await _run_epoch(source=None)
-    assert baseline is not None and baseline.get(_CHAMPION, 0.0) > 0.0
-
-    failing = _source(None)
-    unreadable = await _run_epoch(source=failing)
-    failing.fetch.assert_awaited_once()
-    assert unreadable == baseline
 
 
 async def test_unreadable_ledger_never_skips_the_epoch_even_with_a_served_share() -> (

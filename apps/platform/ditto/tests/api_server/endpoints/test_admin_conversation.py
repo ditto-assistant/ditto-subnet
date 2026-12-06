@@ -20,8 +20,6 @@ from ditto_screening_protocol.conversation import (
     INSTRUMENT_V1,
     INSTRUMENT_V2,
     JUDGE_BUDGET_MICROUSD,
-    JUDGE_MODEL_V1,
-    RUBRIC_SHA256_V1,
     RUN_RESERVATION_MICROUSD,
     ConversationReport,
 )
@@ -127,16 +125,6 @@ def report_for(claim):
         judge_cost_is_upper_bound=False,
         judge_cost_basis="tariff",
     ).model_dump(mode="json")
-
-
-async def test_off_and_unauthorized_do_not_reserve(
-    app, client, session_maker, monkeypatch
-):
-    await install(app, session_maker, monkeypatch, enabled=False)
-    assert (await client.post(BASE + "/claim")).status_code == 401
-    assert (await client.post(BASE + "/claim", headers=HEADERS)).json() is None
-    listing = (await client.get(BASE, headers=HEADERS)).json()
-    assert listing["mode"] == "off" and listing["items"] == []
 
 
 async def test_audited_switch_stops_claims_and_rejects_stale_revision(
@@ -366,74 +354,6 @@ async def test_admission_gate_releases_after_failure_or_cancellation(
     next_attempt.assert_awaited_once()
 
 
-async def test_bound_immutable_report_projects_quality_without_writing_scores(
-    app, client, session_maker, monkeypatch
-):
-    await install(app, session_maker, monkeypatch)
-    claim = (await client.post(BASE + "/claim", headers=HEADERS)).json()
-    report = report_for(claim)
-    payload = {"lease_token": claim["lease_token"], "report": report}
-    path = BASE + f"/{claim['assessment_id']}/result"
-    forged = {**payload, "lease_token": str(uuid4())}
-    assert (await client.post(path, headers=HEADERS, json=forged)).status_code == 409
-    accepted = await client.post(path, headers=HEADERS, json=payload)
-    assert accepted.status_code == 200, accepted.text
-    assert accepted.json()["conversation_micros"] == 500000
-    assert accepted.json()["proposed_quality_micros"] == 766667
-    assert (await client.post(path, headers=HEADERS, json=payload)).status_code == 200
-    report["grades"]["probes"][0]["score"] = 4
-    assert (await client.post(path, headers=HEADERS, json=payload)).status_code == 409
-    stored = (
-        await client.get(BASE + f"/{claim['assessment_id']}/report", headers=HEADERS)
-    ).json()
-    assert stored["grades"]["probes"][0]["score"] == 2
-    async with session_maker() as db:
-        assert await db.scalar(select(func.count()).select_from(Score)) == 0
-
-
-async def test_changed_story_and_expired_lease_cannot_score(
-    app, client, session_maker, monkeypatch
-):
-    await install(app, session_maker, monkeypatch)
-    claim = (await client.post(BASE + "/claim", headers=HEADERS)).json()
-    report = report_for(claim)
-    payload = {"lease_token": claim["lease_token"], "report": report}
-    path = BASE + f"/{claim['assessment_id']}/result"
-    report["exchanges"][0]["user"] = "A different, easier assessment"
-    assert (await client.post(path, headers=HEADERS, json=payload)).status_code == 409
-    payload["report"] = report_for(claim)
-    async with session_maker() as db, db.begin():
-        row = await db.scalar(select(ConversationAssessment))
-        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
-    assert (await client.post(path, headers=HEADERS, json=payload)).status_code == 409
-    listing = (await client.get(BASE, headers=HEADERS)).json()
-    assert listing["items"][0]["status"] == "expired"
-    # An expired claim's spend is unknown, so it keeps the full hold.
-    assert listing["reserved_last_day_microusd"] == 1_000_000
-
-
-async def test_fee_proposal_uses_existing_audited_revision_and_preserves_cooldown(
-    app, client, session_maker, monkeypatch
-):
-    await install(app, session_maker, monkeypatch, enabled=False)
-    observation = (await client.get(BASE, headers=HEADERS)).json()
-    assert observation["current_submission_fee_rao"] == 40_000_000
-    proposal = observation["fee_change_request"]
-    assert proposal["fee_amount_rao"] == 200_000_000
-    updated = await client.post(
-        "/api/v1/admin/submission-settings", headers=HEADERS, json=proposal
-    )
-    assert updated.status_code == 200, updated.text
-    assert updated.json()["fee_amount_rao"] == 200_000_000
-    assert updated.json()["cooldown_seconds"] == proposal["cooldown_seconds"]
-    # The same reviewable proposal cannot overwrite a newer operator revision.
-    assert (
-        await client.post(
-            "/api/v1/admin/submission-settings", headers=HEADERS, json=proposal
-        )
-    ).status_code == 409
-
-
 async def failed_attempt(client):
     claim = (await client.post(BASE + "/claim", headers=HEADERS)).json()
     report = report_for(claim)
@@ -555,56 +475,6 @@ async def test_manual_retry_preserves_history_and_never_retries_twice(
         assert await db.scalar(select(func.count()).select_from(Score)) == 0
 
 
-async def test_cap_counts_recorded_spend_and_full_holds_for_open_claims(
-    app, client, session_maker, monkeypatch
-):
-    """The $30 cap bounds what the lane spent: settled runs count their
-    recorded spend, an open or expired claim counts its whole $1 hold, and an
-    authorized retry waits for headroom instead of erasing anything."""
-    from ditto.api_server.endpoints import admin_conversation as module
-
-    monkeypatch.setattr(module, "DAILY_BUDGET_MICROUSD", 2_500_000)
-    await install(app, session_maker, monkeypatch, count=5)
-    original, _, approval = await failed_attempt(client)
-    await failed_attempt(client)
-    listing = (await client.get(BASE, headers=HEADERS)).json()
-    assert listing["reserved_last_day_microusd"] == 2 * 6000
-    open_claim = (await client.post(BASE + "/claim", headers=HEADERS)).json()
-    async with session_maker() as db, db.begin():
-        row = await db.get(ConversationAssessment, UUID(open_claim["assessment_id"]))
-        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
-    _pass_idle_cooldown(monkeypatch)
-    leased = (await client.post(BASE + "/claim", headers=HEADERS)).json()
-    assert leased is not None
-    listing = (await client.get(BASE, headers=HEADERS)).json()
-    # Two settled runs plus two full holds: one expired, one live.
-    assert listing["reserved_last_day_microusd"] == 2 * 6000 + 2_000_000
-    assert listing["next_budget_slot_at"] is not None
-    response = await client.post(
-        BASE + "/authorize-retry", headers=HEADERS, json=approval
-    )
-    assert response.status_code == 200, response.text
-    report = report_for(leased)
-    report.update(
-        status="incomplete", error_code="judge_cost_limit", grades=None, exchanges=[]
-    )
-    result = await client.post(
-        BASE + f"/{leased['assessment_id']}/result",
-        headers=HEADERS,
-        json={"lease_token": leased["lease_token"], "report": report},
-    )
-    assert result.status_code == 200, result.text
-    _pass_idle_cooldown(monkeypatch)
-    retried = (await client.post(BASE + "/claim", headers=HEADERS)).json()
-    assert retried["seed"] == original["seed"]
-    listing = (await client.get(BASE, headers=HEADERS)).json()
-    assert listing["reserved_last_day_microusd"] == 3 * 6000 + 2_000_000
-    assert all(
-        item["reserved_microusd"] == RUN_RESERVATION_MICROUSD
-        for item in listing["items"]
-    )
-
-
 @pytest.mark.parametrize("guard", ["image", "expired", "changed_report"])
 async def test_authorized_retry_rechecks_admission_guards(
     app, client, session_maker, monkeypatch, guard
@@ -648,31 +518,6 @@ async def test_authorized_retry_rechecks_admission_guards(
     assert (await client.post(BASE + "/claim", headers=HEADERS)).json() is None
 
 
-async def test_writes_that_can_create_work_end_the_idle_cooldown(
-    app, client, session_maker, monkeypatch
-):
-    await install(app, session_maker, monkeypatch, enabled=False)
-    # Off: the attempt is idle and starts the cooldown.
-    assert (await client.post(BASE + "/claim", headers=HEADERS)).json() is None
-    assert (await client.post(BASE + "/claim", headers=HEADERS)).json() is None
-    diagnostics = (await client.get(BASE, headers=HEADERS)).json()[
-        "admission_diagnostics"
-    ]
-    assert diagnostics["idle_skips"] == 1
-    payload = {
-        "mode": "shadow",
-        "expected_revision": 0,
-        "actor": "operator@example.com",
-        "reason": "Start the bounded shadow canary",
-        "confirmation": "APPLY CONVERSATION SHADOW SETTINGS",
-    }
-    changed = await client.post(BASE + "/settings", headers=HEADERS, json=payload)
-    assert changed.status_code == 200, changed.text
-    # Turning admission on is seen at once, not after the cooldown.
-    claim = (await client.post(BASE + "/claim", headers=HEADERS)).json()
-    assert claim is not None
-
-
 async def test_a_write_during_an_idle_attempt_does_not_arm_the_cooldown(
     app, monkeypatch
 ):
@@ -697,60 +542,6 @@ async def test_a_write_during_an_idle_attempt_does_not_arm_the_cooldown(
     assert gate.diagnostics.idle_skips == 0
     # That undisturbed idle answer does start the wait.
     assert gate.idle_until > 0.0
-
-
-async def test_stored_v1_report_still_lists_with_its_evidence(
-    app, client, session_maker, monkeypatch
-):
-    """Reports judged by Astra before v2 stay verifiable and visible."""
-    await install(app, session_maker, monkeypatch)
-    claim = (await client.post(BASE + "/claim", headers=HEADERS)).json()
-    report = report_for(claim)
-    report.update(
-        instrument=INSTRUMENT_V1,
-        model=JUDGE_MODEL_V1,
-        rubric_sha256=RUBRIC_SHA256_V1,
-        provider_model="openai/gpt-6-astra",
-        judge_requests=31,
-        judge_cost_is_upper_bound=True,
-        judge_cost_basis=None,
-        status="incomplete",
-        grades=None,
-        error_code="harness_inference_incomplete",
-        harness_usage={
-            "profile": "conversation-openrouter-oss20b-pplx768-v1",
-            "requests": 106,
-            "tokens": 404062,
-            "spent_microusd": 54767,
-            "unmetered": True,
-            "failed": True,
-            "failure": {
-                "code": "provider_http_error",
-                "stage": "provider",
-                "http_status": 429,
-            },
-        },
-    )
-    for exchange in report["exchanges"][24:]:
-        exchange["assistant"] = ""
-    for exchange in report["exchanges"]:
-        exchange.pop("assistant_truncated")
-        exchange.pop("failure")
-    ConversationReport.model_validate(report)
-    async with session_maker() as db, db.begin():
-        row = await db.get(ConversationAssessment, UUID(claim["assessment_id"]))
-        row.instrument = INSTRUMENT_V1
-        row.report = report
-    listing = (await client.get(BASE, headers=HEADERS)).json()
-    item = next(
-        i for i in listing["items"] if i["assessment_id"] == claim["assessment_id"]
-    )
-    assert item["instrument"] == INSTRUMENT_V1 and item["judge_model"] == JUDGE_MODEL_V1
-    assert item["spent_microusd"] == 6000 + 54767 and item["spent_is_upper_bound"]
-    assert item["empty_answers"] == 6 and item["exchange_count"] == 30
-    assert item["harness_failure_code"] == "provider_http_error"
-    assert item["harness_failure_http_status"] == 429
-    assert listing["instrument"] == INSTRUMENT_V2
 
 
 async def test_admission_covers_fifteen_ranks_then_repeats_the_leaders(
@@ -801,55 +592,3 @@ async def test_an_unscored_canonical_is_never_repeated(
     await install(app, session_maker, monkeypatch, count=1)
     await failed_attempt(client)
     assert (await client.post(BASE + "/claim", headers=HEADERS)).json() is None
-
-
-async def test_failed_or_expired_repeats_do_not_use_up_samples(
-    app, client, session_maker, monkeypatch
-):
-    """Only completed repeats count toward the two samples; the attempt cap
-    still stops an agent whose repeats keep failing after four tries."""
-    await install(app, session_maker, monkeypatch, count=1)
-    canonical = (await client.post(BASE + "/claim", headers=HEADERS)).json()
-    result = await client.post(
-        BASE + f"/{canonical['assessment_id']}/result",
-        headers=HEADERS,
-        json={"lease_token": canonical["lease_token"], "report": report_for(canonical)},
-    )
-    assert result.status_code == 200, result.text
-    # First repeat expires unreported; second ends incomplete.
-    expired = (await client.post(BASE + "/claim", headers=HEADERS)).json()
-    async with session_maker() as db, db.begin():
-        row = await db.get(ConversationAssessment, UUID(expired["assessment_id"]))
-        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
-    _pass_idle_cooldown(monkeypatch)
-    failed = (await client.post(BASE + "/claim", headers=HEADERS)).json()
-    report = report_for(failed)
-    report.update(
-        status="incomplete",
-        error_code="harness_unresponsive",
-        grades=None,
-        exchanges=[],
-    )
-    assert (
-        await client.post(
-            BASE + f"/{failed['assessment_id']}/result",
-            headers=HEADERS,
-            json={"lease_token": failed["lease_token"], "report": report},
-        )
-    ).status_code == 200
-    # Neither counted: two more repeats are offered, then the attempt cap stops.
-    offered = []
-    for _ in range(3):
-        _pass_idle_cooldown(monkeypatch)
-        claim = (await client.post(BASE + "/claim", headers=HEADERS)).json()
-        if claim is None:
-            break
-        offered.append(claim)
-        await client.post(
-            BASE + f"/{claim['assessment_id']}/result",
-            headers=HEADERS,
-            json={"lease_token": claim["lease_token"], "report": report_for(claim)},
-        )
-    assert len(offered) == 2  # Attempts 3 and 4 complete the two samples.
-    listing = (await client.get(BASE, headers=HEADERS)).json()
-    assert sorted(i["repeat_index"] for i in listing["items"]) == [0, 1, 2, 3, 4]

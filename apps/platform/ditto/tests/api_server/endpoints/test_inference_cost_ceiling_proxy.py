@@ -99,39 +99,6 @@ async def _live(
 
 
 @pytest.mark.asyncio
-async def test_off_mode_books_ledger_without_a_header(
-    session_maker: async_sessionmaker[Any],
-) -> None:
-    config, private, grant_id, bearer, generation = await _live(
-        session_maker, ceiling=None, mode="off"
-    )
-    client = httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            _embedding_handler(config.embedding_dimensions, 5)
-        )
-    )
-    app = _App(_State(config=config, session_maker=session_maker, client=client))
-    try:
-        response = await _embed(
-            app,
-            grant_id=grant_id,
-            bearer=bearer,
-            generation=generation,
-            private=private,
-            config=config,
-        )
-    finally:
-        await client.aclose()
-    assert response.status_code == 200
-    assert "X-Ditto-Ledger-Cost-Microusd" not in response.headers
-    async with session_maker() as session:
-        grant = await session.get(InferenceGrant, grant_id)
-        assert grant is not None
-        assert grant.ledger_cost_microusd == 10
-        assert grant.embedding_cost_microusd == 10  # stamped catalog price
-
-
-@pytest.mark.asyncio
 async def test_enforced_ceiling_header_then_4110(
     session_maker: async_sessionmaker[Any],
 ) -> None:

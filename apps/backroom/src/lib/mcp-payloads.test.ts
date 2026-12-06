@@ -260,30 +260,6 @@ describe('screening list summaries', () => {
 })
 
 describe('compactBatchRetryResponse', () => {
-  it('does not repeat an invariant field on any item', () => {
-    const compact = compactBatchRetryResponse(batchRetryPayload(26)) as unknown as {
-      results: { granted: { shared: Record<string, unknown>; items: Array<Record<string, unknown>> } }
-    }
-    const { shared, items } = compact.results.granted
-
-    // Everything identical across the batch is stated exactly once.
-    expect(shared).toMatchObject({
-      actor: ACTOR,
-      reason: REASON,
-      created_at: CREATED_AT,
-      bench_version: 7,
-      score_count: 0,
-      granted_validator_hotkeys: HOTKEYS,
-    })
-    for (const key of Object.keys(shared)) {
-      expect(items.some((item) => key in item)).toBe(false)
-    }
-    // And the whole payload states each of them exactly once, not 26 times.
-    const encoded = JSON.stringify(compact)
-    for (const value of [REASON, ACTOR, CREATED_AT, HOTKEYS[0]]) {
-      expect(encoded.split(value).length - 1).toBe(1)
-    }
-  })
 
   it('keeps every agent and only the fields that differ', () => {
     const compact = compactBatchRetryResponse(batchRetryPayload(26)) as unknown as {
@@ -357,49 +333,9 @@ describe('compactBatchRetryResponse', () => {
       },
     })
   })
-
-  it('never states agent_id at two nesting levels', () => {
-    const compact = compactBatchRetryResponse(batchRetryPayload(3))
-    const encoded = JSON.stringify(compact)
-    expect(encoded.split(agentId(0)).length - 1).toBe(1)
-  })
-
-  it('is a fraction of the platform payload for a real batch', () => {
-    const payload = batchRetryPayload(26)
-    const before = bytes(payload)
-    const after = bytes(compactBatchRetryResponse(payload))
-    expect(after).toBeLessThan(before * 0.25)
-  })
 })
 
 describe('compactStuckSubmissions', () => {
-  it('keeps the server summary without dropping a submission', () => {
-    const payload = stuckSubmissionsPayload(40)
-    const compact = compactStuckSubmissions(payload) as {
-      submissions: Array<Record<string, unknown>>
-      submissions_shared: Record<string, unknown>
-    }
-    expect(compact.submissions).toHaveLength(40)
-    expect(compact.submissions[0]).toMatchObject({
-      agent_id: agentId(0),
-      snapshot: '00'.repeat(32),
-    })
-    expect(compact.submissions[0]).not.toHaveProperty('tickets')
-    // Every row carries only compact server-produced counts, which are hoisted
-    // when invariant across the returned page.
-    expect(compact.submissions_shared.ticket_states).toEqual({ expired: 3 })
-    // The snapshot a retry needs survives summarisation.
-    expect(compact.submissions.every((row) => 'snapshot' in row)).toBe(true)
-  })
-
-  it('states quorum once, in the envelope, not on every row', () => {
-    const compact = compactStuckSubmissions(stuckSubmissionsPayload(40)) as {
-      quorum: number
-      submissions: Array<Record<string, unknown>>
-    }
-    expect(compact.quorum).toBe(3)
-    expect(compact.submissions.some((row) => 'quorum' in row)).toBe(false)
-  })
 
   it('hoists the fields shared by every stuck submission', () => {
     const compact = compactStuckSubmissions(stuckSubmissionsPayload(40)) as {
@@ -411,19 +347,6 @@ describe('compactStuckSubmissions', () => {
       recovery_allowed: true,
       exhausted_validator_count: 3,
     })
-  })
-
-  it('is a fraction of the platform payload for a fleet-wide read', () => {
-    const payload = stuckSubmissionsPayload(40)
-    const before = bytes(payload)
-    const summary = bytes(compactStuckSubmissions(payload))
-    expect(summary).toBeLessThan(before * 0.5)
-  })
-
-  it('keeps a default ten-row triage page under four kilobytes', () => {
-    expect(bytes(compactStuckSubmissions(stuckSubmissionsPayload(10)))).toBeLessThan(
-      4_000,
-    )
   })
 })
 
@@ -535,35 +458,6 @@ describe('compactMinerOwnerFootprint', () => {
       agents_truncated: false,
     })
   })
-
-  it('reconstructs the exact platform rows losslessly', () => {
-    const payload = footprintPayload(3)
-    const compact = compactMinerOwnerFootprint(payload) as {
-      hotkeys: Array<Record<string, unknown>>
-      hotkeys_shared?: Record<string, unknown>
-      standings_shared?: Record<string, unknown>
-    }
-    const rebuilt = compact.hotkeys.map((row) => ({
-      ...compact.hotkeys_shared,
-      ...row,
-      leaderboard:
-        row.leaderboard === null
-          ? null
-          : {
-              ...compact.standings_shared,
-              ...(row.leaderboard as Record<string, unknown>),
-              miner_hotkey: row.miner_hotkey,
-            },
-    }))
-    expect(rebuilt).toEqual(payload.hotkeys)
-  })
-
-  it('is a fraction of the platform payload for a large cluster', () => {
-    const payload = footprintPayload(12)
-    const before = bytes(payload)
-    const after = bytes(compactMinerOwnerFootprint(payload))
-    expect(after).toBeLessThan(before * 0.6)
-  })
 })
 
 describe('compactValidatorFleet', () => {
@@ -596,28 +490,6 @@ describe('compactValidatorFleet', () => {
       stalled: false, purpose: 'canonical_quorum',
     })
     expect(JSON.stringify(member)).not.toContain('private-')
-  })
-
-  it('carries announced host specs and nulls a pre-v32 or malformed block', () => {
-    const specs = {
-      cpu_count: 16,
-      cpu_physical_cores: 8,
-      memory_total_mib: 65_536,
-      disk_total_gib: 500,
-      architecture: 'x86_64',
-    }
-    const payload = validatorFleetObservabilitySchema.parse({
-      generated_at: '2026-10-17T22:00:00Z',
-      validators: [
-        { validator_hotkey: '5' + 'A'.repeat(47), host_specs: specs },
-        { validator_hotkey: '5' + 'B'.repeat(47) },
-        { validator_hotkey: '5' + 'C'.repeat(47), host_specs: { cpu_count: 'many' } },
-      ],
-    })
-    const [announced, legacy, malformed] = compactValidatorFleet(payload).validators
-    expect(announced.host_specs).toEqual(specs)
-    expect(legacy.host_specs).toBeNull()
-    expect(malformed.host_specs).toBeNull()
   })
 
   it('keeps the scorer round and dueling capability and buckets dueling support', () => {

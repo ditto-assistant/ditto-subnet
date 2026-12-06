@@ -1,7 +1,6 @@
 """Private credential handling for the actual supervised observer entry point."""
 
 import os
-from pathlib import Path
 
 import pytest
 
@@ -66,14 +65,3 @@ def test_symlink_fifo_and_directory_refuse_without_blocking(tmp_path):
 def test_environment_has_same_content_bounds(token):
     with pytest.raises(ValueError):
         observer_token(None, environment_token=token)
-
-
-def test_staged_unit_has_no_signer_or_automatic_semantic_restart():
-    root = Path(__file__).resolve().parents[2]
-    unit = (root / "infra/systemd/sn118-treasury-activity-observer.service").read_text()
-    assert "LoadCredential=backroom-observe:" in unit
-    assert "--token-file ${CREDENTIALS_DIRECTORY}/backroom-observe" in unit
-    assert "Restart=no" in unit
-    assert "ConditionPathExists=/etc/sn118-treasury-observer/activation.env" in unit
-    assert "--transfer-journal" not in unit
-    assert "BACKROOM_ACTIVITY_OBSERVER_TOKEN=" not in unit

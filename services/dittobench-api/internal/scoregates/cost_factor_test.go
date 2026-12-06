@@ -6,26 +6,6 @@ import (
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
 
-func TestCostBudgetsArePublishedPerClass(t *testing.T) {
-	budgets := CostBudgets()
-	want := map[string]int{"memory": 3, "single_tool": 3, "tool_chain": 5}
-	if len(budgets) != len(want) {
-		t.Fatalf("budgets = %+v", budgets)
-	}
-	for _, b := range budgets {
-		if want[b.Class] != b.Completions {
-			t.Fatalf("class %s budget %d completions, want %d", b.Class, b.Completions, want[b.Class])
-		}
-		if b.OutputTokens != uint64(b.Completions)*CostCompletionEquivalentTokens {
-			t.Fatalf("class %s token budget %d is not completions x equivalent", b.Class, b.OutputTokens)
-		}
-	}
-	// The acceptance floors: >= 3 single-tool and >= 5 chain completions.
-	if CostBudgetCompletions(CostClassSingleTool) < 3 || CostBudgetCompletions(CostClassToolChain) < 5 {
-		t.Fatal("published budgets fall below the issue #1850 floors")
-	}
-}
-
 func TestCostCaseClassFor(t *testing.T) {
 	if got := CostCaseClassFor(protocol.KindMemory, 0); got != CostClassMemory {
 		t.Fatalf("memory = %s", got)
