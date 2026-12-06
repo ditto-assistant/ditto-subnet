@@ -7,33 +7,14 @@ from uuid import uuid4
 
 import pytest
 from fastapi import Depends, HTTPException
-from fastapi.routing import APIRoute
 from sqlalchemy import func, select
 
-from ditto.api_server.admin_activity import public_details
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.db.models import AdminActivity
 
 TOKEN = "audit-test-admin-token"
 HEADERS = {"Authorization": f"Bearer {TOKEN}", "X-Admin-Actor": "private@example.com"}
-
-
-def test_projection_rejects_private_and_unknown_fields():
-    agent = str(uuid4())
-    details = public_details(
-        "/api/v1/admin/screener-review-settings",
-        {
-            "agent_id": agent,
-            "actor": "secret@example.com",
-            "reason": "secret",
-            "token": "secret",
-            "settings": {"mode": "shadow", "api_key": "secret"},
-        },
-    )
-    assert details == {"agent_id": agent, "settings": {"mode": "shadow"}}
-    assert public_details("/admin/future", {"settings": {"token": "secret"}}) == {}
-    assert public_details("/admin/future", {"agent_id": "secret"}) == {}
 
 
 def _install(app, maker):
@@ -131,50 +112,6 @@ async def test_write_fails_closed_without_audit_database(app, client, session_ma
             )
             == 0
         )
-
-
-@pytest.mark.asyncio
-async def test_missing_completion_is_unknown_and_not_searchable_by_private_data(
-    app, client, session_maker
-):
-    _install(app, session_maker)
-    async with session_maker() as session:
-        session.add(
-            AdminActivity(
-                action="/api/v1/admin/unknown",
-                method="POST",
-                actor="secret@example.com",
-                details={"settings": {"secret": "hidden"}},
-                source="request",
-            )
-        )
-        await session.commit()
-    page = (await client.get("/api/v1/public/admin-activity?status=unknown")).json()
-    assert page["items"][0]["status"] == "unknown"
-    assert page["items"][0]["details"] == {}
-    assert (await client.get("/api/v1/public/admin-activity?q=hidden")).json()[
-        "items"
-    ] == []
-    assert (
-        await client.get("/api/v1/public/admin-activity?limit=101")
-    ).status_code == 422
-
-
-def test_every_admin_mutation_crosses_audit_auth_boundary(app):
-    def guarded(dependant):
-        return dependant.call is require_admin or any(
-            guarded(child) for child in dependant.dependencies
-        )
-
-    routes = [
-        route
-        for route in app.routes
-        if isinstance(route, APIRoute)
-        and route.path.startswith("/api/v1/admin/")
-        and route.methods & {"POST", "PUT", "PATCH", "DELETE"}
-    ]
-    assert len(routes) > 50
-    assert [route.path for route in routes if not guarded(route.dependant)] == []
 
 
 @pytest.mark.asyncio

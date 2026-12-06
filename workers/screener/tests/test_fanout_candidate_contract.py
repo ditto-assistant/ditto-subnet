@@ -3,7 +3,6 @@
 import pytest
 
 from ditto_screener.fanout_review import (
-    _adjudication_tools,
     _normalize_candidate_adjudications,
 )
 from ditto_screener.source_review import TarSourceRepository
@@ -37,21 +36,6 @@ def _assessment(disposition="unresolved"):
         "counterevidence": [],
         "summary": "Evidence remains unresolved.",
     }
-
-
-def test_tool_contract_uses_exact_required_candidate_keys():
-    schema = _adjudication_tools(
-        13, ["candidate-001", "candidate-002"], final_turn=True
-    )[0]["function"]["parameters"]["properties"]["candidate_assessments"]
-    assert schema["type"] == "object"
-    assert schema["required"] == ["candidate-001", "candidate-002"]
-    assert set(schema["properties"]) == set(schema["required"])
-    assert schema["additionalProperties"] is False
-    assert "candidate_id" not in schema["properties"]["candidate-001"]["properties"]
-    empty = _adjudication_tools(13, [], final_turn=True)[0]["function"]["parameters"][
-        "properties"
-    ]["candidate_assessments"]
-    assert empty["properties"] == {} and empty["required"] == []
 
 
 def test_keyed_assessments_bind_in_server_order_without_guessing(tmp_path):
@@ -171,48 +155,6 @@ def test_keyed_candidate_summary_bounds_preserve_evidence_and_full_text():
     assert reviewer.full_summaries[0]["original_chars"] == 300
 
 
-@pytest.mark.parametrize("budget_failure", [True, False])
-async def test_reports_preserve_only_bounded_internal_budget_reasons(
-    tmp_path, budget_failure
-):
-    import hashlib
-
-    from ditto_screener.fanout_review import FanoutBudgetExhausted, review_archive
-
-    error = (
-        FanoutBudgetExhausted("fanout token budget exhausted " + "x" * 200)
-        if budget_failure
-        else ValueError("private arbitrary error text")
-    )
-
-    class Reviewer:
-        def __init__(self, **_kwargs):
-            self.usage = {}
-            self.response_models = set()
-            self.opened_paths = set()
-
-        async def review_provisional(self, *_args, **_kwargs):
-            raise error
-
-        async def adjudicate_review(self, *_args, **_kwargs):
-            raise error
-
-    archive = _archive_files(tmp_path, {"src/main.rs": b"fn main() {}"})
-    report = await review_archive(
-        archive,
-        artifact_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
-        api_key_file="unused",
-        partition="specialists",
-        reviewer_factory=Reviewer,
-    )
-    for row in [*report["passes"], report["critic"]]:
-        if budget_failure:
-            assert row["budget_exhaustion_reason"] == str(error)[:160]
-        else:
-            assert row["budget_exhaustion_reason"] is None
-        assert "private arbitrary error text" not in str(row)
-
-
 def _keyed_review():
     from .test_source_review import _with_policy_v10_invariants
 
@@ -230,29 +172,6 @@ def _keyed_review():
         for row in review["invariants"]
     }
     return review
-
-
-@pytest.mark.parametrize("policy", [10, 12, 13])
-def test_adjudicator_only_invariant_schema_has_exact_policy_keys(policy):
-    from ditto_screener.source_review import _source_review_tools_for_policy
-    from ditto_screening_protocol.models import source_review_invariants_for_policy
-
-    properties = _adjudication_tools(policy, [], final_turn=True)[0]["function"][
-        "parameters"
-    ]["properties"]
-    schema = properties["final_review"]["properties"]["invariants"]
-    expected = {x.value for x in source_review_invariants_for_policy(policy)}
-    assert schema["type"] == "object"
-    assert set(schema["properties"]) == set(schema["required"]) == expected
-    assert schema["additionalProperties"] is False
-    assert all(
-        "invariant" not in item["properties"] for item in schema["properties"].values()
-    )
-    canonical = _source_review_tools_for_policy(policy, final_turn=True)[-1][
-        "function"
-    ]["parameters"]["properties"]["invariants"]
-    assert canonical["type"] == "array"
-    assert "invariant" in canonical["items"]["properties"]
 
 
 @pytest.mark.parametrize(

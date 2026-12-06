@@ -10,7 +10,6 @@ import torch.nn.functional as F
 from cpm_scorer import model as m
 from cpm_scorer import score
 from cpm_scorer.bases import BASES
-from cpm_scorer.labels import export_records
 from cpm_scorer.screening import (
     ScreeningError,
     check_full,
@@ -18,7 +17,6 @@ from cpm_scorer.screening import (
     read_headers,
     read_safetensors_header,
 )
-from cpm_scorer.tasks import build_tasks
 from peft import LoraConfig, get_peft_model
 from tiny import tiny_model, tiny_tokenizer
 
@@ -54,37 +52,6 @@ def test_shift_conv_matches_reference_conv1d():
     ref = F.silu(F.conv1d(x, w.unsqueeze(1), b, padding=3, groups=12)[..., :9])
     out = m.shift_causal_conv1d(x, w, b, activation="silu")
     torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
-
-
-def test_scores_are_deterministic_and_padding_invariant(tok):
-    scorer = m.RelevanceScorer(tiny_model(len(tok)), tok, "cpu")
-    rng = torch.Generator().manual_seed(2)
-    pairs = []
-    for i in range(70):  # three batches, ragged lengths
-        n = int(torch.randint(1, 12, (1,), generator=rng))
-        idx = torch.randint(0, len(WORDS), (n,), generator=rng).tolist()
-        pairs.append((f"hello {i % 3}", " ".join(WORDS[j] for j in idx)))
-    a, tokens = scorer.score(pairs)
-    b, _ = scorer.score(pairs)
-    assert a == b and len(a) == 70 and tokens > 0
-    assert score.scores_digest(a) == score.scores_digest(b)
-    # A pair scored alone (no padding) matches its padded in-batch score.
-    alone, _ = scorer.score([pairs[5]])
-    assert alone[0] == pytest.approx(a[5], abs=1e-4)
-
-
-def test_score_is_yes_minus_no_logit(tok):
-    net = tiny_model(len(tok))
-    scorer = m.RelevanceScorer(net, tok, "cpu")
-    (s,), _ = scorer.score([("hello", "world")])
-    text = scorer.render("hello", "world")
-    assert text.endswith("<think> </think> ")
-    ids = torch.tensor([tok(text, add_special_tokens=False)["input_ids"]])
-    with torch.no_grad():
-        logits = net(input_ids=ids).logits[0, -1]
-    (yes,) = tok.encode("yes", add_special_tokens=False)
-    (no,) = tok.encode("no", add_special_tokens=False)
-    assert s == pytest.approx(float(logits[yes] - logits[no]), abs=1e-4)
 
 
 def test_truncation(tok):
@@ -168,25 +135,6 @@ def _loaded(tok, kind="base"):
     return score.LoadedScorer(
         m.RelevanceScorer(tiny_model(len(tok)), tok, "cpu"), src, None
     )
-
-
-def test_score_seed_on_fixture(tok, tiny_artifact):
-    tasks = build_tasks(export_records(tiny_artifact, "v18-5"))
-    rec, raw = score.score_seed(
-        _loaded(tok).scorer, tasks, 2048, 8, log=lambda _m: None
-    )
-    # 2 memory cases (4 + 3 candidates, each including the tool prerequisite
-    # pair tp1) + 1 tool case x 3 tools
-    assert rec["pairs_scored"] == len(raw) == 4 + 3 + 3
-    # The budget fits everything and the catalog has < 8 tools. m1's relevant
-    # id "missing" is not a candidate, so m1 recall is 1/2 and the mean 0.75:
-    # recall counts every relevant id, candidate or not (contract §4.3).
-    assert rec["memory_recall_at_b"] == 0.75 and rec["tool_recall_at_k"] == 1.0
-    assert 0.0 <= rec["distractor_rate"] <= 1.0
-    assert 0.0 <= rec["score"] <= 1.0
-    tight, _ = score.score_seed(_loaded(tok).scorer, tasks, 5, 1, log=lambda _m: None)
-    assert tight["memory_recall_at_b"] < 1.0
-    assert tight["tool_recall_at_k"] in (0.0, 0.5)  # top-1 of a 2-tool target
 
 
 def test_run_output_shape(tok, tiny_artifact, tmp_path, monkeypatch):

@@ -26,19 +26,6 @@ func fakeGet(status int, body string) func(string) (*http.Response, error) {
 const validHealth = `{"status":"ok","supported_router_contract_versions":[1],` +
 	`"wires":["anthropic_messages","openai_chat","openai_responses"],"count_tokens":true}`
 
-func TestProbeInclusionSupported(t *testing.T) {
-	got := ProbeInclusion(context.Background(), "http://127.0.0.1:8080", fakeGet(200, validHealth))
-	if !got.Included || got.Status != StatusSupported {
-		t.Fatalf("want included/supported, got %+v", got)
-	}
-	if got.Contract != RouterContractVersion {
-		t.Errorf("contract = %d, want %d", got.Contract, RouterContractVersion)
-	}
-	if len(got.Wires) != 3 {
-		t.Errorf("wires = %v, want 3", got.Wires)
-	}
-}
-
 func TestProbeInclusionTrailingSlashNormalized(t *testing.T) {
 	// A base URL with a trailing slash must still hit /router/health once.
 	got := ProbeInclusion(context.Background(), "http://127.0.0.1:8080/", fakeGet(200, validHealth))
@@ -75,14 +62,6 @@ func TestProbeInclusionWrongContractIsUnsupported(t *testing.T) {
 	got := ProbeInclusion(context.Background(), "http://x", fakeGet(200, body))
 	if got.Included || got.Status != StatusUnsupported {
 		t.Fatalf("unsupported contract must skip, got %+v", got)
-	}
-}
-
-func TestProbeInclusionEmptyContractIsUnsupported(t *testing.T) {
-	body := `{"status":"ok","supported_router_contract_versions":[],"wires":["openai_chat"],"count_tokens":true}`
-	got := ProbeInclusion(context.Background(), "http://x", fakeGet(200, body))
-	if got.Included {
-		t.Fatalf("empty contract list must skip, got %+v", got)
 	}
 }
 

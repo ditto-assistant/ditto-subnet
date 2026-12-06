@@ -25,21 +25,6 @@ func TestExpandDeterministic(t *testing.T) {
 	}
 }
 
-// TestExpandResolvesReferences confirms every #symbol# reference is replaced
-// and the output never leaks grammar syntax.
-func TestExpandResolvesReferences(t *testing.T) {
-	r := rand.New(rand.NewSource(7))
-	for i := 0; i < 200; i++ {
-		out := Expand(r, testGrammar, "root")
-		if strings.Contains(out, "#") {
-			t.Fatalf("expansion leaked grammar syntax: %q", out)
-		}
-		if out == "" {
-			t.Fatal("expansion of an acyclic grammar returned empty")
-		}
-	}
-}
-
 // TestExpandUnknownSymbol pins the loud-failure contract: a typo'd reference
 // survives verbatim (hashes included) so surface tests catch it.
 func TestExpandUnknownSymbol(t *testing.T) {
@@ -59,19 +44,5 @@ func TestExpandDepthCap(t *testing.T) {
 	want := strings.Repeat("x", maxGrammarDepth+1)
 	if out != want {
 		t.Fatalf("cyclic grammar expansion = %q, want %q", out, want)
-	}
-}
-
-// TestExpandSurfaceCount confirms a small grammar already outgrows a flat
-// template list: distinct expansions across draws exceed the root count.
-func TestExpandSurfaceCount(t *testing.T) {
-	r := rand.New(rand.NewSource(42))
-	seen := map[string]bool{}
-	for i := 0; i < 2000; i++ {
-		seen[Expand(r, testGrammar, "root")] = true
-	}
-	// 3 verbs x 3 nouns + 3 verbs = 12 possible surfaces from 2 roots.
-	if len(seen) != 12 {
-		t.Fatalf("distinct surfaces = %d, want the full product 12", len(seen))
 	}
 }

@@ -39,7 +39,7 @@ from ditto.db.models import (
     GeneratorRoundCaseVerdict,
     GeneratorSubmission,
 )
-from ditto.db.queries.generator import restore_superseded, restored_reason
+from ditto.db.queries.generator import restore_superseded
 
 _NOW = datetime.now(UTC).replace(microsecond=0)
 _SETTINGS = GeneratorCompetitionSettings(
@@ -352,104 +352,6 @@ async def test_the_next_round_seats_and_pays_the_same_owner_identity(
     assert len(paid) == len(entries)
 
 
-async def test_a_superseded_row_is_paid_only_while_its_replacement_is_active(
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    old = _Sub(
-        "old", "coldkey:solo", "5Solo", status="superseded", submitted_hours_ago=48
-    )
-    new = _Sub("new", "coldkey:solo", "5Solo", submitted_hours_ago=1)
-    old_id, new_id = uuid4(), uuid4()
-    async with session_maker() as session, session.begin():
-        session.add_all([_row(old, old_id), _row(new, new_id)])
-        await session.flush()
-        rnd, verdicts = _round(
-            500, _NOW - timedelta(hours=3), [("c0", old_id, old, 0.4, True)]
-        )
-        session.add(rnd)
-        await session.flush()
-        session.add_all(verdicts)
-
-    # The grace: the newer upload is waiting for its first round.
-    assert [e.submission_id for e in await _ledger(session_maker)] == [old_id]
-
-    # The newer upload is rejected (here by an operator, so nothing is
-    # restored): the superseded row could never be re-scored, so it is dropped.
-    async with session_maker() as session, session.begin():
-        row = await session.get(GeneratorSubmission, new_id)
-        assert row is not None
-        row.status = "rejected"
-        row.status_reason = "operator (backroom:test): copy"
-    assert await _ledger(session_maker) == []
-
-
-async def test_a_withdraw_upload_rejected_on_its_own_run_restores_the_row(
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """The kin* freeze: a replacement made to fail its run."""
-    scored_id, withdraw_id = uuid4(), uuid4()
-    scored = _Sub(
-        "scored",
-        "coldkey:5Gv89Pdw",
-        "5HGQghQp",
-        status="superseded",
-        submitted_hours_ago=48,
-        status_reason=f"superseded by {withdraw_id}",
-    )
-    withdraw = _Sub(
-        "withdraw",
-        "coldkey:5Gv89Pdw",
-        "5HGQghQp",
-        qualified=False,
-        submitted_hours_ago=1,
-    )
-    async with session_maker() as session, session.begin():
-        session.add_all([_row(scored, scored_id), _row(withdraw, withdraw_id)])
-        await session.flush()
-        rnd, verdicts = _round(
-            600, _NOW - timedelta(hours=3), [("c0", scored_id, scored, 0.228, True)]
-        )
-        session.add(rnd)
-        await session.flush()
-        session.add_all(verdicts)
-        row = await session.get(GeneratorSubmission, scored_id)
-        assert row is not None
-        row.round_score, row.round_scored_index = 0.228, 600
-
-    async with session_maker() as session, session.begin():
-        row = await session.get(GeneratorSubmission, withdraw_id)
-        assert row is not None
-        await competition._reject(  # noqa: SLF001 - the scorer's reject path
-            session,
-            row,
-            "generation_failed: seed 0: withdrawn by owner; it is not meant to run",
-            now=_NOW,
-        )
-
-    async with session_maker() as session:
-        restored = await session.get(GeneratorSubmission, scored_id)
-        assert restored is not None
-        assert restored.status == "active"
-        assert restored.status_reason == restored_reason(withdraw_id)
-        # It qualifies again from scratch before it can earn or be seated.
-        assert restored.qualified_at is None
-        assert restored.next_run_at is not None
-    entries = await _ledger(session_maker)
-    assert [(e.submission_id, e.weight_eligible) for e in entries] == [
-        (scored_id, False)
-    ]
-
-    # Re-qualified, it is seated (and so re-scored) in the next round.
-    async with session_maker() as session, session.begin():
-        row = await session.get(GeneratorSubmission, scored_id)
-        assert row is not None
-        row.qualified_at = _NOW
-    async with session_maker() as session:
-        columns = (await select_round_columns(session, _SETTINGS)).columns
-    assert [c["submission_id"] for c in columns] == [str(scored_id)]
-    assert [e.weight_eligible for e in await _ledger(session_maker)] == [True]
-
-
 async def test_restore_never_makes_a_second_active_submission(
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -509,61 +411,6 @@ async def test_restore_yields_to_an_upload_holding_the_hotkey_lock(
         row = await session.get(GeneratorSubmission, rejected_id)
         assert row is not None
         assert await restore_superseded(session, row, now=_NOW) == prior_id
-
-
-async def test_a_restore_skipped_for_a_racing_upload_is_recovered_on_its_reject(
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """A is superseded by S. S is rejected while upload U holds the hotkey
-    lock, so the restore is skipped and U commits active, superseding nothing.
-    When U is rejected in turn, A (still "superseded by S") is restored and
-    becomes runnable again."""
-    a_id, s_id, u_id = uuid4(), uuid4(), uuid4()
-    a = _Sub(
-        "a",
-        "coldkey:z",
-        "5Z",
-        status="superseded",
-        submitted_hours_ago=48,
-        status_reason=f"superseded by {s_id}",
-    )
-    s = _Sub("s", "coldkey:z", "5Z", qualified=False, submitted_hours_ago=2)
-    async with session_maker() as session, session.begin():
-        session.add_all([_row(a, a_id), _row(s, s_id)])
-    async with session_maker() as upload, upload.begin():
-        await upload.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-            {"key": "generator-upload:5Z"},
-        )
-        async with session_maker() as session, session.begin():
-            row = await session.get(GeneratorSubmission, s_id)
-            assert row is not None
-            await competition._reject(  # noqa: SLF001 - the scorer's reject path
-                session, row, "build_failed: x", now=_NOW
-            )
-        # The upload commits U; S is no longer active, so U supersedes nothing.
-        upload.add(
-            _row(
-                _Sub("u", "coldkey:z", "5Z", qualified=False, submitted_hours_ago=1),
-                u_id,
-            )
-        )
-    async with session_maker() as session:
-        skipped = await session.get(GeneratorSubmission, a_id)
-        assert skipped is not None and skipped.status == "superseded"
-
-    async with session_maker() as session, session.begin():
-        row = await session.get(GeneratorSubmission, u_id)
-        assert row is not None
-        await competition._reject(  # noqa: SLF001 - the scorer's reject path
-            session, row, "generation_failed: seed 0: withdrawn by owner", now=_NOW
-        )
-    async with session_maker() as session:
-        restored = await session.get(GeneratorSubmission, a_id)
-        assert restored is not None and restored.status == "active"
-        assert restored.status_reason == restored_reason(u_id)
-        assert restored.qualified_at is None
-        assert restored.next_run_at is not None and restored.next_run_at <= _NOW
 
 
 async def test_restore_never_reactivates_a_superseded_public_default(

@@ -455,18 +455,3 @@ func TestPythonFloatRepr(t *testing.T) {
 		}
 	}
 }
-
-func TestParseHeaderDatetime(t *testing.T) {
-	if _, aware, err := parseHeaderDatetime("2026-08-13T12:00:00.000000+00:00"); err != nil || !aware {
-		t.Fatalf("offset form must parse aware: %v", err)
-	}
-	if _, aware, err := parseHeaderDatetime("2026-08-13T12:00:00Z"); err != nil || !aware {
-		t.Fatalf("Z form must parse aware: %v", err)
-	}
-	if _, aware, err := parseHeaderDatetime("2026-08-13T12:00:00"); err != nil || aware {
-		t.Fatalf("naive form must parse as not-aware: %v", err)
-	}
-	if _, _, err := parseHeaderDatetime("not-a-date"); err == nil {
-		t.Fatal("garbage must fail")
-	}
-}

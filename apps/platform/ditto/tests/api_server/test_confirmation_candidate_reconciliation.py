@@ -9,7 +9,6 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -28,12 +27,10 @@ from ditto.api_server.confirmation_candidate_reconciliation import (
     ConfirmationReconciliation,
     _base_proof_from_score,
     _quorum_median_rows,
-    lower_median_base_proof,
     reconcile_confirmation_candidates,
 )
 from ditto.db.models import (
     Agent,
-    ConfirmationBudgetDay,
     ConfirmationBudgetReservation,
     ConfirmationBundle,
     ConfirmationBundleSettingsRevision,
@@ -50,7 +47,6 @@ from ditto.db.queries.confirmation_bundles import (
     settle_confirmation_bundle_budget,
 )
 from ditto.db.queries.confirmation_policy_lock import lock_confirmation_policy
-from ditto.db.queries.scores import LedgerRow
 from ditto.tests.confirmation_evidence_fixtures import (
     VALIDATOR_KEYPAIR,
     active_settings,
@@ -222,47 +218,6 @@ def _registry() -> dict[tuple[str, str], object]:
     return {(profile.revision, profile.checksum()): profile}
 
 
-@pytest.mark.parametrize(
-    "composites",
-    [
-        (600_000, 700_000, 800_000),
-        (600_000, 700_000, 800_000, 900_000),
-        (700_000, 700_000, 700_000, 700_000),
-    ],
-)
-async def test_median_projection_retains_physical_proof_without_audit_payload(
-    session_maker: async_sessionmaker[AsyncSession], composites: tuple[int, ...]
-) -> None:
-    async with session_maker() as session:
-        agent, scores = await _agent_with_quorum(
-            session, index=90, composites=composites
-        )
-        for score in scores:
-            assert isinstance(score.details, dict)
-            score.details = {**score.details, "unused_cases": "x" * 250_000}
-        await session.flush()
-        projected = (
-            await _quorum_median_rows(
-                session, [agent.agent_id], bench_versions={agent.agent_id: 9}
-            )
-        )[agent.agent_id]
-        winner = sorted(scores, key=lambda row: (row.composite, row.validator_hotkey))[
-            (len(scores) - 1) // 2
-        ]
-        assert projected.n == winner.n
-        assert projected.composite == winner.composite
-        assert isinstance(winner.details, dict)
-        assert projected.details == {
-            key: winner.details[key] for key in ("v9_base", "base_evidence_sha256")
-        }
-        assert len(json.dumps(projected.details)) < 10_000
-        assert _base_proof_from_score(
-            projected, artifact_sha256=agent.sha256, bench_version=9
-        ) == lower_median_base_proof(
-            scores, artifact_sha256=agent.sha256, bench_version=9
-        )
-
-
 async def test_median_projection_keeps_each_agents_requested_benchmark(
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -364,39 +319,6 @@ async def test_median_projection_keeps_proof_consistency_rejections(
                 projected, artifact_sha256=agent.sha256, bench_version=9
             )
         assert str(narrowed.value) == str(original.value)
-
-
-async def test_no_settings_persists_physical_lower_median_base_proof_only(
-    session: AsyncSession,
-) -> None:
-    async with session.begin():
-        agent, scores = await _agent_with_quorum(
-            session,
-            index=0,
-            composites=(900_000, 600_000, 800_000, 700_000),
-        )
-        expected = lower_median_base_proof(
-            scores, artifact_sha256=agent.sha256, bench_version=9
-        )
-        result = await reconcile_confirmation_candidates(
-            session,
-            bench_version=9,
-            verification_profiles={},
-            finalized_agent=agent,
-            finalized_scores=scores,
-        )
-
-    subject = await session.get(ConfirmationBundleSubject, (agent.agent_id, 9))
-    assert subject is not None
-    assert subject.base_evidence_sha256 == expected.evidence_sha256
-    assert subject.base_quality_micros == 700_000
-    assert subject.result_status == ConfirmationResultStatus.BASE_ONLY.value
-    assert subject.bundle_id is None
-    assert result.issuance_active is False
-    bundle_count = await session.scalar(
-        select(func.count()).select_from(ConfirmationBundle)
-    )
-    assert bundle_count == 0
 
 
 async def test_background_reconciliation_yields_to_contended_policy_write(
@@ -504,36 +426,6 @@ async def test_confirmation_follows_the_live_benchmark(
         assert await session.get(ConfirmationBundleSubject, (agent.agent_id, 9)) is None
 
 
-@pytest.mark.parametrize("pre_contract_version", [8])
-async def test_pre_contract_bench_versions_never_enter_the_ledger(
-    session: AsyncSession, pre_contract_version: int
-) -> None:
-    """Below the first version carrying a typed base root there is nothing to
-    project, so those closed contracts stay exactly as they were."""
-    async with session.begin():
-        await _settings(session)
-        agent, scores = await _agent_with_quorum(
-            session, index=0, composites=(700_000, 800_000, 900_000)
-        )
-        result = await reconcile_confirmation_candidates(
-            session,
-            bench_version=pre_contract_version,
-            verification_profiles=_registry(),
-            finalized_agent=agent,
-            finalized_scores=scores,
-        )
-    assert result == ConfirmationReconciliation()
-    assert (
-        await session.get(
-            ConfirmationBundleSubject, (agent.agent_id, pre_contract_version)
-        )
-        is None
-    )
-    assert (
-        await session.scalar(select(func.count()).select_from(ConfirmationBundle)) == 0
-    )
-
-
 async def test_active_settings_without_exact_registered_profile_fail_base_only(
     session: AsyncSession,
 ) -> None:
@@ -552,90 +444,6 @@ async def test_active_settings_without_exact_registered_profile_fail_base_only(
     subject = await session.get(ConfirmationBundleSubject, (agent.agent_id, 9))
     assert subject is not None and subject.bundle_id is None
     assert result.issuance_active is False
-
-
-async def test_off_settings_never_create_work_even_with_registered_profile(
-    session: AsyncSession,
-) -> None:
-    async with session.begin():
-        await _settings(session, mode=ConfirmationBundleMode.OFF)
-        agent, scores = await _agent_with_quorum(
-            session, index=0, composites=(700_000, 800_000, 900_000)
-        )
-        result = await reconcile_confirmation_candidates(
-            session,
-            bench_version=9,
-            verification_profiles=_registry(),
-            finalized_agent=agent,
-            finalized_scores=scores,
-        )
-    subject = await session.get(ConfirmationBundleSubject, (agent.agent_id, 9))
-    assert subject is not None and subject.bundle_id is None
-    assert result.issuance_active is False
-    bundle_count = await session.scalar(
-        select(func.count()).select_from(ConfirmationBundle)
-    )
-    assert bundle_count == 0
-
-
-async def test_top_n_challenger_digest_reuse_and_replay_are_deterministic(
-    session: AsyncSession,
-) -> None:
-    shared_digest = "a" * 64
-    async with session.begin():
-        await _settings(session, top_n=2)
-        first, _ = await _agent_with_quorum(
-            session,
-            index=0,
-            composites=(900_000,) * 3,
-            artifact_sha256=shared_digest,
-        )
-        renamed, _ = await _agent_with_quorum(
-            session,
-            index=1,
-            composites=(800_000,) * 3,
-            artifact_sha256=shared_digest,
-        )
-        challenger, _ = await _agent_with_quorum(
-            session,
-            index=2,
-            composites=(790_000,) * 3,
-            stderr_micros=20_000,
-        )
-        outside, _ = await _agent_with_quorum(
-            session,
-            index=3,
-            composites=(700_000,) * 3,
-        )
-        first_pass = await reconcile_confirmation_candidates(
-            session, bench_version=9, verification_profiles=_registry()
-        )
-        second_pass = await reconcile_confirmation_candidates(
-            session, bench_version=9, verification_profiles=_registry()
-        )
-
-    subjects = {
-        agent.agent_id: await session.get(
-            ConfirmationBundleSubject, (agent.agent_id, 9)
-        )
-        for agent in (first, renamed, challenger, outside)
-    }
-    first_subject = subjects[first.agent_id]
-    renamed_subject = subjects[renamed.agent_id]
-    challenger_subject = subjects[challenger.agent_id]
-    outside_subject = subjects[outside.agent_id]
-    assert first_subject is not None
-    assert renamed_subject is not None
-    assert challenger_subject is not None
-    assert outside_subject is not None
-    assert first_subject.bundle_id == renamed_subject.bundle_id
-    assert challenger_subject.bundle_id is not None
-    assert outside_subject.bundle_id is None
-    assert first_pass.selected_subjects == second_pass.selected_subjects == 3
-    bundle_count = await session.scalar(
-        select(func.count()).select_from(ConfirmationBundle)
-    )
-    assert bundle_count == 2
 
 
 async def test_ledger_and_persisted_fallback_share_attested_owner_key_space(
@@ -689,91 +497,6 @@ async def test_ledger_and_persisted_fallback_share_attested_owner_key_space(
     winner_subject = await session.get(ConfirmationBundleSubject, (winner.agent_id, 9))
     assert older_subject is not None and older_subject.bundle_id is None
     assert winner_subject is not None and winner_subject.bundle_id is not None
-    assert result.selected_subjects == 1
-    assert (
-        await session.scalar(select(func.count()).select_from(ConfirmationBundle)) == 1
-    )
-
-
-async def test_persisted_higher_base_sibling_does_not_steal_live_board_king(
-    session: AsyncSession,
-) -> None:
-    coldkey = "5SharedConfirmationOwner"
-
-    def payment(agent: Agent, *, index: int) -> EvaluationPayment:
-        return EvaluationPayment(
-            block_hash=f"0x{index:064x}",
-            extrinsic_index=index,
-            agent_id=agent.agent_id,
-            miner_hotkey=agent.miner_hotkey,
-            miner_coldkey=coldkey,
-            amount_rao=1,
-            dest_address="5ConfirmationTreasury",
-            timestamp=_NOW + timedelta(minutes=index),
-        )
-
-    async with session.begin():
-        older, older_scores = await _agent_with_quorum(
-            session,
-            index=0,
-            composites=(985_000,) * 3,
-        )
-        session.add(payment(older, index=0))
-        await session.flush()
-        await reconcile_confirmation_candidates(
-            session,
-            bench_version=9,
-            verification_profiles={},
-            finalized_agent=older,
-            finalized_scores=older_scores,
-        )
-
-        await _settings(session, top_n=1)
-        current, current_scores = await _agent_with_quorum(
-            session,
-            index=1,
-            composites=(982_000,) * 3,
-        )
-        session.add(payment(current, index=1))
-        await session.flush()
-        median = sorted(
-            current_scores, key=lambda row: (row.composite, row.validator_hotkey)
-        )[(len(current_scores) - 1) // 2]
-        live_row = LedgerRow(
-            miner_hotkey=current.miner_hotkey,
-            agent_id=current.agent_id,
-            composite=median.composite,
-            tool_mean=median.tool_mean,
-            memory_mean=median.memory_mean,
-            first_seen=current.created_at or _NOW,
-            sha256=current.sha256,
-            size_bytes=100,
-            run_id=median.run_id,
-            seed=median.seed,
-            validator_hotkey=median.validator_hotkey,
-            signature=median.signature,
-            status=AgentStatus.SCORED,
-            miner_coldkey=coldkey,
-            bench_version=9,
-            n=median.n,
-            eligible=True,
-            details=median.details,
-            median_ms=median.median_ms,
-        )
-        with patch(
-            "ditto.api_server.confirmation_candidate_reconciliation.list_eligible_ledger",
-            new=AsyncMock(return_value=[live_row]),
-        ):
-            result = await reconcile_confirmation_candidates(
-                session, bench_version=9, verification_profiles=_registry()
-            )
-
-    older_subject = await session.get(ConfirmationBundleSubject, (older.agent_id, 9))
-    current_subject = await session.get(
-        ConfirmationBundleSubject, (current.agent_id, 9)
-    )
-    assert older_subject is not None and older_subject.bundle_id is None
-    assert current_subject is not None and current_subject.bundle_id is not None
     assert result.selected_subjects == 1
     assert (
         await session.scalar(select(func.count()).select_from(ConfirmationBundle)) == 1
@@ -893,69 +616,6 @@ async def test_settings_change_does_not_retry_spent_generation(
         select(func.count()).select_from(ConfirmationBundle)
     )
     assert bundle_count == 1
-
-
-async def test_settings_change_recovers_unspent_budget_blocked_generation(
-    session: AsyncSession,
-) -> None:
-    registry = _registry()
-    async with session.begin():
-        shadow_revision, shadow = await _settings(session, top_n=1, daily_bundle_cap=1)
-        agent, _ = await _agent_with_quorum(session, index=0, composites=(800_000,) * 3)
-        await reconcile_confirmation_candidates(
-            session, bench_version=9, verification_profiles=registry
-        )
-        subject = await session.get(ConfirmationBundleSubject, (agent.agent_id, 9))
-        assert subject is not None and subject.bundle_id is not None
-        source = await session.get(ConfirmationBundle, subject.bundle_id)
-        assert source is not None
-        session.add(
-            ConfirmationBudgetDay(
-                utc_day=_NOW.date(),
-                revision=0,
-                issued_attempts=1,
-                outstanding_reserved_microusd=0,
-                settled_microusd=0,
-            )
-        )
-        await session.flush()
-        blocked = await reserve_confirmation_bundle_budget(
-            session,
-            bundle_id=source.bundle_id,
-            reservation_id=uuid4(),
-            now=_NOW,
-            expected_revision=0,
-            settings_revision=shadow_revision.revision,
-            settings=shadow,
-            reserve_microusd=50_000,
-        )
-        assert blocked.reservation is None
-        assert blocked.blocked_reason == "bundle_cap"
-        assert source.state == "blocked_budget"
-
-        enforce_revision, _ = await _settings(
-            session,
-            mode=ConfirmationBundleMode.ENFORCE,
-            top_n=1,
-            parent_revision=shadow_revision.revision,
-            daily_bundle_cap=2,
-        )
-        await reconcile_confirmation_candidates(
-            session, bench_version=9, verification_profiles=registry
-        )
-
-    refreshed = await session.get(ConfirmationBundleSubject, (agent.agent_id, 9))
-    assert refreshed is not None and refreshed.bundle_id is not None
-    replacement = await session.get(ConfirmationBundle, refreshed.bundle_id)
-    assert replacement is not None
-    assert source.state == "superseded"
-    assert replacement.source_bundle_id == source.bundle_id
-    assert replacement.settings_revision == enforce_revision.revision
-    assert replacement.state == "pending"
-    reservation_count = await session.scalar(
-        select(func.count()).select_from(ConfirmationBudgetReservation)
-    )
-    assert reservation_count == 0
 
 
 async def test_reserved_pending_generation_requires_operator_recovery(

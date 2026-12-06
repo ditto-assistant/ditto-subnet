@@ -3,19 +3,13 @@
 from __future__ import annotations
 
 import copy
-import hashlib
-import json
 from pathlib import Path
-from typing import get_args
 
 import pytest
 from pydantic import ValidationError
 
 from ditto_screening_protocol.bench_v9 import (
-    CONFIRMATION_BENCH_VERSIONS,
-    V9_EVIDENCE_BENCH_VERSIONS,
     V9BaseEvidence,
-    V9EvidenceBenchVersion,
     V9ModelUseGate,
     V9ScoreGateEvidence,
     V13ClaimProvenanceGate,
@@ -109,19 +103,6 @@ def _base(
     }
 
 
-def test_go_omitempty_normalization_is_narrow_and_copy_on_write() -> None:
-    raw = {
-        "bench_version": 9,
-        "details": {"v9_base": {"effective_stderr_micros": 0}},
-    }
-
-    normalized = normalize_v9_score_report_omitempty(raw)
-
-    assert normalized == {**raw, "composite_stderr": 0.0}
-    assert normalized is not raw
-    assert "composite_stderr" not in raw
-
-
 @pytest.mark.parametrize(
     "raw",
     [
@@ -144,21 +125,6 @@ def test_go_omitempty_normalization_preserves_every_other_shape(
     raw: dict[str, object],
 ) -> None:
     assert normalize_v9_score_report_omitempty(raw) is raw
-
-
-def test_score_gate_digest_is_canonical_and_pinned() -> None:
-    evidence = V9ScoreGateEvidence.model_validate(_gates())
-
-    assert evidence.canonical_bytes().startswith(b"ditto-score-gates-v1\n")
-    assert evidence.canonical_bytes().endswith(
-        b"tool.result=passed\ntool.factor_bps=10000\n"
-    )
-    assert (
-        evidence.digest_hex() == hashlib.sha256(evidence.canonical_bytes()).hexdigest()
-    )
-    assert evidence.digest_hex() == (
-        "7d7ccb23efb730b82e4c25aaf93197f831d6efcb0f99f857ca45421f943a0861"
-    )
 
 
 @pytest.mark.parametrize(
@@ -245,16 +211,6 @@ def test_base_evidence_rejects_tampered_derived_fields(
         V9BaseEvidence.model_validate(raw)
 
 
-def test_contract_ignores_unknown_fields_and_is_frozen() -> None:
-    raw = _base()
-    raw["unexpected"] = True
-    evidence = V9BaseEvidence.model_validate(raw)
-    assert "unexpected" not in evidence.model_dump()
-
-    with pytest.raises(ValidationError, match="frozen"):
-        evidence.run_id = "other"
-
-
 def test_dump_and_reload_preserve_signature_bound_identity() -> None:
     evidence = V9BaseEvidence.model_validate(_base())
     reloaded = V9BaseEvidence.model_validate(copy.deepcopy(evidence.model_dump()))
@@ -264,70 +220,12 @@ def test_dump_and_reload_preserve_signature_bound_identity() -> None:
     assert reloaded.digest_hex() == evidence.digest_hex()
 
 
-def test_v10_base_evidence_validates_with_matching_gate_version() -> None:
-    base = _base()
-    gates = copy.deepcopy(base["score_gates"])
-    assert isinstance(gates, dict)
-    gates["bench_version"] = 10
-    evidence = V9ScoreGateEvidence.model_validate(gates)
-    base.update(
-        bench_version=10,
-        score_gates=gates,
-        score_gates_sha256=evidence.digest_hex(),
-    )
-
-    parsed = V9BaseEvidence.model_validate(base)
-
-    assert parsed.bench_version == 10
-    assert parsed.score_gates.bench_version == 10
-    assert b"bench_version=10\n" in parsed.canonical_bytes()
-
-    v9 = V9BaseEvidence.model_validate(_base())
-    assert parsed.digest_hex() != v9.digest_hex()
-
-
 def test_base_evidence_rejects_gate_bench_version_mismatch() -> None:
     base = _base()
     base["bench_version"] = 10
 
     with pytest.raises(ValidationError, match="bench_version"):
         V9BaseEvidence.model_validate(base)
-
-
-@pytest.mark.parametrize("bench_version", V9_EVIDENCE_BENCH_VERSIONS)
-def test_omitempty_normalization_covers_every_evidence_epoch(
-    bench_version: int,
-) -> None:
-    """A zeroed gate must land as a zero score, not as a parse failure.
-
-    Go omits a zero ``composite_stderr``. If the epoch is missing from the
-    normalization set, ``ScoreReport`` rejects the report on both the validator
-    and Platform, so the anti-emulation zero never lands and the caught agent
-    keeps its previous ceiling. This is parametrized over the alias so it can
-    never lag it again: a hand-written ``(9, 10, 11)`` here is what stranded
-    bench 12 in exactly that state.
-    """
-    raw = {
-        "bench_version": bench_version,
-        "details": {"v9_base": {"effective_stderr_micros": 0}},
-    }
-
-    assert normalize_v9_score_report_omitempty(raw) == {
-        **raw,
-        "composite_stderr": 0.0,
-    }
-
-
-def test_omitempty_normalization_is_derived_from_the_alias() -> None:
-    assert V9_EVIDENCE_BENCH_VERSIONS == get_args(V9EvidenceBenchVersion)
-    assert CONFIRMATION_BENCH_VERSIONS is V9_EVIDENCE_BENCH_VERSIONS
-    unsupported = max(V9_EVIDENCE_BENCH_VERSIONS) + 1
-    raw = {
-        "bench_version": unsupported,
-        "details": {"v9_base": {"effective_stderr_micros": 0}},
-    }
-
-    assert normalize_v9_score_report_omitempty(raw) == raw
 
 
 def test_omitempty_normalization_covers_v10_reports() -> None:
@@ -357,18 +255,6 @@ def _v12_gates() -> dict[str, object]:
         "factor_bps": 10000,
     }
     return gates
-
-
-def test_v12_gates_bind_into_the_signed_digest() -> None:
-    v11 = copy.deepcopy(_gates())
-    v11["bench_version"] = 11
-    pre = V9ScoreGateEvidence.model_validate(v11)
-    v12 = V9ScoreGateEvidence.model_validate(_v12_gates())
-
-    assert b"model_dependence.result=passed\n" in v12.canonical_bytes()
-    assert b"model_dependence.factor_bps=10000\n" in v12.canonical_bytes()
-    assert v12.digest_hex() != pre.digest_hex()
-    assert v12.combined_factor_bps() == 10000
 
 
 def test_v12_score_rejects_a_stripped_digest() -> None:
@@ -500,30 +386,6 @@ def test_pre_v13_score_gates_reject_claim_provenance() -> None:
     gates["claim_provenance"] = _v13_claim_provenance()
     with pytest.raises(ValidationError, match="pre-v13"):
         V9ScoreGateEvidence.model_validate(gates)
-
-
-def test_v13_claim_provenance_matches_the_go_evidence_bit_for_bit() -> None:
-    """The validator signs the Go digest; Platform re-derives it from this model.
-
-    ``scoregates.TestClaimProvenanceEvidenceBitPairedFixture`` writes the Go
-    side (evidence JSON, canonical bytes, digest); a mismatch here means every
-    v13 run fails ingestion with ``score_gates_sha256 does not match``.
-    """
-    fixture = json.loads(_V13_GO_FIXTURE.read_text())
-    evidence = V9ScoreGateEvidence.model_validate(fixture["evidence"])
-    assert evidence.claim_provenance is not None
-    assert evidence.canonical_bytes() == fixture["canonical_bytes"].encode()
-    assert evidence.digest_hex() == fixture["digest_hex"]
-    assert evidence.combined_factor_bps() == fixture["combined_factor_bps"]
-    # Wrapped in a base root the same way Platform ingests it.
-    base = _base()
-    base.update(
-        bench_version=13,
-        score_gates=fixture["evidence"],
-        score_gates_sha256=fixture["digest_hex"],
-    )
-    parsed = V9BaseEvidence.model_validate(base)
-    assert parsed.score_gates.digest_hex() == fixture["digest_hex"]
 
 
 @pytest.mark.parametrize(

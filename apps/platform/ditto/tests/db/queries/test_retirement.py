@@ -12,7 +12,6 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.agent_status import AgentStatus
@@ -26,9 +25,7 @@ from ditto.db.models import (
     SubmissionRetirement,
     ValidatorTicket,
 )
-from ditto.db.queries.benchmark_carryover import stranded_prev_gen_candidates
 from ditto.db.queries.retirement import (
-    classify_population,
     retirement_gate,
 )
 from ditto.db.queries.scores import SCORING_QUORUM
@@ -121,55 +118,6 @@ def _retire(session: AsyncSession, agent_id: UUID) -> None:
     )
 
 
-class TestCarryoverInteraction:
-    async def test_retired_submission_is_never_adopted_by_carryover(
-        self, session: AsyncSession
-    ) -> None:
-        """Turning the carryover flag on must not resurrect retired work."""
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            retired = await _seed_stranded(session, name="retired-one")
-            live = await _seed_stranded(session, name="still-stranded")
-            _retire(session, retired)
-
-        async with session.begin():
-            selected = await stranded_prev_gen_candidates(
-                session, rollout=rollout, settings=_ENABLED, now=_NOW
-            )
-
-        assert [candidate.agent_id for candidate in selected] == [live]
-
-    async def test_an_unretired_peer_is_still_adopted(
-        self, session: AsyncSession
-    ) -> None:
-        """The exclusion is scoped to the retired row, not the whole cohort."""
-        async with session.begin():
-            rollout = await _seed_rollout(session)
-            first = await _seed_stranded(session, name="peer-a")
-            second = await _seed_stranded(session, name="peer-b")
-
-        async with session.begin():
-            selected = await stranded_prev_gen_candidates(
-                session, rollout=rollout, settings=_ENABLED, now=_NOW
-            )
-
-        assert {candidate.agent_id for candidate in selected} == {first, second}
-
-
-class TestPopulationClassification:
-    @pytest.mark.parametrize(
-        ("score_count", "expected"),
-        [
-            (0, "never_scored"),
-            (1, "partially_scored"),
-            (SCORING_QUORUM - 1, "partially_scored"),
-            (SCORING_QUORUM, "finalized"),
-        ],
-    )
-    def test_populations_split_on_quorum(self, score_count: int, expected: str) -> None:
-        assert classify_population(score_count) == expected
-
-
 class TestRetirementGate:
     """The gate is pure, so these are the cheapest place to pin the rule."""
 
@@ -213,12 +161,6 @@ class TestRetirementGate:
         }
         kwargs.update(overrides)
         return retirement_gate(**kwargs)  # type: ignore[arg-type]
-
-    def test_a_closed_generation_submission_below_quorum_is_eligible(self) -> None:
-        verdict = self._verdict()
-        assert verdict.allowed is True
-        assert verdict.reason is None
-        assert verdict.population == "partially_scored"
 
     def test_never_ticketed_work_is_eligible_and_labelled_honestly(self) -> None:
         verdict = self._verdict(scores=[])

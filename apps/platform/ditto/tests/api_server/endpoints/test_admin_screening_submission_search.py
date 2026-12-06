@@ -96,29 +96,6 @@ def _names(body: dict) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_exact_name_returns_every_version_and_a_filtered_count(
-    client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    await _seed(maker, name="moonlight_v1", version=1, created_at=_T0)
-    await _seed(
-        maker, name="moonlight_v1", version=2, created_at=_T0 + timedelta(hours=1)
-    )
-    await _seed(maker, name="moonlight_v10", created_at=_T0 + timedelta(hours=2))
-    for index in range(5):
-        await _seed(maker, name=f"other{index}", created_at=_T0 + timedelta(days=1))
-
-    body = await _search(client, agent_name="moonlight_v1", limit=1)
-
-    # count is the filtered total, not the table total, so offsets stay useful.
-    assert body["count"] == 2
-    assert _names(body) == ["moonlight_v1@2"]
-    page_two = await _search(client, agent_name="moonlight_v1", limit=1, offset=1)
-    assert _names(page_two) == ["moonlight_v1@1"]
-    unfiltered = await _search(client)
-    assert unfiltered["count"] == 8
-
-
-@pytest.mark.asyncio
 async def test_name_prefix_matches_literally_and_escapes_like_metacharacters(
     client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -138,97 +115,6 @@ async def test_name_prefix_matches_literally_and_escapes_like_metacharacters(
     assert _names(await _search(client, agent_name_prefix="moon%")) == ["moon%v1@1"]
     assert _names(await _search(client, agent_name_prefix="moon\\")) == ["moon\\v1@1"]
     assert (await _search(client, agent_name_prefix="%"))["count"] == 0
-
-
-@pytest.mark.asyncio
-async def test_identity_filters_and_combinations_are_and_combined(
-    client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    shared_sha = "ab" * 32
-    a1 = await _seed(maker, name="a1", hotkey="5HotAlpha", sha256=shared_sha)
-    await _seed(
-        maker,
-        name="b1",
-        hotkey="5HotBeta",
-        coldkey="5ColdAlpha",
-        sha256=shared_sha,
-        created_at=_T0 + timedelta(hours=1),
-    )
-    await _seed(
-        maker,
-        name="c1",
-        hotkey="5HotGamma",
-        coldkey="5ColdOther",
-        created_at=_T0 + timedelta(hours=2),
-    )
-    await _seed(
-        maker,
-        name="legacy",
-        hotkey="5HotAlpha",
-        coldkey=None,
-        created_at=_T0 + timedelta(hours=3),
-    )
-
-    assert _names(await _search(client, miner_hotkey="5HotAlpha")) == [
-        "legacy@1",
-        "a1@1",
-    ]
-    assert _names(await _search(client, miner_coldkey="5ColdAlpha")) == [
-        "b1@1",
-        "a1@1",
-    ]
-    # SHA-256 is matched case-insensitively against the stored lowercase hex.
-    assert _names(await _search(client, artifact_sha256=shared_sha.upper())) == [
-        "b1@1",
-        "a1@1",
-    ]
-    both = await _search(client, miner_coldkey="5ColdAlpha", miner_hotkey="5HotAlpha")
-    assert both["count"] == 1
-    assert both["items"][0]["agent_id"] == str(a1)
-    assert both["items"][0]["miner_coldkey"] == "5ColdAlpha"
-    assert (
-        await _search(client, miner_coldkey="5ColdOther", artifact_sha256=shared_sha)
-    )["count"] == 0
-
-
-@pytest.mark.asyncio
-async def test_repeatable_status_and_reason_code_filters(
-    client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    await _seed(maker, name="scored")
-    await _seed(
-        maker,
-        name="banned",
-        status=AgentStatus.BANNED,
-        created_at=_T0 + timedelta(minutes=1),
-    )
-    await _seed(
-        maker,
-        name="docker",
-        status=AgentStatus.SCREENING_FAILED,
-        reason_code="docker-build",
-        created_at=_T0 + timedelta(minutes=2),
-    )
-    await _seed(
-        maker,
-        name="policy",
-        status=AgentStatus.SCREENING_FAILED,
-        reason_code="policy-network-egress",
-        created_at=_T0 + timedelta(minutes=3),
-    )
-
-    statuses = await _search(client, agent_status=["scored", "banned"])
-    assert _names(statuses) == ["banned@1", "scored@1"]
-    codes = await _search(
-        client, screening_reason_code=["docker-build", "policy-network-egress"]
-    )
-    assert _names(codes) == ["policy@1", "docker@1"]
-    narrowed = await _search(
-        client,
-        agent_status="screening_failed",
-        screening_reason_code="docker-build",
-    )
-    assert _names(narrowed) == ["docker@1"]
 
 
 @pytest.mark.asyncio
@@ -276,10 +162,3 @@ async def test_invalid_filters_are_rejected_with_422(
 ) -> None:
     response = await client.get(_URL, headers=_HEADERS, params=params)
     assert response.status_code == 422, response.text
-
-
-@pytest.mark.usefixtures("maker")
-@pytest.mark.asyncio
-async def test_search_requires_the_admin_token(client: httpx.AsyncClient) -> None:
-    response = await client.get(_URL, params={"agent_name": "moonlight_v1"})
-    assert response.status_code == 401

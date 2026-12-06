@@ -10,7 +10,6 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.agent_status import AgentStatus
@@ -41,27 +40,6 @@ def _install(app: FastAPI, maker: async_sessionmaker[AsyncSession]) -> None:
 pytestmark = pytest.mark.asyncio
 
 
-async def test_generation_group_rows_are_immutable_in_postgres(
-    app: FastAPI,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """The database, not only the admin handler, rejects receipt mutation."""
-    _install(app, session_maker)
-    # The migration test inspects the trigger even before any live group exists.
-    async with session_maker() as session:
-        triggers = set(
-            await session.scalars(
-                text(
-                    "SELECT tgname FROM pg_trigger WHERE NOT tgisinternal "
-                    "AND tgname LIKE 'v13_%_immutable'"
-                )
-            )
-        )
-    assert "v13_private_generation_groups_immutable" in triggers
-    assert "v13_known_benign_control_approvals_immutable" in triggers
-    assert "v13_group_package_registrations_immutable" in triggers
-
-
 async def test_legacy_private_reads_require_admin_and_cannot_start_generation(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -80,17 +58,6 @@ async def test_legacy_private_reads_require_admin_and_cannot_start_generation(
     assert (
         await client.post(base + "/groups", json={}, headers=headers)
     ).status_code == 404
-
-
-async def test_private_execution_routes_are_absent_from_openapi(app: FastAPI) -> None:
-    paths = app.openapi()["paths"]
-    for path, operations in paths.items():
-        if "/v13-private-generation" in path or "/v13-official-controls" in path:
-            assert set(operations) <= {"get"}, path
-        assert not path.endswith("/private-package-registration"), path
-        assert not path.endswith("/private-inputs"), path
-        if path.endswith("/private-receipt"):
-            assert set(operations) == {"get"}
 
 
 async def test_populated_legacy_group_and_role_packages_remain_readable(

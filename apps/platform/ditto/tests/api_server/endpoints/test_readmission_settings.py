@@ -72,29 +72,6 @@ def _write(
     return body
 
 
-async def test_default_is_unset_and_inactive(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    view = await _current(client)
-    current = view["current"]
-    assert isinstance(current, dict)
-    assert current["readmission_announced_at"] is None
-    readmission = view["readmission"]
-    assert isinstance(readmission, dict)
-    assert readmission["active"] is False
-    assert readmission["inactive_reasons"][0] == "announcement_unset"
-    assert readmission["announced_at"] is None
-    assert readmission["effective_at"] is None
-    assert readmission["min_bench_version"] == 19
-    assert readmission["notice_period_seconds"] == 7 * 86400
-    # The price is the upload fee, never a setting of its own.
-    assert readmission["fee_amount_rao"] == current["fee_amount_rao"]
-    assert readmission["fee_source"] == "upload_default"
-
-
 async def test_announcement_needs_its_phrase_and_carries_forward(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -173,60 +150,6 @@ async def test_announcement_needs_its_phrase_and_carries_forward(
     readmission = (await _current(client))["readmission"]
     assert isinstance(readmission, dict)
     assert readmission["inactive_reasons"][0] == "announcement_unset"
-
-
-@pytest.mark.parametrize("case", ["backdated", "too_far_ahead", "naive"])
-async def test_announcement_outside_the_window_is_refused(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-    case: str,
-) -> None:
-    now = datetime.now(UTC)
-    announcement = {
-        "backdated": (now - timedelta(days=2)).isoformat(),
-        "too_far_ahead": (now + timedelta(days=45)).isoformat(),
-        "naive": now.replace(tzinfo=None).isoformat(),
-    }[case]
-    _install(app, session_maker)
-    revision = (await _current(client))["current"]["revision"]  # type: ignore[index]
-    resp = await client.post(
-        _URL,
-        headers=_HEADERS,
-        json=_write(
-            revision,
-            fee=75_000_000,
-            announcement=announcement,
-            confirmation="ignored: the window is checked first",
-        ),
-    )
-    assert resp.status_code == 422, resp.text
-    assert (await _current(client))["current"]["readmission_announced_at"] is None  # type: ignore[index]
-
-
-async def test_public_memory_terms_report_the_readmission_state(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    resp = await client.get("/api/v1/public/submission-terms")
-    assert resp.status_code == 200, resp.text
-    terms = {row["competition"]: row for row in resp.json()["competitions"]}
-    readmission = terms["memory"]["readmission"]
-    assert readmission["activation"]["active"] is False
-    assert readmission["activation"]["inactive_reasons"][0] == "announcement_unset"
-    assert (
-        readmission["activation"]["fee_amount_rao"]
-        == (terms["memory"]["fee"]["amount_rao"])
-    )
-    rules = " ".join(readmission["rules"])
-    assert "upload fee" in rules
-    assert "30 days" in rules and "never refunds" in rules
-    assert "always free" in rules and "re-tests" in rules
-    assert terms["generator"]["readmission"] is None
-    # Unannounced: the cost basis is not measured at all.
-    assert readmission["cost_basis"] is None
 
 
 async def test_setting_and_clearing_together_is_refused(

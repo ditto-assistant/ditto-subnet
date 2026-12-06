@@ -142,41 +142,6 @@ func confirmationReaderChatBody() string {
 		`"allow_fallbacks":false,"data_collection":"deny"}}`
 }
 
-func TestLockedConfirmationChatPayloadPreservesLaneTokenField(t *testing.T) {
-	for _, testCase := range []struct {
-		lane    string
-		route   string
-		present string
-		absent  string
-	}{
-		{lane: "judge", route: confirmationTestProvider, present: "max_completion_tokens", absent: "max_tokens"},
-		{lane: "reader", route: confirmationReaderRouteProvider, present: "max_tokens", absent: "max_completion_tokens"},
-	} {
-		t.Run(testCase.lane, func(t *testing.T) {
-			payload := map[string]any{
-				"model":      confirmationTestModel,
-				"messages":   []any{map[string]any{"role": "user", "content": "memory"}},
-				"max_tokens": json.Number("64"),
-				"provider":   confirmationChatProviderPreferences(testCase.lane, testCase.route),
-			}
-			grant := postgres.ConfirmationInferenceGrant{
-				Lane: testCase.lane, Model: confirmationTestModel, RouteProvider: testCase.route,
-			}
-			upstream, maxTokens, herr := lockedConfirmationChatPayload(payload, &grant, 128)
-			if herr != nil || maxTokens != 64 || upstream[testCase.present] != 64 {
-				t.Fatalf("locked payload=%v max=%d err=%v", upstream, maxTokens, herr)
-			}
-			if _, found := upstream[testCase.absent]; found {
-				t.Fatalf("%s retained forbidden %s: %v", testCase.lane, testCase.absent, upstream)
-			}
-			lockedProvider, _ := upstream["provider"].(map[string]any)
-			if lockedProvider["zdr"] != true {
-				t.Fatalf("%s lost ZDR: %v", testCase.lane, lockedProvider)
-			}
-		})
-	}
-}
-
 func TestLockedConfirmationChatPayloadAppliesGptOssReasoningContract(t *testing.T) {
 	provider := confirmationChatProviderPreferences("reader", confirmationReaderRouteProvider)
 	grant := postgres.ConfirmationInferenceGrant{

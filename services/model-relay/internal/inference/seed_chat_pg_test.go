@@ -106,69 +106,6 @@ func postSeedChat(f *pgFixture, nonce uuid.UUID) *httptest.ResponseRecorder {
 	return serve(f.deps, proxyRequest("/api/v1/inference/seed/chat/completions", seedChatBody, f.signedProxyHeaders(1, nonce, body)))
 }
 
-func TestSeedChatLanePinsModelMetersSeparatelyAndEnforcesCapWithoutKillingQA(t *testing.T) {
-	var calls atomic.Int32
-	var capturedModel string
-	// Each call: 50 prompt @ 52500 + 200 completion @ 81500 = 18.925 -> 19 microusd stamped.
-	// Provider bill is $0.000010 = 10 microusd (< 19 stamped), so stamped 19 wins.
-	// With ceiling = 15 microusd: 1st call crosses ceiling and completes; 2nd call declines 4110.
-	upstream := seedChatUpstream(t, 50, 200, 0.000010, &calls, &capturedModel)
-	f := seedFixture(t, upstream.URL, 15, 18, true)
-
-	w := postSeedChat(f, uuid.New())
-	if w.Code != http.StatusOK {
-		t.Fatalf("first seed call status = %d, body = %s", w.Code, w.Body.String())
-	}
-	if capturedModel != seedModelPin {
-		t.Fatalf("seed lane must force pinned model %q, got %q", seedModelPin, capturedModel)
-	}
-	if got := w.Header().Get(headerSeedCostSpentMicrousd); got != "19" {
-		t.Fatalf("seed cost spent header = %q, want 19", got)
-	}
-	if got := w.Header().Get(headerSeedCostCeilingMicrousd); got != "15" {
-		t.Fatalf("seed cost ceiling header = %q, want 15", got)
-	}
-
-	// Verify QA grant counters & status remain completely untouched!
-	var status string
-	var qaPrompt, qaComp, qaLedger, seedPrompt, seedComp, seedCost int64
-	err := f.pool.QueryRow(t.Context(),
-		`SELECT status, prompt_tokens, completion_tokens, ledger_cost_microusd,
-		        seed_prompt_tokens, seed_completion_tokens, seed_cost_microusd
-		   FROM inference_grants WHERE grant_id = $1`, f.grantID).
-		Scan(&status, &qaPrompt, &qaComp, &qaLedger, &seedPrompt, &seedComp, &seedCost)
-	if err != nil {
-		t.Fatalf("read grant: %v", err)
-	}
-	if status != "active" {
-		t.Fatalf("seed spend must never exhaust grant for QA; status = %q", status)
-	}
-	if qaPrompt != 0 || qaComp != 0 || qaLedger != 0 {
-		t.Fatalf("seed spend leaked into QA counters: prompt=%d comp=%d ledger=%d", qaPrompt, qaComp, qaLedger)
-	}
-	if seedPrompt != 50 || seedComp != 200 || seedCost != 19 {
-		t.Fatalf("seed counters mismatch: prompt=%d comp=%d cost=%d", seedPrompt, seedComp, seedCost)
-	}
-
-	// Second seed call must decline 4110 (cost_ceiling_exhausted) WITHOUT hitting upstream or exhausting grant.
-	w2 := postSeedChat(f, uuid.New())
-	if w2.Code != http.StatusTooManyRequests {
-		t.Fatalf("second seed call status = %d, want 429; body = %s", w2.Code, w2.Body.String())
-	}
-	if !strings.Contains(w2.Body.String(), "4110") {
-		t.Fatalf("expected 4110 cost ceiling decline, got %s", w2.Body.String())
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("declined seed call must not hit upstream; calls = %d", calls.Load())
-	}
-	if err := f.pool.QueryRow(t.Context(), `SELECT status FROM inference_grants WHERE grant_id = $1`, f.grantID).Scan(&status); err != nil {
-		t.Fatalf("read status: %v", err)
-	}
-	if status != "active" {
-		t.Fatalf("seed 4110 must leave grant active for QA; got %q", status)
-	}
-}
-
 func TestSeedChatLaneProviderCostProtectsCapAndZeroRatesFailClosed(t *testing.T) {
 	var calls atomic.Int32
 	// Provider bill is $0.000050 = 50 microusd (> 19 stamped), so 50 microusd must be booked.

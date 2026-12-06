@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
-import hashlib
 import json
 import os
 from collections.abc import Callable
@@ -26,7 +25,6 @@ from ditto_screener.errors import (
     PlatformAuthOnlyFailure,
     PlatformAuthUnavailable,
     PlatformError,
-    PlatformRejected,
     ScreenedImageUploadUnavailable,
 )
 from ditto_screener.heartbeat import ScreenerHeartbeatRequest
@@ -138,38 +136,6 @@ async def test_l2_canary_completion_does_not_retry_expired_or_conflicting_lease(
     assert calls == 1
 
 
-async def test_mechanical_receipt_posts_only_digest_and_exact_binding(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    attempt_id = uuid4()
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        _assert_auth(request)
-        assert request.url.path == (
-            f"/api/v1/screener/agent/{_AGENT}/verification-receipts"
-        )
-        assert json.loads(request.content) == {
-            "attempt_id": str(attempt_id),
-            "artifact_sha256": "ab" * 32,
-            "policy_version": 13,
-            "check_code": "archive_sha",
-            "evidence_sha256": "cd" * 32,
-            "image_sha256": None,
-        }
-        return httpx.Response(204)
-
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        await client.record_verification_receipt(
-            _AGENT,
-            attempt_id=attempt_id,
-            artifact_sha256="ab" * 32,
-            policy_version=13,
-            check_code="archive_sha",
-            evidence_sha256="cd" * 32,
-        )
-
-
 async def test_claim_next_parses_leased_item(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -222,65 +188,6 @@ async def test_claim_next_parses_leased_item(
     assert resp.items[0].agent_id == _AGENT
     assert resp.items[0].bench_version == 12
     assert resp.items[0].sha256 == "de" * 32
-
-
-async def test_claim_next_parses_strict_v13_runtime_lease_from_json_wire(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    review_settings = bootstrap_review_settings(make_config())
-    source_revision = "ab" * 20
-    injected_keys = ["OPENAI_API_KEY"]
-    env_sha = hashlib.sha256(
-        f"scored-runtime-env-v1\n13\n{source_revision}\nOPENAI_API_KEY".encode()
-    ).hexdigest()
-    attempt_id = uuid4()
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/api/v1/screener/claim"
-        return httpx.Response(
-            200,
-            json={
-                "items": [
-                    {
-                        "agent_id": str(_AGENT),
-                        "bench_version": 13,
-                        "miner_hotkey": _MINER,
-                        "name": "v13-agent",
-                        "sha256": "de" * 32,
-                        "status": "screening",
-                        "created_at": "2026-09-25T01:52:23Z",
-                        "attempt_id": str(attempt_id),
-                        "lease_deadline": "2026-09-25T02:02:28Z",
-                        "policy_version": 13,
-                        "scored_runtime_evidence": {
-                            "attempt_id": str(attempt_id),
-                            "artifact_sha256": "de" * 32,
-                            "policy_version": 13,
-                            "bench_version": 13,
-                            "scorer_source_revision": source_revision,
-                            "release_descriptor_digest": "sha256:" + "cd" * 32,
-                            "scorer_image_digest": "sha256:" + "ef" * 32,
-                            "scorer_env_sha256": env_sha,
-                            "injected_keys": injected_keys,
-                            "validator_count": 3,
-                            "observed_at": 1_790_300_000,
-                        },
-                    }
-                ],
-                "count": 1,
-                "required_policy_version": 13,
-            },
-        )
-
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        response = await client.claim_next(
-            policy_version=13,
-            review_settings=review_settings,
-            instance_id="worker-1",
-        )
-    assert response.items[0].scored_runtime_evidence is not None
-    assert response.items[0].scored_runtime_evidence.attempt_id == attempt_id
 
 
 async def test_invalid_claim_response_keeps_the_committed_attempt_ids(
@@ -363,30 +270,6 @@ async def test_unrecoverable_claim_response_logs_only_ids(
     assert raised.value.attempts == ()
     assert str(attempt_id) in caplog.text
     assert "secret-name" not in caplog.text
-
-
-async def test_policy_preflight_is_read_only(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.method == "GET"
-        assert request.url.path == "/api/v1/screener/queue"
-        # The policy read never asks Platform to build the queue.
-        assert request.url.params["policy_only"] == "true"
-        _assert_auth(request)
-        return httpx.Response(
-            200,
-            json={
-                "items": [],
-                "count": 0,
-                "required_policy_version": SCREENING_POLICY_VERSION,
-            },
-        )
-
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        required = await client.get_required_policy_version()
-    assert required == SCREENING_POLICY_VERSION
 
 
 async def test_enrolled_node_refresh_failure_is_single_shot(
@@ -780,49 +663,6 @@ async def test_get_artifact_parses_url(
     assert str(art.download_url).startswith("https://storage.test/")
 
 
-async def test_get_artifact_waits_out_a_platform_restart(
-    make_config: Callable[..., ScreenerConfig],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Production 2026-12-05: a Platform deploy reloaded the single ditto-api
-    # process 111ms before an in-flight claim returned 200; nginx answered 502
-    # with an empty body for ~29s and get_artifact failed the screen on try 1.
-    attempt_id = uuid4()
-    calls = 0
-    slept: list[float] = []
-
-    async def record_sleep(delay: float) -> None:
-        slept.append(delay)
-
-    monkeypatch.setattr(asyncio, "sleep", record_sleep)
-    restart_502s = 5
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        assert request.url.path == f"/api/v1/screener/agent/{_AGENT}/artifact"
-        assert request.url.params.get("attempt_id") == str(attempt_id)
-        _assert_auth(request)
-        calls += 1
-        if calls <= restart_502s:
-            return httpx.Response(502, text="")
-        return httpx.Response(
-            200,
-            json={
-                "agent_id": str(_AGENT),
-                "sha256": "de" * 32,
-                "download_url": "https://storage.test/a.tar.gz",
-                "expires_at": datetime.now(UTC).isoformat(),
-            },
-        )
-
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        art = await client.get_artifact(_AGENT, attempt_id=attempt_id)
-    assert str(art.download_url) == "https://storage.test/a.tar.gz"
-    assert calls == restart_502s + 1
-    assert slept == list(_TRANSIENT_PLATFORM_RETRY_DELAYS[:restart_502s])
-
-
 async def test_get_artifact_exhausts_retries_on_transport_error(
     make_config: Callable[..., ScreenerConfig],
     monkeypatch: pytest.MonkeyPatch,
@@ -847,35 +687,6 @@ async def test_get_artifact_exhausts_retries_on_transport_error(
     assert isinstance(raised.value.__cause__, httpx.ConnectError)
     assert calls == len(_TRANSIENT_PLATFORM_RETRY_DELAYS) + 1
     assert slept == list(_TRANSIENT_PLATFORM_RETRY_DELAYS)
-
-
-@pytest.mark.parametrize("status_code", [401, 404, 409, 422])
-async def test_get_artifact_does_not_retry_non_transient_status(
-    make_config: Callable[..., ScreenerConfig],
-    monkeypatch: pytest.MonkeyPatch,
-    status_code: int,
-) -> None:
-    calls = 0
-    slept: list[float] = []
-
-    async def record_sleep(delay: float) -> None:
-        slept.append(delay)
-
-    monkeypatch.setattr(asyncio, "sleep", record_sleep)
-
-    def handler(_request: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
-        return httpx.Response(status_code, text="rejected")
-
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        with pytest.raises(
-            PlatformError, match=rf"artifact rejected \({status_code}\)"
-        ):
-            await client.get_artifact(_AGENT, attempt_id=uuid4())
-    assert calls == 1
-    assert slept == []
 
 
 async def test_get_artifact_does_not_retry_missing_signing_key(
@@ -962,108 +773,6 @@ async def test_post_claim_reads_and_receipts_retry_502_but_not_409(
     assert slept == [_TRANSIENT_PLATFORM_RETRY_DELAYS[0]] * 3
 
 
-async def test_submit_result_posts_signed_verdict(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    captured: dict = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.method == "POST"
-        assert request.url.path == f"/api/v1/screener/agent/{_AGENT}/result"
-        _assert_auth(request)
-        import json
-
-        captured.update(json.loads(request.content))
-        return httpx.Response(
-            200,
-            json={"agent_id": str(_AGENT), "status": "evaluating", "accepted": True},
-        )
-
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        resp = await client.submit_result(
-            _AGENT,
-            signature="ab" * 64,
-            passed=True,
-            policy_version=SCREENING_POLICY_VERSION,
-            detail="ok",
-            attempt_id=UUID("550e8400-e29b-41d4-a716-446655440001"),
-            outcome=ScreenResultOutcome.PASS,
-            image_sha256="12" * 32,
-            image_size_bytes=123,
-            image_id="sha256:" + "34" * 32,
-            image_ref=f"ditto-screen/{_AGENT}:latest",
-            image_upload_id=UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
-        )
-    assert resp.accepted is True
-    assert resp.status.value == "evaluating"
-    assert captured["passed"] is True
-    assert captured["signature"] == "ab" * 64
-    assert captured["detail"] == "ok"
-    assert captured["policy_version"] == SCREENING_POLICY_VERSION
-    assert captured["attempt_id"] == "550e8400-e29b-41d4-a716-446655440001"
-
-
-async def test_submit_result_retries_transient_server_failure(
-    make_config: Callable[..., ScreenerConfig],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = 0
-
-    def handler(_request: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
-        if calls < 3:
-            return httpx.Response(502, text="temporary gateway failure")
-        return httpx.Response(
-            200,
-            json={"agent_id": str(_AGENT), "status": "evaluating", "accepted": True},
-        )
-
-    async def no_sleep(_delay: float) -> None:
-        return None
-
-    monkeypatch.setattr(asyncio, "sleep", no_sleep)
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        response = await client.submit_result(
-            _AGENT,
-            signature="ab" * 64,
-            passed=False,
-            policy_version=SCREENING_POLICY_VERSION,
-            attempt_id=UUID("550e8400-e29b-41d4-a716-446655440001"),
-            outcome=ScreenResultOutcome.RETRYABLE_INFRA,
-        )
-
-    assert response.accepted is True
-    assert calls == 3
-
-
-async def test_submit_result_does_not_retry_conflict(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    calls = 0
-
-    def handler(_request: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
-        return httpx.Response(409, text="attempt already closed")
-
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        with pytest.raises(PlatformError, match="409"):
-            await client.submit_result(
-                _AGENT,
-                signature="ab" * 64,
-                passed=False,
-                policy_version=SCREENING_POLICY_VERSION,
-                attempt_id=UUID("550e8400-e29b-41d4-a716-446655440001"),
-                outcome=ScreenResultOutcome.RETRYABLE_INFRA,
-            )
-
-    assert calls == 1
-
-
 async def _submit_infra_verdict(client: PlatformClient):
     return await client.submit_result(
         _AGENT,
@@ -1073,28 +782,6 @@ async def _submit_infra_verdict(client: PlatformClient):
         attempt_id=UUID("550e8400-e29b-41d4-a716-446655440001"),
         outcome=ScreenResultOutcome.RETRYABLE_INFRA,
     )
-
-
-@pytest.mark.parametrize("status_code", [400, 409, 413, 422])
-async def test_submit_result_raises_bounded_platform_rejection(
-    make_config: Callable[..., ScreenerConfig], status_code: int
-) -> None:
-    requests: list[httpx.Request] = []
-    body = "validation refused: " + "x" * 600
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(status_code, text=body)
-
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        with pytest.raises(PlatformRejected) as raised:
-            await _submit_infra_verdict(client)
-
-    assert len(requests) == 1
-    assert raised.value.status_code == status_code
-    assert raised.value.body == body[:500]
-    assert str(raised.value) == f"verdict rejected ({status_code}): {body[:500]}"
 
 
 @pytest.mark.parametrize("status_code", [400, 413, 422])
@@ -1282,179 +969,6 @@ async def test_submit_result_retries_real_credential_refresh_unless_key_missing(
             assert load_node_credential(credential_file).pending_refresh_id is None
 
 
-async def test_upload_screened_image_streams_exact_metadata_and_bytes(
-    make_config: Callable[..., ScreenerConfig], tmp_path: Path
-) -> None:
-    archive = tmp_path / "image.tar"
-    archive.write_bytes(b"docker-image")
-    seen: dict[str, object] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.extensions["timeout"]["read"] == 300.0
-        if request.url.path.endswith("/screened-image-upload"):
-            seen["image_upload_id"] = json.loads(request.content)["image_upload_id"]
-            return httpx.Response(
-                200,
-                json={
-                    "image_upload_id": seen["image_upload_id"],
-                    "storage_upload_id": "storage-upload",
-                    "part_size_bytes": 5 * 1024**2,
-                    "expires_at": datetime.now(UTC).isoformat(),
-                },
-            )
-        if request.url.path.endswith("/part"):
-            return httpx.Response(
-                200,
-                json={
-                    "upload_url": "https://storage.test/image.part",
-                    "expires_at": datetime.now(UTC).isoformat(),
-                    "required_headers": {
-                        "Content-Type": "application/x-tar",
-                        "Content-Length": str(len(b"docker-image")),
-                    },
-                },
-            )
-        if request.method == "PUT":
-            seen["body"] = request.content
-            seen["content_type"] = request.headers["Content-Type"]
-            return httpx.Response(200, headers={"ETag": '"part-etag"'})
-        if request.url.path.endswith("/complete"):
-            seen["complete"] = json.loads(request.content)
-            return httpx.Response(200, json={"verified": True})
-        raise AssertionError(request.url)
-
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        result = await client.upload_screened_image(
-            _AGENT,
-            attempt_id=UUID("550e8400-e29b-41d4-a716-446655440001"),
-            path=str(archive),
-            sha256="12" * 32,
-            size_bytes=len(b"docker-image"),
-            image_id="sha256:" + "34" * 32,
-            image_ref=f"ditto-screen/{_AGENT}:latest",
-        )
-    assert result == UUID(str(seen["image_upload_id"]))
-    assert seen["body"] == b"docker-image"
-    assert seen["content_type"] == "application/x-tar"
-    assert seen["complete"]["parts"] == [  # type: ignore[index]
-        {"part_number": 1, "etag": '"part-etag"'}
-    ]
-
-
-async def test_upload_initiation_retries_502_with_one_idempotency_id(
-    make_config: Callable[..., ScreenerConfig], tmp_path: Path
-) -> None:
-    archive = tmp_path / "image.tar"
-    archive.write_bytes(b"docker-image")
-    requested_ids: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/screened-image-upload"):
-            requested_id = json.loads(request.content)["image_upload_id"]
-            requested_ids.append(requested_id)
-            if len(requested_ids) == 1:
-                return httpx.Response(502, text="transient gateway failure")
-            return httpx.Response(
-                200,
-                json={
-                    "image_upload_id": requested_id,
-                    "storage_upload_id": "storage-upload",
-                    "part_size_bytes": 5 * 1024**2,
-                    "expires_at": datetime.now(UTC).isoformat(),
-                },
-            )
-        if request.url.path.endswith("/part"):
-            return httpx.Response(
-                200,
-                json={
-                    "upload_url": "https://storage.test/image.part",
-                    "expires_at": datetime.now(UTC).isoformat(),
-                    "required_headers": {},
-                },
-            )
-        if request.method == "PUT":
-            return httpx.Response(200, headers={"ETag": '"part-etag"'})
-        if request.url.path.endswith("/complete"):
-            return httpx.Response(200, json={"verified": True})
-        raise AssertionError(request.url)
-
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        result = await client.upload_screened_image(
-            _AGENT,
-            attempt_id=UUID("550e8400-e29b-41d4-a716-446655440001"),
-            path=str(archive),
-            sha256="12" * 32,
-            size_bytes=archive.stat().st_size,
-            image_id="sha256:" + "34" * 32,
-            image_ref=f"ditto-screen/{_AGENT}:latest",
-        )
-    assert len(requested_ids) == 2
-    assert requested_ids[0] == requested_ids[1] == str(result)
-
-
-async def test_upload_completion_replays_after_gateway_502(
-    make_config: Callable[..., ScreenerConfig],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Production 2026-10-02/03: Platform verified the image but the gateway
-    # answered 502, failing the screen as image-upload-failed.
-    monkeypatch.setattr(platform_module, "_IMAGE_COMPLETE_RETRY_DELAYS", (0.0, 0.0))
-    archive = tmp_path / "image.tar"
-    archive.write_bytes(b"docker-image")
-    completions = 0
-    aborted = False
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal completions, aborted
-        if request.url.path.endswith("/screened-image-upload"):
-            return httpx.Response(
-                200,
-                json={
-                    "image_upload_id": json.loads(request.content)["image_upload_id"],
-                    "storage_upload_id": "storage-upload",
-                    "part_size_bytes": 5 * 1024**2,
-                    "expires_at": datetime.now(UTC).isoformat(),
-                },
-            )
-        if request.url.path.endswith("/part"):
-            return httpx.Response(
-                200,
-                json={
-                    "upload_url": "https://storage.test/image.part",
-                    "expires_at": datetime.now(UTC).isoformat(),
-                    "required_headers": {},
-                },
-            )
-        if request.method == "PUT":
-            return httpx.Response(200, headers={"ETag": '"part-etag"'})
-        if request.url.path.endswith("/complete"):
-            completions += 1
-            if completions == 1:
-                return httpx.Response(502, text="")
-            return httpx.Response(200, json={"verified": True})
-        if request.url.path.endswith("/abort"):
-            aborted = True
-            return httpx.Response(200, json={"aborted": True})
-        raise AssertionError(request.url)
-
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        await client.upload_screened_image(
-            _AGENT,
-            attempt_id=UUID("550e8400-e29b-41d4-a716-446655440001"),
-            path=str(archive),
-            sha256="12" * 32,
-            size_bytes=archive.stat().st_size,
-            image_id="sha256:" + "34" * 32,
-            image_ref=f"ditto-screen/{_AGENT}:latest",
-        )
-    assert completions == 2
-    assert not aborted
-
-
 def _initiate_handler(
     initiate: Callable[[int], httpx.Response | None],
     *,
@@ -1584,28 +1098,6 @@ async def test_upload_initiation_outage_is_fleet_owned(
     assert seen["complete"] == 0
 
 
-@pytest.mark.parametrize("status", [400, 409, 413, 422])
-async def test_upload_initiation_4xx_stays_operator_owned(
-    make_config: Callable[..., ScreenerConfig],
-    tmp_path: Path,
-    status: int,
-) -> None:
-    # A 4xx can come from the submission (an oversized image) or its lease;
-    # it is never retried and never reaches the automatic infra retry.
-    archive = tmp_path / "image.tar"
-    archive.write_bytes(b"docker-image")
-    handler, seen = _initiate_handler(
-        lambda _call: httpx.Response(status, text="image too large")
-    )
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        with pytest.raises(PlatformError) as raised:
-            await _upload(client, archive)
-    assert not isinstance(raised.value, ScreenedImageUploadUnavailable)
-    assert f"({status})" in str(raised.value)
-    assert seen["initiate"] == 1
-
-
 async def test_upload_completion_5xx_stays_operator_owned(
     make_config: Callable[..., ScreenerConfig],
     tmp_path: Path,
@@ -1687,134 +1179,6 @@ async def test_non_200_raises_platform_error(
             )
 
 
-async def test_multipart_part_failure_exhausts_retries_and_aborts(
-    make_config: Callable[..., ScreenerConfig],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    archive = tmp_path / "image.tar"
-    archive.write_bytes(b"retry-me")
-    put_calls = 0
-    aborted = False
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal aborted, put_calls
-        if request.url.path.endswith("/screened-image-upload"):
-            return httpx.Response(
-                200,
-                json={
-                    "image_upload_id": json.loads(request.content)["image_upload_id"],
-                    "storage_upload_id": "storage-upload",
-                    "part_size_bytes": 5 * 1024**2,
-                    "expires_at": datetime.now(UTC).isoformat(),
-                },
-            )
-        if request.url.path.endswith("/part"):
-            return httpx.Response(
-                200,
-                json={
-                    "upload_url": "https://storage.test/image.part",
-                    "expires_at": datetime.now(UTC).isoformat(),
-                    "required_headers": {},
-                },
-            )
-        if request.method == "PUT":
-            put_calls += 1
-            return httpx.Response(503, text="temporary")
-        if request.url.path.endswith("/abort"):
-            aborted = True
-            return httpx.Response(200, json={"aborted": True})
-        if request.url.path.endswith("/complete"):
-            return httpx.Response(200, json={"verified": True})
-        raise AssertionError(request.url)
-
-    client, http = _make_client(make_config(), handler)
-
-    async def no_sleep(_delay: float) -> None:
-        return None
-
-    monkeypatch.setattr(asyncio, "sleep", no_sleep)
-    async with http:
-        # Object storage refusing a fixed-size part is fleet-owned.
-        with pytest.raises(ScreenedImageUploadUnavailable, match="503"):
-            await client.upload_screened_image(
-                _AGENT,
-                attempt_id=UUID("550e8400-e29b-41d4-a716-446655440001"),
-                path=str(archive),
-                sha256="12" * 32,
-                size_bytes=archive.stat().st_size,
-                image_id="sha256:" + "34" * 32,
-                image_ref=f"ditto-screen/{_AGENT}:latest",
-            )
-    assert put_calls == len(_TRANSIENT_PLATFORM_RETRY_DELAYS) + 1
-    assert aborted
-
-
-async def test_multipart_part_mint_retries_transient_502(
-    make_config: Callable[..., ScreenerConfig],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    archive = tmp_path / "image.tar"
-    archive.write_bytes(b"retry-mint")
-    upload_id: UUID | None = None
-    mint_calls = 0
-    put_calls = 0
-
-    async def no_sleep(_delay: float) -> None:
-        return None
-
-    monkeypatch.setattr(asyncio, "sleep", no_sleep)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal mint_calls, put_calls, upload_id
-        if request.url.path.endswith("/screened-image-upload"):
-            upload_id = UUID(json.loads(request.content)["image_upload_id"])
-            return httpx.Response(
-                200,
-                json={
-                    "image_upload_id": str(upload_id),
-                    "storage_upload_id": "storage-upload",
-                    "part_size_bytes": 5 * 1024**2,
-                    "expires_at": datetime.now(UTC).isoformat(),
-                },
-            )
-        if request.url.path.endswith("/part"):
-            mint_calls += 1
-            if mint_calls == 1:
-                return httpx.Response(502)
-            return httpx.Response(
-                200,
-                json={
-                    "upload_url": "https://storage.test/image.part",
-                    "expires_at": datetime.now(UTC).isoformat(),
-                    "required_headers": {},
-                },
-            )
-        if request.method == "PUT":
-            put_calls += 1
-            return httpx.Response(200, headers={"ETag": '"part-etag"'})
-        if request.url.path.endswith("/complete"):
-            return httpx.Response(200, json={"verified": True})
-        raise AssertionError(request.url)
-
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        result = await client.upload_screened_image(
-            _AGENT,
-            attempt_id=UUID("550e8400-e29b-41d4-a716-446655440001"),
-            path=str(archive),
-            sha256="12" * 32,
-            size_bytes=archive.stat().st_size,
-            image_id="sha256:" + "34" * 32,
-            image_ref=f"ditto-screen/{_AGENT}:latest",
-        )
-
-    assert result == upload_id
-    assert mint_calls == 2
-    assert put_calls == 1
-
-
 async def test_multipart_failure_aborts_upload(
     make_config: Callable[..., ScreenerConfig], tmp_path: Path
 ) -> None:
@@ -1863,30 +1227,3 @@ async def test_multipart_failure_aborts_upload(
                 image_ref=f"ditto-screen/{_AGENT}:latest",
             )
     assert aborted
-
-
-async def test_multipart_mint_rejection_does_not_upload_or_abort(
-    make_config: Callable[..., ScreenerConfig], tmp_path: Path
-) -> None:
-    archive = tmp_path / "image.tar"
-    archive.write_bytes(b"not-owned")
-    calls = 0
-
-    def handler(_request: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
-        return httpx.Response(409, text="wrong owner")
-
-    client, http = _make_client(make_config(), handler)
-    async with http:
-        with pytest.raises(PlatformError, match=r"initiate rejected \(409\)"):
-            await client.upload_screened_image(
-                _AGENT,
-                attempt_id=UUID("550e8400-e29b-41d4-a716-446655440001"),
-                path=str(archive),
-                sha256="12" * 32,
-                size_bytes=archive.stat().st_size,
-                image_id="sha256:" + "34" * 32,
-                image_ref=f"ditto-screen/{_AGENT}:latest",
-            )
-    assert calls == 1

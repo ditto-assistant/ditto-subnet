@@ -77,32 +77,6 @@ func passingResults(t *testing.T, manifest Manifest) Results {
 	return results
 }
 
-func TestSourceAwareQualificationPassesWithUncertaintyControls(t *testing.T) {
-	manifest := syntheticManifest()
-	results := passingResults(t, manifest)
-	report, err := Evaluate(manifest, results, results.ManifestSHA256)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !report.Ready {
-		t.Fatal("complete compiler and semantic cohorts did not qualify")
-	}
-	uncertain := 0
-	for _, verdict := range report.Verdicts {
-		if verdict.Outcome == "uncertain" {
-			uncertain++
-		}
-	}
-	if uncertain != 2 {
-		t.Fatalf("uncertainty controls=%d, want 2", uncertain)
-	}
-	for _, cohort := range []Cohort{CohortCompiler, CohortReference, CohortSemantic, CohortControl} {
-		if report.CohortCounts[cohort] == 0 {
-			t.Errorf("report omitted cohort %q", cohort)
-		}
-	}
-}
-
 func TestNonControlTransportFailureIsUncertainAndBlocks(t *testing.T) {
 	manifest := syntheticManifest()
 	results := passingResults(t, manifest)

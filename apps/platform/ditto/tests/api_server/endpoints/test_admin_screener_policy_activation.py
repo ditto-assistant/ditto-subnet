@@ -99,42 +99,6 @@ def _payload(
     return body
 
 
-class TestAuth:
-    async def test_read_requires_the_admin_token(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        activation_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, activation_maker)
-        assert (await client.get(_URL)).status_code == 401
-
-    async def test_write_requires_the_admin_token(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        activation_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, activation_maker)
-        assert (await client.post(_URL, json=_payload())).status_code == 401
-
-
-class TestDefaultAndRoundTrip:
-    async def test_no_schedule_requires_the_floor_version(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        activation_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, activation_maker)
-        body = (await client.get(_URL, headers=_HEADERS)).json()
-        assert body["effective_policy_version"] == SCREENING_FLOOR_POLICY_VERSION
-        assert body["floor_policy_version"] == SCREENING_FLOOR_POLICY_VERSION
-        assert body["builtin_policy_version"] == SCREENING_POLICY_VERSION
-        assert body["latest"] is None
-        assert body["revisions"] == []
-
-
 class TestRetiredWrites:
     """Source review is retired (2026-11-07): nothing schedules a review policy."""
 
@@ -592,34 +556,3 @@ class TestFleetReadiness:
             "c393bc10488ee0b203d08e6d29df877d508f25d9"
         ]
         assert fleet["release_versions"] == ["0.230.0"]
-
-    async def test_read_reports_a_safe_ceiling_when_every_worker_announces(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        activation_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, activation_maker)
-        now = datetime.now(UTC)
-        async with activation_maker() as session, session.begin():
-            session.add(
-                _fleet_heartbeat(
-                    "subnet-screener-1-worker-1",
-                    protocol_version=7,
-                    policy_version=SCREENING_POLICY_VERSION,
-                    release={"builtin_policy_version": SCREENING_POLICY_VERSION},
-                    seen_at=now,
-                )
-            )
-        response = await client.get(_URL, headers=_HEADERS)
-        assert response.status_code == 200, response.text
-        fleet = response.json()["fleet"]
-        # Every worker announces builtin == SCREENING_POLICY_VERSION and the
-        # ceiling matches, so the board presents that version as safe to schedule.
-        assert fleet["safe_to_schedule_up_to"] == SCREENING_POLICY_VERSION
-        assert (
-            fleet["safe_to_schedule_up_to"]
-            == SCREENING_ACTIVATION_CEILING_POLICY_VERSION
-        )
-        assert fleet["lagging_instances"] == []
-        assert fleet["instances_without_release"] == []

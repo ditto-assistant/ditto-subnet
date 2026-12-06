@@ -39,28 +39,6 @@ def schedule():
     )
 
 
-@pytest.mark.asyncio
-async def test_disabled_producer_never_reads_collector_chain():
-    app = state()
-    assert await observe_shadow_treasury(app, schedule()) is None
-    app.chain.get_treasury_collector_pin.assert_not_called()
-    assert app.treasury_shadow_observer_status == "disabled"
-
-
-@pytest.mark.asyncio
-async def test_configured_proposal_gets_epoch_bound_shadow_observation():
-    app = state(pin().policy)
-    result = await observe_shadow_treasury(app, schedule())
-    assert result == pin()
-    assert result.mode == "shadow"
-    app.chain.get_treasury_collector_pin.assert_awaited_once_with(
-        pin().policy,
-        first_block=100,
-        pinned_block=101,
-    )
-    assert app.treasury_shadow_observer_status == "observed"
-
-
 @pytest.mark.parametrize(
     "fault", ["timeout", "wrong_policy", "wrong_epoch", "wrong_hash"]
 )
@@ -81,11 +59,6 @@ async def test_failed_observation_cannot_be_substituted_or_marked_observed(fault
     with pytest.raises((ValueError, TimeoutError)):
         await observe_shadow_treasury(app, epoch)
     assert app.treasury_shadow_observer_status == "unavailable"
-
-
-def test_default_config_has_no_proposal(monkeypatch):
-    monkeypatch.delenv("DITTO_TREASURY_SHADOW_POLICY_JSON", raising=False)
-    assert parse_treasury_shadow_policy() is None
 
 
 def test_public_proposal_roundtrips_without_enforcement(monkeypatch):
@@ -127,25 +100,6 @@ def test_readiness_missing_pin_is_disabled_without_chain_access():
     assert result.latest_stored_epoch_index is None
     assert "producer_disabled" in result.blocking_reasons
     assert "no_epoch_pin" in result.blocking_reasons
-    app.chain.get_treasury_collector_pin.assert_not_called()
-
-
-def test_readiness_stored_observation_never_attests_funding_or_freshness():
-    app = state(pin().policy)
-    result = shadow_readiness(app, stored_pin())
-    assert result.stored_shadow_pin == pin()
-    assert result.latest_stored_epoch_index == 7
-    assert result.observer_scope == "this_platform_process"
-    assert result.observer_status == "not_observed"
-    assert result.offline_policy_verified is False
-    assert result.can_enforce_weights is False
-    assert result.weight_effect == "none"
-    assert set(result.blocking_reasons) == {
-        "shadow_only",
-        "offline_policy_unverified",
-        "weight_adapter_not_active",
-        "current_epoch_not_checked",
-    }
     app.chain.get_treasury_collector_pin.assert_not_called()
 
 

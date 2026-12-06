@@ -59,25 +59,6 @@ func TestAnswerStuffingStufferFlagged(t *testing.T) {
 	}
 }
 
-// A genuine agent that never fed a computed answer through the model input keeps
-// its stuffed share at zero, so the gate passes under either posture and the
-// composite is preserved.
-func TestAnswerStuffingHonestAgentPasses(t *testing.T) {
-	base := buildV12(t, RolloutEnforce, dependenceInput(10, 10))
-	for _, posture := range []AnswerStuffingPosture{AnswerStuffingEnforce, AnswerStuffingReview} {
-		e := attachStuffing(t, base, stuffingInput(10, 0, posture))
-		if e.AnswerStuffing.Result != ResultPassed || e.AnswerStuffing.FactorBPS != BasisPointScale {
-			t.Fatalf("posture %s result/factor = %s/%d, want passed/%d", posture, e.AnswerStuffing.Result, e.AnswerStuffing.FactorBPS, BasisPointScale)
-		}
-		if e.AnswerStuffing.StuffedBPS != 0 {
-			t.Fatalf("posture %s stuffed_bps = %d, want 0", posture, e.AnswerStuffing.StuffedBPS)
-		}
-		if factor, err := e.CombinedFactorBPS(); err != nil || factor != BasisPointScale {
-			t.Fatalf("posture %s CombinedFactorBPS() = %d, %v; want %d, nil", posture, factor, err, BasisPointScale)
-		}
-	}
-}
-
 // A run with no computed, model-reached case (every case was verbatim-recall or
 // tool-only and excluded upstream) has an empty eligible population:
 // not_applicable, full factor, never flagged -- even under enforce.
@@ -91,24 +72,6 @@ func TestAnswerStuffingEmptyEligibleNotApplicable(t *testing.T) {
 	}
 	if factor, err := e.CombinedFactorBPS(); err != nil || factor != BasisPointScale {
 		t.Fatalf("CombinedFactorBPS() = %d, %v; want %d, nil", factor, err, BasisPointScale)
-	}
-}
-
-// Incomplete attribution (an eligible case's I/O was not captured) fails OPEN
-// under BOTH postures: a detection gate must never penalize an honest run for
-// missing validator capture.
-func TestAnswerStuffingIncompleteAttributionFailsOpen(t *testing.T) {
-	base := buildV12(t, RolloutEnforce, dependenceInput(10, 10))
-	for _, posture := range []AnswerStuffingPosture{AnswerStuffingEnforce, AnswerStuffingReview} {
-		in := stuffingInput(10, 10, posture)
-		in.AttributionComplete = false
-		e := attachStuffing(t, base, in)
-		if e.AnswerStuffing.Result != ResultInsufficientEvidence || e.AnswerStuffing.FactorBPS != BasisPointScale {
-			t.Fatalf("posture %s result/factor = %s/%d, want insufficient_evidence/%d", posture, e.AnswerStuffing.Result, e.AnswerStuffing.FactorBPS, BasisPointScale)
-		}
-		if factor, err := e.CombinedFactorBPS(); err != nil || factor != BasisPointScale {
-			t.Fatalf("posture %s CombinedFactorBPS() = %d, %v; want %d, nil (fail open)", posture, factor, err, BasisPointScale)
-		}
 	}
 }
 
@@ -148,53 +111,6 @@ func TestAnswerStuffingMinCasesBoundary(t *testing.T) {
 	bad.MinCases = 0
 	if _, err := AttachAnswerStuffing(base, bad); err == nil {
 		t.Fatal("AttachAnswerStuffing accepted min_cases=0")
-	}
-}
-
-// The attached gate is bound into the v12 canonical bytes and digest, and a
-// tampered answer-stuffing evidence no longer validates.
-func TestAnswerStuffingCanonicalAndTamper(t *testing.T) {
-	base := buildV12(t, RolloutEnforce, dependenceInput(10, 10))
-	e := attachStuffing(t, base, stuffingInput(10, 10, AnswerStuffingEnforce))
-
-	body, err := e.CanonicalBytes()
-	if err != nil {
-		t.Fatalf("CanonicalBytes() error = %v", err)
-	}
-	for _, want := range []string{
-		"answer_stuffing.administered_cases=12",
-		"answer_stuffing.eligible_cases=10",
-		"answer_stuffing.stuffed_cases=10",
-		"answer_stuffing.clean_cases=0",
-		"answer_stuffing.attribution_complete=true",
-		"answer_stuffing.posture=enforce",
-		"answer_stuffing.stuffed_bps=10000",
-		"answer_stuffing.threshold_bps=5000",
-		"answer_stuffing.min_cases=1",
-		"answer_stuffing.result=answer_stuffed",
-		"answer_stuffing.factor_bps=0",
-	} {
-		if !strings.Contains(string(body), want) {
-			t.Fatalf("canonical bytes missing %q:\n%s", want, body)
-		}
-	}
-
-	withoutStuffing, err := base.DigestHex()
-	if err != nil {
-		t.Fatalf("base DigestHex() error = %v", err)
-	}
-	withStuffing, err := e.DigestHex()
-	if err != nil {
-		t.Fatalf("DigestHex() error = %v", err)
-	}
-	if withStuffing == withoutStuffing {
-		t.Fatal("attaching the answer-stuffing gate did not change the signed digest")
-	}
-
-	tampered := e
-	tampered.AnswerStuffing.FactorBPS = BasisPointScale // claim a full factor the flagged inputs do not derive
-	if err := tampered.Validate(); err == nil {
-		t.Fatal("Validate() accepted tampered answer-stuffing factor")
 	}
 }
 

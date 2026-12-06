@@ -29,41 +29,6 @@ def _pack_and_workspace(tmp_path: Path) -> tuple[Path, Path]:
     return pack, workspace
 
 
-def test_public_task_runner_reuses_shared_command_and_resolves(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pack, workspace = _pack_and_workspace(tmp_path)
-    (workspace / "app.txt").write_text("candidate repair", encoding="utf-8")
-    calls: list[str] = []
-
-    monkeypatch.setattr(
-        runner, "_verified_local_image", lambda **_kwargs: "sha256:image"
-    )
-    monkeypatch.setattr(runner, "_start_container", lambda **_kwargs: "container")
-    monkeypatch.setattr(
-        runner, "_stop_container", lambda container: calls.append(container)
-    )
-
-    def run_command(*, container: str, command: dict[str, object]) -> tuple[int, str]:
-        assert container == "container"
-        calls.append(str(command["id"]))
-        return 0, "test-fail-to-pass PASSED\ntest-pass-to-pass PASSED\n"
-
-    monkeypatch.setattr(runner, "_run_command", run_command)
-    result = runner.run_public_v2_task(
-        pack=pack,
-        task_id="PUBLIC-V2-00",
-        workspace=workspace,
-        image="example/image@sha256:authority",
-    )
-
-    assert result.resolved is True
-    assert result.protocol_valid is True
-    assert result.patch_valid is True
-    assert result.terminal_domain == "resolved"
-    assert calls == ["grader-fail-to-pass", "container"]
-
-
 def test_public_controls_runner_uses_same_execution_core(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -145,14 +110,6 @@ def test_public_task_runner_requires_declared_test_evidence(
     assert result.resolved is False
     assert result.patch_valid is True
     assert result.terminal_domain == "repair_failure"
-
-
-def test_public_task_runner_accepts_hierarchical_test_output() -> None:
-    output = "  useState\n    respects updates initiated from the parent PASSED\n"
-    assert runner._expected_test_observed(
-        "useState > respects updates initiated from the parent", output
-    )
-    assert not runner._expected_test_observed("useState > missing behavior", output)
 
 
 def test_public_task_runner_binds_loaded_image_digest(

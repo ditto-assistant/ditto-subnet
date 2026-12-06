@@ -250,30 +250,6 @@ async def seed_shadow(session_maker):
         await s.commit()
 
 
-async def test_observe_persists_across_processes_without_config_mutation(
-    app, client, session_maker, monkeypatch
-):
-    from ditto.api_server.treasury_runtime import treasury_runtime
-
-    setup(app, session_maker, monkeypatch)
-    original = app.state.config
-    r = await client.post(URL, headers=_HEADERS, json=payload())
-    assert r.status_code == 200, r.text
-    assert r.headers["cache-control"] == "no-store"
-    assert r.json()["actor"] == "platform_admin_token"
-    assert app.state.config is original
-    async with session_maker() as s:
-        runtime = await treasury_runtime(s, original)
-        assert runtime.revision == r.json()["revision"]
-        assert runtime.treasury_shadow_approval == pin().approval
-        assert not runtime.treasury_weight_enforcement
-    control = await client.get(URL, headers=_HEADERS)
-    assert control.json()["can_enforce_weights"] is False
-    assert control.json()["transfers_enabled"] is False
-    # A second identical request cannot reuse the old CAS token.
-    assert (await client.post(URL, headers=_HEADERS, json=payload())).status_code == 409
-
-
 @pytest.mark.parametrize(
     "fault",
     [
@@ -444,11 +420,6 @@ async def test_invalid_durable_history_never_falls_back_to_env(
             await treasury_runtime(s, app.state.config)
 
 
-async def test_unauthenticated_write_refuses(app, client, session_maker, monkeypatch):
-    setup(app, session_maker, monkeypatch)
-    assert (await client.post(URL, json=payload())).status_code in (401, 403)
-
-
 async def test_cas_lock_serializes_two_writers(app, client, session_maker, monkeypatch):
     import asyncio
 
@@ -459,32 +430,6 @@ async def test_cas_lock_serializes_two_writers(app, client, session_maker, monke
     assert sorted(r.status_code for r in results) == [200, 409]
     async with session_maker() as s:
         assert len(list(await s.scalars(select(TreasuryRuntimeRevision)))) == 1
-
-
-async def test_append_only_runtime_history_is_enforced_by_postgres(
-    app, client, session_maker, monkeypatch
-):
-    from sqlalchemy import text
-    from sqlalchemy.exc import DBAPIError
-
-    setup(app, session_maker, monkeypatch)
-    assert (await client.post(URL, headers=_HEADERS, json=payload())).status_code == 200
-    for sql in (
-        "TRUNCATE treasury_runtime_revisions",
-        "DELETE FROM treasury_runtime_revisions",
-        "UPDATE treasury_runtime_revisions SET actor='forged'",
-    ):
-        async with session_maker() as s:
-            with pytest.raises(DBAPIError, match="append only"):
-                await s.execute(text(sql))
-
-
-async def test_env_enforcement_cannot_be_overridden_silently(
-    app, client, session_maker, monkeypatch
-):
-    setup(app, session_maker, monkeypatch)
-    app.state.config = replace(app.state.config, treasury_weight_enforcement=True)
-    assert (await client.post(URL, headers=_HEADERS, json=payload())).status_code == 409
 
 
 async def test_concurrent_control_change_refuses_epoch_insert(

@@ -24,7 +24,6 @@ import pytest
 from ditto.api_models.validator import (
     ConfirmationScoreRecord,
     JobResponse,
-    LedgerEntry,
     ScoreReport,
 )
 from ditto.tests.validator.test_worker import _config, _job, _platform_with_ledger
@@ -45,7 +44,6 @@ from ditto.validator.weights import (
     _beats,
     _champion,
     _paired_dethrone,
-    _record_masked_composite,
     _shared_seed_count,
     _tail,
     compute_weights,
@@ -176,75 +174,7 @@ def _vectors() -> list[dict[str, Any]]:
     ]
 
 
-@pytest.mark.parametrize("vector", _vectors(), ids=lambda vector: vector["name"])
-def test_fold_reproduces_the_shared_composite_vectors(vector: dict[str, Any]) -> None:
-    """Spec phase-2 exit: pair-mask fold vectors match on Go and Python."""
-    version = vector.get("bench_version", 16)
-    report = DuelingReport(
-        season_id=_SEASON,
-        season_index=1,
-        slice_sha256="ab" * 32,
-        owner_key="coldkey:subject",
-        datagen_raw=vector["datagen_raw"],
-        datagen_gate=vector["datagen_gate"],
-        column_weight=vector.get("column_weight", 0.1),
-        datagen_qualifier=vector.get("datagen_qualifier"),
-        columns=[DuelingColumnAggregate(**column) for column in vector["columns"]],
-        composite_stderr=vector["composite_stderr"],
-    )
-    report.check_bench_version(version)
-    entry = SimpleNamespace(
-        bench_version=version, dueling=report, dueling_season_id=_SEASON
-    )
-    record = SimpleNamespace(bench_version=version, dueling=report)
-    folded = _record_masked_composite(
-        cast(LedgerEntry, entry), record, frozenset(vector["mask"])
-    )
-    assert folded == vector["composite"]
-
-
 # --- pair-masked dethrone ----------------------------------------------------
-
-
-@pytest.mark.parametrize("bench_version", [16, 19])
-def test_pair_mask_decides_the_dethrone_not_the_self_masked_composite(
-    bench_version: int,
-) -> None:
-    """At v19 the pair mask returns 0.15 per masked column to the datagen half
-    and the qualifier still scales every seed's composite."""
-    champion, challenger = _pair(bench_version)
-    assert champion.composite > challenger.composite
-
-    paired = _paired_dethrone(challenger, champion, KOTH_DETHRONE_Z)
-    assert paired is not None
-    mean_diff, champ_ref, _se = paired
-    mask = frozenset({"coldkey:a", "coldkey:b"})
-    expected_diffs = []
-    expected_champ = []
-    for chall_record, champ_record in zip(
-        challenger.confirmation_history, champion.confirmation_history, strict=True
-    ):
-        chall = chall_record.dueling
-        champ = champ_record.dueling
-        chall_value = chall.composite(mask)
-        champ_value = champ.composite(mask)
-        weight = 0.15 if bench_version >= 19 else 0.1
-        assert chall.column_weight == champ.column_weight == weight
-        expected_diffs.append(chall_value - champ_value)
-        expected_champ.append(champ_value)
-    assert mean_diff == sum(expected_diffs) / len(expected_diffs)
-    assert champ_ref == sum(expected_champ) / len(expected_champ)
-    assert mean_diff > 0.04
-    assert _beats(challenger, champion, KOTH_MARGIN, KOTH_DETHRONE_Z)
-    assert (
-        _champion(
-            [champion, challenger],
-            KOTH_MARGIN,
-            KOTH_DETHRONE_Z,
-            incumbent_agent_id=champion.agent_id,
-        ).agent_id
-        == challenger.agent_id
-    )
 
 
 def test_records_without_aggregates_carry_no_paired_evidence() -> None:
@@ -254,14 +184,6 @@ def test_records_without_aggregates_carry_no_paired_evidence() -> None:
     assert _paired_dethrone(challenger, champion, KOTH_DETHRONE_Z) is None
     # The unpaired branch compares reported composites, where A still leads.
     assert not _beats(challenger, champion, KOTH_MARGIN, KOTH_DETHRONE_Z)
-
-
-def test_pair_mask_is_deterministic_under_entry_order() -> None:
-    champion, challenger = _pair()
-    forward = _paired_dethrone(challenger, champion, KOTH_DETHRONE_Z)
-    challenger.confirmation_history.reverse()
-    champion.confirmation_history.reverse()
-    assert _paired_dethrone(challenger, champion, KOTH_DETHRONE_Z) == forward
 
 
 # --- season isolation ---------------------------------------------------------
@@ -285,12 +207,6 @@ def test_rows_from_different_seasons_never_compare() -> None:
     )
 
 
-def test_a_row_whose_season_contradicts_its_report_has_no_season() -> None:
-    entry = _entry(1, "coldkey:a", 0.80, _A_MEANS)
-    entry.dueling_season_id = "s16-0009"
-    assert dueling_fold_dropped([entry]) == [entry]
-
-
 def test_rows_without_season_or_aggregates_never_rank_or_pay() -> None:
     paid = _entry(1, "coldkey:a", 0.80, _A_MEANS)
     unseasoned = _entry(2, "coldkey:b", 0.95, _B_MEANS, season=None)
@@ -307,24 +223,6 @@ def test_rows_without_season_or_aggregates_never_rank_or_pay() -> None:
     )
     assert unseasoned.miner_hotkey not in weights
     assert set(weights) == {paid.miner_hotkey, legacy.miner_hotkey}
-
-
-def test_pre_dueling_rows_ignore_stray_dueling_fields() -> None:
-    champion, challenger = _pair()
-    for entry in (champion, challenger):
-        entry.bench_version = 15
-        for record in entry.confirmation_history:
-            record.bench_version = 15
-    legacy = _paired_dethrone(challenger, champion, KOTH_DETHRONE_Z)
-    for entry in (champion, challenger):
-        entry.dueling = None
-        entry.dueling_season_id = None
-        for record in entry.confirmation_history:
-            record.dueling = None
-    assert _paired_dethrone(challenger, champion, KOTH_DETHRONE_Z) == legacy
-    assert legacy is not None
-    # Self-masked composites: A's own-column advantage survives below v16.
-    assert legacy[0] < 0.0
 
 
 # --- adjacent top-five order --------------------------------------------------

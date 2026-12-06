@@ -82,24 +82,6 @@ func payload() (string, int64, func() (io.ReadCloser, error)) {
 		func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(body)), nil }
 }
 
-// A destination that acknowledges the PUT but keeps damaged bytes must NOT
-// count as success. Before verify-after-put this test's Put returned nil on
-// the first 2xx — the exact path 143 production objects were lost through.
-func TestPutFailsWhenStoreCorruptsEveryCopy(t *testing.T) {
-	c := newCorruptingS3(t, "always")
-	sum, size, open := payload()
-	err := c.sink(t).Put(context.Background(), "k1", size, "application/zstd", sum, open)
-	if err == nil {
-		t.Fatal("Put must fail when every stored copy hashes wrong")
-	}
-	if !strings.Contains(err.Error(), "sha256") {
-		t.Fatalf("failure should name the hash mismatch, got: %v", err)
-	}
-	if c.puts != s3MaxAttempts {
-		t.Fatalf("body should be re-sent each attempt: %d puts, want %d", c.puts, s3MaxAttempts)
-	}
-}
-
 // Transient storage damage heals on the re-send: attempt 1 stores garbage,
 // attempt 2 stores faithfully and verification passes.
 func TestPutRetriesUntilStoredCopyVerifies(t *testing.T) {

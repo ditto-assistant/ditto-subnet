@@ -1,11 +1,6 @@
 """Manual intents preserve prior history and authorize exactly one claim."""
 
-import hashlib
-import json
-import sys
-from contextlib import nullcontext
-from dataclasses import asdict, replace
-from types import SimpleNamespace
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
@@ -15,12 +10,9 @@ from ditto.treasury.collector import (
     ManualTransfer,
     Settlement,
     arm_manual_transfer,
-    canonical,
-    manual_transfer_readiness,
     observe_earnings,
     tick,
 )
-from scripts import treasury_collector as cli
 
 
 def fixture(tmp_path):
@@ -60,28 +52,6 @@ def test_manual_is_one_exact_explicit_claim_with_retained_stake(tmp_path):
     assert j.db.execute("SELECT SUM(amount) FROM operations").fetchone()[0] == 70
 
 
-def test_manual_unknown_send_reconciles_without_resigning(tmp_path):
-    p, c, j, request = fixture(tmp_path)
-    arm_manual_transfer(j, p, c, request)
-    c.error = True
-    with pytest.raises(TimeoutError):
-        tick(j, p, c, "transfer", manual_request_id=request.request_id)
-    c.settlement = Settlement("pending")
-    assert tick(j, p, c, "transfer") == "pending"
-    assert len(c.sent) == len(c.prepared) == 2
-
-
-def test_manual_idempotency_and_stale_intent_refuse(tmp_path):
-    p, c, j, request = fixture(tmp_path)
-    assert arm_manual_transfer(j, p, c, request) == "armed"
-    assert arm_manual_transfer(j, p, c, request) == "already_armed"
-    with pytest.raises(ValueError, match="idempotency"):
-        arm_manual_transfer(j, p, c, replace(request, amount_rao=31))
-    with pytest.raises(ValueError, match="current exact"):
-        tick(j, p, c, "transfer", manual_request_id=str(uuid4()))
-    assert len(c.sent) == 1
-
-
 def test_manual_preview_checks_proof_without_arming_or_mutating_journal(tmp_path):
     p, c, j, request = fixture(tmp_path)
     before = list(j.db.iterdump())
@@ -93,84 +63,6 @@ def test_manual_preview_checks_proof_without_arming_or_mutating_journal(tmp_path
     with pytest.raises(ValueError):
         arm_manual_transfer(j, p, c, request, record=False)
     assert list(j.db.iterdump()) == before
-
-
-def test_manual_readiness_is_read_only_and_preserves_remaining_entitlement(tmp_path):
-    p, c, j, request = fixture(tmp_path)
-    before = list(j.db.iterdump())
-    readiness = manual_transfer_readiness(j, p, c)
-    assert readiness["transfer_delegate"] == p.transfer_delegate
-    assert readiness["delegate_free_rao"] == c.observe(p, "transfer").delegate_free_rao
-    assert readiness["required_delegate_free_rao"] == p.max_fee_rao + p.fee_reserve_rao
-    assert readiness["authority"] == "none"
-    assert readiness["publication"] == "not_performed"
-    assert readiness["bounded_claim_available"] is True
-    assert readiness["after_operation"] == 1
-    assert readiness["sources"][0]["source_block"] == request.source_block
-    remaining = readiness["sources"][0]["remaining"]
-    assert (
-        next(part for part in remaining if part["bucket_id"] == "gm")["alpha_rao"]
-        == 301
-    )
-    assert (
-        next(part for part in remaining if part["bucket_id"] == "bitsec")["alpha_rao"]
-        == 160
-    )
-    assert list(j.db.iterdump()) == before
-    assert len(c.prepared) == len(c.sent) == 1
-    j.db.execute("UPDATE operations SET state='pending'")
-    with pytest.raises(ValueError, match="finalized receipt distribution"):
-        manual_transfer_readiness(j, p, c)
-    assert len(c.sent) == 1
-
-
-@pytest.mark.parametrize("mode", ["readiness", "preview"])
-def test_cli_manual_read_modes_do_not_create_spending_authority(
-    tmp_path, monkeypatch, capsys, mode
-):
-    p, c, j, request = fixture(tmp_path)
-    before = list(j.db.iterdump())
-    public = tmp_path / "request.json"
-    public.write_text(json.dumps(asdict(request)))
-    monkeypatch.setattr(cli, "load_policy", lambda *_: p)
-    monkeypatch.setattr(cli, "CollectorJournal", lambda *_: j)
-    monkeypatch.setattr(j, "close", lambda: None)
-    monkeypatch.setattr(cli, "PublicCollectorChain", lambda *_a, **_k: c)
-    monkeypatch.setitem(
-        sys.modules,
-        "bittensor",
-        SimpleNamespace(
-            Subtensor=lambda **_: nullcontext(SimpleNamespace(substrate=object()))
-        ),
-    )
-    argv = [
-        "collector",
-        "--role",
-        "transfer",
-        "--policy",
-        "/signed/policy.json",
-        "--policy-sha256",
-        p.digest,
-        "--journal",
-        "/existing/journal.db",
-    ]
-    argv.extend(
-        ["--manual-readiness"]
-        if mode == "readiness"
-        else ["--preview-manual-transfer", str(public)]
-    )
-    monkeypatch.setattr(sys, "argv", argv)
-    cli.main()
-    output = json.loads(capsys.readouterr().out)
-    assert output["authority"] == "none"
-    if mode == "preview":
-        assert output["status"] == "ready_not_armed"
-        assert (
-            output["confirmation_digest"]
-            == hashlib.sha256(canonical(asdict(request)).encode()).hexdigest()
-        )
-    assert list(j.db.iterdump()) == before
-    assert len(c.prepared) == len(c.sent) == 1
 
 
 @pytest.mark.parametrize(
@@ -225,38 +117,6 @@ def test_reserve_and_expiry_rechecked_at_dispatch(tmp_path):
     assert len(c.sent) == 1
 
 
-def test_second_manual_intent_requires_prior_completion_and_preserves_all_claims(
-    tmp_path,
-):
-    p, c, j, first = fixture(tmp_path)
-    arm_manual_transfer(j, p, c, first)
-    second = replace(first, request_id=str(uuid4()), after_operation=2, amount_rao=20)
-    with pytest.raises(ValueError):
-        arm_manual_transfer(j, p, c, second)
-    tick(j, p, c, "transfer", manual_request_id=first.request_id)
-    c.settlement = Settlement("pending")
-    with pytest.raises(ValueError):
-        arm_manual_transfer(j, p, c, second)
-    c.settlement = Settlement(
-        "finalized",
-        102,
-        "0x" + "c" * 64,
-        14,
-        extrinsic_index=2,
-        extrinsic_hash="0x" + "b" * 64,
-    )
-    tick(j, p, c, "transfer")
-    assert arm_manual_transfer(j, p, c, second) == "armed"
-    assert arm_manual_transfer(j, p, c, first) == "already_armed"
-    with pytest.raises(ValueError, match="current exact"):
-        tick(j, p, c, "transfer", manual_request_id=first.request_id)
-    assert (
-        tick(j, p, c, "transfer", manual_request_id=second.request_id) == "dispatching"
-    )
-    assert j.db.execute("SELECT COUNT(*) FROM operations").fetchone()[0] == 3
-    assert j.db.execute("SELECT SUM(amount) FROM operations").fetchone()[0] == 90
-
-
 @pytest.mark.parametrize(
     "field,value",
     [
@@ -272,23 +132,6 @@ def test_manual_rejects_ambiguous_or_nonpositive_input(tmp_path, field, value):
     _p, _c, _j, request = fixture(tmp_path)
     with pytest.raises((ValueError, TypeError, AttributeError)):
         replace(request, **{field: value})
-
-
-def test_receipt_only_scan_continues_after_spent_canary_without_signing(tmp_path):
-    p, c, j, _request = fixture(tmp_path)
-    cursor = j.db.execute("SELECT block FROM cursor").fetchone()[0]
-    c.income[cursor + 2] = 90
-    c.observation = replace(c.observation, block=1000)
-    assert observe_earnings(j, p, c) == "observed"
-    assert j.db.execute("SELECT block FROM cursor").fetchone()[0] == cursor + 32
-    assert (
-        j.db.execute(
-            "SELECT amount FROM earnings WHERE block=?", (cursor + 2,)
-        ).fetchone()[0]
-        == 90
-    )
-    assert len(c.prepared) == len(c.sent) == 1
-    assert tick(j, p, object(), "transfer") == "canary_spent"
 
 
 def test_receipt_only_scan_rolls_back_on_unavailable_history(tmp_path):

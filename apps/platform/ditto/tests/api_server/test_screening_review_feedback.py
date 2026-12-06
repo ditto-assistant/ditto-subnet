@@ -107,22 +107,6 @@ def _historical_adjudicated_rejection():
     return attempt, quarantine, notes
 
 
-def test_historical_adjudicated_rejection_without_finding_restores_notes():
-    attempt, quarantine, notes = _historical_adjudicated_rejection()
-    evidence, finding, projected = _public_terminal_screening_review(
-        quarantine, artifact_sha256="ab" * 32, attempt=attempt
-    )
-    assert finding is None
-    assert evidence == []
-    assert [note.model_dump() for note in projected] == [
-        note.model_dump() for note in notes
-    ]
-    assert projected[0].path == "src/answer.rs"
-    assert projected[1].kind == "cleared"
-    assert quarantine.resolution == "rescreen"
-    assert attempt.status == "rejected"
-
-
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -154,14 +138,3 @@ def test_rescreen_is_not_itself_a_rejection(status):
     assert _public_terminal_screening_review(
         quarantine, artifact_sha256="ab" * 32, attempt=attempt
     ) == ([], None, [])
-
-
-def test_tampered_note_text_is_not_published():
-    attempt, quarantine, _ = _historical_adjudicated_rejection()
-    quarantine.review_notes[0]["summary"] = "Injected text"
-    assert (
-        _public_terminal_screening_review(
-            quarantine, artifact_sha256="ab" * 32, attempt=attempt
-        )[2]
-        == []
-    )

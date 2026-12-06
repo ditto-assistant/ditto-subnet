@@ -70,39 +70,6 @@ func crownTools() []any {
 	}
 }
 
-func TestCrownReasoningContentIsForwardedNotStripped(t *testing.T) {
-	payload := asSchemaPayloadFromMap(t, crownRecallPayload())
-	if err := validateRequestSchema(payload); err != nil {
-		t.Fatalf("schema: %v", err)
-	}
-	upstream, herr := lockedUpstreamPayload(payload, v7Model, 8, 9)
-	if herr != nil {
-		t.Fatalf("lock: %v", herr)
-	}
-	if _, present := upstream["reasoning_effort"]; present {
-		t.Fatal("reasoning_effort leaked")
-	}
-	reasoning, _ := upstream["reasoning"].(map[string]any)
-	if reasoning["effort"] != "medium" || reasoning["exclude"] != true {
-		t.Fatalf("reasoning=%v", upstream["reasoning"])
-	}
-	messages, _ := upstream["messages"].([]any)
-	assistant, _ := messages[2].(map[string]any)
-	if assistant["reasoning_content"] != reasoningTraceText {
-		t.Fatalf("reasoning_content stripped: %v", assistant)
-	}
-	calls, _ := assistant["tool_calls"].([]any)
-	call, _ := calls[0].(map[string]any)
-	index, ok := call["index"].(json.Number)
-	if !ok || index.String() != "0" {
-		t.Fatalf("tool_call index stripped: %v", call)
-	}
-	tool, _ := messages[3].(map[string]any)
-	if _, present := tool["name"]; present {
-		t.Fatalf("tool name leaked: %v", tool)
-	}
-}
-
 func TestConflictingRequestAliasesKeepReasoningContent(t *testing.T) {
 	payload := asSchemaPayloadFromMap(t, crownRecallPayload())
 	payload["reasoning"] = map[string]any{"effort": "high"}

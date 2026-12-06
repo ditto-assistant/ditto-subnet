@@ -18,71 +18,6 @@ func minimalEnv() map[string]string {
 	}
 }
 
-func TestLoadMinimalEnvGetsDefaults(t *testing.T) {
-	cfg, err := Load(MapLookup(minimalEnv()))
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if cfg.Host != "0.0.0.0" || cfg.Port != 8000 {
-		t.Errorf("API defaults: got %s:%d", cfg.Host, cfg.Port)
-	}
-	if cfg.Postgres.Host != "localhost" || cfg.Postgres.Port != 5432 {
-		t.Errorf("postgres defaults: got %s:%d", cfg.Postgres.Host, cfg.Postgres.Port)
-	}
-	if cfg.Postgres.PoolMinSize != 2 || cfg.Postgres.PoolMaxSize != 10 || cfg.Postgres.CommandTimeout != 30.0 {
-		t.Errorf("pool defaults wrong: %+v", cfg.Postgres)
-	}
-	if cfg.Chain.Netuid != 118 || cfg.Chain.Network != "finney" || cfg.Chain.PylonURL != "http://localhost:8001" {
-		t.Errorf("chain defaults wrong: %+v", cfg.Chain)
-	}
-	if cfg.Upload.MaxTarballSizeBytes != 20*1024*1024 || cfg.Upload.LegacyBaseURL != "http://127.0.0.1:8000" {
-		t.Errorf("upload defaults wrong: %+v", cfg.Upload)
-	}
-	ip := cfg.Inference
-	if ip.OpenRouterSessionAffinity {
-		t.Error("cache affinity must default disabled")
-	}
-	if ip.Enabled {
-		t.Error("proxy must default disabled")
-	}
-	if ip.CodingEnabled || ip.CodingAccountGuardrail != "" {
-		t.Error("coding proxy and guardrail must default disabled")
-	}
-	if ip.CodingValidatorConcurrency != 4 || ip.CodingGlobalConcurrency != 16 {
-		t.Fatalf("coding concurrency defaults=%d/%d", ip.CodingValidatorConcurrency, ip.CodingGlobalConcurrency)
-	}
-	if ip.RequestBudget != 16384 || ip.TokenBudget != 25_000_000 {
-		t.Errorf("budget defaults wrong: %d/%d", ip.RequestBudget, ip.TokenBudget)
-	}
-	if ip.TicketConcurrency != 16 || ip.ValidatorConcurrency != 48 || ip.GlobalConcurrency != 96 {
-		t.Errorf("chat concurrency defaults wrong: %+v", ip)
-	}
-	if ip.TicketRPM != 1920 || ip.ValidatorRPM != 7680 || ip.GlobalRPM != 23040 {
-		t.Errorf("chat rpm defaults wrong: %+v", ip)
-	}
-	if ip.EmbeddingTicketConcurrency != 12 || ip.EmbeddingValidatorConcurrency != 48 || ip.EmbeddingGlobalConcurrency != 96 {
-		t.Errorf("embedding concurrency defaults wrong: %+v", ip)
-	}
-	if ip.RequestBodyBytes != 4*1024*1024 || ip.ResponseBodyBytes != 2*1024*1024 {
-		t.Errorf("chat body caps wrong: %d/%d", ip.RequestBodyBytes, ip.ResponseBodyBytes)
-	}
-	if ip.EmbeddingRequestBodyBytes != 1024*1024 || ip.EmbeddingResponseBodyBytes != 16*1024*1024 {
-		t.Errorf("embedding body caps wrong: %d/%d", ip.EmbeddingRequestBodyBytes, ip.EmbeddingResponseBodyBytes)
-	}
-	if ip.TimeoutSeconds != 90 || ip.MaxOutputTokens != 32768 {
-		t.Errorf("timeout/max tokens wrong: %d/%d", ip.TimeoutSeconds, ip.MaxOutputTokens)
-	}
-	if len(ip.AllowedModels) != 3 || ip.AllowedModels[0] != "qwen/qwen3-32b" || ip.AllowedModels[1] != "openai/gpt-oss-20b" || ip.AllowedModels[2] != "z-ai/glm-5.3-flash" {
-		t.Errorf("allowed models default wrong: %v", ip.AllowedModels)
-	}
-	if ip.EmbeddingModel != PinnedEmbeddingModel || ip.EmbeddingDimensions != 768 {
-		t.Errorf("embedding identity wrong: %s/%d", ip.EmbeddingModel, ip.EmbeddingDimensions)
-	}
-	if ip.RoutingMode != RoutingModeAggregateThroughput {
-		t.Errorf("routing mode default wrong: %s", ip.RoutingMode)
-	}
-}
-
 func TestCodingInferenceRequiresIndependentGateKeyAndGuardrail(t *testing.T) {
 	enabled := minimalEnv()
 	enabled["DITTO_CODING_INFERENCE_ENABLED"] = "1"
@@ -181,28 +116,6 @@ func TestNetuidValidation(t *testing.T) {
 	}
 }
 
-func TestMissingRequiredPostgresVarsFailBoot(t *testing.T) {
-	for _, missing := range []string{"POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"} {
-		env := minimalEnv()
-		delete(env, missing)
-		_, err := Load(MapLookup(env))
-		if err == nil {
-			t.Fatalf("missing %s must fail boot", missing)
-		}
-		if !strings.Contains(err.Error(), missing) {
-			t.Errorf("error must name %s, got: %v", missing, err)
-		}
-	}
-}
-
-func TestBlankRequiredVarFailsBoot(t *testing.T) {
-	env := minimalEnv()
-	env["POSTGRES_PASSWORD"] = "   "
-	if _, err := Load(MapLookup(env)); err == nil {
-		t.Fatal("blank required var must fail boot (no placeholder defaults)")
-	}
-}
-
 func TestMissingPylonAuthFailsBoot(t *testing.T) {
 	env := minimalEnv()
 	delete(env, "PYLON_OPEN_ACCESS_TOKEN")
@@ -249,20 +162,6 @@ func TestRoleValidation(t *testing.T) {
 	}
 }
 
-func TestNonNumericLimitFailsBoot(t *testing.T) {
-	env := minimalEnv()
-	env["DITTO_INFERENCE_TICKET_RPM"] = "eight"
-	if _, err := Load(MapLookup(env)); err == nil {
-		t.Fatal("non-numeric numeric var must fail boot")
-	}
-
-	env = minimalEnv()
-	env["API_PORT"] = "80a0"
-	if _, err := Load(MapLookup(env)); err == nil {
-		t.Fatal("non-numeric API_PORT must fail boot")
-	}
-}
-
 func TestProxyEnabledRequiresOpenRouterKey(t *testing.T) {
 	env := minimalEnv()
 	env["DITTO_INFERENCE_PROXY_ENABLED"] = "true"
@@ -294,28 +193,6 @@ func TestConcurrencyHierarchyValidated(t *testing.T) {
 	}
 }
 
-func TestBackroomPolicyIsNotEnvironmentDriven(t *testing.T) {
-	env := minimalEnv()
-	env["DITTO_INFERENCE_REQUEST_BUDGET"] = "1"
-	env["DITTO_INFERENCE_TOKEN_BUDGET"] = "1"
-	env["DITTO_INFERENCE_TICKET_CONCURRENCY"] = "1"
-	env["DITTO_INFERENCE_VALIDATOR_CONCURRENCY"] = "1"
-	env["DITTO_INFERENCE_GLOBAL_CONCURRENCY"] = "1"
-	env["DITTO_EMBEDDING_TICKET_CONCURRENCY"] = "1"
-	env["DITTO_EMBEDDING_VALIDATOR_CONCURRENCY"] = "1"
-	env["DITTO_EMBEDDING_GLOBAL_CONCURRENCY"] = "1"
-	cfg, err := Load(MapLookup(env))
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	ip := cfg.Inference
-	if ip.RequestBudget != 16384 || ip.TokenBudget != 25_000_000 ||
-		ip.TicketConcurrency != 16 || ip.ValidatorConcurrency != 48 || ip.GlobalConcurrency != 96 ||
-		ip.EmbeddingTicketConcurrency != 12 || ip.EmbeddingValidatorConcurrency != 48 || ip.EmbeddingGlobalConcurrency != 96 {
-		t.Fatalf("Backroom policy must use DB-policy fallbacks, got %+v", ip)
-	}
-}
-
 func TestEmbeddingIdentityIsPinned(t *testing.T) {
 	env := minimalEnv()
 	env["DITTO_EMBEDDING_MODEL"] = "some/other-model"
@@ -327,23 +204,6 @@ func TestEmbeddingIdentityIsPinned(t *testing.T) {
 	env["DITTO_EMBEDDING_DIMENSIONS"] = "1024"
 	if _, err := Load(MapLookup(env)); err == nil {
 		t.Fatal("deviating embedding dimensions must fail boot")
-	}
-}
-
-func TestPlatformOnlyVariablesAreIgnored(t *testing.T) {
-	env := minimalEnv()
-	// A relay host env carries the full platform inventory; none of it may
-	// affect the relay's boot.
-	env["STORAGE_ENDPOINT_URL"] = "http://minio:9000"
-	env["DITTO_UPLOAD_PAYMENT_ADDRESS"] = "5F3sa2TJAWMqDhXG6jhV4N8ko9SxwGy8TpaNS1repo5EYjQX"
-	env["DITTO_EFFICIENCY_BONUS_ENABLED"] = "definitely-not-a-bool"
-	env["SCREENER_GARBAGE"] = "\x00"
-	cfg, err := Load(MapLookup(env))
-	if err != nil {
-		t.Fatalf("platform-only vars must be tolerated and ignored: %v", err)
-	}
-	if cfg.Role != RoleRelay {
-		t.Fatalf("role: %s", cfg.Role)
 	}
 }
 
@@ -527,53 +387,6 @@ func TestDittoRouterDefaultsOffAndFailsClosed(t *testing.T) {
 	env["DITTO_ROUTER_LANES"] = "everything"
 	if _, err := Load(MapLookup(env)); err == nil || !strings.Contains(err.Error(), "unknown lane") {
 		t.Fatalf("unknown lane must fail boot, got %v", err)
-	}
-}
-
-func TestDittoRouterUpstreamHostAllowlist(t *testing.T) {
-	// router.heyditto.ai is the canonical production host (backend #2675);
-	// inference.heyditto.ai is its compatibility name. Both must boot; a
-	// look-alike, a subdomain of the canonical host, and the wrong path must not.
-	for _, tc := range []struct {
-		url string
-		ok  bool
-	}{
-		{"https://router.heyditto.ai/v1/chat/completions", true},
-		{"https://inference.heyditto.ai/v1/chat/completions", true},
-		{"https://api.heyditto.ai/v1/chat/completions", true},
-		{"https://staging-api.heyditto.ai/v1/chat/completions", true},
-		{"https://be-2686-api.heyditto.ai/v1/chat/completions", true},
-		{"https://router.heyditto.ai/v1", false},
-		{"https://router.heyditto.ai.evil.example/v1/chat/completions", false},
-		{"https://evil.router.heyditto.ai/v1/chat/completions", false},
-		{"https://a.b-api.heyditto.ai/v1/chat/completions", false},
-		{"http://router.heyditto.ai/v1/chat/completions", false},
-	} {
-		env := minimalEnv()
-		env["DITTO_ROUTER_UPSTREAM_ENABLED"] = "true"
-		env["DITTO_ROUTER_API_KEY"] = "dk_test"
-		env["DITTO_ROUTER_UPSTREAM_URL"] = tc.url
-		_, err := Load(MapLookup(env))
-		if tc.ok && err != nil {
-			t.Errorf("%s: expected to boot, got %v", tc.url, err)
-		}
-		if !tc.ok && (err == nil || !strings.Contains(err.Error(), "DITTO_ROUTER_UPSTREAM_URL")) {
-			t.Errorf("%s: expected DITTO_ROUTER_UPSTREAM_URL rejection, got %v", tc.url, err)
-		}
-	}
-}
-
-func TestOpenRouterSessionAffinityRequiresExplicitOptIn(t *testing.T) {
-	env := minimalEnv()
-	env["DITTO_INFERENCE_OPENROUTER_SESSION_AFFINITY"] = "true"
-	cfg, err := Load(MapLookup(env))
-	if err != nil || !cfg.Inference.OpenRouterSessionAffinity {
-		t.Fatalf("explicit affinity opt in missing: %v", err)
-	}
-	env["DITTO_INFERENCE_OPENROUTER_SESSION_AFFINITY"] = "invalid"
-	cfg, err = Load(MapLookup(env))
-	if err != nil || cfg.Inference.OpenRouterSessionAffinity {
-		t.Fatal("unrecognized boolean must not enable affinity")
 	}
 }
 

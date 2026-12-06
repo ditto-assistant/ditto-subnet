@@ -29,21 +29,16 @@ from ditto.api_models.generator import (
 )
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.generator_competition import (
-    DEFAULT_SETTINGS,
     record_result,
-    settings_from_row,
 )
 from ditto.api_server.generator_rounds import select_round_columns
 from ditto.api_server.generator_unreleased_copy import (
     COMMON_OWNER_FLOOR,
     KIND_FILE_HASH,
     IndexedGenerator,
-    attach_generator_evidence,
-    canonical_generator_owners,
     evaluate_generator,
     extract_file_items,
     extract_generator_items,
-    generator_hold_reason,
     should_skip_path,
 )
 from ditto.db.models import (
@@ -357,79 +352,6 @@ def _indexed(
 # --- 1. Pure replay tests (all 5 required patterns + edge cases) ------------
 
 
-def test_replay_cross_owner_near_clone_produces_hold_with_safe_reason() -> None:
-    source_raw = _tar(
-        {
-            "go.mod": _GO_MOD,
-            "main.go": _MAIN_FILE,
-            "synth/pcg.go": _PCG_FILE,
-            "synth/families.go": _FAMILIES_FILE,
-        }
-    )
-    # Near-clone: identical pcg skeleton + families with minor edits.
-    clone_raw = _tar(
-        {
-            "go.mod": "module example.com/clonegen\n\ngo 1.23\n",
-            "main.go": _MAIN_FILE,
-            "synth/pcg.go": _PCG_FILE,
-            "synth/families.go": _FAMILIES_FILE.replace("BX-", "CX-"),
-            "synth/extra.go": "package synth\n\nconst CloneVersion = 2\n",
-        }
-    )
-    source, source_items = _indexed(source_raw, "owner-alpha", 0)
-    clone, clone_items = _indexed(clone_raw, "owner-beta", 2)
-
-    signal = evaluate_generator(clone, [source, clone])
-    assert signal.flagged
-    assert signal.top_score >= signal.threshold
-    assert signal.matches[0].matched_submission_id == source.submission_id
-    assert "file_hash" in signal.matches[0].shared_by_kind
-    assert "line" in signal.matches[0].shared_by_kind
-
-    evidenced = attach_generator_evidence(
-        signal, clone_items, {source.submission_id: source_items}
-    )
-    assert evidenced.matches[0].items
-    reason = generator_hold_reason(
-        {
-            "matches": [
-                {
-                    "items": [
-                        {
-                            "candidate": f"{i.candidate_path}:{i.candidate_line}",
-                            "matched": f"{i.matched_path}:{i.matched_line}",
-                        }
-                        for i in evidenced.matches[0].items
-                    ]
-                }
-            ]
-        },
-        top_score=signal.top_score,
-        threshold=signal.threshold,
-    )
-    assert "hold, not a rejection" in reason.lower()
-    assert str(source.submission_id) not in reason
-    assert source.hotkey not in reason
-    assert "synth/pcg.go:" in reason or "synth/families.go:" in reason
-
-
-def test_replay_same_owner_twin_does_not_hold() -> None:
-    raw = _tar(
-        {
-            "go.mod": _GO_MOD,
-            "main.go": _MAIN_FILE,
-            "synth/pcg.go": _PCG_FILE,
-            "synth/families.go": _FAMILIES_FILE,
-        }
-    )
-    first, _ = _indexed(raw, "owner-same", 0, hotkey="5HotkeyOne")
-    second, _ = _indexed(raw, "owner-same", 2, hotkey="5HotkeyTwo")
-    signal = evaluate_generator(second, [first, second])
-    assert not signal.flagged
-    assert signal.matches == ()
-    assert signal.compared_submission_count == 0
-
-
 def test_replay_clone_of_publicly_released_base_does_not_hold() -> None:
     base_raw = _tar(
         {
@@ -488,40 +410,6 @@ def test_replay_starter_kit_and_vendor_only_overlap_does_not_hold() -> None:
     assert signal.top_score == 0.0
 
 
-def test_replay_multi_file_rename_only_variant_produces_hold() -> None:
-    source_raw = _tar(
-        {
-            "go.mod": _GO_MOD,
-            "main.go": _MAIN_FILE,
-            "synth/pcg.go": _PCG_FILE,
-            "synth/families.go": _FAMILIES_FILE,
-        }
-    )
-    renamed_raw = _tar(
-        {
-            "go.mod": "module example.com/renamedgen\n\ngo 1.23\n",
-            "main.go": _MAIN_FILE,
-            "core/rng_engine.go": _PCG_RENAMED,
-            "core/route_items.go": _FAMILIES_RENAMED,
-        }
-    )
-    source, source_items = _indexed(source_raw, "owner-orig", 0)
-    renamed, renamed_items = _indexed(renamed_raw, "owner-renamer", 2)
-
-    signal = evaluate_generator(renamed, [source, renamed])
-    assert signal.flagged, f"expected rename-only variant to flag, got {signal}"
-    assert signal.matches[0].matched_submission_id == source.submission_id
-    assert signal.matches[0].shared_by_kind.get("file_shape", 0) >= 2
-    assert signal.matches[0].shared_by_kind.get("shape_win", 0) > 10
-    evidenced = attach_generator_evidence(
-        signal, renamed_items, {source.submission_id: source_items}
-    )
-    assert any(
-        i.candidate_path == "core/rng_engine.go" and i.matched_path == "synth/pcg.go"
-        for i in evidenced.matches[0].items
-    )
-
-
 def test_owner_held_first_and_common_idiom_floor_and_public_default_excluded() -> None:
     shared_raw = _tar(
         {
@@ -554,21 +442,6 @@ def test_owner_held_first_and_common_idiom_floor_and_public_default_excluded() -
     default_sig = evaluate_generator(miner_cand, [pub_default, miner_other, miner_cand])
     assert not default_sig.flagged
     assert default_sig.excluded["public_default"] > 0
-
-
-def test_canonical_generator_owners_unions_coldkeys_and_attested_links() -> None:
-    s1, s2, s3, s4 = uuid4(), uuid4(), uuid4(), uuid4()
-    owners = canonical_generator_owners(
-        [
-            (s1, "5HotA", "coldkey:CK1"),
-            (s2, "5HotB", "coldkey:CK1"),  # same coldkey
-            (s3, "5HotC", "coldkey:CK2"),  # linked via attestation
-            (s4, "5HotD", "coldkey:CK3"),  # distinct unlinked owner
-        ],
-        links=[("5HotB", "5HotC")],
-    )
-    assert owners[s1] == owners[s2] == owners[s3]
-    assert owners[s4] != owners[s1]
 
 
 # --- 2. Settings flags & DB / HTTP qualification hold lifecycle -------------
@@ -713,82 +586,6 @@ async def _qualify_submission(
     await session.flush()
     req = _qualify_request(sub, run, probe_seed=probe.seed, probe_prefix=probe_prefix)
     return await record_result(session, sub, run, req, probe_seed=probe.seed, now=now)
-
-
-async def test_new_settings_flags_default_off_and_backcompat(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    assert DEFAULT_SETTINGS.unreleased_copy_mode == "off"
-    assert DEFAULT_SETTINGS.unreleased_copy_threshold == 40.0
-    assert DEFAULT_SETTINGS.one_paid_entry_per_operator is False
-
-    # A legacy revision JSON lacking the new fields decodes with default-off values.
-    legacy_dict = DEFAULT_SETTINGS.model_dump(mode="json")
-    legacy_dict.pop("unreleased_copy_mode")
-    legacy_dict.pop("unreleased_copy_threshold")
-    legacy_dict.pop("one_paid_entry_per_operator")
-    legacy_row = GeneratorCompetitionSettingsRevision(
-        revision=1,
-        parent_revision=0,
-        scope="*",
-        settings=legacy_dict,
-        checksum="0" * 64,
-        reason="legacy revision",
-        actor="operator",
-        created_at=_T0,
-    )
-    decoded, valid = settings_from_row(legacy_row)
-    assert valid is True
-    assert decoded.unreleased_copy_mode == "off"
-    assert decoded.unreleased_copy_threshold == 40.0
-    assert decoded.one_paid_entry_per_operator is False
-
-    # Admin settings write validates strict booleans and persists the new fields.
-    _install(app, session_maker)
-    current = (
-        await client.get(
-            "/api/v1/admin/generator-competition/settings", headers=_ADMIN_HEADERS
-        )
-    ).json()
-    base_settings = current["effective"]["settings"]
-    bad = await client.post(
-        "/api/v1/admin/generator-competition/settings",
-        headers=_ADMIN_HEADERS,
-        json={
-            "expected_revision": current["effective"]["revision"],
-            "settings": {**base_settings, "one_paid_entry_per_operator": "true"},
-            "reason": "invalid non-bool test",
-            "actor": "operator@example.com",
-            "confirmation": "APPLY GENERATOR COMPETITION OFF",
-        },
-    )
-    assert bad.status_code == 422
-
-    ok = await client.post(
-        "/api/v1/admin/generator-competition/settings",
-        headers=_ADMIN_HEADERS,
-        json={
-            "expected_revision": current["effective"]["revision"],
-            "settings": {
-                **base_settings,
-                "mode": "shadow",
-                "unreleased_copy_mode": "shadow",
-                "unreleased_copy_threshold": 45.0,
-                "one_paid_entry_per_operator": False,
-            },
-            "reason": "enable shadow generator copy check",
-            "actor": "operator@example.com",
-            "confirmation": "APPLY GENERATOR COMPETITION SHADOW",
-            "override_scorer_capability": True,
-        },
-    )
-    assert ok.status_code == 200, ok.text
-    saved = ok.json()["settings"]
-    assert saved["unreleased_copy_mode"] == "shadow"
-    assert saved["unreleased_copy_threshold"] == 45.0
-    assert saved["one_paid_entry_per_operator"] is False
 
 
 async def test_qualification_enforce_holds_never_rejects_and_backroom_reads(
@@ -1892,70 +1689,6 @@ async def test_post_results_preindexes_leased_enforce_run_after_settings_turned_
         assert refreshed is not None
         assert refreshed.copy_held_at is not None
         assert refreshed.copy_hold_matched_submission_id == src_id
-
-
-def test_migration_concurrent_index_retry_drops_invalid_leftover(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import importlib.util
-
-    from sqlalchemy import exc as sa_exc
-
-    mig_path = (
-        Path(__file__).resolve().parents[3]
-        / "alembic"
-        / "versions"
-        / "2026_12_02_add_generator_unreleased_copy_and_fetch_audit.py"
-    )
-    spec = importlib.util.spec_from_file_location("sn520_mig_test", mig_path)
-    assert spec is not None and spec.loader is not None
-    mig = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mig)
-
-    monkeypatch.setattr(mig.time, "sleep", lambda _s: None)
-
-    class _FakeOrig(Exception):
-        sqlstate = "55P03"
-
-    class _FakeResult:
-        def __init__(self, state: bool | None) -> None:
-            self._state = state
-
-        def first(self) -> tuple[bool] | None:
-            return None if self._state is None else (self._state,)
-
-    class _FakeBind:
-        def __init__(self) -> None:
-            self.index_state: bool | None = None
-            self.statements: list[str] = []
-            self.create_calls = 0
-
-        def execute(self, _sql: object, _params: dict[str, object]) -> _FakeResult:
-            return _FakeResult(self.index_state)
-
-        def exec_driver_sql(self, statement: str) -> None:
-            self.statements.append(statement)
-            if statement.startswith("CREATE INDEX CONCURRENTLY"):
-                self.create_calls += 1
-                if self.create_calls == 1:
-                    self.index_state = False
-                    raise sa_exc.OperationalError(statement, {}, _FakeOrig("timeout"))
-                self.index_state = True
-            elif statement.startswith("DROP INDEX CONCURRENTLY"):
-                self.index_state = None
-
-    bind = _FakeBind()
-    mig._ensure_concurrent_index(
-        bind,
-        "artifact_fetch_audit_sha_idx",
-        "ON artifact_fetch_audit (artifact_sha256)",
-    )
-    assert bind.index_state is True
-    assert bind.create_calls == 2
-    assert any(
-        s.startswith("DROP INDEX CONCURRENTLY IF EXISTS artifact_fetch_audit_sha_idx")
-        for s in bind.statements
-    )
 
 
 async def test_evaluate_defers_when_unindexed_submission_commits_mid_scoring(

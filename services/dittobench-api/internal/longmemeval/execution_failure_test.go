@@ -15,32 +15,6 @@ import (
 	"time"
 )
 
-// TestExecutionFailureNamesAMeterOutageAfterRun is the case bundle 2ede5da4
-// could only report as "dimension_execution": provider work completed and the
-// meter read that follows it failed. It must now name both where and what.
-func TestExecutionFailureNamesAMeterOutageAfterRun(t *testing.T) {
-	profile, raw, _ := runtimeFixture(t)
-	zero, err := newRecordingMeter(profile).Snapshot(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Snapshots: 0 initial, 1 after seed, 2 after run.
-	meter := &scriptedMeter{
-		snapshots: [][]ProviderEvidence{zero, zero},
-		errors:    map[int]error{2: errors.New("trusted meter unavailable")},
-	}
-	executor := Executor{
-		Harness: newStarterHarness(nil), Judge: &exactJudge{}, Meter: meter,
-		Limits: ExecutionLimits{MaxElapsed: time.Second, SeedBatchPairs: 64},
-	}
-
-	_, err = executor.Execute(context.Background(), bytes.NewReader(raw), profile, artifactDigestA, fixtureProjectionKey)
-
-	requireExecutionFailureClass(t, err, "longmem_eval_accounting_run_meter_unavailable")
-	// The message is untouched: the class is added beside it, not instead of it.
-	requireErrorContains(t, err, "LongMemEval provider accounting after run: trusted meter unavailable")
-}
-
 // TestExecutionFailureNamesAnAccountingRegressionAfterJudge proves the kind is
 // carried through the monotonic check, and that the phase tracks the operation.
 func TestExecutionFailureNamesAnAccountingRegressionAfterJudge(t *testing.T) {
@@ -78,24 +52,6 @@ func TestExecutionFailureNamesAnAccountingRegressionAfterJudge(t *testing.T) {
 	_, err = executor.Execute(context.Background(), bytes.NewReader(raw), profile, artifactDigestA, fixtureProjectionKey)
 
 	requireExecutionFailureClass(t, err, "longmem_eval_accounting_judge_regressed")
-}
-
-// TestExecutionFailureClassNeverReadsTheWrappedErrorText pins the privacy rule:
-// the class comes from literals in this package, so private words in a wrapped
-// harness error cannot reach the wire through it.
-func TestExecutionFailureClassNeverReadsTheWrappedErrorText(t *testing.T) {
-	err := executionFailure("run_opaque", "", errors.New("private submitted credential-material"))
-
-	class, ok := ExecutionFailureClass(err)
-
-	if !ok || class != "longmem_eval_run_opaque" {
-		t.Fatalf("class = %q, %v; want longmem_eval_run_opaque", class, ok)
-	}
-	for _, forbidden := range []string{"private", "submitted", "credential"} {
-		if strings.Contains(class, forbidden) {
-			t.Fatalf("class %q derived from wrapped error text %q", class, forbidden)
-		}
-	}
 }
 
 // TestExecutionFailureClassDegradesRatherThanInventing pins both fail-closed

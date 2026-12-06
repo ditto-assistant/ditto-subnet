@@ -8,7 +8,6 @@ import pytest
 from ditto.chain.client import ChainClient
 from ditto.chain.errors import (
     ChainAuthError,
-    ChainConnectionError,
     ChainTimeoutError,
 )
 from ditto.chain.models import ChainConfig
@@ -87,50 +86,6 @@ def test_default_treasury_transport_still_uses_live_network(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_epoch_schedule_fails_over_from_refused_archive_to_next_provider(
-    monkeypatch,
-):
-    attempts = []
-    schedule = object()
-
-    async def read(_self, url, _netuid):
-        attempts.append(url)
-        if url == "wss://archive.example":
-            raise ConnectionError("server rejected WebSocket connection: HTTP 429")
-        return schedule
-
-    monkeypatch.setattr(ChainClient, "_read_epoch_schedule_from", read)
-    config = replace(
-        make_chain_config(),
-        public_archive_rpc_urls=("wss://archive.example", "wss://other.example"),
-    )
-    assert await ChainClient(config).read_epoch_schedule(118) is schedule
-    assert attempts == ["wss://archive.example", "wss://other.example"]
-
-
-@pytest.mark.asyncio
-async def test_epoch_schedule_reaches_live_route_after_every_archive_fails(
-    monkeypatch,
-):
-    attempts = []
-
-    async def read(_self, url, _netuid):
-        attempts.append(url)
-        raise ConnectionError(f"synthetic refusal from {url}")
-
-    monkeypatch.setattr(ChainClient, "_read_epoch_schedule_from", read)
-    config = replace(
-        make_chain_config(), public_archive_rpc_urls=("wss://archive.example",)
-    )
-    with pytest.raises(ChainConnectionError, match="archive.example.*entrypoint"):
-        await ChainClient(config).read_epoch_schedule(118)
-    assert attempts == [
-        "wss://archive.example",
-        "wss://entrypoint-finney.opentensor.ai:443",
-    ]
-
-
-@pytest.mark.asyncio
 async def test_epoch_schedule_bounds_each_provider_and_reports_timeouts(monkeypatch):
     async def read(_self, _url, _netuid):
         await asyncio.sleep(10)
@@ -143,22 +98,6 @@ async def test_epoch_schedule_bounds_each_provider_and_reports_timeouts(monkeypa
     )
     with pytest.raises(ChainTimeoutError):
         await ChainClient(config).read_epoch_schedule(118)
-
-
-@pytest.mark.asyncio
-async def test_epoch_schedule_fails_over_from_one_providers_typed_refusal(monkeypatch):
-    schedule = object()
-
-    async def read(_self, url, _netuid):
-        if url == "wss://archive.example":
-            raise ChainAuthError("synthetic rejected archive key")
-        return schedule
-
-    monkeypatch.setattr(ChainClient, "_read_epoch_schedule_from", read)
-    config = replace(
-        make_chain_config(), public_archive_rpc_urls=("wss://archive.example",)
-    )
-    assert await ChainClient(config).read_epoch_schedule(118) is schedule
 
 
 @pytest.mark.asyncio

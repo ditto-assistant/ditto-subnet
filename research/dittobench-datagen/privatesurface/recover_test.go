@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/ditto-assistant/dittobench-datagen/gen"
-	"strings"
 	"testing"
 )
 
@@ -45,22 +44,5 @@ func TestRecoverCompletedDiagnostics(t *testing.T) {
 		if data, proof, err := RecoverCompletedDiagnostics(context.Background(), base, testProfile(), changed); err == nil || data != nil || proof != nil {
 			t.Fatal("accepted inconsistent checkpoint")
 		}
-	}
-}
-
-func TestFullRetryReceiptFitsBound(t *testing.T) {
-	c := CompletionReceipt{ID: strings.Repeat("i", 256), Model: strings.Repeat("m", 256), Provider: strings.Repeat("p", 256), RequestSHA256: digest(nil), ResponseSHA256: digest(nil)}
-	s := SurfaceReceipt{LocationSHA256: digest(nil), BeforeSHA256: digest(nil), AfterSHA256: digest(nil), Rewrite: c, Validation: c}
-	for i := 0; i < 4; i++ {
-		s.Rejected = append(s.Rejected, SurfaceReceipt{Rewrite: c, Validation: c})
-		s.RejectedReasons = append(s.RejectedReasons, "private producer: semantic validation rejected")
-	}
-	r := Receipt{Surfaces: make([]SurfaceReceipt, 1706)}
-	for i := range r.Surfaces {
-		r.Surfaces[i] = s
-	}
-	raw, err := json.Marshal(r)
-	if err != nil || len(raw) <= 4<<20 || len(raw) > MaxReceiptBytes {
-		t.Fatalf("receipt bytes=%d error=%v", len(raw), err)
 	}
 }

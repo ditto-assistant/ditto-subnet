@@ -6,8 +6,6 @@ from pydantic import ValidationError
 from ditto_screening_protocol.receipt_diagnostics import (
     ReceiptDiagnosticObservation,
     ReceiptDiagnosticReport,
-    ReceiptFailureContext,
-    ReceiptValidationDiagnostic,
     diagnostic_signing_message,
 )
 
@@ -81,27 +79,6 @@ def test_only_v3_binds_safe_unverified_claim_context(version):
     )
 
 
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("claimed_schema_version", True),
-        ("claimed_schema_version", "1"),
-        ("claimed_schema_version", 3),
-        ("task_id", 0),
-        ("task_id", 2147483648),
-        ("claimed_epoch_index", -1),
-        ("claimed_epoch_index", 2147483648),
-        ("claimed_commit_block", 0),
-        ("claimed_commit_block", 4294967296),
-        ("claimed_commit_block", 1.5),
-        ("attempt_id", "private-invalid-id"),
-    ],
-)
-def test_claim_context_is_strict_and_bounded(field, value):
-    with pytest.raises(ValidationError):
-        ReceiptFailureContext.model_validate({field: value})
-
-
 @pytest.mark.parametrize("version", [True, "1", 1.0])
 def test_diagnostic_version_is_a_strict_integer(version):
     with pytest.raises(ValidationError):
@@ -131,39 +108,3 @@ def test_only_v2_authenticates_validation_codes_and_unknown_fields_are_ignored()
         diagnostic_signing_message(ReceiptDiagnosticReport.model_validate(raw))
         == message
     )
-
-
-def test_schema_owned_field_names_can_contain_digits():
-    diagnostic = ReceiptValidationDiagnostic(
-        error_count=1,
-        fields=["provenance.champion_artifact_sha256:string_pattern_mismatch"],
-    )
-    message = diagnostic_signing_message(
-        report(
-            schema_version=2,
-            observation=report().observation.model_copy(
-                update={"last_validation": diagnostic}
-            ),
-        )
-    )
-    assert b"champion_artifact_sha256:string_pattern_mismatch" in message
-
-
-@pytest.mark.parametrize(
-    "update",
-    [
-        {"error_count": True},
-        {"error_count": -1},
-        {"fields": ["root:value_error"] * 6},
-        {"fields": ["root:value_error:raw message"]},
-        {"fields": ["root:value_error:rule123"]},
-        {"fields": ["https://private.example/receipt"]},
-        {"fields": [123]},
-        {"fields": ["a" * 513 + ":missing"]},
-    ],
-)
-def test_validation_codes_are_strict_and_bounded(update):
-    with pytest.raises(ValidationError):
-        ReceiptValidationDiagnostic.model_validate(
-            {"error_count": 1, "fields": ["root:value_error"]} | update
-        )

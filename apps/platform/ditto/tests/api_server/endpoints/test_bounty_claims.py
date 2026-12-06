@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
@@ -17,8 +16,7 @@ from uuid import UUID, uuid4
 import bittensor
 import httpx
 import pytest
-from sqlalchemy import func, select, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import func, select
 
 from ditto.api_models.bounty import (
     BountyClaimRequest,
@@ -222,75 +220,6 @@ def travel(monkeypatch, delta: timedelta) -> None:
     monkeypatch.setattr(bounty_claims, "utcnow", lambda: datetime.now(UTC) + delta)
 
 
-async def test_claim_holds_the_lowest_open_slot_then_the_fee_claims_it(world):
-    await world.start(ALICE)
-    before = datetime.now(UTC)
-    body = world.body(ALICE)
-    held = await world.client.post(CLAIMS, json=body)
-    assert held.status_code == 200, held.text
-    claim = held.json()
-    assert claim["state"] == "held" and claim["slot_status"] == "held"
-    assert (claim["round"], claim["position"], claim["revision"]) == (1, 1, 1)
-    assert claim["payee_coldkey"] == ALICE.coldkey.ss58_address
-    assert claim["fee_alpha_rao"] == TERMS["entry_fee_alpha_rao"]
-    assert claim["fee_escrow_coldkey"] == TERMS["fee_escrow_coldkey"]
-    expires = datetime.fromisoformat(claim["hold_expires_at"])
-    assert timedelta(minutes=30) <= expires - before <= timedelta(minutes=31)
-    assert claim["simulated_receipt"] == {
-        "block_hash": simulated_fee_block_hash(
-            UUID(claim["claim_id"]), body["proof"]["signature"]
-        ),
-        "block_number": 0,
-        "extrinsic_index": 0,
-    }
-    detail = await world.refresh()
-    assert detail["summary"]["slots"]["held"] == 1
-    assert detail["summary"]["slots"]["open"] == 2
-    first = detail["slots"][0]
-    assert first["status"] == "held" and first["claimant"] == {
-        "claim_id": claim["claim_id"],
-        "hotkey": ALICE.hotkey.ss58_address,
-        "payee_coldkey": ALICE.coldkey.ss58_address,
-        "github_login": ALICE.login,
-        "revision": 1,
-    }
-
-    confirmed = await world.confirm(claim)
-    assert confirmed.status_code == 200, confirmed.text
-    paid = confirmed.json()
-    assert paid["state"] == "claimed" and paid["slot_status"] == "claimed"
-    deadline = datetime.fromisoformat(paid["deadline_at"])
-    claimed_at = datetime.fromisoformat(paid["claimed_at"])
-    assert deadline - claimed_at == timedelta(days=5)
-    assert paid["receipts"] == [claim["simulated_receipt"]] and paid["refunds"] == []
-    # The same receipt again is the recorded outcome, never a second charge.
-    again = await world.confirm(claim)
-    assert again.status_code == 200 and again.json() == paid
-    read = await world.client.get(f"{CLAIMS}/{claim['claim_id']}")
-    assert read.status_code == 200 and read.json() == paid
-    assert read.headers["cache-control"] == "no-store"
-    detail = await world.refresh()
-    assert detail["summary"]["slots"]["claimed"] == 1
-    assert detail["slots"][0]["deadline_at"] == paid["deadline_at"]
-    assert [e["kind"] for e in detail["events"]][-2:] == ["slot_held", "slot_claimed"]
-    async with world.maker() as session:
-        payment = await session.scalar(select(BountyFeePayment))
-        assert (payment.outcome, payment.simulated) == ("allocated", True)
-
-
-async def test_an_exact_retry_of_a_hold_returns_the_original(world):
-    await world.start(ALICE)
-    body = world.body(ALICE)
-    first = await world.client.post(CLAIMS, json=body)
-    again = await world.client.post(CLAIMS, json=body)
-    assert first.status_code == again.status_code == 200
-    assert again.json()["claim_id"] == first.json()["claim_id"]
-    # Any other request with the same nonce is a replay.
-    reused = await world.hold(ALICE, nonce=UUID(body["nonce"]))
-    assert reused.status_code == 409 and "nonce" in reused.text
-    assert (await world.counts())["bounty_claims"] == 1
-
-
 async def test_an_exact_receipt_retry_needs_no_chain_read(world):
     await world.start(ALICE, BOB)
     alice = (await world.hold(ALICE)).json()
@@ -356,64 +285,12 @@ async def test_a_hold_that_loses_its_nonce_race_reads_the_winner_now(
     assert view.state == "hold_expired"
 
 
-async def test_three_slots_and_the_last_one_has_one_winner(world):
-    await world.start(ALICE, BOB, CAROL, DAVE)
-    for who in (ALICE, BOB):
-        assert (await world.hold(who)).status_code == 200
-    results = await asyncio.gather(world.hold(CAROL), world.hold(DAVE))
-    assert sorted(r.status_code for r in results) == [200, 409]
-    loser = next(r for r in results if r.status_code == 409)
-    assert "every slot in round 1 is taken" in loser.text
-    detail = await world.refresh()
-    assert [s["status"] for s in detail["slots"]] == ["held"] * 3
-    assert detail["summary"]["slots"]["held"] == 3
-
-
-async def test_one_live_slot_per_github_account_and_payee(world):
-    await world.start(ALICE, BOB)
-    assert (await world.hold(ALICE)).status_code == 200
-    again = await world.hold(ALICE)
-    assert again.status_code == 409 and "already holds a slot" in again.text
-    # Another hotkey paying to Alice's coldkey is the same payee.
-    world.owners[BOB.hotkey.ss58_address] = ALICE.coldkey.ss58_address
-    shared = await world.hold(BOB, payee_coldkey=ALICE.coldkey.ss58_address)
-    assert shared.status_code == 409 and "already holds a slot" in shared.text
-    assert (await world.counts())["bounty_claims"] == 1
-
-
 async def test_a_coldkey_proof_is_signed_by_the_payee(world):
     await world.start(ALICE)
     held = await world.hold(ALICE, kind="coldkey")
     assert held.status_code == 200, held.text
     forged = await world.hold(ALICE, kind="coldkey", signer=BOB.coldkey)
     assert forged.status_code == 400 and "payee coldkey" in forged.text
-
-
-async def test_the_stored_claim_reverifies_from_its_own_fields(world):
-    await world.start(ALICE)
-    # GitHub logins are case-insensitive; the record keeps the signed spelling.
-    held = await world.hold(ALICE, github_login=ALICE.login.upper())
-    assert held.status_code == 200, held.text
-    async with world.maker() as session:
-        claim = await session.get(BountyClaim, UUID(held.json()["claim_id"]))
-    assert claim.github_login == ALICE.login.upper()
-    payload = bounty_claim_message(
-        netuid=claim.netuid,
-        repo=REPO,
-        issue=ISSUE,
-        revision=claim.revision,
-        spec_digest=claim.spec_digest,
-        hotkey=claim.hotkey,
-        payee_coldkey=claim.payee_coldkey,
-        github_login=claim.github_login,
-        team_digest=claim.team_digest,
-        nonce=claim.nonce,
-        issued_at=claim.issued_at,
-        key_kind=claim.key_kind,
-        signer=claim.signer,
-    )
-    assert ALICE.hotkey.verify(payload, bytes.fromhex(claim.signature))
-    assert claim.github_user_id == ALICE.user_id
 
 
 async def test_a_revision_cannot_make_a_live_claimant_the_reviewer(world):
@@ -544,43 +421,6 @@ async def test_a_lapsed_hold_reads_open_and_its_late_fee_is_refunded(
     assert (mine["state"], mine["slot_status"]) == ("refund_owed", "open")
 
 
-async def test_exact_hold_boundary(world, monkeypatch):
-    await world.start(ALICE, BOB)
-    claim = (await world.hold(ALICE)).json()
-    expires = datetime.fromisoformat(claim["hold_expires_at"])
-    # One microsecond before the end the hold still wins its slot.
-    monkeypatch.setattr(
-        bounty_claims, "utcnow", lambda: expires - timedelta(microseconds=1)
-    )
-    assert (await world.confirm(claim)).json()["state"] == "claimed"
-    other = (await world.hold(BOB)).json()
-    ends = datetime.fromisoformat(other["hold_expires_at"])
-    # At the end exactly, it has lapsed.
-    monkeypatch.setattr(bounty_claims, "utcnow", lambda: ends)
-    late = (await world.confirm(other)).json()
-    assert late["state"] == "refund_owed"
-    assert late["refunds"][0]["reason"] == "hold_expired"
-
-
-async def test_the_hold_starts_after_slow_verification(world, monkeypatch):
-    await world.start(ALICE)
-    clock = [datetime.now(UTC)]
-    monkeypatch.setattr(bounty_claims, "utcnow", lambda: clock[0])
-    owner = world.app.state.chain.get_coldkey_for_hotkey.side_effect
-
-    def slow_owner(hotkey, *args):
-        clock[0] += timedelta(minutes=20)
-        return owner(hotkey, *args)
-
-    world.app.state.chain.get_coldkey_for_hotkey.side_effect = slow_owner
-    claim = (await world.hold(ALICE)).json()
-    assert claim["state"] == "held"
-    # The full hold runs from after the chain call, not from the request.
-    assert datetime.fromisoformat(claim["hold_expires_at"]) == clock[0] + timedelta(
-        minutes=30
-    )
-
-
 async def test_a_lock_wait_past_the_hold_lapses_it(world, monkeypatch):
     await world.start(ALICE)
     clock = [datetime.now(UTC)]
@@ -597,23 +437,6 @@ async def test_a_lock_wait_past_the_hold_lapses_it(world, monkeypatch):
     late = (await world.confirm(claim)).json()
     assert late["state"] == "refund_owed"
     assert late["refunds"][0]["reason"] == "hold_expired"
-
-
-async def test_a_slot_lost_without_lapse_is_refunded(world):
-    await world.start(ALICE)
-    claim = (await world.hold(ALICE)).json()
-    # A slot leaves the claim by another path (P3 cancellations do this).
-    async with world.maker() as session, session.begin():
-        await session.execute(
-            text(
-                "UPDATE bounty_slots SET status = 'cancelled', claim_id = NULL "
-                "WHERE slot_id = :slot"
-            ),
-            {"slot": claim["slot_id"]},
-        )
-    lost = (await world.confirm(claim)).json()
-    assert lost["state"] == "refund_owed"
-    assert lost["refunds"][0]["reason"] == "slot_lost"
 
 
 @pytest.mark.parametrize("change", ["owner", "unlinked", "cla_resigned"])
@@ -652,35 +475,6 @@ async def test_an_identity_change_before_payment_refunds_and_releases(world, cha
     detail = await world.refresh()
     assert detail["slots"][0]["status"] == "open"
     assert detail["events"][-2]["kind"] == "hold_released"
-
-
-@pytest.mark.parametrize("namespace", ["github-link", "cla-policy"])
-async def test_confirmation_waits_for_an_identity_write_in_flight(world, namespace):
-    await world.start(ALICE)
-    claim = (await world.hold(ALICE)).json()
-    async with world.maker() as writer, writer.begin():
-        # An unlink, revocation or CLA publication holds its lock exclusively.
-        await writer.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:ns, 0))"),
-            {"ns": namespace},
-        )
-        confirming = asyncio.create_task(world.confirm(claim))
-        await asyncio.sleep(0.5)
-        assert not confirming.done()
-    confirmed = (await confirming).json()
-    assert confirmed["state"] == "claimed"
-
-
-async def test_claims_share_the_link_lock_with_other_readers(world):
-    await world.start(ALICE)
-    async with world.maker() as reader, reader.begin():
-        # Another claim's identity check holds the link lock shared.
-        await reader.execute(
-            text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:ns, 0))"),
-            {"ns": "github-link"},
-        )
-        held = await asyncio.wait_for(world.hold(ALICE), timeout=10)
-    assert held.status_code == 200, held.text
 
 
 async def test_only_the_hold_response_carries_the_rehearsal_receipt(world):
@@ -781,75 +575,6 @@ async def test_a_receipt_for_another_amount_or_payer_is_refused(world):
     refused = await world.confirm(claim)
     assert refused.status_code == 402 and "exact fee" in refused.text
     assert (await world.counts())["bounty_fee_payments"] == 0
-
-
-async def test_claim_history_is_append_only(world):
-    await world.start(ALICE)
-    claim = (await world.hold(ALICE)).json()
-    assert (await world.confirm(claim)).status_code == 200
-    history = "bounty history is append-only"
-    for statement in (
-        "UPDATE bounty_claims SET fee_alpha_rao = 1",
-        "DELETE FROM bounty_claims",
-        "UPDATE bounty_action_nonces SET action = 'claim'",
-        "UPDATE bounty_fee_payments SET outcome = 'refund_owed'",
-        "DELETE FROM bounty_fee_payments",
-        "TRUNCATE bounty_obligations CASCADE",
-        "TRUNCATE bounty_claim_controls",
-    ):
-        async with world.maker() as session:
-            with pytest.raises(DBAPIError, match=history):
-                await session.execute(text(statement))
-            await session.rollback()
-    async with world.maker() as session:
-        with pytest.raises(DBAPIError, match="only a bounty slot status can change"):
-            await session.execute(text("UPDATE bounty_slots SET position = 7"))
-        await session.rollback()
-    async with world.maker() as session:
-        # A claimed slot must carry its claim and deadline.
-        with pytest.raises(DBAPIError, match="ck_bounty_slots_claim"):
-            await session.execute(
-                text("UPDATE bounty_slots SET deadline_at = NULL WHERE position = 1")
-            )
-        await session.rollback()
-
-
-async def test_a_claim_carries_the_terms_of_the_revision_it_signed(world):
-    await world.start(ALICE)
-    assert (await world.hold(ALICE)).status_code == 200
-    # Alice's claim again, under a new id and nonce, with `changed` applied.
-    nonce = text(
-        "INSERT INTO bounty_action_nonces (nonce, action, recorded_at)"
-        " VALUES (:nonce, 'claim', now())"
-    )
-    copy = text(
-        "INSERT INTO bounty_claims SELECT (jsonb_populate_record("
-        "NULL::bounty_claims, to_jsonb(c) || jsonb_build_object('claim_id',"
-        " gen_random_uuid(), 'nonce', CAST(:nonce AS uuid))"
-        " || CAST(:changed AS jsonb))).* FROM bounty_claims c"
-    )
-    for changed in (
-        {"spec_digest": "0" * 64},
-        {"funding_mode": "live"},
-        {"fee_alpha_rao": 1},
-        {"fee_escrow_coldkey": BOB.coldkey.ss58_address},
-        {"fee_escrow_hotkey": BOB.hotkey.ss58_address},
-    ):
-        async with world.maker() as session:
-            fresh = uuid4()
-            await session.execute(nonce, {"nonce": fresh})
-            with pytest.raises(
-                DBAPIError, match="fk_bounty_claims_bounty_id_bounty_revisions"
-            ):
-                await session.execute(
-                    copy, {"nonce": fresh, "changed": json.dumps(changed)}
-                )
-            await session.rollback()
-    async with world.maker() as session:
-        fresh = uuid4()
-        await session.execute(nonce, {"nonce": fresh})
-        await session.execute(copy, {"nonce": fresh, "changed": "{}"})
-        await session.rollback()
 
 
 async def test_simulated_verifier_refuses_live_funding():

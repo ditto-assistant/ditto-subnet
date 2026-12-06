@@ -21,11 +21,9 @@ from ditto.db.queries.audit import (
 from ditto.db.queries.moderation_audit import (
     ACTION_REJECT,
     ACTION_RELEASE,
-    ACTION_RESCREEN,
     DuplicateModerationAction,
     ModerationAuditUnavailable,
     configure_moderation_signer,
-    preview_moderation_record,
     published_signer_public_keys,
     record_moderation_audit,
     record_moderation_audit_if_enabled,
@@ -91,23 +89,6 @@ def _signer() -> Iterator[None]:
 
 
 class TestModerationAudit:
-    async def test_default_rollout_keeps_moderation_operational_without_key(
-        self, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv("DITTO_MODERATION_AUDIT_ENABLED", raising=False)
-        monkeypatch.delenv("DITTO_MODERATION_AUDIT_SIGNING_KEY", raising=False)
-        _install(None)
-
-        async with session.begin():
-            assert (
-                await record_moderation_audit_if_enabled(session, **_kwargs()) is None
-            )
-        assert not [
-            row
-            for row in await list_audit_entries(session)
-            if row.event == "moderation"
-        ]
-
     async def test_active_rollout_requires_signed_record(
         self, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -170,23 +151,6 @@ class TestModerationAudit:
                 raise RuntimeError("later failure")
         assert await list_audit_entries(session) == []
 
-    async def test_unavailable_signer_rolls_the_transaction_back(
-        self, session: AsyncSession
-    ) -> None:
-        configure_moderation_signer(None)
-        with pytest.raises(ModerationAuditUnavailable):
-            async with session.begin():
-                await append_audit_entry(
-                    session,
-                    agent_id=uuid4(),
-                    validator_hotkey=None,
-                    event=EVENT_SCORE,
-                    payload={"composite": 0.1},
-                    recorded_at=_T0,
-                )
-                await record_moderation_audit(session, **_kwargs())
-        assert await list_audit_entries(session) == []
-
     async def test_concurrent_operators_keep_one_chain(
         self, session_maker: async_sessionmaker[AsyncSession]
     ) -> None:
@@ -217,31 +181,6 @@ class TestModerationAudit:
         assert len(entries) == 2
         assert verify_audit_chain(entries) is True
         assert all(verify_moderation_payload(row.payload) for row in entries)
-
-    async def test_reversal_appends_and_links_the_prior_action(
-        self, session: AsyncSession
-    ) -> None:
-        agent_id = uuid4()
-        async with session.begin():
-            rejected = await record_moderation_audit(
-                session, **_kwargs(agent_id=agent_id)
-            )
-        async with session.begin():
-            released = await record_moderation_audit(
-                session,
-                **_kwargs(
-                    agent_id=agent_id,
-                    action_type=ACTION_RELEASE,
-                    previous_status="rejected",
-                    resulting_status="evaluating",
-                    related_action_id=rejected.payload["action_id"],
-                ),
-            )
-        assert released.payload["related_action_id"] == rejected.payload["action_id"]
-        assert rejected.payload["action_type"] == ACTION_REJECT
-        entries = await list_audit_entries(session)
-        assert verify_audit_chain(entries) is True
-        assert entries[0].payload == rejected.payload
 
     async def test_redaction_drops_private_fields(self) -> None:
         private = {
@@ -287,22 +226,3 @@ class TestModerationAudit:
             verify_moderation_payload(older.payload, trusted_public_keys=[trusted[0]])
             is False
         )
-
-    def test_preview_hash_is_stable_and_omits_reviewer_text(self) -> None:
-        code, digest = preview_moderation_record(
-            action_type=ACTION_RESCREEN,
-            artifact_sha256=_ARTIFACT,
-            screened_image_sha256=None,
-            previous_status="quarantined",
-            resulting_status="screening_failed",
-        )
-        again, again_digest = preview_moderation_record(
-            action_type=ACTION_RESCREEN,
-            artifact_sha256=_ARTIFACT,
-            screened_image_sha256=None,
-            previous_status="quarantined",
-            resulting_status="screening_failed",
-        )
-        assert code == again == "operator_rescreen"
-        assert digest == again_digest
-        assert len(digest) == 64

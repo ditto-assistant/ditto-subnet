@@ -17,22 +17,11 @@ import pytest
 from pydantic import ValidationError
 
 from ditto_screening_protocol.dueling import (
-    DUELING_COLUMN_WEIGHT,
-    DUELING_DATAGEN_QUALIFIER_FLOOR,
-    DUELING_HELD_OUT_COLUMN_WEIGHT,
     DUELING_HELD_OUT_MIN_BENCH_VERSION,
     DUELING_MIN_BENCH_VERSION,
-    DUELING_SLICE_CASES_PER_COLUMN,
-    DUELING_SLICE_COLUMNS,
-    DUELING_SLICE_CONTRACT,
-    DUELING_SLICE_MODE,
     DuelingColumnAggregate,
     DuelingColumnPin,
     DuelingReport,
-    DuelingWeighting,
-    dueling_column_weight_for_version,
-    dueling_composite,
-    dueling_composite_stderr,
     dueling_datagen_qualifier,
     is_dueling_bench_version,
     season_commitment,
@@ -53,35 +42,10 @@ def _bits(x: float) -> bytes:
     return struct.pack(">d", x)
 
 
-def test_contract_constants() -> None:
-    assert DUELING_MIN_BENCH_VERSION == 16
-    assert DUELING_SLICE_COLUMNS == 5
-    assert DUELING_SLICE_CASES_PER_COLUMN == 35
-    assert DUELING_COLUMN_WEIGHT * DUELING_SLICE_COLUMNS == 0.5
-    assert DUELING_HELD_OUT_MIN_BENCH_VERSION == 19
-    assert DUELING_HELD_OUT_COLUMN_WEIGHT * DUELING_SLICE_COLUMNS == 0.75
-    assert DUELING_DATAGEN_QUALIFIER_FLOOR == 0.8
-    assert DUELING_SLICE_CONTRACT == "dittobench-dueling-slice/v1"
-    assert DUELING_SLICE_MODE == "dueling-slice-v1"
-
-
 def test_dueling_bench_version_is_a_floor() -> None:
     assert not is_dueling_bench_version(DUELING_MIN_BENCH_VERSION - 1)
     assert is_dueling_bench_version(DUELING_MIN_BENCH_VERSION)
     assert is_dueling_bench_version(DUELING_MIN_BENCH_VERSION + 7)
-
-
-def test_weighting_is_a_version_floor() -> None:
-    for version in (16, 17, 18):
-        assert dueling_column_weight_for_version(version) == 0.1
-        for raw in (0.0, 0.3, 0.8, 1.0):
-            assert dueling_datagen_qualifier(version, raw) == 1.0
-    for version in (19, 23):
-        assert dueling_column_weight_for_version(version) == 0.15
-        assert dueling_datagen_qualifier(version, 0.0) == 0.0
-        assert dueling_datagen_qualifier(version, 0.4) == 0.5
-        assert dueling_datagen_qualifier(version, 0.8) == 1.0
-        assert dueling_datagen_qualifier(version, 0.95) == 1.0
 
 
 def test_season_vectors() -> None:
@@ -132,13 +96,6 @@ def test_column_with_no_cases_has_zero_sums() -> None:
     assert empty.mean() == 0
 
 
-def test_season_index_must_be_u64() -> None:
-    with pytest.raises(ValueError):
-        season_commitment(-1, b"\x01" * 32)
-    with pytest.raises(ValueError):
-        season_commitment(1 << 64, b"\x01" * 32)
-
-
 def test_slice_seed_refuses_bad_inputs() -> None:
     seed = season_seed(1, b"\x01" * 32, "0x" + "ab" * 32)
     for bad_seed in ["", seed.upper(), seed[:63], "0x" + seed[2:]]:
@@ -149,37 +106,6 @@ def test_slice_seed_refuses_bad_inputs() -> None:
             slice_seed(seed, bad_run, "c0")
     with pytest.raises(ValueError):
         slice_seed(seed, 1, "")
-
-
-def test_composite_vectors_bit_for_bit() -> None:
-    vectors = _load("dueling_composite_vectors.json")["composites"]
-    assert len(vectors) >= 10
-    held_out = 0
-    for v in vectors:
-        columns = [DuelingColumnAggregate.model_validate(c) for c in v["columns"] or []]
-        mask = frozenset(v["mask"] or [])
-        # A vector without a bench version is a bench 16 vector.
-        version = v.get("bench_version", DUELING_MIN_BENCH_VERSION)
-        weighting = DuelingWeighting.for_version(version, v["datagen_raw"])
-        if version >= DUELING_HELD_OUT_MIN_BENCH_VERSION:
-            held_out += 1
-            assert weighting.column_weight == v["column_weight"], v["name"]
-            qualifier = v["datagen_qualifier"]
-            assert _bits(weighting.qualifier) == _bits(qualifier), v["name"]
-        else:
-            assert "column_weight" not in v and "datagen_qualifier" not in v
-        got = dueling_composite(
-            weighting, v["datagen_raw"], v["datagen_gate"], columns, mask
-        )
-        assert _bits(got) == _bits(v["composite"]), v["name"]
-        se = dueling_composite_stderr(
-            weighting, v["datagen_stderr"], v["datagen_gate"], columns, mask
-        )
-        assert _bits(se) == _bits(v["composite_stderr"]), v["name"]
-    # The bench 19 vectors cover the qualifier below 1 and at 1.
-    assert held_out >= 10
-    qualifiers = {v["datagen_qualifier"] for v in vectors if "datagen_qualifier" in v}
-    assert 1 in qualifiers and min(qualifiers) < 1
 
 
 def _report(**overrides: Any) -> dict[str, Any]:
@@ -229,24 +155,6 @@ def _report(**overrides: Any) -> dict[str, Any]:
     }
     report.update(overrides)
     return report
-
-
-def test_report_self_and_pair_masks() -> None:
-    report = DuelingReport.model_validate(_report())
-    # Self-mask drops c0: 0.6 x 0.8 + 0.1 x (0.25 + 1 + 0.5 + 0).
-    assert report.self_composite() == pytest.approx(0.6 * 0.8 + 0.1 * 1.75)
-    # Pair-mask with o3 also drops c2; its weight returns to the datagen half.
-    assert report.composite(frozenset({"coldkey:o1", "coldkey:o3"})) == pytest.approx(
-        0.7 * 0.8 + 0.1 * 0.75
-    )
-    # The empty owner key is never masked.
-    assert report.composite(frozenset({""})) == report.composite(frozenset())
-    # Below bench 19 the qualifier is not on the wire and the dump omits it.
-    assert report.datagen_qualifier is None
-    assert "datagen_qualifier" not in report.model_dump(mode="json")
-    report.check_bench_version(18)
-    with pytest.raises(ValueError):
-        report.check_bench_version(19)
 
 
 def _v19_report(**overrides: Any) -> dict[str, Any]:

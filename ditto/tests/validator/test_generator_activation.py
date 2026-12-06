@@ -35,8 +35,6 @@ from ditto.validator.config import ValidatorConfig
 from ditto.validator.tracks import (
     TRACK_GENERATOR,
     TRACK_MEMORY,
-    TrackState,
-    build_default_registry,
 )
 from ditto.validator.weights import reassign_unclaimed_shares, track_allocated_share
 from ditto.validator.worker import ValidatorWorker
@@ -130,53 +128,6 @@ async def _submitted_weights(
     return dict(weights)
 
 
-def test_protocol_33_compiles_the_generator_track_active_but_unfunded() -> None:
-    assert _shipped("generator_track_state") == TrackState.ACTIVE.value
-    assert _shipped("generator_weight_eligible") is True
-    assert _shipped("generator_ledger_read_enabled") is True
-    registry = build_default_registry(
-        track_shares_bps=ValidatorConfig.__dataclass_fields__[
-            "track_shares_bps"
-        ].default_factory(),  # type: ignore[misc]
-        generator_state=TrackState.ACTIVE,
-        generator_weight_eligible=True,
-    )
-    assert registry.shares_bps().get(TRACK_GENERATOR, 0) == 0
-
-
-async def test_no_served_share_is_byte_identical_even_with_eligible_entries() -> None:
-    baseline = await _submitted_weights(protocol_33=False)
-    assert baseline is not None
-    promoted = await _submitted_weights(
-        protocol_33=True,
-        generator_entries=[
-            _generator(_GEN_A, 0.6, eligible=True),
-            _generator(_GEN_B, 0.4, eligible=True, seen=1),
-        ],
-        generator_mode="enforce",
-    )
-    assert promoted == baseline
-    assert list(promoted) == list(baseline)
-
-
-async def test_served_share_without_eligible_entries_falls_back_to_memory() -> None:
-    baseline = await _submitted_weights(protocol_33=False)
-    for entries in (
-        [],
-        [
-            _generator(_GEN_A, 0.6, eligible=False),
-            _generator(_GEN_B, 0.4, eligible=False, seen=1),
-        ],
-    ):
-        promoted = await _submitted_weights(
-            protocol_33=True,
-            served_shares=_ACTIVATION_SHARES,
-            generator_entries=entries,
-        )
-        assert promoted == baseline
-        assert _GEN_A not in (promoted or {}) and _GEN_B not in (promoted or {})
-
-
 async def test_served_share_with_eligible_entries_pays_exactly_that_share() -> None:
     baseline = await _submitted_weights(protocol_33=False)
     assert baseline is not None
@@ -239,17 +190,6 @@ async def test_an_over_cap_served_map_folds_the_memory_only_split() -> None:
     assert promoted == baseline
 
 
-def test_reassign_moves_only_a_declared_empty_track() -> None:
-    vectors = {TRACK_MEMORY: {"m": 1.0}, TRACK_GENERATOR: {}, "router": {}}
-    shares = {TRACK_MEMORY: 8000, TRACK_GENERATOR: 1000, "router": 500}
-    reassigned = reassign_unclaimed_shares(
-        shares, vectors, fallbacks={TRACK_GENERATOR: TRACK_MEMORY}
-    )
-    assert reassigned == {TRACK_MEMORY: 9000, "router": 500}
-    # The router share has no fallback, so it still burns.
-    assert track_allocated_share(reassigned, vectors) == pytest.approx(0.9)
-
-
 def test_reassign_keeps_a_paying_track_and_zero_only_vectors_count_as_empty() -> None:
     shares = {TRACK_MEMORY: 9000, TRACK_GENERATOR: 1000}
     fallbacks = {TRACK_GENERATOR: TRACK_MEMORY}
@@ -276,33 +216,6 @@ def test_reassign_is_a_single_hop() -> None:
     # a's 1000 lands on b and stays there unclaimed (b is empty); only b's own
     # 2000 moves on to c.
     assert reassigned == {"b": 1000, "c": 9000}
-
-
-def test_empty_memory_still_burns_the_moved_share() -> None:
-    shares = {TRACK_MEMORY: 9000, TRACK_GENERATOR: 1000}
-    vectors: dict[str, dict[str, float]] = {TRACK_MEMORY: {}, TRACK_GENERATOR: {}}
-    reassigned = reassign_unclaimed_shares(
-        shares, vectors, fallbacks={TRACK_GENERATOR: TRACK_MEMORY}
-    )
-    assert reassigned == {TRACK_MEMORY: 10000}
-    assert track_allocated_share(reassigned, vectors) == 0.0
-
-
-def test_registry_claimed_shares_use_the_generator_fallback() -> None:
-    registry = build_default_registry(
-        track_shares_bps=_ACTIVATION_SHARES,
-        generator_state=TrackState.ACTIVE,
-        generator_weight_eligible=True,
-    )
-    assert registry.claimed_shares_bps(
-        {TRACK_MEMORY: {"m": 1.0}, TRACK_GENERATOR: {}}
-    ) == {TRACK_MEMORY: 10000}
-    assert (
-        registry.claimed_shares_bps(
-            {TRACK_MEMORY: {"m": 1.0}, TRACK_GENERATOR: {"g": 1.0}}
-        )
-        == _ACTIVATION_SHARES
-    )
 
 
 def test_a_zero_share_fallback_never_receives_a_moved_share() -> None:

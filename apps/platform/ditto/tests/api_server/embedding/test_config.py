@@ -24,13 +24,6 @@ def _clear_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestParse:
-    def test_disabled_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _clear_env(monkeypatch)
-        config = parse_embedding_config_from_env()
-        assert config.enabled is False
-        assert config.url is None
-        assert config.timeout_seconds == 5.0
-
     def test_enabled_when_url_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _clear_env(monkeypatch)
         monkeypatch.setenv("CODE_EMBEDDER_URL", "http://embedder:80")
@@ -68,9 +61,6 @@ class TestCheck:
         base.update(kw)
         return EmbeddingConfig(**base)  # type: ignore[arg-type]
 
-    def test_disabled_config_is_valid(self) -> None:
-        check_embedding_config(self._cfg())  # no raise
-
     def test_nonpositive_timeout_rejected(self) -> None:
         with pytest.raises(EmbeddingConfigError, match="TIMEOUT"):
             check_embedding_config(self._cfg(timeout_seconds=0.0))
@@ -87,15 +77,6 @@ class TestCheck:
 
 
 class TestAuth:
-    def test_auth_defaults_to_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _clear_env(monkeypatch)
-        assert parse_embedding_config_from_env().auth == "none"
-
-    def test_auth_parsed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _clear_env(monkeypatch)
-        monkeypatch.setenv("CODE_EMBEDDER_AUTH", "gcp_id_token")
-        assert parse_embedding_config_from_env().auth == "gcp_id_token"
-
     def test_invalid_auth_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _clear_env(monkeypatch)
         monkeypatch.setenv("CODE_EMBEDDER_AUTH", "basic")

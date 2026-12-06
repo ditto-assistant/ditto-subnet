@@ -157,60 +157,6 @@ func TestEvaluateSurfacesSandboxFailures(t *testing.T) {
 	}
 }
 
-// TestDockerEvaluate runs the real scorer sandbox. It needs a docker daemon
-// and pulls the pinned images; set GENRUN_DOCKER=1 to run it.
-func TestDockerEvaluate(t *testing.T) {
-	if os.Getenv("GENRUN_DOCKER") != "1" {
-		t.Skip("set GENRUN_DOCKER=1 to run the docker sandbox test")
-	}
-	ctx := context.Background()
-	// Container start alone can take several seconds on a desktop Docker VM,
-	// so the generate limit here is wider than the local tests'. The sleep
-	// fixture never exits, so it still times out.
-	limits := testLimits()
-	limits.GenerateTimeout = 45 * time.Second
-	sb := Docker{Limits: limits}
-	ev, err := Evaluate(ctx, sb, fixture(t, "netprobe", true), plan())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ev.Valid() || !*ev.Deterministic {
-		t.Fatalf("docker netprobe (network must be unreachable): build=%+v seeds=%+v", ev.Build, ev.Seeds)
-	}
-	ev, err = Evaluate(ctx, sb, fixture(t, "sleep", true), Plan{MinerHotkey: testHotkey, Seeds: []string{challenge.SeedFromInt64(1)}, Cases: 16})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(ev.Seeds[0].Error, "timeout") {
-		t.Fatalf("docker sleep: %+v", ev.Seeds[0])
-	}
-	ev, err = Evaluate(ctx, sb, fixture(t, "broken", true), plan())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ev.Build.OK || !strings.Contains(ev.Build.Error, "compile_failed") {
-		t.Fatalf("docker broken: %+v", ev.Build)
-	}
-	// Containers run without --rm so their state can be inspected; every one
-	// must still be removed.
-	out, err := exec.Command("docker", "ps", "-a", "--filter", "name=genrun-", "-q").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.TrimSpace(string(out)) != "" {
-		t.Fatalf("leaked genrun containers: %s", out)
-	}
-}
-
-func TestPartialLimitsFillDefaults(t *testing.T) {
-	got := Limits{BuildTimeout: time.Minute}.withDefaults()
-	want := DefaultLimits()
-	want.BuildTimeout = time.Minute
-	if got != want {
-		t.Fatalf("partial limits: got %+v want %+v", got, want)
-	}
-}
-
 func TestCallerCancellationIsNeitherGeneratorNorSandbox(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

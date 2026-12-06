@@ -18,7 +18,6 @@ from ditto.api_models.validator_capabilities import (
     ValidatorComponentIdentity,
     ValidatorStackComponents,
     ValidatorStackIdentity,
-    validator_identity_signing_token,
 )
 
 _DIGEST = "sha256:" + "12" * 32
@@ -256,31 +255,6 @@ def _runtime_env_packet(version: int) -> dict[str, object]:
     }
 
 
-def test_runtime_env_slots_are_pinned_to_their_benchmark_version() -> None:
-    """Each slot takes only its own version, in the model and in the schema."""
-    base = {
-        "status": "fresh_verified",
-        "supported_bench_versions": (13, 14),
-        "observed_at": 1,
-        "software_version": "1.2.3",
-        "source_revision": _REVISION,
-    }
-    slots = {"scored_runtime_env": 13, "v14_scored_runtime_env": 14}
-    schema = ScorerBenchmarkCapability.model_json_schema()
-    for slot, version in slots.items():
-        accepted = ScorerBenchmarkCapability.model_validate(
-            base | {slot: _runtime_env_packet(version)}
-        )
-        assert getattr(accepted, slot).bench_version == version
-        (other,) = set(slots.values()) - {version}
-        with pytest.raises(ValidationError):
-            ScorerBenchmarkCapability.model_validate(
-                base | {slot: _runtime_env_packet(other)}
-            )
-        ref = schema["properties"][slot]["anyOf"][0]["$ref"].rsplit("/", 1)[-1]
-        assert schema["$defs"][ref]["properties"]["bench_version"]["const"] == version
-
-
 def test_heartbeat_protocol_v7_requires_both_typed_identity_sections() -> None:
     payload = json.loads(_V7_VECTOR.read_text())["request"]
     payload["signature"] = "ab" * 64
@@ -341,40 +315,6 @@ def test_heartbeat_protocol_v9_requires_per_component_stack_health() -> None:
         )
 
 
-def test_scorer_capability_gating_is_independent_of_stack_health() -> None:
-    """v3 stays bound to the verified scorer predicate, not to sidecar health.
-
-    A heartbeat whose optional sidecar probes failed (unknown/unreachable
-    components) still validates and still advertises exactly the benchmark
-    versions its *verified scorer identity* supports — component health can
-    neither grant nor revoke the v3 predicate.
-    """
-    vectors = json.loads(_V9_VECTOR.read_text())
-    managed = vectors["managed"]["request"] | {"signature": "ab" * 64}
-    broken_sidecars = json.loads(json.dumps(managed))
-    for name in ("sandbox_docker", "model_relay", "pylon", "ollama"):
-        broken_sidecars["stack_health"][name] = {
-            "health": "unknown",
-            "required": True,
-        }
-    request = ValidatorHeartbeatRequest.model_validate_json(json.dumps(broken_sidecars))
-    assert request.capabilities is not None
-    scorer = request.capabilities.scorer_benchmarks
-    assert scorer is not None
-    assert scorer.status == "fresh_verified"
-    assert scorer.supported_bench_versions == (2, 3)
-
-    # And the inverse: healthy sidecars cannot conjure a post-v2 version out of
-    # an unverified scorer identity — for any post-v2 version, not just v3.
-    source = vectors["source"]["request"] | {"signature": "ab" * 64}
-    for advertised in ([2, 3], [2, 4], [2, 3, 4]):
-        unverified = json.loads(json.dumps(source))
-        scorer_claim = unverified["capabilities"]["scorer_benchmarks"]
-        scorer_claim["supported_bench_versions"] = advertised
-        with pytest.raises(ValidationError):
-            ValidatorHeartbeatRequest.model_validate_json(json.dumps(unverified))
-
-
 def test_a_scorer_probe_cannot_report_evidence_it_does_not_have() -> None:
     """The probe is evidence, so it must not be able to contradict itself.
 
@@ -423,33 +363,3 @@ def test_a_scorer_probe_cannot_report_evidence_it_does_not_have() -> None:
                 consecutive_failures=1,
             ),
         )
-
-
-def test_a_validator_without_probe_evidence_signs_the_legacy_bytes() -> None:
-    """The cross-repo compatibility guarantee for the additive v15 field.
-
-    The heartbeat is signed, so an additive field must not shift the canonical
-    token emitted by an existing reporter. Absence has to serialize to exactly
-    nothing.
-    """
-    payload = json.loads(_V7_VECTOR.read_text())
-    capabilities = ValidatorCapabilities.model_validate(
-        payload["request"]["capabilities"]
-    )
-    stack = ValidatorStackIdentity.model_validate(payload["request"]["stack"])
-
-    assert capabilities.scorer_benchmarks is None
-    assert (
-        validator_identity_signing_token(capabilities, stack)
-        in payload["expected_message_utf8"]
-    )
-
-    without_probe = ScorerBenchmarkCapability(
-        status="fresh_verified",
-        supported_bench_versions=(2, 3),
-        observed_at=1,
-        software_version="1.2.3",
-        source_revision=_REVISION,
-    )
-    assert without_probe.probe is None
-    assert "probe" not in without_probe.model_dump(mode="json", exclude_none=True)

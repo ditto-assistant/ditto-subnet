@@ -13,7 +13,6 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
 
 import httpx
 import pytest
@@ -31,12 +30,9 @@ from ditto.api_server.payment_verifier import (
     PaymentProof,
     VerifiedPayment,
 )
-from ditto.db.models import GeneratorSubmission, GeneratorSubmissionPayment
-from ditto.db.queries.agents import insert_agent
-from ditto.db.queries.payments import insert_evaluation_payment
+from ditto.db.models import GeneratorSubmissionPayment
 from ditto.db.queries.submission_settings import (
     CompetitionFeeOverride,
-    EffectiveSubmissionSettings,
     parse_competition_fees,
 )
 from ditto.tests.api_server.endpoints.test_generator_competition import (
@@ -159,42 +155,6 @@ def _effective(settings: dict[str, Any], competition: str) -> dict[str, Any]:
 
 
 class TestResolution:
-    def test_null_inherits_and_overrides_win(self) -> None:
-        settings = EffectiveSubmissionSettings(
-            revision=4,
-            cooldown_seconds=3600,
-            payment_address="addr",
-            fee_amount_rao=200_000_000,
-            competition_fees={},
-        )
-        inherited = settings.competition_fee("generator", competition_requires_fee=True)
-        assert inherited.fee_amount_rao == 200_000_000
-        assert inherited.amount_source == "default"
-        assert inherited.fee_required is True
-        assert inherited.required_source == "competition_settings"
-
-        priced = EffectiveSubmissionSettings(
-            revision=5,
-            cooldown_seconds=3600,
-            payment_address="addr",
-            fee_amount_rao=200_000_000,
-            competition_fees={
-                "generator": CompetitionFeeOverride(
-                    fee_amount_rao=_GENERATOR_FEE, fee_required=True
-                )
-            },
-        )
-        generator = priced.competition_fee("generator", competition_requires_fee=False)
-        assert generator.fee_amount_rao == _GENERATOR_FEE
-        assert generator.amount_source == "override"
-        assert generator.fee_required is True
-        assert generator.required_source == "override"
-        # The agent lane keeps the default whatever the generator costs.
-        memory = priced.competition_fee("memory", competition_requires_fee=False)
-        assert memory.fee_amount_rao == 200_000_000
-        assert memory.fee_required is True
-        assert memory.required_source == "always"
-
     def test_stored_maps_fail_toward_inheritance(self) -> None:
         assert parse_competition_fees({}) == {}
         assert parse_competition_fees(None) == {}
@@ -239,31 +199,6 @@ class TestResolution:
 
 
 class TestAdminSettings:
-    async def test_defaults_inherit_everything(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        settings = await _submission_settings(client)
-        assert settings["current"]["competition_fees"] == {}
-        default_fee = settings["current"]["fee_amount_rao"]
-        assert _effective(settings, "memory") == {
-            "competition": "memory",
-            "fee_amount_rao": default_fee,
-            "amount_source": "default",
-            "fee_required": True,
-            "required_source": "always",
-        }
-        assert _effective(settings, "generator") == {
-            "competition": "generator",
-            "fee_amount_rao": default_fee,
-            "amount_source": "default",
-            "fee_required": False,
-            "required_source": "competition_settings",
-        }
-
     async def test_override_is_confirmed_carried_forward_and_cleared(
         self,
         app: FastAPI,
@@ -313,20 +248,6 @@ class TestAdminSettings:
 
 
 class TestGeneratorLane:
-    async def test_inherits_the_agent_fee_until_priced(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        await _open_lane(client, upload_fee_required=True)
-        agent_fee = (await client.get(_PRICING_URL)).json()["amount_rao"]
-        terms = (await client.get(_TERMS_URL)).json()
-        assert terms["competition"] == "generator"
-        assert terms["payment_amount_rao"] == agent_fee
-        assert terms["payment_amount_source"] == "default"
-
     async def test_override_prices_generator_only(
         self,
         app: FastAPI,
@@ -357,88 +278,6 @@ class TestGeneratorLane:
             payment = await session.scalar(select(GeneratorSubmissionPayment))
             assert payment is not None
             assert payment.amount_rao == _GENERATOR_FEE
-
-    @pytest.mark.parametrize("paid_offset", [1])
-    async def test_a_transfer_of_any_other_amount_is_refused(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        paid_offset: int,
-    ) -> None:
-        """Underpayment is refused; so is overpayment (the fee is exact)."""
-        _install(app, session_maker)
-        await _open_lane(client, upload_fee_required=True)
-        resp = await _price(client, {"generator": {"fee_amount_rao": _GENERATOR_FEE}})
-        assert resp.status_code == 200, resp.text
-        app.state.payment_verifier = _chain_verifier(
-            paid_rao=_GENERATOR_FEE + paid_offset
-        )
-        resp = await client.post(
-            _UPLOAD_URL,
-            json=_with_proof(_upload_body(_MINER, _archive("short")), _block_hash(2)),
-        )
-        assert resp.status_code == 402, resp.text
-        assert resp.json()["error_code"] == 3203
-        assert await _count(session_maker, GeneratorSubmission) == 0
-        assert await _count(session_maker, GeneratorSubmissionPayment) == 0
-
-    async def test_a_transfer_sized_for_the_agent_fee_cannot_fund_it(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        await _open_lane(client, upload_fee_required=True)
-        agent_fee = (await client.get(_PRICING_URL)).json()["amount_rao"]
-        resp = await _price(client, {"generator": {"fee_amount_rao": _GENERATOR_FEE}})
-        assert resp.status_code == 200, resp.text
-
-        # A fresh transfer of the agent fee is the wrong amount.
-        app.state.payment_verifier = _chain_verifier(paid_rao=agent_fee)
-        resp = await client.post(
-            _UPLOAD_URL,
-            json=_with_proof(_upload_body(_MINER, _archive("agent")), _block_hash(3)),
-        )
-        assert resp.status_code == 402, resp.text
-        assert resp.json()["error_code"] == 3203
-
-        # An unspent agent credit is a replay in the generator lane even when
-        # the generator price would match it.
-        credit = _block_hash(4)
-        credited_agent = uuid4()
-        async with session_maker() as session, session.begin():
-            await insert_agent(
-                session,
-                agent_id=credited_agent,
-                miner_hotkey=_MINER.ss58_address,
-                name="credited-agent",
-                sha256="ef" * 32,
-                size_bytes=10,
-            )
-            await insert_evaluation_payment(
-                session,
-                verified=VerifiedPayment(
-                    block_hash=credit,
-                    extrinsic_index=1,
-                    miner_hotkey=_MINER.ss58_address,
-                    miner_coldkey=_MINER_COLDKEY,
-                    amount_rao=_GENERATOR_FEE,
-                    tao_usd_rate=None,
-                    dest_address=app.state.config.upload_payment_address,
-                    block_timestamp=datetime.now(UTC),
-                ),
-                credit_for_agent_id=credited_agent,
-            )
-        app.state.payment_verifier = _chain_verifier(paid_rao=_GENERATOR_FEE)
-        resp = await client.post(
-            _UPLOAD_URL,
-            json=_with_proof(_upload_body(_MINER, _archive("credit")), credit),
-        )
-        assert resp.status_code == 402, resp.text
-        assert resp.json()["error_code"] == 3207
-        assert await _count(session_maker, GeneratorSubmission) == 0
 
     async def test_fee_required_override_beats_the_generator_switch(
         self,

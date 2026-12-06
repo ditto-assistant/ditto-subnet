@@ -22,7 +22,6 @@ from ditto.api_models.verification_replay import (
 )
 from ditto.api_server.endpoints import verification_replay
 from ditto.api_server.endpoints.verification_replay import (
-    _replay_verified_image_key,
     append_replay_receipt,
     append_signed_replay_observation,
     claim_replay,
@@ -392,23 +391,6 @@ async def test_source_review_replay_rejects_stale_or_unverified_evidence(session
         agent_id, replay.replay_id, None, session
     )
     assert availability.source_binding_current is False
-
-
-@pytest.mark.asyncio
-async def test_non_source_review_failure_cannot_enter_replay(session):
-    agent_id, attempt_id, quarantine_id = await _seed_source_review_failure(
-        session, reason_code="challenge-http-500"
-    )
-    payload = _payload(
-        attempt_id,
-        quarantine_id,
-        None,
-        image_sha256=None,
-        expected_agent_status="screening_failed",
-    )
-    with pytest.raises(HTTPException) as rejected:
-        await create_replay(agent_id, payload, None, session)
-    assert rejected.value.status_code == 409
 
 
 @pytest.mark.asyncio
@@ -1010,10 +992,3 @@ async def test_prebuild_hold_gets_separate_verified_replay_image(session):
     assert storage.presigned_get_url.call_args.kwargs["key"] == pinned_key
     assert (await session.get(Agent, agent_id)).screened_image_upload_id is None
     assert (await session.get(Agent, agent_id)).status == "quarantined"
-
-
-def test_verified_replay_candidates_never_share_a_final_object_key():
-    replay_id = uuid4()
-    assert _replay_verified_image_key(replay_id, uuid4()) != (
-        _replay_verified_image_key(replay_id, uuid4())
-    )

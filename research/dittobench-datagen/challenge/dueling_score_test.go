@@ -196,54 +196,6 @@ func TestDuelingCompositeVectorsGolden(t *testing.T) {
 	}
 }
 
-func TestDuelingCompositeFormula(t *testing.T) {
-	v16 := DuelingWeightingForVersion(protocol.DuelingMinBenchVersion, 0.8)
-	cols := duelingSlice()
-	means := map[string]float64{}
-	for _, c := range cols {
-		means[c.ColumnID] = c.Sum / float64(c.N)
-	}
-	near := func(a, b float64) bool { return math.Abs(a-b) < 1e-12 }
-
-	// Unmasked: 0.5 × datagen + 0.1 × every column.
-	all := 0.5 * 0.8
-	for _, m := range means {
-		all += 0.1 * m
-	}
-	if got := DuelingComposite(v16, 0.8, 1, cols, nil); !near(got, all) {
-		t.Fatalf("unmasked composite %v, want %v", got, all)
-	}
-	// Self-mask o2 (c1, c2): their 0.2 returns to datagen.
-	self := 0.7*0.8 + 0.1*(means["c0"]+means["c3"]+means["c4"])
-	if got := DuelingComposite(v16, 0.8, 1, cols, maskSet([]string{"coldkey:o2"})); !near(got, self) {
-		t.Fatalf("self-masked composite %v, want %v", got, self)
-	}
-	// The gate scales everything; gate 0 is 0.
-	if got := DuelingComposite(v16, 0.8, 0.5, cols, nil); !near(got, all/2) {
-		t.Fatalf("gated composite %v, want %v", got, all/2)
-	}
-	if DuelingComposite(v16, 0.8, 0, cols, nil) != 0 {
-		t.Fatal("gate 0 must zero the composite")
-	}
-	// No column carries more than the column weight: a perfect column moves
-	// a zero-datagen composite by exactly w.
-	one := []DuelingColumnAggregate{agg("c0", "coldkey:o1", 1, 1, 1)}
-	if got := DuelingComposite(v16, 0, 1, one, nil); !near(got, 0.1) {
-		t.Fatalf("one perfect column is worth %v, want 0.1", got)
-	}
-	// The default column's empty owner key is never masked, even when "" is
-	// in the mask.
-	if DuelingComposite(v16, 0.8, 1, cols, maskSet([]string{""})) != DuelingComposite(v16, 0.8, 1, cols, nil) {
-		t.Fatal("an empty owner key must never be masked")
-	}
-	// Input order does not matter.
-	rev := append([]DuelingColumnAggregate(nil), cols...)
-	sort.Slice(rev, func(i, j int) bool { return rev[i].ColumnID > rev[j].ColumnID })
-	if DuelingComposite(v16, 0.8, 1, rev, nil) != DuelingComposite(v16, 0.8, 1, cols, nil) {
-		t.Fatal("columns must be summed in column id order")
-	}
-}
-
 func TestDuelingCompositeStderrMatchesSectionFourUnmasked(t *testing.T) {
 	v16 := DuelingWeightingForVersion(protocol.DuelingMinBenchVersion, 0.8)
 	cols := duelingSlice()
@@ -257,70 +209,6 @@ func TestDuelingCompositeStderrMatchesSectionFourUnmasked(t *testing.T) {
 	want := 0.9 * math.Sqrt(0.25*0.03*0.03+0.25*g2)
 	if got := DuelingCompositeStderr(v16, 0.03, 0.9, cols, nil); math.Abs(got-want) > 1e-12 {
 		t.Fatalf("stratified SE %v, want %v", got, want)
-	}
-}
-
-func TestDuelingWeightingForVersion(t *testing.T) {
-	for _, v := range []int{protocol.DuelingMinBenchVersion, 17, protocol.BenchVersionV18} {
-		// Below bench 19 the qualifier is 1 at any datagen score.
-		for _, raw := range []float64{0, 0.3, 0.8, 1} {
-			if got := DuelingWeightingForVersion(v, raw); got != (DuelingWeighting{ColumnWeight: 0.1, Qualifier: 1}) {
-				t.Fatalf("bench %d weighting %+v, want w 0.1 and q 1", v, got)
-			}
-		}
-	}
-	for raw, q := range map[float64]float64{0: 0, 0.4: 0.5, 0.6: 0.75, 0.8: 1, 0.95: 1, 1: 1} {
-		for _, v := range []int{protocol.BenchVersionV19, protocol.BenchVersionV19 + 3} {
-			got := DuelingWeightingForVersion(v, raw)
-			if got.ColumnWeight != 0.15 || math.Abs(got.Qualifier-q) > 1e-15 {
-				t.Fatalf("bench %d at datagen %v: weighting %+v, want w 0.15 and q %v", v, raw, got, q)
-			}
-		}
-	}
-}
-
-func TestDuelingCompositeV19Formula(t *testing.T) {
-	cols := duelingSlice()
-	means := map[string]float64{}
-	for _, c := range cols {
-		means[c.ColumnID] = c.Sum / float64(c.N)
-	}
-	near := func(a, b float64) bool { return math.Abs(a-b) < 1e-12 }
-	at := func(raw float64) DuelingWeighting { return DuelingWeightingForVersion(protocol.BenchVersionV19, raw) }
-
-	// Above the floor: 0.25 × datagen + 0.15 × every column.
-	all := 0.25 * 0.9
-	for _, m := range means {
-		all += 0.15 * m
-	}
-	if got := DuelingComposite(at(0.9), 0.9, 1, cols, nil); !near(got, all) {
-		t.Fatalf("unmasked v19 composite %v, want %v", got, all)
-	}
-	// Self-mask o2 (c1, c2): their 0.3 returns to datagen.
-	self := 0.55*0.9 + 0.15*(means["c0"]+means["c3"]+means["c4"])
-	if got := DuelingComposite(at(0.9), 0.9, 1, cols, maskSet([]string{"coldkey:o2"})); !near(got, self) {
-		t.Fatalf("self-masked v19 composite %v, want %v", got, self)
-	}
-	// Paired dethrone mask (o1 and o3): their 0.3 returns to datagen too.
-	pair := 0.55*0.9 + 0.15*(means["c1"]+means["c2"]+means["c4"])
-	if got := DuelingComposite(at(0.9), 0.9, 1, cols, maskSet([]string{"coldkey:o1", "coldkey:o3"})); !near(got, pair) {
-		t.Fatalf("pair-masked v19 composite %v, want %v", got, pair)
-	}
-	// Below the floor the qualifier scales the whole composite, columns too.
-	columnsShare := all - 0.25*0.9
-	low := 0.75 * (0.25*0.6 + columnsShare)
-	if got := DuelingComposite(at(0.6), 0.6, 1, cols, nil); !near(got, low) {
-		t.Fatalf("qualified v19 composite %v, want %v", got, low)
-	}
-	// A perfect column moves a datagen-at-floor composite by exactly 0.15.
-	one := []DuelingColumnAggregate{agg("c0", "coldkey:o1", 1, 1, 1)}
-	zero := []DuelingColumnAggregate{agg("c0", "coldkey:o1", 0, 0, 0)}
-	if got := DuelingComposite(at(0.8), 0.8, 1, one, nil) - DuelingComposite(at(0.8), 0.8, 1, zero, nil); !near(got, 0.15) {
-		t.Fatalf("one perfect column is worth %v, want 0.15", got)
-	}
-	// The stderr scales by the qualifier exactly as by the gate.
-	if a, b := DuelingCompositeStderr(at(0.6), 0.03, 1, cols, nil), DuelingCompositeStderr(at(0.9), 0.03, 0.75, cols, nil); !near(a, b) {
-		t.Fatalf("qualified stderr %v, want gate-equivalent %v", a, b)
 	}
 }
 

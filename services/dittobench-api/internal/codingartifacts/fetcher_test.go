@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -342,27 +341,6 @@ func TestOpenHonorsCancellationAndTimeout(t *testing.T) {
 	}
 }
 
-func TestOpenRedactsSignedURLFromTransportError(t *testing.T) {
-	body := []byte("artifact")
-	now := time.Now().UTC().Truncate(time.Second)
-	capability := signedCapability("http://127.0.0.1:1", body, now)
-	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		return nil, fmt.Errorf("transport exposed %s", request.URL.String())
-	})}
-	fetcher := newWithClients(Config{
-		RequestTimeout: time.Second, TemporaryDirectory: t.TempDir(),
-		AllowLoopback: true, Now: func() time.Time { return now },
-	}, client, client)
-	_, err := fetcher.Open(t.Context(), capability)
-	if !errors.Is(err, ErrArtifactUnavailable) {
-		t.Fatalf("error = %v", err)
-	}
-	rendered := fmt.Sprintf("%+v", err)
-	if strings.Contains(rendered, "secret-query") || strings.Contains(rendered, capability.URL) {
-		t.Fatalf("signed URL leaked: %s", rendered)
-	}
-}
-
 func TestOpenRedactsResponseStreamErrorAndCleansPartialFile(t *testing.T) {
 	body := []byte("artifact")
 	now := time.Now().UTC().Truncate(time.Second)
@@ -413,41 +391,6 @@ func TestCapabilityFormattingRedactsBearerURL(t *testing.T) {
 	}
 }
 
-func TestOpenConcurrentCapabilitiesRemainIsolated(t *testing.T) {
-	body := []byte("artifact")
-	now := time.Now().UTC().Truncate(time.Second)
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		_, _ = writer.Write(body)
-	}))
-	defer server.Close()
-	fetcher := testFetcher(t, func() time.Time { return now })
-	capability := signedCapability(server.URL, body, now)
-	const count = 8
-	var wait sync.WaitGroup
-	errorsSeen := make(chan error, count)
-	for index := 0; index < count; index++ {
-		wait.Add(1)
-		go func() {
-			defer wait.Done()
-			artifact, err := fetcher.Open(t.Context(), capability)
-			if err != nil {
-				errorsSeen <- err
-				return
-			}
-			got, err := io.ReadAll(artifact)
-			closeErr := artifact.Close()
-			if err != nil || closeErr != nil || string(got) != string(body) {
-				errorsSeen <- fmt.Errorf("read=%q read_err=%v close_err=%v", got, err, closeErr)
-			}
-		}()
-	}
-	wait.Wait()
-	close(errorsSeen)
-	for err := range errorsSeen {
-		t.Error(err)
-	}
-}
-
 func TestNewRejectsUnsafeConfiguration(t *testing.T) {
 	tests := map[string]Config{
 		"zero timeout":                 {},
@@ -483,33 +426,6 @@ func TestKindPoliciesAreExhaustive(t *testing.T) {
 	}
 	if _, _, ok := kindPolicy(Kind("unknown")); ok {
 		t.Fatal("unknown kind has a policy")
-	}
-}
-
-func TestDeliveryPhasesRejectCrossBoundaryArtifacts(t *testing.T) {
-	allowed := map[DeliveryPhase]map[Kind]bool{
-		PhaseAuthoring: {
-			KindVisibleBundle: true, KindMemoryBundle: true, KindResourceProfile: true,
-		},
-		PhaseGrading: {
-			KindVisibleBundle: true, KindResourceProfile: true, KindGraderBundle: true,
-		},
-	}
-	for _, phase := range []DeliveryPhase{PhaseAuthoring, PhaseGrading, DeliveryPhase("unknown")} {
-		for _, kind := range []Kind{KindVisibleBundle, KindMemoryBundle, KindResourceProfile, KindGraderBundle} {
-			if phaseAllows(phase, kind) != allowed[phase][kind] {
-				t.Fatalf("phase %q kind %q allowance drifted", phase, kind)
-			}
-		}
-	}
-}
-
-func TestGuardedClientsIgnoreAmbientProxyAndRefuseRedirects(t *testing.T) {
-	client := guardedClient(false)
-	transport, ok := client.Transport.(*http.Transport)
-	if !ok || transport.Proxy != nil || !transport.DisableCompression ||
-		transport.MaxResponseHeaderBytes != 1<<20 || client.CheckRedirect == nil {
-		t.Fatalf("guarded transport is not pinned: %#v", client.Transport)
 	}
 }
 

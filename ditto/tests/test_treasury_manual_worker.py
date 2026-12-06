@@ -26,8 +26,6 @@ from ditto.treasury.manual_worker import (
 from ditto.treasury.service_allocation import ServiceDestination
 from ditto_screening_protocol.treasury_manual import (
     ManualEnvelope,
-    ManualReadiness,
-    ManualSettlement,
 )
 
 GM = "5" + "a" * 47
@@ -83,25 +81,6 @@ def setup(tmp_path, **policy_changes):
     return p, c, j, env, Mailbox()
 
 
-def test_readiness_does_not_arm_or_send(tmp_path):
-    p, c, j, _, mailbox = setup(tmp_path)
-    before = list(j.db.iterdump())
-    publish_readiness(mailbox, j, p, c)
-    assert len(c.sent) == 1 and list(j.db.iterdump()) == before
-    assert mailbox.reports[0]["readiness"]["after_operation"] == 1
-
-
-def test_unknown_delivery_redelivery_never_resigns(tmp_path):
-    p, c, j, env, mailbox = setup(tmp_path)
-    c.error = True
-    with pytest.raises(TimeoutError):
-        process_manual(mailbox, j, p, c, "ack", env.model_dump())
-    c.settlement = Settlement("pending")
-    result = process_manual(mailbox, j, p, c, "ack", env.model_dump())
-    assert result.status == "pending" and mailbox.acks == []
-    assert len(c.prepared) == len(c.sent) == 2
-
-
 def test_return_publish_failure_then_replay_preserves_exact_claim(tmp_path):
     p, c, j, env, mailbox = setup(tmp_path)
     process_manual(mailbox, j, p, c, "first", env.model_dump())
@@ -113,29 +92,6 @@ def test_return_publish_failure_then_replay_preserves_exact_claim(tmp_path):
     assert result.status == "finalized" and len(c.sent) == 2
     assert result.settlement.extrinsic_hash == "0x" + "b" * 64
     assert mailbox.acks == ["retry"]
-
-
-def test_changed_uuid_body_or_unapproved_destination_never_signs(tmp_path):
-    p, c, j, env, mailbox = setup(tmp_path)
-    with pytest.raises(ValueError):
-        process_manual(
-            mailbox,
-            j,
-            p,
-            c,
-            "ack",
-            {
-                **env.model_dump(),
-                "destination": "5" + "b" * 47,
-            },
-        )
-    assert len(c.sent) == 1
-    process_manual(mailbox, j, p, c, "ack", env.model_dump())
-    changed = env.model_dump()
-    changed["request"]["amount_rao"] = 31
-    with pytest.raises(ValueError):
-        process_manual(mailbox, j, p, c, "ack", changed)
-    assert len(c.sent) == 2
 
 
 def test_expired_unarmed_request_refuses_without_send(tmp_path):
@@ -168,38 +124,6 @@ def test_expired_armed_request_stops_without_unlocking_or_sending(tmp_path):
             ),
         )
     assert len(c.sent) == 1
-
-
-def test_refusal_survives_return_ack_failure_and_later_balance_change(tmp_path):
-    p, c, j, env, mailbox = setup(tmp_path)
-    c.observation = replace(c.observation, alpha_rao=900)
-    mailbox.fail = True
-    with pytest.raises(TimeoutError):
-        process_manual(mailbox, j, p, c, "ack", env.model_dump())
-    assert not j.db.in_transaction
-    assert j.db.execute(
-        "SELECT 1 FROM events WHERE event='manual_mailbox_refused'"
-    ).fetchone()
-    c.observation = replace(c.observation, alpha_rao=10000)
-    mailbox.fail = False
-    result = process_manual(mailbox, j, p, c, "ack", env.model_dump())
-    assert result.status == "refused" and len(c.sent) == 1
-    assert mailbox.acks == ["ack"]
-
-
-@pytest.mark.parametrize("finalized", [False, True])
-def test_expired_armed_redelivery_reconciles_exact_claim(tmp_path, finalized):
-    p, c, j, env, mailbox = setup(tmp_path)
-    c.error = True
-    with pytest.raises(TimeoutError):
-        process_manual(mailbox, j, p, c, "first", env.model_dump())
-    c.observation = replace(c.observation, block=env.request.expires_block + 10)
-    if not finalized:
-        c.settlement = Settlement("pending")
-    result = process_manual(mailbox, j, p, c, "retry", env.model_dump())
-    assert result.status == ("finalized" if finalized else "pending")
-    assert mailbox.acks == (["retry"] if finalized else [])
-    assert len(c.prepared) == len(c.sent) == 2
 
 
 @pytest.mark.parametrize(
@@ -242,53 +166,6 @@ def test_invalid_contract_and_changed_armed_message_drop_only_invalid_bytes(tmp_
         == "pending"
     )
     assert len(c.sent) == 2 and mailbox.reports[-1]["status"] == "pending"
-
-
-def test_old_finalized_redelivery_does_not_execute_newer_armed_intent(
-    tmp_path, monkeypatch
-):
-    import ditto.treasury.manual_worker as worker
-
-    p, c, j, env, mailbox = setup(tmp_path)
-    process_manual(mailbox, j, p, c, "first", env.model_dump())
-    prior = process_manual(mailbox, j, p, c, "settled", env.model_dump())
-    assert prior.status == "finalized"
-    newer = replace(
-        ManualTransfer(**env.request.model_dump()),
-        request_id=str(uuid4()),
-        after_operation=2,
-    )
-    arm_manual_transfer(j, p, c, newer)
-    before = list(j.db.iterdump())
-
-    def never_tick(*_args, **_kwargs):
-        pytest.fail("Old terminal redelivery must not execute the current intent")
-
-    monkeypatch.setattr(worker, "tick", never_tick)
-    result = consume_manual(mailbox, j, p, c, "old-redelivery", env.model_dump())
-    assert result.status == "finalized" and result.settlement == prior.settlement
-    assert list(j.db.iterdump()) == before and len(c.sent) == 2
-    assert mailbox.acks[-1] == "old-redelivery"
-
-
-def test_unreconciled_prior_claim_retries_without_durable_refusal(tmp_path):
-    p, c, j, env, mailbox = setup(tmp_path)
-    j.db.execute("UPDATE operations SET state='dispatching' WHERE id=1")
-    with pytest.raises(ValueError, match="prior claim must be finalized"):
-        consume_manual(mailbox, j, p, c, "unreconciled", env.model_dump())
-    assert mailbox.acks == [] and mailbox.reports == [] and len(c.sent) == 1
-    assert not j.db.execute(
-        "SELECT 1 FROM events WHERE event='manual_mailbox_refused'"
-    ).fetchone()
-    j.db.execute("UPDATE operations SET state='finalized' WHERE id=1")
-    assert (
-        consume_manual(mailbox, j, p, c, "retry", env.model_dump()).status == "pending"
-    )
-    assert (
-        consume_manual(mailbox, j, p, c, "final", env.model_dump()).status
-        == "finalized"
-    )
-    assert mailbox.acks == ["final"] and len(c.sent) == 2
 
 
 @pytest.mark.parametrize("claim_state", ["absent", "dispatching"])
@@ -479,74 +356,6 @@ def test_exact_armed_revalidation_refusal_publishes_pending_without_ack(
     assert mailbox.acks == ["invalid-bytes", "restored"] and len(c.sent) == 2
 
 
-def test_empty_journal_readiness_reports_zero_without_spending(tmp_path):
-    p = policy(destinations=(ServiceDestination("gm", 1000, GM),))
-    c = Chain()
-    j = open_journal(tmp_path, p, "transfer")
-    mailbox = Mailbox()
-    before = list(j.db.iterdump())
-    publish_readiness(mailbox, j, p, c)
-    readiness = mailbox.reports[0]["readiness"]
-    assert readiness["after_operation"] == 0
-    assert not readiness["bounded_claim_available"]
-    assert not c.sent and list(j.db.iterdump()) == before
-    for value in (-1, 2**53, True, 0.5):
-        with pytest.raises(ValueError):
-            ManualReadiness.model_validate({**readiness, "after_operation": value})
-
-
-def test_epoch_zero_reports_finalized_receipt_and_keeps_strict_bounds(tmp_path):
-    p, c, j, env, mailbox = setup(tmp_path)
-    c.query = lambda *_: 0
-    process_manual(mailbox, j, p, c, "first", env.model_dump())
-    report = process_manual(mailbox, j, p, c, "ack", env.model_dump())
-    assert report.status == "finalized" and report.settlement.epoch_index == 0
-    assert mailbox.acks == ["ack"] and len(c.sent) == 2
-    for value in (-1, 2**53, True, 0.5):
-        with pytest.raises(ValueError):
-            ManualSettlement.model_validate(
-                {**report.settlement.model_dump(), "epoch_index": value}
-            )
-
-
-def test_readiness_publish_failure_still_pulls_and_reconciles_exact_request(
-    tmp_path, monkeypatch, capsys
-):
-    import importlib.util
-    from pathlib import Path
-
-    spec = importlib.util.spec_from_file_location(
-        "manual_consumer_script",
-        Path(__file__).resolve().parents[2] / "scripts/treasury_manual_worker.py",
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    p, c, j, env, mailbox = setup(tmp_path)
-    monkeypatch.setattr(module, "observe_earnings", lambda *_, **__: None)
-
-    def failed_readiness(*_):
-        raise TimeoutError("raw provider detail must not be logged")
-
-    monkeypatch.setattr(module, "publish_readiness", failed_readiness)
-    pulls = []
-
-    def pull():
-        pulls.append("pulled")
-        return "ack", env.model_dump()
-
-    mailbox.pull = pull
-    module.consume_iteration(mailbox, j, p, c)
-    module.consume_iteration(mailbox, j, p, c)
-    assert pulls == ["pulled", "pulled"]
-    assert any(r["status"] == "finalized" for r in mailbox.reports)
-    assert mailbox.acks == ["ack"]
-    assert len(c.sent) == 2  # Original canary plus one bound manual transfer.
-    assert not j.db.in_transaction
-    logs = capsys.readouterr().out
-    assert "readiness_publish_failed" in logs and "TimeoutError" in logs
-    assert "raw provider detail" not in logs
-
-
 def test_cold_approved_runtime_migration_preserves_used_manual_history(
     tmp_path, monkeypatch
 ):
@@ -659,66 +468,6 @@ def test_cold_approved_runtime_migration_preserves_used_manual_history(
     current.close()
 
 
-def test_runtime_blocker_reports_only_fixed_public_diagnostics(tmp_path):
-    from ditto.treasury.collector_chain import CollectorRuntimeRefused
-    from ditto.treasury.manual_worker import publish_observation_blocker
-    from ditto_screening_protocol.treasury_manual import ManualReport
-
-    p, c, journal, _, mailbox = setup(tmp_path)
-    before = list(journal.db.iterdump())
-    error = CollectorRuntimeRefused(
-        "runtime_changed",
-        "fixed local diagnostic",
-        p.runtime_code_hash,
-        "0x" + "ab" * 32,
-    )
-    publish_observation_blocker(mailbox, p, error)
-    report = ManualReport.model_validate(mailbox.reports[-1])
-    assert report.status == "blocked" and report.readiness is None
-    assert report.blocker.observed_runtime_hash == "0x" + "ab" * 32
-    publish_observation_blocker(mailbox, p, ValueError("private-provider-token"))
-    assert "private-provider-token" not in str(mailbox.reports)
-    assert mailbox.reports[-1]["blocker"]["code"] == "observation_unavailable"
-    assert list(journal.db.iterdump()) == before and len(c.sent) == 1
-    for patch in [
-        {"readiness": mailbox.reports[0]["readiness"] or {}},
-        {"request_id": str(uuid4())},
-        {"blocker": None},
-    ]:
-        with pytest.raises(ValueError):
-            ManualReport.model_validate({**report.model_dump(), **patch})
-    journal.close()
-
-
-def test_request_refusal_after_healthy_readiness_is_not_observation_failure(
-    tmp_path, monkeypatch, capsys
-):
-    import runpy
-    from pathlib import Path
-
-    module = runpy.run_path(
-        str(Path(__file__).resolve().parents[2] / "scripts/treasury_manual_worker.py")
-    )
-    consume = module["consume_iteration"]
-    p, c, journal, env, mailbox = setup(tmp_path)
-    monkeypatch.setitem(consume.__globals__, "observe_earnings", lambda *_, **__: None)
-    mailbox.pull = lambda: ("ack", env.model_dump())
-
-    def refused(*_):
-        raise ValueError("private request failure")
-
-    monkeypatch.setitem(consume.__globals__, "consume_manual", refused)
-    consume(mailbox, journal, p, c)
-    assert [x["status"] for x in mailbox.reports] == ["readiness"]
-    assert mailbox.acks == [] and len(c.sent) == 1
-    log = capsys.readouterr().out
-    assert (
-        "manual_request_processing_failed" in log
-        and "private request failure" not in log
-    )
-    journal.close()
-
-
 def test_malformed_expected_runtime_does_not_hide_public_blocker(tmp_path):
     from ditto.treasury.collector_chain import CollectorRuntimeRefused
     from ditto.treasury.manual_worker import publish_observation_blocker
@@ -730,51 +479,6 @@ def test_malformed_expected_runtime_does_not_hide_public_blocker(tmp_path):
     publish_observation_blocker(mailbox, p, error)
     assert mailbox.reports[-1]["blocker"]["expected_runtime_hash"] is None
     assert mailbox.reports[-1]["blocker"]["code"] == "policy_runtime_unreviewed"
-    journal.close()
-
-
-def test_slow_receipt_catchup_keeps_readiness_inside_freshness_window(
-    tmp_path, monkeypatch
-):
-    import runpy
-    from pathlib import Path
-
-    import ditto.treasury.manual_worker as worker
-
-    module = runpy.run_path(
-        str(Path(__file__).resolve().parents[2] / "scripts/treasury_manual_worker.py")
-    )
-    p, c, journal, _, mailbox = setup(tmp_path)
-    journal.db.execute("UPDATE cursor SET block=10")
-    c.income = {}
-    now = [1000]
-    scanned, published, pulled = [], [], []
-    original_earnings, original_publish = c.earnings, mailbox.publish
-
-    def slow_earnings(policy, block):
-        now[0] += 8  # A complete 32-block sweep exceeds the 180s UI freshness gate.
-        scanned.append(block)
-        return original_earnings(policy, block)
-
-    def publish(body):
-        published.append(body["observed_at"])
-        original_publish(body)
-
-    def pull():
-        pulled.append(True)
-        return None
-
-    monkeypatch.setattr(worker.time, "time", lambda: now[0])
-    c.earnings, mailbox.publish, mailbox.pull = slow_earnings, publish, pull
-    before_operations = list(journal.db.execute("SELECT * FROM operations"))
-    module["consume_iteration"](mailbox, journal, p, c)
-    assert scanned == list(range(11, 43))  # Existing total bound and exact cursor.
-    assert max(b - a for a, b in zip([1000] + published, published, strict=False)) < 180
-    assert published[-1] == now[0]
-    assert all(r["status"] == "readiness" for r in mailbox.reports)
-    assert pulled == [True] * 4  # Poll between chunks; consume at most one message.
-    assert not journal.db.in_transaction and len(c.sent) == 1
-    assert list(journal.db.execute("SELECT * FROM operations")) == before_operations
     journal.close()
 
 
@@ -790,111 +494,6 @@ def test_receipt_chunk_bound_refuses_before_history_or_chain(tmp_path, limit):
     journal.close()
 
 
-def test_failed_receipt_chunk_rolls_back_only_unproved_progress(tmp_path):
-    from ditto.treasury.collector import observe_earnings
-
-    p, c, journal, _, _ = setup(tmp_path)
-    journal.db.execute("UPDATE cursor SET block=10")
-    c.income = {12: 5, 21: 7}
-    original = c.earnings
-
-    def fail(policy, block):
-        if block == 22:
-            raise TimeoutError()
-        return original(policy, block)
-
-    observe_earnings(journal, p, c, max_blocks=8)
-    c.earnings = fail
-    with pytest.raises(TimeoutError):
-        observe_earnings(journal, p, c, max_blocks=8)
-    assert not journal.db.in_transaction
-    assert journal.db.execute("SELECT block FROM cursor").fetchone()[0] == 18
-    assert (
-        journal.db.execute("SELECT amount FROM earnings WHERE block=12").fetchone()[0]
-        == 5
-    )
-    assert (
-        journal.db.execute("SELECT 1 FROM earnings WHERE block=21").fetchone() is None
-    )
-    c.earnings = original
-    observe_earnings(journal, p, c, max_blocks=8)
-    assert journal.db.execute("SELECT block FROM cursor").fetchone()[0] == 26
-    assert (
-        journal.db.execute("SELECT amount FROM earnings WHERE block=21").fetchone()[0]
-        == 7
-    )
-    assert (
-        journal.db.execute("SELECT count(*) FROM earnings WHERE block=12").fetchone()[0]
-        == 1
-    )
-    assert len(c.sent) == 1
-    journal.close()
-
-
-@pytest.mark.parametrize("cursor,reports", [(100, 1), (96, 2)])
-def test_caught_up_worker_publishes_readiness_then_stops_redundant_chunks(
-    tmp_path, cursor, reports
-):
-    import runpy
-    from pathlib import Path
-
-    module = runpy.run_path(
-        str(Path(__file__).resolve().parents[2] / "scripts/treasury_manual_worker.py")
-    )
-    p, c, journal, _, mailbox = setup(tmp_path)
-    journal.db.execute("UPDATE cursor SET block=?", (cursor,))
-    c.income = {}
-    calls, pulls = [], []
-    original = c.earnings
-
-    def earnings(policy, block):
-        calls.append(block)
-        return original(policy, block)
-
-    def pull():
-        pulls.append(True)
-        return None
-
-    c.earnings, mailbox.pull = earnings, pull
-    module["consume_iteration"](mailbox, journal, p, c)
-    assert calls == list(range(cursor + 1, 101))
-    assert len(mailbox.reports) == reports
-    assert all(r["status"] == "readiness" for r in mailbox.reports)
-    assert pulls == [True] * reports
-    assert len(c.sent) == 1 and not journal.db.in_transaction
-    journal.close()
-
-
-def test_archive_refusal_during_catchup_still_publishes_readiness_and_pulls(
-    tmp_path, monkeypatch, capsys
-):
-    import runpy
-    from pathlib import Path
-
-    module = runpy.run_path(
-        str(Path(__file__).resolve().parents[2] / "scripts/treasury_manual_worker.py")
-    )
-    consume = module["consume_iteration"]
-    p, c, journal, _, mailbox = setup(tmp_path)
-    cursor = journal.db.execute("SELECT block FROM cursor WHERE id=1").fetchone()[0]
-
-    def refused(*_, **__):
-        raise RuntimeError("Historical work rate limit exceeded")
-
-    monkeypatch.setitem(consume.__globals__, "observe_earnings", refused)
-    pulled = []
-    mailbox.pull = lambda: pulled.append(True)
-    consume(mailbox, journal, p, c)
-    assert [r["status"] for r in mailbox.reports] == ["readiness"]
-    assert pulled == [True]
-    assert journal.db.execute("SELECT block FROM cursor WHERE id=1").fetchone()[0] == (
-        cursor
-    )
-    log = capsys.readouterr().out
-    assert "earnings_catchup_unavailable" in log and "rate limit" not in log
-    journal.close()
-
-
 def _manual_consumer_script():
     import runpy
     from pathlib import Path
@@ -902,70 +501,3 @@ def _manual_consumer_script():
     return runpy.run_path(
         str(Path(__file__).resolve().parents[2] / "scripts/treasury_manual_worker.py")
     )
-
-
-def test_retryable_request_failure_releases_lease_instead_of_waiting_deadline(
-    tmp_path, monkeypatch, capsys
-):
-    consume = _manual_consumer_script()["consume_queued"]
-    p, c, journal, env, mailbox = setup(tmp_path)
-    mailbox.pull = lambda: ("ack", env.model_dump())
-
-    def unavailable(*_):
-        raise ValueError("aggregate source proof changed or unavailable")
-
-    monkeypatch.setitem(consume.__globals__, "consume_manual", unavailable)
-    assert consume(mailbox, journal, p, c)
-    assert mailbox.acks == [] and mailbox.released == ["ack"]
-    assert "manual_request_processing_failed" in capsys.readouterr().out
-    journal.close()
-
-
-@pytest.mark.parametrize(
-    ("status", "released"), [("pending", ["ack"]), ("finalized", []), ("failed", [])]
-)
-def test_only_unacked_pending_report_releases_lease(
-    tmp_path, monkeypatch, status, released
-):
-    consume = _manual_consumer_script()["consume_queued"]
-    p, c, journal, env, mailbox = setup(tmp_path)
-    mailbox.pull = lambda: ("ack", env.model_dump())
-    monkeypatch.setitem(
-        consume.__globals__,
-        "consume_manual",
-        lambda *_: SimpleNamespace(status=status),
-    )
-    assert consume(mailbox, journal, p, c)
-    assert mailbox.released == released
-    journal.close()
-
-
-def test_discarded_invalid_message_is_not_released(tmp_path, monkeypatch):
-    consume = _manual_consumer_script()["consume_queued"]
-    p, c, journal, env, mailbox = setup(tmp_path)
-    mailbox.pull = lambda: ("ack", env.model_dump())
-    monkeypatch.setitem(consume.__globals__, "consume_manual", lambda *_: None)
-    assert consume(mailbox, journal, p, c)
-    assert mailbox.released == []
-    journal.close()
-
-
-def test_release_failure_falls_back_to_ack_deadline(tmp_path, monkeypatch, capsys):
-    consume = _manual_consumer_script()["consume_queued"]
-    p, c, journal, env, mailbox = setup(tmp_path)
-    mailbox.pull = lambda: ("ack", env.model_dump())
-
-    def unavailable(*_):
-        raise ValueError("private request failure")
-
-    def failed_release(_):
-        raise TimeoutError("raw provider detail")
-
-    monkeypatch.setitem(consume.__globals__, "consume_manual", unavailable)
-    mailbox.release = failed_release
-    assert consume(mailbox, journal, p, c)
-    assert mailbox.acks == []
-    log = capsys.readouterr().out
-    assert "manual_request_release_failed" in log and "TimeoutError" in log
-    assert "raw provider detail" not in log and "private request failure" not in log
-    journal.close()

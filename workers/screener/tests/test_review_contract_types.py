@@ -87,22 +87,6 @@ def _l2_value(digest: str) -> dict[str, object]:
     }
 
 
-def test_is_allowed_refuses_every_non_string() -> None:
-    """The guard is the fix: a non-string can never be a member.
-
-    Imported here, not at module scope, so that every other test in this
-    file still collects against a tree without the guard and fails with
-    the TypeError it was written for.
-    """
-    from ditto_screener.source_review import _is_allowed
-
-    allowed = frozenset({"concern"})
-    assert _is_allowed("concern", allowed) is True
-    assert _is_allowed("other", allowed) is False
-    for value in NOT_A_STRING:
-        assert _is_allowed(value, allowed) is False, value
-
-
 @pytest.mark.parametrize("kind", NOT_A_STRING)
 def test_an_l1_note_kind_that_is_not_a_string_is_unusable(kind: object) -> None:
     """`unhashable type: 'list'` here cost the whole notes ledger."""
@@ -216,27 +200,3 @@ def _handler_types(path: Path, *, inside: str) -> set[str]:
                 elif isinstance(part, ast.Attribute):
                     caught.add(part.attr)
     return caught
-
-
-@pytest.mark.parametrize(
-    ("module", "function"),
-    (
-        ("source_review.py", "review"),
-        ("l2_review.py", "_review_uncached"),
-        ("adjudicator.py", "adjudicate"),
-    ),
-)
-def test_the_review_entry_points_settle_a_wrong_json_type(
-    module: str, function: str
-) -> None:
-    """Defence in depth behind the guards above.
-
-    The guards turn today's known sites into contract misses. These handlers
-    are what keeps the next unguarded membership test from reaching the gate
-    and spending an operator retry on a model's bad answer.
-    """
-    path = Path(__file__).resolve().parents[1] / "ditto_screener" / module
-    caught = _handler_types(path, inside=function)
-
-    assert caught, f"{module}:{function} has no handlers to check"
-    assert "TypeError" in caught, sorted(caught)

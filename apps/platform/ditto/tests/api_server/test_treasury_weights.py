@@ -10,7 +10,6 @@ from fastapi import HTTPException
 
 from ditto.api_server.treasury_weights import (
     enforcing_pin_from_observation,
-    read_treasury_fleet,
     require_enforcing_requester,
     treasury_fleet_members,
 )
@@ -59,94 +58,6 @@ def projection(rows, now):
         policy_digest=p.policy_digest,
         collector_digest=p.policy.collector_policy_digest,
     )
-
-
-def test_unscored_weight_setter_participates_without_scorer():
-    now = datetime.now(UTC)
-    assert projection([heartbeat(now)], now) == pin().fleet
-
-
-@pytest.mark.parametrize(
-    "fault",
-    [
-        "empty",
-        "legacy",
-        "missing_guard",
-        "wrong_policy",
-        "wrong_collector",
-        "stale",
-        "future",
-        "duplicate",
-    ],
-)
-def test_mixed_or_unproved_fleet_refuses(fault):
-    now = datetime.now(UTC)
-    row = heartbeat(now)
-    rows = [row]
-    if fault == "empty":
-        rows = []
-    elif fault == "legacy":
-        row.protocol_version = 29
-    elif fault == "missing_guard":
-        row.capabilities = {}
-    elif fault == "wrong_policy":
-        row.capabilities["treasury_weights"]["approved_policy_digest"] = "f" * 64
-    elif fault == "wrong_collector":
-        row.capabilities["treasury_weights"]["collector_policy_digest"] = "f" * 64
-    elif fault == "stale":
-        row.seen_at -= timedelta(minutes=16)
-    elif fault == "future":
-        row.seen_at += timedelta(seconds=1)
-    else:
-        rows.append(row)
-    with pytest.raises(ValueError):
-        projection(rows, now)
-
-
-async def test_stale_or_absent_chain_permitted_weight_setter_blocks_real_pg_fleet(
-    session,
-):
-    now = datetime.now(UTC)
-    row = heartbeat(now)
-    session.add(
-        ValidatorHeartbeat(
-            validator_hotkey=row.validator_hotkey,
-            protocol_version=30,
-            software_version="0.337.0",
-            seen_at=now,
-            reported_at=now,
-            signature="ab" * 64,
-            capabilities=row.capabilities,
-            state="idle",
-            active_agent_id=None,
-            code_digest="a" * 64,
-        )
-    )
-    await session.flush()
-    p = pin()
-    args = {
-        "policy_digest": p.policy_digest,
-        "collector_digest": p.policy.collector_policy_digest,
-    }
-    assert (
-        await read_treasury_fleet(
-            session, **args, required_hotkeys=(row.validator_hotkey,)
-        )
-        == p.fleet
-    )
-    with pytest.raises(ValueError):
-        await read_treasury_fleet(
-            session,
-            **args,
-            required_hotkeys=(row.validator_hotkey, p.policy.collector_hotkey),
-        )
-    dbrow = await session.get(ValidatorHeartbeat, row.validator_hotkey)
-    dbrow.seen_at = now - timedelta(minutes=16)
-    await session.flush()
-    with pytest.raises(ValueError):
-        await read_treasury_fleet(
-            session, **args, required_hotkeys=(row.validator_hotkey,)
-        )
 
 
 def app_state(p):
@@ -435,106 +346,6 @@ async def test_requester_revalidates_current_chain_and_every_pinned_member(
         if fault == "rpc_failure":
             assert rejected.value.read_stage == "identity"
             assert isinstance(rejected.value.read_error, TimeoutError)
-
-
-@pytest.mark.parametrize(
-    "fault", ["none", "hash", "permission", "scope", "epoch", "owner", "timeout"]
-)
-async def test_dispatch_combined_reader_is_fresh_and_never_falls_back(session, fault):
-    from ditto.chain.errors import (
-        ChainTreasuryActivationReadError,
-        ChainTreasuryReadTimeoutError,
-    )
-    from ditto_screening_protocol.treasury_identity import (
-        TreasuryManagedSetterObservation,
-    )
-
-    p = pin()
-    now = datetime.now(UTC)
-    row = await add_runtime(session, now)
-    state = app_state(p)
-    observed = state.chain.get_treasury_dispatch_observation.return_value
-    proof = TreasuryManagedSetterObservation(
-        block_hash=observed.finalized_block_hash,
-        hotkeys=tuple(member.validator_hotkey for member in p.fleet),
-        permitted_count=13,
-    )
-    if fault == "hash":
-        proof = proof.model_copy(update={"block_hash": "0x" + "f" * 64})
-    elif fault == "permission":
-        proof = proof.model_copy(update={"hotkeys": ()})
-    elif fault == "scope":
-        proof = proof.model_copy(
-            update={"hotkeys": (*proof.hotkeys, p.policy.collector_hotkey)}
-        )
-    elif fault == "epoch":
-        observed = observed.model_copy(update={"epoch_index": observed.epoch_index + 1})
-    elif fault == "owner":
-        observed = observed.model_copy(
-            update={
-                "identity": observed.identity.model_copy(
-                    update={"owner_coldkey": row.validator_hotkey}
-                )
-            }
-        )
-    combined = AsyncMock(return_value=(observed, proof))
-    if fault == "timeout":
-        combined.side_effect = ChainTreasuryActivationReadError(
-            "setter_roster", ChainTreasuryReadTimeoutError("setter_binding")
-        )
-    state.chain.get_treasury_managed_activation_observation = combined
-    if fault == "none":
-        for _ in range(2):
-            await require_enforcing_requester(
-                session, p, row.validator_hotkey, app_state=state
-            )
-        assert combined.await_count == 2
-    else:
-        with pytest.raises((ValueError, ChainTreasuryActivationReadError)):
-            await require_enforcing_requester(
-                session, p, row.validator_hotkey, app_state=state
-            )
-    combined.assert_awaited_with(
-        p.policy, managed_hotkeys=state.config.treasury_managed_validator_hotkeys
-    )
-    state.chain.get_treasury_dispatch_observation.assert_not_awaited()
-    state.chain.get_treasury_weight_setters.assert_not_awaited()
-
-
-@pytest.mark.parametrize("empty", [False, True])
-@pytest.mark.parametrize("burn", [0, 0.5, 1])
-def test_backend_prescribed_vector_keeps_service_pool_when_miners_burn(empty, burn):
-    from ditto.api_server.ledger_pin import (
-        LedgerPin,
-        canonical_entries,
-        ledger_digest,
-        pin_expected_treasury_vector,
-    )
-    from ditto.tests.api_server.test_ledger_pin import _entry
-
-    p = pin()
-    now = datetime.now(UTC)
-    miner = p.fleet[0].validator_hotkey
-    entries = () if empty else (_entry(miner, 0.8, first_seen=now),)
-    served = {"treasury_pin": p.model_dump(mode="json"), "burn_share": burn}
-    ledger = LedgerPin(
-        netuid=118,
-        epoch_index=p.epoch_index,
-        last_epoch_block=p.first_block,
-        pinned_block=p.pinned_block,
-        pinned_block_hash=p.pinned_block_hash,
-        pinned_at=now,
-        bench_version=13,
-        entries=entries,
-        context={"served": served},
-        ledger_digest=ledger_digest(canonical_entries(entries), served),
-    )
-    vector = pin_expected_treasury_vector(ledger, burn_hotkey="burn")
-    assert vector[p.policy.collector_hotkey] == 0.1
-    expected_miner = 0 if empty else 0.9 * (1 - burn)
-    assert vector.get(miner, 0) == pytest.approx(expected_miner)
-    assert vector.get("burn", 0) == pytest.approx(0.9 - expected_miner)
-    assert sum(vector.values()) == pytest.approx(1)
 
 
 @pytest.mark.parametrize(

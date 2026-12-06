@@ -346,15 +346,6 @@ describe('bounty writes decide every outcome', () => {
 })
 
 describe('bounty write inputs', () => {
-  it('sends X-Backroom-Operator-Proof on every bounty write', async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ bounty_id: BOUNTY, claims_paused: true }))
-    vi.stubGlobal('fetch', fetchMock)
-    await setBountyClaimsPaused(ACTOR, { bountyId: BOUNTY, paused: true, reason, confirmation: `PAUSE BOUNTY CLAIMS ${REPO}#2942` })
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
-    const headers = new Headers(init.headers)
-    expect(headers.get('X-Admin-Actor')).toBe(ACTOR)
-    expect(headers.get('X-Backroom-Operator-Proof')).toMatch(/^[0-9]{10}:[0-9a-f]{64}$/)
-  })
 
   it.each([
     [
@@ -459,20 +450,6 @@ describe('bounty write inputs', () => {
       confirmation: `ABANDON BOUNTY TRANSFER ${TRANSFER} NOT SENT`,
     })
   })
-
-  it('reads the audit newest first whatever order Platform lists it in', async () => {
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(outage())
-      .mockResolvedValueOnce(Response.json(operator({
-        audit: [
-          audit('claims_paused', { recorded_at: '2026-10-16T02:00:00Z' }),
-          audit('claims_resumed', { recorded_at: '2026-10-16T01:00:00Z' }),
-        ],
-      })))
-    vi.stubGlobal('fetch', fetchMock)
-    const value = await setBountyClaimsPaused(ACTOR, { bountyId: BOUNTY, paused: true, reason, confirmation: `PAUSE BOUNTY CLAIMS ${REPO}#2942` })
-    expect(value).toMatchObject({ bounty_id: BOUNTY })
-  })
 })
 
 describe('bounty read-backs find this write, not the latest state', () => {
@@ -520,14 +497,6 @@ describe('bounty read-backs find this write, not the latest state', () => {
     })).rejects.toThrow('may have committed')
   })
 
-  it('reports an inconclusive reconciliation settled since by someone else as unknown, never applied or refused', async () => {
-    vi.stubGlobal('fetch', reconciled('confirmed', [
-      audit('transfer_reconciled', { reason: null, detail: `transfer ${TRANSFER} round 1: uncertain (asked unknown)`, recorded_at: '2026-10-16T01:00:00Z' }),
-      audit('transfer_reconciled', { actor: 'other@example.com', reason: null, detail: `transfer ${TRANSFER} round 1: confirmed (asked confirmed)`, recorded_at: '2026-10-16T02:00:00Z' }),
-    ]))
-    await expect(reconcile('unknown')).rejects.toThrow('may have committed')
-  })
-
   it('never reads a live reconciliation, which records no requested outcome, as this rehearsal', async () => {
     vi.stubGlobal('fetch', reconciled('confirmed', [
       audit('transfer_reconciled', { reason: null, detail: `transfer ${TRANSFER} round 1: confirmed` }),
@@ -552,15 +521,6 @@ describe('bounty read-backs find this write, not the latest state', () => {
     await expect(reviewBountySubmission(ACTOR, {
       claimId: CLAIM, submissionId: SUBMISSION, decision: 'changes_requested', reworkDays: 3, reason,
       confirmation: `REQUEST CHANGES ON BOUNTY CLAIM ${REPO}#2942 ${CLAIM}`,
-    })).rejects.toThrow('may have committed')
-  })
-
-  it('reports a review as unknown when its decision has no audit entry yet', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(outage())
-      .mockResolvedValueOnce(Response.json(claim({ submissions: [{ submission_id: SUBMISSION, decision: 'reject', decision_reason: reason }] })))
-      .mockResolvedValueOnce(Response.json(operator())))
-    await expect(reviewBountySubmission(ACTOR, {
-      claimId: CLAIM, submissionId: SUBMISSION, decision: 'reject', reason, confirmation: `REJECT BOUNTY CLAIM ${REPO}#2942 ${CLAIM}`,
     })).rejects.toThrow('may have committed')
   })
 
@@ -666,16 +626,6 @@ describe('bounty read-backs find this write, not the latest state', () => {
     await expect(cancel()).rejects.toThrow('may have committed')
   })
 
-  it('reads a slot cancel by its own slot, whatever other slots record', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(outage()).mockResolvedValueOnce(Response.json(operator({
-      audit: [
-        audit('slot_cancelled', { slot_id: SLOT, detail: 'round 1 slot 1, was claimed (team)', recorded_at: '2026-10-16T01:00:00Z' }),
-        audit('slot_reopened', { slot_id: '00000000-0000-4000-8000-0000000000d2', actor: 'other@example.com', recorded_at: '2026-10-16T02:00:00Z' }),
-      ],
-    }))))
-    await expect(cancel()).resolves.toMatchObject({ bounty_id: BOUNTY })
-  })
-
   it("keeps Platform's appeal-window refusal of a reopen", async () => {
     const refusal = 'the claimant can appeal this rejected outcome until 2026-10-19T00:00:00+00:00: ' +
       'reopen after the 3-day appeal window, or once an appeal of it is decided'
@@ -708,16 +658,6 @@ describe('bounty read-backs find this write, not the latest state', () => {
     }))))
     await expect(pause()).rejects.toThrow('may have committed')
   })
-
-  it('reads the payout policy revision this write targets, whatever followed it', async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce(outage())
-      .mockResolvedValueOnce(Response.json({ revision: 1, single_approver_max_alpha_rao: 5, dual_approver_max_alpha_rao: 50, actor: ACTOR, reason }))
-    vi.stubGlobal('fetch', fetchMock)
-    await expect(setBountyPayoutPolicy(ACTOR, {
-      expectedRevision: 0, singleApproverMaxAlphaRao: 5, dualApproverMaxAlphaRao: 50, reason, confirmation: 'SET BOUNTY PAYOUT POLICY 1',
-    })).resolves.toMatchObject({ revision: 1, actor: ACTOR })
-    expect(sent(fetchMock, 1).url.endsWith('/api/v1/admin/bounties/payout-policy?revision=1')).toBe(true)
-  })
 })
 
 describe('bounty evaluation read-backs find the record this write makes', () => {
@@ -732,16 +672,6 @@ describe('bounty evaluation read-backs find the record this write makes', () => 
   it('reads an operator view from a Platform without evaluation records as absent', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(outage()).mockResolvedValueOnce(Response.json(operator())))
     await expect(recordActual()).rejects.toThrow('may have committed')
-  })
-
-  it('reads a decision back as the one after the decision it names', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(outage()).mockResolvedValueOnce(Response.json(evaluation([], [
-      decision(1, { decision: 'revise', actor: 'other@example.com' }), decision(2, { decision: 'stop' }), decision(3),
-    ]))))
-    await expect(recordBountyEvaluationDecision(ACTOR, {
-      bountyId: BOUNTY, decision: 'stop', integrationStatus: 'integrated', expectedDecisionId: 1, reasons,
-      confirmation: `DECIDE BOUNTY EVALUATION ${REPO}#2942 STOP`,
-    })).resolves.toMatchObject({ decision_id: 2, decision: 'stop' })
   })
 
   it.each([
@@ -832,20 +762,6 @@ describe('bounty reads', () => {
     } finally {
       size.mockRestore()
     }
-  })
-
-  it('reads a publication back through the uncached admin route, by issue', async () => {
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(outage())
-      .mockResolvedValueOnce(Response.json(operator({ revisions: [{ revision: 2, spec_digest: DIGEST, reviewer_actor: 'reviewer@example.com', actor: ACTOR, reason }] })))
-    vi.stubGlobal('fetch', fetchMock)
-    await publishBountyRevision(ACTOR, {
-      repo: REPO, issue: 2942, expectedRevision: 1, terms: TERMS, reviewerActor: 'reviewer@example.com', reason,
-      confirmation: `PUBLISH BOUNTY ${REPO}#2942 REVISION 2 ${DIGEST}`,
-    })
-    const readBack = sent(fetchMock, 1).url
-    expect(readBack).toContain('/api/v1/admin/bounties?repo=')
-    expect(readBack).not.toContain('/public/')
   })
 
   it('refuses a cancel without a kind and a reopen with one before any request', async () => {

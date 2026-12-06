@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import ssl
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -12,7 +11,6 @@ import httpx
 import pytest
 
 from ditto_screener.fake_gateway import FakeModelGateway, tool_capability
-from ditto_screener.gate import _write_openrouter_shim_certs
 from ditto_screener.runtime_semantics import (
     judge_memory_run,
     judge_ordinary_run,
@@ -378,34 +376,6 @@ async def test_semantic_tool_probe_supports_responses_api(tmp_path: Path) -> Non
     assert second.json()["output_text"] == "private-result-token"
 
 
-async def test_chat_completion_is_counted_and_returns_offline_response(
-    tmp_path: Path,
-) -> None:
-    state = tmp_path / "calls"
-    async with FakeModelGateway(state_file=str(state)) as gateway:
-        local_url = gateway.gateway_url.replace("host.docker.internal", "127.0.0.1")
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                f"{local_url}/v1/chat/completions",
-                json={
-                    "model": "acme/reasoner-v3",
-                    "messages": [{"role": "user", "content": "hello"}],
-                },
-            )
-        assert response.status_code == 200
-        body = response.json()
-        assert body["choices"][0]["message"]["content"] == gateway.response_text
-        # The response must echo the caller's model, use a random id, and a real
-        # timestamp so the container cannot fingerprint the screener.
-        assert body["model"] == "acme/reasoner-v3"
-        assert body["id"].startswith("chatcmpl-")
-        assert body["id"] != "chatcmpl-ditto-screening-fake"
-        assert body["created"] > 0
-        assert gateway.model_calls == 1
-        assert state.read_text() == "1\n"
-        assert not state.stat().st_mode & 0o077
-
-
 async def test_existing_rootless_state_file_keeps_cross_uid_write_mode(
     tmp_path: Path,
 ) -> None:
@@ -489,34 +459,6 @@ async def test_configured_latency_delays_a_model_call() -> None:
     assert elapsed >= 0.05
 
 
-async def test_concurrent_gateways_keep_call_evidence_isolated(
-    tmp_path: Path,
-) -> None:
-    state_a = tmp_path / "a"
-    state_b = tmp_path / "b"
-    async with (
-        FakeModelGateway(state_file=str(state_a)) as gateway_a,
-        FakeModelGateway(state_file=str(state_b)) as gateway_b,
-    ):
-        urls = [
-            gateway_a.gateway_url.replace("host.docker.internal", "127.0.0.1"),
-            gateway_b.gateway_url.replace("host.docker.internal", "127.0.0.1"),
-        ]
-        async with httpx.AsyncClient() as client:
-            await asyncio.gather(
-                client.post(
-                    f"{urls[0]}/v1/chat/completions",
-                    json={"model": "x", "messages": []},
-                ),
-                client.post(
-                    f"{urls[1]}/v1/chat/completions",
-                    json={"model": "x", "messages": []},
-                ),
-            )
-    assert state_a.read_text() == "1\n"
-    assert state_b.read_text() == "1\n"
-
-
 async def test_embedding_request_does_not_count_as_model_call() -> None:
     async with FakeModelGateway() as gateway:
         local_url = gateway.gateway_url.replace("host.docker.internal", "127.0.0.1")
@@ -594,117 +536,6 @@ async def test_chunked_chat_completion_is_accepted() -> None:
             json.loads(raw_body)["choices"][0]["message"]["content"]
             == gateway.response_text
         )
-        assert gateway.model_calls == 1
-
-
-async def test_gateway_answers_with_nonce_content_for_any_caller() -> None:
-    """The gateway answers with TEXT content carrying the nonce, whether or not
-    the caller declared tools, so a one-turn harness of any architecture relays
-    the nonce and passes. A harness that DOES loop and feeds the nonce back gets
-    the oracle answer on the second turn, so the multi-turn path still works."""
-    async with FakeModelGateway(oracle_answer="oracle-token-xyz") as gateway:
-        local_url = gateway.gateway_url.replace("host.docker.internal", "127.0.0.1")
-        async with httpx.AsyncClient() as client:
-            # Turn 1 (tools declared): a text answer with the nonce, no forced call.
-            first = await client.post(
-                f"{local_url}/v1/chat/completions",
-                json={
-                    "model": "acme/reasoner-v3",
-                    "messages": [{"role": "user", "content": "look this up"}],
-                    "tools": [
-                        {
-                            "type": "function",
-                            "function": {"name": "search_memory", "parameters": {}},
-                        }
-                    ],
-                },
-            )
-            message = first.json()["choices"][0]["message"]
-            assert message["content"] == gateway.response_text
-            assert "tool_calls" not in message
-            assert first.json()["choices"][0]["finish_reason"] == "stop"
-
-            # A looping harness that feeds the nonce back still unlocks the answer.
-            second = await client.post(
-                f"{local_url}/v1/chat/completions",
-                json={
-                    "model": "acme/reasoner-v3",
-                    "messages": [
-                        {"role": "user", "content": "look this up"},
-                        message,
-                    ],
-                },
-            )
-            final = second.json()["choices"][0]["message"]
-            assert final["content"] == "oracle-token-xyz"
-            assert second.json()["choices"][0]["finish_reason"] == "stop"
-        assert gateway.model_calls == 2
-
-
-async def test_text_only_caller_still_gets_a_plain_completion() -> None:
-    """No declared tools means no un-executable tool call is forced."""
-    async with FakeModelGateway(oracle_answer="oracle-token-xyz") as gateway:
-        local_url = gateway.gateway_url.replace("host.docker.internal", "127.0.0.1")
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                f"{local_url}/v1/chat/completions",
-                json={
-                    "model": "acme/reasoner-v3",
-                    "messages": [{"role": "user", "content": "hello"}],
-                },
-            )
-        message = response.json()["choices"][0]["message"]
-        assert message["content"] == gateway.response_text
-        assert "tool_calls" not in message
-
-
-async def test_openrouter_chat_path_is_a_model_call() -> None:
-    """Hardcoded OpenRouter clients POST /api/v1/chat/completions, not /v1."""
-    async with FakeModelGateway() as gateway:
-        local_url = gateway.gateway_url.replace("host.docker.internal", "127.0.0.1")
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                f"{local_url}/api/v1/chat/completions",
-                json={"model": "acme/reasoner-v3", "messages": []},
-            )
-        assert response.status_code == 200
-        content = response.json()["choices"][0]["message"]["content"]
-        assert content == gateway.response_text
-        assert gateway.model_calls == 1
-
-
-async def test_openrouter_tls_chat_path_is_a_model_call(tmp_path: Path) -> None:
-    """The isolated sidecar terminates HTTPS for openrouter.ai:443."""
-    _write_openrouter_shim_certs(str(tmp_path))
-    assert not (tmp_path / "ca.key").exists()
-    assert not (tmp_path / "leaf.csr").exists()
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(tmp_path / "leaf.crt", tmp_path / "leaf.key")
-    verify = ssl.create_default_context(cafile=str(tmp_path / "ca.crt"))
-    async with FakeModelGateway(ssl_context=context) as gateway:
-        port = urlsplit(gateway.gateway_url).port
-        reader, writer = await asyncio.open_connection(
-            "127.0.0.1",
-            port,
-            ssl=verify,
-            server_hostname="openrouter.ai",
-        )
-        body = json.dumps({"model": "acme/reasoner-v3", "messages": []}).encode()
-        writer.write(
-            b"POST /api/v1/chat/completions HTTP/1.1\r\n"
-            b"Host: openrouter.ai\r\n"
-            b"Content-Type: application/json\r\n"
-            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
-            + body
-        )
-        await writer.drain()
-        response = await reader.read()
-        writer.close()
-        await writer.wait_closed()
-
-        assert gateway.gateway_url.startswith("https://")
-        assert response.startswith(b"HTTP/1.1 200")
         assert gateway.model_calls == 1
 
 

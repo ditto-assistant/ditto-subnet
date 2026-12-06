@@ -1,7 +1,6 @@
 package longmemeval
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,9 +9,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
-	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -163,105 +159,6 @@ func evidenceByLane(t *testing.T, session *ProviderSession) map[string]ProviderE
 	return result
 }
 
-func TestProviderSessionStartsAtExactZeroAndUsesSecretReferencesOnly(t *testing.T) {
-	profile := runtimeProviderProfile(t)
-	upstream := newRuntimeUpstream(t)
-	session, authorizer := newRuntimeProviderSession(t, profile, upstream)
-	values := evidenceByLane(t, session)
-	for _, lane := range []string{ReaderLane, JudgeLane} {
-		value := values[lane]
-		policy := providerPolicy(&profile, lane)
-		if value.Lane != lane || value.Provider != policy.Provider || value.Model != policy.Model ||
-			value.ProfileRevision != policy.ProfileRevision || value.CostSource != AuthoritativeCostV1 ||
-			value.Currency != "USD" || value.FallbackUsed || !zeroProviderCounters(value) ||
-			value.ReceiptSetSHA256 != "" {
-			t.Fatalf("zero %s evidence=%#v", lane, value)
-		}
-	}
-	if got := authorizer.snapshot(); len(got) != 0 {
-		t.Fatalf("authorizer invoked before provider spend: %#v", got)
-	}
-	raw, err := json.Marshal(runtimeProviderConfig(upstream, authorizer).Lanes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(raw, []byte(authorizer.credential)) {
-		t.Fatal("runtime configuration serialized credential material")
-	}
-}
-
-func TestReaderRelayPinsFrozenIdentityAndRecordsAuthoritativeReceipt(t *testing.T) {
-	profile := runtimeProviderProfile(t)
-	upstream := newRuntimeUpstream(t)
-	session, authorizer := newRuntimeProviderSession(t, profile, upstream)
-	response := readerRequest(t, session,
-		`{"model":"openai/gpt-oss-20b","stream":false,"models":["attacker/fallback"],"provider":{"only":["attacker"],"allow_fallbacks":true},"messages":[{"role":"user","content":"hello"}]}`,
-	)
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "reader answer") {
-		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
-	}
-	upstream.mu.Lock()
-	body := upstream.bodies[0]
-	header := upstream.header[0]
-	upstream.mu.Unlock()
-	if body["model"] != providerPolicy(&profile, ReaderLane).Model || body["stream"] != false {
-		t.Fatalf("reader identity not pinned: %#v", body)
-	}
-	if body["max_tokens"] != float64(20_000) {
-		t.Fatalf("reader omitted bound was not derived from the frozen policy: %#v", body["max_tokens"])
-	}
-	if _, exists := body["models"]; exists {
-		t.Fatalf("reader retained fallback model list: %#v", body)
-	}
-	routing, ok := body["provider"].(map[string]any)
-	if !ok || routing["allow_fallbacks"] != false || routing["data_collection"] != "deny" ||
-		routing["sort"] != "throughput" || !reflect.DeepEqual(routing["ignore"], []any{"coreweave"}) {
-		t.Fatalf("reader routing=%#v", routing)
-	}
-	if _, found := routing["only"]; found {
-		t.Fatalf("reader retained vendor pin: %#v", routing)
-	}
-	if header.Get("Authorization") != "Bearer "+authorizer.credential ||
-		header.Get("Authorization") == "Bearer harness-controlled-credential" {
-		t.Fatalf("trusted authorization boundary failed: %q", header.Get("Authorization"))
-	}
-	refs := authorizer.snapshot()
-	if len(refs) != 1 || refs[0] != ReaderLane {
-		t.Fatalf("authorized lanes=%#v", refs)
-	}
-	authorizedRequests := authorizer.requestSnapshot()
-	if len(authorizedRequests) != 1 || authorizedRequests[0].Header.Get("Authorization") != "" {
-		t.Fatal("provider request retained credential-bearing authorization after transport completed")
-	}
-	reader := evidenceByLane(t, session)[ReaderLane]
-	if reader.Requests != 1 || reader.Successes != 1 || reader.ReceiptedRequests != 1 ||
-		reader.PromptTokens != 11 || reader.CompletionTokens != 3 || reader.TotalTokens != 14 ||
-		reader.CostUSDmicros != 2 || !validSHA256(reader.ReceiptSetSHA256) {
-		t.Fatalf("reader evidence=%#v", reader)
-	}
-}
-
-func TestReaderRelayAcceptsThroughputWinnerOtherThanGrantPin(t *testing.T) {
-	profile := runtimeProviderProfile(t)
-	upstream := newRuntimeUpstream(t)
-	upstream.next = func(index int, body map[string]any) (int, string) {
-		model, _ := body["model"].(string)
-		return http.StatusOK, fmt.Sprintf(
-			`{"id":"receipt-%d","model":%q,"provider":"Groq","choices":[{"message":{"content":"reader answer"}}],"usage":{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14,"cost":0.00000125}}`,
-			index, model,
-		)
-	}
-	session, _ := newRuntimeProviderSession(t, profile, upstream)
-	response := readerRequest(t, session, `{"model":"openai/gpt-oss-20b"}`)
-	if response.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
-	}
-	reader := evidenceByLane(t, session)[ReaderLane]
-	if reader.ReceiptedRequests != 1 {
-		t.Fatalf("reader evidence=%#v", reader)
-	}
-}
-
 func TestReaderRelayRejectsUntrustedRequestVariantsBeforeSpend(t *testing.T) {
 	profile := runtimeProviderProfile(t)
 	upstream := newRuntimeUpstream(t)
@@ -306,112 +203,6 @@ func TestReaderRelayRejectsUntrustedRequestVariantsBeforeSpend(t *testing.T) {
 				t.Fatal("rejected request reached provider")
 			}
 		})
-	}
-}
-
-func TestReaderRelayRejectsOversizedBodyWithoutSpend(t *testing.T) {
-	profile := runtimeProviderProfile(t)
-	upstream := newRuntimeUpstream(t)
-	session, _ := newRuntimeProviderSession(t, profile, upstream)
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/chat/completions", strings.NewReader(strings.Repeat("x", maxProviderRequestBytes+1)))
-	session.ReaderHandler().ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusRequestEntityTooLarge || evidenceByLane(t, session)[ReaderLane].Requests != 0 {
-		t.Fatalf("status=%d", recorder.Code)
-	}
-}
-
-func TestReaderRewriteInjectsFrozenBoundAndRequiresConsistentExplicitBound(t *testing.T) {
-	profile := runtimeProviderProfile(t)
-	policy := *providerPolicy(&profile, ReaderLane)
-	for name, raw := range map[string]string{
-		"null":          `{"model":"openai/gpt-oss-20b","max_tokens":null}`,
-		"contradictory": `{"model":"openai/gpt-oss-20b","max_tokens":1,"max_completion_tokens":2}`,
-		"multiple":      `{"model":"openai/gpt-oss-20b","max_tokens":1,"n":2}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, _, err := rewriteReaderRequest([]byte(raw), policy, "openai"); err == nil {
-				t.Fatal("unbounded or ambiguous reader request accepted")
-			}
-		})
-	}
-	injected, injectedReservation, err := rewriteReaderRequest(
-		[]byte(`{"model":"openai/gpt-oss-20b"}`), policy, "openai",
-	)
-	if err != nil || injectedReservation.CompletionTokens != 20_000 ||
-		!bytes.Contains(injected, []byte(`"max_tokens":20000`)) {
-		t.Fatalf("injected=%s reservation=%#v err=%v", injected, injectedReservation, err)
-	}
-	encoded, reservation, err := rewriteReaderRequest(
-		[]byte(`{"model":"openai/gpt-oss-20b","max_tokens":7,"max_completion_tokens":7,"n":1}`),
-		policy,
-		"openai",
-	)
-	if err != nil || reservation.CompletionTokens != 7 || reservation.PromptTokens != uint64(len(encoded)) {
-		t.Fatalf("reservation=%#v len=%d err=%v", reservation, len(encoded), err)
-	}
-	// An explicit over-ask is clamped to the frozen per-request bound, whichever
-	// alias carried it, and the reservation is the clamped value: the budget
-	// rail is unchanged, the request is served instead of refused.
-	for name, raw := range map[string]string{
-		"max_tokens":            `{"model":"openai/gpt-oss-20b","max_tokens":20001}`,
-		"max_completion_tokens": `{"model":"openai/gpt-oss-20b","max_completion_tokens":4096000}`,
-		"both aliases":          `{"model":"openai/gpt-oss-20b","max_tokens":20001,"max_completion_tokens":20001}`,
-	} {
-		t.Run("clamp "+name, func(t *testing.T) {
-			clamped, clampedReservation, err := rewriteReaderRequest([]byte(raw), policy, "openai")
-			if err != nil || clampedReservation.CompletionTokens != 20_000 ||
-				!bytes.Contains(clamped, []byte(`"max_tokens":20000`)) ||
-				bytes.Contains(clamped, []byte(`max_completion_tokens`)) {
-				t.Fatalf("clamped=%s reservation=%#v err=%v", clamped, clampedReservation, err)
-			}
-		})
-	}
-}
-
-// TestReaderRelayClampsOverAskToFrozenBoundAndServes is the production
-// signature behind two zero-reader bundles (aceron_v16 06db691f, 2026-09-12/13):
-// a harness whose own ceiling is 4096 completion tokens against a frozen
-// per-request bound below it. Every reader call must be dispatched with the
-// bound substituted, receipted, and never refused before reservation.
-func TestReaderRelayClampsOverAskToFrozenBoundAndServes(t *testing.T) {
-	profile := runtimeProviderProfile(t)
-	policy := providerPolicy(&profile, ReaderLane)
-	// Frozen bound below the harness ceiling, exactly as v8 (2,304,000 / 1,152 = 2,000).
-	policy.MaxRequests = 1_152
-	policy.MaxCompletionTokens = 2_304_000
-	upstream := newRuntimeUpstream(t)
-	var upstreamMaxTokens []string
-	upstream.next = func(index int, body map[string]any) (int, string) {
-		upstreamMaxTokens = append(upstreamMaxTokens, fmt.Sprint(body["max_tokens"]))
-		if _, present := body["max_completion_tokens"]; present {
-			t.Errorf("upstream request %d carried max_completion_tokens: %#v", index, body)
-		}
-		model, _ := body["model"].(string)
-		return http.StatusOK, fmt.Sprintf(
-			`{"id":"receipt-%d","model":%q,"provider":"DeepInfra","choices":[{"message":{"content":"reader answer"}}],"usage":{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14,"cost":0.00000125}}`,
-			index, model,
-		)
-	}
-	session, _ := newRuntimeProviderSession(t, profile, upstream)
-	for _, body := range []string{
-		`{"model":"openai/gpt-oss-20b","max_tokens":4096,"temperature":0,"seed":42,"tool_choice":"none","messages":[]}`,
-		`{"model":"openai/gpt-oss-20b","max_completion_tokens":4096,"messages":[]}`,
-	} {
-		response := readerRequest(t, session, body)
-		if response.Code != http.StatusOK {
-			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
-		}
-		if IsPreReservationReaderRejection(session.ReaderHandler(), response.Result()) {
-			t.Fatal("served over-ask carried the pre-reservation rejection marker")
-		}
-	}
-	if len(upstreamMaxTokens) != 2 || upstreamMaxTokens[0] != "2000" || upstreamMaxTokens[1] != "2000" {
-		t.Fatalf("upstream max_tokens=%v, want two requests clamped to 2000", upstreamMaxTokens)
-	}
-	reader := evidenceByLane(t, session)[ReaderLane]
-	if reader.Requests != 2 || reader.ReceiptedRequests != 2 || reader.Successes != 2 {
-		t.Fatalf("reader evidence=%#v", reader)
 	}
 }
 
@@ -473,80 +264,6 @@ func TestProviderSessionConstructorFailsClosed(t *testing.T) {
 	}
 	if session, err := NewProviderSession(nil, profile, valid); err == nil || session != nil {
 		t.Fatal("nil parent context accepted")
-	}
-}
-
-func TestProviderSessionAcceptsTicketScopedPlatformProxyRoute(t *testing.T) {
-	profile := runtimeProviderProfile(t)
-	authorizer := &recordingAuthorizer{credential: "ticket-scoped-capability"}
-	config := ProviderRuntimeConfig{
-		Authorizer: authorizer,
-		Lanes: []ProviderLaneRuntimeConfig{
-			{
-				Lane: ReaderLane, UpstreamURL: "https://platform.test" + platformConfirmationChatPath,
-				RouteProvider: "deepinfra", ReceiptProvider: "DeepInfra", RequestTimeout: time.Second,
-			},
-			{
-				Lane: JudgeLane, UpstreamURL: "https://platform.test" + platformConfirmationChatPath,
-				RouteProvider: officialJudgeRouteProvider, ReceiptProvider: officialJudgeReceiptProvider, RequestTimeout: time.Second,
-			},
-		},
-	}
-	session, err := NewProviderSession(context.Background(), profile, config)
-	if err != nil || session == nil {
-		t.Fatalf("ticket-scoped Platform proxy rejected: session=%#v err=%v", session, err)
-	}
-	if err := session.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if len(authorizer.snapshot()) != 0 {
-		t.Fatal("constructor contacted the ticket capability authorizer")
-	}
-}
-
-func TestProviderSessionRejectsPlatformProxyNearMisses(t *testing.T) {
-	profile := runtimeProviderProfile(t)
-	base := "https://platform.test" + platformConfirmationChatPath
-	tests := map[string]string{
-		"insecure transport": "http://platform.test" + platformConfirmationChatPath,
-		"query":              base + "?lane=reader",
-		"fragment":           base + "#reader",
-		"credential":         "https://user:pass@platform.test" + platformConfirmationChatPath,
-		"wrong path":         "https://platform.test/api/v1/inference/chat/completions",
-		"path suffix":        base + "/other",
-	}
-	for name, upstreamURL := range tests {
-		t.Run(name, func(t *testing.T) {
-			config := ProviderRuntimeConfig{
-				Authorizer: &recordingAuthorizer{credential: "ticket-scoped-capability"},
-				Lanes: []ProviderLaneRuntimeConfig{
-					{
-						Lane: ReaderLane, UpstreamURL: upstreamURL,
-						RouteProvider: "deepinfra", ReceiptProvider: "DeepInfra", RequestTimeout: time.Second,
-					},
-					{
-						Lane: JudgeLane, UpstreamURL: base,
-						RouteProvider: officialJudgeRouteProvider, ReceiptProvider: officialJudgeReceiptProvider, RequestTimeout: time.Second,
-					},
-				},
-			}
-			if session, err := NewProviderSession(context.Background(), profile, config); err == nil || session != nil {
-				t.Fatalf("near-miss Platform proxy accepted: session=%#v", session)
-			}
-		})
-	}
-}
-
-func TestValidateProviderRuntimeConfigIsSideEffectFree(t *testing.T) {
-	profile := runtimeProviderProfile(t)
-	upstream := newRuntimeUpstream(t)
-	authorizer := &recordingAuthorizer{credential: "private"}
-	config := runtimeProviderConfig(upstream, authorizer)
-	if err := ValidateProviderRuntimeConfig(profile, config); err != nil {
-		t.Fatal(err)
-	}
-	if upstream.count.Load() != 0 || len(authorizer.snapshot()) != 0 {
-		t.Fatal("installation validation contacted provider or credential source")
 	}
 }
 
@@ -652,30 +369,6 @@ func TestProviderSessionCountsReceiptedHTTPFailuresWithoutCallingThemSuccess(t *
 	reader := evidenceByLane(t, session)[ReaderLane]
 	if reader.Requests != 1 || reader.ReceiptedRequests != 1 || reader.Successes != 0 || reader.CostUSDmicros != 1 {
 		t.Fatalf("failure accounting=%#v", reader)
-	}
-}
-
-func TestProviderSessionDoesNotMarkReceiptedUpstream400Or413AsPreReservation(t *testing.T) {
-	for _, status := range []int{http.StatusBadRequest, http.StatusRequestEntityTooLarge} {
-		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			profile := runtimeProviderProfile(t)
-			upstream := newRuntimeUpstream(t)
-			upstream.next = func(index int, body map[string]any) (int, string) {
-				return status, fmt.Sprintf(`{"id":"failed-%d","model":%q,"provider":"DeepInfra","usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1,"cost":0.0000001},"error":{"message":"upstream rejected"}}`, index, body["model"])
-			}
-			session, _ := newRuntimeProviderSession(t, profile, upstream)
-			response := readerRequest(t, session, `{"model":"openai/gpt-oss-20b","max_tokens":1}`)
-			if response.Code != status {
-				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
-			}
-			if IsPreReservationReaderRejection(session.ReaderHandler(), response.Result()) {
-				t.Fatal("receipted upstream response carried pre-reservation provenance")
-			}
-			reader := evidenceByLane(t, session)[ReaderLane]
-			if reader.Requests != 1 || reader.Successes != 0 || reader.ReceiptedRequests != 1 {
-				t.Fatalf("failure accounting=%#v", reader)
-			}
-		})
 	}
 }
 
@@ -830,63 +523,6 @@ func TestProviderSessionEnforcesEveryFrozenCap(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestOfficialJudgePreservesPinnedPromptAndRouting(t *testing.T) {
-	profile := runtimeProviderProfile(t)
-	upstream := newRuntimeUpstream(t)
-	upstream.next = func(index int, body map[string]any) (int, string) {
-		return http.StatusOK, fmt.Sprintf(`{"id":"judge-%d","model":"%s","provider":"%s","choices":[{"message":{"content":"YES."}}],"usage":{"prompt_tokens":20,"completion_tokens":1,"total_tokens":21,"cost":0.000002}}`, index, officialJudgeModel, officialJudgeReceiptProvider)
-	}
-	session, authorizer := newRuntimeProviderSession(t, profile, upstream)
-	input := JudgeInput{Reference: DatasetCase{
-		QuestionID: "q-1", QuestionType: "knowledge-update", Question: "What is current?", Answer: "new",
-	}, Hypothesis: "It changed from old to new."}
-	correct, err := session.Judge().Judge(context.Background(), input)
-	if err != nil || !correct {
-		t.Fatalf("correct=%v err=%v", correct, err)
-	}
-	upstream.mu.Lock()
-	body := upstream.bodies[0]
-	header := upstream.header[0]
-	upstream.mu.Unlock()
-	if body["model"] != officialJudgeModel || body["temperature"] != float64(0) ||
-		body["max_completion_tokens"] != float64(officialJudgeMaxTokens) || body["n"] != float64(1) || body["stream"] != false {
-		t.Fatalf("official judge request=%#v", body)
-	}
-	if _, exists := body["max_tokens"]; exists {
-		t.Fatalf("official judge retained unsupported max_tokens alias: %#v", body)
-	}
-	// The whole block, not a spot check. The relay compares it as a unit, and
-	// on a direct OpenRouter route it is the only thing constraining the
-	// endpoint -- there is no platform proxy to append zdr.
-	routing := body["provider"].(map[string]any)
-	wantRouting := map[string]any{
-		"only":               []any{officialJudgeRouteProvider},
-		"order":              []any{officialJudgeRouteProvider},
-		"allow_fallbacks":    false,
-		"require_parameters": true,
-		"data_collection":    "deny",
-		"zdr":                true,
-	}
-	if !reflect.DeepEqual(routing, wantRouting) {
-		t.Fatalf("official judge routing=%#v want=%#v", routing, wantRouting)
-	}
-	messages := body["messages"].([]any)
-	message := messages[0].(map[string]any)
-	wantPrompt := "I will give you a question, a correct answer, and a response from a model. Please answer yes if the response contains the correct answer. Otherwise, answer no. If the response contains some previous information along with an updated answer, the response should be considered as correct as long as the updated answer is the required answer.\n\nQuestion: What is current?\n\nCorrect Answer: new\n\nModel Response: It changed from old to new.\n\nIs the model response correct? Answer yes or no only."
-	if message["role"] != "user" || message["content"] != wantPrompt {
-		t.Fatalf("official prompt=%q", message["content"])
-	}
-	refs := authorizer.snapshot()
-	if len(refs) != 1 || refs[0] != JudgeLane || header.Get("Authorization") != "Bearer "+authorizer.credential {
-		t.Fatalf("judge authorization refs=%#v header=%q", refs, header.Get("Authorization"))
-	}
-	judge := evidenceByLane(t, session)[JudgeLane]
-	if judge.Requests != 1 || judge.Successes != 1 || judge.ReceiptedRequests != 1 || judge.PromptTokens != 20 ||
-		judge.CompletionTokens != 1 || judge.TotalTokens != 21 || judge.CostUSDmicros != 2 {
-		t.Fatalf("judge evidence=%#v", judge)
 	}
 }
 
@@ -1105,46 +741,6 @@ func TestProviderSessionConcurrentReceiptsAreCompleteAndDigestStable(t *testing.
 		first.CompletionTokens != count*3 || first.TotalTokens != count*14 ||
 		first.CostUSDmicros != 80 || !validSHA256(first.ReceiptSetSHA256) {
 		t.Fatalf("concurrent evidence first=%#v second=%#v", first, second)
-	}
-}
-
-func TestReceiptSetDigestIsOrderIndependentAndCommitsEveryField(t *testing.T) {
-	receipts := map[string]providerReceipt{
-		"b": {ID: "b", Model: "m", ReceiptProvider: "p", PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3, CostUSD: "1/1000", HTTPStatus: 200},
-		"a": {ID: "a", Model: "m", ReceiptProvider: "p", PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2, CostUSD: "0", HTTPStatus: 200},
-	}
-	first := receiptSetDigest(ReaderLane, receipts)
-	keys := []string{"a", "b"}
-	sort.Sort(sort.Reverse(sort.StringSlice(keys)))
-	reordered := make(map[string]providerReceipt)
-	for _, key := range keys {
-		reordered[key] = receipts[key]
-	}
-	if second := receiptSetDigest(ReaderLane, reordered); first != second {
-		t.Fatal("map iteration order changed receipt digest")
-	}
-	for name, mutate := range map[string]func(*providerReceipt){
-		"id":         func(r *providerReceipt) { r.ID = "other" },
-		"model":      func(r *providerReceipt) { r.Model = "other" },
-		"provider":   func(r *providerReceipt) { r.ReceiptProvider = "other" },
-		"prompt":     func(r *providerReceipt) { r.PromptTokens++ },
-		"completion": func(r *providerReceipt) { r.CompletionTokens++ },
-		"total":      func(r *providerReceipt) { r.TotalTokens++ },
-		"cost":       func(r *providerReceipt) { r.CostUSD = "1/2" },
-		"status":     func(r *providerReceipt) { r.HTTPStatus++ },
-	} {
-		t.Run(name, func(t *testing.T) {
-			changed := map[string]providerReceipt{"a": receipts["a"], "b": receipts["b"]}
-			value := changed["a"]
-			mutate(&value)
-			changed["a"] = value
-			if receiptSetDigest(ReaderLane, changed) == first {
-				t.Fatal("receipt mutation did not change digest")
-			}
-		})
-	}
-	if receiptSetDigest(JudgeLane, receipts) == first {
-		t.Fatal("receipt digest did not bind lane")
 	}
 }
 

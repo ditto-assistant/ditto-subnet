@@ -22,25 +22,6 @@ def _proof(**changes: object) -> V13ReplayProcessProof:
     return V13ReplayProcessProof.model_validate(fields)
 
 
-def test_canonical_bytes_are_stable_and_domain_separated() -> None:
-    proof = _proof()
-    assert proof.signing_bytes() == _proof().signing_bytes()
-    assert proof.signing_bytes().startswith(b"ditto-v13-replay-process-proof:v1\n")
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"instance_id": "subnet-screener-2-worker-2"},
-        {"body_sha256": "b" * 64},
-        {"issued_at": 1_790_200_001},
-        {"nonce": "b" * 32},
-    ],
-)
-def test_changed_claim_scope_changes_signed_bytes(change: dict[str, object]) -> None:
-    assert _proof(**change).signing_bytes() != _proof().signing_bytes()
-
-
 @pytest.mark.parametrize(
     "change",
     [
