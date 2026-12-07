@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sync"
 
 	"github.com/ditto-assistant/dittobench-datagen/challenge"
 	"github.com/ditto-assistant/dittobench-datagen/genrun"
@@ -90,6 +91,10 @@ type roundScoreResult struct {
 // a column result; a column's own failure (build, crash, invalid pack) is
 // posted as that column's result.
 func processRound(ctx context.Context, client *platformClient, sb genrun.Sandbox) (bool, error) {
+	return processRoundWithCache(ctx, client, sb, nil)
+}
+
+func processRoundWithCache(ctx context.Context, client *platformClient, sb genrun.Sandbox, cache *buildCache) (bool, error) {
 	var resp roundWorkResponse
 	if err := client.do(ctx, http.MethodGet, client.pollPath("/api/v1/generator-scorer/round-work"), nil, &resp); err != nil {
 		return false, err
@@ -100,7 +105,7 @@ func processRound(ctx context.Context, client *platformClient, sb genrun.Sandbox
 	}
 	switch w.Kind {
 	case "generate":
-		result, err := generateRound(ctx, sb, w)
+		result, err := generateRound(ctx, sb, cache, w)
 		if err != nil {
 			idx := w.RoundIndex
 			return true, reportFault(ctx, client, faultReport{
@@ -126,11 +131,22 @@ func processRound(ctx context.Context, client *platformClient, sb genrun.Sandbox
 
 // generateRound runs every column generator on its column seed and encodes
 // the valid packs. Source bytes that do not hash to the column's pin are a
-// Platform inconsistency, never run, and fail the whole lease.
-func generateRound(ctx context.Context, sb genrun.Sandbox, w *roundWork) (roundGenerateResult, error) {
+// Platform inconsistency, never run, and fail the whole lease. Columns build
+// through cache (when provided) and run with bounded concurrency so a round
+// reuses compiled binaries across columns, rounds, and dueling slices.
+func generateRound(ctx context.Context, sb genrun.Sandbox, cache *buildCache, w *roundWork) (roundGenerateResult, error) {
 	out := roundGenerateResult{LeaseID: w.LeaseID, RoundIndex: w.RoundIndex, ScorerVersion: ScorerVersion, Sandbox: sb.Name()}
-	packs := map[string][]byte{}
-	for _, col := range w.Columns {
+	if cache == nil {
+		cache = newBuildCache(sb, max(buildCacheSize, len(w.Columns)))
+		defer cache.Close()
+	}
+	type preparedCol struct {
+		col  roundSourceCol
+		raw  []byte
+		plan genrun.Plan
+	}
+	prepared := make([]preparedCol, len(w.Columns))
+	for i, col := range w.Columns {
 		raw, err := base64.StdEncoding.DecodeString(col.SourceBase64)
 		if err != nil {
 			return out, fmt.Errorf("column %s: source_base64 is not base64", col.ColumnID)
@@ -138,40 +154,98 @@ func generateRound(ctx context.Context, sb genrun.Sandbox, w *roundWork) (roundG
 		if got := challenge.Digest(raw); got != col.SourceSHA256 {
 			return out, fmt.Errorf("column %s: served source hashes to %s, round pins %s", col.ColumnID, got, col.SourceSHA256)
 		}
-		seed := challenge.RoundColumnSeed(w.Seed, col.ColumnID)
-		ev, err := evaluateArchive(ctx, sb, raw, genrun.Plan{
+		plan := genrun.Plan{
 			MinerHotkey:       col.MinerHotkey,
-			Seeds:             []string{seed},
+			Seeds:             []string{challenge.RoundColumnSeed(w.Seed, col.ColumnID)},
 			Cases:             w.CasesPerColumn,
 			RoundBenchVersion: w.BenchVersion,
-		})
-		if err != nil {
+		}
+		if err := plan.Validate(); err != nil {
 			return out, fmt.Errorf("column %s: %w", col.ColumnID, err)
 		}
-		res := roundColumnResult{ColumnID: col.ColumnID, SubmissionID: col.SubmissionID, Build: ev.Build}
-		switch {
-		case !ev.Build.OK:
-			res.Error = "build failed"
-		case len(ev.Seeds) != 1:
-			res.Error = "no generation output"
-		default:
-			s := ev.Seeds[0]
-			res.Seed = &s
-			switch {
-			case s.Error != "":
-				res.Error = s.Error
-			case !s.Report.Valid:
-				res.Error = fmt.Sprintf("invalid pack (%d issues)", len(s.Report.Issues))
-			default:
-				res.OK = true
-				packs[col.ColumnID] = s.Pack
+		prepared[i] = preparedCol{col: col, raw: raw, plan: plan}
+	}
+
+	results := make([]roundColumnResult, len(prepared))
+	packsByIdx := make([][]byte, len(prepared))
+	errs := make([]error, len(prepared))
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, columnConcurrency(len(prepared)))
+	var wg sync.WaitGroup
+	for i, item := range prepared {
+		wg.Add(1)
+		go func(idx int, item preparedCol) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-runCtx.Done():
+				errs[idx] = runCtx.Err()
+				return
 			}
+			b, release, err := cache.acquire(runCtx, item.raw)
+			if err != nil {
+				errs[idx] = fmt.Errorf("column %s: %w", item.col.ColumnID, err)
+				cancel()
+				return
+			}
+			defer release()
+			var ev genrun.Evaluation
+			if b.Failure != "" {
+				ev = genrun.Evaluation{
+					Sandbox: sb.Name(),
+					Build:   genrun.BuildOutput{OK: false, Error: b.Failure, DurationMS: b.BuildDurationMS},
+				}
+			} else {
+				build := genrun.BuildOutput{OK: true, BinarySHA256: b.Prog.SHA256(), DurationMS: b.BuildDurationMS}
+				ev, err = genrun.EvaluateProgram(runCtx, sb.Name(), b.Prog, build, item.plan)
+				if err != nil {
+					errs[idx] = fmt.Errorf("column %s: %w", item.col.ColumnID, err)
+					cancel()
+					return
+				}
+			}
+			res := roundColumnResult{ColumnID: item.col.ColumnID, SubmissionID: item.col.SubmissionID, Build: ev.Build}
+			switch {
+			case !ev.Build.OK:
+				res.Error = "build failed"
+			case len(ev.Seeds) != 1:
+				res.Error = "no generation output"
+			default:
+				s := ev.Seeds[0]
+				res.Seed = &s
+				switch {
+				case s.Error != "":
+					res.Error = s.Error
+				case !s.Report.Valid:
+					res.Error = fmt.Sprintf("invalid pack (%d issues)", len(s.Report.Issues))
+				default:
+					res.OK = true
+					packsByIdx[idx] = s.Pack
+				}
+			}
+			results[idx] = res
+		}(i, item)
+	}
+	wg.Wait()
+
+	for _, err := range errs {
+		if err != nil {
+			return out, err
 		}
+	}
+	packs := map[string][]byte{}
+	for i, res := range results {
 		if res.Seed != nil && res.Seed.GradingBenchVersion != 0 {
-			log.Printf("round %d column %s: grading v%d %s", w.RoundIndex, col.ColumnID, res.Seed.GradingBenchVersion, res.Seed.LegacyRetry)
+			log.Printf("round %d column %s: grading v%d %s", w.RoundIndex, res.ColumnID, res.Seed.GradingBenchVersion, res.Seed.LegacyRetry)
 		}
-		log.Printf("round %d column %s: ok=%t %s", w.RoundIndex, col.ColumnID, res.OK, res.Error)
+		log.Printf("round %d column %s: ok=%t %s", w.RoundIndex, res.ColumnID, res.OK, res.Error)
 		out.Columns = append(out.Columns, res)
+		if packsByIdx[i] != nil {
+			packs[res.ColumnID] = packsByIdx[i]
+		}
 	}
 	if len(packs) == 0 {
 		return out, nil

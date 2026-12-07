@@ -60,6 +60,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -543,6 +544,8 @@ func serveWithDrain(ctx, drain context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	platform := fs.String("platform", "", "Platform base URL (required)")
 	interval := fs.Duration("interval", 30*time.Second, "idle poll interval")
+	sliceInterval := fs.Duration("slice-interval", 5*time.Second, "idle poll interval for dedicated dueling-slice workers")
+	sliceWorkers := fs.Int("slice-workers", 1, "dedicated concurrent dueling-slice workers (0 disables dedicated slice lane)")
 	once := fs.Bool("once", false, "process at most one work item of each kind and exit")
 	unsandboxed := fs.Bool("unsafe-local-sandbox", false, "build and run generators on the host with no isolation (local stacks only)")
 	scorerID := fs.String("scorer-id", defaultScorerID(), "name this scorer advertises to Platform (default: hostname)")
@@ -552,8 +555,11 @@ func serveWithDrain(ctx, drain context.Context, args []string) error {
 	if *platform == "" || token == "" {
 		return fmt.Errorf("serve: -platform and %s are required", tokenEnv)
 	}
-	if *interval <= 0 {
-		return errors.New("serve: -interval must be positive")
+	if *interval <= 0 || *sliceInterval <= 0 {
+		return errors.New("serve: -interval and -slice-interval must be positive")
+	}
+	if *sliceWorkers < 0 {
+		return errors.New("serve: -slice-workers must be non-negative")
 	}
 	if !strings.HasPrefix(strings.ToLower(*platform), "https://") && !*insecure {
 		return errors.New("serve: -platform must be an https URL (the scorer token is a bearer credential); pass -insecure-platform only for a local stack")
@@ -563,27 +569,46 @@ func serveWithDrain(ctx, drain context.Context, args []string) error {
 		log.Printf("WARNING: -unsafe-local-sandbox runs untrusted generator code on this host")
 		sb = genrun.Local{}
 	}
-	log.Printf("scorer started revision=%s max_cases=%d", releaseRevision, challenge.MaxCases)
+	log.Printf("scorer started revision=%s max_cases=%d slice_workers=%d", releaseRevision, challenge.MaxCases, *sliceWorkers)
 	client := &platformClient{base: strings.TrimRight(*platform, "/"), token: token, http: &http.Client{Timeout: 120 * time.Second}}
 	client.advertise = advertisement(*scorerID, sb)
 	cache := newBuildCache(sb, buildCacheSize)
 	defer cache.Close()
+
+	var sliceWG sync.WaitGroup
+	dedicatedSlices := !*once && *sliceWorkers > 0
+	if dedicatedSlices {
+		for i := 0; i < *sliceWorkers; i++ {
+			sliceWG.Add(1)
+			go func() {
+				defer sliceWG.Done()
+				serveSliceWorker(ctx, drain, client, cache, *sliceInterval)
+			}()
+		}
+	}
+	defer sliceWG.Wait()
+
 	for {
 		if drain.Err() != nil {
 			return nil
 		}
 		// Rounds first: a round's dataset gates every validator panel run, and
-		// its scoring gates the ledger. Dueling slices gate v16+ agent leases
-		// (Platform answers 503 until the slice is ready), so they come next.
-		// Qualification can wait a cycle.
-		roundBusy, roundErr := processRound(ctx, client, sb)
+		// its scoring gates the ledger. When dedicated slice workers are active
+		// they handle dueling slices concurrently so a 32-seed season battery or
+		// a round build never stalls validator leases; the main loop still polls
+		// batteries (or both kinds in -once / -slice-workers=0 mode).
+		roundBusy, roundErr := processRoundWithCache(ctx, client, sb, cache)
 		if roundErr != nil {
 			log.Printf("round cycle failed: %v", roundErr)
 		}
 		if drain.Err() != nil {
 			return nil
 		}
-		duelBusy, duelErr := processDueling(ctx, client, cache)
+		duelKind := ""
+		if dedicatedSlices {
+			duelKind = "battery"
+		}
+		duelBusy, duelErr := processDuelingKind(ctx, client, cache, duelKind)
 		if duelErr != nil {
 			log.Printf("dueling cycle failed: %v", duelErr)
 		}
@@ -610,6 +635,31 @@ func serveWithDrain(ctx, drain context.Context, args []string) error {
 		case <-drain.Done():
 			return nil
 		case <-time.After(*interval):
+		}
+	}
+}
+
+func serveSliceWorker(ctx, drain context.Context, client *platformClient, cache *buildCache, interval time.Duration) {
+	for {
+		if drain.Err() != nil || ctx.Err() != nil {
+			return
+		}
+		busy, err := processDuelingKind(ctx, client, cache, "slice")
+		if err != nil {
+			log.Printf("dueling slice worker failed: %v", err)
+		}
+		if ctx.Err() != nil || drain.Err() != nil {
+			return
+		}
+		if busy && err == nil {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-drain.Done():
+			return
+		case <-time.After(interval):
 		}
 	}
 }

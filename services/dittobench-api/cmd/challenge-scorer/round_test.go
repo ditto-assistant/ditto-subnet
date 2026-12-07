@@ -210,3 +210,33 @@ func TestProcessRoundGeneratesAtTheRoundBenchVersion(t *testing.T) {
 		}
 	}
 }
+
+// Round generation shares the build cache across duplicate columns within a
+// round and across consecutive rounds, coalescing concurrent builds of the
+// same archive.
+func TestProcessRoundSharesBuildCacheAcrossColumnsAndRounds(t *testing.T) {
+	good := generatorArchive(t, false)
+	fp := newFakeRoundPlatform(t,
+		&roundWork{
+			Kind: "generate", LeaseID: "lease-r1", RoundIndex: 20, Seed: challenge.SeedFromInt64(81), CasesPerColumn: 16,
+			Columns: []roundSourceCol{sourceCol("c0", good), sourceCol("c1", good)},
+		},
+		&roundWork{
+			Kind: "generate", LeaseID: "lease-r2", RoundIndex: 21, Seed: challenge.SeedFromInt64(82), CasesPerColumn: 16,
+			Columns: []roundSourceCol{sourceCol("c0", good), sourceCol("c1", good)},
+		},
+	)
+	cache, sb := testCache(t)
+	for i := 0; i < 2; i++ {
+		processed, err := processRoundWithCache(context.Background(), fp.client(), sb, cache)
+		if err != nil || !processed {
+			t.Fatalf("round %d: processed=%v err=%v", i, processed, err)
+		}
+	}
+	if len(fp.generated) != 2 {
+		t.Fatalf("posted %d rounds, want 2", len(fp.generated))
+	}
+	if sb.count() != 1 {
+		t.Fatalf("builds = %d, want 1 (shared across columns and rounds)", sb.count())
+	}
+}

@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	neturl "net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/ditto-assistant/dittobench-datagen/challenge"
@@ -173,30 +175,43 @@ func decodeSource(label string, src duelingSource) ([]byte, error) {
 	return raw, nil
 }
 
-// buildSource builds a source through the cache and checks a pinned tree
-// digest. A pinned tree that differs from the archive's is a Platform
+// buildSource builds a source through the cache, checks a pinned tree digest,
+// and returns a release function that must be called once the caller stops
+// using b.Prog. A pinned tree that differs from the archive's is a Platform
 // inconsistency, like a source digest mismatch.
-func buildSource(ctx context.Context, cache *buildCache, label string, src duelingSource) (*builtGenerator, error) {
+func buildSource(ctx context.Context, cache *buildCache, label string, src duelingSource) (*builtGenerator, func(), error) {
 	raw, err := decodeSource(label, src)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	b, err := cache.get(ctx, raw)
+	b, release, err := cache.acquire(ctx, raw)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
+		return nil, nil, fmt.Errorf("%s: %w", label, err)
 	}
 	if src.TreeSHA256 != "" && b.TreeSHA256 != "" && b.TreeSHA256 != src.TreeSHA256 {
-		return nil, unsupported("%s: archive tree is %s, lease pins %s", label, b.TreeSHA256, src.TreeSHA256)
+		release()
+		return nil, nil, unsupported("%s: archive tree is %s, lease pins %s", label, b.TreeSHA256, src.TreeSHA256)
 	}
-	return b, nil
+	return b, release, nil
 }
 
-// processDueling leases and completes one dueling work item. It reports
-// whether work was leased. A Platform that predates dueling work answers 404:
-// that is idle, not an error.
+// processDueling leases and completes one dueling work item of any kind. It
+// reports whether work was leased. A Platform that predates dueling work
+// answers 404: that is idle, not an error.
 func processDueling(ctx context.Context, client *platformClient, cache *buildCache) (bool, error) {
+	return processDuelingKind(ctx, client, cache, "")
+}
+
+// processDuelingKind leases and completes one dueling work item, optionally
+// requesting only workKind ("slice" or "battery") while still advertising the
+// scorer's full dueling_work_kinds capability on the heartbeat.
+func processDuelingKind(ctx context.Context, client *platformClient, cache *buildCache, workKind string) (bool, error) {
+	var extra neturl.Values
+	if workKind != "" {
+		extra = neturl.Values{"work_kind": {workKind}}
+	}
 	var resp duelingWorkResponse
-	if err := client.do(ctx, http.MethodGet, client.pollPath(duelingWorkPath), nil, &resp); err != nil {
+	if err := client.do(ctx, http.MethodGet, client.pollPathWith(duelingWorkPath, extra), nil, &resp); err != nil {
 		var status *httpStatusError
 		if errors.As(err, &status) && status.Status == http.StatusNotFound {
 			return false, nil
@@ -281,12 +296,40 @@ func runBattery(ctx context.Context, cache *buildCache, w *duelingWork) (battery
 			}
 		}
 	}
-	for _, c := range w.Candidates {
-		res, err := batteryCandidate(ctx, cache, w, window, c)
+	results := make([]batteryCandidateResult, len(w.Candidates))
+	errs := make([]error, len(w.Candidates))
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, columnConcurrency(len(w.Candidates)))
+	var wg sync.WaitGroup
+	for i, c := range w.Candidates {
+		wg.Add(1)
+		go func(idx int, c duelingCandidate) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-runCtx.Done():
+				errs[idx] = runCtx.Err()
+				return
+			}
+			res, err := batteryCandidate(runCtx, cache, w, window, c)
+			if err != nil {
+				errs[idx] = err
+				cancel()
+				return
+			}
+			results[idx] = res
+		}(i, c)
+	}
+	wg.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return out, err
 		}
-		log.Printf("dueling battery %s candidate %s: ok=%t %s", w.LeaseID, c.SubmissionID, res.OK, res.Error)
+	}
+	for _, res := range results {
+		log.Printf("dueling battery %s candidate %s: ok=%t %s", w.LeaseID, res.SubmissionID, res.OK, res.Error)
 		out.Candidates = append(out.Candidates, res)
 	}
 	return out, nil
@@ -294,10 +337,11 @@ func runBattery(ctx context.Context, cache *buildCache, w *duelingWork) (battery
 
 func batteryCandidate(ctx context.Context, cache *buildCache, w *duelingWork, window []int, c duelingCandidate) (batteryCandidateResult, error) {
 	res := batteryCandidateResult{SubmissionID: c.SubmissionID}
-	b, err := buildSource(ctx, cache, "candidate "+c.SubmissionID, c.duelingSource)
+	b, release, err := buildSource(ctx, cache, "candidate "+c.SubmissionID, c.duelingSource)
 	if err != nil {
 		return res, err
 	}
+	defer release()
 	if b.Failure != "" {
 		res.Error = boundError("build: " + b.Failure)
 		return res, nil
@@ -421,10 +465,11 @@ func substitute(col challenge.SliceDatasetColumn, fb duelingSource) challenge.Sl
 
 // generateColumn builds src and generates col's pack on its slice seed.
 func generateColumn(ctx context.Context, cache *buildCache, src duelingSource, col *challenge.SliceDatasetColumn) (failure string, err error) {
-	b, err := buildSource(ctx, cache, "column "+col.ColumnID, src)
+	b, release, err := buildSource(ctx, cache, "column "+col.ColumnID, src)
 	if err != nil {
 		return "", err
 	}
+	defer release()
 	col.TreeSHA256 = b.TreeSHA256
 	if b.Failure != "" {
 		return "build: " + b.Failure, nil
@@ -437,45 +482,81 @@ func generateColumn(ctx context.Context, cache *buildCache, src duelingSource, c
 	return failure, nil
 }
 
-// buildSlice generates every column, substitutes the fallback for a failed
-// pinned generator, and encodes the slice when every column holds a pack.
+// buildSlice generates every column with bounded concurrency, substitutes the
+// fallback for a failed pinned generator, and encodes the slice when every
+// column holds a pack. Results are placed by column index so the encoded slice
+// is deterministic and byte-identical to sequential execution.
 func buildSlice(ctx context.Context, cache *buildCache, spec sliceSpec) ([]sliceColumnResult, []byte, string, error) {
-	var results []sliceColumnResult
-	ds := spec.Header
-	ds.Contract = challenge.SliceContractV1
-	ds.Columns = nil
-	complete := true
-	for _, pin := range spec.Columns {
-		res := sliceColumnResult{ColumnID: pin.ColumnID}
-		col := sliceDatasetColumn(pin)
-		failure, err := generateColumn(ctx, cache, pin.duelingSource, &col)
+	n := len(spec.Columns)
+	results := make([]sliceColumnResult, n)
+	dsCols := make([]challenge.SliceDatasetColumn, n)
+	errs := make([]error, n)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, columnConcurrency(n))
+	var wg sync.WaitGroup
+	for i, pin := range spec.Columns {
+		wg.Add(1)
+		go func(idx int, pin duelingSliceColumn) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-runCtx.Done():
+				errs[idx] = runCtx.Err()
+				return
+			}
+			res := sliceColumnResult{ColumnID: pin.ColumnID}
+			col := sliceDatasetColumn(pin)
+			failure, err := generateColumn(runCtx, cache, pin.duelingSource, &col)
+			if err != nil {
+				errs[idx] = err
+				cancel()
+				return
+			}
+			if failure == "" {
+				res.OK = true
+			} else {
+				res.Error = boundError(failure)
+				if !pin.PublicDefault && spec.Fallback != nil {
+					sub := substitute(sliceDatasetColumn(pin), *spec.Fallback)
+					fbFailure, err := generateColumn(runCtx, cache, *spec.Fallback, &sub)
+					if err != nil {
+						errs[idx] = fmt.Errorf("fallback: %w", err)
+						cancel()
+						return
+					}
+					if fbFailure == "" {
+						res.OK, res.Substituted, col = true, true, sub
+					} else {
+						res.Error = boundError(failure + "; fallback: " + fbFailure)
+					}
+				}
+			}
+			results[idx] = res
+			dsCols[idx] = col
+		}(i, pin)
+	}
+	wg.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return nil, nil, "", err
 		}
-		if failure == "" {
-			res.OK = true
-		} else {
-			res.Error = boundError(failure)
-			if !pin.PublicDefault && spec.Fallback != nil {
-				sub := substitute(sliceDatasetColumn(pin), *spec.Fallback)
-				fbFailure, err := generateColumn(ctx, cache, *spec.Fallback, &sub)
-				if err != nil {
-					return nil, nil, "", fmt.Errorf("fallback: %w", err)
-				}
-				if fbFailure == "" {
-					res.OK, res.Substituted, col = true, true, sub
-				} else {
-					res.Error = boundError(failure + "; fallback: " + fbFailure)
-				}
-			}
+	}
+	complete := true
+	for _, res := range results {
+		if !res.OK {
+			complete = false
+			break
 		}
-		complete = complete && res.OK
-		results = append(results, res)
-		ds.Columns = append(ds.Columns, col)
 	}
 	if !complete {
 		return results, nil, "", nil
 	}
+	ds := spec.Header
+	ds.Contract = challenge.SliceContractV1
+	ds.Columns = dsCols
 	raw, sum, err := challenge.EncodeSliceDataset(ds)
 	if err != nil {
 		// Every pack already validated against its request; an encoding

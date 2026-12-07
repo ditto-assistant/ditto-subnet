@@ -209,7 +209,9 @@ func TestServeDrainFinishesCurrentWorkBeforeExit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- serveWithDrain(ctx, drain, []string{"-platform", srv.URL, "-insecure-platform"}) }()
+	go func() {
+		done <- serveWithDrain(ctx, drain, []string{"-platform", srv.URL, "-insecure-platform", "-slice-workers", "0"})
+	}()
 	<-entered
 	stopDrain()
 	select {
@@ -228,5 +230,64 @@ func TestServeDrainFinishesCurrentWorkBeforeExit(t *testing.T) {
 	case path := <-requests:
 		t.Fatalf("claimed more work after drain: %s", path)
 	default:
+	}
+}
+
+// A blocked round or battery cycle on the main loop must not block the
+// dedicated dueling-slice worker from polling work_kind=slice concurrently,
+// while still advertising both dueling_work_kinds on the heartbeat.
+func TestServeRunsSlicesConcurrentlyWhileRoundBlocks(t *testing.T) {
+	t.Setenv(tokenEnv, "test-token")
+	roundEntered := make(chan struct{})
+	sliceObserved := make(chan struct{})
+	releaseRound := make(chan struct{})
+	var roundOnce, sliceOnce int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/generator-scorer/round-work":
+			if roundOnce == 0 {
+				roundOnce++
+				close(roundEntered)
+				<-releaseRound
+			}
+			fmt.Fprint(w, `{"work":null}`)
+		case duelingWorkPath:
+			if r.URL.Query().Get("work_kind") == "slice" {
+				if got := r.URL.Query().Get("dueling_work_kinds"); got != duelingWorkKinds {
+					t.Errorf("dueling_work_kinds = %q, want %q", got, duelingWorkKinds)
+				}
+				if sliceOnce == 0 {
+					sliceOnce++
+					close(sliceObserved)
+				}
+			}
+			fmt.Fprint(w, `{"work":null}`)
+		default:
+			fmt.Fprint(w, `{"work":null}`)
+		}
+	}))
+	defer srv.Close()
+	drain, stopDrain := context.WithCancel(context.Background())
+	defer stopDrain()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- serveWithDrain(ctx, drain, []string{
+			"-platform", srv.URL, "-insecure-platform",
+			"-slice-workers", "1", "-slice-interval", "10ms", "-interval", "10ms",
+		})
+	}()
+	<-roundEntered
+	select {
+	case <-sliceObserved:
+	case <-time.After(2 * time.Second):
+		close(releaseRound)
+		t.Fatal("dedicated slice worker was blocked by in-flight round request")
+	}
+	stopDrain()
+	close(releaseRound)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
