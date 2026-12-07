@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/ditto-assistant/dittobench-datagen/gen"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
 
@@ -158,6 +159,45 @@ func TestTwinPostPassBaselinesZeroAndOracleFull(t *testing.T) {
 	}
 }
 
+// The always-answer default keeps the renderer/distractor members: the
+// counterfactual rule zeroes only the base + counterfactual pair, so a solver is
+// capped at 0.5 of the group and one honest miss recovers 0.5.
+func TestTwinPostPassCounterfactualZeroesOnlyThePair(t *testing.T) {
+	perCase, evidence := runBank(oracle)
+	// An honest harness that answered the counterfactual with the base value
+	// but got every invariant member right.
+	for i := range perCase {
+		if perCase[i].CaseID == "m-counterfactual" {
+			perCase[i].Score, perCase[i].Correct = 0, false
+			evidence[perCase[i].CaseID] = TwinEvidence{MetamorphicGroup: "g1", Relation: RelationCausalCounterfactual, Answer: "1200", Decision: DecisionAnswer}
+		}
+	}
+	out, summary := ApplyV13TwinPostPass(perCase, evidence, enforceConfig(TwinRuleConcordantZero), protocol.BenchVersionV13)
+	byID := map[string]protocol.CaseScore{}
+	for _, cs := range out {
+		byID[cs.CaseID] = cs
+	}
+	if byID["m-base"].Score != 0 || byID["m-counterfactual"].Score != 0 {
+		t.Fatalf("pair not zeroed: %+v", byID)
+	}
+	if byID["m-renderer"].Score != 1 || byID["m-distractor"].Score != 1 {
+		t.Fatalf("invariant members were charged: %+v", byID)
+	}
+	if !hasNote(byID["m-base"], TwinNoteCounterfactualInsensitive) || !hasNote(byID["m-counterfactual"], TwinNoteCounterfactualInsensitive) {
+		t.Fatalf("pair lacks the marker note: %+v", byID)
+	}
+	if hasNote(byID["m-renderer"], TwinNoteCounterfactualInsensitive) {
+		t.Fatalf("renderer member carries the pair marker: %+v", byID["m-renderer"])
+	}
+	if summary.CounterfactualPairs != 1 || summary.CounterfactualInsensitive != 1 || summary.CasesAffected != 2 {
+		t.Fatalf("summary = %+v", summary)
+	}
+	groupMean := (byID["m-base"].Score + byID["m-renderer"].Score + byID["m-distractor"].Score + byID["m-counterfactual"].Score) / 4
+	if groupMean != 0.5 {
+		t.Fatalf("group mean = %v, want 0.5", groupMean)
+	}
+}
+
 func TestTwinPostPassObserveLeavesScoresAndAnnotates(t *testing.T) {
 	perCase, evidence := runBank(alwaysAnswer)
 	out, summary := ApplyV13TwinPostPass(perCase, evidence, DefaultTwinPostPassConfig(), protocol.BenchVersionV13)
@@ -290,6 +330,54 @@ func TestTwinPostPassToolCaseScoresStayConsistent(t *testing.T) {
 	}
 }
 
+// A case that is a program member AND a decision/as-of twin carries two
+// different group identities. Keyed on one field, the twin lookup filed it
+// under its program group: its real twin was orphaned (len < 2, skipped) and
+// its program siblings were mis-collected as twin members. Both groupings must
+// resolve independently.
+func TestTwinPostPassKeysMetamorphicAndTwinGroupsIndependently(t *testing.T) {
+	perCase := []protocol.CaseScore{
+		{CaseID: "base", Kind: protocol.KindMemory, Score: 1, Correct: true},
+		{CaseID: "cf", Kind: protocol.KindMemory, Score: 0},
+		{CaseID: "renderer", Kind: protocol.KindMemory, Score: 1, Correct: true},
+		{CaseID: "twin", Kind: protocol.KindMemory, Score: 1, Correct: true},
+	}
+	evidence := map[string]TwinEvidence{
+		// The base member is ALSO one half of an as-of twin whose other half
+		// ("twin") is not a program member.
+		"base":     {MetamorphicGroup: "mg", Relation: RelationBase, TwinGroup: "tg", TwinRelation: protocol.TwinRelationAsOf, Answer: "7", Decision: DecisionAnswer},
+		"cf":       {MetamorphicGroup: "mg", Relation: RelationCausalCounterfactual, Answer: "7", Decision: DecisionAnswer},
+		"renderer": {MetamorphicGroup: "mg", Relation: RelationRendererInvariant, Answer: "7", Decision: DecisionAnswer},
+		"twin":     {TwinGroup: "tg", TwinRelation: protocol.TwinRelationAsOf, Answer: "7", Decision: DecisionAnswer},
+	}
+	out, summary := ApplyV13TwinPostPass(perCase, evidence, enforceConfig(TwinRuleConcordantZero), protocol.BenchVersionV13)
+	byID := map[string]protocol.CaseScore{}
+	for _, cs := range out {
+		byID[cs.CaseID] = cs
+	}
+	// The metamorphic pair resolved under "mg" ...
+	if summary.CounterfactualPairs != 1 || summary.CounterfactualInsensitive != 1 {
+		t.Fatalf("metamorphic pair not found: %+v", summary)
+	}
+	// ... and the as-of twin resolved under "tg" with exactly its two members,
+	// not the program siblings.
+	if summary.TwinGroups != 1 || summary.TwinGroupsConcordant != 1 {
+		t.Fatalf("twin group not found or mis-collected: %+v", summary)
+	}
+	if !hasNote(byID["base"], TwinNoteConcordant) || !hasNote(byID["twin"], TwinNoteConcordant) {
+		t.Fatalf("twin members lack the concordant marker: %+v", byID)
+	}
+	if hasNote(byID["renderer"], TwinNoteConcordant) || hasNote(byID["cf"], TwinNoteConcordant) {
+		t.Fatalf("program siblings were collected as twin members: %+v", byID)
+	}
+	if byID["renderer"].Score != 1 {
+		t.Fatalf("renderer member was charged: %+v", byID["renderer"])
+	}
+	if !evidence["base"].Paired() || (TwinEvidence{}).Paired() || (TwinEvidence{TwinGroup: "x"}).Paired() || (TwinEvidence{MetamorphicGroup: "x"}).Paired() {
+		t.Fatal("Paired() drifted: a group needs its relation and the zero value is unpaired")
+	}
+}
+
 // Undelivered cases score 0 for a transport reason, not a relation-conditioned
 // one; folding them into the per-relation means biases the calibration
 // reading. They are skipped, exactly as MetamorphicConsistency skips them.
@@ -369,5 +457,89 @@ func TestTwinPostPassConfigFromEnvDefaultsToObserve(t *testing.T) {
 	t.Setenv(TwinHonestConcordantErrorRateEnv, "2")
 	if got := TwinPostPassConfigFromEnv(); got != DefaultTwinPostPassConfig() {
 		t.Fatalf("unrecognized values did not fall back to the safe defaults: %+v", got)
+	}
+}
+
+// The relation constants are string literals in the generator. Pin them against
+// a generated v13 dataset so a rename on either side fails here rather than by
+// silently skipping every metamorphic group.
+func TestTwinRelationConstantsMatchGenerator(t *testing.T) {
+	prof, ok := gen.ProfileForVersion("small", protocol.BenchVersionV13)
+	if !ok {
+		t.Fatal("v13 small profile unavailable")
+	}
+	// The small profile may draw no program group; medium always does.
+	prof, ok = gen.ProfileForVersion("medium", protocol.BenchVersionV13)
+	if !ok {
+		t.Fatal("v13 medium profile unavailable")
+	}
+	artifact, err := gen.GenerateDataset(41, prof, protocol.BenchVersionV13)
+	if err != nil {
+		t.Fatal(err)
+	}
+	known := map[string]bool{RelationBase: true, RelationRendererInvariant: true, RelationDistractorInvariant: true, RelationCausalCounterfactual: true}
+	seen := map[string]int{}
+	groups := map[string]map[string]bool{}
+	for _, mc := range artifact.MemoryCases {
+		if mc.V10Provenance == nil {
+			continue
+		}
+		relation := mc.V10Provenance.Relation
+		if !known[relation] {
+			t.Fatalf("generator relation %q is not a scorer constant", relation)
+		}
+		seen[relation]++
+		group := mc.V10Provenance.MetamorphicGroup
+		if groups[group] == nil {
+			groups[group] = map[string]bool{}
+		}
+		groups[group][relation] = true
+		// The counterfactual member deliberately carries no TwinGroup (its
+		// answer must differ), which is why the pass pairs it through the
+		// provenance group rather than CaseScore.TwinGroup.
+		if relation == RelationCausalCounterfactual && mc.TwinGroup != "" {
+			t.Fatalf("counterfactual member %s carries TwinGroup %q", mc.ID, mc.TwinGroup)
+		}
+	}
+	for relation := range known {
+		if seen[relation] == 0 {
+			t.Fatalf("generated v13 dataset carries no %q member: %v", relation, seen)
+		}
+	}
+	for group, relations := range groups {
+		if !relations[RelationBase] || !relations[RelationCausalCounterfactual] {
+			t.Fatalf("group %s lacks a base+counterfactual pair: %v", group, relations)
+		}
+	}
+}
+
+// Bench v18 run budget: a twin or counterfactual pair that lost a member to the
+// budget never answered as a group, so the post-pass must not rewrite the
+// survivors' scores from it (as for an undelivered member).
+func TestTwinPostPassSkipsGroupsWithABudgetRefusedMember(t *testing.T) {
+	perCase, evidence := runBank(alwaysAnswer)
+	refusedGroup := map[string]bool{}
+	for i := range perCase {
+		ev := evidence[perCase[i].CaseID]
+		refuse := perCase[i].CaseID == "m-base"
+		if ev.TwinGroup != "" && !refusedGroup[ev.TwinGroup] {
+			refusedGroup[ev.TwinGroup], refuse = true, true
+		}
+		if refuse {
+			perCase[i].BudgetExhausted, perCase[i].Score, perCase[i].Correct = true, 0, false
+		}
+	}
+	if len(refusedGroup) == 0 {
+		t.Fatal("the bank has no twin group to refuse a member of")
+	}
+	before := append([]protocol.CaseScore(nil), perCase...)
+	out, summary := ApplyV13TwinPostPass(perCase, evidence, enforceConfig(TwinRuleConcordantZero), protocol.RunBudgetMinBenchVersion)
+	for i := range out {
+		if out[i].Score != before[i].Score {
+			t.Fatalf("case %s rewritten %v -> %v from a group with a refused member (%+v)", out[i].CaseID, before[i].Score, out[i].Score, summary)
+		}
+	}
+	if summary.TwinGroupsConcordant != 0 || summary.CounterfactualPairs != 0 {
+		t.Fatalf("refused groups were measured: %+v", summary)
 	}
 }

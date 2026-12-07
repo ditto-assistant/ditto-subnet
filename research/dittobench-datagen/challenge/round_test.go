@@ -138,6 +138,42 @@ func TestRoundDatasetRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRoundDatasetRoundTripsHTMLCharactersInPack(t *testing.T) {
+	// Production 2026-12-06 (rounds 26230-26237): a valid generator pack with
+	// literal '&' hashed unescaped in CompactPack, then json.Marshal rewrote
+	// '&' to '\u0026' inside json.RawMessage, causing every validator's
+	// DecodeRoundDataset to fail with "pack digest mismatch".
+	seed := SeedFromInt64(42)
+	colSeed := RoundColumnSeed(seed, "c0")
+	p := ReferencePack(1, testHotkey)
+	p.Generator.Seed = colSeed
+	p.MemoryWaves[0].Pairs[0].Prompt += " (R&D <alpha> > beta)"
+	rawPack, err := marshalDatasetNoEscapeHTML(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawPack), "R&D <alpha> > beta") {
+		t.Fatalf("test setup failed: pack did not retain literal HTML characters")
+	}
+	if r := ValidateBytes(rawPack); !r.Valid {
+		t.Fatalf("test pack invalid: %+v", r.Issues)
+	}
+	raw, sum, err := EncodeRoundDataset(26230, seed, map[string][]byte{"c0": rawPack})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "R&D <alpha> > beta") {
+		t.Fatalf("encoded round dataset must not HTML-escape pack bytes")
+	}
+	_, cols, err := DecodeRoundDataset(raw, sum)
+	if err != nil {
+		t.Fatalf("DecodeRoundDataset failed on pack with literal HTML chars: %v", err)
+	}
+	if len(cols) != 1 || !strings.Contains(cols[0].Pack.MemoryWaves[0].Pairs[0].Prompt, "R&D <alpha> > beta") {
+		t.Fatalf("decoded pack lost literal HTML characters")
+	}
+}
+
 func roundCases(column string, n int) []CaseRef {
 	out := make([]CaseRef, n)
 	for i := range out {

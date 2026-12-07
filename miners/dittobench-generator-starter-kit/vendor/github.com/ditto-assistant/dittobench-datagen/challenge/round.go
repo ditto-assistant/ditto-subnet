@@ -135,6 +135,21 @@ func CompactPack(raw []byte) ([]byte, string, error) {
 	return buf.Bytes(), hex.EncodeToString(sum[:]), nil
 }
 
+// marshalDatasetNoEscapeHTML encodes a dataset envelope without HTML-escaping
+// '<', '>', or '&' inside embedded json.RawMessage packs. CompactPack hashes
+// json.Compact output (escapeHTML=false), whereas json.Marshal defaults to
+// escapeHTML=true and rewrites literal '<', '>', '&' into '\u003c', '\u003e',
+// '\u0026', which breaks the column pack digest check on decode.
+func marshalDatasetNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+}
+
 // EncodeRoundDataset bundles validated packs into canonical round dataset
 // bytes. Each pack must have been generated for RoundColumnSeed(seed, id). Columns are sorted by column ID and every pack is compacted, so the
 // same packs always encode to the same bytes and digest.
@@ -168,7 +183,7 @@ func EncodeRoundDataset(round int64, seed string, packs map[string][]byte) ([]by
 		}
 		ds.Columns = append(ds.Columns, RoundDatasetColumn{ColumnID: id, PackSHA256: sum, Pack: compact})
 	}
-	raw, err := json.Marshal(ds)
+	raw, err := marshalDatasetNoEscapeHTML(ds)
 	if err != nil {
 		return nil, "", err
 	}
