@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.528.1 (2026-12-07)
+
+### Performance Improvements
+
+- **scoring**: Parallelize challenge-scorer and pre-warm dueling slices
+  ([#3720](https://github.com/ditto-assistant/ditto-subnet/pull/3720),
+  [`6729517`](https://github.com/ditto-assistant/ditto-subnet/commit/672951724613a596d74bbecd2d67fb7c611c0513))
+
+
 ## v0.528.0 (2026-12-07)
 
 ### Bug Fixes
