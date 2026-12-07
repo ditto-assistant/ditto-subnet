@@ -444,3 +444,42 @@ func TestSliceColumnPackFailuresAreDistinct(t *testing.T) {
 		t.Fatalf("decoder must report a non-compact pack, got %v", err)
 	}
 }
+
+func TestSliceDatasetRoundTripsHTMLCharactersInPack(t *testing.T) {
+	t.Parallel()
+	ds := testSlice(t, testSliceSeasonSeed(t), 124)
+	p, err := Decode(ds.Columns[0].Pack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.MemoryWaves[0].Pairs[0].Prompt += " (R&D <alpha> > beta)"
+	rawPack, err := marshalDatasetNoEscapeHTML(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawPack), "R&D <alpha> > beta") {
+		t.Fatalf("test setup failed: pack did not retain literal HTML characters")
+	}
+	ds.Columns[0].Pack = rawPack
+	raw, sum, err := EncodeSliceDataset(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "R&D <alpha> > beta") {
+		t.Fatalf("encoded slice dataset must not HTML-escape pack bytes")
+	}
+	_, cols, err := DecodeSliceDataset(raw, sum)
+	if err != nil {
+		t.Fatalf("DecodeSliceDataset failed on pack with literal HTML chars: %v", err)
+	}
+	targetCol := ds.Columns[0].ColumnID
+	var matched bool
+	for _, col := range cols {
+		if col.Column.ColumnID == targetCol {
+			matched = strings.Contains(col.Pack.MemoryWaves[0].Pairs[0].Prompt, "R&D <alpha> > beta")
+		}
+	}
+	if !matched {
+		t.Fatalf("decoded slice column %s lost literal HTML characters", targetCol)
+	}
+}

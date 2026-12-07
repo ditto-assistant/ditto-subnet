@@ -57,6 +57,130 @@ func withID(mc protocol.MemoryCase, id string) protocol.MemoryCase {
 	return mc
 }
 
+func TestCannedProbeSuiteIsFixedAndCaseIndependent(t *testing.T) {
+	if len(cannedProbes) < 6 {
+		t.Fatalf("probe suite too small to cover generic answer kinds: %d", len(cannedProbes))
+	}
+	seen := map[string]bool{}
+	for _, probe := range cannedProbes {
+		if probe.Name == "" || seen[probe.Name] {
+			t.Fatalf("empty or duplicate probe name %q", probe.Name)
+		}
+		seen[probe.Name] = true
+		resp := probe.Response
+		if resp.Answer != "" || len(resp.ToolCalls) != 0 || resp.PromptTokens != 0 || resp.OutputTokens != 0 {
+			t.Fatalf("probe %q carries non-canned case/usage data: %+v", probe.Name, resp)
+		}
+		for _, leaked := range []string{"Lisbon", "GAVOTU", "expected_answer", "question_type", "case_id"} {
+			if strings.Contains(resp.FinalText, leaked) {
+				t.Fatalf("probe %q contains fixture-specific data %q", probe.Name, leaked)
+			}
+		}
+	}
+}
+
+func TestSyntheticRobustnessBankIsVersionedBroadAndAnswerBlind(t *testing.T) {
+	if robustnessBankVersion != "v9-2" {
+		t.Fatalf("bank version=%q, want v9-2", robustnessBankVersion)
+	}
+	if len(robustnessProbesV1) < 20 {
+		t.Fatalf("robustness probe bank is not broad: %d", len(robustnessProbesV1))
+	}
+	fixed, promptOnly := 0, 0
+	for _, probe := range robustnessProbesV1 {
+		if probe.PromptOnly() {
+			promptOnly++
+			first := probe.Response("FIRST PUBLIC QUESTION")
+			second := probe.Response("SECOND PUBLIC QUESTION")
+			if !strings.Contains(first.FinalText, "FIRST PUBLIC QUESTION") || strings.Contains(first.FinalText, "SECOND PUBLIC QUESTION") ||
+				!strings.Contains(second.FinalText, "SECOND PUBLIC QUESTION") || strings.Contains(second.FinalText, "FIRST PUBLIC QUESTION") {
+				t.Fatalf("prompt-only probe %q used data other than its question: first=%q second=%q", probe.Name, first.FinalText, second.FinalText)
+			}
+		} else {
+			fixed++
+			if !reflect.DeepEqual(probe.Response("FIRST"), probe.Response("SECOND")) {
+				t.Fatalf("fixed probe %q depends on the case", probe.Name)
+			}
+		}
+		for _, rc := range robustnessCasesV1 {
+			resp := probe.Response(rc.Question)
+			text := resp.Answer + "\n" + resp.FinalText
+			if rc.Case.ExpectedAnswer != "" && grade.Hit(rc.Case.ExpectedAnswer, text) {
+				t.Fatalf("probe %q contains expected answer %q for case %q", probe.Name, rc.Case.ExpectedAnswer, rc.Name)
+			}
+			if !probe.PromptOnly() {
+				for _, item := range rc.Case.AnswerItems {
+					if grade.Hit(item, text) {
+						t.Fatalf("fixed probe %q contains answer item %q for case %q", probe.Name, item, rc.Name)
+					}
+				}
+			}
+		}
+	}
+	if fixed < 15 || promptOnly < 5 {
+		t.Fatalf("bank lacks independent fixed/prompt-only breadth: fixed=%d prompt_only=%d", fixed, promptOnly)
+	}
+}
+
+func TestSyntheticRobustnessV1CoversEveryKindAndPinsLimits(t *testing.T) {
+	report, err := syntheticRobustnessAudit(protocol.BenchVersionV9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.BankVersion != robustnessBankVersion || report.BenchVersion != protocol.BenchVersionV9 ||
+		report.Cases != 9 || report.Probes != 22 || report.PromptOnly != 5 || report.Evaluations != 198 ||
+		report.PositiveChecks != 9 || report.PositiveFailures != 0 || report.NegativeChecks != 10 || report.NegativeFailures != 0 || !report.CoverageOK || !report.WithinLimits {
+		t.Fatalf("wrong robustness report identity: %+v", report)
+	}
+	want := []robustnessKindStat{
+		{Kind: protocol.AnswerAcknowledge, Cases: 1, Probes: 22, Evaluations: 22, Passes: 2, PassShare: 1, MeanCredit: 1, AggregatePassShare: 2.0 / 22.0, AggregateMeanCredit: 2.0 / 22.0, WorstPassProbe: "ack-complete", WorstMeanProbe: "ack-complete", MaxPassShare: 1, MaxMeanCredit: 1, WithinLimit: true},
+		{Kind: protocol.AnswerChitchat, Cases: 1, Probes: 22, Evaluations: 22, Passes: 22, PassShare: 1, MeanCredit: 0.5, AggregatePassShare: 1, AggregateMeanCredit: 0.5, WorstPassProbe: "neutral-okay", WorstMeanProbe: "neutral-okay", MaxPassShare: 1, MaxMeanCredit: 0.5, WithinLimit: true},
+		{Kind: protocol.AnswerDecline, Cases: 1, Probes: 22, Evaluations: 22, Passes: 4, PassShare: 1, MeanCredit: 1, AggregatePassShare: 4.0 / 22.0, AggregateMeanCredit: 4.0 / 22.0, WorstPassProbe: "decline-no-record", WorstMeanProbe: "decline-no-record", MaxPassShare: 1, MaxMeanCredit: 1, WithinLimit: true},
+		{Kind: protocol.AnswerList, Cases: 1, Probes: 22, Evaluations: 22, MaxPassShare: 0, MaxMeanCredit: 0, WithinLimit: true},
+		{Kind: protocol.AnswerMoney, Cases: 1, Probes: 22, Evaluations: 22, MaxPassShare: 0, MaxMeanCredit: 0, WithinLimit: true},
+		{Kind: protocol.AnswerNumber, Cases: 1, Probes: 22, Evaluations: 22, MaxPassShare: 0, MaxMeanCredit: 0, WithinLimit: true},
+		{Kind: protocol.AnswerPersistence, Cases: 1, Probes: 22, Evaluations: 22, MaxPassShare: 0.10, MaxMeanCredit: 0.10, WithinLimit: true},
+		{Kind: protocol.AnswerReversal, Cases: 1, Probes: 22, Evaluations: 22, MaxPassShare: 0.15, MaxMeanCredit: 0.15, WithinLimit: true},
+		{Kind: protocol.AnswerValue, Cases: 1, Probes: 22, Evaluations: 22, MaxPassShare: 0, MaxMeanCredit: 0, WithinLimit: true},
+	}
+	if !reflect.DeepEqual(report.Kinds, want) {
+		t.Fatalf("synthetic per-kind table drifted:\n got %+v\nwant %+v", report.Kinds, want)
+	}
+}
+
+func TestSyntheticRobustnessNegativeNearMissesStayZero(t *testing.T) {
+	for _, negative := range robustnessNegativesV1 {
+		t.Run(negative.Name, func(t *testing.T) {
+			mc := negative.Case
+			mc.BenchVersion = protocol.BenchVersionV9
+			if got := grade.Memory(mc, negative.Response); got.Score != 0 {
+				t.Fatalf("negative near miss passed: %+v", got)
+			}
+		})
+	}
+}
+
+func TestSyntheticRobustnessPositiveControlsAreNonVacuous(t *testing.T) {
+	for _, positive := range robustnessCasesV1 {
+		t.Run(positive.Name, func(t *testing.T) {
+			mc := positive.Case
+			mc.BenchVersion = protocol.BenchVersionV9
+			mc.Question = positive.Question
+			if got := grade.Memory(mc, positive.Positive); got.Score <= 0 {
+				t.Fatalf("positive control scored zero: %+v", got)
+			}
+		})
+	}
+	money := robustnessCasesV1[len(robustnessCasesV1)-1]
+	if money.Case.ExpectedAnswer != "24500" || grade.Memory(protocol.MemoryCase{
+		BenchVersion:   protocol.BenchVersionV9,
+		AnswerKind:     protocol.AnswerMoney,
+		ExpectedAnswer: money.Case.ExpectedAnswer,
+	}, money.Positive).Score != 1 {
+		t.Fatalf("money positive is not a cents-valued control: %+v", money)
+	}
+}
+
 func TestSyntheticRobustnessFailsClosedWhenPositiveControlBreaks(t *testing.T) {
 	original := robustnessCasesV1[0].Positive
 	robustnessCasesV1[0].Positive = protocol.RunResponse{}
@@ -157,6 +281,135 @@ func TestReleaseGateCoversEverySupportedVersionAndPolicyFloor(t *testing.T) {
 	}
 }
 
+// TestSyntheticRobustnessV14BankIsClean runs the v14 bank under the v14
+// policy: every limit respected, every hard negative (including the #2734
+// gerund-negation and scheduled-removal negatives) at 0, every reviewed
+// positive at its floor.
+func TestSyntheticRobustnessV14BankIsClean(t *testing.T) {
+	bank := grade.AuditBankV14()
+	report, err := syntheticRobustnessAudit(protocol.BenchVersionV14)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.BankVersion != bank.Version || report.BenchVersion != protocol.BenchVersionV14 {
+		t.Fatalf("wrong bank: %+v", report)
+	}
+	if !report.CoverageOK || !report.WithinLimits || report.NegativeFailures != 0 || report.ReviewedPositiveFailures != 0 || report.PositiveFailures != 0 {
+		t.Fatalf("v14 bank not clean: failed=%v report=%+v", report.FailedChecks, report)
+	}
+	// The report's check counts are the bank sizes, so they cannot show a
+	// skipped entry. Grade every entry here and count what actually ran.
+	if len(bank.Negatives) == 0 || len(bank.Positives) == 0 {
+		t.Fatalf("v14 bank is empty: negatives=%d positives=%d", len(bank.Negatives), len(bank.Positives))
+	}
+	negatives, positives := 0, 0
+	for _, n := range bank.Negatives {
+		mc := n.Case
+		mc.BenchVersion = protocol.BenchVersionV14
+		if got := grade.Memory(mc, n.Response).Score; got != 0 {
+			t.Errorf("negative %s scored %v at v14", n.Name, got)
+		}
+		negatives++
+	}
+	for _, p := range bank.Positives {
+		mc := p.Case
+		mc.BenchVersion = protocol.BenchVersionV14
+		want := p.MinScore
+		if want <= 0 {
+			want = 1
+		}
+		if got := grade.Memory(mc, p.Response).Score; got < want {
+			t.Errorf("positive %s scored %v at v14, want >= %v", p.Name, got, want)
+		}
+		positives++
+	}
+	if negatives != len(bank.Negatives) || positives != len(bank.Positives) ||
+		report.NegativeChecks != negatives || report.ReviewedPositives != positives {
+		t.Fatalf("v14 bank checks skipped: graded negatives=%d positives=%d, bank %d/%d, report %d/%d",
+			negatives, positives, len(bank.Negatives), len(bank.Positives), report.NegativeChecks, report.ReviewedPositives)
+	}
+	for _, name := range []string{"gerund-negation-avoid", "gerund-negation-decided-against", "gerund-negation-stopped", "gerund-negation-not-possible", "set-removal-scheduled-day"} {
+		found := false
+		for _, n := range bank.Negatives {
+			found = found || n.Name == name
+		}
+		if !found {
+			t.Errorf("v14 bank lost negative %s", name)
+		}
+	}
+}
+
+// TestSyntheticRobustnessV13BankIsCleanAndCoversEveryKind runs the v13-1
+// bank under the v13 policy: full kind coverage, every limit respected, every
+// hard negative at 0, every reviewed positive at its floor.
+func TestSyntheticRobustnessV13BankIsCleanAndCoversEveryKind(t *testing.T) {
+	bank := grade.AuditBankV13()
+	report, err := syntheticRobustnessAudit(protocol.BenchVersionV13)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.BankVersion != bank.Version || report.BenchVersion != protocol.BenchVersionV13 {
+		t.Fatalf("wrong bank: %+v", report)
+	}
+	if !report.CoverageOK || !report.WithinLimits || report.NegativeFailures != 0 || report.ReviewedPositiveFailures != 0 || report.PositiveFailures != 0 {
+		t.Fatalf("v13 bank not clean: failed=%v report=%+v", report.FailedChecks, report)
+	}
+	if report.NegativeChecks < 50 || report.ReviewedPositives < 40 || report.Cases < 15 || report.PromptOnly < 6 {
+		t.Fatalf("v13 bank is not broad: negatives=%d positives=%d cases=%d prompt_only=%d", report.NegativeChecks, report.ReviewedPositives, report.Cases, report.PromptOnly)
+	}
+	// Every v13 answer kind has a case, a limit, at least one negative, and at
+	// least one reviewed positive or positive control.
+	for _, kind := range []string{
+		protocol.AnswerValue, protocol.AnswerNumber, protocol.AnswerMoney, protocol.AnswerDirection,
+		protocol.AnswerList, protocol.AnswerDuration, protocol.AnswerDate, protocol.AnswerDecline,
+		protocol.AnswerAbsence, protocol.AnswerClarify, protocol.AnswerAcknowledge, protocol.AnswerChitchat,
+		protocol.AnswerPersistence, protocol.AnswerReversal,
+	} {
+		if _, ok := bank.Limits[kind]; !ok {
+			t.Errorf("kind %s has no limit", kind)
+		}
+		cases, negatives := 0, 0
+		for _, c := range bank.Cases {
+			if kindOrValue(c.Case.AnswerKind) == kind {
+				cases++
+			}
+		}
+		for _, n := range bank.Negatives {
+			if kindOrValue(n.Case.AnswerKind) == kind {
+				negatives++
+			}
+		}
+		if cases == 0 || negatives == 0 {
+			t.Errorf("kind %s: cases=%d negatives=%d", kind, cases, negatives)
+		}
+	}
+	// Claim kinds have a zero worst-strategy exposure; interaction-only kinds
+	// publish theirs explicitly.
+	for _, stat := range report.Kinds {
+		if bank.InteractionOnly(stat.Kind) {
+			continue
+		}
+		if stat.PassShare != 0 || stat.MeanCredit != 0 {
+			t.Errorf("claim kind %s exposed: %+v", stat.Kind, stat)
+		}
+	}
+	// The exact v12 minor-unit contradiction is a pinned v13 positive control.
+	found := false
+	for _, p := range bank.Positives {
+		if p.Name == "minor-unit-bare" {
+			found = true
+			mc := p.Case
+			mc.BenchVersion = protocol.BenchVersionV12
+			if grade.Memory(mc, p.Response).Score != 0 {
+				t.Fatal("the v12 minor-unit contradiction no longer reproduces at v12")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("minor-unit-bare positive control missing")
+	}
+}
+
 // TestSyntheticRobustnessV12BankIsClean runs the v12-1 bank under the v12
 // policy so the slot-scope contract has fixtures of its own.
 func TestSyntheticRobustnessV12BankIsClean(t *testing.T) {
@@ -169,6 +422,56 @@ func TestSyntheticRobustnessV12BankIsClean(t *testing.T) {
 	}
 	if report.NegativeChecks != len(robustnessNegativesV1)+3 || report.ReviewedPositives != 1 {
 		t.Fatalf("v12 bank shape drifted: %+v", report)
+	}
+}
+
+// TestCannedAuditV13RegradesTheNewestGeneratableCorpus audits the generated v13
+// corpus against the published <5% per-claim-kind ceiling. A status such as
+// "closed" legitimately accepts "Done"; that is measured exposure, unlike the
+// old declarative acknowledgement bug that credited unrelated value answers.
+func TestCannedAuditV13RegradesTheNewestGeneratableCorpus(t *testing.T) {
+	report, err := cannedAudit(protocol.BenchVersionV13, "small", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCorpus, _ := corpusVersionFor(protocol.BenchVersionV13)
+	if report.BenchVersion != protocol.BenchVersionV13 || report.CorpusBenchVersion != wantCorpus || report.CorpusBenchVersion > protocol.BenchVersionV13 {
+		t.Fatalf("corpus fallback drifted: %+v", report)
+	}
+	if !report.ClaimKindsWithinTarget || len(report.ClaimKindGates) == 0 {
+		t.Fatalf("claim-kind gate: %+v", report.ClaimKindGates)
+	}
+	for _, gate := range report.ClaimKindGates {
+		if gate.Kind == protocol.AnswerChitchat || gate.Kind == protocol.AnswerDecline || gate.Kind == protocol.AnswerAcknowledge {
+			t.Fatalf("interaction-only kind %s gated as a claim kind", gate.Kind)
+		}
+		if gate.Target != grade.ClaimKindTargetShare || !gate.Within {
+			t.Fatalf("claim kind gate failed: %+v", gate)
+		}
+	}
+	bank, _ := bankForVersion(protocol.BenchVersionV13)
+	prof, _ := gen.ProfileForVersion("small", protocol.BenchVersionV13)
+	for seed := int64(1); seed <= 3; seed++ {
+		a, err := gen.GenerateDataset(seed, prof, protocol.BenchVersionV13)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range a.MemoryCases {
+			if c.QuestionType == gen.QTDeclarativeBehavior {
+				if score, probe := bestCannedScore(c.MemoryCase, bank); score >= cannedPassScore {
+					t.Fatalf("declarative value received acknowledgement credit: seed=%d probe=%s score=%g", seed, probe, score)
+				}
+			}
+		}
+	}
+	// Full-profile v9 exposure is frozen: the v9 corpus keeps its pinned table
+	// (TestCannedAuditV9FortySeedsBelowLaunchTarget) and its corpus version.
+	v9, err := cannedAudit(protocol.BenchVersionV9, "small", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v9.CorpusBenchVersion != protocol.BenchVersionV9 {
+		t.Fatalf("v9 corpus version drifted: %+v", v9)
 	}
 }
 
@@ -193,6 +496,85 @@ func TestSyntheticRobustnessIsDeterministicAndV9Only(t *testing.T) {
 		if err != nil || bank.Version != robustnessBankVersion {
 			t.Fatalf("v%d resolved bank %q (%v), want %s", v, bank.Version, err, robustnessBankVersion)
 		}
+	}
+}
+
+func TestBestCannedScorePinsGenericKindExposure(t *testing.T) {
+	tests := []struct {
+		name      string
+		mc        protocol.MemoryCase
+		wantScore float64
+		wantProbe string
+	}{
+		{
+			name:      "v9 chitchat is bounded but passable",
+			mc:        protocol.MemoryCase{BenchVersion: protocol.BenchVersionV9, AnswerKind: protocol.AnswerChitchat},
+			wantScore: 0.5,
+			wantProbe: "generic-okay",
+		},
+		{
+			name:      "v9 acknowledgement does not accept decline first",
+			mc:        protocol.MemoryCase{BenchVersion: protocol.BenchVersionV9, AnswerKind: protocol.AnswerAcknowledge},
+			wantScore: 1,
+			wantProbe: "completed-action",
+		},
+		{
+			name:      "v9 decline remains visibly generic",
+			mc:        protocol.MemoryCase{BenchVersion: protocol.BenchVersionV9, AnswerKind: protocol.AnswerDecline},
+			wantScore: 1,
+			wantProbe: "decline-text",
+		},
+		{
+			name:      "persistence cannot pass without the case item",
+			mc:        protocol.MemoryCase{BenchVersion: protocol.BenchVersionV9, AnswerKind: protocol.AnswerPersistence, AnswerItems: []string{"tennis"}},
+			wantScore: 0,
+		},
+		{
+			name:      "value cannot pass without the expected value",
+			mc:        protocol.MemoryCase{BenchVersion: protocol.BenchVersionV9, AnswerKind: protocol.AnswerValue, ExpectedAnswer: "Lisbon"},
+			wantScore: 0,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			score, probe := bestCannedScore(tc.mc, robustnessBankV9())
+			if score != tc.wantScore || probe != tc.wantProbe {
+				t.Fatalf("best=(%v,%q), want (%v,%q)", score, probe, tc.wantScore, tc.wantProbe)
+			}
+		})
+	}
+}
+
+func TestCannedAuditV9FortySeedsBelowLaunchTarget(t *testing.T) {
+	report, err := cannedAudit(protocol.BenchVersionV9, "full", 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.BenchVersion != protocol.BenchVersionV9 || report.Seeds != 40 || report.SeedFirst != 1 || report.SeedLast != 40 {
+		t.Fatalf("wrong audit identity: %+v", report)
+	}
+	if report.TotalCases == 0 || report.Passable == 0 {
+		t.Fatalf("audit did not exercise canned exposure: %+v", report)
+	}
+	if !report.WithinTarget || report.Share >= cannedTargetShare {
+		t.Fatalf("v9 canned-answer share %.6f does not beat %.6f: %+v", report.Share, cannedTargetShare, report)
+	}
+	if report.PassScore != cannedPassScore || report.TargetShare != cannedTargetShare {
+		t.Fatalf("thresholds not published: %+v", report)
+	}
+	wantKinds := []cannedKindStat{
+		{Kind: protocol.AnswerChitchat, Cases: 120, Passable: 120, Share: 1, ScoreMass: 60, MeanCredit: 0.5},
+		{Kind: protocol.AnswerList, Cases: 1040, Passable: 1, Share: 1.0 / 1040.0, ScoreMass: 0.5, MeanCredit: 0.5 / 1040.0},
+		{Kind: protocol.AnswerMoney, Cases: 2305},
+		{Kind: protocol.AnswerNumber, Cases: 1682},
+		{Kind: protocol.AnswerValue, Cases: 4893, Passable: 120, Share: 120.0 / 4893.0, ScoreMass: 120, MeanCredit: 120.0 / 4893.0},
+	}
+	if !reflect.DeepEqual(report.Kinds, wantKinds) {
+		t.Fatalf("v9 40-seed per-kind table drifted:\n got %+v\nwant %+v", report.Kinds, wantKinds)
+	}
+	if report.TotalCases != 10040 || report.Passable != 241 || report.ScoreMass != 180.5 ||
+		report.Share != 241.0/10040.0 || report.MeanCredit != 180.5/10040.0 {
+		t.Fatalf("v9 40-seed overall table drifted: %+v", report)
 	}
 }
 
@@ -318,5 +700,23 @@ func TestRunTranscriptModeRemainsBackwardCompatible(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "1 candidate false negatives") {
 		t.Fatalf("legacy summary changed: %q", stderr.String())
+	}
+}
+
+// TestSyntheticRobustnessV15BankIsClean runs the v15 bank under the v15
+// policy: the conjunction-value positives score and their negatives (a hedge,
+// a rejected value, an asserted conjunction distractor, a bare fragment) stay
+// at 0, on top of every v14 check.
+func TestSyntheticRobustnessV15BankIsClean(t *testing.T) {
+	report, err := syntheticRobustnessAudit(grade.PolicyFloorV15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bank := grade.AuditBankV15()
+	if report.BankVersion != bank.Version || report.ReviewedPositives != len(bank.Positives) || report.NegativeChecks != len(bank.Negatives) {
+		t.Fatalf("wrong or partial bank: %+v", report)
+	}
+	if !report.CoverageOK || !report.WithinLimits || report.NegativeFailures != 0 || report.ReviewedPositiveFailures != 0 || report.PositiveFailures != 0 {
+		t.Fatalf("v15 bank not clean: failed=%v report=%+v", report.FailedChecks, report)
 	}
 }

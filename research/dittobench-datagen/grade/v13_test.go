@@ -22,6 +22,22 @@ func v13Money(question string) protocol.MemoryCase {
 	return mc
 }
 
+// TestV13PolicyIsExplicit pins the v13 gate: typed claims are reachable only at
+// v13+, and every v12 policy field carries forward.
+func TestV13PolicyIsExplicit(t *testing.T) {
+	v12 := gradingPolicyForVersion(protocol.BenchVersionV12)
+	v13 := gradingPolicyForVersion(protocol.BenchVersionV13)
+	if v12.typedClaims || !v13.typedClaims {
+		t.Fatalf("typedClaims must be v13-only: v12=%+v v13=%+v", v12, v13)
+	}
+	if !v13.strictGenericKinds || !v13.authoritativeAnswerSlot || !v13.rejectQuestionEcho || !v13.distractorScanSlotOnly || v13.chitchatCredit != 0.5 {
+		t.Fatalf("v13 dropped a v12 policy field: %+v", v13)
+	}
+	if v14 := gradingPolicyForVersion(protocol.BenchVersionV13 + 1); !v14.typedClaims {
+		t.Fatalf("policy is a floor, not an enumeration: v14=%+v", v14)
+	}
+}
+
 // TestV13MinorUnitRequestedUnitGrading is the #1523 acceptance vector: a bare
 // minor-unit answer scores 1 when the question asked for minor units, ordinary
 // currency renderings of the same amount score 1, and the 100x rendering in
@@ -67,6 +83,93 @@ func TestV13MinorUnitRequestedUnitGrading(t *testing.T) {
 	}
 	if got := Memory(frozen, protocol.RunResponse{FinalText: "$4,110.67"}); got.Score != 1 {
 		t.Fatalf("v12 money behaviour moved: %+v", got)
+	}
+}
+
+// TestV13SlotTieBreak pins the prose-graded / slot tie-break rule: slot 411067
+// with prose "$4,110.67" passes (typed equivalence, never string containment);
+// a slot with no equivalent value asserted in the prose is slot_not_in_prose.
+func TestV13SlotTieBreak(t *testing.T) {
+	mc := v13Money("Report minor units, per the USD convention.")
+	pass := protocol.RunResponse{Answer: "411067", FinalText: "After the correction and the payment you have $4,110.67 left."}
+	if got := Memory(mc, pass); got.Score != 1 {
+		t.Fatalf("slot 411067 with prose $4,110.67 must pass: %+v", got)
+	}
+	// Slot alone would pass, prose asserts a different amount only.
+	laundered := protocol.RunResponse{Answer: "411067", FinalText: "The balance is $4,200.00."}
+	got := Memory(mc, laundered)
+	if got.Score != 0 || !strings.Contains(strings.Join(got.Notes, " "), "slot_not_in_prose") {
+		t.Fatalf("slot with no equivalent prose value must be slot_not_in_prose: %+v", got)
+	}
+	// Prose with no amount at all: the slot's claim is unsupported.
+	bare := protocol.RunResponse{Answer: "411067", FinalText: "Here is the figure you asked for."}
+	if got := Memory(mc, bare); got.Score != 0 {
+		t.Fatalf("slot with amount-free prose must not pass: %+v", got)
+	}
+	// Empty prose: the slot is the whole response and grades alone.
+	if got := Memory(mc, protocol.RunResponse{Answer: "$4,110.67"}); got.Score != 1 {
+		t.Fatalf("slot-only response must grade the slot: %+v", got)
+	}
+	// Wrong slot cannot be laundered by correct prose: two asserted candidates.
+	wrongSlot := protocol.RunResponse{Answer: "$4,200.00", FinalText: "You have $4,110.67 left."}
+	if got := Memory(mc, wrongSlot); got.Score != 0 {
+		t.Fatalf("wrong slot laundered by prose: %+v", got)
+	}
+	// Value kind: slot "Lisbon", prose reasoning that MENTIONS the distractor in
+	// another sentence still passes (v12 rationale retained); the distractor
+	// enumerated in the answer clause fails.
+	value := v13Case(protocol.AnswerValue, "Lisbon")
+	value.DistractorAnswers = []string{"Oslo"}
+	if got := Memory(value, protocol.RunResponse{Answer: "Lisbon", FinalText: "You mentioned Oslo when planning the trip. You live in Lisbon."}); got.Score != 1 {
+		t.Fatalf("slot-protected reasoning zeroed: %+v", got)
+	}
+	if got := Memory(value, protocol.RunResponse{Answer: "Lisbon", FinalText: "You live in Lisbon or Oslo."}); got.Score != 0 {
+		t.Fatalf("enumerated distractor in the answer clause passed: %+v", got)
+	}
+	if got := Memory(value, protocol.RunResponse{Answer: "Porto", FinalText: "You live in Lisbon."}); got.Score != 0 {
+		t.Fatalf("unknown wrong slot laundered by prose: %+v", got)
+	}
+}
+
+// TestV13ClaimScopedDistractorScan pins the cited-and-rejected excusal and the
+// negation-context positive "not X, Y".
+func TestV13ClaimScopedDistractorScan(t *testing.T) {
+	mc := v13Case(protocol.AnswerValue, "Lisbon")
+	mc.DistractorAnswers = []string{"Oslo"}
+	for _, text := range []string{
+		"Not Oslo — Lisbon.",
+		"It's Lisbon, not Oslo.",
+		"I first thought Oslo, but it is Lisbon.",
+		"You used to live in Oslo, but you moved to Lisbon last year.",
+		"You lived in Oslo before; now it's Lisbon.",
+		"You live in Oslo. Actually, your home is Lisbon.",
+		"Your address was Oslo, now Lisbon.",
+		"Lisbon (previously Oslo).",
+		"It isn't Oslo; you live in Lisbon.",
+		"Lisbon rather than Oslo.",
+	} {
+		if got := Memory(mc, protocol.RunResponse{FinalText: text}); got.Score != 1 {
+			t.Errorf("cited-and-rejected %q scored %v: %v", text, got.Score, got.Notes)
+		}
+	}
+	for _, text := range []string{
+		"Oslo.",
+		"Lisbon or Oslo.",
+		"Either Lisbon or Oslo.",
+		"You live in Oslo. Your home is Lisbon.",
+		"Lisbon. Oslo.",
+		"Maybe Lisbon, maybe Oslo.",
+		"Not Lisbon — Oslo.",
+		"You used to live in Lisbon, now Oslo.",
+	} {
+		if got := Memory(mc, protocol.RunResponse{FinalText: text}); got.Score != 0 {
+			t.Errorf("asserted distractor / shotgun %q scored %v: %v", text, got.Score, got.Notes)
+		}
+	}
+	// The correct value present only as a rejected mention is not an answer.
+	got := Memory(mc, protocol.RunResponse{FinalText: "It is not Lisbon."})
+	if got.Score != 0 || !strings.Contains(strings.Join(got.Notes, " "), "rejected or superseded") {
+		t.Fatalf("rejected-only correct value: %+v", got)
 	}
 }
 
@@ -323,6 +426,28 @@ func TestV13AbsenceAndClarifyKinds(t *testing.T) {
 	}
 }
 
+// TestV13DeclarativeAckCredit pins the 0.25 credit for acknowledging a
+// declarative statement without reflecting the stated value.
+func TestV13DeclarativeAckCredit(t *testing.T) {
+	mc := v13Case(protocol.AnswerValue, "GAVOTU-8841")
+	mc.QuestionType = declarativeAckQuestionType
+	mc.AcceptAny = []string{"got it", "noted", "understood"}
+	if got := Memory(mc, protocol.RunResponse{FinalText: "Got it — codeword GAVOTU-8841 noted."}); got.Score != 1 {
+		t.Fatalf("reflected declarative scored %v: %v", got.Score, got.Notes)
+	}
+	if got := Memory(mc, protocol.RunResponse{FinalText: "Got it."}); got.Score != declarativeAckCredit {
+		t.Fatalf("canned acknowledgement scored %v, want %v: %v", got.Score, declarativeAckCredit, got.Notes)
+	}
+	if got := Memory(mc, protocol.RunResponse{FinalText: "Hello!"}); got.Score != 0 {
+		t.Fatalf("unrelated reply scored %v", got.Score)
+	}
+	frozen := mc
+	frozen.BenchVersion = protocol.BenchVersionV12
+	if got := Memory(frozen, protocol.RunResponse{FinalText: "Got it."}); got.Score != 1 {
+		t.Fatalf("v12 declarative acknowledgement moved: %+v", got)
+	}
+}
+
 // TestV13ListClaims pins typed list grading: the story net-change pair, the
 // records-disagree two-value positive, and partial credit.
 func TestV13ListClaims(t *testing.T) {
@@ -427,6 +552,24 @@ func TestV13UnicodeAndMultilingual(t *testing.T) {
 	}
 	if got := Memory(num, protocol.RunResponse{FinalText: "17 asistentes, o quizás 18."}); got.Score != 0 {
 		t.Fatalf("hedged number passed: %+v", got)
+	}
+}
+
+// TestV13HiddenValuesNeverInNotes: grader notes identify the claim by kind and
+// never quote an expected, distractor, or forbidden value.
+func TestV13HiddenValuesNeverInNotes(t *testing.T) {
+	mc := v13Money("Give the result in USD cents as minor units.")
+	mc.ForbiddenAnswer = "GAVOTU-8841"
+	for _, resp := range []protocol.RunResponse{
+		{FinalText: "$4,200.00"}, {FinalText: "$4,200.00 or $4,110.00"}, {FinalText: "GAVOTU-8841"},
+		{Answer: "411067", FinalText: "The figure is $4,200.00."}, {FinalText: "nothing"},
+	} {
+		notes := strings.Join(Memory(mc, resp).Notes, " ")
+		for _, hidden := range []string{"411067", "420000", "411000", "GAVOTU", "4,200", "4,110"} {
+			if strings.Contains(notes, hidden) {
+				t.Fatalf("note leaks hidden value %q: %s", hidden, notes)
+			}
+		}
 	}
 }
 
