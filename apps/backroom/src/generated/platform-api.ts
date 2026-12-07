@@ -7332,6 +7332,10 @@ export interface paths {
         /**
          * Lease Dueling
          * @description Lease a dueling slice preparation (first) or season battery, if any.
+         *
+         *     When ``work_kind`` is passed, only that kind is leased while the scorer's
+         *     full ``dueling_work_kinds`` capability is still recorded on the heartbeat,
+         *     letting dedicated slice workers run concurrently with long batteries.
          */
         get: operations["lease_dueling_api_v1_generator_scorer_dueling_work_get"];
         put?: never;
@@ -68534,6 +68538,7 @@ export interface operations {
     lease_dueling_api_v1_generator_scorer_dueling_work_get: {
         parameters: {
             query?: {
+                work_kind?: ("slice" | "battery") | null;
                 scorer_id?: string | null;
                 scorer_version?: string | null;
                 min_cases?: number | null;

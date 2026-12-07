@@ -88,8 +88,21 @@ func gradingVersionsParam(versions []int) string {
 
 // pollPath appends the advertisement to a work-poll path.
 func (c *platformClient) pollPath(path string) string {
-	if len(c.advertise) == 0 {
+	return c.pollPathWith(path, nil)
+}
+
+// pollPathWith appends the advertisement plus extra query parameters to a
+// work-poll path without mutating c.advertise.
+func (c *platformClient) pollPathWith(path string, extra url.Values) string {
+	if len(c.advertise) == 0 && len(extra) == 0 {
 		return path
 	}
-	return path + "?" + c.advertise.Encode()
+	q := url.Values{}
+	for k, vals := range c.advertise {
+		q[k] = append([]string(nil), vals...)
+	}
+	for k, vals := range extra {
+		q[k] = append([]string(nil), vals...)
+	}
+	return path + "?" + q.Encode()
 }

@@ -3669,3 +3669,190 @@ class TestAthClearRetest:
                 session, agent_id=agent_id, review_id=uuid4(), now=datetime.now(UTC)
             )
         assert outcome["queued"] == 0 and "skipped" in outcome
+
+
+class TestDuelingWorkKindFilterAndSlicePrewarm:
+    """Dedicated slice-worker kind filtering and proactive slice pre-warming."""
+
+    async def test_dueling_work_kind_filters_without_mutating_heartbeat(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ditto.api_server.generator_scorer_capability import live_scorer
+
+        _install(app, session_maker)
+        _active(monkeypatch, 16)
+        await _open_lane(client, epochs_per_round=_EPOCHS, dueling_enabled=True)
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="",
+            salt="def-wk",
+            public_default=True,
+        )
+        await _scored_round(session_maker, [(default, 0.5, 0.0)])
+        await _tick(session_maker, _ROUND * _EPOCHS)
+
+        # Committed season has a pending battery, no pending slices yet.
+        slice_poll = await client.get(
+            _WORK,
+            headers=_SCORER,
+            params={**_POLL, "scorer_id": "wk-scorer", "work_kind": "slice"},
+        )
+        assert slice_poll.status_code == 200, slice_poll.text
+        assert slice_poll.json()["work"] is None
+
+        # Heartbeat still records both kinds advertised by the scorer.
+        async with session_maker() as session:
+            cap = await live_scorer(session, now=datetime.now(UTC))
+        assert cap is not None
+        assert set(cap.dueling_work_kinds or ()) == {"battery", "slice"}
+
+        # Requesting work_kind=battery leases the battery.
+        battery_poll = await client.get(
+            _WORK,
+            headers=_SCORER,
+            params={**_POLL, "scorer_id": "wk-scorer", "work_kind": "battery"},
+        )
+        assert battery_poll.status_code == 200, battery_poll.text
+        work = battery_poll.json()["work"]
+        assert work is not None and work["kind"] == "battery"
+
+    async def test_prewarm_dueling_slices_enqueues_waiting_agents_idempotently(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from ditto.api_models.agent_status import AgentStatus
+        from ditto.api_models.screener import SCREENING_POLICY_VERSION
+        from ditto.api_server.dueling_seasons import (
+            MAX_PENDING_SLICES,
+            prewarm_dueling_slices,
+        )
+        from ditto.api_server.onchain_seed import derive_validator_seed
+        from ditto.db.models import Agent, BenchmarkDataset
+        from ditto.tests.api_server.endpoints.test_validator import (
+            _ACCEPTING_CAPACITY,
+            _KEYPAIRS,
+            _V7_STACK,
+            _seed_validator_heartbeat,
+        )
+        from ditto.tests.api_server.endpoints.test_validator_dueling_fast_fail import (
+            _v16_capabilities,
+        )
+
+        now = datetime.now(UTC)
+        season_id = uuid4()
+        agent_id = uuid4()
+        caps = _v16_capabilities(now=now)
+        for kp in _KEYPAIRS[:2]:
+            await _seed_validator_heartbeat(
+                session_maker,
+                keypair=kp,
+                protocol_version=30,
+                capabilities=caps,
+                stack=_V7_STACK,
+                benchmark_capacity=_ACCEPTING_CAPACITY,
+            )
+        async with session_maker() as session, session.begin():
+            session.add(
+                DuelingSeason(
+                    id=season_id,
+                    bench_version=16,
+                    season_index=40,
+                    shadow=False,
+                    status="open",
+                    commitment="a" * 64,
+                    secret=b"\x01" * 32,
+                    anchor_block=200,
+                    anchor_block_hash=_BLOCK,
+                    season_seed="b" * 64,
+                    columns=[{"column_id": "c0"}],
+                    committed_at=now,
+                    opened_at=now,
+                    rounds_per_season=1,
+                    closes_at_round=41,
+                    settings_revision=1,
+                    commitment_publication="disabled",
+                )
+            )
+            session.add(
+                Agent(
+                    agent_id=agent_id,
+                    miner_hotkey=_MINER_KEY,
+                    name="prewarm-candidate",
+                    sha256="c" * 64,
+                    status=AgentStatus.EVALUATING,
+                    created_at=now - timedelta(minutes=5),
+                    screening_policy_version=SCREENING_POLICY_VERSION,
+                    screened_image_sha256="1" * 64,
+                    screened_image_size_bytes=1024,
+                    screened_image_id="sha256:" + "1" * 64,
+                    screened_image_ref="registry.example/ditto:v16",
+                    screened_image_upload_id=uuid4(),
+                    screened_image_verified_at=now - timedelta(minutes=4),
+                    dataset_seed=42,
+                    dataset_sha256="2" * 64,
+                    dataset_run_size="full",
+                    dataset_seed_block=1000,
+                    dataset_seed_block_hash=_BLOCK,
+                )
+            )
+            await session.flush()
+            session.add(
+                BenchmarkDataset(
+                    agent_id=agent_id,
+                    bench_version=16,
+                    seed=42,
+                    sha256="2" * 64,
+                    run_size="full",
+                    seed_block=1000,
+                    seed_block_hash=_BLOCK,
+                )
+            )
+
+        async with session_maker() as session, session.begin():
+            queued_first = await prewarm_dueling_slices(session, now=now)
+        assert queued_first == 2
+
+        expected_seeds = {
+            derive_validator_seed(_BLOCK, agent_id, kp.ss58_address)
+            for kp in _KEYPAIRS[:2]
+        }
+        async with session_maker() as session:
+            rows = list(
+                await session.scalars(
+                    select(DuelingSlicePreparation).where(
+                        DuelingSlicePreparation.season_id == season_id
+                    )
+                )
+            )
+        assert {int(row.run_seed) for row in rows} == expected_seeds
+        assert all(
+            row.status == "pending" and row.requested_by == "prewarm" for row in rows
+        )
+
+        # Second pass is idempotent: zero duplicates inserted.
+        async with session_maker() as session, session.begin():
+            queued_second = await prewarm_dueling_slices(session, now=now)
+        assert queued_second == 0
+
+        # Backlog ceiling is respected.
+        async with session_maker() as session, session.begin():
+            for idx in range(MAX_PENDING_SLICES):
+                session.add(
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=season_id,
+                        run_seed=900_000 + idx,
+                        status="pending",
+                        attempts=0,
+                        requested_by="lease",
+                        created_at=now,
+                    )
+                )
+        async with session_maker() as session, session.begin():
+            queued_capped = await prewarm_dueling_slices(session, now=now)
+        assert queued_capped == 0

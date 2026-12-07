@@ -5,19 +5,68 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"sync"
+	"time"
 
 	"github.com/ditto-assistant/dittobench-datagen/challenge"
 	"github.com/ditto-assistant/dittobench-datagen/genrun"
 )
 
-// buildCacheSize bounds how many built generators serve keeps: a season's
-// five columns, the public default generator, and a season battery's
-// candidates. A Docker build is about a minute, a cached slice column a
-// single sandboxed run, so a season's binaries are built once and every
-// slice of the season reuses them (dueling-bench.md section 2, "Who
-// generates").
-const buildCacheSize = 24
+// buildCacheSize bounds how many built generators serve keeps across rounds,
+// dueling slices, and season batteries: a season's five columns, the public
+// default generator, a round's eight columns, and a season battery's
+// candidates. A Docker build is tens of seconds to a minute, while a cached
+// generation is a single sandboxed run, so binaries are built once and reused
+// across rounds and slices (dueling-bench.md section 2, "Who generates").
+const buildCacheSize = 48
+
+// maxColumnWorkers caps concurrent column/candidate builds and generations so
+// multi-column rounds, dueling slices, and batteries saturate available CPU
+// without starving the Docker daemon or hitting build timeouts from host load.
+const maxColumnWorkers = 4
+
+func columnConcurrency(items int) int {
+	if items <= 1 {
+		return 1
+	}
+	n := runtime.NumCPU()
+	if n < 1 {
+		n = 1
+	}
+	if n > maxColumnWorkers {
+		n = maxColumnWorkers
+	}
+	if items < n {
+		return items
+	}
+	return n
+}
+
+// firstOriginatingError selects the first real error from a slice of concurrent
+// worker errors. When one worker fails and cancels a shared child context,
+// earlier-indexed sibling workers may record context.Canceled; preferring a
+// non-cancellation error prevents a sibling cancellation from masking the
+// originating failure.
+func firstOriginatingError(parentCtx context.Context, errs []error) error {
+	var firstCancel error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, context.Canceled) {
+			if firstCancel == nil {
+				firstCancel = err
+			}
+			continue
+		}
+		return err
+	}
+	if firstCancel != nil {
+		return firstCancel
+	}
+	return parentCtx.Err()
+}
 
 // builtGenerator is one source archive's build. A generator's own failure
 // (an archive the contract refuses, a compile error) is recorded in Failure
@@ -29,26 +78,48 @@ type builtGenerator struct {
 	Prog genrun.Program
 	// TreeSHA256 is the archive's source tree digest (challenge.TreeDigest),
 	// the identity a season pins.
-	TreeSHA256 string
-	Failure    string
+	TreeSHA256      string
+	Failure         string
+	BuildDurationMS int64
+}
+
+type cacheEntry struct {
+	gen     *builtGenerator
+	refs    int
+	evicted bool
+}
+
+type inflightBuild struct {
+	done chan struct{}
+	err  error
 }
 
 // buildCache keeps built generators by source archive digest, least recently
-// used first out. serve is sequential, but the mutex keeps the cache safe for
-// any future concurrent caller.
+// used first out. Builds for distinct archives run concurrently without
+// holding the cache mutex; duplicate concurrent requests for the same digest
+// coalesce onto a single build. Entries are reference-counted so an LRU
+// eviction or Close never deletes a binary while a concurrent Generate is
+// still using it.
 type buildCache struct {
-	sb   genrun.Sandbox
-	max  int
-	mu   sync.Mutex
-	byID map[string]*builtGenerator
-	lru  []string // least recently used first
+	sb       genrun.Sandbox
+	max      int
+	mu       sync.Mutex
+	closed   bool
+	byID     map[string]*cacheEntry
+	inflight map[string]*inflightBuild
+	lru      []string // least recently used first
 }
 
 func newBuildCache(sb genrun.Sandbox, max int) *buildCache {
 	if max < 1 {
 		max = 1
 	}
-	return &buildCache{sb: sb, max: max, byID: map[string]*builtGenerator{}}
+	return &buildCache{
+		sb:       sb,
+		max:      max,
+		byID:     map[string]*cacheEntry{},
+		inflight: map[string]*inflightBuild{},
+	}
 }
 
 func (c *buildCache) touch(sum string) {
@@ -61,32 +132,98 @@ func (c *buildCache) touch(sum string) {
 	c.lru = append(c.lru, sum)
 }
 
-// get returns the build of raw, whose digest the caller already checked
-// against its pin. A returned error is never the generator's fault: a sandbox
-// failure or a cancelled context.
-func (c *buildCache) get(ctx context.Context, raw []byte) (*builtGenerator, error) {
-	sum := challenge.Digest(raw)
+func (c *buildCache) releaseEntry(entry *cacheEntry) {
+	var toClose genrun.Program
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if b, ok := c.byID[sum]; ok {
-		c.touch(sum)
-		return b, nil
+	entry.refs--
+	if entry.refs == 0 && entry.evicted && entry.gen != nil && entry.gen.Prog != nil {
+		toClose = entry.gen.Prog
+		entry.gen.Prog = nil
 	}
-	b, err := c.build(ctx, raw)
-	if err != nil {
-		return nil, err
+	c.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
 	}
-	c.byID[sum] = b
-	c.touch(sum)
-	for len(c.lru) > c.max {
-		old := c.lru[0]
-		c.lru = c.lru[1:]
-		if e := c.byID[old]; e != nil && e.Prog != nil {
-			_ = e.Prog.Close()
+}
+
+// acquire returns the build of raw and a release function that must be called
+// once the caller stops using b.Prog. A returned error is never the
+// generator's fault: a sandbox failure or a cancelled context.
+func (c *buildCache) acquire(ctx context.Context, raw []byte) (*builtGenerator, func(), error) {
+	sum := challenge.Digest(raw)
+	for {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return nil, nil, context.Canceled
 		}
-		delete(c.byID, old)
+		if entry, ok := c.byID[sum]; ok {
+			entry.refs++
+			c.touch(sum)
+			c.mu.Unlock()
+			var once sync.Once
+			return entry.gen, func() { once.Do(func() { c.releaseEntry(entry) }) }, nil
+		}
+		if in, ok := c.inflight[sum]; ok {
+			c.mu.Unlock()
+			select {
+			case <-in.done:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+			if in.err != nil {
+				return nil, nil, in.err
+			}
+			continue
+		}
+		in := &inflightBuild{done: make(chan struct{})}
+		c.inflight[sum] = in
+		c.mu.Unlock()
+
+		b, err := c.build(ctx, raw)
+
+		var toClose []genrun.Program
+		c.mu.Lock()
+		delete(c.inflight, sum)
+		if err != nil {
+			in.err = err
+			close(in.done)
+			c.mu.Unlock()
+			return nil, nil, err
+		}
+		if c.closed {
+			in.err = context.Canceled
+			close(in.done)
+			c.mu.Unlock()
+			if b.Prog != nil {
+				_ = b.Prog.Close()
+			}
+			return nil, nil, context.Canceled
+		}
+		entry := &cacheEntry{gen: b, refs: 1}
+		c.byID[sum] = entry
+		c.touch(sum)
+		for len(c.lru) > c.max {
+			old := c.lru[0]
+			c.lru = c.lru[1:]
+			if e := c.byID[old]; e != nil {
+				e.evicted = true
+				if e.refs == 0 && e.gen != nil && e.gen.Prog != nil {
+					toClose = append(toClose, e.gen.Prog)
+					e.gen.Prog = nil
+				}
+			}
+			delete(c.byID, old)
+		}
+		close(in.done)
+		c.mu.Unlock()
+
+		for _, prog := range toClose {
+			_ = prog.Close()
+		}
+		var once sync.Once
+		return entry.gen, func() { once.Do(func() { c.releaseEntry(entry) }) }, nil
 	}
-	return b, nil
 }
 
 func (c *buildCache) build(ctx context.Context, raw []byte) (*builtGenerator, error) {
@@ -104,30 +241,40 @@ func (c *buildCache) build(ctx context.Context, raw []byte) (*builtGenerator, er
 	if err != nil {
 		return &builtGenerator{Failure: "archive: " + err.Error()}, nil
 	}
+	start := time.Now()
 	prog, err := c.sb.Build(ctx, dir)
+	durMS := time.Since(start).Milliseconds()
 	if err != nil {
 		var gerr *genrun.GeneratorError
 		if errors.As(err, &gerr) && gerr.Reason == "timeout" {
 			return nil, fmt.Errorf("%w: generator build timed out (host load)", genrun.ErrSandbox)
 		}
 		if errors.As(err, &gerr) {
-			return &builtGenerator{TreeSHA256: info.TreeSHA256, Failure: gerr.Error()}, nil
+			return &builtGenerator{TreeSHA256: info.TreeSHA256, Failure: gerr.Error(), BuildDurationMS: durMS}, nil
 		}
 		return nil, err
 	}
-	return &builtGenerator{Prog: prog, TreeSHA256: info.TreeSHA256}, nil
+	return &builtGenerator{Prog: prog, TreeSHA256: info.TreeSHA256, BuildDurationMS: durMS}, nil
 }
 
-// Close releases every cached build.
+// Close releases every unreferenced cached build and marks any in-use build to
+// close as soon as its last caller finishes.
 func (c *buildCache) Close() {
+	var toClose []genrun.Program
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, b := range c.byID {
-		if b.Prog != nil {
-			_ = b.Prog.Close()
+	c.closed = true
+	for _, entry := range c.byID {
+		entry.evicted = true
+		if entry.refs == 0 && entry.gen != nil && entry.gen.Prog != nil {
+			toClose = append(toClose, entry.gen.Prog)
+			entry.gen.Prog = nil
 		}
 	}
-	c.byID, c.lru = map[string]*builtGenerator{}, nil
+	c.byID, c.lru = map[string]*cacheEntry{}, nil
+	c.mu.Unlock()
+	for _, prog := range toClose {
+		_ = prog.Close()
+	}
 }
 
 // generateValidated runs one request on a built generator and validates the
