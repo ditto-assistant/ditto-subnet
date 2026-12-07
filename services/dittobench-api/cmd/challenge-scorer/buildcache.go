@@ -43,6 +43,31 @@ func columnConcurrency(items int) int {
 	return n
 }
 
+// firstOriginatingError selects the first real error from a slice of concurrent
+// worker errors. When one worker fails and cancels a shared child context,
+// earlier-indexed sibling workers may record context.Canceled; preferring a
+// non-cancellation error prevents a sibling cancellation from masking the
+// originating failure.
+func firstOriginatingError(parentCtx context.Context, errs []error) error {
+	var firstCancel error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, context.Canceled) {
+			if firstCancel == nil {
+				firstCancel = err
+			}
+			continue
+		}
+		return err
+	}
+	if firstCancel != nil {
+		return firstCancel
+	}
+	return parentCtx.Err()
+}
+
 // builtGenerator is one source archive's build. A generator's own failure
 // (an archive the contract refuses, a compile error) is recorded in Failure
 // and cached like a success: rebuilding the same bytes fails the same way. A

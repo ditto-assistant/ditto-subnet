@@ -86,7 +86,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import defer
 
@@ -2751,6 +2751,18 @@ PREWARM_DUELING_SLICE_LIMIT = 32
 """Maximum new slice preparations one background pre-warm pass inserts."""
 PREWARM_DUELING_AGENT_LIMIT = 24
 """Top waiting agents inspected per open season during slice pre-warming."""
+# Transaction-scoped lock shared by every pending-slice admission writer
+# (resolve_dueling_slice and prewarm_dueling_slices) so concurrent admissions
+# cannot both observe stale pending counts and exceed MAX_PENDING_SLICES.
+_SLICE_ADMISSION_LOCK_KEY = 0x4455_454C_534C_4301  # "DUELSLC\x01"
+
+
+async def _lock_slice_admission(session: AsyncSession) -> None:
+    if session.get_bind().dialect.name == "postgresql":
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": _SLICE_ADMISSION_LOCK_KEY},
+        )
 
 
 async def prewarm_dueling_slices(
@@ -2789,6 +2801,7 @@ async def prewarm_dueling_slices(
     )
     if not seasons:
         return 0
+    await _lock_slice_admission(session)
     pending_count = int(
         await session.scalar(
             select(func.count())
@@ -3114,31 +3127,52 @@ async def resolve_dueling_slice(
             assert row.slice_sha256 is not None
             return DuelingLeaseSlice(season.id, row.slice_bytes, row.slice_sha256)
         if row is None:
-            pending = await session.scalar(
-                select(func.count())
-                .select_from(DuelingSlicePreparation)
-                .where(DuelingSlicePreparation.status.in_(("pending", "leased")))
-            )
-            if (pending or 0) >= MAX_PENDING_SLICES:
-                raise DuelingSliceUnavailable(
-                    "dueling slice preparation backlog is full", retry_after=60
-                )
-            await session.execute(
-                pg_insert(DuelingSlicePreparation)
-                .values(
-                    id=uuid4(),
-                    season_id=season.id,
-                    run_seed=run_seed,
-                    status="pending",
-                    attempts=0,
-                    requested_by="lease",
-                    created_at=now,
-                )
-                .on_conflict_do_nothing(
-                    constraint="dueling_slice_preparations_seed_key"
+            await _lock_slice_admission(session)
+            row = await session.scalar(
+                select(DuelingSlicePreparation).where(
+                    DuelingSlicePreparation.season_id == season.id,
+                    DuelingSlicePreparation.run_seed == run_seed,
                 )
             )
-            status = "pending"
+            if row is not None:
+                if row.status == "ready":
+                    if row.slice_bytes is None:
+                        raise DuelingSliceUnavailable(
+                            "dueling slice bytes were pruned; operator review required "
+                            "(list_dueling_slices)",
+                            retry_after=300,
+                        )
+                    assert row.slice_sha256 is not None
+                    return DuelingLeaseSlice(
+                        season.id, row.slice_bytes, row.slice_sha256
+                    )
+                status = row.status
+            else:
+                pending = await session.scalar(
+                    select(func.count())
+                    .select_from(DuelingSlicePreparation)
+                    .where(DuelingSlicePreparation.status.in_(("pending", "leased")))
+                )
+                if (pending or 0) >= MAX_PENDING_SLICES:
+                    raise DuelingSliceUnavailable(
+                        "dueling slice preparation backlog is full", retry_after=60
+                    )
+                await session.execute(
+                    pg_insert(DuelingSlicePreparation)
+                    .values(
+                        id=uuid4(),
+                        season_id=season.id,
+                        run_seed=run_seed,
+                        status="pending",
+                        attempts=0,
+                        requested_by="lease",
+                        created_at=now,
+                    )
+                    .on_conflict_do_nothing(
+                        constraint="dueling_slice_preparations_seed_key"
+                    )
+                )
+                status = "pending"
         else:
             status = row.status
     if status == "failed":

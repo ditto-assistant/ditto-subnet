@@ -240,3 +240,19 @@ func TestProcessRoundSharesBuildCacheAcrossColumnsAndRounds(t *testing.T) {
 		t.Fatalf("builds = %d, want 1 (shared across columns and rounds)", sb.count())
 	}
 }
+
+func TestFirstOriginatingErrorPrefersNonCancellation(t *testing.T) {
+	realErr := errors.New("sandbox fault on column c3")
+	got := firstOriginatingError(context.Background(), []error{
+		context.Canceled,
+		errors.Join(errors.New("column c1"), context.Canceled),
+		realErr,
+	})
+	if !errors.Is(got, realErr) {
+		t.Fatalf("got %v, want %v", got, realErr)
+	}
+	gotCancel := firstOriginatingError(context.Background(), []error{nil, context.Canceled})
+	if !errors.Is(gotCancel, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", gotCancel)
+	}
+}

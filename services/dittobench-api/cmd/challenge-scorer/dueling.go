@@ -323,10 +323,8 @@ func runBattery(ctx context.Context, cache *buildCache, w *duelingWork) (battery
 		}(i, c)
 	}
 	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return out, err
-		}
+	if err := firstOriginatingError(ctx, errs); err != nil {
+		return out, err
 	}
 	for _, res := range results {
 		log.Printf("dueling battery %s candidate %s: ok=%t %s", w.LeaseID, res.SubmissionID, res.OK, res.Error)
@@ -539,10 +537,8 @@ func buildSlice(ctx context.Context, cache *buildCache, spec sliceSpec) ([]slice
 		}(i, pin)
 	}
 	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return nil, nil, "", err
-		}
+	if err := firstOriginatingError(ctx, errs); err != nil {
+		return nil, nil, "", err
 	}
 	complete := true
 	for _, res := range results {

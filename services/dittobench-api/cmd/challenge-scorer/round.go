@@ -231,10 +231,8 @@ func generateRound(ctx context.Context, sb genrun.Sandbox, cache *buildCache, w 
 	}
 	wg.Wait()
 
-	for _, err := range errs {
-		if err != nil {
-			return out, err
-		}
+	if err := firstOriginatingError(ctx, errs); err != nil {
+		return out, err
 	}
 	packs := map[string][]byte{}
 	for i, res := range results {
