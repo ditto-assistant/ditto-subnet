@@ -2,6 +2,27 @@
 
 <!-- version list -->
 
+## v0.528.0 (2026-12-07)
+
+### Bug Fixes
+
+- **challenge**: Disable HTML escaping in dataset encoding and restore v13 contract vector tests
+  ([#3719](https://github.com/ditto-assistant/ditto-subnet/pull/3719),
+  [`145075b`](https://github.com/ditto-assistant/ditto-subnet/commit/145075bd3a72fa30b15f0b95f6ce6a5b30c76168))
+
+### Chores
+
+- **tests**: Prune redundant and dead tests across subnet suites
+  ([#3718](https://github.com/ditto-assistant/ditto-subnet/pull/3718),
+  [`7be875d`](https://github.com/ditto-assistant/ditto-subnet/commit/7be875d5b1389ceb7bd43d216b1b91959a776d5c))
+
+### Features
+
+- **aws-fast-executor**: Upgrade CPM span packer to v2-r16-warm
+  ([#3717](https://github.com/ditto-assistant/ditto-subnet/pull/3717),
+  [`b7a94ba`](https://github.com/ditto-assistant/ditto-subnet/commit/b7a94baa0294b6a68756791214fa1d595dba26a5))
+
+
 ## v0.527.0 (2026-12-05)
 
 ### Bug Fixes
