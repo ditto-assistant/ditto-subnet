@@ -3839,9 +3839,10 @@ class TestDuelingWorkKindFilterAndSlicePrewarm:
             queued_second = await prewarm_dueling_slices(session, now=now)
         assert queued_second == 0
 
-        # Backlog ceiling is respected.
+        # Backlog ceiling is respected: prewarm caps at half MAX_PENDING_SLICES
+        # so on-demand validator leases always retain admission headroom.
         async with session_maker() as session, session.begin():
-            for idx in range(MAX_PENDING_SLICES):
+            for idx in range(MAX_PENDING_SLICES // 2):
                 session.add(
                     DuelingSlicePreparation(
                         id=uuid4(),
@@ -3856,3 +3857,111 @@ class TestDuelingWorkKindFilterAndSlicePrewarm:
         async with session_maker() as session, session.begin():
             queued_capped = await prewarm_dueling_slices(session, now=now)
         assert queued_capped == 0
+
+    async def test_closed_season_pending_slices_are_pruned_and_never_leased(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from ditto.api_server.dueling_seasons import (
+            _open_pending_slice_count,
+            _prune_closed_season_pending_slices,
+            lease_slice_work,
+        )
+
+        now = datetime.now(UTC)
+        closed_id = uuid4()
+        open_id = uuid4()
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="",
+            salt="def-closed-prune",
+            public_default=True,
+        )
+        col = {
+            "column_id": "c0",
+            "submission_id": str(default.submission_id),
+            "miner_hotkey": default.miner_hotkey,
+            "owner_key": "",
+            "source_sha256": default.source_sha256,
+            "grading_bench_version": 16,
+            "public_default": True,
+        }
+        fb = {
+            "submission_id": str(default.submission_id),
+            "miner_hotkey": default.miner_hotkey,
+            "source_sha256": default.source_sha256,
+        }
+        async with session_maker() as session, session.begin():
+            session.add_all(
+                [
+                    DuelingSeason(
+                        id=closed_id,
+                        bench_version=16,
+                        season_index=50,
+                        shadow=False,
+                        status="closed",
+                        commitment="a" * 64,
+                        secret=b"\x01" * 32,
+                        anchor_block=200,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="b" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=5),
+                        opened_at=now - timedelta(hours=5),
+                        closed_at=now - timedelta(hours=1),
+                        rounds_per_season=1,
+                        closes_at_round=51,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                    DuelingSeason(
+                        id=open_id,
+                        bench_version=16,
+                        season_index=51,
+                        shadow=False,
+                        status="open",
+                        commitment="c" * 64,
+                        secret=b"\x02" * 32,
+                        anchor_block=201,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="d" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=1),
+                        opened_at=now - timedelta(hours=1),
+                        rounds_per_season=1,
+                        closes_at_round=52,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=closed_id,
+                        run_seed=111,
+                        status="pending",
+                        attempts=0,
+                        requested_by="prewarm",
+                        created_at=now - timedelta(hours=2),
+                    ),
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=open_id,
+                        run_seed=222,
+                        status="pending",
+                        attempts=0,
+                        requested_by="lease",
+                        created_at=now - timedelta(minutes=1),
+                    ),
+                ]
+            )
+
+        async with session_maker() as session, session.begin():
+            assert await _open_pending_slice_count(session) == 1
+            work = await lease_slice_work(session, now=now)
+            assert work is not None
+            assert work.season_id == open_id
+            assert work.run_seed == 222
+            pruned = await _prune_closed_season_pending_slices(session)
+            assert pruned == 1
