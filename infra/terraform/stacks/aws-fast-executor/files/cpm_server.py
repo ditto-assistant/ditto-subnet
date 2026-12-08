@@ -428,7 +428,34 @@ def _install_triton_gdn_kernel(mq) -> bool:
         )
     except Exception:
         return False
-    mq.torch_chunk_gated_delta_rule = chunk_gated_delta_rule
+
+    def _triton_chunk_gated_delta_rule(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        chunk_size=64,
+        initial_state=None,
+        output_final_state=False,
+        use_qk_l2norm_in_kernel=False,
+        cu_seqlens=None,
+        **_ignored,
+    ):
+        del chunk_size  # Triton kernel fixes chunk_size=64 internally
+        return chunk_gated_delta_rule(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+
+    mq.torch_chunk_gated_delta_rule = _triton_chunk_gated_delta_rule
     return True
 
 
