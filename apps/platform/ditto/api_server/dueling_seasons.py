@@ -1827,6 +1827,48 @@ async def successor_blocker(
     _columns, fallback = await freeze_columns(session, successor)
     if isinstance(fallback, str):
         return fallback, successor
+    # Do not rotate out an authoritative season when it has zero accepted scores
+    # yet while the prior season still holds the live board: advancing the
+    # two-season window then drops every board entry at once (burning 70% of
+    # emissions and leaving generator rounds with 0 panel agents).
+    if not season.shadow:
+        from ditto.db.models import Score
+
+        current_scores = await session.scalar(
+            select(Score.agent_id)
+            .where(
+                Score.bench_version == season.bench_version,
+                Score.dueling_season_id == season.id,
+            )
+            .limit(1)
+        )
+        if current_scores is None:
+            prior_season_id = await session.scalar(
+                select(DuelingSeason.id)
+                .where(
+                    DuelingSeason.bench_version == season.bench_version,
+                    DuelingSeason.shadow.is_(False),
+                    DuelingSeason.status.in_(("closed", "revealed")),
+                    DuelingSeason.season_index < season.season_index,
+                )
+                .order_by(DuelingSeason.season_index.desc())
+                .limit(1)
+            )
+            if prior_season_id is not None:
+                prior_scores = await session.scalar(
+                    select(Score.agent_id)
+                    .where(
+                        Score.bench_version == season.bench_version,
+                        Score.dueling_season_id == prior_season_id,
+                    )
+                    .limit(1)
+                )
+                if prior_scores is not None:
+                    return (
+                        "closing would empty the authoritative board "
+                        "(no accepted scores in the open season yet)",
+                        successor,
+                    )
     return None, successor
 
 
@@ -2026,6 +2068,15 @@ async def advance_seasons(
             notes.append(
                 f"season {season.season_index} v{season.bench_version}: closed"
             )
+
+    # Drop unleased pending slice preparations belonging to closed/revealed/void
+    # seasons so they never crowd out the open season's pending cap or waste
+    # scorer capacity after a season rotates.
+    pruned = await _prune_closed_season_pending_slices(session)
+    if pruned:
+        notes.append(
+            f"dueling slices: pruned {pruned} stale closed-season pending slice(s)"
+        )
 
     # 2. Reveal closed seasons past the privacy window (counted in epochs).
     for season in await session.scalars(
@@ -2235,20 +2286,60 @@ def _b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
+async def _prune_closed_season_pending_slices(session: AsyncSession) -> int:
+    """Remove unleased pending slice rows for non-open seasons.
+
+    Once a season closes, no new validator lease can use its unbuilt slices;
+    leaving them pending wastes scorer capacity ahead of the open season and
+    fills :data:`MAX_PENDING_SLICES`.
+    """
+    closed_ids = select(DuelingSeason.id).where(DuelingSeason.status != "open")
+    deleted = list(
+        await session.scalars(
+            delete(DuelingSlicePreparation)
+            .where(
+                DuelingSlicePreparation.season_id.in_(closed_ids),
+                DuelingSlicePreparation.status == "pending",
+                DuelingSlicePreparation.attempts == 0,
+            )
+            .returning(DuelingSlicePreparation.id)
+        )
+    )
+    return len(deleted)
+
+
+async def _open_pending_slice_count(session: AsyncSession) -> int:
+    """Pending or leased slice preparations belonging to currently open seasons."""
+    return int(
+        await session.scalar(
+            select(func.count())
+            .select_from(DuelingSlicePreparation)
+            .join(DuelingSeason, DuelingSeason.id == DuelingSlicePreparation.season_id)
+            .where(
+                DuelingSeason.status == "open",
+                DuelingSlicePreparation.status.in_(("pending", "leased")),
+            )
+        )
+        or 0
+    )
+
+
 async def lease_slice_work(
     session: AsyncSession, *, now: datetime
 ) -> DuelingWork | None:
-    """Lease the oldest slice preparation waiting for the scorer."""
+    """Lease the oldest slice preparation waiting for an open season."""
     row = await session.scalar(
         select(DuelingSlicePreparation)
+        .join(DuelingSeason, DuelingSeason.id == DuelingSlicePreparation.season_id)
         .where(
+            DuelingSeason.status == "open",
             DuelingSlicePreparation.status.in_(("pending", "leased")),
             (DuelingSlicePreparation.lease_expires_at.is_(None))
             | (DuelingSlicePreparation.lease_expires_at <= now),
         )
         .order_by(DuelingSlicePreparation.created_at)
         .limit(1)
-        .with_for_update(skip_locked=True)
+        .with_for_update(of=DuelingSlicePreparation, skip_locked=True)
     )
     if row is None:
         return None
@@ -2747,8 +2838,11 @@ MAX_PENDING_SLICES = 64
 """Bounded admission: preparations the scorer has not finished, across
 seasons. A slice is seconds of generator CPU, so this caps a stuck scorer's
 backlog, not spend."""
-PREWARM_DUELING_SLICE_LIMIT = 32
+PREWARM_DUELING_SLICE_LIMIT = 16
 """Maximum new slice preparations one background pre-warm pass inserts."""
+PREWARM_DUELING_PENDING_CAP = MAX_PENDING_SLICES // 2
+"""Soft cap for background pre-warming so on-demand validator leases always
+keep half of :data:`MAX_PENDING_SLICES` as guaranteed admission headroom."""
 PREWARM_DUELING_AGENT_LIMIT = 24
 """Top waiting agents inspected per open season during slice pre-warming."""
 # Transaction-scoped lock shared by every pending-slice admission writer
@@ -2802,15 +2896,9 @@ async def prewarm_dueling_slices(
     if not seasons:
         return 0
     await _lock_slice_admission(session)
-    pending_count = int(
-        await session.scalar(
-            select(func.count())
-            .select_from(DuelingSlicePreparation)
-            .where(DuelingSlicePreparation.status.in_(("pending", "leased")))
-        )
-        or 0
-    )
-    remaining = min(max_new, MAX_PENDING_SLICES - pending_count)
+    await _prune_closed_season_pending_slices(session)
+    pending_count = await _open_pending_slice_count(session)
+    remaining = min(max_new, PREWARM_DUELING_PENDING_CAP - pending_count)
     if remaining <= 0:
         return 0
 
@@ -3148,12 +3236,8 @@ async def resolve_dueling_slice(
                     )
                 status = row.status
             else:
-                pending = await session.scalar(
-                    select(func.count())
-                    .select_from(DuelingSlicePreparation)
-                    .where(DuelingSlicePreparation.status.in_(("pending", "leased")))
-                )
-                if (pending or 0) >= MAX_PENDING_SLICES:
+                pending = await _open_pending_slice_count(session)
+                if pending >= MAX_PENDING_SLICES:
                     raise DuelingSliceUnavailable(
                         "dueling slice preparation backlog is full", retry_after=60
                     )
