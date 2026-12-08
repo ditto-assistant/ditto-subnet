@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.528.3 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Prioritize live slice leases, eliminate rotation head-of-line blocking, and prewarm
+  rotation retests ([#3726](https://github.com/ditto-assistant/ditto-subnet/pull/3726),
+  [`74b30a2`](https://github.com/ditto-assistant/ditto-subnet/commit/74b30a2f8796da035f691b0de3e167c7baf7daaf))
+
+### Performance Improvements
+
+- **aws-fast-executor**: Enable vLLM Triton GatedDeltaNet kernel in CPM server
+  ([#3725](https://github.com/ditto-assistant/ditto-subnet/pull/3725),
+  [`227b79c`](https://github.com/ditto-assistant/ditto-subnet/commit/227b79c815b32d16fb52c2964e8a20dadb34e695))
+
+
 ## v0.528.2 (2026-12-08)
 
 ### Bug Fixes
