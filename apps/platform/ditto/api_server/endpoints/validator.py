@@ -8609,6 +8609,17 @@ async def submit_score(
                             withdrawal.kind,
                             withdrawal.detail,
                         )
+                    if is_dueling_bench_version(ticket.bench_version):
+                        from ditto.api_server.dueling_seasons import (
+                            queue_stale_quorum_retests,
+                        )
+
+                        await queue_stale_quorum_retests(
+                            session,
+                            agent_id=agent_id,
+                            bench_version=ticket.bench_version,
+                            now=audit_now,
+                        )
                 # Reproduce-under-transform audit (v3 Part A). A share of every
                 # run's cases is re-asked under a transform derived from the
                 # block-hash-seeded dataset seed, which postdates the commit; the

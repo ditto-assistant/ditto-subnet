@@ -4141,3 +4141,179 @@ class TestDuelingWorkKindFilterAndSlicePrewarm:
             assert first is not None and first.run_seed == 300
             assert second is not None and second.run_seed == 200
             assert third is not None and third.run_seed == 100
+
+    async def test_queue_stale_quorum_retests_refreshes_only_expired_season_scores(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Finalizing with 1 score from an expired season and 2 inside the
+        active 2-season window must queue a free rotation re-test ONLY for the
+        expired-season validator, while an agent with 3/3 in-window scores is
+        skipped."""
+        from ditto.api_server.dueling_seasons import queue_stale_quorum_retests
+        from ditto.db.models import Score, ScoreAuditEntry
+        from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED
+        from ditto.db.queries.score_retests import (
+            CATCH_UP_SOURCE_STALE_QUORUM,
+            DUELING_ROTATION_RETEST_BASIS,
+        )
+
+        now = datetime.now(UTC)
+        expired_id, prior_id, open_id = uuid4(), uuid4(), uuid4()
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="",
+            salt="def-stale-quorum",
+            public_default=True,
+        )
+        col = {
+            "column_id": "c0",
+            "submission_id": str(default.submission_id),
+            "miner_hotkey": default.miner_hotkey,
+            "owner_key": "",
+            "source_sha256": default.source_sha256,
+            "grading_bench_version": 16,
+            "public_default": True,
+        }
+        fb = {
+            "submission_id": str(default.submission_id),
+            "miner_hotkey": default.miner_hotkey,
+            "source_sha256": default.source_sha256,
+        }
+        stale_agent = await _seed_agent(session_maker, 910)
+        fresh_agent = await _seed_agent(session_maker, 911)
+        async with session_maker() as session, session.begin():
+            session.add_all(
+                [
+                    DuelingSeason(
+                        id=expired_id,
+                        bench_version=16,
+                        season_index=70,
+                        shadow=False,
+                        status="closed",
+                        commitment="a" * 64,
+                        secret=b"\x01" * 32,
+                        anchor_block=300,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="b" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=12),
+                        opened_at=now - timedelta(hours=12),
+                        closed_at=now - timedelta(hours=8),
+                        rounds_per_season=1,
+                        closes_at_round=71,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                    DuelingSeason(
+                        id=prior_id,
+                        bench_version=16,
+                        season_index=71,
+                        shadow=False,
+                        status="closed",
+                        commitment="c" * 64,
+                        secret=b"\x02" * 32,
+                        anchor_block=310,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="d" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=8),
+                        opened_at=now - timedelta(hours=8),
+                        closed_at=now - timedelta(hours=4),
+                        rounds_per_season=1,
+                        closes_at_round=72,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                    DuelingSeason(
+                        id=open_id,
+                        bench_version=16,
+                        season_index=72,
+                        shadow=False,
+                        status="open",
+                        commitment="e" * 64,
+                        secret=b"\x03" * 32,
+                        anchor_block=320,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="f" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=4),
+                        opened_at=now - timedelta(hours=4),
+                        rounds_per_season=1,
+                        closes_at_round=73,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                ]
+            )
+            for idx, (hk, sid) in enumerate(
+                [("5ValA", expired_id), ("5ValB", prior_id), ("5ValC", open_id)]
+            ):
+                session.add(
+                    Score(
+                        agent_id=stale_agent,
+                        validator_hotkey=hk,
+                        bench_version=16,
+                        run_id=f"stale-{idx}",
+                        composite=0.75,
+                        memory_mean=0.75,
+                        tool_mean=0.75,
+                        median_ms=100,
+                        n=100,
+                        seed=1000 + idx,
+                        signature="0x" + "00" * 64,
+                        dueling_season_id=sid,
+                        generated_at=now - timedelta(hours=1),
+                    )
+                )
+            for idx, (hk, sid) in enumerate(
+                [("5ValA", prior_id), ("5ValB", open_id), ("5ValC", open_id)]
+            ):
+                session.add(
+                    Score(
+                        agent_id=fresh_agent,
+                        validator_hotkey=hk,
+                        bench_version=16,
+                        run_id=f"fresh-{idx}",
+                        composite=0.72,
+                        memory_mean=0.72,
+                        tool_mean=0.72,
+                        median_ms=100,
+                        n=100,
+                        seed=2000 + idx,
+                        signature="0x" + "00" * 64,
+                        dueling_season_id=sid,
+                        generated_at=now - timedelta(hours=1),
+                    )
+                )
+
+        async with session_maker() as session, session.begin():
+            stale_rec = await queue_stale_quorum_retests(
+                session, agent_id=stale_agent, bench_version=16, now=now
+            )
+            fresh_rec = await queue_stale_quorum_retests(
+                session, agent_id=fresh_agent, bench_version=16, now=now
+            )
+            entries = list(
+                await session.scalars(
+                    select(ScoreAuditEntry).where(
+                        ScoreAuditEntry.agent_id == stale_agent,
+                        ScoreAuditEntry.event == EVENT_SCORE_RETEST_QUEUED,
+                    )
+                )
+            )
+        assert stale_rec["queued"] == 1
+        assert stale_rec["already_current"] == 2
+        assert stale_rec["catch_up_source"] == CATCH_UP_SOURCE_STALE_QUORUM
+        assert fresh_rec["queued"] == 0
+        assert (
+            fresh_rec["skipped"] == "quorum is already inside the active season window"
+        )
+        assert len(entries) == 1
+        assert entries[0].validator_hotkey == "5ValA"
+        assert entries[0].payload["basis"] == DUELING_ROTATION_RETEST_BASIS
+        assert entries[0].payload["catch_up_source"] == CATCH_UP_SOURCE_STALE_QUORUM
