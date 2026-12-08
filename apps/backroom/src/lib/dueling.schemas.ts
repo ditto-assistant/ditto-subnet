@@ -186,7 +186,7 @@ export const duelingSlicesSchema = z.object({
 })
 
 // Each pinned generator's source release (bench v16+): release_at =
-// max(reveal of the last season that pinned it, close of the first season that
+// max(reveal of the first season that pinned it, close of the first season that
 // pinned it + embargo_hours); released once due while the policy publishes.
 export const generatorSourceReleaseStatus = z.enum([
   'waiting_close', 'waiting_reveal', 'embargoed', 'due', 'withheld', 'released',
@@ -204,6 +204,7 @@ export const generatorSourceReleasesSchema = z.object({
     last_season_id: uuid,
     seasons: z.number().int(),
     first_closed_at: nullableString,
+    first_revealed_at: nullableString.optional().default(null),
     last_revealed_at: nullableString,
     embargo_hours: z.number().int(),
     disclosure: z.string(),

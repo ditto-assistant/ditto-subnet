@@ -15725,13 +15725,13 @@ class GeneratorSourceRelease(Base):
     (``dueling-bench.md`` section 2, "Delayed reproducibility"). One row per
     pinned submission, recomputed on every season tick:
 
-    ``release_at = max(revealed_at of the last season that pinned it,
+    ``release_at = max(revealed_at of the first season that pinned it,
     closed_at of the first season that pinned it + embargo_hours)``
 
-    Null while either input is unknown (a pinning season still open or not
-    yet revealed). ``released_at`` is set once, the first tick at or after
-    ``release_at`` while the source release policy discloses; a released row
-    never un-releases. The public default generator is already public and
+    Null while either input is unknown (the first pinning season is still open
+    or not yet revealed). ``released_at`` is set once, the first tick at or
+    after ``release_at`` while the source release policy discloses; a released
+    row never un-releases. The public default generator is already public and
     never gets a row.
     """
 

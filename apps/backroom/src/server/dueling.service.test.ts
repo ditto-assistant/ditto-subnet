@@ -75,7 +75,32 @@ describe('dueling season tools', () => {
         } : season)
       }
       if (url.includes('/dueling/source-releases')) {
-        return Response.json({ items: [], counts: { released: 1, embargoed: 2 } })
+        return Response.json({
+          items: [
+            {
+              submission_id: '7b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e',
+              miner_hotkey: '5Generator',
+              owner_key: 'coldkey:gen',
+              tree_sha256: 'a'.repeat(64),
+              source_sha256: 'b'.repeat(64),
+              bench_version: 19,
+              first_season_id: SEASON,
+              last_season_id: SEASON,
+              seasons: 4,
+              first_closed_at: '2026-12-05T11:13:00Z',
+              first_revealed_at: '2026-12-05T18:25:00Z',
+              last_revealed_at: null,
+              embargo_hours: 48,
+              disclosure: 'public',
+              release_at: '2026-12-07T11:13:00Z',
+              released_at: null,
+              scorer_version: 'v1',
+              status: 'embargoed',
+              updated_at: '2026-12-06T00:00:00Z',
+            },
+          ],
+          counts: { released: 1, embargoed: 2 },
+        })
       }
       if (url.includes('/dueling/slices')) {
         return Response.json({ slices: [], counts: { ready: 2 }, latency_p50_seconds: 12, latency_p95_seconds: 40 })
@@ -98,7 +123,14 @@ describe('dueling season tools', () => {
       expect(json(await client.callTool({ name: 'list_dueling_slices', arguments: { seasonId: SEASON, status: 'ready' } })))
         .toMatchObject({ counts: { ready: 2 } })
       expect(json(await client.callTool({ name: 'list_generator_source_releases', arguments: { status: 'embargoed' } })))
-        .toMatchObject({ counts: { released: 1, embargoed: 2 } })
+        .toMatchObject({
+          counts: { released: 1, embargoed: 2 },
+          items: [{
+            first_revealed_at: '2026-12-05T18:25:00Z',
+            last_revealed_at: null,
+            status: 'embargoed',
+          }],
+        })
       const [releasesUrl] = fetchMock.mock.calls.find(([url]) => String(url).includes('/source-releases')) as [string]
       expect(releasesUrl).toContain('status=embargoed')
       const [slicesUrl] = fetchMock.mock.calls.find(([url]) => String(url).includes('/slices')) as [string]
