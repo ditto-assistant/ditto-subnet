@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.528.5 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Refresh expired-season scores when an agent finalizes across a 3-season gap
+  ([#3728](https://github.com/ditto-assistant/ditto-subnet/pull/3728),
+  [`861e7d8`](https://github.com/ditto-assistant/ditto-subnet/commit/861e7d8be738dec7bf2eb6b64e1991fe4f987ef2))
+
+
 ## v0.528.4 (2026-12-08)
 
 ### Performance Improvements
