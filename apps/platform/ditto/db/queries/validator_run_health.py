@@ -46,6 +46,10 @@ from sqlalchemy.orm import aliased
 
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.db.models import Score, ValidatorTicket
+from ditto.db.queries.retry_state import (
+    ADMISSION_DETAIL_PREFIX,
+    is_agent_attributable_failure_detail,
+)
 
 RUN_HEALTH_WINDOW = timedelta(hours=48)
 """How far back run health looks: long enough for a validator on a three-way
@@ -76,9 +80,12 @@ SEED_DEADLINE_EXCEEDED = "seed_deadline_exceeded"
 
 RunHealthReason = Literal["slow_runs", "peer_scored_expiries", "seed_deadline_expiries"]
 
-# Failure details whose cause is not the host: a fleet condition the platform
-# itself recorded, or a verdict the agent owns. Relay causes are stored either
-# bare or as ``{code}:{cause}``; both spellings are matched on the cause.
+# Fleet causes the platform itself names on an expired ticket, and the one
+# agent verdict retry_state does not own. Agent-owned verdicts (a spent
+# allowance, its own OOM, a refused request) come from
+# :func:`is_agent_attributable_failure_detail`, so the taxonomy has one home.
+# Relay causes are stored either bare or as ``{code}:{cause}``; both spellings
+# are matched on the cause.
 _NOT_HOST_CAUSES = frozenset(
     {
         "provider_outage_parked",
@@ -86,21 +93,36 @@ _NOT_HOST_CAUSES = frozenset(
         "provider_recovery_exhausted",
         "grant_decline_evidence_mismatch",
         "budget_evidence_absent",
-        "inference_allowance_exhausted",
-        "inference_request_rejected",
-        "model_inference_required",
-        "harness_oom",
+        # The platform-hosted embedding route failed or could not prove delivery.
+        "embedding_provider_unavailable",
+        # The platform never finished proving the route disposition.
+        "route_proof_unavailable",
         "harness_oom_grace",
     }
 )
+
+
+def _cause(failure_detail: str) -> str:
+    """The cause half of a ``{code}:{cause}`` detail, or the bare detail."""
+    return failure_detail.split(":", 1)[-1]
 
 
 def counts_against_host(failure_detail: str | None) -> bool:
     """Whether a dropped lease's recorded cause can be the validator host's."""
     if failure_detail is None:
         return True
-    cause = failure_detail.split(":", 1)[-1]
-    return failure_detail not in _NOT_HOST_CAUSES and cause not in _NOT_HOST_CAUSES
+    if is_agent_attributable_failure_detail(failure_detail):
+        return False
+    if failure_detail.startswith(ADMISSION_DETAIL_PREFIX):
+        # The relay refused a request before reservation. retry_state owns the
+        # miner half of that taxonomy; the rest (stale_session,
+        # grant_not_servable, grant_rate_denied, platform_capacity,
+        # provider_failure) is the platform's own refusal. Neither is the host.
+        return False
+    return (
+        failure_detail not in _NOT_HOST_CAUSES
+        and _cause(failure_detail) not in _NOT_HOST_CAUSES
+    )
 
 
 @dataclass(frozen=True)
@@ -161,7 +183,7 @@ def summarize_run_health(
         if not counts_against_host(drop.failure_detail):
             continue
         dropped[drop.validator_hotkey] += 1
-        if drop.failure_detail == SEED_DEADLINE_EXCEEDED:
+        if _cause(drop.failure_detail or "") == SEED_DEADLINE_EXCEEDED:
             seed_stalls[drop.validator_hotkey] += 1
 
     out: dict[str, ValidatorRunHealthRow] = {}

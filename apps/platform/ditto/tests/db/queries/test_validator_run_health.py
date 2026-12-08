@@ -92,3 +92,50 @@ def test_counts_against_host_matches_bare_and_prefixed_causes() -> None:
     assert not counts_against_host("provider_outage_parked")
     assert not counts_against_host("model_relay_unavailable:inference_lane_saturated")
     assert not counts_against_host("inference_allowance_exhausted")
+
+
+def test_suffixed_admission_refusals_are_never_the_hosts() -> None:
+    # dittobench.py stores the dominant admission code as a suffix. The miner
+    # codes are the agent's (retry_state's taxonomy); the rest are the
+    # platform's own refusals. Neither is a host drop.
+    for code in (
+        "request_too_large",
+        "invalid_json",
+        "invalid_schema",
+        "model_not_allowed",
+        "stale_session",
+        "grant_not_servable",
+        "grant_rate_denied",
+        "platform_capacity",
+        "provider_failure",
+    ):
+        assert not counts_against_host(f"inference_request_rejected:{code}"), code
+    assert not counts_against_host("inference_request_rejected")
+    assert not counts_against_host("model_inference_required")
+    assert not counts_against_host("harness_oom")
+
+
+def test_platform_owned_no_fault_details_are_not_host_drops() -> None:
+    assert not counts_against_host("embedding_provider_unavailable")
+    assert not counts_against_host("route_proof_unavailable")
+    # An embedding-route outage that hits several hosts flags none of them.
+    runs = [run for _ in range(6) for run in _runs(uuid4(), 600.0, 600.0)]
+    drops = [
+        DroppedLease(hotkey, uuid4(), "embedding_provider_unavailable")
+        for hotkey in (_SLOW, _PEER_A, _PEER_B)
+        for _ in range(3)
+    ]
+    health = summarize_run_health(runs, drops)
+    assert all(row.dropped_leases == 0 for row in health.values())
+    assert all(row.reasons == [] for row in health.values())
+
+
+def test_seed_stalls_read_the_same_spellings_as_host_drops() -> None:
+    drops = [
+        DroppedLease(_SLOW, uuid4(), "seed_deadline_exceeded"),
+        DroppedLease(_SLOW, uuid4(), "scorer_failure:seed_deadline_exceeded"),
+    ]
+    health = summarize_run_health([], drops)[_SLOW]
+    assert health.dropped_leases == 2
+    assert health.seed_deadline_expiries == 2
+    assert health.reasons == ["seed_deadline_expiries"]
