@@ -88,7 +88,7 @@ func scoreToolCaseV13(c protocol.ToolCase, resp protocol.RunResponse, ok bool, o
 		Relation:        c.TwinRelation,
 	}
 	if !ok {
-		cs.Notes = append(cs.Notes, "no response from harness (error or timeout)")
+		cs.Notes = append(cs.Notes, UndeliveredNote)
 		cs.Score = 0
 		return cs
 	}
