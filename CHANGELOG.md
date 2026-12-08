@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.528.4 (2026-12-08)
+
+### Performance Improvements
+
+- **dueling**: Pre-skip promoted pending rotation slices and make priority promotion atomic
+  ([#3727](https://github.com/ditto-assistant/ditto-subnet/pull/3727),
+  [`0487540`](https://github.com/ditto-assistant/ditto-subnet/commit/0487540d72585e2ad0ba272b65e08420da238135))
+
+
 ## v0.528.3 (2026-12-08)
 
 ### Bug Fixes
