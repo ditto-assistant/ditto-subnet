@@ -86,7 +86,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import and_, case, delete, func, or_, select, text
+from sqlalchemy import and_, case, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import defer
 
@@ -2941,9 +2941,17 @@ async def prewarm_dueling_slices(
     from ditto.db.queries.tickets import SCORING_QUORUM
 
     heartbeats = list(await session.scalars(select(ValidatorHeartbeat)))
+    from ditto.api_server.rotation_duel_seeds import rotation_seeds_active
+    from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED
+    from ditto.db.queries.score_retests import (
+        DUELING_ROTATION_RETEST_BASIS,
+        latest_retest_events_for_validator,
+    )
+
     retest_settings = settings_from_row(
         await latest_continual_retest_settings_revision(session)
     )
+    retest_events_cache: dict[str, dict[UUID, Any]] = {}
     inserted_total = 0
 
     for season in seasons:
@@ -2957,6 +2965,7 @@ async def prewarm_dueling_slices(
         duel_count = season_duel_seed_count(
             retest_settings, bench_version=bench_version
         )
+        season_anchor_pinned = False
         if duel_count is not None and not season.shadow:
             season_key = await anchor_season_key(session, bench_version)
             anchor = await session.scalar(
@@ -2973,6 +2982,7 @@ async def prewarm_dueling_slices(
                 .limit(1)
             )
             if anchor is not None and anchor.anchor_block_hash is not None:
+                season_anchor_pinned = True
                 for seed_value in season_duel_seeds(
                     anchor.champion_agent_id,
                     version=bench_version,
@@ -2993,26 +3003,35 @@ async def prewarm_dueling_slices(
             if heartbeat_supports_version(hb, now=now, version=bench_version)
         )
         if capable_hotkeys:
-            from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED
-            from ditto.db.queries.score_retests import (
-                DUELING_ROTATION_RETEST_BASIS,
-                latest_retest_events_for_validator,
-            )
-
-            rotation_pairs: list[tuple[UUID, str]] = []
-            season_id_str = str(season.id)
-            for validator_hotkey in capable_hotkeys:
-                latest_retests = await latest_retest_events_for_validator(
-                    session, validator_hotkey=validator_hotkey
+            # Canonical rotation seeds are only needed when season-anchor duel
+            # seeds are not serving this season's rotation retests.
+            prewarm_canonical_rotations = (
+                season.shadow
+                or not season_anchor_pinned
+                or not rotation_seeds_active(
+                    retest_settings, bench_version=bench_version
                 )
-                for entry in latest_retests.values():
-                    if (
-                        entry.event == EVENT_SCORE_RETEST_QUEUED
-                        and entry.payload.get("basis") == DUELING_ROTATION_RETEST_BASIS
-                        and int(entry.payload.get("bench_version", -1)) == bench_version
-                        and entry.payload.get("dueling_season_id") == season_id_str
-                    ):
-                        rotation_pairs.append((entry.agent_id, validator_hotkey))
+            )
+            rotation_pairs: list[tuple[UUID, str]] = []
+            if prewarm_canonical_rotations:
+                season_id_str = str(season.id)
+                for validator_hotkey in capable_hotkeys:
+                    if validator_hotkey not in retest_events_cache:
+                        retest_events_cache[
+                            validator_hotkey
+                        ] = await latest_retest_events_for_validator(
+                            session, validator_hotkey=validator_hotkey
+                        )
+                    for entry in retest_events_cache[validator_hotkey].values():
+                        if (
+                            entry.event == EVENT_SCORE_RETEST_QUEUED
+                            and entry.payload.get("basis")
+                            == DUELING_ROTATION_RETEST_BASIS
+                            and int(entry.payload.get("bench_version", -1))
+                            == bench_version
+                            and entry.payload.get("dueling_season_id") == season_id_str
+                        ):
+                            rotation_pairs.append((entry.agent_id, validator_hotkey))
             if rotation_pairs:
                 rot_agent_ids = list({aid for aid, _ in rotation_pairs})
                 rot_hashes: dict[UUID, str] = {}
@@ -3220,14 +3239,37 @@ class DuelingSliceUnavailable(Exception):
         self.retry_after = retry_after
 
 
-def _promote_slice_request(row: DuelingSlicePreparation, target: str) -> None:
-    """Upgrade a pending slice's ``requested_by`` priority when live demand hits it."""
+async def _promote_slice_request(
+    session: AsyncSession, row: DuelingSlicePreparation, target: str
+) -> None:
+    """Atomically upgrade a pending slice's ``requested_by`` priority."""
     if row.status != "pending":
         return
-    if target == "lease_priority" and row.requested_by != "lease_priority":
-        row.requested_by = "lease_priority"
-    elif target == "lease" and row.requested_by not in ("lease", "lease_priority"):
-        row.requested_by = "lease"
+    if target == "lease_priority":
+        if row.requested_by == "lease_priority":
+            return
+        guard = or_(
+            DuelingSlicePreparation.requested_by.is_(None),
+            DuelingSlicePreparation.requested_by != "lease_priority",
+        )
+    elif target == "lease":
+        if row.requested_by in ("lease", "lease_priority"):
+            return
+        guard = or_(
+            DuelingSlicePreparation.requested_by.is_(None),
+            DuelingSlicePreparation.requested_by.not_in(("lease", "lease_priority")),
+        )
+    else:
+        return
+    await session.execute(
+        update(DuelingSlicePreparation)
+        .where(
+            DuelingSlicePreparation.id == row.id,
+            DuelingSlicePreparation.status == "pending",
+            guard,
+        )
+        .values(requested_by=target)
+    )
 
 
 async def resolve_dueling_slice(
@@ -3317,7 +3359,7 @@ async def resolve_dueling_slice(
                     return DuelingLeaseSlice(
                         season.id, row.slice_bytes, row.slice_sha256
                     )
-                _promote_slice_request(row, target_requested_by)
+                await _promote_slice_request(session, row, target_requested_by)
                 status = row.status
             else:
                 pending = await _open_pending_slice_count(session)
@@ -3342,7 +3384,7 @@ async def resolve_dueling_slice(
                 )
                 status = "pending"
         else:
-            _promote_slice_request(row, target_requested_by)
+            await _promote_slice_request(session, row, target_requested_by)
             status = row.status
     if status == "failed":
         raise DuelingSliceUnavailable(

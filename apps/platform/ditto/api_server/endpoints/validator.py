@@ -1992,6 +1992,158 @@ async def _activate_dueling_rotation_retest(
     return ticket
 
 
+async def _pre_skip_promoted_pending_rotation_agents(
+    session: AsyncSession,
+    *,
+    validator_hotkey: str,
+    heartbeat: ValidatorHeartbeat | None,
+    bench_version: int,
+    settings: ContinualRetestSettings | None,
+) -> list[UUID]:
+    """Return queued rotation-retest agent IDs whose open-season slice is
+    already ``leased`` or ``pending`` with ``lease_priority``.
+
+    Avoids repeating savepoint promotion + rollback + secondary DB round-trips
+    inside the global allocator lock on every poll while ``challenge-scorer``
+    is already building the slice. Never skips ready, failed, unreserved, or
+    unpromoted slices.
+    """
+    from ditto.api_models.continual_retest_settings import CROWN_DUEL_PROTOCOL
+    from ditto.api_server.dueling_seasons import open_season
+    from ditto.db.models import DuelingSlicePreparation
+    from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED
+    from ditto.db.queries.score_retests import latest_retest_events_for_validator
+
+    season = await open_season(session, bench_version)
+    if season is None or season.season_seed is None:
+        return []
+    season_id_str = str(season.id)
+    latest = await latest_retest_events_for_validator(
+        session, validator_hotkey=validator_hotkey
+    )
+    queued_agent_ids = [
+        entry.agent_id
+        for entry in latest.values()
+        if entry.event == EVENT_SCORE_RETEST_QUEUED
+        and entry.payload.get("basis") == DUELING_ROTATION_RETEST_BASIS
+        and int(entry.payload.get("bench_version", -1)) == bench_version
+        and entry.payload.get("dueling_season_id") == season_id_str
+    ]
+    if not queued_agent_ids:
+        return []
+    protocol = heartbeat.protocol_version if heartbeat is not None else None
+    if (
+        settings is not None
+        and not season.shadow
+        and rotation_seeds_active(settings, bench_version=bench_version)
+        and protocol is not None
+        and protocol >= CROWN_DUEL_PROTOCOL
+    ):
+        from ditto.api_server.confirmation_seed_anchor import anchor_season_key
+        from ditto.api_server.season_duel import (
+            season_duel_seed_count,
+            season_duel_seeds,
+        )
+        from ditto.db.models import ConfirmationSeedAnchor
+
+        duel_count = season_duel_seed_count(settings, bench_version=bench_version)
+        if duel_count is not None:
+            season_key = await anchor_season_key(session, bench_version)
+            anchor = await session.scalar(
+                select(ConfirmationSeedAnchor)
+                .where(
+                    ConfirmationSeedAnchor.bench_version == bench_version,
+                    ConfirmationSeedAnchor.season_key == season_key,
+                    ConfirmationSeedAnchor.anchor_block_hash.is_not(None),
+                )
+                .order_by(
+                    ConfirmationSeedAnchor.anchor_block,
+                    ConfirmationSeedAnchor.champion_agent_id,
+                )
+                .limit(1)
+            )
+            if anchor is not None and anchor.anchor_block_hash is not None:
+                duel_seeds = [
+                    int(s)
+                    for s in season_duel_seeds(
+                        anchor.champion_agent_id,
+                        version=bench_version,
+                        count=duel_count,
+                        block_hash=anchor.anchor_block_hash,
+                        allow_fresh_seeds=True,
+                    )
+                ]
+                rows = (
+                    await session.execute(
+                        select(
+                            DuelingSlicePreparation.run_seed,
+                            DuelingSlicePreparation.status,
+                            DuelingSlicePreparation.requested_by,
+                        ).where(
+                            DuelingSlicePreparation.season_id == season.id,
+                            DuelingSlicePreparation.run_seed.in_(duel_seeds),
+                        )
+                    )
+                ).all()
+                by_seed = {int(s): (st, rb) for s, st, rb in rows}
+                if all(
+                    (info := by_seed.get(s)) is not None
+                    and (
+                        info[0] == "leased"
+                        or (info[0] == "pending" and info[1] == "lease_priority")
+                    )
+                    for s in duel_seeds
+                ):
+                    return queued_agent_ids
+                return []
+
+    seed_rows = (
+        await session.execute(
+            select(
+                Agent.agent_id,
+                BenchmarkDataset.seed_block_hash,
+                Agent.dataset_seed_block_hash,
+            )
+            .outerjoin(
+                BenchmarkDataset,
+                (BenchmarkDataset.agent_id == Agent.agent_id)
+                & (BenchmarkDataset.bench_version == bench_version),
+            )
+            .where(Agent.agent_id.in_(queued_agent_ids))
+        )
+    ).all()
+    seed_by_agent: dict[UUID, int] = {}
+    for aid, ds_hash, agent_hash in seed_rows:
+        bh = ds_hash or agent_hash
+        if bh:
+            seed_by_agent[aid] = derive_validator_seed(bh, aid, validator_hotkey)
+    if not seed_by_agent:
+        return []
+    prep_rows = (
+        await session.execute(
+            select(
+                DuelingSlicePreparation.run_seed,
+                DuelingSlicePreparation.status,
+                DuelingSlicePreparation.requested_by,
+            ).where(
+                DuelingSlicePreparation.season_id == season.id,
+                DuelingSlicePreparation.run_seed.in_(set(seed_by_agent.values())),
+            )
+        )
+    ).all()
+    promoted_pending_seeds = {
+        int(run_seed)
+        for run_seed, status, requested_by in prep_rows
+        if status == "leased"
+        or (status == "pending" and requested_by == "lease_priority")
+    }
+    return [
+        aid
+        for aid in queued_agent_ids
+        if seed_by_agent.get(aid) in promoted_pending_seeds
+    ]
+
+
 async def _activate_outage_void_retest(
     session: AsyncSession,
     *,
@@ -4018,7 +4170,28 @@ async def request_job(
                     # through to ready-slice ordinary work so free validator
                     # slots do not stall behind one pending slice.
                     continual_settings = await _continual_settings(request)
-                    skipped_rotation_agents: list[UUID] = []
+                    skipped_rotation_agents = (
+                        await _pre_skip_promoted_pending_rotation_agents(
+                            session,
+                            validator_hotkey=payload.validator_hotkey,
+                            heartbeat=heartbeat,
+                            bench_version=canonical_version,
+                            settings=continual_settings,
+                        )
+                    )
+                    if skipped_rotation_agents:
+                        from ditto.api_server.dueling_seasons import (
+                            SLICE_RETRY_AFTER_SECONDS,
+                        )
+
+                        deferred_rotation_503 = HTTPException(
+                            503,
+                            "dueling slice preparation pending",
+                            headers={
+                                "Retry-After": str(SLICE_RETRY_AFTER_SECONDS),
+                                "Cache-Control": "no-store",
+                            },
+                        )
                     for _ in range(16):
                         try:
                             async with session.begin_nested():

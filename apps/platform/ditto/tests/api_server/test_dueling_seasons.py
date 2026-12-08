@@ -4120,6 +4120,17 @@ class TestDuelingWorkKindFilterAndSlicePrewarm:
                 now=now,
                 priority=True,
             )
+        # Ordinary lease must never downgrade an already-promoted lease_priority row.
+        with pytest.raises(DuelingSliceUnavailable):
+            await resolve_dueling_slice(
+                session_maker,
+                bench_version=16,
+                run_seed=300,
+                pinned_season_id=None,
+                pinned_slice_sha256=None,
+                now=now,
+                priority=False,
+            )
 
         async with session_maker() as session, session.begin():
             pruned = await _prune_closed_season_pending_slices(session, now=now)
