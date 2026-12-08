@@ -39,10 +39,12 @@ from ditto.api_server.dueling_seasons import (
     dueling_score_evidence,
     resolve_dueling_slice,
 )
+from ditto.api_server.endpoints.admin_dueling import release_status
 from ditto.api_server.generator_competition import load_settings
 from ditto.api_server.generator_rounds import ChainPosition
 from ditto.api_server.generator_source_releases import (
     prune_released_slice_bytes,
+    release_time,
     sync_generator_source_releases,
 )
 from ditto.db.models import (
@@ -55,6 +57,7 @@ from ditto.db.models import (
     GeneratorOperatorAction,
     GeneratorRound,
     GeneratorRoundCaseVerdict,
+    GeneratorSourceRelease,
     GeneratorSubmission,
     Score,
     ScoreAuditEntry,
@@ -2016,6 +2019,394 @@ class TestDuelingReveal:
             assert row is not None
             assert row.slice_bytes is None and row.bytes_pruned_at is not None
             assert row.slice_sha256 == hashlib.sha256(raw).hexdigest()
+
+    def test_release_time_uses_first_season_close_and_reveal(self) -> None:
+        t0 = datetime(2026, 12, 5, 11, 13, tzinfo=UTC)
+        assert (
+            release_time(first_closed_at=None, first_revealed_at=None, embargo_hours=48)
+            is None
+        )
+        assert (
+            release_time(first_closed_at=t0, first_revealed_at=None, embargo_hours=48)
+            is None
+        )
+        assert (
+            release_time(
+                first_closed_at=None,
+                first_revealed_at=t0 + timedelta(hours=7),
+                embargo_hours=48,
+            )
+            is None
+        )
+        # Embargo dominates when embargo_hours > privacy window.
+        assert release_time(
+            first_closed_at=t0,
+            first_revealed_at=t0 + timedelta(hours=7),
+            embargo_hours=48,
+        ) == t0 + timedelta(hours=48)
+        # First reveal dominates when reveal is later than close + embargo.
+        assert release_time(
+            first_closed_at=t0,
+            first_revealed_at=t0 + timedelta(hours=7),
+            embargo_hours=0,
+        ) == t0 + timedelta(hours=7)
+
+    async def test_repinned_generator_releases_while_open_season_stays_private(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """A top-5 generator re-pinned across consecutive seasons (with an open
+        latest season whose ``last.revealed_at`` is ``None``) still transitions
+        from ``embargoed`` to ``released`` on ``max(first.revealed_at,
+        first.closed_at + embargo_hours)`` and becomes publicly downloadable
+        without leaking the open season's secret or slices.
+        """
+        _install(app, session_maker)
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="public-default",
+            salt="default",
+            public_default=True,
+        )
+        repinned = await _generator(
+            session_maker, hotkey=_MINER_KEY, owner="coldkey:eve", salt="repinned"
+        )
+        waiting_reveal_gen = await _generator(
+            session_maker,
+            hotkey=_WEAK_KEY,
+            owner="coldkey:ferdie",
+            salt="waiting-reveal",
+        )
+        s1 = await _open_season(session_maker, default, season_index=70)
+        now = datetime.now(UTC)
+        # First season closed 20h ago and revealed 12h ago (still inside 48h embargo).
+        s1_closed = now - timedelta(hours=20)
+        s1_revealed = now - timedelta(hours=12)
+        expected_release_at = s1_closed + timedelta(hours=48)
+
+        def _pin(gen: GeneratorSubmission) -> dict[str, Any]:
+            return {
+                "column_id": "c0",
+                "submission_id": str(gen.submission_id),
+                "miner_hotkey": gen.miner_hotkey,
+                "owner_key": gen.owner_key,
+                "tree_sha256": gen.tree_sha256,
+                "source_sha256": gen.source_sha256,
+                "grading_bench_version": 16,
+                "public_default": False,
+            }
+
+        async with session_maker() as session, session.begin():
+            season1 = await session.get(DuelingSeason, s1)
+            assert season1 is not None
+            season1.columns = [_pin(repinned), *(season1.columns or [])[1:]]
+            season1.status = "revealed"
+            season1.closed_at = s1_closed
+            season1.revealed_at = s1_revealed
+
+        s2 = await _open_season(session_maker, default, season_index=71)
+        async with session_maker() as session, session.begin():
+            season2 = await session.get(DuelingSeason, s2)
+            assert season2 is not None
+            # Season 2 is closed (not yet revealed) and pins both generators.
+            season2.columns = [
+                _pin(repinned),
+                {**_pin(waiting_reveal_gen), "column_id": "c1"},
+                *(season2.columns or [])[2:],
+            ]
+            season2.status = "closed"
+            season2.closed_at = now - timedelta(hours=2)
+            season2.revealed_at = None
+
+        s3 = await _open_season(session_maker, default, season_index=72)
+        async with session_maker() as session, session.begin():
+            season3 = await session.get(DuelingSeason, s3)
+            assert season3 is not None
+            # Season 3 is open and still pins both (last.revealed_at is None).
+            season3.columns = [
+                _pin(repinned),
+                {**_pin(waiting_reveal_gen), "column_id": "c1"},
+                *(season3.columns or [])[2:],
+            ]
+            season3.status = "open"
+            season3.closed_at = None
+            season3.revealed_at = None
+            session.add(
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=s3,
+                    run_seed=42,
+                    status="ready",
+                    attempts=1,
+                    slice_sha256=hashlib.sha256(b'{"open":1}').hexdigest(),
+                    slice_bytes=b'{"open":1}',
+                    ready_at=now,
+                )
+            )
+            notes = await sync_generator_source_releases(session, now=now)
+
+        assert notes == []
+        base = "/api/v1/public/dueling"
+
+        # 1. Inside embargo (20h after s1 close, s3 still open):
+        # Admin reports `embargoed` for repinned (NOT `waiting_reveal`), and
+        # `waiting_reveal` for waiting_reveal_gen (first season s2 unrevealed).
+        board = (
+            await client.get(
+                "/api/v1/admin/generator-competition/dueling/source-releases",
+                headers=_ADMIN,
+            )
+        ).json()
+        assert board["counts"] == {"embargoed": 1, "waiting_reveal": 1}
+        by_id = {item["submission_id"]: item for item in board["items"]}
+        rep_item = by_id[str(repinned.submission_id)]
+        assert rep_item["status"] == "embargoed"
+        assert rep_item["seasons"] == 3
+        assert rep_item["first_season_id"] == str(s1)
+        assert rep_item["last_season_id"] == str(s3)
+        assert rep_item["first_revealed_at"] is not None
+        assert rep_item["last_revealed_at"] is None
+        assert rep_item["release_at"] is not None
+        assert rep_item["released_at"] is None
+
+        wr_item = by_id[str(waiting_reveal_gen.submission_id)]
+        assert wr_item["status"] == "waiting_reveal"
+        assert wr_item["first_revealed_at"] is None
+        assert wr_item["last_revealed_at"] is None
+        assert wr_item["release_at"] is None
+
+        # Public status for repinned is visible; archive is 425 embargoed.
+        pub_status = await client.get(
+            f"{base}/generator-sources/{repinned.submission_id}"
+        )
+        assert pub_status.status_code == 200
+        assert pub_status.json()["available"] is False
+        assert pub_status.json()["release_at"] is not None
+        pub_archive = await client.get(
+            f"{base}/generator-sources/{repinned.submission_id}/archive"
+        )
+        assert pub_archive.status_code == 425
+        assert "embargoed" in pub_archive.text
+
+        # Unrevealed first-pin generator stays 404 on public endpoints.
+        assert (
+            await client.get(
+                f"{base}/generator-sources/{waiting_reveal_gen.submission_id}"
+            )
+        ).status_code == 404
+        assert (
+            await client.get(
+                f"{base}/generator-sources/{waiting_reveal_gen.submission_id}/archive"
+            )
+        ).status_code == 404
+
+        # 2. Simulate pre-fix stuck production row (first season closed >76h ago
+        # and revealed, still pinned in open s3, with stale release_at=None):
+        # next tick must immediately release it even though s3 is still open!
+        later = expected_release_at + timedelta(hours=1)
+        async with session_maker() as session, session.begin():
+            row = await session.get(GeneratorSourceRelease, repinned.submission_id)
+            assert row is not None
+            row.release_at = None
+            row.released_at = None
+            await session.flush()
+            notes = await sync_generator_source_releases(session, now=later)
+
+        assert notes == [f"generator {repinned.submission_id}: source released"]
+
+        # Admin status is now `released`, even though last_revealed_at is still None.
+        board_after = (
+            await client.get(
+                "/api/v1/admin/generator-competition/dueling/source-releases",
+                headers=_ADMIN,
+            )
+        ).json()
+        assert board_after["counts"] == {"released": 1, "waiting_reveal": 1}
+        by_id_after = {item["submission_id"]: item for item in board_after["items"]}
+        assert by_id_after[str(repinned.submission_id)]["status"] == "released"
+        assert by_id_after[str(repinned.submission_id)]["last_revealed_at"] is None
+        assert by_id_after[str(repinned.submission_id)]["released_at"] is not None
+
+        # Public download serves the exact archive while s3 is STILL open.
+        pub_status_after = await client.get(
+            f"{base}/generator-sources/{repinned.submission_id}"
+        )
+        assert pub_status_after.status_code == 200
+        assert pub_status_after.json()["available"] is True
+        pub_archive_after = await client.get(
+            f"{base}/generator-sources/{repinned.submission_id}/archive"
+        )
+        assert pub_archive_after.status_code == 200
+        assert (
+            hashlib.sha256(pub_archive_after.content).hexdigest()
+            == repinned.source_sha256
+        )
+
+        # Open season s3 and closed season s2 stay strictly private.
+        assert (await client.get(f"{base}/seasons/{s3}")).status_code == 404
+        assert (await client.get(f"{base}/seasons/{s3}/slices")).status_code == 404
+        assert (await client.get(f"{base}/seasons/{s2}")).status_code == 404
+        listed = (await client.get(f"{base}/seasons")).json()["seasons"]
+        assert [s["id"] for s in listed] == [str(s1)]
+
+    def test_release_status_transitions_independent_of_last_revealed_at(self) -> None:
+        now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+
+        def _row(**overrides: Any) -> GeneratorSourceRelease:
+            base: dict[str, Any] = {
+                "submission_id": uuid4(),
+                "miner_hotkey": _MINER_KEY,
+                "owner_key": "coldkey:eve",
+                "tree_sha256": "a" * 64,
+                "source_sha256": "b" * 64,
+                "bench_version": 19,
+                "first_season_id": uuid4(),
+                "last_season_id": uuid4(),
+                "seasons": 5,
+                "first_closed_at": now - timedelta(hours=72),
+                "last_revealed_at": None,  # still pinned in an open season
+                "embargo_hours": 48,
+                "disclosure": SourceDisclosure.PUBLIC.value,
+                "release_at": None,
+                "released_at": None,
+                "updated_at": now,
+            }
+            base.update(overrides)
+            return GeneratorSourceRelease(**base)
+
+        assert release_status(_row(first_closed_at=None), now=now) == "waiting_close"
+        assert release_status(_row(release_at=None), now=now) == "waiting_reveal"
+        assert (
+            release_status(_row(release_at=now + timedelta(hours=6)), now=now)
+            == "embargoed"
+        )
+        assert (
+            release_status(_row(release_at=now - timedelta(hours=1)), now=now) == "due"
+        )
+        assert (
+            release_status(
+                _row(
+                    release_at=now - timedelta(hours=1),
+                    disclosure=SourceDisclosure.NEVER.value,
+                ),
+                now=now,
+            )
+            == "withheld"
+        )
+        assert (
+            release_status(
+                _row(
+                    release_at=now - timedelta(hours=24),
+                    released_at=now - timedelta(hours=23),
+                ),
+                now=now,
+            )
+            == "released"
+        )
+
+    async def test_slice_pruning_keeps_open_and_unaged_seasons(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Even when a re-pinned generator was released more than
+        ``SLICE_SCORE_DISPUTE_WINDOW`` ago, pruning only drops bytes for seasons
+        whose own ``status == 'revealed'`` and ``revealed_at <= cutoff``.
+        """
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="public-default",
+            salt="default",
+            public_default=True,
+        )
+        miner = await _generator(
+            session_maker, hotkey=_MINER_KEY, owner="coldkey:eve", salt="miner"
+        )
+        now = datetime.now(UTC)
+        prep_old, prep_recent, prep_closed, prep_open = (
+            uuid4(),
+            uuid4(),
+            uuid4(),
+            uuid4(),
+        )
+        raw = b'{"slice":1}'
+        digest = hashlib.sha256(raw).hexdigest()
+
+        for season_index, status, closed_at, revealed_at, prep_id in (
+            (
+                80,
+                "revealed",
+                now - timedelta(days=20),
+                now - timedelta(days=19),
+                prep_old,
+            ),
+            (
+                81,
+                "revealed",
+                now - timedelta(days=3),
+                now - timedelta(days=2),
+                prep_recent,
+            ),
+            (
+                82,
+                "closed",
+                now - timedelta(hours=2),
+                None,
+                prep_closed,
+            ),
+            (
+                83,
+                "open",
+                None,
+                None,
+                prep_open,
+            ),
+        ):
+            sid = await _open_season(session_maker, default, season_index=season_index)
+            async with session_maker() as session, session.begin():
+                season = await session.get(DuelingSeason, sid)
+                assert season is not None
+                season.columns = [
+                    {
+                        **(season.columns or [])[0],
+                        "submission_id": str(miner.submission_id),
+                        "public_default": False,
+                    },
+                    *(season.columns or [])[1:],
+                ]
+                season.status = status
+                season.closed_at = closed_at
+                season.revealed_at = revealed_at
+                session.add(
+                    DuelingSlicePreparation(
+                        id=prep_id,
+                        season_id=sid,
+                        run_seed=9,
+                        status="ready",
+                        attempts=1,
+                        slice_sha256=digest,
+                        slice_bytes=raw,
+                        ready_at=now,
+                    )
+                )
+        async with session_maker() as session, session.begin():
+            # Release the generator 10 days ago (past the 7-day dispute window).
+            await sync_generator_source_releases(session, now=now - timedelta(days=10))
+            notes = await prune_released_slice_bytes(session, now=now)
+
+        assert notes == ["season 80 v16: pruned 1 slice(s); digests kept"]
+        async with session_maker() as session:
+            row_old = await session.get(DuelingSlicePreparation, prep_old)
+            row_recent = await session.get(DuelingSlicePreparation, prep_recent)
+            row_closed = await session.get(DuelingSlicePreparation, prep_closed)
+            row_open = await session.get(DuelingSlicePreparation, prep_open)
+            assert row_old is not None and row_old.slice_bytes is None
+            assert row_recent is not None and row_recent.slice_bytes == raw
+            assert row_closed is not None and row_closed.slice_bytes == raw
+            assert row_open is not None and row_open.slice_bytes == raw
 
 
 class TestSeasonSeededRotation:

@@ -224,14 +224,15 @@ the "source is never public" rule in generator-competition.md "Privacy".
 - **What is published.** The exact archive pinned by `tree_sha256` for every
   generator that held a column in any v16 season, plus the challenge-scorer
   revision that built it. The public default generator is already public.
-- **When.** `release_at = max(reveal of the last season that pinned it, close of
+- **When.** `release_at = max(reveal of the first season that pinned it, close of
   the first season that pinned it + embargo_hours)`. `embargo_hours` comes from
   the existing source release policy (`apps/platform/ditto/api_models/artifact_release_settings.py`,
   read with `get_source_release_policy`). The reveal comes from
   `privacy_window_rounds`. So a generator that holds a column for a long time
-  still becomes auditable once the embargo runs out. That is deliberate: it
-  pushes generator miners to keep submitting new work, which is the point of
-  the duel.
+  still becomes auditable once the embargo runs out, even while it remains
+  pinned in later seasons (whose own `secret_s` and slice seeds stay private
+  until those seasons reveal). That is deliberate: it pushes generator miners
+  to keep submitting new work, which is the point of the duel.
 - **Activation guard.** v16 activation, and every season open, refuse to run
   while the source release policy has `disclosure = never`. A generator
   uploaded under v16 rules accepts this disclosure at upload time, through the

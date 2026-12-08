@@ -30731,6 +30731,8 @@ export interface components {
             embargo_hours: number;
             /** First Closed At */
             first_closed_at: string | null;
+            /** First Revealed At */
+            first_revealed_at?: string | null;
             /**
              * First Season Id
              * Format: uuid

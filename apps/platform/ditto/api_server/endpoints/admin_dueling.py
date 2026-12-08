@@ -497,9 +497,9 @@ def release_status(row: GeneratorSourceRelease, *, now: datetime) -> str:
         return "released"
     if row.first_closed_at is None:
         return "waiting_close"
-    if row.last_revealed_at is None:
+    if row.release_at is None:
         return "waiting_reveal"
-    if row.release_at is not None and row.release_at <= now:
+    if row.release_at <= now:
         # Due: released on the next season tick while the policy publishes.
         if row.disclosure == SourceDisclosure.PUBLIC.value:
             return "due"
@@ -527,7 +527,7 @@ async def admin_generator_source_releases(
         )
     )
     counts: dict[str, int] = {}
-    items: list[GeneratorSourceReleaseView] = []
+    selected: list[tuple[GeneratorSourceRelease, str]] = []
     skipped = 0
     for row in rows:
         row_status = release_status(row, now=now)
@@ -539,30 +539,44 @@ async def admin_generator_source_releases(
         if skipped < offset:
             skipped += 1
             continue
-        if len(items) >= limit:
+        if len(selected) >= limit:
             continue
-        items.append(
-            GeneratorSourceReleaseView(
-                submission_id=row.submission_id,
-                miner_hotkey=row.miner_hotkey,
-                owner_key=row.owner_key,
-                tree_sha256=row.tree_sha256,
-                source_sha256=row.source_sha256,
-                bench_version=row.bench_version,
-                first_season_id=row.first_season_id,
-                last_season_id=row.last_season_id,
-                seasons=row.seasons,
-                first_closed_at=row.first_closed_at,
-                last_revealed_at=row.last_revealed_at,
-                embargo_hours=row.embargo_hours,
-                disclosure=row.disclosure,
-                release_at=row.release_at,
-                released_at=row.released_at,
-                scorer_version=row.scorer_version,
-                status=row_status,  # type: ignore[arg-type]
-                updated_at=row.updated_at,
+        selected.append((row, row_status))
+    first_season_ids = {row.first_season_id for row, _ in selected}
+    first_revealed: dict[UUID, datetime | None] = {}
+    if first_season_ids:
+        for sid, revealed_at in (
+            await session.execute(
+                select(DuelingSeason.id, DuelingSeason.revealed_at).where(
+                    DuelingSeason.id.in_(first_season_ids)
+                )
             )
+        ).all():
+            first_revealed[sid] = revealed_at
+    items = [
+        GeneratorSourceReleaseView(
+            submission_id=row.submission_id,
+            miner_hotkey=row.miner_hotkey,
+            owner_key=row.owner_key,
+            tree_sha256=row.tree_sha256,
+            source_sha256=row.source_sha256,
+            bench_version=row.bench_version,
+            first_season_id=row.first_season_id,
+            last_season_id=row.last_season_id,
+            seasons=row.seasons,
+            first_closed_at=row.first_closed_at,
+            first_revealed_at=first_revealed.get(row.first_season_id),
+            last_revealed_at=row.last_revealed_at,
+            embargo_hours=row.embargo_hours,
+            disclosure=row.disclosure,
+            release_at=row.release_at,
+            released_at=row.released_at,
+            scorer_version=row.scorer_version,
+            status=row_status,  # type: ignore[arg-type]
+            updated_at=row.updated_at,
         )
+        for row, row_status in selected
+    ]
     return AdminGeneratorSourceReleasesResponse(items=items, counts=counts)
 
 

@@ -59,7 +59,7 @@ with generator rounds and spans ``rounds_per_season`` of them. The lifecycle
    secret and season seed become readable, publicly
    (``/public/dueling/seasons``), with the pins ``reproduce-slice`` needs.
 6. **Release.** Each pinned generator's exact source is published at
-   ``max(last pinning season's reveal, first pinning season's close +
+   ``max(first pinning season's reveal, first pinning season's close +
    embargo_hours)`` (:mod:`ditto.api_server.generator_source_releases`).
    Once every source a revealed season pinned is released and the score
    dispute window has passed, its slice bytes are pruned (digests kept).
