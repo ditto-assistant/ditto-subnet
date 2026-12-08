@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.528.2 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Eliminate 26x pack-validation bottleneck, closed-season slice deadlock, and
+  empty-board rotation ([#3724](https://github.com/ditto-assistant/ditto-subnet/pull/3724),
+  [`e9ffbdc`](https://github.com/ditto-assistant/ditto-subnet/commit/e9ffbdc6943402588e5c0e0b7918e0091deb46e1))
+
+
 ## v0.528.1 (2026-12-07)
 
 ### Performance Improvements
