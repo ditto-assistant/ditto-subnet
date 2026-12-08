@@ -40,7 +40,7 @@ from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -261,9 +261,19 @@ async def load_validator_run_health(
     ]
 
     peer = aliased(ValidatorTicket)
-    ended_at = func.coalesce(ticket.failed_at, ticket.deadline)
+    # Reissue keeps the previous attempt's report, and a silent expiry does not
+    # replace it. A report older than this lease is not this lease's: date the
+    # drop by its own deadline and leave the cause unknown, as
+    # ``retry_state.current_failure_detail`` reads it.
+    fresh_report = and_(
+        ticket.failed_at.is_not(None), ticket.failed_at >= ticket.issued_at
+    )
+    ended_at = case((fresh_report, ticket.failed_at), else_=ticket.deadline)
+    detail = case((fresh_report, ticket.failure_detail), else_=None)
     drop_rows = await session.execute(
-        select(ticket.validator_hotkey, ticket.agent_id, ticket.failure_detail).where(
+        select(
+            ticket.validator_hotkey, ticket.agent_id, detail.label("failure_detail")
+        ).where(
             ticket.bench_version == bench_version,
             ticket.status == TicketStatus.EXPIRED,
             ticket.purpose == TicketPurpose.CANONICAL_QUORUM,

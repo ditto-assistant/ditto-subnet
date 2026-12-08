@@ -959,3 +959,66 @@ class TestRunHealth:
         assert health["median_peer_run_ratio"] is None
         assert health["reasons"] == []
         assert body["run_health_flagged_validator_count"] == 0
+
+    async def test_a_reissued_lease_does_not_inherit_the_last_attempts_cause(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Reissue keeps the previous report; a silent expiry does not replace
+        it. That stale cause must neither excuse nor misname this lease's drop."""
+        _install(app, session_maker, monkeypatch)
+        now = datetime.now(UTC)
+        stale_details = (
+            "model_relay_unavailable:provider_outage_parked",
+            "model_relay_unavailable:provider_outage_parked",
+            "seed_deadline_exceeded",
+        )
+        async with session_maker() as session, session.begin():
+            for index, stale in enumerate(stale_details):
+                agent = await _seed_agent(
+                    session,
+                    name=f"reissued-{index}",
+                    created_at=now - timedelta(hours=8),
+                )
+                issued = now - timedelta(hours=4, minutes=index)
+                lease = _ended_lease(
+                    agent,
+                    hotkey=_SERVING,
+                    issued_at=issued,
+                    status=TicketStatus.EXPIRED,
+                    failure_detail=stale,
+                )
+                # The report is the previous attempt's, made before this lease.
+                lease.failed_at = issued - timedelta(hours=2)
+                session.add(lease)
+                session.add(
+                    _ended_lease(
+                        agent,
+                        hotkey=_DRAINING,
+                        issued_at=issued,
+                        status=TicketStatus.SCORED,
+                    )
+                )
+                session.add(
+                    _score(
+                        agent,
+                        hotkey=_DRAINING,
+                        written_at=issued + timedelta(minutes=10),
+                    )
+                )
+            for hotkey in (_SERVING, _DRAINING):
+                session.add(_heartbeat(hotkey, seen_at=now - timedelta(seconds=30)))
+
+        response = await client.get(_URL, headers=_HEADERS)
+
+        assert response.status_code == 200, response.text
+        rows = {row["validator_hotkey"]: row for row in response.json()["validators"]}
+        health = rows[_SERVING]["run_health"]
+        # Three silent timeouts of this host's own leases, none excused by an
+        # old outage park, and none named a /seed stall by an old report.
+        assert health["dropped_leases"] == 3
+        assert health["seed_deadline_expiries"] == 0
+        assert health["reasons"] == ["peer_scored_expiries"]
