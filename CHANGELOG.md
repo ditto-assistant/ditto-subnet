@@ -2,6 +2,29 @@
 
 <!-- version list -->
 
+## v0.529.0 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Release generator sources on first-season embargo
+  ([#3729](https://github.com/ditto-assistant/ditto-subnet/pull/3729),
+  [`fad81aa`](https://github.com/ditto-assistant/ditto-subnet/commit/fad81aa5c59df86b9e1bb0c8d6e3cad89df7cb10))
+
+- **scorer**: Drop timed-out tool cases and identity placeholder at v20
+  ([#3695](https://github.com/ditto-assistant/ditto-subnet/pull/3695),
+  [`2abf770`](https://github.com/ditto-assistant/ditto-subnet/commit/2abf77004fc0f9cf4e3a5ba6643cbddd043346dd))
+
+- **starter-kit**: Match the validator's claim-span normaliser in local gate replay
+  ([#2837](https://github.com/ditto-assistant/ditto-subnet/pull/2837),
+  [`a5d0477`](https://github.com/ditto-assistant/ditto-subnet/commit/a5d04774ecd30847aa804d3c82e313946f40afa2))
+
+### Features
+
+- **platform,backroom**: Flag slow and lease-dropping validators
+  ([#3696](https://github.com/ditto-assistant/ditto-subnet/pull/3696),
+  [`b76fc4c`](https://github.com/ditto-assistant/ditto-subnet/commit/b76fc4ce0451081d4338a010e684d8faf9e6adc4))
+
+
 ## v0.528.5 (2026-12-08)
 
 ### Bug Fixes
