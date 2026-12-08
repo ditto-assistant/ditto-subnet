@@ -918,3 +918,26 @@ async def test_pending_rotation_retest_promotes_slice_and_falls_through_to_ready
     assert rot_slice.status == "pending"
     assert rot_slice.requested_by == "lease_priority"
     assert rot_ticket is not None and rot_ticket.status == TicketStatus.SCORED
+
+    # Mark ready_agent's ticket scored so slot-0 is free again. Poll 2 must
+    # pre-skip rot_agent (already pending+lease_priority) without entering a
+    # savepoint and return 503 cleanly when no other ready ordinary slice exists.
+    async with session_maker() as session, session.begin():
+        ready_ticket = await session.get(
+            ValidatorTicket, (ready_agent, _V16, _VALIDATOR_HOTKEY)
+        )
+        assert ready_ticket is not None
+        ready_ticket.status = TicketStatus.SCORED
+    second = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert second.status_code == 503, second.text
+    assert "pending" in second.text
+    async with session_maker() as session:
+        rot_ticket_after = await session.get(
+            ValidatorTicket, (rot_agent, _V16, _VALIDATOR_HOTKEY)
+        )
+    assert rot_ticket_after is not None
+    assert rot_ticket_after.status == TicketStatus.SCORED
