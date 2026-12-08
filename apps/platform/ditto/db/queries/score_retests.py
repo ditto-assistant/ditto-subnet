@@ -8,7 +8,7 @@ lock still serializes queue promotion and preserves deterministic FIFO order.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid5
@@ -519,6 +519,7 @@ async def activate_next_score_retest(
     allow_parallel_ordinary: bool = False,
     allow_parallel_contract_retests: bool = False,
     ttl: timedelta = REPLACEMENT_TICKET_TTL,
+    skip_agent_ids: Collection[UUID] = (),
 ) -> ValidatorTicket | None:
     """Resume the active re-test or promote the oldest runnable queued item.
 
@@ -713,7 +714,10 @@ async def activate_next_score_retest(
     # Per open-rollout version: may this validator lease a blocking member's
     # missing quorum score right now? Read once, only if a re-score asks.
     blocking_lease_here: dict[int, bool] = {}
+    skip_set = frozenset(skip_agent_ids)
     for entry in queued:
+        if entry.agent_id in skip_set:
+            continue
         bench_version = int(entry.payload.get("bench_version", -1))
         # The floor comes first, and it is a different KIND of check from the
         # one below it. ``supports_version`` asks what this validator says it

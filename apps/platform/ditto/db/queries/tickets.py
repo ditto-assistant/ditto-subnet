@@ -563,6 +563,7 @@ async def issue_ticket(
     similarity_concurrent_submission_limit: int = (
         SIMILARITY_CONCURRENT_SUBMISSION_LIMIT_DEFAULT
     ),
+    only_ready_dueling_slices: bool = False,
 ) -> ValidatorTicket | None:
     """Issue a ticket to ``validator_hotkey`` for the next eligible agent.
 
@@ -858,6 +859,10 @@ async def issue_ticket(
             )
     deferred_pending_agent_id: UUID | None = None
     ready_only_pass = False
+    if only_ready_dueling_slices and is_dueling_bench_version(bench_version):
+        if not ready_slice_agent_ids:
+            return None
+        ready_only_pass = True
 
     while True:
         candidate = eligible_candidates()

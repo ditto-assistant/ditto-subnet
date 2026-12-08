@@ -3963,5 +3963,170 @@ class TestDuelingWorkKindFilterAndSlicePrewarm:
             assert work is not None
             assert work.season_id == open_id
             assert work.run_seed == 222
-            pruned = await _prune_closed_season_pending_slices(session)
+            pruned = await _prune_closed_season_pending_slices(session, now=now)
             assert pruned == 1
+
+    async def test_lease_slice_work_prioritizes_live_leases_and_promotes_prewarm(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """lease_slice_work must build rotation (lease_priority) and ordinary
+        (lease) validator demand ahead of older speculative prewarm slices, and
+        resolve_dueling_slice must promote pending prewarm rows on live demand.
+        """
+        from ditto.api_server.dueling_seasons import (
+            _prune_closed_season_pending_slices,
+            lease_slice_work,
+        )
+
+        now = datetime.now(UTC)
+        season_id = uuid4()
+        closed_id = uuid4()
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="",
+            salt="def-priority-order",
+            public_default=True,
+        )
+        col = {
+            "column_id": "c0",
+            "submission_id": str(default.submission_id),
+            "miner_hotkey": default.miner_hotkey,
+            "owner_key": "",
+            "source_sha256": default.source_sha256,
+            "grading_bench_version": 16,
+            "public_default": True,
+        }
+        fb = {
+            "submission_id": str(default.submission_id),
+            "miner_hotkey": default.miner_hotkey,
+            "source_sha256": default.source_sha256,
+        }
+        async with session_maker() as session, session.begin():
+            session.add_all(
+                [
+                    DuelingSeason(
+                        id=closed_id,
+                        bench_version=16,
+                        season_index=59,
+                        shadow=False,
+                        status="closed",
+                        commitment="a" * 64,
+                        secret=b"\x01" * 32,
+                        anchor_block=190,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="b" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=5),
+                        opened_at=now - timedelta(hours=5),
+                        closed_at=now - timedelta(hours=1),
+                        rounds_per_season=1,
+                        closes_at_round=60,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                    DuelingSeason(
+                        id=season_id,
+                        bench_version=16,
+                        season_index=60,
+                        shadow=False,
+                        status="open",
+                        commitment="c" * 64,
+                        secret=b"\x02" * 32,
+                        anchor_block=201,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="d" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=1),
+                        opened_at=now - timedelta(hours=1),
+                        rounds_per_season=1,
+                        closes_at_round=61,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                    # Retried pending + expired leased on closed season must prune.
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=closed_id,
+                        run_seed=10,
+                        status="pending",
+                        attempts=1,
+                        requested_by="lease",
+                        created_at=now - timedelta(hours=4),
+                    ),
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=closed_id,
+                        run_seed=11,
+                        status="leased",
+                        lease_id=uuid4(),
+                        lease_expires_at=now - timedelta(minutes=5),
+                        attempts=1,
+                        requested_by="lease",
+                        created_at=now - timedelta(hours=4),
+                    ),
+                    # Open season: oldest is prewarm, middle becomes lease, newest
+                    # becomes lease_priority.
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=season_id,
+                        run_seed=100,
+                        status="pending",
+                        attempts=0,
+                        requested_by="prewarm",
+                        created_at=now - timedelta(minutes=30),
+                    ),
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=season_id,
+                        run_seed=200,
+                        status="pending",
+                        attempts=0,
+                        requested_by="prewarm",
+                        created_at=now - timedelta(minutes=20),
+                    ),
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=season_id,
+                        run_seed=300,
+                        status="pending",
+                        attempts=0,
+                        requested_by="prewarm",
+                        created_at=now - timedelta(minutes=10),
+                    ),
+                ]
+            )
+
+        with pytest.raises(DuelingSliceUnavailable):
+            await resolve_dueling_slice(
+                session_maker,
+                bench_version=16,
+                run_seed=200,
+                pinned_season_id=None,
+                pinned_slice_sha256=None,
+                now=now,
+                priority=False,
+            )
+        with pytest.raises(DuelingSliceUnavailable):
+            await resolve_dueling_slice(
+                session_maker,
+                bench_version=16,
+                run_seed=300,
+                pinned_season_id=None,
+                pinned_slice_sha256=None,
+                now=now,
+                priority=True,
+            )
+
+        async with session_maker() as session, session.begin():
+            pruned = await _prune_closed_season_pending_slices(session, now=now)
+            assert pruned == 2
+            first = await lease_slice_work(session, now=now)
+            second = await lease_slice_work(session, now=now)
+            third = await lease_slice_work(session, now=now)
+            assert first is not None and first.run_seed == 300
+            assert second is not None and second.run_seed == 200
+            assert third is not None and third.run_seed == 100

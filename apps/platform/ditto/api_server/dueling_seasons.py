@@ -86,7 +86,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import and_, delete, func, or_, select, text
+from sqlalchemy import and_, case, delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import defer
 
@@ -2072,7 +2072,7 @@ async def advance_seasons(
     # Drop unleased pending slice preparations belonging to closed/revealed/void
     # seasons so they never crowd out the open season's pending cap or waste
     # scorer capacity after a season rotates.
-    pruned = await _prune_closed_season_pending_slices(session)
+    pruned = await _prune_closed_season_pending_slices(session, now=now)
     if pruned:
         notes.append(
             f"dueling slices: pruned {pruned} stale closed-season pending slice(s)"
@@ -2286,8 +2286,10 @@ def _b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
-async def _prune_closed_season_pending_slices(session: AsyncSession) -> int:
-    """Remove unleased pending slice rows for non-open seasons.
+async def _prune_closed_season_pending_slices(
+    session: AsyncSession, *, now: datetime
+) -> int:
+    """Remove pending and expired-lease slice rows for non-open seasons.
 
     Once a season closes, no new validator lease can use its unbuilt slices;
     leaving them pending wastes scorer capacity ahead of the open season and
@@ -2299,8 +2301,13 @@ async def _prune_closed_season_pending_slices(session: AsyncSession) -> int:
             delete(DuelingSlicePreparation)
             .where(
                 DuelingSlicePreparation.season_id.in_(closed_ids),
-                DuelingSlicePreparation.status == "pending",
-                DuelingSlicePreparation.attempts == 0,
+                or_(
+                    DuelingSlicePreparation.status == "pending",
+                    and_(
+                        DuelingSlicePreparation.status == "leased",
+                        DuelingSlicePreparation.lease_expires_at <= now,
+                    ),
+                ),
             )
             .returning(DuelingSlicePreparation.id)
         )
@@ -2327,7 +2334,18 @@ async def _open_pending_slice_count(session: AsyncSession) -> int:
 async def lease_slice_work(
     session: AsyncSession, *, now: datetime
 ) -> DuelingWork | None:
-    """Lease the oldest slice preparation waiting for an open season."""
+    """Lease the highest-priority pending slice preparation for an open season.
+
+    Live validator demand (rotation/catchup ``lease_priority`` first, then
+    ordinary ``lease``) always preempts speculative background ``prewarm``
+    rows so actively waiting validators are never queued behind speculative
+    work.
+    """
+    priority_rank = case(
+        (DuelingSlicePreparation.requested_by == "lease_priority", 0),
+        (DuelingSlicePreparation.requested_by == "lease", 1),
+        else_=2,
+    )
     row = await session.scalar(
         select(DuelingSlicePreparation)
         .join(DuelingSeason, DuelingSeason.id == DuelingSlicePreparation.season_id)
@@ -2337,7 +2355,7 @@ async def lease_slice_work(
             (DuelingSlicePreparation.lease_expires_at.is_(None))
             | (DuelingSlicePreparation.lease_expires_at <= now),
         )
-        .order_by(DuelingSlicePreparation.created_at)
+        .order_by(priority_rank, DuelingSlicePreparation.created_at)
         .limit(1)
         .with_for_update(of=DuelingSlicePreparation, skip_locked=True)
     )
@@ -2896,7 +2914,7 @@ async def prewarm_dueling_slices(
     if not seasons:
         return 0
     await _lock_slice_admission(session)
-    await _prune_closed_season_pending_slices(session)
+    await _prune_closed_season_pending_slices(session, now=now)
     pending_count = await _open_pending_slice_count(session)
     remaining = min(max_new, PREWARM_DUELING_PENDING_CAP - pending_count)
     if remaining <= 0:
@@ -2967,13 +2985,66 @@ async def prewarm_dueling_slices(
                         seen_seeds.add(seed_int)
                         candidate_seeds.append(seed_int)
 
-        # 2. Waiting canonical EVALUATING agents and open rollout members.
+        # 2. Queued dueling-rotation/catchup retests, then waiting canonical
+        # EVALUATING agents and open rollout members.
         capable_hotkeys = sorted(
             hb.validator_hotkey
             for hb in heartbeats
             if heartbeat_supports_version(hb, now=now, version=bench_version)
         )
         if capable_hotkeys:
+            from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED
+            from ditto.db.queries.score_retests import (
+                DUELING_ROTATION_RETEST_BASIS,
+                latest_retest_events_for_validator,
+            )
+
+            rotation_pairs: list[tuple[UUID, str]] = []
+            season_id_str = str(season.id)
+            for validator_hotkey in capable_hotkeys:
+                latest_retests = await latest_retest_events_for_validator(
+                    session, validator_hotkey=validator_hotkey
+                )
+                for entry in latest_retests.values():
+                    if (
+                        entry.event == EVENT_SCORE_RETEST_QUEUED
+                        and entry.payload.get("basis") == DUELING_ROTATION_RETEST_BASIS
+                        and int(entry.payload.get("bench_version", -1)) == bench_version
+                        and entry.payload.get("dueling_season_id") == season_id_str
+                    ):
+                        rotation_pairs.append((entry.agent_id, validator_hotkey))
+            if rotation_pairs:
+                rot_agent_ids = list({aid for aid, _ in rotation_pairs})
+                rot_hashes: dict[UUID, str] = {}
+                for agent_id, ds_hash, agent_hash in (
+                    await session.execute(
+                        select(
+                            Agent.agent_id,
+                            BenchmarkDataset.seed_block_hash,
+                            Agent.dataset_seed_block_hash,
+                        )
+                        .outerjoin(
+                            BenchmarkDataset,
+                            (BenchmarkDataset.agent_id == Agent.agent_id)
+                            & (BenchmarkDataset.bench_version == bench_version),
+                        )
+                        .where(Agent.agent_id.in_(rot_agent_ids))
+                    )
+                ).all():
+                    block_hash = ds_hash or agent_hash
+                    if block_hash:
+                        rot_hashes[agent_id] = block_hash
+                for agent_id, validator_hotkey in rotation_pairs:
+                    block_hash = rot_hashes.get(agent_id)
+                    if not block_hash:
+                        continue
+                    run_seed = derive_validator_seed(
+                        block_hash, agent_id, validator_hotkey
+                    )
+                    if run_seed not in seen_seeds:
+                        seen_seeds.add(run_seed)
+                        candidate_seeds.append(run_seed)
+
             agent_hashes: list[tuple[UUID, str]] = []
             seen_agents: set[UUID] = set()
 
@@ -3149,6 +3220,16 @@ class DuelingSliceUnavailable(Exception):
         self.retry_after = retry_after
 
 
+def _promote_slice_request(row: DuelingSlicePreparation, target: str) -> None:
+    """Upgrade a pending slice's ``requested_by`` priority when live demand hits it."""
+    if row.status != "pending":
+        return
+    if target == "lease_priority" and row.requested_by != "lease_priority":
+        row.requested_by = "lease_priority"
+    elif target == "lease" and row.requested_by not in ("lease", "lease_priority"):
+        row.requested_by = "lease"
+
+
 async def resolve_dueling_slice(
     sessions: async_sessionmaker[AsyncSession],
     *,
@@ -3157,6 +3238,7 @@ async def resolve_dueling_slice(
     pinned_season_id: UUID | None,
     pinned_slice_sha256: str | None,
     now: datetime,
+    priority: bool = False,
 ) -> DuelingLeaseSlice:
     """The ready slice for ``(season, run_seed)``, or reserve one and refuse.
 
@@ -3167,6 +3249,7 @@ async def resolve_dueling_slice(
     otherwise the open season of ``bench_version`` serves. Concurrent leases
     of one seed share one preparation row; existing pinned bytes win.
     """
+    target_requested_by = "lease_priority" if priority else "lease"
     async with sessions() as session, session.begin():
         if pinned_season_id is not None and pinned_slice_sha256 is not None:
             # The ticket already ran this seed in a season: it keeps those
@@ -3234,6 +3317,7 @@ async def resolve_dueling_slice(
                     return DuelingLeaseSlice(
                         season.id, row.slice_bytes, row.slice_sha256
                     )
+                _promote_slice_request(row, target_requested_by)
                 status = row.status
             else:
                 pending = await _open_pending_slice_count(session)
@@ -3249,7 +3333,7 @@ async def resolve_dueling_slice(
                         run_seed=run_seed,
                         status="pending",
                         attempts=0,
-                        requested_by="lease",
+                        requested_by=target_requested_by,
                         created_at=now,
                     )
                     .on_conflict_do_nothing(
@@ -3258,6 +3342,7 @@ async def resolve_dueling_slice(
                 )
                 status = "pending"
         else:
+            _promote_slice_request(row, target_requested_by)
             status = row.status
     if status == "failed":
         raise DuelingSliceUnavailable(

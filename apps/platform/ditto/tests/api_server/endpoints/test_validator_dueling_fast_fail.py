@@ -766,3 +766,155 @@ async def test_active_queue_dispatches_ready_slice_when_head_slice_already_pendi
     assert second.json()["agent_id"] == str(ready_agent)
     assert second.json()["expected_slice_sha256"] == slice_sha
     assert generator.generate.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_pending_rotation_retest_promotes_slice_and_falls_through_to_ready_agent(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A queued dueling-rotation re-test whose slice is pending must reserve and
+    promote that slice with priority, roll back its savepoint cleanly, and fall
+    through to a ready-slice ordinary agent instead of stalling all validator
+    slots on 503."""
+    from ditto.api_models.agent_status import AgentStatus
+    from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+    from ditto.db.models import Score, ValidatorTicket
+    from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED, append_audit_entry
+    from ditto.db.queries.score_retests import DUELING_ROTATION_RETEST_BASIS
+
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain(app)
+    _install_storage(app)
+    generator = _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    await _seed_activated_era(
+        session_maker, version=_V16, activated_at=now - timedelta(hours=2)
+    )
+    caps = _v16_capabilities(now=now)
+    for kp in _KEYPAIRS:
+        await _seed_validator_heartbeat(
+            session_maker,
+            keypair=kp,
+            protocol_version=30,
+            capabilities=caps,
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+    season_id = await _open_v16_season(session_maker, now=now)
+    raw_slice = b'{"slice":"ordinary-ready"}'
+    slice_sha = hashlib.sha256(raw_slice).hexdigest()
+
+    async with session_maker() as session, session.begin():
+        rot_agent = await _seed_evaluating_v16_agent(
+            session,
+            name="rotation-catchup",
+            miner_hotkey="5RotMiner111111111111111111111111111111111111111",
+            created_at=now - timedelta(hours=1),
+        )
+        rot_row = await session.get(Agent, rot_agent)
+        assert rot_row is not None
+        rot_row.status = AgentStatus.SCORED
+        rot_seed = derive_validator_seed(_BLOCK_HASH, rot_agent, _VALIDATOR_HOTKEY)
+        session.add(
+            ValidatorTicket(
+                agent_id=rot_agent,
+                validator_hotkey=_VALIDATOR_HOTKEY,
+                slot_id=_SLOT_ID,
+                bench_version=_V16,
+                status=TicketStatus.SCORED,
+                purpose=TicketPurpose.CANONICAL_QUORUM,
+                purpose_revision=1,
+                issued_at=now - timedelta(hours=1),
+                deadline=now - timedelta(minutes=30),
+                seed=rot_seed,
+                seed_block=100,
+                seed_block_hash=_BLOCK_HASH,
+                dataset_sha256="b" * 64,
+                dueling_season_id=uuid4(),
+                slice_sha256="c" * 64,
+            )
+        )
+        session.add(
+            Score(
+                agent_id=rot_agent,
+                validator_hotkey=_VALIDATOR_HOTKEY,
+                bench_version=_V16,
+                run_id="run-prev",
+                composite=0.75,
+                memory_mean=0.75,
+                tool_mean=0.75,
+                median_ms=100,
+                n=100,
+                seed=rot_seed,
+                signature="0x" + "00" * 64,
+                dueling_season_id=uuid4(),
+                generated_at=now - timedelta(minutes=45),
+            )
+        )
+        await append_audit_entry(
+            session,
+            agent_id=rot_agent,
+            validator_hotkey=_VALIDATOR_HOTKEY,
+            event=EVENT_SCORE_RETEST_QUEUED,
+            payload={
+                "request_id": str(uuid4()),
+                "basis": DUELING_ROTATION_RETEST_BASIS,
+                "bench_version": _V16,
+                "run_id": "run-prev",
+                "dueling_season_id": str(season_id),
+                "actor": "platform:dueling-season-catchup",
+                "reason": "catchup",
+            },
+            recorded_at=now - timedelta(minutes=5),
+        )
+        ready_agent = await _seed_evaluating_v16_agent(
+            session,
+            name="ordinary-ready",
+            miner_hotkey="5ReadyMiner3333333333333333333333333333333333333",
+            created_at=now - timedelta(minutes=10),
+        )
+        session.add(
+            DuelingSlicePreparation(
+                id=uuid4(),
+                season_id=season_id,
+                run_seed=derive_validator_seed(
+                    _BLOCK_HASH, ready_agent, _VALIDATOR_HOTKEY
+                ),
+                status="ready",
+                slice_bytes=raw_slice,
+                slice_sha256=slice_sha,
+                attempts=1,
+                requested_by="prewarm",
+                created_at=now - timedelta(minutes=5),
+                ready_at=now - timedelta(minutes=1),
+            )
+        )
+
+    resp = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["agent_id"] == str(ready_agent)
+    assert resp.json()["expected_slice_sha256"] == slice_sha
+    assert generator.generate.await_count == 1
+
+    async with session_maker() as session:
+        rot_slice = await session.scalar(
+            select(DuelingSlicePreparation).where(
+                DuelingSlicePreparation.season_id == season_id,
+                DuelingSlicePreparation.run_seed == rot_seed,
+            )
+        )
+        rot_ticket = await session.get(
+            ValidatorTicket, (rot_agent, _V16, _VALIDATOR_HOTKEY)
+        )
+    assert rot_slice is not None
+    assert rot_slice.status == "pending"
+    assert rot_slice.requested_by == "lease_priority"
+    assert rot_ticket is not None and rot_ticket.status == TicketStatus.SCORED
