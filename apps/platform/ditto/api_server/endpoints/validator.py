@@ -1843,6 +1843,13 @@ def _reported_v9_base_evidence(report: ScoreReport) -> V9BaseEvidence | None:
     return V9BaseEvidence.model_validate(raw)
 
 
+class _DeferredRotationSlice(Exception):
+    """Sentinel to roll back a rotation retest savepoint while its slice is pending."""
+
+    def __init__(self, exc: HTTPException) -> None:
+        self.exc = exc
+
+
 async def _dueling_lease_fields(
     request: Request,
     session: AsyncSession,
@@ -1851,6 +1858,7 @@ async def _dueling_lease_fields(
     agent: Agent,
     run_seed: int | None,
     now: datetime,
+    priority: bool = False,
 ) -> dict[str, Any]:
     """The generator slice a bench v16+ lease carries, pinned on the ticket.
 
@@ -1875,6 +1883,7 @@ async def _dueling_lease_fields(
             pinned_season_id=ticket.dueling_season_id,
             pinned_slice_sha256=ticket.slice_sha256,
             now=now,
+            priority=priority,
         )
     except DuelingSliceUnavailable as exc:
         raise HTTPException(
@@ -1913,6 +1922,7 @@ async def _activate_dueling_rotation_retest(
     ttl: timedelta,
     settings: ContinualRetestSettings | None = None,
     season_seeds: bool = True,
+    skip_agent_ids: Collection[UUID] = (),
 ) -> ValidatorTicket | None:
     """Promote this validator's next dueling season rotation re-test, if any.
 
@@ -1969,6 +1979,7 @@ async def _activate_dueling_rotation_retest(
         allow_parallel_ordinary=True,
         allow_parallel_contract_retests=True,
         ttl=ttl,
+        skip_agent_ids=skip_agent_ids,
     )
     if ticket is not None and settings is not None and ticket.agent_id not in resumable:
         await assign_rotation_seed(
@@ -3869,6 +3880,7 @@ async def request_job(
                 )
         else:
             ticket = None
+        prefetched_dueling_fields: dict[str, Any] | None = None
         if ticket is None and rollout is None:
             # Resume only the active benchmark when there is no open rollout.
             # An open rollout is an exclusive desired-era transition: the v9
@@ -3992,6 +4004,7 @@ async def request_job(
                         validator_running_benchmark=slot_running_benchmark,
                         slot_id=slot_id,
                     )
+                deferred_rotation_503: HTTPException | None = None
                 if (
                     not gated
                     and ticket is None
@@ -3999,17 +4012,95 @@ async def request_job(
                 ):
                     # A dueling season rotation re-scores the champion, then
                     # the retest cohort by rank, ahead of ordinary quorum work.
-                    ticket = await _activate_dueling_rotation_retest(
-                        session,
-                        validator_hotkey=payload.validator_hotkey,
-                        heartbeat=heartbeat,
-                        bench_version=canonical_version,
-                        now=now,
-                        validator_running_benchmark=slot_running_benchmark,
-                        slot_id=slot_id,
-                        ttl=ticket_ttl,
-                        settings=await _continual_settings(request),
-                    )
+                    # If the next rotation re-test's dueling slice is still
+                    # pending, reserve/promote it with priority, roll back the
+                    # savepoint, try later queued rotation re-tests, and fall
+                    # through to ready-slice ordinary work so free validator
+                    # slots do not stall behind one pending slice.
+                    continual_settings = await _continual_settings(request)
+                    skipped_rotation_agents: list[UUID] = []
+                    for _ in range(16):
+                        try:
+                            async with session.begin_nested():
+                                candidate_ticket = (
+                                    await _activate_dueling_rotation_retest(
+                                        session,
+                                        validator_hotkey=payload.validator_hotkey,
+                                        heartbeat=heartbeat,
+                                        bench_version=canonical_version,
+                                        now=now,
+                                        validator_running_benchmark=(
+                                            slot_running_benchmark
+                                        ),
+                                        slot_id=slot_id,
+                                        ttl=ticket_ttl,
+                                        settings=continual_settings,
+                                        skip_agent_ids=skipped_rotation_agents,
+                                    )
+                                )
+                                if candidate_ticket is None:
+                                    break
+                                if candidate_ticket.slice_sha256 is not None:
+                                    ticket = candidate_ticket
+                                    break
+                                rot_agent = await get_agent_by_id(
+                                    session, agent_id=candidate_ticket.agent_id
+                                )
+                                assert rot_agent is not None
+                                rot_dataset = await session.get(
+                                    BenchmarkDataset,
+                                    (
+                                        rot_agent.agent_id,
+                                        candidate_ticket.bench_version,
+                                    ),
+                                )
+                                rot_seed_block_hash = (
+                                    rot_dataset.seed_block_hash
+                                    if rot_dataset is not None
+                                    else rot_agent.dataset_seed_block_hash
+                                )
+                                if candidate_ticket.seed is not None:
+                                    rot_run_seed: int | None = candidate_ticket.seed
+                                elif (
+                                    rot_seed_block_hash is not None
+                                    and generator.run_size is not None
+                                ):
+                                    rot_run_seed = derive_validator_seed(
+                                        rot_seed_block_hash,
+                                        rot_agent.agent_id,
+                                        payload.validator_hotkey,
+                                    )
+                                else:
+                                    rot_run_seed = (
+                                        rot_dataset.seed
+                                        if rot_dataset is not None
+                                        else rot_agent.dataset_seed
+                                    )
+                                try:
+                                    rot_dueling_fields = await _dueling_lease_fields(
+                                        request,
+                                        session,
+                                        ticket=candidate_ticket,
+                                        agent=rot_agent,
+                                        run_seed=rot_run_seed,
+                                        now=now,
+                                        priority=True,
+                                    )
+                                except HTTPException as exc:
+                                    if exc.status_code == 503 and "pending" in str(
+                                        exc.detail
+                                    ):
+                                        skipped_rotation_agents.append(
+                                            candidate_ticket.agent_id
+                                        )
+                                        raise _DeferredRotationSlice(exc) from None
+                                    raise
+                                ticket = candidate_ticket
+                                prefetched_dueling_fields = rot_dueling_fields
+                                break
+                        except _DeferredRotationSlice as deferred:
+                            if deferred_rotation_503 is None:
+                                deferred_rotation_503 = deferred.exc
                 if not gated and ticket is None:
                     # SN-489: a canonical score that measured a provider
                     # outage is re-run on its own validator ahead of ordinary
@@ -4047,8 +4138,11 @@ async def request_job(
                         similarity_concurrent_submission_limit=(
                             queue_policy.similarity_budget.concurrent_submission_limit
                         ),
+                        only_ready_dueling_slices=deferred_rotation_503 is not None,
                     )
                 )
+                if ticket is None and deferred_rotation_503 is not None:
+                    raise deferred_rotation_503
             if ticket is None and rollout is None:
                 # Operator score re-tests are idle-capacity backfill. Ordinary
                 # quorum scoring owns the slot whenever it has a candidate.
@@ -4211,17 +4305,23 @@ async def request_job(
             # season boundary) or a slice is still pending preparation, failing
             # fast avoids holding the global dispatch lock for 4-7s per poll on
             # a transaction that immediately rolls back.
-            dueling_fields = await _dueling_lease_fields(
-                request,
-                session,
-                ticket=ticket,
-                agent=agent,
-                run_seed=(
-                    ticket.seed
-                    if ticket.seed is not None
-                    else (dataset.seed if dataset is not None else agent.dataset_seed)
-                ),
-                now=now,
+            dueling_fields = (
+                prefetched_dueling_fields
+                if prefetched_dueling_fields is not None
+                else await _dueling_lease_fields(
+                    request,
+                    session,
+                    ticket=ticket,
+                    agent=agent,
+                    run_seed=(
+                        ticket.seed
+                        if ticket.seed is not None
+                        else (
+                            dataset.seed if dataset is not None else agent.dataset_seed
+                        )
+                    ),
+                    now=now,
+                )
             )
             contract = benchmark_contract(ticket.bench_version)
             historical_source_ticket = (
