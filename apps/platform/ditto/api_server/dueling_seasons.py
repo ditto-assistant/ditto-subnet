@@ -1529,6 +1529,83 @@ async def queue_cleared_hold_retest(
     return record
 
 
+async def queue_stale_quorum_retests(
+    session: AsyncSession,
+    *,
+    agent_id: UUID,
+    bench_version: int,
+    now: datetime,
+) -> dict[str, Any]:
+    """Queue free open-season re-tests when an agent finalizes with stale scores.
+
+    When an ``evaluating`` agent's initial quorum straddles a 3-season gap
+    (e.g., 1 score in an already-expired season + 2 in the open season),
+    ``evaluating -> scored`` completes at 3 total scores while the 2-season
+    eligibility window sees only 2 in-window scores, leaving the agent unranked
+    with no automatic recovery. Re-queue only the expired-season validator
+    score(s) outside the active window so the agent settles cleanly onto the
+    board. Never raises; caller commits.
+    """
+    from ditto.db.models import Score
+    from ditto.db.queries.dueling_season_window import dueling_season_window
+    from ditto.db.queries.score_retests import (
+        CATCH_UP_SOURCE_STALE_QUORUM,
+        queue_dueling_rotation_retests,
+    )
+    from ditto.db.queries.scores import SCORING_QUORUM
+
+    record: dict[str, Any] = {"queued": 0, "bench_version": bench_version}
+    if not is_dueling_bench_version(bench_version):
+        record["skipped"] = "bench version has no dueling seasons"
+        return record
+    try:
+        async with session.begin_nested():
+            season = await open_season(session, bench_version)
+            if season is None or season.shadow:
+                record["skipped"] = "no authoritative dueling season is open"
+                return record
+            record["dueling_season_id"] = str(season.id)
+            window = await dueling_season_window(session, bench_version)
+            if window is None or not window.comparable:
+                record["skipped"] = "no dueling season window is active"
+                return record
+            seasons = list(
+                await session.scalars(
+                    select(Score.dueling_season_id).where(
+                        Score.agent_id == agent_id,
+                        Score.bench_version == bench_version,
+                    )
+                )
+            )
+            if not seasons:
+                record["skipped"] = f"no accepted score at bench v{bench_version}"
+                return record
+            in_window = sum(1 for s in seasons if s in window.comparable)
+            if in_window >= SCORING_QUORUM:
+                record["skipped"] = "quorum is already inside the active season window"
+                return record
+            rotation = (season.detail or {}).get("rotation") or {}
+            catchup = (season.detail or {}).get(CATCHUP_KEY) or {}
+            counts = await queue_dueling_rotation_retests(
+                session,
+                season_id=season.id,
+                bench_version=bench_version,
+                cohort=[agent_id],
+                now=now,
+                catch_up=True,
+                first_rank=len(rotation.get("cohort", ()))
+                + len(catchup.get("agents", ()))
+                + len(catchup.get("overflow", ())),
+                catch_up_source=CATCH_UP_SOURCE_STALE_QUORUM,
+                keep_season_ids=window.comparable,
+            )
+            record.update(counts, catch_up_source=CATCH_UP_SOURCE_STALE_QUORUM)
+    except Exception as exc:  # noqa: BLE001 - finalization never fails on this
+        logger.exception("stale-quorum finalization %s: re-test queue failed", agent_id)
+        record["error"] = f"{type(exc).__name__}: {exc}"[:500]
+    return record
+
+
 async def _catchup_run_cost(
     session: AsyncSession,
     *,
