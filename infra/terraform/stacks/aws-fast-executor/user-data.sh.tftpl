@@ -208,6 +208,7 @@ exec /usr/bin/docker run --rm --name ditto-fast-executor-cpm \
   --network ditto-fast-executor-internal --network-alias cpm \
   --runtime=nvidia --gpus all \
   --read-only --tmpfs /tmp -e HOME=/tmp -e HF_HUB_OFFLINE=1 \
+  --tmpfs /var/cache/triton:rw,exec,nosuid,nodev,size=512m -e TRITON_CACHE_DIR=/var/cache/triton \
   --security-opt no-new-privileges \
   --health-cmd 'python3 -c "import urllib.request as u; u.urlopen(\"http://127.0.0.1:8000/health\", timeout=5)"' \
   --health-interval 30s --health-timeout 10s --health-retries 3 --health-start-period 10m \
