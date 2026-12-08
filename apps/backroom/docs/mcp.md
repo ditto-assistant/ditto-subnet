@@ -62,6 +62,18 @@ a validator that does not advertise `fresh_verified`
 reason `source_free_required` here, and `health = "critical"` with an explicit
 `health_reasons` entry in `get_validator_fleet`.
 
+Each `get_validator_capacity` row also carries `run_health` (#2921): the
+validator's canonical runs on the active benchmark over the last
+`run_health_window_hours` (48), compared with the other validators that ran the
+same agents. `median_peer_run_ratio` is its run divided by the peers' median
+run on the same agent, published only from five shared runs. `dropped_leases`
+counts expired leases on agents a peer scored, excluding fleet causes the
+platform names and agent-owned verdicts, and `seed_deadline_expiries` the ones
+stopped in `starting_harness` at the scorer's `/seed` deadline. `reasons`
+(`slow_runs` at a 1.75x ratio, `peer_scored_expiries` at three drops and 20%,
+`seed_deadline_expiries` at two) flag a host that heartbeats healthy and
+serving while running slowly or dropping leases. It is telemetry only.
+
 `get_validator_fleet` exposes per-validator `source_free_screened_images` and
 `scorer_benchmarks_status` (alongside `scorer.status` and
 `scorer.source_free_screened_images`), plus whole-fleet

@@ -25,6 +25,7 @@ from ditto.db.models import (
     Agent,
     BenchmarkDataset,
     InferenceGrant,
+    Score,
     ValidatorHeartbeat,
     ValidatorTicket,
 )
@@ -711,3 +712,280 @@ class TestSlotBreakdownRules:
         )
         assert source_free_entry.serviceable_slots == 4
         assert all(slot.state == "free" for slot in source_free_entry.slots)
+
+
+def _ended_lease(
+    agent_id: UUID,
+    *,
+    hotkey: str,
+    issued_at: datetime,
+    status: TicketStatus,
+    failure_detail: str | None = None,
+) -> ValidatorTicket:
+    ticket = _lease(agent_id, hotkey=hotkey, slot_id="slot-0", issued_at=issued_at)
+    ticket.status = status
+    if status == TicketStatus.EXPIRED:
+        ticket.failure_reason = "scoring_error"
+        ticket.failure_detail = failure_detail
+        ticket.failed_at = issued_at + timedelta(minutes=16)
+    return ticket
+
+
+def _score(agent_id: UUID, *, hotkey: str, written_at: datetime) -> Score:
+    return Score(
+        agent_id=agent_id,
+        validator_hotkey=hotkey,
+        bench_version=_BENCH,
+        run_id=f"run-{agent_id}-{hotkey[:6]}",
+        seed=1,
+        composite=0.5,
+        tool_mean=0.5,
+        memory_mean=0.5,
+        median_ms=500,
+        n=100,
+        generated_at=written_at,
+        created_at=written_at,
+        updated_at=written_at,
+    )
+
+
+class TestRunHealth:
+    """A host twice as slow as its peers, dropping runs in /seed (#2921)."""
+
+    async def test_slow_host_with_seed_stalls_gets_every_reason(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _install(app, session_maker, monkeypatch)
+        now = datetime.now(UTC)
+        seen_at = now - timedelta(seconds=30)
+        slow, peers = _SERVING, (_OBSOLETE, _DRAINING)
+        async with session_maker() as session, session.begin():
+            for index in range(6):
+                agent = await _seed_agent(
+                    session, name=f"shared-{index}", created_at=now - timedelta(hours=6)
+                )
+                issued = now - timedelta(hours=5, minutes=index)
+                for hotkey, minutes in ((slow, 20), (peers[0], 10), (peers[1], 10)):
+                    session.add(
+                        _ended_lease(
+                            agent,
+                            hotkey=hotkey,
+                            issued_at=issued,
+                            status=TicketStatus.SCORED,
+                        )
+                    )
+                    session.add(
+                        _score(
+                            agent,
+                            hotkey=hotkey,
+                            written_at=issued + timedelta(minutes=minutes),
+                        )
+                    )
+            # Three drops on agents both peers scored: two /seed deadlines and
+            # one anonymous scoring_error. A provider-outage park is the fleet's,
+            # and a drop on an agent nobody scored proves nothing about the host.
+            for index, detail in enumerate(
+                (
+                    "seed_deadline_exceeded",
+                    "seed_deadline_exceeded",
+                    None,
+                    "model_relay_unavailable:provider_outage_parked",
+                )
+            ):
+                agent = await _seed_agent(
+                    session,
+                    name=f"dropped-{index}",
+                    created_at=now - timedelta(hours=6),
+                )
+                issued = now - timedelta(hours=4, minutes=index)
+                session.add(
+                    _ended_lease(
+                        agent,
+                        hotkey=slow,
+                        issued_at=issued,
+                        status=TicketStatus.EXPIRED,
+                        failure_detail=detail,
+                    )
+                )
+                for peer in peers:
+                    session.add(
+                        _ended_lease(
+                            agent,
+                            hotkey=peer,
+                            issued_at=issued,
+                            status=TicketStatus.SCORED,
+                        )
+                    )
+                    session.add(
+                        _score(
+                            agent,
+                            hotkey=peer,
+                            written_at=issued + timedelta(minutes=10),
+                        )
+                    )
+            unscored = await _seed_agent(
+                session, name="nobody-scored", created_at=now - timedelta(hours=6)
+            )
+            session.add(
+                _ended_lease(
+                    unscored,
+                    hotkey=slow,
+                    issued_at=now - timedelta(hours=3),
+                    status=TicketStatus.EXPIRED,
+                    failure_detail="seed_deadline_exceeded",
+                )
+            )
+            for hotkey in (slow, *peers):
+                session.add(_heartbeat(hotkey, seen_at=seen_at))
+
+        response = await client.get(_URL, headers=_HEADERS)
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["run_health_window_hours"] == 48
+        assert body["run_health_flagged_validator_count"] == 1
+        rows = {row["validator_hotkey"]: row for row in body["validators"]}
+        health = rows[slow]["run_health"]
+        assert health == {
+            "scored_runs": 6,
+            "shared_agent_runs": 6,
+            "median_run_seconds": 1200.0,
+            "median_peer_run_ratio": 2.0,
+            "dropped_leases": 3,
+            "drop_rate": round(3 / 9, 4),
+            "seed_deadline_expiries": 2,
+            "reasons": ["slow_runs", "peer_scored_expiries", "seed_deadline_expiries"],
+        }
+        # Telemetry only: the slow host still reads serving with funded slots.
+        assert rows[slow]["bench_serviceability"] == "serving"
+        assert rows[slow]["serviceable_slots"] == 4
+        for peer in peers:
+            assert rows[peer]["run_health"]["reasons"] == []
+            assert rows[peer]["run_health"]["dropped_leases"] == 0
+
+    async def test_one_slow_run_is_not_a_slow_host(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _install(app, session_maker, monkeypatch)
+        now = datetime.now(UTC)
+        async with session_maker() as session, session.begin():
+            agent = await _seed_agent(
+                session, name="one-run", created_at=now - timedelta(hours=2)
+            )
+            issued = now - timedelta(hours=1)
+            for hotkey, minutes in ((_SERVING, 50), (_DRAINING, 10)):
+                session.add(
+                    _ended_lease(
+                        agent,
+                        hotkey=hotkey,
+                        issued_at=issued,
+                        status=TicketStatus.SCORED,
+                    )
+                )
+                session.add(
+                    _score(
+                        agent,
+                        hotkey=hotkey,
+                        written_at=issued + timedelta(minutes=minutes),
+                    )
+                )
+            # A score written after the lease's deadline is not that lease's run.
+            late = await _seed_agent(
+                session, name="late-write", created_at=now - timedelta(hours=8)
+            )
+            session.add(
+                _ended_lease(
+                    late,
+                    hotkey=_SERVING,
+                    issued_at=now - timedelta(hours=7),
+                    status=TicketStatus.SCORED,
+                )
+            )
+            session.add(
+                _score(late, hotkey=_SERVING, written_at=now - timedelta(hours=1))
+            )
+            for hotkey in (_SERVING, _DRAINING):
+                session.add(_heartbeat(hotkey, seen_at=now - timedelta(seconds=30)))
+
+        response = await client.get(_URL, headers=_HEADERS)
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        rows = {row["validator_hotkey"]: row for row in body["validators"]}
+        health = rows[_SERVING]["run_health"]
+        assert health["scored_runs"] == 1
+        assert health["shared_agent_runs"] == 1
+        assert health["median_peer_run_ratio"] is None
+        assert health["reasons"] == []
+        assert body["run_health_flagged_validator_count"] == 0
+
+    async def test_a_reissued_lease_does_not_inherit_the_last_attempts_cause(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Reissue keeps the previous report; a silent expiry does not replace
+        it. That stale cause must neither excuse nor misname this lease's drop."""
+        _install(app, session_maker, monkeypatch)
+        now = datetime.now(UTC)
+        stale_details = (
+            "model_relay_unavailable:provider_outage_parked",
+            "model_relay_unavailable:provider_outage_parked",
+            "seed_deadline_exceeded",
+        )
+        async with session_maker() as session, session.begin():
+            for index, stale in enumerate(stale_details):
+                agent = await _seed_agent(
+                    session,
+                    name=f"reissued-{index}",
+                    created_at=now - timedelta(hours=8),
+                )
+                issued = now - timedelta(hours=4, minutes=index)
+                lease = _ended_lease(
+                    agent,
+                    hotkey=_SERVING,
+                    issued_at=issued,
+                    status=TicketStatus.EXPIRED,
+                    failure_detail=stale,
+                )
+                # The report is the previous attempt's, made before this lease.
+                lease.failed_at = issued - timedelta(hours=2)
+                session.add(lease)
+                session.add(
+                    _ended_lease(
+                        agent,
+                        hotkey=_DRAINING,
+                        issued_at=issued,
+                        status=TicketStatus.SCORED,
+                    )
+                )
+                session.add(
+                    _score(
+                        agent,
+                        hotkey=_DRAINING,
+                        written_at=issued + timedelta(minutes=10),
+                    )
+                )
+            for hotkey in (_SERVING, _DRAINING):
+                session.add(_heartbeat(hotkey, seen_at=now - timedelta(seconds=30)))
+
+        response = await client.get(_URL, headers=_HEADERS)
+
+        assert response.status_code == 200, response.text
+        rows = {row["validator_hotkey"]: row for row in response.json()["validators"]}
+        health = rows[_SERVING]["run_health"]
+        # Three silent timeouts of this host's own leases, none excused by an
+        # old outage park, and none named a /seed stall by an old report.
+        assert health["dropped_leases"] == 3
+        assert health["seed_deadline_expiries"] == 0
+        assert health["reasons"] == ["peer_scored_expiries"]
