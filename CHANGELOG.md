@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.531.0 (2026-12-09)
+
+### Features
+
+- **dashboard**: Link Ditto coldkeys and show live bounty funding
+  ([#3680](https://github.com/ditto-assistant/ditto-subnet/pull/3680),
+  [`a82a757`](https://github.com/ditto-assistant/ditto-subnet/commit/a82a757e02cb9427fe9816a5c6fd56abd80aa2b7))
+
+- **platform,backroom**: Add Ditto link admin read and swap hardening
+  ([#3732](https://github.com/ditto-assistant/ditto-subnet/pull/3732),
+  [`31ebd1c`](https://github.com/ditto-assistant/ditto-subnet/commit/31ebd1ce23b884d83d32befa8032b30d2db5e6fc))
+
+
 ## v0.530.0 (2026-12-09)
 
 ### Bug Fixes
