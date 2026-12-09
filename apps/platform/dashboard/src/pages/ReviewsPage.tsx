@@ -5,6 +5,13 @@ import type { JSX } from "solid-js";
 import { HandleBadge } from "../components/ui/HandleBadge";
 import { MinerAvatar } from "../components/ui/MinerAvatar";
 import { API_BASE } from "../lib/config";
+import {
+  ColdkeyDittoLink,
+  DittoLinkBadge,
+  DittoLinkedAccount,
+  PaymentConsent,
+} from "../components/account/ColdkeyDittoLink";
+import type { ColdkeyLink, DittoAccountLink, DittoLinkAvailability } from "../lib/ditto-link";
 import { SubmissionDownload } from "../components/account/SubmissionDownload";
 import { authJSON, postJSON } from "../lib/api";
 import { copyText } from "../lib/copy";
@@ -86,27 +93,9 @@ interface MinerMe {
   commands: Array<{ action: string; command: string; reason: string }>;
 }
 
-interface DittoLinkView {
-  miner_hotkey: string;
-  ditto_user_id: string;
-  ditto_email?: string | null;
-  credits_spend_enabled?: boolean;
-  linked_via: "dashboard" | "cli";
-  created_at: string;
-}
-
-interface DittoLinkStatus {
-  enabled: boolean;
-  allow_spend_scope?: boolean;
-  link: DittoLinkView | null;
-  coldkey_link?: {
-    miner_coldkey: string;
-    ditto_user_id: string;
-    ditto_email?: string | null;
-    credits_spend_enabled?: boolean;
-    linked_via: "dashboard" | "cli";
-    created_at: string;
-  } | null;
+interface DittoLinkStatus extends DittoLinkAvailability {
+  link: DittoAccountLink | null;
+  coldkey_link?: ColdkeyLink | null;
 }
 
 interface SeedBillingRunView {
@@ -187,7 +176,7 @@ interface DittoLinkAttempt {
   ditto_user_id?: string | null;
   ditto_email?: string | null;
   miner_hotkey?: string | null;
-  link?: DittoLinkView | null;
+  credits_spend_enabled?: boolean;
 }
 
 interface MinerSubmission {
@@ -395,11 +384,37 @@ export function ReviewsPage(): JSX.Element {
   const presetCode = () => params().get("code") || params().get("login") || "";
   const completeToken = () => params().get("complete") || "";
 
+  // The separate OAuth tab returns here after the Ditto side has decided.
+  // The original tab holds the attempt token and the selected wallet.
+  if (params().get("coldkey-ditto") === "1") {
+    const result = params().get("ditto");
+    const text =
+      result === "confirm"
+        ? "Ditto approved the sign-in. Return to the original tab to confirm with your coldkey."
+        : "Return to the original tab to check the result of your Ditto sign-in.";
+    return (
+      <section class="page active account-page" data-page="reviews">
+        <div class="account-card">
+          <h2>Coldkey sign-in</h2>
+          <p>{text}</p>
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section class="page active account-page" data-page="reviews">
       <Show
         when={minerSession()}
-        fallback={<SignInPanel presetCode={presetCode()} completeToken={completeToken()} />}
+        fallback={
+          <>
+            <SignInPanel presetCode={presetCode()} completeToken={completeToken()} />
+            <div class="account-card" aria-label="Ditto account">
+              <h3>Ditto account</h3>
+              <ColdkeyDittoLink />
+            </div>
+          </>
+        }
       >
         <AccountPanel />
       </Show>
@@ -664,10 +679,11 @@ function AccountPanel(): JSX.Element {
   const [error, setError] = createSignal("");
   const [saved, setSaved] = createSignal("");
   const [dittoLink, setDittoLink] = createSignal<DittoLinkStatus | null>(null);
-  const [dittoNotice, setDittoNotice] = createSignal(readDittoResult());
+  const initialDittoNotice = readDittoResult();
+  const [dittoNotice, setDittoNotice] = createSignal(initialDittoNotice);
   const [dittoBusy, setDittoBusy] = createSignal(false);
+  const [dittoPayments, setDittoPayments] = createSignal(false);
   const [dittoAttempt, setDittoAttempt] = createSignal<DittoLinkAttempt | null>(null);
-  const [dittoEnablePayments, setDittoEnablePayments] = createSignal(false);
   const [seedBilling, setSeedBilling] = createSignal<SeedBillingStatus | null>(null);
   const [seedPerRunUsd, setSeedPerRunUsd] = createSignal("0.50");
   const [seedDailyUsd, setSeedDailyUsd] = createSignal("");
@@ -678,7 +694,7 @@ function AccountPanel(): JSX.Element {
     void loadMe();
     void loadDittoLink();
     void loadSeedBilling();
-    const pending = dittoNotice()?.attempt;
+    const pending = initialDittoNotice?.attempt;
     if (pending) void loadDittoAttempt(pending);
   });
 
@@ -817,17 +833,16 @@ function AccountPanel(): JSX.Element {
     setDittoBusy(true);
     setError("");
     try {
-      const reqBody: { client: "dashboard"; return_to: string; enable_payments?: boolean } = {
-        client: "dashboard",
-        return_to: location.origin + location.pathname + "#/reviews",
-      };
-      if (dittoEnablePayments()) {
-        reqBody.enable_payments = true;
-      }
       const started = await authJSON<{ authorize_url: string }>("/me/ditto-link/start", {
         method: "POST",
         headers: { ...sessionAuthHeader(), "content-type": "application/json" },
-        body: JSON.stringify(reqBody),
+        body: JSON.stringify({
+          client: "dashboard",
+          return_to: location.origin + location.pathname + "#/reviews",
+          ...(dittoLink()?.allow_spend_scope === true && dittoPayments()
+            ? { enable_payments: true }
+            : {}),
+        }),
       });
       location.assign(started.authorize_url);
     } catch (err) {
@@ -842,6 +857,7 @@ function AccountPanel(): JSX.Element {
     setError("");
     try {
       await authJSON<unknown>("/me/ditto-link", { method: "DELETE", headers: sessionAuthHeader() });
+      setDittoPayments(false);
       setSaved("Ditto account unlinked.");
       await loadDittoLink();
       void loadSeedBilling();
@@ -1065,97 +1081,98 @@ function AccountPanel(): JSX.Element {
           {(status) => (
             <div class="account-card" data-testid="ditto-account-card">
               <h3>Ditto account</h3>
-              <Show when={dittoNotice()}>
-                {(notice) => <p class={notice().ok ? "muted" : "account-error"}>{notice().text}</p>}
-              </Show>
-              <Show when={dittoAttempt()?.status === "authenticated" && dittoAttempt()}>
-                {(attempt) => (
-                  <div data-testid="ditto-link-confirm">
-                    <p>
-                      Link hotkey <span class="mono">{attempt().miner_hotkey}</span> to Ditto
-                      account <strong>{attempt().ditto_email || attempt().ditto_user_id}</strong>?
-                    </p>
-                    <p class="muted">
-                      Only confirm if this is the account you just signed in with and accepted on
-                      the Ditto page. Both sides agree before anything is written: the Ditto account
-                      holder accepts this hotkey there, and you confirm here.
-                    </p>
-                    <button
-                      class="btn"
-                      disabled={dittoBusy()}
-                      onClick={() => void confirmDittoLink()}
-                    >
-                      Confirm link
-                    </button>{" "}
-                    <button class="btn ghost" disabled={dittoBusy()} onClick={declineDittoLink}>
-                      Not me
-                    </button>
-                  </div>
-                )}
-              </Show>
-              <Show
-                when={status().link}
-                fallback={
-                  <>
-                    <p class="muted">
-                      Sign in with Ditto to attach your Ditto account to this hotkey. The link lets
-                      DittoBench attribute Router inference to your consenting account and credit
-                      Feedback Track contributions to it. Nothing is signed and no TAO moves; the
-                      hotkey is proven by this session, the account by Ditto.
-                    </p>
-                    <Show
-                      when={status().enabled}
-                      fallback={<p class="muted">Linking is not enabled on this deployment yet.</p>}
-                    >
-                      <Show when={status().allow_spend_scope}>
-                        <label class="account-field">
-                          <input
-                            type="checkbox"
-                            checked={dittoEnablePayments()}
-                            onChange={(ev) => setDittoEnablePayments(ev.currentTarget.checked)}
-                          />{" "}
-                          Authorize Ditto credits spend (<code>credits:spend</code>) for paid{" "}
-                          <code>POST /seed</code> inference
-                        </label>
-                      </Show>
+              <section class="ditto-link-section" aria-label="Hotkey Ditto account">
+                <h4>Hotkey</h4>
+                <Show when={dittoNotice()}>
+                  {(notice) => (
+                    <p class={notice().ok ? "muted" : "account-error"}>{notice().text}</p>
+                  )}
+                </Show>
+                <Show when={dittoAttempt()?.status === "authenticated" && dittoAttempt()}>
+                  {(attempt) => (
+                    <div data-testid="ditto-link-confirm">
+                      <p>
+                        Link hotkey <span class="mono">{attempt().miner_hotkey}</span> to Ditto
+                        account <strong>{attempt().ditto_email || attempt().ditto_user_id}</strong>?{" "}
+                        <DittoLinkBadge enabled={attempt().credits_spend_enabled} />
+                      </p>
+                      <p class="muted">
+                        Only confirm if this is the account you just signed in with and accepted on
+                        the Ditto page. Both sides agree before anything is written: the Ditto
+                        account holder accepts this hotkey there, and you confirm here.
+                      </p>
                       <button
                         class="btn"
                         disabled={dittoBusy()}
-                        onClick={() => void startDittoLink()}
+                        onClick={() => void confirmDittoLink()}
                       >
-                        Sign in with Ditto
+                        Confirm link
+                      </button>{" "}
+                      <button class="btn ghost" disabled={dittoBusy()} onClick={declineDittoLink}>
+                        Not me
                       </button>
-                    </Show>
-                    <p class="muted">
-                      From a terminal: <code>ditto link-ditto</code> (uses your saved{" "}
-                      <code>ditto login</code> session).
-                    </p>
-                  </>
-                }
-              >
-                {(link) => (
-                  <>
-                    <p>
-                      Linked to <strong>{link().ditto_email || link().ditto_user_id}</strong>
-                      <span class="muted">
-                        {" "}
-                        · via {link().linked_via} · {link().created_at}
-                      </span>
-                    </p>
-                    <p class="muted">
-                      Other hotkeys can link to the same Ditto account; each one signs in on its
-                      own. Unlinking here stops attribution for this hotkey only.
-                    </p>
-                    <button
-                      class="btn ghost"
-                      disabled={dittoBusy()}
-                      onClick={() => void unlinkDitto()}
-                    >
-                      Unlink Ditto account
-                    </button>
-                  </>
-                )}
-              </Show>
+                    </div>
+                  )}
+                </Show>
+                <Show
+                  when={status().link}
+                  fallback={
+                    <>
+                      <p class="muted">
+                        Link this hotkey to attribute Router inference and Feedback Track
+                        contributions to your Ditto account.
+                      </p>
+                      <Show
+                        when={status().enabled && dittoAttempt()?.status !== "authenticated"}
+                        fallback={
+                          <Show when={!status().enabled}>
+                            <p class="muted">Linking is not enabled on this deployment yet.</p>
+                          </Show>
+                        }
+                      >
+                        <PaymentConsent
+                          allowed={status().allow_spend_scope}
+                          checked={dittoPayments()}
+                          disabled={dittoBusy()}
+                          onChange={setDittoPayments}
+                        />
+                        <button
+                          class="btn"
+                          disabled={dittoBusy()}
+                          onClick={() => void startDittoLink()}
+                        >
+                          Sign in with Ditto
+                        </button>
+                      </Show>
+                      <p class="muted">
+                        From a terminal: <code>ditto link-ditto</code> (uses your saved{" "}
+                        <code>ditto login</code> session).
+                      </p>
+                    </>
+                  }
+                >
+                  {(link) => (
+                    <>
+                      <DittoLinkedAccount link={link()} />
+                      <button
+                        class="btn ghost"
+                        disabled={dittoBusy()}
+                        onClick={() => void unlinkDitto()}
+                      >
+                        Unlink Ditto account
+                      </button>
+                    </>
+                  )}
+                </Show>
+              </section>
+              <ColdkeyDittoLink
+                linked={status().coldkey_link}
+                enabled={status().enabled}
+                onChange={() => {
+                  void loadDittoLink();
+                  void loadSeedBilling();
+                }}
+              />
             </div>
           )}
         </Show>
