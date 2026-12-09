@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.530.0 (2026-12-09)
+
+### Bug Fixes
+
+- **platform**: Fix source release quorum and pending receipt timeout
+  ([#3731](https://github.com/ditto-assistant/ditto-subnet/pull/3731),
+  [`a4c79c9`](https://github.com/ditto-assistant/ditto-subnet/commit/a4c79c908cbe7d9948f24120aeb32ef61954db4e))
+
+### Features
+
+- **platform,dashboard**: Flag a paused source-release pipeline
+  ([#3697](https://github.com/ditto-assistant/ditto-subnet/pull/3697),
+  [`5add5b3`](https://github.com/ditto-assistant/ditto-subnet/commit/5add5b33ee7723fb7382bbbb67988631642d04b8))
+
+
 ## v0.529.0 (2026-12-08)
 
 ### Bug Fixes
