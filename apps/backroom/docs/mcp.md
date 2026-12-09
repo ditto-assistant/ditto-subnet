@@ -21,6 +21,16 @@ feed (`GET /api/v1/public/first-seen/checkpoints`) without trusting Backroom.
 Only hashes and a keyed `owner_commitment` are returned — never source bytes,
 raw coldkeys, or raw hotkeys.
 
+`get_ditto_account_links` (`backroom:read`) reads
+`GET /api/v1/admin/ditto-account-links` to inspect live `DITTO_LINK_*`
+activation/config flags (`enabled`, `issuer`, `redirect_url`, `return_url`,
+`allow_spend_scope`, `client_id_configured`, `client_secret_configured`,
+`callback_challenge_configured` — never secrets or challenge tokens), aggregate
+active link counts (`miner_hotkey_links_active`, `coldkey_links_active`,
+`credits_spend_enabled_count`, `pending_attempts`), and optional exact-filtered
+active `miner_ditto_links` and `coldkey_ditto_links` rows (by `hotkey`,
+`coldkey`, or `dittoUserId`; bounded `limit` 1–100, default 25; no email PII).
+
 `get_screening_verification_readiness` also reports the existing source-review
 job for that exact agent and attempt, when present. It checks the current
 artifact binding, completion state, canonical finding digest, policy suffix and
