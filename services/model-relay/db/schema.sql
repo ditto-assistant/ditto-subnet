@@ -184,9 +184,10 @@ CREATE FUNCTION public.bounty_transfer_outcome_only() RETURNS trigger
           END IF;
           IF to_jsonb(NEW) - 'state' - 'block_hash' - 'block_number'
                - 'extrinsic_index' - 'settled_at' - 'abandon_scan_through_block'
+               - 'external_receipt' - 'error_detail'
              IS DISTINCT FROM to_jsonb(OLD) - 'state' - 'block_hash'
                - 'block_number' - 'extrinsic_index' - 'settled_at'
-               - 'abandon_scan_through_block'
+               - 'abandon_scan_through_block' - 'external_receipt' - 'error_detail'
           THEN
             RAISE EXCEPTION 'only a bounty transfer outcome can change';
           END IF;
@@ -2111,7 +2112,9 @@ CREATE TABLE public.bounty_obligation_approvals (
     policy_revision integer NOT NULL,
     actor text NOT NULL,
     approved_at timestamp with time zone NOT NULL,
-    CONSTRAINT ck_bounty_obligation_approvals_approval CHECK (((round > 0) AND (amount_alpha_rao > 0)))
+    asset text DEFAULT 'alpha'::text NOT NULL,
+    amount_credits bigint,
+    CONSTRAINT ck_bounty_obligation_approvals_approval CHECK (((round > 0) AND (asset = ANY (ARRAY['alpha'::text, 'ditto_credits'::text])) AND (((asset = 'alpha'::text) AND (amount_alpha_rao > 0) AND (amount_credits IS NULL)) OR ((asset = 'ditto_credits'::text) AND (amount_alpha_rao = 0) AND (amount_credits IS NOT NULL) AND (amount_credits > 0)))))
 );
 
 
@@ -2135,7 +2138,9 @@ CREATE TABLE public.bounty_obligations (
     attribution text,
     actor text,
     decision_reason text,
-    CONSTRAINT ck_bounty_obligations_obligation CHECK (((kind = ANY (ARRAY['fee_refund'::text, 'fee_retained'::text, 'award'::text])) AND (amount_alpha_rao > 0) AND (reason = ANY (ARRAY['hold_expired'::text, 'slot_lost'::text, 'identity_changed'::text, 'duplicate_payment'::text, 'cancelled'::text, 'system_fault'::text, 'accepted'::text, 'rejected'::text, 'expired'::text, 'withdrawn'::text, 'accepted_work'::text])) AND ((kind = 'award'::text) = (block_hash IS NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((kind = 'award'::text) = (submission_id IS NOT NULL)) AND ((kind = 'award'::text) = (actor IS NOT NULL)) AND ((kind = 'award'::text) = (decision_reason IS NOT NULL)) AND ((kind = 'award'::text) OR (attribution IS NULL))))
+    asset text DEFAULT 'alpha'::text NOT NULL,
+    amount_credits bigint,
+    CONSTRAINT ck_bounty_obligations_obligation CHECK (((kind = ANY (ARRAY['fee_refund'::text, 'fee_retained'::text, 'award'::text])) AND (asset = ANY (ARRAY['alpha'::text, 'ditto_credits'::text])) AND (((asset = 'alpha'::text) AND (amount_alpha_rao > 0) AND (amount_credits IS NULL)) OR ((asset = 'ditto_credits'::text) AND (kind = 'award'::text) AND (amount_alpha_rao = 0) AND (amount_credits IS NOT NULL) AND (amount_credits > 0))) AND (reason = ANY (ARRAY['hold_expired'::text, 'slot_lost'::text, 'identity_changed'::text, 'duplicate_payment'::text, 'cancelled'::text, 'system_fault'::text, 'accepted'::text, 'rejected'::text, 'expired'::text, 'withdrawn'::text, 'accepted_work'::text])) AND ((kind = 'award'::text) = (block_hash IS NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((kind = 'award'::text) = (submission_id IS NOT NULL)) AND ((kind = 'award'::text) = (actor IS NOT NULL)) AND ((kind = 'award'::text) = (decision_reason IS NOT NULL)) AND ((kind = 'award'::text) OR (attribution IS NULL))))
 );
 
 
@@ -2150,7 +2155,10 @@ CREATE TABLE public.bounty_payout_policies (
     actor text NOT NULL,
     reason text NOT NULL,
     created_at timestamp with time zone NOT NULL,
-    CONSTRAINT ck_bounty_payout_policies_policy CHECK (((revision > 0) AND (single_approver_max_alpha_rao >= 0) AND (dual_approver_max_alpha_rao >= single_approver_max_alpha_rao)))
+    single_approver_max_credits bigint,
+    dual_approver_max_credits bigint,
+    CONSTRAINT ck_bounty_payout_policies_policy CHECK (((revision > 0) AND (single_approver_max_alpha_rao >= 0) AND (dual_approver_max_alpha_rao >= single_approver_max_alpha_rao))),
+    CONSTRAINT ck_bounty_payout_policies_policy_credits CHECK ((((single_approver_max_credits IS NULL) = (dual_approver_max_credits IS NULL)) AND ((single_approver_max_credits IS NULL) OR ((single_approver_max_credits >= 0) AND (dual_approver_max_credits >= single_approver_max_credits)))))
 );
 
 
@@ -2226,6 +2234,9 @@ CREATE TABLE public.bounty_revisions (
     actor text NOT NULL,
     reason text NOT NULL,
     published_at timestamp with time zone NOT NULL,
+    payout_asset text DEFAULT 'alpha'::text NOT NULL,
+    reward_pool_credits bigint,
+    CONSTRAINT ck_bounty_revisions_payout_asset CHECK (((payout_asset = ANY (ARRAY['alpha'::text, 'ditto_credits'::text])) AND (((payout_asset = 'alpha'::text) AND (reward_pool_credits IS NULL)) OR ((payout_asset = 'ditto_credits'::text) AND (reward_pool_credits IS NOT NULL) AND (reward_pool_credits > 0) AND (reward_pool_alpha_rao = 0))))),
     CONSTRAINT ck_bounty_revisions_terms CHECK (((revision > 0) AND (spec_digest ~ '^[0-9a-f]{64}$'::text) AND (entry_fee_alpha_rao >= 0) AND (reward_pool_alpha_rao >= 0) AND ((attempts_per_round >= 1) AND (attempts_per_round <= 10)) AND ((delivery_days >= 1) AND (delivery_days <= 60)) AND ((review_days >= 1) AND (review_days <= 60)) AND ((hold_minutes >= 1) AND (hold_minutes <= 1440)) AND (funding_mode = ANY (ARRAY['rehearsal'::text, 'live'::text]))))
 );
 
@@ -2367,9 +2378,14 @@ CREATE TABLE public.bounty_transfers (
     settled_at timestamp with time zone,
     dispatched_block_number bigint,
     abandon_scan_through_block bigint,
+    asset text DEFAULT 'alpha'::text NOT NULL,
+    payee_ditto_user_id text,
+    idempotency_key text,
+    external_receipt text,
+    error_detail text,
     CONSTRAINT ck_bounty_transfers_bounty_transfers_abandon_scan_block_55bc CHECK (((abandon_scan_through_block IS NULL) OR (abandon_scan_through_block > 0))),
     CONSTRAINT ck_bounty_transfers_bounty_transfers_dispatched_block_positive CHECK (((dispatched_block_number IS NULL) OR (dispatched_block_number > 0))),
-    CONSTRAINT ck_bounty_transfers_transfer CHECK (((state = ANY (ARRAY['dispatched'::text, 'confirmed'::text, 'failed'::text, 'expired'::text, 'uncertain'::text])) AND (round > 0) AND ((state = 'confirmed'::text) = (block_hash IS NOT NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((block_hash IS NULL) = (block_number IS NULL)) AND ((state = ANY (ARRAY['dispatched'::text, 'uncertain'::text])) = (settled_at IS NULL))))
+    CONSTRAINT ck_bounty_transfers_transfer CHECK (((state = ANY (ARRAY['dispatched'::text, 'confirmed'::text, 'failed'::text, 'expired'::text, 'uncertain'::text])) AND (round > 0) AND (asset = ANY (ARRAY['alpha'::text, 'ditto_credits'::text])) AND ((state = ANY (ARRAY['dispatched'::text, 'uncertain'::text])) = (settled_at IS NULL)) AND (((asset = 'alpha'::text) AND ((state = 'confirmed'::text) = (block_hash IS NOT NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((block_hash IS NULL) = (block_number IS NULL)) AND (payee_ditto_user_id IS NULL) AND (idempotency_key IS NULL) AND (external_receipt IS NULL)) OR ((asset = 'ditto_credits'::text) AND (block_hash IS NULL) AND (block_number IS NULL) AND (extrinsic_index IS NULL) AND (payee_ditto_user_id IS NOT NULL) AND ((length(payee_ditto_user_id) >= 1) AND (length(payee_ditto_user_id) <= 128)) AND (idempotency_key IS NOT NULL) AND ((length(idempotency_key) >= 8) AND (length(idempotency_key) <= 128)) AND ((state = 'confirmed'::text) = (external_receipt IS NOT NULL))))))
 );
 
 
@@ -13560,6 +13576,20 @@ CREATE INDEX bounty_submissions_claim_idx ON public.bounty_submissions USING btr
 --
 
 CREATE INDEX bounty_transfer_reconciliations_transfer_idx ON public.bounty_transfer_reconciliations USING btree (transfer_id);
+
+
+--
+-- Name: bounty_transfers_idempotency_key_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX bounty_transfers_idempotency_key_idx ON public.bounty_transfers USING btree (idempotency_key) WHERE (idempotency_key IS NOT NULL);
+
+
+--
+-- Name: bounty_transfers_live_external_receipt_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX bounty_transfers_live_external_receipt_idx ON public.bounty_transfers USING btree (external_receipt) WHERE ((external_receipt IS NOT NULL) AND (simulated = false));
 
 
 --
