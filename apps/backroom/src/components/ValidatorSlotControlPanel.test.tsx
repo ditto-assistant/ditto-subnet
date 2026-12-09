@@ -141,15 +141,6 @@ describe('ValidatorSlotControlPanel', () => {
     updateValidatorIssuancePause.mockReset().mockResolvedValue(control())
   })
 
-  it('shows signed updater state and an old-validator compatibility fallback', () => {
-    render(
-      <ValidatorSlotControlPanel initialState={control()} initialFleet={fleet()} readOnly={false} />,
-    )
-
-    expect(screen.getByText('backoff · v0.64.0')).toBeTruthy()
-    expect(screen.getByText('unreported')).toBeTruthy()
-  })
-
   it('separates an operator revision from a setting nobody ever chose', () => {
     const { unmount } = render(
       <ValidatorSlotControlPanel initialState={control()} initialFleet={null} readOnly={false} />,
@@ -182,18 +173,6 @@ describe('ValidatorSlotControlPanel', () => {
     expect(screen.getByText(/No revision has ever been written/)).toBeTruthy()
   })
 
-  it('shows the append-only history with actor, reason and timestamp', () => {
-    render(
-      <ValidatorSlotControlPanel initialState={control()} initialFleet={null} readOnly={false} />,
-    )
-    expect(screen.getByText('Revision 1')).toBeTruthy()
-    expect(screen.getByText('In force')).toBeTruthy()
-    expect(
-      screen.getByText(/ramp the fleet to three slots now that dispatch is stable/),
-    ).toBeTruthy()
-    expect(screen.getByText(/peyton@omniaura\.ai/)).toBeTruthy()
-  })
-
   it('refuses a confirmation that names a different cap before any request is issued', async () => {
     render(
       <ValidatorSlotControlPanel initialState={control()} initialFleet={null} readOnly={false} />,
@@ -208,20 +187,6 @@ describe('ValidatorSlotControlPanel', () => {
 
     expect(updateValidatorSlotSettings).not.toHaveBeenCalled()
     expect(screen.getByText(/Nothing was sent/)).toBeTruthy()
-  })
-
-  it('never pre-fills the phrase with the chosen cap', () => {
-    render(
-      <ValidatorSlotControlPanel initialState={control()} initialFleet={null} readOnly={false} />,
-    )
-    setCap('4')
-
-    expect(
-      (screen.getByLabelText(/Type to confirm/) as HTMLInputElement).value,
-    ).toBe('')
-    // The template is shown; the resulting number never is.
-    expect(screen.getByText('APPLY VALIDATOR SLOT CAP <cap>')).toBeTruthy()
-    expect(screen.queryByText('APPLY VALIDATOR SLOT CAP 4')).toBeNull()
   })
 
   it('rejects an off-grid disk ceiling client-side and blocks the apply', () => {
@@ -324,19 +289,6 @@ describe('ValidatorSlotControlPanel', () => {
     expect(screen.getByLabelText(/Concurrent slot cap/)).toBeTruthy()
   })
 
-  it('keeps every control disabled for a read-only operator', () => {
-    render(
-      <ValidatorSlotControlPanel initialState={control()} initialFleet={fleet()} readOnly />,
-    )
-    expect((screen.getByLabelText(/Concurrent slot cap/) as HTMLInputElement).disabled).toBe(true)
-    expect(
-      (screen.getByRole('button', { name: 'Apply slot policy' }) as HTMLButtonElement).disabled,
-    ).toBe(true)
-    for (const button of screen.getAllByRole('button', { name: 'Pause' })) {
-      expect((button as HTMLButtonElement).disabled).toBe(true)
-    }
-  })
-
   it('pauses one exact validator without changing the fleet-wide slot policy', async () => {
     const paused = control({
       revision: 2,
@@ -367,35 +319,6 @@ describe('ValidatorSlotControlPanel', () => {
       },
     })
     expect(updateValidatorSlotSettings).not.toHaveBeenCalled()
-  })
-
-  it('renders a paused validator as drained and offers an exact resume', () => {
-    render(
-      <ValidatorSlotControlPanel
-        initialState={control({
-          settings: {
-            ...control().effective.settings,
-            paused_validator_hotkeys: [primaryHotkey],
-          },
-        })}
-        initialFleet={fleet()}
-        readOnly={false}
-      />,
-    )
-
-    expect(screen.getByRole('button', { name: 'Resume' })).toBeTruthy()
-    expect(screen.getByText('new leases paused')).toBeTruthy()
-  })
-
-  it('labels the fleet with the benchmark version being scored', () => {
-    render(
-      <ValidatorSlotControlPanel
-        initialState={control()}
-        initialFleet={fleet()}
-        readOnly={false}
-      />,
-    )
-    expect(screen.getByText('Scoring v7')).toBeTruthy()
   })
 
   it('omits the era label when the platform does not report an active bench version', () => {

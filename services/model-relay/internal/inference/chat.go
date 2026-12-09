@@ -70,20 +70,21 @@ func verifyProxyProof(grant *postgres.InferenceGrant, h *proxyHeaders, body []by
 // settleOutcome carries everything transaction B (finish + optional route
 // observation) needs.
 type settleOutcome struct {
-	status             string // "completed" | "failed"
-	promptTokens       int64
-	completionTokens   int64
-	costMicrousd       int64
-	usageAvailable     bool
-	upstreamProvider   pgtype.Text
-	timedOut           bool
-	elapsed            time.Duration
-	upstreamAttempts   int
-	openrouterAttempts int
-	fallbackPhase      int
-	terminalErrorCode  pgtype.Text
-	routeObservable    bool
-	recordObservation  bool // chat only; embeddings never observe routes
+	status                   string // "completed" | "failed"
+	promptTokens             int64
+	completionTokens         int64
+	costMicrousd             int64
+	usageAvailable           bool
+	upstreamProvider         pgtype.Text
+	timedOut                 bool
+	elapsed                  time.Duration
+	upstreamAttempts         int
+	openrouterAttempts       int
+	fallbackPhase            int
+	terminalErrorCode        pgtype.Text
+	routeObservable          bool
+	recordObservation        bool // chat only; embeddings never observe routes
+	markSeedBalanceExhausted bool // seed_chat only; stamps seed_balance_exhausted_at on Ditto Router 402
 	// Set by settleRequest once its transaction commits (#3271): the ledger
 	// cost this call booked and the grant's settled total after it. Nil when
 	// the call did not settle here; the trace then omits both.
@@ -113,23 +114,24 @@ func (d *Deps) settleRequest(parent context.Context, h *proxyHeaders, o *settleO
 	}
 	booked := int64(-1)
 	deliverable, settledGrant, err := finishInferenceRequest(ctx, q, finishParams{
-		grantID:            h.grant,
-		nonce:              h.nonce,
-		generation:         h.generation,
-		status:             o.status,
-		promptTokens:       o.promptTokens,
-		completionTokens:   o.completionTokens,
-		costMicrousd:       o.costMicrousd,
-		usageAvailable:     o.usageAvailable,
-		now:                finishedAt,
-		upstreamProvider:   o.upstreamProvider,
-		timedOut:           o.timedOut,
-		latencyMs:          latencyMs,
-		upstreamAttempts:   int32(clampInt(o.upstreamAttempts, 0, 1<<30)),
-		openrouterAttempts: int32(clampInt(o.openrouterAttempts, 0, 1<<30)),
-		fallbackPhase:      int32(o.fallbackPhase),
-		terminalErrorCode:  o.terminalErrorCode,
-		bookedLedger:       &booked,
+		grantID:                  h.grant,
+		nonce:                    h.nonce,
+		generation:               h.generation,
+		status:                   o.status,
+		promptTokens:             o.promptTokens,
+		completionTokens:         o.completionTokens,
+		costMicrousd:             o.costMicrousd,
+		usageAvailable:           o.usageAvailable,
+		now:                      finishedAt,
+		upstreamProvider:         o.upstreamProvider,
+		timedOut:                 o.timedOut,
+		latencyMs:                latencyMs,
+		upstreamAttempts:         int32(clampInt(o.upstreamAttempts, 0, 1<<30)),
+		openrouterAttempts:       int32(clampInt(o.openrouterAttempts, 0, 1<<30)),
+		fallbackPhase:            int32(o.fallbackPhase),
+		terminalErrorCode:        o.terminalErrorCode,
+		markSeedBalanceExhausted: o.markSeedBalanceExhausted,
+		bookedLedger:             &booked,
 	})
 	if err != nil {
 		return false, nil, err

@@ -386,6 +386,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/artifact-fetch-audit/validator-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Validator Artifact Fetch Summary
+         * @description Fleet-wide validator artifact fetch counts over a bounded window.
+         *
+         *     Aggregates ``artifact_fetch_audit`` rows where ``requester_kind = 'validator'``
+         *     and ``fetched_at`` falls inside ``[before - window_days, before)``, grouped by
+         *     endpoint, ``served_source``, ``served_screened_image``, and truncated
+         *     validator hotkey prefix/hash. Uses the partial index
+         *     ``artifact_fetch_audit_validator_fetched_idx`` so the read stays bounded.
+         */
+        get: operations["get_validator_artifact_fetch_summary_api_v1_admin_artifact_fetch_audit_validator_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/artifact-release-settings": {
         parameters: {
             query?: never;
@@ -2012,6 +2038,48 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/first-seen/proof": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Admin First Seen Proof
+         * @description Return first-seen commitment(s) and Merkle inclusion proofs.
+         *
+         *     Supply exactly one of ``artifact_id``, ``source_sha256``, or
+         *     ``tree_sha256``. Pass ``checkpoint_id`` to anchor proofs for two artifacts
+         *     to one common signed checkpoint for offline ordering verification.
+         */
+        get: operations["get_admin_first_seen_proof_api_v1_admin_first_seen_proof_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/gamma-route": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Gamma Route */
+        get: operations["get_gamma_route_api_v1_admin_gamma_route_get"];
+        put?: never;
+        /** Create Gamma Route Settings Revision */
+        post: operations["create_gamma_route_settings_revision_api_v1_admin_gamma_route_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/default-generator": {
         parameters: {
             query?: never;
@@ -2205,6 +2273,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/generator-competition/frontier/affected-datasets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Frontier Affected Datasets
+         * @description Read-only dry-run report of non-top-N datasets whose latest scored round
+         *     had unsolved cases in a broken-oracle window (held or zero-credit settled).
+         *     Writes nothing.
+         */
+        get: operations["admin_frontier_affected_datasets_api_v1_admin_generator_competition_frontier_affected_datasets_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/frontier/audits": {
         parameters: {
             query?: never;
@@ -2221,6 +2311,37 @@ export interface paths {
         get: operations["admin_frontier_audits_api_v1_admin_generator_competition_frontier_audits_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/frontier/reselect-affected": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Admin Reselect Frontier Affected Datasets
+         * @description Dry-run (default) or execute bounded re-selection of non-top-N datasets
+         *     penalized during a broken-oracle window.
+         *
+         *     When ``dry_run=True`` (the default), returns the candidate report without
+         *     modifying any rows. When ``dry_run=False``, requires exact confirmation
+         *     ``RESELECT FRONTIER AFFECTED DATASETS``, records an audited
+         *     ``broken_oracle_reselect`` operator action for at most ``max_datasets``
+         *     affected submissions so ``select_round_columns`` prioritizes them in
+         *     ``exploration_pool`` for fresh frontier evaluation without clearing
+         *     ``round_score``, overtaking never-scored miners, touching live ledger
+         *     verdicts, or displacing top-N counted columns. Pair
+         *     ``include_no_frontier_lane=True`` with an explicit round window.
+         */
+        post: operations["admin_reselect_frontier_affected_datasets_api_v1_admin_generator_competition_frontier_reselect_affected_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2718,6 +2839,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/generator-competition/submissions/{submission_id}/clear-copy-hold": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Clear Submission Copy Hold
+         * @description Clear an active unreleased-copy hold on one generator submission.
+         *
+         *     Audited with ``CLEAR GENERATOR COPY HOLD``. If the submission's latest
+         *     qualification run passed in the current probe epoch, it becomes qualified
+         *     immediately; otherwise it is queued for a fresh qualification run.
+         */
+        post: operations["clear_submission_copy_hold_api_v1_admin_generator_competition_submissions__submission_id__clear_copy_hold_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/generator-competition/submissions/{submission_id}/reinstate": {
         parameters: {
             query?: never;
@@ -2878,6 +3023,52 @@ export interface paths {
          *     id, so the operator reads only the region a match names.
          */
         get: operations["admin_generator_source_search_api_v1_admin_generator_competition_submissions__submission_id__source_search_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/unreleased-copy/signals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Generator Unreleased Copy Signals
+         * @description Page recorded generator unreleased-copy signals, highest score first.
+         *
+         *     Names no source text or file lines; read
+         *     ``GET /unreleased-copy/submissions/{submission_id}`` for path:line evidence.
+         */
+        get: operations["list_generator_unreleased_copy_signals_api_v1_admin_generator_competition_unreleased_copy_signals_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/unreleased-copy/submissions/{submission_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Generator Unreleased Copy Signal
+         * @description One generator submission's unreleased-copy signal and path:line evidence.
+         *
+         *     ``live=true`` recomputes read-only against the current index without writing
+         *     a signal or placing a hold.
+         */
+        get: operations["get_generator_unreleased_copy_signal_api_v1_admin_generator_competition_unreleased_copy_submissions__submission_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6876,6 +7067,106 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/coldkey/ditto-link/attempts/{attempt_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Coldkey Link Attempt
+         * @description Poll a coldkey link attempt using the poll_token returned by /start.
+         */
+        get: operations["coldkey_link_attempt_api_v1_coldkey_ditto_link_attempts__attempt_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/coldkey/ditto-link/attempts/{attempt_id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Coldkey Link
+         * @description Finalize a coldkey ↔ Ditto link with a fresh coldkey confirmation signature.
+         */
+        post: operations["confirm_coldkey_link_api_v1_coldkey_ditto_link_attempts__attempt_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/coldkey/ditto-link/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Coldkey Link
+         * @description Begin a two-sided OAuth link proving coldkey control via sr25519 signature.
+         */
+        post: operations["start_coldkey_link_api_v1_coldkey_ditto_link_start_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/coldkey/ditto-link/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Coldkey Link Status
+         * @description Return the active Ditto link for a coldkey after verifying its signature.
+         */
+        post: operations["coldkey_link_status_api_v1_coldkey_ditto_link_status_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/coldkey/ditto-link/unlink": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Unlink Coldkey
+         * @description Revoke a coldkey's Ditto account link with a coldkey signature.
+         */
+        post: operations["unlink_coldkey_api_v1_coldkey_ditto_link_unlink_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/edge/ack": {
         parameters: {
             query?: never;
@@ -7065,6 +7356,10 @@ export interface paths {
         /**
          * Lease Dueling
          * @description Lease a dueling slice preparation (first) or season battery, if any.
+         *
+         *     When ``work_kind`` is passed, only that kind is leased while the scorer's
+         *     full ``dueling_work_kinds`` capability is still recorded on the heartbeat,
+         *     letting dedicated slice workers run concurrently with long batteries.
          */
         get: operations["lease_dueling_api_v1_generator_scorer_dueling_work_get"];
         put?: never;
@@ -7621,13 +7916,7 @@ export interface paths {
         put?: never;
         /**
          * Confirm Link
-         * @description Write the link. Only the holder of the miner session that started the
-         *     attempt can do this, and only for an attempt Ditto has authenticated.
-         *
-         *     The callback is reachable by whoever holds the authorize URL, so it must
-         *     never pair an account with a hotkey on its own: an attacker could start an
-         *     attempt for their hotkey and trick a victim into signing in on it. The
-         *     pairing is confirmed here, by the hotkey side, after seeing who signed in.
+         * @description Write the hotkey link after Ditto-side acceptance and miner confirmation.
          */
         post: operations["confirm_link_api_v1_me_ditto_link_attempts__attempt_id__confirm_post"];
         delete?: never;
@@ -7772,6 +8061,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/seed-billing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get My Seed Billing
+         * @description Return this miner's POST /seed billing posture, caps, and recent run costs.
+         */
+        get: operations["get_my_seed_billing_api_v1_me_seed_billing_get"];
+        /**
+         * Update My Seed Billing
+         * @description Update per-run and optional rolling 24h POST /seed caps for the Ditto link.
+         */
+        put: operations["update_my_seed_billing_api_v1_me_seed_billing_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/submissions": {
         parameters: {
             query?: never;
@@ -7867,16 +8180,13 @@ export interface paths {
         };
         /**
          * Accept Link Page
-         * @description The Ditto-side half of the pairing: show WHICH hotkey wants this account.
+         * @description The Ditto-side half of the pairing: show WHICH key wants this account.
          */
         get: operations["accept_link_page_api_v1_miner_auth_ditto_accept_get"];
         put?: never;
         /**
          * Accept Link Decide
          * @description Consume the single-use accept token: accept → authenticated, else failed.
-         *
-         *     The token is read only from the form body, so the answering request's
-         *     URL (and the history entry it leaves) carries just ``attempt``.
          */
         post: operations["accept_link_decide_api_v1_miner_auth_ditto_accept_post"];
         delete?: never;
@@ -8843,6 +9153,50 @@ export interface paths {
          * @description Counts by kind for one hotkey. Never names the account.
          */
         get: operations["public_contributions_api_v1_public_feedback_track__hotkey__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/first-seen/checkpoints": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Public First Seen Checkpoints
+         * @description List signed periodic Merkle root checkpoints, oldest first.
+         *
+         *     Any verifier can replay from ``since_checkpoint_id=0`` and validate each
+         *     checkpoint's hash chain and Ed25519 signature against
+         *     ``signer_public_keys``. No source, hotkeys, or coldkeys are published.
+         */
+        get: operations["get_public_first_seen_checkpoints_api_v1_public_first_seen_checkpoints_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/first-seen/checkpoints/{checkpoint_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Public First Seen Checkpoint
+         * @description Fetch one signed Merkle checkpoint by its monotonic ``checkpoint_id``.
+         */
+        get: operations["get_public_first_seen_checkpoint_api_v1_public_first_seen_checkpoints__checkpoint_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -14075,6 +14429,72 @@ export interface components {
             /** Unmetered */
             unmetered: boolean;
         };
+        /**
+         * AdminFirstSeenProofResponse
+         * @description Read-only Backroom/admin lookup returning first-seen and inclusion proofs.
+         */
+        AdminFirstSeenProofResponse: {
+            /** Authority Enabled */
+            authority_enabled: boolean;
+            /** Chain Anchor Enabled */
+            chain_anchor_enabled: boolean;
+            /** Enabled */
+            enabled: boolean;
+            first_seen?: components["schemas"]["FirstSeenInclusionProofModel"] | null;
+            /** Lane */
+            lane?: ("agent" | "generator") | null;
+            /** Matches */
+            matches: components["schemas"]["FirstSeenInclusionProofModel"][];
+            /**
+             * Query Kind
+             * @enum {string}
+             */
+            query_kind: "artifact_id" | "source_sha256" | "tree_sha256";
+            /** Query Value */
+            query_value: string;
+            /** Signer Public Keys */
+            signer_public_keys: string[];
+            /** Total Matches */
+            total_matches: number;
+        };
+        /** AdminGammaRouteResponse */
+        AdminGammaRouteResponse: {
+            /**
+             * Apply Path
+             * @default none
+             * @constant
+             */
+            apply_path: "none";
+            /** Current */
+            current: components["schemas"]["GammaRouteSettingsRevision"][];
+            /** Decisions */
+            decisions: components["schemas"]["GammaRouteDecisionRecord"][];
+            default: components["schemas"]["GammaRouteSettings"];
+            effective: components["schemas"]["GammaRouteSettings"];
+            /** History */
+            history: components["schemas"]["GammaRouteSettingsRevision"][];
+            loop: components["schemas"]["GammaRouteLoopStatus"];
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "revision" | "default";
+        };
+        /** AdminGammaRouteSettingsRequest */
+        AdminGammaRouteSettingsRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Reason */
+            reason: string;
+            settings: components["schemas"]["GammaRouteSettings"];
+        };
         /** AdminGeneratorPrescreenListResponse */
         AdminGeneratorPrescreenListResponse: {
             /** Counts By Status */
@@ -14499,6 +14919,14 @@ export interface components {
         AdminGeneratorSubmissionDetail: {
             /** Attempts */
             attempts: number;
+            /** Copy Hold Cleared At */
+            copy_hold_cleared_at?: string | null;
+            /** Copy Hold Cleared By */
+            copy_hold_cleared_by?: string | null;
+            /** Copy Hold Matched Submission Id */
+            copy_hold_matched_submission_id?: string | null;
+            /** Copy Hold Reason */
+            copy_hold_reason?: string | null;
             /** Lease Expires At */
             lease_expires_at: string | null;
             /** Lease Run Id */
@@ -14524,6 +14952,161 @@ export interface components {
             };
             /** Submissions */
             submissions: components["schemas"]["GeneratorSubmissionSummary"][];
+        };
+        /** AdminGeneratorUnreleasedCopyCoverage */
+        AdminGeneratorUnreleasedCopyCoverage: {
+            /** Evaluated */
+            evaluated: number;
+            /** Flagged */
+            flagged: number;
+            /** Held */
+            held: number;
+            /** Indexed */
+            indexed: number;
+            /** Submissions */
+            submissions: number;
+            /** Unreadable */
+            unreadable: number;
+        };
+        /** AdminGeneratorUnreleasedCopyIndex */
+        AdminGeneratorUnreleasedCopyIndex: {
+            /** Error */
+            error?: string | null;
+            /**
+             * Indexed At
+             * Format: date-time
+             */
+            indexed_at: string;
+            /** Item Count */
+            item_count: number;
+            /** Items Version */
+            items_version: string;
+        };
+        /** AdminGeneratorUnreleasedCopySignal */
+        AdminGeneratorUnreleasedCopySignal: {
+            /** Computed At */
+            computed_at?: string | null;
+            /**
+             * Copy Held
+             * @default false
+             */
+            copy_held: boolean;
+            /** Copy Held At */
+            copy_held_at?: string | null;
+            /** Copy Hold Cleared At */
+            copy_hold_cleared_at?: string | null;
+            /**
+             * Effective Mode
+             * @default off
+             * @enum {string}
+             */
+            effective_mode: "off" | "shadow" | "enforce";
+            /**
+             * Effective Threshold
+             * @default 40
+             */
+            effective_threshold: number;
+            index?: components["schemas"]["AdminGeneratorUnreleasedCopyIndex"] | null;
+            live?: components["schemas"]["GeneratorUnreleasedCopyEvaluation"] | null;
+            /** Live Unavailable Reason */
+            live_unavailable_reason?: string | null;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Mode */
+            mode?: string | null;
+            /** Name */
+            name?: string | null;
+            /** Owner Key */
+            owner_key: string;
+            recorded?: components["schemas"]["GeneratorUnreleasedCopyEvaluation"] | null;
+            /** Status */
+            status: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
+        };
+        /** AdminGeneratorUnreleasedCopySignalList */
+        AdminGeneratorUnreleasedCopySignalList: {
+            coverage: components["schemas"]["AdminGeneratorUnreleasedCopyCoverage"];
+            /**
+             * Effective Mode
+             * @default off
+             * @enum {string}
+             */
+            effective_mode: "off" | "shadow" | "enforce";
+            /**
+             * Effective Threshold
+             * @default 40
+             */
+            effective_threshold: number;
+            /** Items */
+            items: components["schemas"]["AdminGeneratorUnreleasedCopySummary"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /** AdminGeneratorUnreleasedCopySummary */
+        AdminGeneratorUnreleasedCopySummary: {
+            /** Candidate Item Count */
+            candidate_item_count?: number | null;
+            /** Compared Submission Count */
+            compared_submission_count?: number | null;
+            /**
+             * Computed At
+             * Format: date-time
+             */
+            computed_at: string;
+            /**
+             * Copy Held
+             * @default false
+             */
+            copy_held: boolean;
+            /** Enforcement Outcome */
+            enforcement_outcome?: string | null;
+            /** Excluded */
+            excluded?: {
+                [key: string]: number;
+            } | null;
+            /** Flagged */
+            flagged: boolean;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Mode */
+            mode: string;
+            /** Name */
+            name?: string | null;
+            /** Owner Key */
+            owner_key: string;
+            /** Status */
+            status: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
+            /** Top Matched Hotkey */
+            top_matched_hotkey?: string | null;
+            /** Top Matched Name */
+            top_matched_name?: string | null;
+            /** Top Matched Submission Id */
+            top_matched_submission_id?: string | null;
+            /** Top Score */
+            top_score: number;
         };
         /** AdminHotkeyBanAuditEntry */
         AdminHotkeyBanAuditEntry: {
@@ -19616,7 +20199,7 @@ export interface components {
             before: string;
             /**
              * Limitations
-             * @default The fetch audit is fail-open: a dropped audit write leaves no row, so absence never proves an artifact was not served. A row records a served presigned URL, not a completed download. Screener node jobs share fleet identities; requester_id names the node or provider.
+             * @default The fetch audit is fail-open: a dropped audit write leaves no row (counted by ditto_artifact_fetch_audit_drops_total and logged under 'artifact fetch audit write failed'), so absence never proves an artifact was not served. A row records a served presigned URL or inline source payload, not a completed download. Screener node jobs share fleet identities; requester_id names the node or provider.
              */
             limitations: string;
             /** Requesters */
@@ -20961,6 +21544,11 @@ export interface components {
         BountyReconcileRequest: {
             /** Confirmation */
             confirmation: string;
+            /** Manual Outcome */
+            manual_outcome?: ("failed" | "expired") | null;
+            /** Reason */
+            reason?: string | null;
+            receipt?: components["schemas"]["BountyFeeReceipt"] | null;
             /** Rehearsal Outcome */
             rehearsal_outcome?: ("confirmed" | "failed" | "expired" | "unknown") | null;
         };
@@ -22746,6 +23334,140 @@ export interface components {
              * @description Sketch-format version.
              */
             v: number;
+        };
+        /**
+         * ColdkeyDittoLinkConfirmRequest
+         * @description Coldkey-signed confirmation finalizing a coldkey ↔ Ditto link.
+         */
+        ColdkeyDittoLinkConfirmRequest: {
+            /**
+             * Issued At
+             * Format: date-time
+             */
+            issued_at: string;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Nonce
+             * Format: uuid
+             */
+            nonce: string;
+            /** Signature */
+            signature: string;
+        };
+        /** ColdkeyDittoLinkResponse */
+        ColdkeyDittoLinkResponse: {
+            /**
+             * Allow Spend Scope
+             * @default false
+             */
+            allow_spend_scope: boolean;
+            /** Enabled */
+            enabled: boolean;
+            link?: components["schemas"]["ColdkeyDittoLinkView"] | null;
+        };
+        /**
+         * ColdkeyDittoLinkSignedRequest
+         * @description Coldkey-signed status or unlink request.
+         */
+        ColdkeyDittoLinkSignedRequest: {
+            /**
+             * Issued At
+             * Format: date-time
+             */
+            issued_at: string;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Nonce
+             * Format: uuid
+             */
+            nonce: string;
+            /** Signature */
+            signature: string;
+        };
+        /**
+         * ColdkeyDittoLinkStartRequest
+         * @description Coldkey-signed request to begin a direct coldkey ↔ Ditto OAuth link.
+         */
+        ColdkeyDittoLinkStartRequest: {
+            /**
+             * Client
+             * @default cli
+             * @enum {string}
+             */
+            client: "dashboard" | "cli";
+            /**
+             * Enable Payments
+             * @default false
+             */
+            enable_payments: boolean;
+            /**
+             * Issued At
+             * Format: date-time
+             */
+            issued_at: string;
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Nonce
+             * Format: uuid
+             */
+            nonce: string;
+            /** Return To */
+            return_to?: string | null;
+            /** Signature */
+            signature: string;
+        };
+        /** ColdkeyDittoLinkStartResponse */
+        ColdkeyDittoLinkStartResponse: {
+            /**
+             * Attempt Id
+             * Format: uuid
+             */
+            attempt_id: string;
+            /** Authorize Url */
+            authorize_url: string;
+            /** Expires In */
+            expires_in: number;
+            /** Poll Token */
+            poll_token: string;
+            /** Requested Scopes */
+            requested_scopes?: string[];
+        };
+        /**
+         * ColdkeyDittoLinkView
+         * @description One coldkey's Ditto account link, proved by coldkey signature + OIDC.
+         */
+        ColdkeyDittoLinkView: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
+            /** Ditto Email */
+            ditto_email?: string | null;
+            /** Ditto User Id */
+            ditto_user_id: string;
+            /** Granted Scopes */
+            granted_scopes?: string[];
+            /**
+             * Linked Via
+             * @enum {string}
+             */
+            linked_via: "dashboard" | "cli";
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
         };
         /** CompetitionBench */
         CompetitionBench: {
@@ -27583,6 +28305,81 @@ export interface components {
             };
         };
         /**
+         * FirstSeenInclusionProofModel
+         * @description One entry plus its Merkle inclusion path and covering signed checkpoint.
+         */
+        FirstSeenInclusionProofModel: {
+            /** Audit Path */
+            audit_path: components["schemas"]["FirstSeenMerkleStepModel"][];
+            checkpoint?: components["schemas"]["PublicFirstSeenCheckpoint"] | null;
+            /** Checkpoint Pending */
+            checkpoint_pending: boolean;
+            leaf: components["schemas"]["FirstSeenLeafModel"];
+            /** Leaf Index */
+            leaf_index: number;
+            /** Verified */
+            verified: boolean;
+        };
+        /**
+         * FirstSeenLeafModel
+         * @description One signed first-seen commitment leaf (hashes and opaque owner commitment).
+         */
+        FirstSeenLeafModel: {
+            /**
+             * Artifact Id
+             * Format: uuid
+             */
+            artifact_id: string;
+            /**
+             * Backfilled
+             * @default false
+             */
+            backfilled: boolean;
+            /** Entry Hash */
+            entry_hash: string;
+            /** Entry Signature */
+            entry_signature: string;
+            /**
+             * Lane
+             * @enum {string}
+             */
+            lane: "agent" | "generator";
+            /** Leaf Hash */
+            leaf_hash: string;
+            /** Owner Commitment */
+            owner_commitment: string;
+            /** Prev Entry Hash */
+            prev_entry_hash: string;
+            /** Schema Version */
+            schema_version: number;
+            /** Seq */
+            seq: number;
+            /** Signer Key Id */
+            signer_key_id: string;
+            /** Source Sha256 */
+            source_sha256: string;
+            /** Tree Sha256 */
+            tree_sha256?: string | null;
+            /**
+             * Uploaded At
+             * Format: date-time
+             */
+            uploaded_at: string;
+        };
+        /**
+         * FirstSeenMerkleStepModel
+         * @description One sibling step in a bottom-up RFC-6962 Merkle audit path.
+         */
+        FirstSeenMerkleStepModel: {
+            /** Hash */
+            hash: string;
+            /**
+             * Side
+             * @enum {string}
+             */
+            side: "left" | "right";
+        };
+        /**
          * FleetRelease
          * @description Which build a screener worker is, as distinct from which policy it screens.
          *
@@ -27703,6 +28500,178 @@ export interface components {
             confirmation: string;
             /** Confirmation Digest */
             confirmation_digest: string;
+        };
+        /**
+         * GammaRouteDecisionRecord
+         * @description One audited controller evaluation (append-only).
+         */
+        GammaRouteDecisionRecord: {
+            /** Accrual Usd Per Hour Per Bps */
+            accrual_usd_per_hour_per_bps: number | null;
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "hold" | "would_set" | "error";
+            /** Block Hash */
+            block_hash: string | null;
+            /** Block Number */
+            block_number: number | null;
+            /** Chain Reserve Usd */
+            chain_reserve_usd: number | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Current Bps */
+            current_bps: number | null;
+            /** Desired Bps */
+            desired_bps: number | null;
+            /** Earliest Change Block */
+            earliest_change_block: number | null;
+            /** Error */
+            error: string | null;
+            /** Everyframe Remaining Usd */
+            everyframe_remaining_usd: number | null;
+            /** Everyframe Used Usd */
+            everyframe_used_usd: number | null;
+            /** Evidence */
+            evidence: {
+                [key: string]: unknown;
+            };
+            /** Forecast Usd */
+            forecast_usd: number | null;
+            /** Id */
+            id: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "dry_run";
+            /** Reasons */
+            reasons: string[];
+            /** Reserve Usd */
+            reserve_usd: number | null;
+            /** Settings Revision */
+            settings_revision: number;
+            /** Signing Request */
+            signing_request: {
+                [key: string]: unknown;
+            } | null;
+            /** Spec Version */
+            spec_version: number | null;
+            /** Spend Usd Per Hour */
+            spend_usd_per_hour: number | null;
+            /** Target Bps */
+            target_bps: number | null;
+        };
+        /** GammaRouteLoopStatus */
+        GammaRouteLoopStatus: {
+            /** Last Error */
+            last_error: string | null;
+            /** Last Run At */
+            last_run_at: string | null;
+            /** Running */
+            running: boolean;
+            /** State */
+            state: string;
+        };
+        /**
+         * GammaRouteSettings
+         * @description The complete controller policy stored per revision.
+         */
+        GammaRouteSettings: {
+            /**
+             * Balance Url
+             * @default https://app.everyframe.studio/api/v1/gamma/balance
+             */
+            balance_url: string;
+            /**
+             * Cap Bps
+             * @default 500
+             */
+            cap_bps: number;
+            /**
+             * Conversion Efficiency
+             * @default 0.95
+             */
+            conversion_efficiency: number;
+            /**
+             * Emergency Stop
+             * @default false
+             */
+            emergency_stop: boolean;
+            /**
+             * High Watermark Usd
+             * @default 600
+             */
+            high_watermark_usd: number;
+            /**
+             * Horizon Hours
+             * @default 72
+             */
+            horizon_hours: number;
+            /**
+             * Interval Seconds
+             * @default 900
+             */
+            interval_seconds: number;
+            /**
+             * Low Watermark Usd
+             * @default 150
+             */
+            low_watermark_usd: number;
+            /**
+             * Min Change Blocks
+             * @default 7200
+             */
+            min_change_blocks: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "dry_run";
+            /**
+             * Reserve Hotkeys
+             * @default []
+             */
+            reserve_hotkeys: string[];
+            /**
+             * Service Hotkey
+             * @default 5G9K4zDrdcAE8F1MaaZNxLGXuhMApR5ENZGTs2wAEhiptHEf
+             */
+            service_hotkey: string;
+            /**
+             * Step Bps
+             * @default 25
+             */
+            step_bps: number;
+            /**
+             * Target Netuid
+             * @default 117
+             */
+            target_netuid: number;
+        };
+        /** GammaRouteSettingsRevision */
+        GammaRouteSettingsRevision: {
+            /** Actor */
+            actor: string;
+            /** Checksum */
+            checksum: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Parent Revision */
+            parent_revision: number;
+            /** Reason */
+            reason: string;
+            /** Revision */
+            revision: number;
+            settings: components["schemas"]["GammaRouteSettings"];
         };
         /**
          * GeneratorBuildResult
@@ -27956,6 +28925,11 @@ export interface components {
              */
             onchain_commitment: boolean;
             /**
+             * One Paid Entry Per Operator
+             * @default false
+             */
+            one_paid_entry_per_operator: boolean;
+            /**
              * Panel Size
              * @default 5
              */
@@ -28033,6 +29007,17 @@ export interface components {
              */
             solve_threshold: number;
             /**
+             * Unreleased Copy Mode
+             * @default off
+             * @enum {string}
+             */
+            unreleased_copy_mode: "off" | "shadow" | "enforce";
+            /**
+             * Unreleased Copy Threshold
+             * @default 40
+             */
+            unreleased_copy_threshold: number;
+            /**
              * Upload Cooldown Seconds
              * @default 3600
              */
@@ -28052,6 +29037,104 @@ export interface components {
              * @default 7
              */
             window_days: number;
+        };
+        /**
+         * GeneratorFrontierAffectedDatasetView
+         * @description One non-top-N generator dataset evaluated for broken-oracle recovery.
+         */
+        GeneratorFrontierAffectedDatasetView: {
+            /** Affected Reason */
+            affected_reason?: ("frontier_held" | "zero_credit_settled" | "no_frontier_lane") | null;
+            /**
+             * Column Cases
+             * @default 0
+             */
+            column_cases: number;
+            /** Column Id */
+            column_id?: string | null;
+            /** Current Round Score */
+            current_round_score?: number | null;
+            /** Detail */
+            detail?: string | null;
+            /**
+             * Disposition
+             * @enum {string}
+             */
+            disposition: "ready" | "reselected" | "capped" | "stale_guard" | "in_counted_top_n" | "already_queued" | "in_flight" | "owner_in_counted_top_n" | "owner_in_flight" | "owner_has_pending_submission" | "owner_already_selected" | "round_not_scored" | "outside_round_window" | "no_unsolved_cases" | "audit_failed" | "round_frontier_not_broken" | "not_eligible_submission";
+            /** Frontier Hold Reason */
+            frontier_hold_reason?: string | null;
+            /**
+             * Frontier Rerun Available
+             * @default false
+             */
+            frontier_rerun_available: boolean;
+            /** Frontier Settle Reason */
+            frontier_settle_reason?: string | null;
+            /** Frontier State */
+            frontier_state?: ("oracle_pending" | "audit_pending" | "settled") | null;
+            /** Last Round Index */
+            last_round_index?: number | null;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Unsolved Cases
+             * @default 0
+             */
+            unsolved_cases: number;
+            /** Unsolved Rate */
+            unsolved_rate?: number | null;
+        };
+        /**
+         * GeneratorFrontierAffectedReport
+         * @description Dry-run or executed report of datasets excluded during a broken-oracle window.
+         */
+        GeneratorFrontierAffectedReport: {
+            /**
+             * Affected Count
+             * @default 0
+             */
+            affected_count: number;
+            /** Blockers */
+            blockers?: string[];
+            /**
+             * Capped Count
+             * @default 0
+             */
+            capped_count: number;
+            /** Challenger Columns */
+            challenger_columns: number;
+            /** Counted Columns */
+            counted_columns: number;
+            /** Dry Run */
+            dry_run: boolean;
+            /**
+             * Eligible Count
+             * @default 0
+             */
+            eligible_count: number;
+            /**
+             * Include No Frontier Lane
+             * @default false
+             */
+            include_no_frontier_lane: boolean;
+            /** Items */
+            items?: components["schemas"]["GeneratorFrontierAffectedDatasetView"][];
+            /** Max Datasets */
+            max_datasets: number;
+            /** Max Round Index */
+            max_round_index?: number | null;
+            /** Min Round Index */
+            min_round_index?: number | null;
+            /**
+             * Selected Count
+             * @default 0
+             */
+            selected_count: number;
+            /** Top N Cutoff Score */
+            top_n_cutoff_score?: number | null;
         };
         /** GeneratorFrontierAuditDetail */
         GeneratorFrontierAuditDetail: {
@@ -28281,6 +29364,46 @@ export interface components {
              * @default false
              */
             replace_settled: boolean;
+        };
+        /**
+         * GeneratorFrontierReselectRequest
+         * @description Dry-run or bounded re-selection of datasets penalized by a broken oracle.
+         *
+         *     ``dry_run`` defaults to ``True``: without an explicit ``false`` and the
+         *     exact confirmation phrase, nothing is modified and only the report is
+         *     returned.
+         */
+        GeneratorFrontierReselectRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation?: string | null;
+            /**
+             * Dry Run
+             * @default true
+             */
+            dry_run: boolean;
+            /**
+             * Include No Frontier Lane
+             * @default false
+             */
+            include_no_frontier_lane: boolean;
+            /**
+             * Max Datasets
+             * @default 5
+             */
+            max_datasets: number;
+            /** Max Round Index */
+            max_round_index?: number | null;
+            /** Min Round Index */
+            min_round_index?: number | null;
+            /** Reason */
+            reason: string;
+            /** Submission Ids */
+            submission_ids?: string[] | null;
         };
         /**
          * GeneratorFrontierSettleRequest
@@ -29632,6 +30755,8 @@ export interface components {
             embargo_hours: number;
             /** First Closed At */
             first_closed_at: string | null;
+            /** First Revealed At */
+            first_revealed_at?: string | null;
             /**
              * First Season Id
              * Format: uuid
@@ -29725,6 +30850,13 @@ export interface components {
         GeneratorSubmissionSummary: {
             /** Avatar Url */
             avatar_url?: string | null;
+            /**
+             * Copy Held
+             * @default false
+             */
+            copy_held: boolean;
+            /** Copy Held At */
+            copy_held_at?: string | null;
             /** File Count */
             file_count: number;
             /** Go Version */
@@ -29825,6 +30957,96 @@ export interface components {
             superseded?: string[];
             /** Tree Sha256 */
             tree_sha256: string;
+        };
+        /** GeneratorUnreleasedCopyEnforcement */
+        GeneratorUnreleasedCopyEnforcement: {
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            /** Mode */
+            mode: string;
+            /** Outcome */
+            outcome: string;
+        };
+        /** GeneratorUnreleasedCopyEvaluation */
+        GeneratorUnreleasedCopyEvaluation: {
+            /** Candidate Item Count */
+            candidate_item_count: number;
+            /** Compared Submission Count */
+            compared_submission_count: number;
+            enforcement?: components["schemas"]["GeneratorUnreleasedCopyEnforcement"] | null;
+            /**
+             * Evidence Status
+             * @enum {string}
+             */
+            evidence_status: "attached" | "not_needed" | "unavailable";
+            /** Excluded */
+            excluded: {
+                [key: string]: number;
+            };
+            /** Flagged */
+            flagged: boolean;
+            /** Items Version */
+            items_version: string;
+            /** Matches */
+            matches: components["schemas"]["GeneratorUnreleasedCopyMatch"][];
+            /** Signal Version */
+            signal_version: string;
+            /** Threshold */
+            threshold: number;
+            /** Top Score */
+            top_score: number;
+        };
+        /** GeneratorUnreleasedCopyItem */
+        GeneratorUnreleasedCopyItem: {
+            /** Candidate */
+            candidate: string;
+            /** Kind */
+            kind: string;
+            /** Matched */
+            matched: string;
+            /** Preview */
+            preview: string;
+        };
+        /** GeneratorUnreleasedCopyMatch */
+        GeneratorUnreleasedCopyMatch: {
+            /** Items */
+            items: components["schemas"]["GeneratorUnreleasedCopyItem"][];
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /** Name */
+            name?: string | null;
+            /** Owner Key */
+            owner_key: string;
+            /**
+             * Release State
+             * @enum {string}
+             */
+            release_state: "unreleased" | "released_after_upload";
+            /** Released At */
+            released_at?: string | null;
+            /** Score */
+            score: number;
+            /** Shared By Kind */
+            shared_by_kind: {
+                [key: string]: number;
+            };
+            /** Shared Count */
+            shared_count: number;
+            /** Status */
+            status: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
         };
         /**
          * GeneratorUploadTerms
@@ -33108,23 +34330,47 @@ export interface components {
              * Format: uuid
              */
             attempt_id: string;
+            coldkey_link?: components["schemas"]["ColdkeyDittoLinkView"] | null;
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
             /** Ditto Email */
             ditto_email?: string | null;
             /** Ditto User Id */
             ditto_user_id?: string | null;
             /** Error */
             error?: string | null;
+            /** Granted Scopes */
+            granted_scopes?: string[];
             link?: components["schemas"]["MinerDittoLinkView"] | null;
+            /** Miner Coldkey */
+            miner_coldkey?: string | null;
             /** Miner Hotkey */
             miner_hotkey?: string | null;
+            /** Requested Scopes */
+            requested_scopes?: string[];
             /**
              * Status
              * @enum {string}
              */
             status: "pending" | "identity_verified" | "authenticated" | "linked" | "failed" | "expired";
+            /**
+             * Subject Kind
+             * @default hotkey
+             * @enum {string}
+             */
+            subject_kind: "hotkey" | "coldkey";
         };
         /** MinerDittoLinkResponse */
         MinerDittoLinkResponse: {
+            /**
+             * Allow Spend Scope
+             * @default false
+             */
+            allow_spend_scope: boolean;
+            coldkey_link?: components["schemas"]["ColdkeyDittoLinkView"] | null;
             /** Enabled */
             enabled: boolean;
             link?: components["schemas"]["MinerDittoLinkView"] | null;
@@ -33137,6 +34383,11 @@ export interface components {
              * @enum {string}
              */
             client: "dashboard" | "cli";
+            /**
+             * Enable Payments
+             * @default false
+             */
+            enable_payments: boolean;
             /** Return To */
             return_to?: string | null;
         };
@@ -33151,6 +34402,8 @@ export interface components {
             authorize_url: string;
             /** Expires In */
             expires_in: number;
+            /** Requested Scopes */
+            requested_scopes?: string[];
         };
         /**
          * MinerDittoLinkView
@@ -33165,10 +34418,17 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
             /** Ditto Email */
             ditto_email?: string | null;
             /** Ditto User Id */
             ditto_user_id: string;
+            /** Granted Scopes */
+            granted_scopes?: string[];
             /**
              * Linked Via
              * @enum {string}
@@ -33545,6 +34805,148 @@ export interface components {
              * @enum {string}
              */
             outcome: "cleared" | "rejected" | "held_for_operator_review";
+        };
+        /**
+         * MinerSeedBillingResponse
+         * @description Current miner POST /seed billing state, spend controls, and cost history.
+         */
+        MinerSeedBillingResponse: {
+            /**
+             * Balance Paused
+             * @default false
+             */
+            balance_paused: boolean;
+            /**
+             * Billing Mode
+             * @enum {string}
+             */
+            billing_mode: "platform" | "miner_ditto_balance";
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
+            /** Daily Cap Microusd */
+            daily_cap_microusd?: number | null;
+            /** Ditto Email */
+            ditto_email?: string | null;
+            /** Ditto User Id */
+            ditto_user_id?: string | null;
+            /** Ineligible Reason */
+            ineligible_reason?: ("seed_lane_disabled" | "unlinked" | "spend_consent_missing" | "per_run_cap_zero" | "daily_cap_reached") | null;
+            /** Last Balance Exhausted At */
+            last_balance_exhausted_at?: string | null;
+            /** Link Source */
+            link_source?: ("coldkey" | "hotkey") | null;
+            /** Linked */
+            linked: boolean;
+            /**
+             * Ongoing Spend Notice
+             * @default Active agents incur POST /seed inference runs not only during initial 3-validator quorum scoring, but also on continual retests and generator/dueling panel rounds. Set a per-run cap (or $0 to pause paid seeding) and an optional rolling 24h daily cap to bound ongoing spend.
+             */
+            ongoing_spend_notice: string;
+            /**
+             * Paid Seeding Eligible
+             * @default false
+             */
+            paid_seeding_eligible: boolean;
+            /** Per Run Cap Microusd */
+            per_run_cap_microusd: number;
+            /** Platform Default Per Run Cap Microusd */
+            platform_default_per_run_cap_microusd: number;
+            /** Platform Max Per Run Cap Microusd */
+            platform_max_per_run_cap_microusd: number;
+            /** Recent Runs */
+            recent_runs?: components["schemas"]["MinerSeedBillingRunView"][];
+            /**
+             * Runs 24H
+             * @default 0
+             */
+            runs_24h: number;
+            /**
+             * Runs 30D
+             * @default 0
+             */
+            runs_30d: number;
+            /** Seed Lane Enabled */
+            seed_lane_enabled: boolean;
+            /** Seed Model */
+            seed_model?: string | null;
+            /**
+             * Spent 24H Microusd
+             * @default 0
+             */
+            spent_24h_microusd: number;
+            /**
+             * Spent 30D Microusd
+             * @default 0
+             */
+            spent_30d_microusd: number;
+        };
+        /**
+         * MinerSeedBillingRunView
+         * @description One scoring run's POST /seed inference spend summary.
+         */
+        MinerSeedBillingRunView: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Agent Name */
+            agent_name?: string | null;
+            /** Balance Exhausted */
+            balance_exhausted: boolean;
+            /** Balance Exhausted At */
+            balance_exhausted_at?: string | null;
+            /** Bench Version */
+            bench_version: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Grant Id
+             * Format: uuid
+             */
+            grant_id: string;
+            /** Run Kind */
+            run_kind: string;
+            /**
+             * Seed Billing Mode
+             * @enum {string}
+             */
+            seed_billing_mode: "platform" | "miner_ditto_balance";
+            /** Seed Completion Tokens */
+            seed_completion_tokens: number;
+            /** Seed Cost Ceiling Microusd */
+            seed_cost_ceiling_microusd: number;
+            /** Seed Cost Microusd */
+            seed_cost_microusd: number;
+            /** Seed Model */
+            seed_model: string;
+            /** Seed Prompt Tokens */
+            seed_prompt_tokens: number;
+            /** Seed Requests */
+            seed_requests: number;
+        };
+        /**
+         * MinerSeedBillingUpdateRequest
+         * @description Atomic partial or full update of POST /seed caps.
+         *
+         *     Omitted fields keep their stored value on the server so concurrent CLI/UI
+         *     updates to different caps cannot clobber each other. Passing
+         *     ``daily_cap_microusd=None`` explicitly clears the daily cap.
+         */
+        MinerSeedBillingUpdateRequest: {
+            /** Daily Cap Microusd */
+            daily_cap_microusd?: number | null;
+            /**
+             * Per Run Cap Microusd
+             * @default 0
+             */
+            per_run_cap_microusd: number;
         };
         /** MinerSessionView */
         MinerSessionView: {
@@ -36233,7 +37635,8 @@ export interface components {
          *     failure, a claim the worker released before starting it, missing scorer
          *     runtime evidence, a screening node whose source-review court could not
          *     start, Platform briefly unavailable while the screened image was being
-         *     stored, or (once) a private deep review that ran out of time. ``parked``
+         *     stored, (once) a private deep review that ran out of time, or (up to three
+         *     times) unavailable screening executor isolation on a worker node. ``parked``
          *     names a source-review/provider failure (including OpenRouter
          *     throttling), while ``stuck`` names another Ditto-owned infrastructure
          *     failure. Both require a guarded Backroom retry.
@@ -38400,6 +39803,63 @@ export interface components {
             miner_hotkey: string;
             /** Total */
             total: number;
+        };
+        /**
+         * PublicFirstSeenCheckpoint
+         * @description One signed periodic Merkle root covering log entries ``1..tree_size``.
+         */
+        PublicFirstSeenCheckpoint: {
+            /** Chain Anchor Tx */
+            chain_anchor_tx?: string | null;
+            /** Checkpoint Hash */
+            checkpoint_hash: string;
+            /** Checkpoint Id */
+            checkpoint_id: number;
+            /** First Seq */
+            first_seq: number;
+            /** Head Entry Hash */
+            head_entry_hash: string;
+            /** Last Seq */
+            last_seq: number;
+            /** Merkle Root */
+            merkle_root: string;
+            /** Prev Checkpoint Hash */
+            prev_checkpoint_hash: string;
+            /**
+             * Published At
+             * Format: date-time
+             */
+            published_at: string;
+            /** Schema Version */
+            schema_version: number;
+            /** Signature */
+            signature: string;
+            /** Signer Key Id */
+            signer_key_id: string;
+            /** Tree Size */
+            tree_size: number;
+        };
+        /**
+         * PublicFirstSeenCheckpointsResponse
+         * @description Public read of signed periodic Merkle checkpoints and trusted keys.
+         */
+        PublicFirstSeenCheckpointsResponse: {
+            /** Checkpoints */
+            checkpoints: components["schemas"]["PublicFirstSeenCheckpoint"][];
+            /** Count */
+            count: number;
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Genesis Hash */
+            genesis_hash: string;
+            latest_checkpoint?: components["schemas"]["PublicFirstSeenCheckpoint"] | null;
+            /** Signer Public Keys */
+            signer_public_keys: string[];
         };
         /**
          * PublicGateEvidence
@@ -41706,6 +43166,11 @@ export interface components {
              */
             reserved_round_slots: number;
             /**
+             * Scorer Benchmarks Status
+             * @description The `capabilities.scorer_benchmarks.status` reported on the latest signed heartbeat (e.g. `fresh_verified`), or null when absent. `source_free_screened_images` depends on this being `fresh_verified`.
+             */
+            scorer_benchmarks_status?: string | null;
+            /**
              * Scorer Liveness
              * @description Whether the validator's scorer answered its `/v1/capabilities` probe: `serving`, `degraded` (answered, part of the reply rejected), `not_serving` (no usable answer), or `unreported` (no probe evidence on this heartbeat). Requires heartbeat protocol 15; older validators always read `unreported`.
              * @default unreported
@@ -41719,6 +43184,12 @@ export interface components {
             seen_at: string;
             /** Software Version */
             software_version: string;
+            /**
+             * Source Free Screened Images
+             * @description Whether this validator's signed heartbeat advertises `scorer_benchmarks.source_free_screened_images=true` with status `fresh_verified`, so Platform can withhold source tarball URLs and serve only the screened image.
+             * @default false
+             */
+            source_free_screened_images: boolean;
             stack?: components["schemas"]["ValidatorStackIdentity"] | null;
             stack_health?: components["schemas"]["ValidatorStackHealth"] | null;
             /**
@@ -41756,11 +43227,29 @@ export interface components {
             /** Reported Count */
             reported_count: number;
             /**
+             * Require Source Free Screened Images
+             * @description Whether Platform currently refuses scoring tickets to validators that do not advertise `fresh_verified` `source_free_screened_images=true` and withholds source tarballs on validator artifact routes.
+             * @default false
+             */
+            require_source_free_screened_images: boolean;
+            /**
              * Sandbox Memory Limit Mib
              * @description The live per-harness memory cap each validator's `memory_admitted_slots` is judged at.
              */
             sandbox_memory_limit_mib?: number | null;
+            /**
+             * Serving Count
+             * @description Validators with `bench_serviceability == 'serving'`.
+             * @default 0
+             */
+            serving_count: number;
             slot_policy: components["schemas"]["PublicValidatorSlotPolicy"];
+            /**
+             * Source Free Serving Count
+             * @description Serving validators advertising `fresh_verified` `source_free_screened_images=true`.
+             * @default 0
+             */
+            source_free_serving_count: number;
             /** Stale Window Seconds */
             stale_window_seconds: number;
             /** Validators */
@@ -46507,11 +47996,8 @@ export interface components {
             evidence_sha256: string;
             /** Image Sha256 */
             image_sha256?: string | null;
-            /**
-             * Policy Version
-             * @constant
-             */
-            policy_version: 13;
+            /** Policy Version */
+            policy_version: number;
         };
         /**
          * SeedLaneSettings
@@ -46522,6 +48008,12 @@ export interface components {
          *     RPM, and the ``enabled`` kill-switch are live admission rails at the relay.
          */
         SeedLaneSettings: {
+            /**
+             * Billing Mode
+             * @default platform
+             * @enum {string}
+             */
+            billing_mode: "platform" | "miner_ditto_balance";
             /**
              * Completion Microusd Per Mtok
              * @default 81500
@@ -51016,6 +52508,110 @@ export interface components {
             valid: boolean;
         };
         /**
+         * ValidatorArtifactFetchEndpointCount
+         * @description Validator fetch counts grouped by route and served-artifact flags.
+         */
+        ValidatorArtifactFetchEndpointCount: {
+            /** Endpoint */
+            endpoint: string;
+            /** Fetch Count */
+            fetch_count: number;
+            /** Served Screened Image */
+            served_screened_image: boolean | null;
+            /** Served Source */
+            served_source: boolean;
+        };
+        /**
+         * ValidatorArtifactFetchSummary
+         * @description Fleet-wide validator artifact fetch counts for a bounded time window.
+         */
+        ValidatorArtifactFetchSummary: {
+            /**
+             * Absence Proves No Fetch
+             * @default false
+             * @constant
+             */
+            absence_proves_no_fetch: false;
+            /** By Endpoint */
+            by_endpoint: components["schemas"]["ValidatorArtifactFetchEndpointCount"][];
+            /** By Validator */
+            by_validator: components["schemas"]["ValidatorArtifactFetchValidatorCount"][];
+            /** Distinct Validator Count */
+            distinct_validator_count: number;
+            /**
+             * Limitations
+             * @default The fetch audit is fail-open: a dropped audit write leaves no row, so absence never proves an artifact was not served. A row records a served presigned URL, not a completed download. Validator hotkeys are truncated to a short prefix and keyed hash rather than returned in full.
+             */
+            limitations: string;
+            /**
+             * Requester Kind
+             * @default validator
+             * @constant
+             */
+            requester_kind: "validator";
+            /** Served Screened Image False Count */
+            served_screened_image_false_count: number;
+            /** Served Screened Image True Count */
+            served_screened_image_true_count: number;
+            /** Served Screened Image Unknown Count */
+            served_screened_image_unknown_count: number;
+            /** Served Source False Count */
+            served_source_false_count: number;
+            /** Served Source True Count */
+            served_source_true_count: number;
+            /** Total Fetches */
+            total_fetches: number;
+            /**
+             * Validators Truncated
+             * @default false
+             */
+            validators_truncated: boolean;
+            /** Window Days */
+            window_days: number;
+            /**
+             * Window End
+             * Format: date-time
+             */
+            window_end: string;
+            /**
+             * Window Start
+             * Format: date-time
+             */
+            window_start: string;
+        };
+        /**
+         * ValidatorArtifactFetchValidatorCount
+         * @description Per-validator fetch counts identified only by truncated prefix and hash.
+         */
+        ValidatorArtifactFetchValidatorCount: {
+            /**
+             * First Fetched At
+             * Format: date-time
+             */
+            first_fetched_at: string;
+            /**
+             * Last Fetched At
+             * Format: date-time
+             */
+            last_fetched_at: string;
+            /** Served Screened Image False Count */
+            served_screened_image_false_count: number;
+            /** Served Screened Image True Count */
+            served_screened_image_true_count: number;
+            /** Served Screened Image Unknown Count */
+            served_screened_image_unknown_count: number;
+            /** Served Source False Count */
+            served_source_false_count: number;
+            /** Served Source True Count */
+            served_source_true_count: number;
+            /** Total Fetches */
+            total_fetches: number;
+            /** Validator Hotkey Hash */
+            validator_hotkey_hash: string;
+            /** Validator Hotkey Prefix */
+            validator_hotkey_prefix: string;
+        };
+        /**
          * ValidatorCapabilities
          * @description Closed capability set used by the platform to issue compatible work.
          */
@@ -51176,6 +52772,8 @@ export interface components {
              * @default 0
              */
             reserved_round_slots: number;
+            /** @description Run time and dropped leases against peers on the same agents over the summary's `run_health_window_hours`. Null when the validator has no counted lease in the window. */
+            run_health?: components["schemas"]["ValidatorRunHealth"] | null;
             /**
              * Seen At
              * Format: date-time
@@ -51206,7 +52804,7 @@ export interface components {
          */
         ValidatorCapacitySlot: {
             /** Reason */
-            reason?: ("admission_draining" | "admission_paused" | "admission_resource_constrained" | "host_memory_admission" | "validator_unhealthy" | "bench_scorer_unverified" | "bench_software_obsolete" | "issuance_paused" | "platform_slot_cap") | null;
+            reason?: ("admission_draining" | "admission_paused" | "admission_resource_constrained" | "host_memory_admission" | "validator_unhealthy" | "bench_scorer_unverified" | "bench_software_obsolete" | "source_free_required" | "issuance_paused" | "platform_slot_cap") | null;
             /** Slot Id */
             slot_id: string;
             /**
@@ -51269,6 +52867,18 @@ export interface components {
             online_window_seconds: number;
             /** Relay */
             relay: components["schemas"]["RelayLaneSaturation"][];
+            /**
+             * Run Health Flagged Validator Count
+             * @description Live validators whose `run_health.reasons` is not empty, counted over every live validator, not only the listed rows.
+             * @default 0
+             */
+            run_health_flagged_validator_count: number;
+            /**
+             * Run Health Window Hours
+             * @description The window every validator's `run_health` covers.
+             * @default 48
+             */
+            run_health_window_hours: number;
             /**
              * Sandbox Memory Limit Mib
              * @description The live per-harness memory cap `memory_admitted_slots` uses.
@@ -51502,6 +53112,53 @@ export interface components {
             outcomes: components["schemas"]["RequestOutcomeCount"][];
             /** Validator Hotkey */
             validator_hotkey: string;
+        };
+        /**
+         * ValidatorRunHealth
+         * @description One validator's run time and dropped leases against its peers (#2921).
+         *
+         *     Telemetry only: no reason here changes dispatch, slots or scoring. A host
+         *     can heartbeat healthy and serving while running every benchmark twice as
+         *     slowly as its peers; this is the platform's own record of its leases.
+         */
+        ValidatorRunHealth: {
+            /**
+             * Drop Rate
+             * @description `dropped_leases / (scored_runs + dropped_leases)`; null when both are zero.
+             */
+            drop_rate: number | null;
+            /**
+             * Dropped Leases
+             * @description Canonical leases left expired inside the window on an agent another validator scored, excluding causes the host does not own (a provider outage park, a saturated relay lane, the agent's own OOM or allowance). A ticket keeps only its latest lease, so this understates, never inflates.
+             */
+            dropped_leases: number;
+            /**
+             * Median Peer Run Ratio
+             * @description Median over shared runs of this validator's run divided by the other validators' median run on the same agent. Null below five shared runs, so one slow submission never reads as a slow host.
+             */
+            median_peer_run_ratio: number | null;
+            /**
+             * Median Run Seconds
+             * @description Median seconds from ticket issue to score write. Null without a scored run.
+             */
+            median_run_seconds: number | null;
+            /** Reasons */
+            reasons: ("slow_runs" | "peer_scored_expiries" | "seed_deadline_expiries")[];
+            /**
+             * Scored Runs
+             * @description Canonical-quorum runs this validator scored on the active benchmark inside the window.
+             */
+            scored_runs: number;
+            /**
+             * Seed Deadline Expiries
+             * @description Of `dropped_leases`, those the scorer stopped at its `/seed` deadline in `starting_harness` (`seed_deadline_exceeded`). Validators older than that code report the same stall as `scoring_error`, counted only in `dropped_leases`.
+             */
+            seed_deadline_expiries: number;
+            /**
+             * Shared Agent Runs
+             * @description Of those, runs on an agent at least one other validator also scored: the sample `median_peer_run_ratio` is taken over.
+             */
+            shared_agent_runs: number;
         };
         /**
          * ValidatorSlotAllocation
@@ -52843,6 +54500,40 @@ export interface operations {
             };
         };
     };
+    get_validator_artifact_fetch_summary_api_v1_admin_artifact_fetch_audit_validator_summary_get: {
+        parameters: {
+            query?: {
+                window_days?: number;
+                before?: string | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidatorArtifactFetchSummary"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_settings_api_v1_admin_artifact_release_settings_get: {
         parameters: {
             query?: never;
@@ -53582,7 +55273,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 appeal_id: string;
@@ -53674,7 +55364,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 claim_id: string;
@@ -53757,7 +55446,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 claim_id: string;
@@ -53840,7 +55528,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 claim_id: string;
@@ -53932,7 +55619,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 obligation_id: string;
@@ -54015,7 +55701,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 obligation_id: string;
@@ -54158,7 +55843,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -54434,7 +56118,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -54465,6 +56148,15 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -54506,7 +56198,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 slot_id: string;
@@ -54589,7 +56280,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 slot_id: string;
@@ -54672,7 +56362,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 transfer_id: string;
@@ -54705,6 +56394,15 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -54815,7 +56513,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 bounty_id: string;
@@ -54898,7 +56595,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 bounty_id: string;
@@ -54981,7 +56677,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 bounty_id: string;
@@ -55064,7 +56759,6 @@ export interface operations {
             query?: never;
             header?: {
                 authorization?: string | null;
-                "X-Admin-Actor"?: string | null;
             };
             path: {
                 bounty_id: string;
@@ -57061,6 +58755,112 @@ export interface operations {
             };
         };
     };
+    get_admin_first_seen_proof_api_v1_admin_first_seen_proof_get: {
+        parameters: {
+            query?: {
+                artifact_id?: string | null;
+                source_sha256?: string | null;
+                tree_sha256?: string | null;
+                lane?: ("agent" | "generator") | null;
+                checkpoint_id?: number | null;
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminFirstSeenProofResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_gamma_route_api_v1_admin_gamma_route_get: {
+        parameters: {
+            query?: {
+                decision_limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGammaRouteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_gamma_route_settings_revision_api_v1_admin_gamma_route_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminGammaRouteSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GammaRouteSettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     admin_register_default_generator_api_v1_admin_generator_competition_default_generator_post: {
         parameters: {
             query?: never;
@@ -57375,6 +59175,42 @@ export interface operations {
             };
         };
     };
+    admin_frontier_affected_datasets_api_v1_admin_generator_competition_frontier_affected_datasets_get: {
+        parameters: {
+            query?: {
+                max_datasets?: number;
+                min_round_index?: number | null;
+                max_round_index?: number | null;
+                include_no_frontier_lane?: boolean;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GeneratorFrontierAffectedReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     admin_frontier_audits_api_v1_admin_generator_competition_frontier_audits_get: {
         parameters: {
             query?: {
@@ -57397,6 +59233,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GeneratorFrontierAuditListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_reselect_frontier_affected_datasets_api_v1_admin_generator_competition_frontier_reselect_affected_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GeneratorFrontierReselectRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GeneratorFrontierAffectedReport"];
                 };
             };
             /** @description Validation Error */
@@ -58265,6 +60136,43 @@ export interface operations {
             };
         };
     };
+    clear_submission_copy_hold_api_v1_admin_generator_competition_submissions__submission_id__clear_copy_hold_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminGeneratorSubmissionActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorSubmissionDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     reinstate_submission_api_v1_admin_generator_competition_submissions__submission_id__reinstate_post: {
         parameters: {
             query?: never;
@@ -58514,6 +60422,77 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminGeneratorSourceSearchResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_generator_unreleased_copy_signals_api_v1_admin_generator_competition_unreleased_copy_signals_get: {
+        parameters: {
+            query?: {
+                flagged_only?: boolean;
+                min_score?: number;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorUnreleasedCopySignalList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_generator_unreleased_copy_signal_api_v1_admin_generator_competition_unreleased_copy_submissions__submission_id__get: {
+        parameters: {
+            query?: {
+                live?: boolean;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGeneratorUnreleasedCopySignal"];
                 };
             };
             /** @description Validation Error */
@@ -66210,6 +68189,171 @@ export interface operations {
             };
         };
     };
+    coldkey_link_attempt_api_v1_coldkey_ditto_link_attempts__attempt_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                Authorization?: string | null;
+            };
+            path: {
+                attempt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerDittoLinkAttemptResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_coldkey_link_api_v1_coldkey_ditto_link_attempts__attempt_id__confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                attempt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ColdkeyDittoLinkConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerDittoLinkAttemptResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_coldkey_link_api_v1_coldkey_ditto_link_start_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ColdkeyDittoLinkStartRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ColdkeyDittoLinkStartResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    coldkey_link_status_api_v1_coldkey_ditto_link_status_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ColdkeyDittoLinkSignedRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ColdkeyDittoLinkResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unlink_coldkey_api_v1_coldkey_ditto_link_unlink_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ColdkeyDittoLinkSignedRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     acknowledge_api_v1_edge_ack_post: {
         parameters: {
             query?: never;
@@ -66624,6 +68768,7 @@ export interface operations {
     lease_dueling_api_v1_generator_scorer_dueling_work_get: {
         parameters: {
             query?: {
+                work_kind?: ("slice" | "battery") | null;
                 scorer_id?: string | null;
                 scorer_version?: string | null;
                 min_cases?: number | null;
@@ -68034,6 +70179,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MinerMeReviewsResponse"];
+                };
+            };
+        };
+    };
+    get_my_seed_billing_api_v1_me_seed_billing_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerSeedBillingResponse"];
+                };
+            };
+        };
+    };
+    update_my_seed_billing_api_v1_me_seed_billing_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MinerSeedBillingUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerSeedBillingResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -69739,6 +71937,69 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PublicFeedbackTrackResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_public_first_seen_checkpoints_api_v1_public_first_seen_checkpoints_get: {
+        parameters: {
+            query?: {
+                since_checkpoint_id?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicFirstSeenCheckpointsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_public_first_seen_checkpoint_api_v1_public_first_seen_checkpoints__checkpoint_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                checkpoint_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicFirstSeenCheckpoint"];
                 };
             };
             /** @description Validation Error */

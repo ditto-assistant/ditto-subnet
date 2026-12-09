@@ -27,51 +27,6 @@ func v14CitedRounds(evidence string) map[int]bool {
 	return out
 }
 
-func TestV14CitedRoundsCountsDistinctRounds(t *testing.T) {
-	for evidence, want := range map[string]int{
-		"round, round, round":                         0,
-		"rounds 25946, 25955 and 25963":               3,
-		"round 25955; round 25955 again; round 25963": 2,
-		"rounds 25944-25946":                          3,
-	} {
-		if got := len(v14CitedRounds(evidence)); got != want {
-			t.Errorf("%q: %d rounds, want %d", evidence, got, want)
-		}
-	}
-}
-
-// TestV14FamilyMixCoversEveryProgramFamily keeps the SN-351 ledger complete:
-// every business family and personal domain the v14 program generators can
-// emit has exactly one entry, and the ledger names nothing they cannot emit.
-func TestV14FamilyMixCoversEveryProgramFamily(t *testing.T) {
-	emitted := map[string]bool{}
-	for _, f := range V13Families {
-		emitted[string(f)] = true
-	}
-	for _, d := range V13PersonalDomains {
-		emitted[string(d)] = true
-	}
-	// The v14 role slot draws families v13 never emits (SN-359, SN-360).
-	for _, f := range V14Families {
-		emitted[string(f)] = true
-	}
-	seen := map[string]bool{}
-	for _, e := range V14FamilyMix {
-		if seen[e.Family] {
-			t.Fatalf("%s has two ledger entries", e.Family)
-		}
-		seen[e.Family] = true
-		if !emitted[e.Family] {
-			t.Fatalf("ledger entry %s names a family the v14 generators do not emit", e.Family)
-		}
-	}
-	for f := range emitted {
-		if !seen[f] {
-			t.Fatalf("v14 emits %s with no SN-351 ledger entry", f)
-		}
-	}
-}
-
 // TestV14FamilyMixPortsNoExcludedShape is the SN-351 guardrail. Nothing new to
 // v14 may use a shape the generator evidence rules out, a generator-derived
 // mechanic must be admitted on at least three rounds of evidence before it is

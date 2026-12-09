@@ -71,7 +71,7 @@ class ScreeningVerificationReceiptRequest(BaseModel):
 
     attempt_id: UUID
     artifact_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-    policy_version: Literal[13]
+    policy_version: Annotated[int, Field(ge=13, le=SCREENING_POLICY_VERSION)]
     check_code: Literal[
         "archive_sha",
         "build_image_digest",

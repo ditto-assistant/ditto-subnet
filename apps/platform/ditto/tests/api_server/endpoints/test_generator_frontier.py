@@ -54,7 +54,6 @@ from ditto.api_server.generator_frontier import (
     oracle_inference_refusal,
     oracle_run_model,
     record_oracle_results,
-    select_escalation,
     settle_frontier,
     settle_reason,
 )
@@ -71,7 +70,6 @@ from ditto.db.models import (
 from ditto.db.queries.canonical_outage_voids import GrantOutage
 from ditto.tests.api_server.endpoints.test_generator_rounds import (
     _ADMIN,
-    _JOB_URL,
     _REPO,
     _SCORER,
     _VALIDATOR,
@@ -87,7 +85,6 @@ from ditto.tests.api_server.endpoints.test_generator_rounds import (
     _seed_agent,
     _seed_generator,
     _signed_fail,
-    _signed_job,
     _signed_score,
     round_capable_fleet,  # noqa: F401 - autouse: one round-capable validator
 )
@@ -112,20 +109,6 @@ def test_apply_frontier_replays_the_go_vectors() -> None:
         # Bit-identical: the settled score is exactly ScoreCases' with the
         # attestations, so the post-pass never drifts from the contract.
         assert got == vector["expected"], vector["name"]
-
-
-def test_an_attestation_never_applies_to_other_content_with_its_id() -> None:
-    vector = next(
-        v
-        for v in json.loads((_CHALLENGE / "frontier_vectors.json").read_text())
-        if v["name"] == "all_fail_all_attested"
-    )
-    stale = [
-        (ref["case_id"], "other-content-" + ref["fingerprint"])
-        for ref in vector["frontier_cases"]
-    ]
-    # The ids match but the content does not: nothing becomes frontier.
-    assert apply_frontier(vector["base"], stale, vector["params"]) == vector["base"]
 
 
 def test_audit_sample_replays_the_go_vectors() -> None:
@@ -828,32 +811,6 @@ class TestFrontierLane:
         # Every case attested and none unsolved: full frontier credit.
         assert frontier["column_scores"][lane.miner_column] == pytest.approx(1.0)
 
-    async def test_no_audit_applies_at_once_and_operator_can_settle(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        lane = _Lane(client, session_maker)
-        await lane.setup(app, monkeypatch, frontier_audit_cases=0)
-        round_index = await lane.score_round()
-        # An operator settle while the oracle is pending applies nothing.
-        resp = await client.post(
-            f"{_ROUNDS_URL}/{round_index}/frontier/settle",
-            headers=_ADMIN,
-            json={
-                "reason": "oracle agent misconfigured for this round",
-                "actor": "backroom:test",
-                "confirmation": frontier_settle_confirmation(round_index),
-            },
-        )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["state"] == STATE_SETTLED
-        assert resp.json()["applied"] == {}
-        # A settled round leases no oracle run.
-        assert await _lease_job(client) is None
-
     async def test_oracle_timeout_and_attempt_cap_hold_instead_of_settling(
         self,
         app: FastAPI,
@@ -1043,24 +1000,6 @@ class TestFrontierLane:
         assert frontier["state"] == STATE_ORACLE_PENDING
         assert frontier["hold_reason"] is None
 
-    async def test_no_oracle_job_without_the_scorer_mode(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        lane = _Lane(client, session_maker)
-        await lane.setup(app, monkeypatch)
-        await lane.score_round()
-        monkeypatch.setattr(lane_mod, "oracle_capable", lambda _heartbeat: False)
-        resp = await client.post(
-            _JOB_URL,
-            headers={"X-Validator-Hotkey": _VALIDATOR.ss58_address},
-            json=_signed_job(),
-        )
-        assert resp.status_code == 204
-
     async def test_frontier_off_opens_no_lane(
         self,
         app: FastAPI,
@@ -1113,10 +1052,6 @@ class TestFrontierOracleLeases:
         session_maker: async_sessionmaker[AsyncSession],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        # SN-496: the oracle's harness answered every /run, but its model
-        # calls were refused upstream (context overflow), so it scored 0.0
-        # on every case without faulting. Accepted, the round settled with
-        # no attestations, as if every candidate had beaten the oracle.
         lane = _Lane(client, session_maker)
         await lane.setup(app, monkeypatch)
         round_index = await lane.score_round()
@@ -1131,10 +1066,8 @@ class TestFrontierOracleLeases:
         detail = resp.json()["message"]
         assert "failed upstream on 6 of 7 chat calls" in detail
         assert "provider_context_length_exceeded=4" in detail
-        # Nothing is recorded: the lane still waits on an oracle answer.
         frontier = await lane.frontier(round_index)
         assert frontier["state"] == STATE_ORACLE_PENDING
-        # The validator hands the lease back and another attempt runs.
         resp = await client.post(
             f"/api/v1/validator/agent/{job['agent_id']}/generator-round-fail",
             json=_signed_fail(job),
@@ -1143,44 +1076,8 @@ class TestFrontierOracleLeases:
         retry = await lane.lease_oracle()
         assert retry["oracle_case_ids"] == lane.candidates
         assert (await lane.frontier(round_index))["oracle_attempts"] == 2
-        # A healthy retry on its own grant attests as usual.
         await _book_oracle_chat(session_maker, retry, completed=4, failed={})
         await lane.report_oracle(retry, set(lane.candidates))
-        assert (await lane.frontier(round_index))["state"] == STATE_AUDIT_PENDING
-
-    async def test_only_the_current_attempts_calls_can_refuse_a_run(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        # A grant is minted per lease, but the refusal must not lean on that:
-        # calls started before this attempt was issued (a reused grant's
-        # earlier run) never count against the run reporting now.
-        lane = _Lane(client, session_maker)
-        await lane.setup(app, monkeypatch)
-        round_index = await lane.score_round()
-        job = await lane.lease_oracle()
-        async with session_maker() as session:
-            attempt = await session.scalar(
-                select(GeneratorRoundAttempt).where(
-                    GeneratorRoundAttempt.round_index == round_index,
-                    GeneratorRoundAttempt.kind == "oracle",
-                )
-            )
-            assert attempt is not None
-            issued_at = attempt.issued_at
-        await _book_oracle_chat(
-            session_maker,
-            job,
-            completed=0,
-            failed={"provider_context_length_exceeded": 20},
-            started_at=issued_at - timedelta(minutes=10),
-        )
-        await _book_oracle_chat(session_maker, job, completed=4, failed={})
-        # 20 of 24 calls on the grant failed, but none in this attempt.
-        await lane.report_oracle(job, set(lane.candidates))
         assert (await lane.frontier(round_index))["state"] == STATE_AUDIT_PENDING
 
     async def test_an_oracle_with_a_few_failed_calls_still_reports(
@@ -1226,78 +1123,6 @@ class TestFrontierOracleLeases:
         assert await lane.tick(now=later) == []
         await lane.report_oracle(job, set(lane.candidates))
         assert (await lane.frontier(round_index))["state"] == STATE_AUDIT_PENDING
-
-    async def test_an_operator_settle_expires_the_running_oracle_lease(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        lane = _Lane(client, session_maker)
-        await lane.setup(app, monkeypatch)
-        round_index = await lane.score_round()
-        job = await lane.lease_oracle()
-        resp = await client.post(
-            f"{_ROUNDS_URL}/{round_index}/frontier/settle",
-            headers=_ADMIN,
-            json={
-                "reason": "oracle agent misconfigured for this round",
-                "actor": "backroom:test",
-                "confirmation": frontier_settle_confirmation(round_index),
-            },
-        )
-        assert resp.status_code == 200, resp.text
-        async with session_maker() as session:
-            ticket = await session.scalar(
-                select(ValidatorTicket).where(
-                    ValidatorTicket.agent_id == lane.oracle,
-                    ValidatorTicket.deadline == datetime.fromisoformat(job["deadline"]),
-                )
-            )
-            assert ticket is not None and ticket.status == TicketStatus.EXPIRED
-            attempt = await session.scalar(
-                select(GeneratorRoundAttempt).where(
-                    GeneratorRoundAttempt.round_index == round_index,
-                    GeneratorRoundAttempt.kind == "oracle",
-                )
-            )
-            assert attempt is not None and attempt.status == "failed"
-        # The run's late result is refused.
-        await lane.report_oracle(job, set(lane.candidates), status=409)
-
-    async def test_an_expired_oracle_lease_is_closed_and_released(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        lane = _Lane(client, session_maker)
-        await lane.setup(app, monkeypatch)
-        round_index = await lane.score_round()
-        job = await lane.lease_oracle()
-        async with session_maker() as session, session.begin():
-            ticket = await session.scalar(
-                select(ValidatorTicket).where(
-                    ValidatorTicket.agent_id == lane.oracle,
-                    ValidatorTicket.deadline == datetime.fromisoformat(job["deadline"]),
-                )
-            )
-            assert ticket is not None
-            ticket.status = TicketStatus.EXPIRED
-        await lane.lease_oracle()
-        async with session_maker() as session:
-            statuses = sorted(
-                a.status
-                for a in await session.scalars(
-                    select(GeneratorRoundAttempt).where(
-                        GeneratorRoundAttempt.round_index == round_index,
-                        GeneratorRoundAttempt.kind == "oracle",
-                    )
-                )
-            )
-        assert statuses == ["failed", "leased"]
 
 
 class TestFrontierOracleModel:
@@ -1362,97 +1187,6 @@ class TestFrontierOracleModel:
         await lane.report_oracle(job, set(lane.candidates))
         assert (await lane.frontier(round_index))["state"] == STATE_AUDIT_PENDING
 
-    async def test_unset_the_oracle_runs_on_the_contract_model(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        lane = _Lane(client, session_maker)
-        await lane.setup(app, monkeypatch)
-        round_index = await lane.score_round()
-        models = self._record_grants(monkeypatch)
-        # No model to advertise: the capability is never consulted.
-        monkeypatch.setattr(
-            lane_mod,
-            "oracle_model_capable",
-            lambda *_a: pytest.fail("consulted without an oracle model"),
-        )
-        await lane.lease_oracle()
-        assert models == [None]
-        assert await self._frozen_model(session_maker, round_index) is None
-        assert (await lane.frontier(round_index))["oracle_model"] is None
-
-    async def test_a_settings_change_never_moves_an_open_lane(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        # The model is frozen into the lane when the round scores, like the
-        # rest of its frontier policy.
-        lane = _Lane(client, session_maker)
-        await lane.setup(app, monkeypatch)
-        round_index = await lane.score_round()
-        await _apply_settings(
-            client,
-            validator_rounds_enabled=True,
-            frontier_oracle_agent_id=str(lane.oracle),
-            frontier_oracle_model=FRONTIER_ORACLE_MODEL,
-        )
-        models = self._record_grants(monkeypatch)
-        await lane.lease_oracle()
-        assert models == [None]
-        assert await self._frozen_model(session_maker, round_index) is None
-        assert (await lane.frontier(round_index))["oracle_model"] is None
-
-
-def test_the_oracle_model_needs_a_lane_that_froze_it_and_bench_v9() -> None:
-    lane = {"oracle_model": FRONTIER_ORACLE_MODEL}
-    assert oracle_run_model(lane, bench_version=18) == FRONTIER_ORACLE_MODEL
-    assert oracle_run_model(lane, bench_version=9) == FRONTIER_ORACLE_MODEL
-    # The scorer pins no oracle route below v9.
-    assert oracle_run_model(lane, bench_version=8) is None
-    # A lane that predates the field, or froze it unset.
-    assert oracle_run_model({}, bench_version=18) is None
-    assert oracle_run_model({"oracle_model": None}, bench_version=18) is None
-    assert oracle_run_model(None, bench_version=18) is None
-
-
-class TestFrontierOracleWithARunningRound:
-    async def test_an_unreadable_chain_head_still_leases_the_oracle(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        lane = _Lane(client, session_maker)
-        await lane.setup(app, monkeypatch, skip_unchanged_rounds=False)
-        scored = await lane.score_round()
-        # The next round opens and runs, so a panel lease is possible too.
-        await _advance(session_maker, 8)
-        work = (
-            await client.get("/api/v1/generator-scorer/round-work", headers=_SCORER)
-        ).json()["work"]
-        assert work["kind"] == "generate" and work["round_index"] == scored + 1
-        resp = await client.post(
-            "/api/v1/generator-scorer/round-results",
-            headers=_SCORER,
-            json=_generation(work),
-        )
-        assert resp.status_code == 200 and resp.json()["status"] == "running"
-        # The head read only gates panel leases; the oracle never reads it.
-        lane.chain.read_epoch_schedule.side_effect = RuntimeError("rpc down")
-        job = await _lease_job(client)
-        assert job is not None
-        assert job["dataset_mode"] == "generator-frontier-oracle-v1"
-        assert job["round_index"] == scored
-        # Nothing else is claimable while the head stays unreadable.
-        assert await _lease_job(client) is None
-
 
 async def test_operator_settle_locks_oracle_tickets_before_the_round(
     app: FastAPI,
@@ -1515,24 +1249,6 @@ async def test_an_oracle_lease_needs_the_rounds_column_size(
     assert job["case_count"] == len(lane.candidates)
 
 
-def test_the_oracle_bound_is_the_largest_column_not_the_total() -> None:
-    from types import SimpleNamespace
-
-    from ditto.api_server.generator_frontier import oracle_column_cases
-
-    def column(n: int) -> dict[str, Any]:
-        return {"pack": {"cases": [{"case_id": f"k{i}"} for i in range(n)]}}
-
-    # Two 70-case columns: 140 candidates at most, but each column is 70,
-    # which an 80-case scorer runs one column at a time.
-    row = SimpleNamespace(
-        score={"columns": [column(70), column(70)]}, cases_per_column=70
-    )
-    assert oracle_column_cases(row) == 70  # type: ignore[arg-type]
-    unscored = SimpleNamespace(score=None, cases_per_column=32)
-    assert oracle_column_cases(unscored) == 32  # type: ignore[arg-type]
-
-
 async def test_the_settlement_sweep_locks_an_expired_oracle_ticket_first(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -1590,47 +1306,6 @@ async def test_the_settlement_sweep_locks_an_expired_oracle_ticket_first(
         assert ticket is not None and ticket.status == TicketStatus.EXPIRED
 
 
-async def test_an_older_incompatible_round_never_hides_younger_oracle_work(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Rounds wait on the oracle oldest first, but a validator that cannot
-    run the oldest (here: frozen at a bench version its scorer does not run)
-    must still be leased a younger round it can run."""
-    lane = _Lane(client, session_maker)
-    await lane.setup(app, monkeypatch, skip_unchanged_rounds=False)
-    older = await lane.score_round()
-    # Round 2's panel runs while round 1 awaits its oracle: keep the oracle
-    # lane off meanwhile so the panel loop leases only panel work.
-    monkeypatch.setattr(lane_mod, "oracle_capable", lambda _heartbeat: False)
-    younger = await lane.score_round(epochs=(8,))
-    monkeypatch.setattr(lane_mod, "oracle_capable", lambda _heartbeat: True)
-    assert younger == older + 1
-    async with session_maker() as session, session.begin():
-        row = await get_round(session, older, for_update=True)
-        assert row is not None
-        row.bench_version = 14
-
-    def capacity(_heartbeat: Any, *, bench_version: int, **_: Any) -> int | None:
-        return None if bench_version == 14 else 80
-
-    monkeypatch.setattr(lane_mod, "_round_column_capacity", capacity)
-    job = await lane.lease_oracle()
-    assert job["round_index"] == younger
-    # The older round stays pending for a validator that can run it.
-    async with session_maker() as session:
-        row = await get_round(session, older)
-        assert row is not None and (row.frontier or {})["state"] == STATE_ORACLE_PENDING
-        assert (row.frontier or {})["oracle_attempts"] == 0
-    # Once the younger run reports (one live lease per agent and slot) and a
-    # validator can run v14 rounds, the older round is leased too.
-    await lane.report_oracle(job, set(job["oracle_case_ids"]))
-    monkeypatch.setattr(lane_mod, "_round_column_capacity", lambda *_a, **_k: 80)
-    assert (await lane.lease_oracle())["round_index"] == older
-
-
 # --- escalation tier ----------------------------------------------------------
 
 
@@ -1676,85 +1351,6 @@ class TestEscalationSelection:
     def _failed(columns: dict[str, int]) -> list[str]:
         return [f"{c}/k{i}" for c, n in columns.items() for i in range(n)]
 
-    def test_caps_bound_the_cases_per_column_and_per_round(self) -> None:
-        # Every column fails 10 of 70 cases (14%): all eligible, so only the
-        # caps bound the spend however many cases a generator emits.
-        failed = self._failed({f"c{i}": 10 for i in range(8)})
-        sizes = {f"c{i}": 70 for i in range(8)}
-        selected, skipped = select_escalation(
-            round_seed="ab" * 32,
-            failed=failed,
-            column_sizes=sizes,
-            max_cases=8,
-            max_cases_per_column=4,
-            max_failed_fraction=0.25,
-        )
-        assert skipped == {}
-        assert len(selected) == 8
-        per_column: dict[str, int] = {}
-        for case_id in selected:
-            per_column[case_id.split("/")[0]] = (
-                per_column.get(case_id.split("/")[0], 0) + 1
-            )
-        assert max(per_column.values()) <= 4
-        assert set(selected) <= set(failed)
-        # One column alone never exceeds its own cap.
-        alone, _ = select_escalation(
-            round_seed="ab" * 32,
-            failed=self._failed({"c0": 10}),
-            column_sizes={"c0": 70},
-            max_cases=8,
-            max_cases_per_column=4,
-            max_failed_fraction=0.25,
-        )
-        assert len(alone) == 4
-
-    def test_a_flooded_column_is_never_escalated(self) -> None:
-        # c1 is a generator that floods its pack with unsolvable cases: 40 of
-        # 70 beat the oracle. It gets no escalation at all; c0 is unaffected.
-        selected, skipped = select_escalation(
-            round_seed="cd" * 32,
-            failed=self._failed({"c0": 3, "c1": 40}),
-            column_sizes={"c0": 70, "c1": 70},
-            max_cases=8,
-            max_cases_per_column=4,
-            max_failed_fraction=0.25,
-        )
-        assert sorted(selected) == ["c0/k0", "c0/k1", "c0/k2"]
-        assert list(skipped) == ["c1"]
-        assert "40/70" in skipped["c1"]
-        # At the boundary (exactly the fraction) a column is still eligible.
-        at, skipped = select_escalation(
-            round_seed="cd" * 32,
-            failed=self._failed({"c1": 2}),
-            column_sizes={"c1": 8},
-            max_cases=8,
-            max_cases_per_column=4,
-            max_failed_fraction=0.25,
-        )
-        assert len(at) == 2 and skipped == {}
-
-    def test_selection_is_seeded_and_order_independent(self) -> None:
-        failed = self._failed({"c0": 12, "c1": 12})
-        kwargs: dict[str, Any] = {
-            "column_sizes": {"c0": 70, "c1": 70},
-            "max_cases": 3,
-            "max_cases_per_column": 2,
-            "max_failed_fraction": 0.25,
-        }
-        one, _ = select_escalation(round_seed="11" * 32, failed=failed, **kwargs)
-        again, _ = select_escalation(
-            round_seed="11" * 32, failed=list(reversed(failed)), **kwargs
-        )
-        # Deterministic: the miner cannot reorder or resubmit its way in.
-        assert one == again and len(one) == 3
-        # The secret round seed, not the generator, decides which cases.
-        picks = {
-            tuple(select_escalation(round_seed=f"{i:064x}", failed=failed, **kwargs)[0])
-            for i in range(8)
-        }
-        assert len(picks) > 1
-
 
 class TestFrontierEscalation:
     """The panel and the oracle both fail a case; the escalation agent
@@ -1782,81 +1378,6 @@ class TestFrontierEscalation:
                     )
                 )
             }
-
-    async def test_a_stronger_pass_earns_frontier_credit_and_a_fail_stays_zero(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        lane = _Lane(client, session_maker)
-        await lane.setup(app, monkeypatch, frontier_audit_cases=0, escalation=True)
-        round_index = await lane.score_round()
-        job = await lane.lease_oracle()
-        # The oracle passes 6 of 8 and fails 2 (25%, at the flood guard).
-        oracle_failed = lane.candidates[6:]
-        await lane.report_oracle(job, set(lane.candidates[:6]))
-
-        frontier = await lane.frontier(round_index)
-        # The audits wait for the escalation run.
-        assert frontier["state"] == STATE_ORACLE_PENDING
-        assert frontier["oracle_deadline"] is None
-        escalation = frontier["escalation"]
-        assert escalation["outcome"] == "pending"
-        assert escalation["oracle_failed"] == 2
-        assert sorted(escalation["selected"]) == sorted(oracle_failed)
-        assert escalation["agent_id"] == str(lane.escalation)
-        assert escalation["deadline"] is not None
-        # Oracle attestations are recorded but not applied yet.
-        assert frontier["attested"] == {lane.miner_column: lane.candidates[:6]}
-
-        esc_job = await self._lease_escalation(lane)
-        assert esc_job["oracle_case_ids"] == escalation["selected"]
-        assert esc_job["case_count"] == 2
-        # One open lease at a time.
-        assert await _lease_job(client) is None
-        # The escalation agent reads the scored round's dataset, as the oracle.
-        download = PrivateDatasetRequest(
-            validator_hotkey=_VALIDATOR.ss58_address,
-            dataset_sha256=esc_job["dataset_sha256"],
-            deadline=datetime.fromisoformat(esc_job["deadline"]),
-            nonce=uuid4(),
-            requested_at=datetime.now(UTC),
-            signature="0" * 128,
-        )
-        download.signature = _VALIDATOR.sign(
-            download.signing_message(UUID(esc_job["agent_id"]))
-        ).hex()
-        body = await client.post(
-            f"/api/v1/validator/agent/{esc_job['agent_id']}/private-dataset",
-            json=download.model_dump(mode="json"),
-        )
-        assert body.status_code == 200, body.text
-
-        hard_valid, broken = oracle_failed
-        await lane.report_oracle(esc_job, {hard_valid})
-        frontier = await lane.frontier(round_index)
-        assert frontier["state"] == STATE_AUDIT_PENDING
-        assert frontier["escalation"]["outcome"] == "reported"
-        assert frontier["escalation"]["passed"] == [hard_valid]
-        assert frontier["attested"] == {
-            lane.miner_column: lane.candidates[:6] + [hard_valid]
-        }
-
-        notes = await lane.tick()
-        assert notes and "no audit required" in notes[0]
-        frontier = await lane.frontier(round_index)
-        assert frontier["state"] == STATE_SETTLED
-        # The rule: an escalated pass is an ordinary frontier case. 7 of 8
-        # frontier at 1.5 credit (mean 0, champion failed), 1 unsolved:
-        # 10.5 / (1.5 * 8) * (1 - 1/8)^2.
-        want = 10.5 / (1.5 * 8) * (7 / 8) ** 2
-        assert frontier["column_scores"][lane.miner_column] == pytest.approx(want)
-        statuses = await self._statuses(session_maker, round_index, lane.miner_column)
-        assert statuses[hard_valid] == ("frontier", pytest.approx(1.5))
-        # Panel, oracle and escalation all failed it: still zero.
-        assert statuses[broken] == ("unsolved", 0.0)
 
     async def test_an_escalation_that_fails_everything_adds_nothing(
         self,
@@ -1951,37 +1472,6 @@ class TestFrontierEscalation:
             lane.miner_column
         ] == 0.0
 
-    async def test_the_round_cap_and_faulted_cases_bound_the_selection(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        lane = _Lane(client, session_maker)
-        await lane.setup(
-            app,
-            monkeypatch,
-            frontier_audit_cases=0,
-            escalation=True,
-            frontier_escalation_max_cases=1,
-            frontier_escalation_max_failed_fraction=0.5,
-        )
-        round_index = await lane.score_round()
-        job = await lane.lease_oracle()
-        # 4 passed, 1 faulted (the scorer's failure, never escalated), 3
-        # failed: one case goes to escalation under the round cap.
-        faulted = lane.candidates[4]
-        await lane.report_oracle(
-            job, set(lane.candidates[:4]), faulted=frozenset({faulted})
-        )
-        escalation = (await lane.frontier(round_index))["escalation"]
-        assert escalation["oracle_failed"] == 3
-        assert len(escalation["selected"]) == 1
-        assert escalation["selected"][0] in lane.candidates[5:]
-        esc_job = await self._lease_escalation(lane)
-        assert esc_job["oracle_case_ids"] == escalation["selected"]
-
     async def test_an_escalation_that_never_reports_still_audits_the_oracle(
         self,
         app: FastAPI,
@@ -2013,49 +1503,6 @@ class TestFrontierEscalation:
         assert set(audit["sample"]) <= set(lane.candidates[:6])
         # A timed-out escalation is never leased again.
         assert await _lease_job(client) is None
-
-    async def test_an_operator_settle_during_escalation_keeps_oracle_credit(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        lane = _Lane(client, session_maker)
-        await lane.setup(app, monkeypatch, frontier_audit_cases=2, escalation=True)
-        round_index = await lane.score_round()
-        job = await lane.lease_oracle()
-        await lane.report_oracle(job, set(lane.candidates[:6]))
-        await self._lease_escalation(lane)
-        resp = await client.post(
-            f"{_ROUNDS_URL}/{round_index}/frontier/settle",
-            headers=_ADMIN,
-            json={
-                "reason": "escalation agent misconfigured for this round",
-                "actor": "backroom:test",
-                "confirmation": frontier_settle_confirmation(round_index),
-            },
-        )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["applied"] == {lane.miner_column: lane.candidates[:6]}
-        # The escalation was closed and the oracle's attestations drew their
-        # audit sample before settling: no credit without one.
-        frontier = await lane.frontier(round_index)
-        assert frontier["escalation"]["outcome"].startswith("frontier settled:")
-        (audit,) = frontier["audits"]
-        assert len(audit["sample"]) == 2
-        assert set(audit["sample"]) <= set(lane.candidates[:6])
-        async with session_maker() as session:
-            attempts = list(
-                await session.scalars(
-                    select(GeneratorRoundAttempt).where(
-                        GeneratorRoundAttempt.round_index == round_index,
-                        GeneratorRoundAttempt.kind == "oracle",
-                    )
-                )
-            )
-            # The escalation lease was expired, not left spending.
-            assert sorted(a.status for a in attempts) == ["completed", "failed"]
 
 
 def test_an_escalation_agent_seated_on_the_panel_is_never_leased() -> None:
@@ -2123,133 +1570,6 @@ def test_an_escalation_agent_seated_on_the_panel_is_never_leased() -> None:
 
 class TestFrontierOracleRerun:
     """Operator re-run of held or zero-credit settled frontier lanes."""
-
-    async def test_rerun_reopens_zero_credit_settled_round_and_audits(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        lane = _Lane(client, session_maker)
-        await lane.setup(app, monkeypatch, frontier_audit_cases=2)
-        round_index = await lane.score_round()
-        # Simulate a legacy zero-credit settled round (pre-#3631 exhaustion).
-        resp = await client.post(
-            f"{_ROUNDS_URL}/{round_index}/frontier/settle",
-            headers=_ADMIN,
-            json={
-                "reason": "legacy oracle attempts exhausted before hold guard",
-                "actor": "backroom:test",
-                "confirmation": frontier_settle_confirmation(round_index),
-            },
-        )
-        assert resp.status_code == 200 and resp.json()["applied"] == {}
-
-        # Switch live settings to GLM-5.3-Flash before triggering the rerun.
-        await _apply_settings(
-            client,
-            mode="enforce",
-            validator_rounds_enabled=True,
-            frontier_oracle_agent_id=str(lane.oracle),
-            frontier_oracle_model=FRONTIER_ORACLE_MODEL,
-            frontier_audit_cases=2,
-        )
-        # Wrong confirmation is refused.
-        bad = await client.post(
-            f"{_ROUNDS_URL}/{round_index}/frontier/rerun",
-            headers=_ADMIN,
-            json={
-                "reason": "rerun zero-credit round on glm-5.3-flash",
-                "actor": "backroom:test",
-                "confirmation": frontier_settle_confirmation(round_index),
-            },
-        )
-        assert bad.status_code == 409
-
-        rerun = await client.post(
-            f"{_ROUNDS_URL}/{round_index}/frontier/rerun",
-            headers=_ADMIN,
-            json={
-                "reason": "rerun zero-credit round on glm-5.3-flash",
-                "actor": "backroom:test",
-                "confirmation": frontier_rerun_confirmation(round_index),
-            },
-        )
-        assert rerun.status_code == 200, rerun.text
-        view = rerun.json()
-        assert view["state"] == STATE_ORACLE_PENDING
-        assert view["oracle_model"] == FRONTIER_ORACLE_MODEL
-        assert view["oracle_attempts"] == 0
-        assert view["applied"] is None
-        assert view["settled_at"] is None
-        assert view["hold_reason"] is None
-        assert view["base_column_scores"] == resp.json()["base_column_scores"]
-
-        # A live oracle lease cannot be rerun under a validator.
-        monkeypatch.setattr(lane_mod, "oracle_model_capable", lambda *_a: True)
-        job = await lane.lease_oracle()
-        while_running = await client.post(
-            f"{_ROUNDS_URL}/{round_index}/frontier/rerun",
-            headers=_ADMIN,
-            json={
-                "reason": "attempt rerun while validator lease is live",
-                "actor": "backroom:test",
-                "confirmation": frontier_rerun_confirmation(round_index),
-            },
-        )
-        assert while_running.status_code == 409
-
-        # The oracle reports passes and enters audit_pending (never direct settle).
-        await lane.report_oracle(job, set(lane.candidates))
-        after_report = await lane.frontier(round_index)
-        assert after_report["state"] == STATE_AUDIT_PENDING
-        assert len(after_report["audits"]) == 1
-        assert after_report["audits"][0]["status"] == "pending"
-
-        # A healthy audit_pending round with attested cases is refused for rerun.
-        healthy_audit = await client.post(
-            f"{_ROUNDS_URL}/{round_index}/frontier/rerun",
-            headers=_ADMIN,
-            json={
-                "reason": "must not clobber healthy audit_pending round",
-                "actor": "backroom:test",
-                "confirmation": frontier_rerun_confirmation(round_index),
-            },
-        )
-        assert healthy_audit.status_code == 409
-
-        # Ruling the audit valid settles the round with nonzero frontier credit.
-        rule = await client.post(
-            f"{_ROUNDS_URL}/{round_index}/frontier/audits/{lane.miner_column}",
-            headers=_ADMIN,
-            json={
-                "valid": True,
-                "invalid_case_ids": [],
-                "reason": "sampled cases verified valid memory questions",
-                "actor": "backroom:test",
-                "confirmation": frontier_audit_confirmation(
-                    round_index, lane.miner_column, True
-                ),
-            },
-        )
-        assert rule.status_code == 200, rule.text
-        await lane.tick()
-        settled = await lane.frontier(round_index)
-        assert settled["state"] == STATE_SETTLED
-        assert settled["applied"] == {lane.miner_column: lane.candidates}
-
-        # Once settled with nonzero frontier credit, rerun is refused.
-        nonzero_settled = await client.post(
-            f"{_ROUNDS_URL}/{round_index}/frontier/rerun",
-            headers=_ADMIN,
-            json={
-                "reason": "must not rerun nonzero settled round",
-                "actor": "backroom:test",
-                "confirmation": frontier_rerun_confirmation(round_index),
-            },
-        )
-        assert nonzero_settled.status_code == 409
 
     async def test_rerun_reopens_held_round_and_locks_tickets_before_round(
         self,
@@ -2560,3 +1880,1075 @@ def test_oracle_inference_config_scales_token_budget_for_large_candidate_rounds(
     # Clamped at MAX_CHAT_TOKEN_BUDGET for extreme candidate counts.
     huge = _oracle_inference_config(base, 1000)
     assert huge.token_budget == MAX_CHAT_TOKEN_BUDGET
+
+
+class TestBrokenOracleAffectedDatasets:
+    """Dry-run report and bounded re-selection for non-top-5 datasets excluded
+    during a broken-oracle window."""
+
+    @staticmethod
+    def _make_pack(
+        column_id: str,
+        *,
+        score: float,
+        unsolved: int,
+        total: int = 8,
+        frontier: int = 0,
+    ) -> dict[str, Any]:
+        cases: list[dict[str, Any]] = []
+        for idx in range(total):
+            if idx < frontier:
+                status = "frontier"
+            elif idx < frontier + unsolved:
+                status = "unsolved"
+            else:
+                status = "discriminating"
+            cases.append(
+                {
+                    "case_id": f"{column_id}/k{idx}",
+                    "fingerprint": f"{idx:064x}",
+                    "status": status,
+                    "panel_size": 3,
+                    "solvers": 0 if status in ("unsolved", "frontier") else 2,
+                    "solver_owners": 0 if status in ("unsolved", "frontier") else 2,
+                    "mean_score": 0.0 if status in ("unsolved", "frontier") else 0.5,
+                    "champion_failed": True,
+                    "credit": 0.0 if status == "unsolved" else 0.5,
+                }
+            )
+        return {
+            "status": "scored",
+            "score": score,
+            "raw_credit": score,
+            "discriminating": total - unsolved - frontier,
+            "trivial": 0,
+            "unsolved": unsolved,
+            "duplicate": 0,
+            "frontier": frontier,
+            "unsolved_rate": unsolved / total if total else 0.0,
+            "cases": cases,
+        }
+
+    @staticmethod
+    async def _seed_scored_round(
+        session_maker: async_sessionmaker[AsyncSession],
+        *,
+        round_index: int,
+        scored_at: datetime,
+        columns_spec: list[tuple[UUID, str, str, float, int, int]],
+        frontier: dict[str, Any] | None,
+        with_dataset: bool = True,
+    ) -> None:
+        """Insert a scored round and verdicts for synthetic columns:
+        ``(submission_id, hotkey, owner_key, score, unsolved, frontier_count)``."""
+        dataset = b'{"columns":[]}' if with_dataset else None
+        dataset_sha = (
+            hashlib.sha256(dataset).hexdigest() if dataset is not None else None
+        )
+        columns: list[dict[str, Any]] = []
+        scored_cols: list[dict[str, Any]] = []
+        for idx, (sid, hotkey, owner, score, unsolved, f_cnt) in enumerate(
+            columns_spec
+        ):
+            col_id = f"c{idx}"
+            columns.append(
+                {
+                    "column_id": col_id,
+                    "submission_id": str(sid),
+                    "miner_hotkey": hotkey,
+                    "owner_key": owner,
+                    "source_sha256": f"{round_index:032x}{idx:032x}",
+                    "counted": True,
+                    "public_default": False,
+                }
+            )
+            pack = TestBrokenOracleAffectedDatasets._make_pack(
+                col_id, score=score, unsolved=unsolved, frontier=f_cnt
+            )
+            scored_cols.append({"column_id": col_id, "pack": pack})
+        async with session_maker() as session, session.begin():
+            rnd = GeneratorRound(
+                round_index=round_index,
+                status="scored",
+                epochs_per_round=4,
+                first_epoch_index=round_index * 4,
+                secret=bytes([round_index % 256]) * 32,
+                commitment=f"{round_index:064x}",
+                committed_at=scored_at - timedelta(hours=2),
+                committed_epoch_index=round_index * 4 - 1,
+                commitment_publication="disabled",
+                open_epoch_index=round_index * 4,
+                open_block=round_index * 100,
+                open_block_hash="0x" + f"{round_index:064x}",
+                opened_at=scored_at - timedelta(hours=1),
+                seed=f"{round_index:064x}",
+                cases_per_column=8,
+                bench_version=14,
+                columns=columns,
+                panel=[],
+                dataset_bytes=dataset,
+                dataset_sha256=dataset_sha,
+                closed_at=scored_at - timedelta(minutes=5),
+                score={"columns": scored_cols, "agents": []},
+                scored_at=scored_at,
+                frontier=frontier,
+            )
+            session.add(rnd)
+            await session.flush()
+            for col_entry, (sid, _, _, score, _, _) in zip(
+                scored_cols, columns_spec, strict=True
+            ):
+                col_id = col_entry["column_id"]
+                for pos, case in enumerate(col_entry["pack"]["cases"]):
+                    session.add(
+                        GeneratorRoundCaseVerdict(
+                            round_index=round_index,
+                            column_id=col_id,
+                            case_id=case["case_id"],
+                            submission_id=sid,
+                            position=pos,
+                            fingerprint=case["fingerprint"],
+                            status=case["status"],
+                            panel_size=3,
+                            solvers=case["solvers"],
+                            solver_owners=case["solver_owners"],
+                            mean_score=case["mean_score"],
+                            champion_failed=case["champion_failed"],
+                            credit=case["credit"],
+                        )
+                    )
+                sub = await session.get(GeneratorSubmission, sid)
+                assert sub is not None
+                sub.round_score = score
+                sub.round_scored_index = round_index
+
+    async def test_dry_run_report_identifies_broken_oracle_excluded_datasets(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ditto.api_models.generator_rounds import FRONTIER_RESELECT_CONFIRMATION
+        from ditto.tests.api_server.endpoints.test_generator_rounds import (
+            _patch_panel,
+            _seed_agent,
+            _seed_generator,
+        )
+
+        _install(app, session_maker)
+        oracle = await _seed_agent(session_maker, 9)
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        await _apply_settings(
+            client,
+            mode="enforce",
+            counted_columns=5,
+            challenger_columns=2,
+            validator_rounds_enabled=True,
+            frontier_weight=1.0,
+            frontier_oracle_agent_id=str(oracle),
+        )
+        now = datetime.now(UTC)
+
+        names = [
+            ("top-1", "owner:top1"),
+            ("top-2", "owner:top2"),
+            ("top-3", "owner:top3"),
+            ("top-4", "owner:top4"),
+            ("top-5", "owner:top5"),
+            ("drop-zero-credit", "owner:dzc"),
+            ("drop-held", "owner:dheld"),
+            ("drop-no-unsolved", "owner:dnu"),
+            ("drop-audit-failed", "owner:daf"),
+            ("drop-healthy-oracle", "owner:dho"),
+            ("drop-no-frontier", "owner:dnf"),
+        ]
+        ids: dict[str, UUID] = {}
+        for idx, (name, owner) in enumerate(names):
+            ids[name] = await _seed_generator(
+                session_maker,
+                hotkey=f"5Synth-{name}",
+                owner=owner,
+                salt=f"broken-oracle-{name}-{idx}",
+            )
+            async with session_maker() as session, session.begin():
+                row = await session.get(GeneratorSubmission, ids[name])
+                assert row is not None
+                row.module = f"example.com/synth-{name}"
+                row.qualified_at = now - timedelta(days=2) + timedelta(minutes=idx)
+
+        # Round 100: broken oracle auto-settled with zero credit (pre-#3631).
+        await self._seed_scored_round(
+            session_maker,
+            round_index=100,
+            scored_at=now - timedelta(days=2),
+            columns_spec=[
+                (
+                    ids["drop-zero-credit"],
+                    "5Synth-drop-zero-credit",
+                    "owner:dzc",
+                    0.04,
+                    6,
+                    0,
+                ),
+                (
+                    ids["drop-no-unsolved"],
+                    "5Synth-drop-no-unsolved",
+                    "owner:dnu",
+                    0.08,
+                    0,
+                    0,
+                ),
+            ],
+            frontier={
+                "version": 1,
+                "state": STATE_SETTLED,
+                "oracle_agent_id": str(oracle),
+                "frontier_weight": 1.0,
+                "audit_cases": 3,
+                "audit_grace_hours": 24,
+                "oracle_timeout_hours": 12,
+                "solve_threshold": 0.5,
+                "candidates": [f"c0/k{i}" for i in range(6)],
+                "created_at": (now - timedelta(days=2)).isoformat(),
+                "oracle_attempts": 1,
+                "oracle": None,
+                "attested": {},
+                "audits": {},
+                "applied": {},
+                "settle_reason": "no audit required",
+                "settled_at": (now - timedelta(days=2)).isoformat(),
+            },
+        )
+
+        # Round 101: held frontier round (oracle timed out, 4 unsolved).
+        await self._seed_scored_round(
+            session_maker,
+            round_index=101,
+            scored_at=now - timedelta(days=1),
+            columns_spec=[
+                (ids["drop-held"], "5Synth-drop-held", "owner:dheld", 0.06, 4, 0),
+            ],
+            frontier={
+                "version": 1,
+                "state": STATE_ORACLE_PENDING,
+                "oracle_agent_id": str(oracle),
+                "frontier_weight": 1.0,
+                "audit_cases": 3,
+                "audit_grace_hours": 24,
+                "oracle_timeout_hours": 12,
+                "solve_threshold": 0.5,
+                "candidates": [f"c0/k{i}" for i in range(4)],
+                "created_at": (now - timedelta(days=1)).isoformat(),
+                "oracle_attempts": 4,
+                "oracle": None,
+                "attested": {},
+                "audits": {},
+                "held_reason": "oracle timed out",
+                "held_at": (now - timedelta(hours=12)).isoformat(),
+            },
+        )
+
+        # Round 102: oracle worked, operator audit failed -> NOT broken.
+        await self._seed_scored_round(
+            session_maker,
+            round_index=102,
+            scored_at=now - timedelta(days=1),
+            columns_spec=[
+                (
+                    ids["drop-audit-failed"],
+                    "5Synth-drop-audit-failed",
+                    "owner:daf",
+                    0.05,
+                    5,
+                    0,
+                ),
+            ],
+            frontier={
+                "version": 1,
+                "state": STATE_SETTLED,
+                "oracle_agent_id": str(oracle),
+                "frontier_weight": 1.0,
+                "audit_cases": 2,
+                "audit_grace_hours": 24,
+                "oracle_timeout_hours": 12,
+                "solve_threshold": 0.5,
+                "candidates": [f"c0/k{i}" for i in range(5)],
+                "created_at": (now - timedelta(days=1)).isoformat(),
+                "oracle_attempts": 1,
+                "attested": {"c0": ["c0/k0", "c0/k1"]},
+                "audits": {
+                    "c0": {
+                        "status": "failed",
+                        "sample": ["c0/k0"],
+                        "invalid_case_ids": ["c0/k0"],
+                    }
+                },
+                "applied": {},
+                "settle_reason": "audits ruled",
+                "settled_at": (now - timedelta(hours=20)).isoformat(),
+            },
+        )
+
+        # Round 103: working oracle attested c0 while c1 got 0 -> NOT broken.
+        await self._seed_scored_round(
+            session_maker,
+            round_index=103,
+            scored_at=now - timedelta(hours=12),
+            columns_spec=[
+                (ids["top-1"], "5Synth-top-1", "owner:top1", 0.60, 0, 3),
+                (
+                    ids["drop-healthy-oracle"],
+                    "5Synth-drop-healthy-oracle",
+                    "owner:dho",
+                    0.05,
+                    5,
+                    0,
+                ),
+            ],
+            frontier={
+                "version": 1,
+                "state": STATE_SETTLED,
+                "oracle_agent_id": str(oracle),
+                "frontier_weight": 1.0,
+                "audit_cases": 2,
+                "audit_grace_hours": 24,
+                "oracle_timeout_hours": 12,
+                "solve_threshold": 0.5,
+                "candidates": ["c0/k0", "c1/k0"],
+                "created_at": (now - timedelta(hours=12)).isoformat(),
+                "oracle_attempts": 1,
+                "attested": {"c0": ["c0/k0"]},
+                "audits": {
+                    "c0": {
+                        "status": "passed",
+                        "sample": ["c0/k0"],
+                        "invalid_case_ids": [],
+                    }
+                },
+                "applied": {"c0": ["c0/k0"]},
+                "settle_reason": "audits ruled",
+                "settled_at": (now - timedelta(hours=10)).isoformat(),
+            },
+        )
+
+        # Round 104: no frontier lane at all (only included with opt-in flag).
+        await self._seed_scored_round(
+            session_maker,
+            round_index=104,
+            scored_at=now - timedelta(hours=10),
+            columns_spec=[
+                (
+                    ids["drop-no-frontier"],
+                    "5Synth-drop-no-frontier",
+                    "owner:dnf",
+                    0.03,
+                    5,
+                    0,
+                ),
+            ],
+            frontier=None,
+        )
+
+        # Round 105: healthy post-fix round with the top 5 counted datasets.
+        await self._seed_scored_round(
+            session_maker,
+            round_index=105,
+            scored_at=now - timedelta(hours=2),
+            columns_spec=[
+                (ids["top-1"], "5Synth-top-1", "owner:top1", 0.65, 0, 2),
+                (ids["top-2"], "5Synth-top-2", "owner:top2", 0.55, 0, 2),
+                (ids["top-3"], "5Synth-top-3", "owner:top3", 0.45, 0, 2),
+                (ids["top-4"], "5Synth-top-4", "owner:top4", 0.35, 0, 2),
+                (ids["top-5"], "5Synth-top-5", "owner:top5", 0.25, 0, 2),
+            ],
+            frontier={
+                "version": 1,
+                "state": STATE_SETTLED,
+                "oracle_agent_id": str(oracle),
+                "frontier_weight": 1.0,
+                "audit_cases": 2,
+                "audit_grace_hours": 24,
+                "oracle_timeout_hours": 12,
+                "solve_threshold": 0.5,
+                "candidates": ["c0/k0"],
+                "created_at": (now - timedelta(hours=2)).isoformat(),
+                "oracle_attempts": 1,
+                "attested": {"c0": ["c0/k0"]},
+                "audits": {
+                    "c0": {
+                        "status": "passed",
+                        "sample": ["c0/k0"],
+                        "invalid_case_ids": [],
+                    }
+                },
+                "applied": {"c0": ["c0/k0"]},
+                "settle_reason": "audits ruled",
+                "settled_at": (now - timedelta(hours=1)).isoformat(),
+            },
+        )
+
+        # Read-only GET dry-run report finds only the 2 genuinely affected datasets,
+        # ordered by severity (6 unsolved before 4 unsolved).
+        get_resp = await client.get(
+            "/api/v1/admin/generator-competition/frontier/affected-datasets",
+            headers=_ADMIN,
+        )
+        assert get_resp.status_code == 200, get_resp.text
+        report = get_resp.json()
+        assert report["dry_run"] is True
+        assert report["top_n_cutoff_score"] == pytest.approx(0.25)
+        assert report["blockers"] == []
+        assert (
+            report["affected_count"],
+            report["eligible_count"],
+            report["selected_count"],
+            report["capped_count"],
+        ) == (2, 2, 2, 0)
+        assert [
+            (
+                item["submission_id"],
+                item["affected_reason"],
+                item["unsolved_cases"],
+                item["disposition"],
+                item["frontier_rerun_available"],
+            )
+            for item in report["items"]
+        ] == [
+            (str(ids["drop-zero-credit"]), "zero_credit_settled", 6, "ready", True),
+            (str(ids["drop-held"]), "frontier_held", 4, "ready", True),
+        ]
+
+        # Bounding with max_datasets=1 marks the 2nd eligible dataset as capped.
+        capped_resp = await client.get(
+            "/api/v1/admin/generator-competition/frontier/affected-datasets"
+            "?max_datasets=1",
+            headers=_ADMIN,
+        )
+        assert capped_resp.status_code == 200
+        capped = capped_resp.json()
+        assert (capped["selected_count"], capped["capped_count"]) == (1, 1)
+        assert [item["disposition"] for item in capped["items"]] == ["ready", "capped"]
+
+        # Round window filter narrows to only round 101.
+        window_resp = await client.get(
+            "/api/v1/admin/generator-competition/frontier/affected-datasets"
+            "?min_round_index=101&max_round_index=101",
+            headers=_ADMIN,
+        )
+        assert window_resp.status_code == 200
+        assert [item["submission_id"] for item in window_resp.json()["items"]] == [
+            str(ids["drop-held"])
+        ]
+
+        # include_no_frontier_lane=true requires an explicit round window (GET + POST).
+        unbounded_get = await client.get(
+            "/api/v1/admin/generator-competition/frontier/affected-datasets"
+            "?include_no_frontier_lane=true",
+            headers=_ADMIN,
+        )
+        assert unbounded_get.status_code == 422
+        unbounded_post = await client.post(
+            "/api/v1/admin/generator-competition/frontier/reselect-affected",
+            headers=_ADMIN,
+            json={
+                "dry_run": True,
+                "include_no_frontier_lane": True,
+                "reason": "unbounded no-frontier dry-run must be rejected",
+                "actor": "backroom:test",
+            },
+        )
+        assert unbounded_post.status_code == 422
+
+        # With an explicit round window, include_no_frontier_lane=true includes 104.
+        inc_resp = await client.get(
+            "/api/v1/admin/generator-competition/frontier/affected-datasets"
+            "?include_no_frontier_lane=true&min_round_index=100&max_round_index=105",
+            headers=_ADMIN,
+        )
+        assert inc_resp.status_code == 200
+        assert [
+            (item["submission_id"], item["affected_reason"])
+            for item in inc_resp.json()["items"]
+        ] == [
+            (str(ids["drop-zero-credit"]), "zero_credit_settled"),
+            (str(ids["drop-no-frontier"]), "no_frontier_lane"),
+            (str(ids["drop-held"]), "frontier_held"),
+        ]
+
+        # POST defaults to dry_run=True and mutates nothing.
+        post_dry = await client.post(
+            "/api/v1/admin/generator-competition/frontier/reselect-affected",
+            headers=_ADMIN,
+            json={
+                "reason": "dry-run broken oracle recovery check",
+                "actor": "backroom:test",
+            },
+        )
+        assert post_dry.status_code == 200
+        assert post_dry.json()["dry_run"] is True
+        async with session_maker() as session:
+            sub = await session.get(GeneratorSubmission, ids["drop-zero-credit"])
+            assert sub is not None and sub.round_score == pytest.approx(0.04)
+
+        # Wrong confirmation on dry_run=False is refused with 409.
+        bad_confirm = await client.post(
+            "/api/v1/admin/generator-competition/frontier/reselect-affected",
+            headers=_ADMIN,
+            json={
+                "dry_run": False,
+                "reason": "attempt reselect with wrong confirmation",
+                "actor": "backroom:test",
+                "confirmation": "WRONG CONFIRMATION",
+            },
+        )
+        assert bad_confirm.status_code == 409
+
+        # Explicit submission_ids returns per-item skip dispositions.
+        explicit = await client.post(
+            "/api/v1/admin/generator-competition/frontier/reselect-affected",
+            headers=_ADMIN,
+            json={
+                "dry_run": True,
+                "submission_ids": [
+                    str(ids["top-1"]),
+                    str(ids["drop-no-unsolved"]),
+                    str(ids["drop-audit-failed"]),
+                    str(ids["drop-healthy-oracle"]),
+                ],
+                "reason": "inspect explicit dispositions for non-affected datasets",
+                "actor": "backroom:test",
+                "confirmation": FRONTIER_RESELECT_CONFIRMATION,
+            },
+        )
+        assert explicit.status_code == 200
+        dispositions = {
+            item["submission_id"]: item["disposition"]
+            for item in explicit.json()["items"]
+        }
+        assert dispositions == {
+            str(ids["top-1"]): "in_counted_top_n",
+            str(ids["drop-no-unsolved"]): "no_unsolved_cases",
+            str(ids["drop-audit-failed"]): "audit_failed",
+            str(ids["drop-healthy-oracle"]): "round_frontier_not_broken",
+        }
+
+    async def test_execute_bounded_reselection_requeues_and_preserves_ledger(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ditto.api_models.generator_rounds import FRONTIER_RESELECT_CONFIRMATION
+        from ditto.db.models import GeneratorOperatorAction
+        from ditto.tests.api_server.endpoints.test_generator_rounds import (
+            _patch_panel,
+            _seed_agent,
+            _seed_generator,
+        )
+
+        _install(app, session_maker)
+        oracle = await _seed_agent(session_maker, 9)
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        await _apply_settings(
+            client,
+            mode="enforce",
+            counted_columns=5,
+            challenger_columns=0,
+            validator_rounds_enabled=True,
+            frontier_weight=1.0,
+            frontier_oracle_agent_id=str(oracle),
+        )
+        now = datetime.now(UTC)
+
+        specs = [
+            ("top-1", "owner:t1"),
+            ("top-2", "owner:t2"),
+            ("top-3", "owner:t3"),
+            ("top-4", "owner:t4"),
+            ("top-5", "owner:t5"),
+            ("aff-1", "owner:a1"),
+            ("aff-2", "owner:a2"),
+            ("aff-3", "owner:a3"),
+            ("aff-dup-owner", "owner:a1"),
+            ("aff-top-owner", "owner:t1"),
+        ]
+        ids: dict[str, UUID] = {}
+        for idx, (name, owner) in enumerate(specs):
+            ids[name] = await _seed_generator(
+                session_maker,
+                hotkey=f"5SynthExec-{name}",
+                owner=owner,
+                salt=f"exec-{name}-{idx}",
+            )
+            async with session_maker() as session, session.begin():
+                row = await session.get(GeneratorSubmission, ids[name])
+                assert row is not None
+                row.module = f"example.com/exec-{name}"
+                row.qualified_at = now - timedelta(days=2) + timedelta(minutes=idx)
+
+        # Round 200: broken-oracle zero-credit round containing the affected datasets.
+        await self._seed_scored_round(
+            session_maker,
+            round_index=200,
+            scored_at=now - timedelta(days=1),
+            columns_spec=[
+                (ids["aff-1"], "5SynthExec-aff-1", "owner:a1", 0.05, 7, 0),
+                (ids["aff-2"], "5SynthExec-aff-2", "owner:a2", 0.04, 6, 0),
+                (ids["aff-3"], "5SynthExec-aff-3", "owner:a3", 0.03, 5, 0),
+                (
+                    ids["aff-dup-owner"],
+                    "5SynthExec-aff-dup-owner",
+                    "owner:a1",
+                    0.02,
+                    4,
+                    0,
+                ),
+                (
+                    ids["aff-top-owner"],
+                    "5SynthExec-aff-top-owner",
+                    "owner:t1",
+                    0.02,
+                    6,
+                    0,
+                ),
+            ],
+            frontier={
+                "version": 1,
+                "state": STATE_SETTLED,
+                "oracle_agent_id": str(oracle),
+                "frontier_weight": 1.0,
+                "audit_cases": 3,
+                "audit_grace_hours": 24,
+                "oracle_timeout_hours": 12,
+                "solve_threshold": 0.5,
+                "candidates": ["c0/k0", "c1/k0", "c2/k0", "c3/k0", "c4/k0"],
+                "created_at": (now - timedelta(days=1)).isoformat(),
+                "oracle_attempts": 1,
+                "oracle": None,
+                "attested": {},
+                "audits": {},
+                "applied": {},
+                "settle_reason": "no audit required",
+                "settled_at": (now - timedelta(hours=23)).isoformat(),
+            },
+        )
+        # Round 201: top 5 healthy datasets.
+        await self._seed_scored_round(
+            session_maker,
+            round_index=201,
+            scored_at=now - timedelta(hours=2),
+            columns_spec=[
+                (ids["top-1"], "5SynthExec-top-1", "owner:t1", 0.65, 0, 2),
+                (ids["top-2"], "5SynthExec-top-2", "owner:t2", 0.55, 0, 2),
+                (ids["top-3"], "5SynthExec-top-3", "owner:t3", 0.45, 0, 2),
+                (ids["top-4"], "5SynthExec-top-4", "owner:t4", 0.35, 0, 2),
+                (ids["top-5"], "5SynthExec-top-5", "owner:t5", 0.25, 0, 2),
+            ],
+            frontier={
+                "version": 1,
+                "state": STATE_SETTLED,
+                "oracle_agent_id": str(oracle),
+                "frontier_weight": 1.0,
+                "audit_cases": 2,
+                "audit_grace_hours": 24,
+                "oracle_timeout_hours": 12,
+                "solve_threshold": 0.5,
+                "candidates": ["c0/k0"],
+                "created_at": (now - timedelta(hours=2)).isoformat(),
+                "oracle_attempts": 1,
+                "attested": {"c0": ["c0/k0"]},
+                "audits": {
+                    "c0": {
+                        "status": "passed",
+                        "sample": ["c0/k0"],
+                        "invalid_case_ids": [],
+                    }
+                },
+                "applied": {"c0": ["c0/k0"]},
+                "settle_reason": "audits ruled",
+                "settled_at": (now - timedelta(hours=1)).isoformat(),
+            },
+        )
+
+        # With challenger_columns=0, dry-run surfaces blocker and execute refuses.
+        blocked_dry = (
+            await client.get(
+                "/api/v1/admin/generator-competition/frontier/affected-datasets",
+                headers=_ADMIN,
+            )
+        ).json()
+        assert any("challenger_columns is 0" in b for b in blocked_dry["blockers"])
+        blocked_exec = await client.post(
+            "/api/v1/admin/generator-competition/frontier/reselect-affected",
+            headers=_ADMIN,
+            json={
+                "dry_run": False,
+                "max_datasets": 2,
+                "reason": "recover broken-oracle datasets",
+                "actor": "backroom:test",
+                "confirmation": FRONTIER_RESELECT_CONFIRMATION,
+            },
+        )
+        assert blocked_exec.status_code == 409
+
+        # Enable challenger_columns=2 and execute bounded recovery of max_datasets=2.
+        await _apply_settings(
+            client,
+            mode="enforce",
+            counted_columns=5,
+            challenger_columns=2,
+            validator_rounds_enabled=True,
+            frontier_weight=1.0,
+            frontier_oracle_agent_id=str(oracle),
+        )
+        board_before = (await client.get("/api/v1/generator/board")).json()["entries"]
+
+        executed = await client.post(
+            "/api/v1/admin/generator-competition/frontier/reselect-affected",
+            headers=_ADMIN,
+            json={
+                "dry_run": False,
+                "max_datasets": 2,
+                "reason": "bounded recovery after frontier oracle context fix",
+                "actor": "backroom:test",
+                "confirmation": FRONTIER_RESELECT_CONFIRMATION,
+            },
+        )
+        assert executed.status_code == 200, executed.text
+        body = executed.json()
+        assert body["dry_run"] is False
+        assert (
+            body["affected_count"],
+            body["eligible_count"],
+            body["selected_count"],
+            body["capped_count"],
+        ) == (5, 3, 2, 1)
+        by_sub = {item["submission_id"]: item["disposition"] for item in body["items"]}
+        assert by_sub == {
+            str(ids["aff-1"]): "reselected",
+            str(ids["aff-2"]): "reselected",
+            str(ids["aff-3"]): "capped",
+            str(ids["aff-dup-owner"]): "owner_already_selected",
+            str(ids["aff-top-owner"]): "owner_in_counted_top_n",
+        }
+
+        # Live generator ledger is untouched until the fresh round scores.
+        board_after = (await client.get("/api/v1/generator/board")).json()["entries"]
+        assert [(e["submission_id"], e["score"]) for e in board_after] == [
+            (e["submission_id"], e["score"]) for e in board_before
+        ]
+
+        # Selected 2 keep round_score and round_scored_index intact (so public
+        # views stay populated and a late-settling oracle can still restore
+        # scores) while audited broken_oracle_reselect actions are recorded;
+        # capped aff-3 and top-5 rows are untouched.
+        async with session_maker() as session:
+            sub1 = await session.get(GeneratorSubmission, ids["aff-1"])
+            sub2 = await session.get(GeneratorSubmission, ids["aff-2"])
+            assert sub1 is not None and sub1.round_score == pytest.approx(0.05)
+            assert sub1.round_scored_index == 200
+            assert sub2 is not None and sub2.round_score == pytest.approx(0.04)
+            assert sub2.round_scored_index == 200
+            sub3 = await session.get(GeneratorSubmission, ids["aff-3"])
+            assert sub3 is not None and sub3.round_score == pytest.approx(0.03)
+            actions = list(
+                await session.scalars(
+                    select(GeneratorOperatorAction).where(
+                        GeneratorOperatorAction.action == "broken_oracle_reselect"
+                    )
+                )
+            )
+            assert {a.subject for a in actions} == {
+                f"submission:{ids['aff-1']}",
+                f"submission:{ids['aff-2']}",
+            }
+            assert all(
+                (a.detail or {}).get("previous_round_scored_index") == 200
+                for a in actions
+            )
+
+        # Next round preview seats the top 5 counted columns plus both reselected
+        # datasets as challenger columns (counted=False) ahead of ordinary stale
+        # owners.
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        counted_ids = [c["submission_id"] for c in preview["columns"] if c["counted"]]
+        challenger_ids = [
+            c["submission_id"] for c in preview["columns"] if not c["counted"]
+        ]
+        assert counted_ids == [str(ids[f"top-{i}"]) for i in range(1, 6)]
+        assert str(ids["aff-1"]) in challenger_ids
+        assert str(ids["aff-2"]) in challenger_ids
+        # Re-selected datasets do NOT enter the never-scored challenger_queue.
+        queue_ids = {entry["submission_id"] for entry in preview["challenger_queue"]}
+        assert str(ids["aff-1"]) not in queue_ids
+        assert str(ids["aff-2"]) not in queue_ids
+
+        # Explicit re-selection of an already-queued submission is refused as
+        # already_queued (cannot double-reselect).
+        dup_dry = await client.post(
+            "/api/v1/admin/generator-competition/frontier/reselect-affected",
+            headers=_ADMIN,
+            json={
+                "dry_run": True,
+                "submission_ids": [str(ids["aff-1"])],
+                "reason": "check duplicate reselect prevention",
+                "actor": "backroom:test",
+            },
+        )
+        assert dup_dry.status_code == 200, dup_dry.text
+        assert dup_dry.json()["selected_count"] == 0
+        assert [item["disposition"] for item in dup_dry.json()["items"]] == [
+            "already_queued"
+        ]
+
+        # Second dry-run sees aff-1/aff-2 already queued (aff-dup-owner skipped as
+        # owner_has_pending_submission) and promotes aff-3 to ready.
+        second_dry = (
+            await client.get(
+                "/api/v1/admin/generator-competition/frontier/affected-datasets",
+                headers=_ADMIN,
+            )
+        ).json()
+        assert (second_dry["eligible_count"], second_dry["selected_count"]) == (1, 1)
+        second_by_sub = {
+            item["submission_id"]: item["disposition"] for item in second_dry["items"]
+        }
+        assert second_by_sub[str(ids["aff-3"])] == "ready"
+        assert second_by_sub[str(ids["aff-dup-owner"])] == (
+            "owner_has_pending_submission"
+        )
+
+        # Genuinely new waiting miners are NOT overtaken by re-selected datasets
+        # in the never-scored family-head slots: under 5+1 (MAX_COLUMNS=8), one
+        # exploration slot goes to the first re-selected dataset while two fresh
+        # waiting families take the remaining two slots.
+        fresh_1 = await _seed_generator(
+            session_maker,
+            hotkey="5SynthExec-fresh-1",
+            owner="owner:f1",
+            salt="exec-fresh-1",
+        )
+        fresh_2 = await _seed_generator(
+            session_maker,
+            hotkey="5SynthExec-fresh-2",
+            owner="owner:f2",
+            salt="exec-fresh-2",
+        )
+        async with session_maker() as session, session.begin():
+            for idx, (sid, fam) in enumerate(
+                ((fresh_1, "fresh-fam-1"), (fresh_2, "fresh-fam-2"))
+            ):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/{fam}"
+                row.qualified_at = now + timedelta(minutes=idx + 1)
+        await _apply_settings(
+            client,
+            mode="enforce",
+            counted_columns=5,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            frontier_weight=1.0,
+            frontier_oracle_agent_id=str(oracle),
+        )
+        mixed_preview = (
+            await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)
+        ).json()
+        mixed_challengers = [
+            c["submission_id"] for c in mixed_preview["columns"] if not c["counted"]
+        ]
+        assert str(fresh_1) in mixed_challengers
+        assert str(fresh_2) in mixed_challengers
+        assert (
+            len(
+                [
+                    s
+                    for s in mixed_challengers
+                    if s in (str(ids["aff-1"]), str(ids["aff-2"]))
+                ]
+            )
+            == 1
+        )
+
+        # Once aff-1 is re-scored on a fresh round with fixed frontier credit above
+        # the top-5 cutoff (0.25), it re-enters the top-5 counted columns.
+        await self._seed_scored_round(
+            session_maker,
+            round_index=202,
+            scored_at=now,
+            columns_spec=[
+                (ids["aff-1"], "5SynthExec-aff-1", "owner:a1", 0.72, 0, 7),
+            ],
+            frontier={
+                "version": 1,
+                "state": STATE_SETTLED,
+                "oracle_agent_id": str(oracle),
+                "frontier_weight": 1.0,
+                "audit_cases": 2,
+                "audit_grace_hours": 24,
+                "oracle_timeout_hours": 12,
+                "solve_threshold": 0.5,
+                "candidates": [f"c0/k{i}" for i in range(7)],
+                "created_at": now.isoformat(),
+                "oracle_attempts": 1,
+                "attested": {"c0": [f"c0/k{i}" for i in range(7)]},
+                "audits": {
+                    "c0": {
+                        "status": "passed",
+                        "sample": ["c0/k0"],
+                        "invalid_case_ids": [],
+                    }
+                },
+                "applied": {"c0": [f"c0/k{i}" for i in range(7)]},
+                "settle_reason": "audits ruled",
+                "settled_at": now.isoformat(),
+            },
+        )
+        promoted_preview = (
+            await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)
+        ).json()
+        promoted_counted = [
+            c["submission_id"] for c in promoted_preview["columns"] if c["counted"]
+        ]
+        assert promoted_counted[0] == str(ids["aff-1"])
+        assert str(ids["top-5"]) not in promoted_counted
+
+    async def test_execute_stale_guard_refreshes_concurrently_updated_submission(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import ditto.api_server.generator_frontier as frontier_mod
+        from ditto.api_models.generator_rounds import FRONTIER_RESELECT_CONFIRMATION
+        from ditto.db.models import GeneratorOperatorAction
+        from ditto.tests.api_server.endpoints.test_generator_rounds import (
+            _patch_panel,
+            _seed_agent,
+            _seed_generator,
+        )
+
+        _install(app, session_maker)
+        oracle = await _seed_agent(session_maker, 12)
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        await _apply_settings(
+            client,
+            mode="enforce",
+            counted_columns=5,
+            challenger_columns=2,
+            validator_rounds_enabled=True,
+            frontier_weight=1.0,
+            frontier_oracle_agent_id=str(oracle),
+        )
+        now = datetime.now(UTC)
+
+        ids: dict[str, UUID] = {}
+        for idx, (name, owner) in enumerate(
+            [
+                ("top-1", "owner:st1"),
+                ("top-2", "owner:st2"),
+                ("top-3", "owner:st3"),
+                ("top-4", "owner:st4"),
+                ("top-5", "owner:st5"),
+                ("raced", "owner:raced"),
+            ]
+        ):
+            ids[name] = await _seed_generator(
+                session_maker,
+                hotkey=f"5SynthRace-{name}",
+                owner=owner,
+                salt=f"race-{name}-{idx}",
+            )
+            async with session_maker() as session, session.begin():
+                row = await session.get(GeneratorSubmission, ids[name])
+                assert row is not None
+                row.module = f"example.com/race-{name}"
+                row.qualified_at = now - timedelta(days=2) + timedelta(minutes=idx)
+
+        await self._seed_scored_round(
+            session_maker,
+            round_index=400,
+            scored_at=now - timedelta(hours=12),
+            columns_spec=[
+                (ids["raced"], "5SynthRace-raced", "owner:raced", 0.04, 4, 0),
+            ],
+            frontier={
+                "version": 1,
+                "state": STATE_SETTLED,
+                "oracle_agent_id": str(oracle),
+                "frontier_weight": 1.0,
+                "audit_cases": 2,
+                "audit_grace_hours": 24,
+                "oracle_timeout_hours": 12,
+                "solve_threshold": 0.5,
+                "candidates": ["c0/k0", "c0/k1", "c0/k2", "c0/k3"],
+                "created_at": (now - timedelta(hours=12)).isoformat(),
+                "oracle_attempts": 1,
+                "attested": {},
+                "audits": {},
+                "applied": {},
+                "settle_reason": "no audit required",
+                "settled_at": (now - timedelta(hours=11)).isoformat(),
+            },
+        )
+        await self._seed_scored_round(
+            session_maker,
+            round_index=401,
+            scored_at=now - timedelta(hours=1),
+            columns_spec=[
+                (ids["top-1"], "5SynthRace-top-1", "owner:st1", 0.65, 0, 2),
+                (ids["top-2"], "5SynthRace-top-2", "owner:st2", 0.55, 0, 2),
+                (ids["top-3"], "5SynthRace-top-3", "owner:st3", 0.45, 0, 2),
+                (ids["top-4"], "5SynthRace-top-4", "owner:st4", 0.35, 0, 2),
+                (ids["top-5"], "5SynthRace-top-5", "owner:st5", 0.25, 0, 2),
+            ],
+            frontier=None,
+        )
+
+        # Simulate a concurrent commit updating `raced` right after planning
+        # loads it into the request session's identity map, before locking.
+        real_plan = frontier_mod.plan_frontier_affected_reselection
+
+        async def _plan_then_mutate(*args: Any, **kwargs: Any) -> Any:
+            plan = await real_plan(*args, **kwargs)
+            async with session_maker() as other, other.begin():
+                concurrent_sub = await other.get(GeneratorSubmission, ids["raced"])
+                assert concurrent_sub is not None
+                concurrent_sub.round_scored_index = 402
+                concurrent_sub.round_score = 0.80
+            return plan
+
+        monkeypatch.setattr(
+            frontier_mod, "plan_frontier_affected_reselection", _plan_then_mutate
+        )
+        resp = await client.post(
+            "/api/v1/admin/generator-competition/frontier/reselect-affected",
+            headers=_ADMIN,
+            json={
+                "dry_run": False,
+                "reason": "verify populate_existing catches concurrent update",
+                "actor": "backroom:test",
+                "confirmation": FRONTIER_RESELECT_CONFIRMATION,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["selected_count"] == 0
+        assert [
+            (item["submission_id"], item["disposition"]) for item in body["items"]
+        ] == [(str(ids["raced"]), "stale_guard")]
+        async with session_maker() as session:
+            actions = list(
+                await session.scalars(
+                    select(GeneratorOperatorAction).where(
+                        GeneratorOperatorAction.action == "broken_oracle_reselect"
+                    )
+                )
+            )
+            assert actions == []

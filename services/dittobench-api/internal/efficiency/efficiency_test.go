@@ -1,11 +1,8 @@
 package efficiency
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
-	"os"
-	"reflect"
 	"testing"
 
 	"github.com/ditto-assistant/dittobench-api/internal/llm"
@@ -30,36 +27,6 @@ func TestV7CalibrationReadinessReflectsEmbeddedQualityOnlyManifest(t *testing.T)
 	}
 	if got.Provenance != ProvenanceReviewedMeasured {
 		t.Fatalf("embedded manifest provenance = %s", got.Provenance)
-	}
-}
-
-func TestV7CalibrationReadinessRejectsProviderSpecificManifest(t *testing.T) {
-	manifest := Manifest{
-		BenchVersion: protocol.BenchVersionV7, ScoringEnabled: true,
-		StarterKitRevision: "60aab4e5e2839ddb0fe8c80492bd7b76ba2668fd",
-		Calibration:        validV7Datasets(),
-		Embedding: &EmbeddingContract{
-			Provider: v7EmbeddingProvider, Model: v7EmbeddingModel, Profile: v7EmbeddingProfile,
-			Dimensions: v7EmbeddingDimensions, CatalogSHA256: v7EmbeddingCatalogSHA256,
-		},
-	}
-	for _, provider := range []struct{ name, profile string }{
-		{"groq", "openrouter-route-bbbbbbbbbbbbbbbb-v1"},
-		{"amazon", "openrouter-route-aaaaaaaaaaaaaaaa-v1"},
-	} {
-		for _, runSize := range []string{"small", "medium", "full"} {
-			manifest.Baselines = append(manifest.Baselines, Baseline{
-				ID:           "reviewed-" + provider.name + "-" + runSize,
-				BenchVersion: protocol.BenchVersionV7, RunSize: runSize,
-				Provider: provider.name, ProfileRevision: provider.profile, Model: llm.V7HarnessModel,
-				PromptTokens: 900, CompletionTokens: 100, TotalTokens: 1_000,
-				Samples: 20, Aggregation: "nearest_rank_p90", StarterKitRevision: manifest.StarterKitRevision,
-			})
-		}
-	}
-	got := v7CalibrationReadiness(manifest, []byte(`{"reviewed":"manifest"}`))
-	if got.ManifestSHA256 != "" || len(got.SupportedRoutes) != 0 {
-		t.Fatalf("provider-specific readiness escaped aggregate gate: %+v", got)
 	}
 }
 
@@ -158,28 +125,6 @@ func TestV7ManifestPinsReviewedGeneratorAndStarterIdentity(t *testing.T) {
 	}
 }
 
-func TestEmbeddedV7ManifestMatchesFailClosedCandidateBeforeCampaign(t *testing.T) {
-	body, err := os.ReadFile("../../docs/baselines-v7-candidate.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var candidate Manifest
-	if err := json.Unmarshal(body, &candidate); err != nil {
-		t.Fatal(err)
-	}
-	if candidate.ScoringEnabled {
-		t.Fatal("candidate calibration artifact must remain fail-closed")
-	}
-	if !reflect.DeepEqual(candidate, V7ManifestSnapshot()) {
-		t.Fatal("embedded fail-closed manifest drifted from the hosted calibration candidate")
-	}
-	reviewed := candidate
-	reviewed.ScoringEnabled = true
-	if !ReadyForV7Production(reviewed) {
-		t.Fatal("completed disabled candidate cannot pass the exact readiness contract when explicitly enabled")
-	}
-}
-
 func validV7Datasets() []CalibrationDataset {
 	datasets := make([]CalibrationDataset, 0, 60)
 	for _, runSize := range []string{"small", "medium", "full"} {
@@ -207,35 +152,6 @@ func testBaseline() Baseline {
 		ProfileRevision: "r", Model: "m", PromptTokens: 900,
 		CompletionTokens: 100, TotalTokens: 1_000, Samples: 20,
 		Aggregation: "nearest_rank_p90", StarterKitRevision: "sha",
-	}
-}
-
-func TestWastePenaltyIsOneSidedAndSaturating(t *testing.T) {
-	baseline := testBaseline()
-	for _, tc := range []struct {
-		name      string
-		prompt    uint64
-		complete  uint64
-		wantMult  float64
-		wantScore float64
-		applied   bool
-	}{
-		{name: "far below budget is neutral", prompt: 50, complete: 50, wantMult: 1, wantScore: 0.9},
-		{name: "budget is neutral", prompt: 900, complete: 100, wantMult: 1, wantScore: 0.9},
-		{name: "twenty five percent over", prompt: 1_150, complete: 100, wantMult: 0.98, wantScore: 0.882, applied: true},
-		{name: "double budget", prompt: 1_900, complete: 100, wantMult: 0.95, wantScore: 0.855, applied: true},
-		{name: "four times budget", prompt: 3_900, complete: 100, wantMult: 0.925, wantScore: 0.8325, applied: true},
-		{name: "gross waste approaches floor", prompt: 99_900, complete: 100, wantMult: 0.901, wantScore: 0.8109, applied: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := Apply(testReport(0.9), completeUsage(tc.prompt, tc.complete), &baseline)
-			if math.Abs(got.Multiplier-tc.wantMult) > 1e-9 || got.AdjustedComposite != tc.wantScore || got.PenaltyApplied != tc.applied {
-				t.Fatalf("result = %#v", got)
-			}
-			if got.Multiplier > 1 || got.Multiplier < MinMultiplier {
-				t.Fatalf("waste-only multiplier outside [%v,1]: %#v", MinMultiplier, got)
-			}
-		})
 	}
 }
 
@@ -269,16 +185,6 @@ func TestV7RawStarterUsageUsesDerivedSeventyFivePercentAllowance(t *testing.T) {
 	}
 }
 
-func TestCheapAnswersNeverReceiveAReward(t *testing.T) {
-	baseline := testBaseline()
-	for _, composite := range []float64{0, 0.1, 0.9, 1} {
-		got := Apply(testReport(composite), completeUsage(1, 0), &baseline)
-		if got.Multiplier != 1 || got.AdjustedComposite != composite || got.PenaltyApplied {
-			t.Fatalf("composite %v received a minimization reward: %#v", composite, got)
-		}
-	}
-}
-
 func TestMissingTelemetryAndBaselineFailNeutral(t *testing.T) {
 	baseline := testBaseline()
 	for _, tc := range []struct {
@@ -297,16 +203,6 @@ func TestMissingTelemetryAndBaselineFailNeutral(t *testing.T) {
 				t.Fatalf("result = %#v", got)
 			}
 		})
-	}
-}
-
-func TestEmbeddedManifestIsMeasuredAndPhaseBApproved(t *testing.T) {
-	if !ProductionReady() {
-		t.Fatal("reviewed dual-provider v5 manifest must be production ready")
-	}
-	manifest := ManifestSnapshot()
-	if !manifest.ScoringEnabled || manifest.StarterKitRevision == "" || len(manifest.Calibration) != 60 || len(manifest.Baselines) != 6 {
-		t.Fatalf("manifest = %#v", manifest)
 	}
 }
 

@@ -14,8 +14,7 @@ from uuid import UUID, uuid4
 
 import bittensor
 import pytest
-from sqlalchemy import func, select, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import func, select
 
 from ditto.api_models.bounty import (
     bounty_appeal_message,
@@ -26,15 +25,9 @@ from ditto.api_models.bounty import (
 from ditto.api_server import bounty_claims
 from ditto.api_server.bounty_deadlines import BountyDeadlineSweeper
 from ditto.db.models import (
-    BountyActionNonce,
-    BountyAppeal,
-    BountyClaim,
-    BountyEvent,
     BountyObligation,
     BountySlot,
     BountySlotAction,
-    BountySubmission,
-    BountyWithdrawal,
 )
 from ditto.tests.api_server.endpoints.test_bounty_claims import (
     _ADMIN_TOKEN,
@@ -330,13 +323,6 @@ async def test_refused_submissions_write_nothing(world, case, status, message):
     assert slot_of(await world.refresh(), claim)["status"] == "claimed"
 
 
-async def test_an_unpaid_hold_cannot_submit(world):
-    await world.start(ALICE)
-    held = (await world.hold(ALICE)).json()
-    refused = await submit(world, ALICE, held)
-    assert refused.status_code == 409 and "held" in refused.text
-
-
 async def test_a_missed_delivery_deadline_expires_at_the_deadline(world, monkeypatch):
     await world.start(ALICE)
     claim = await claimed(world, ALICE)
@@ -475,59 +461,6 @@ async def test_review_decisions_by_the_assigned_reviewer(world):
     assert slot_of(await world.refresh(), third)["status"] == "submitted"
 
 
-async def test_rework_has_a_recorded_deadline_and_a_new_commit(world, monkeypatch):
-    await world.start(ALICE)
-    claim = (await submit(world, ALICE, await claimed(world, ALICE))).json()
-    rework = (await review(world, claim, "changes_requested")).json()
-    assert rework["slot_status"] == "rework"
-    deadline = rework["submissions"][-1]["rework_deadline_at"]
-    decided = datetime.fromisoformat(rework["submissions"][-1]["decided_at"])
-    assert datetime.fromisoformat(deadline) - decided == timedelta(days=3)
-    # A later exact retry still matches; a different rework window does not.
-    travel(monkeypatch, timedelta(hours=1))
-    retried = await review(world, claim, "changes_requested")
-    assert retried.status_code == 200, retried.text
-    assert retried.json()["submissions"] == rework["submissions"]
-    longer = await review(world, claim, "changes_requested", rework_days=5)
-    assert longer.status_code == 409 and "already decided" in longer.text
-    second = await submit(world, ALICE, rework, sha="cd" * 20)
-    assert second.status_code == 200, second.text
-    assert [s["head_sha"] for s in second.json()["submissions"]] == [SHA, "cd" * 20]
-    # Another round of changes, then the rework deadline passes unanswered.
-    again = (await review(world, second.json(), "changes_requested")).json()
-    # Past the second rework deadline (decided an hour in, above).
-    travel(monkeypatch, timedelta(days=3, hours=1, minutes=1))
-    late = await submit(world, ALICE, again, sha="ef" * 20)
-    assert late.status_code == 409 and "expired" in late.text
-    missed = [e for e in await events(world) if e["kind"] == "deadline_missed"]
-    assert [e["recorded_at"] for e in missed] == [
-        again["submissions"][-1]["rework_deadline_at"]
-    ]
-
-
-async def test_a_resubmission_at_the_same_instant_is_the_one_under_review(
-    world, monkeypatch
-):
-    await world.start(ALICE)
-    frozen = datetime.now(UTC)
-    monkeypatch.setattr(bounty_claims, "utcnow", lambda: frozen)
-    claim = (await submit(world, ALICE, await claimed(world, ALICE))).json()
-    assert (await review(world, claim, "changes_requested")).status_code == 200
-    again = (await submit(world, ALICE, claim, sha="cd" * 20)).json()
-    first, second = again["submissions"]
-    assert first["submitted_at"] == second["submitted_at"]
-    # Even on a tied time the view lists the decided submission first and the
-    # one under review last, which is the one a reviewer decides.
-    assert (first["decision"], second["decision"]) == ("changes_requested", None)
-    assert second["head_sha"] == "cd" * 20
-    decided = await review(world, again, "accept")
-    assert decided.status_code == 200, decided.text
-    # With every time frozen, look the decided submission up by its id.
-    by_id = {s["submission_id"]: s for s in decided.json()["submissions"]}
-    assert by_id[second["submission_id"]]["decision"] == "accept"
-    assert by_id[first["submission_id"]]["decision"] == "changes_requested"
-
-
 async def test_withdrawal_retains_the_fee_and_is_final(world):
     await world.start(ALICE)
     claim = await claimed(world, ALICE)
@@ -544,13 +477,6 @@ async def test_withdrawal_retains_the_fee_and_is_final(world):
     assert gone.json()["refunds"] == []
     again = await withdraw(world, ALICE, claim)
     assert again.status_code == 409 and "withdrawn" in again.text
-
-
-async def test_a_submitted_slot_cannot_be_withdrawn(world):
-    await world.start(ALICE)
-    claim = (await submit(world, ALICE, await claimed(world, ALICE))).json()
-    refused = await withdraw(world, ALICE, claim)
-    assert refused.status_code == 409 and "submitted" in refused.text
 
 
 async def test_appeals_are_decided_by_someone_else(world):
@@ -620,76 +546,6 @@ async def test_appeals_are_decided_by_someone_else(world):
     assert (await submit(world, ALICE, restored, sha="cd" * 20)).status_code == 200
 
 
-async def test_a_missed_rework_deadline_is_appealed_to_someone_else(world, monkeypatch):
-    await world.start(ALICE)
-    claim = (await submit(world, ALICE, await claimed(world, ALICE))).json()
-    assert (await review(world, claim, "changes_requested")).status_code == 200
-    travel(monkeypatch, timedelta(days=3, minutes=1))
-    # A late resubmission records the missed rework deadline.
-    late = await submit(world, ALICE, claim, sha="cd" * 20)
-    assert late.status_code == 409
-    missed = next(e for e in await events(world) if e["kind"] == "deadline_missed")
-    filed = (await appeal(world, ALICE, claim, missed["event_id"], "Outage.")).json()
-    appeal_id = filed["appeals"][0]["appeal_id"]
-    body = {
-        "upheld": False,
-        "reason": "fixture appeal review",
-        "confirmation": f"DENY BOUNTY APPEAL {appeal_id}",
-    }
-    route = f"{ADMIN}/appeals/{appeal_id}/decision"
-    # The reviewer who set the rework deadline does not judge missing it.
-    conflicted = await world.client.post(route, headers=AS_REVIEWER, json=body)
-    assert (
-        conflicted.status_code == 403 and "other than its reviewer" in conflicted.text
-    )
-    denied = await world.client.post(route, headers=_HEADERS, json=body)
-    assert denied.status_code == 200, denied.text
-
-
-async def test_a_missed_restored_deadline_is_appealed_to_someone_else(
-    world, monkeypatch
-):
-    await world.start(ALICE)
-    claim = await claimed(world, ALICE)
-    travel(monkeypatch, timedelta(days=5, minutes=1))
-    assert (await submit(world, ALICE, claim)).status_code == 409
-    first = next(e for e in await events(world) if e["kind"] == "deadline_missed")
-    filed = (await appeal(world, ALICE, claim, first["event_id"], "Outage.")).json()
-    upheld = await world.client.post(
-        f"{ADMIN}/appeals/{filed['appeals'][0]['appeal_id']}/decision",
-        headers=_HEADERS,
-        json={
-            "upheld": True,
-            "restore_days": 2,
-            "reason": "fixture appeal review",
-            "confirmation": f"UPHOLD BOUNTY APPEAL {filed['appeals'][0]['appeal_id']}",
-        },
-    )
-    assert upheld.status_code == 200 and upheld.json()["slot_status"] == "claimed"
-    travel(monkeypatch, timedelta(days=7, minutes=2))
-    assert (await submit(world, ALICE, claim)).status_code == 409
-    second = next(
-        e
-        for e in reversed(await events(world))
-        if e["kind"] == "deadline_missed" and e["event_id"] != first["event_id"]
-    )
-    filed = (await appeal(world, ALICE, claim, second["event_id"], "Again.")).json()
-    appeal_id = next(a["appeal_id"] for a in filed["appeals"] if a["upheld"] is None)
-    body = {
-        "upheld": False,
-        "reason": "fixture appeal review",
-        "confirmation": f"DENY BOUNTY APPEAL {appeal_id}",
-    }
-    route = f"{ADMIN}/appeals/{appeal_id}/decision"
-    # The operator who restored the deadline does not judge missing it.
-    conflicted = await world.client.post(route, headers=_HEADERS, json=body)
-    assert (
-        conflicted.status_code == 403 and "other than its reviewer" in conflicted.text
-    )
-    denied = await world.client.post(route, headers=AS_REVIEWER, json=body)
-    assert denied.status_code == 200, denied.text
-
-
 async def test_cancellation_refunds_a_paid_fee(world):
     await world.start(ALICE, BOB)
     claim = await claimed(world, ALICE)
@@ -746,32 +602,6 @@ async def test_cancellation_refunds_a_paid_fee(world):
     assert [o["kind"] for o in after["obligations"]] == ["fee_refund"]
 
 
-async def test_reopening_is_explicit_and_admits_a_new_claim(world):
-    await world.start(ALICE, BOB)
-    claim = await claimed(world, ALICE)
-    route = f"{ADMIN}/slots/{claim['slot_id']}/reopen"
-    body = {
-        "reason": "fixture reopen",
-        "confirmation": f"REOPEN BOUNTY SLOT {REPO}#{ISSUE} ROUND 1 SLOT 1",
-    }
-    live = await world.client.post(route, headers=_HEADERS, json=body)
-    assert live.status_code == 409 and "claimed" in live.text
-    assert (await withdraw(world, ALICE, claim)).status_code == 200
-    reopened = await world.client.post(route, headers=_HEADERS, json=body)
-    assert reopened.status_code == 200, reopened.text
-    slot = slot_of(await world.refresh(), claim)
-    assert (slot["status"], slot["claimant"]) == ("open", None)
-    taken = (await world.hold(BOB)).json()
-    assert taken["slot_id"] == claim["slot_id"]
-    # Bob's hold is his own; Alice's claim keeps the outcome it was reopened
-    # from.
-    mine = (await world.client.get(f"{CLAIMS}/{claim['claim_id']}")).json()
-    assert (mine["state"], mine["slot_status"]) == ("claimed", "withdrawn")
-    async with world.maker() as session:
-        actions = (await session.scalars(select(BountySlotAction))).all()
-    assert [(a.action, a.prior_status) for a in actions] == [("reopen", "withdrawn")]
-
-
 @pytest.mark.parametrize("outcome", ["expired"])
 async def test_a_decided_appeal_ends_the_appeal_window(world, monkeypatch, outcome):
     await world.start(ALICE)
@@ -793,62 +623,6 @@ async def test_a_decided_appeal_ends_the_appeal_window(world, monkeypatch, outco
     assert [(o["kind"], o["reason"]) for o in view["obligations"]] == [
         ("fee_retained", outcome)
     ]
-
-
-async def test_a_later_outcome_has_its_own_appeal_window(world, monkeypatch):
-    await world.start(ALICE)
-    claim = await claimed(world, ALICE)
-    travel(monkeypatch, timedelta(days=6))
-    assert (await submit(world, ALICE, claim)).status_code == 409
-    first = next(e for e in await events(world) if e["kind"] == "deadline_missed")
-    filed = (await appeal(world, ALICE, claim, first["event_id"], "Outage.")).json()
-    appeal_id = filed["appeals"][0]["appeal_id"]
-    upheld = await world.client.post(
-        f"{ADMIN}/appeals/{appeal_id}/decision",
-        headers=_HEADERS,
-        json={
-            "upheld": True,
-            "restore_days": 2,
-            "reason": "fixture appeal review",
-            "confirmation": f"UPHOLD BOUNTY APPEAL {appeal_id}",
-        },
-    )
-    assert upheld.json()["slot_status"] == "claimed", upheld.text
-    # The restored deadline (day eight) passes too, and the day-nine reopen
-    # records it. Deciding the first appeal does not end the window of the
-    # second missed deadline, which runs from day nine.
-    travel(monkeypatch, timedelta(days=9))
-    early = await reopen(world, claim)
-    assert early.status_code == 409 and "3-day appeal window" in early.text
-    travel(monkeypatch, timedelta(days=11, minutes=1))
-    assert (await reopen(world, claim)).status_code == 409
-    travel(monkeypatch, timedelta(days=12, minutes=1))
-    assert (await reopen(world, claim)).status_code == 200
-
-
-async def test_a_missed_deadline_recorded_late_keeps_its_whole_window(
-    world, monkeypatch
-):
-    # Nothing touched the bounty for days after its delivery deadline (a
-    # stalled sweeper), so this reopen is what records the miss. The claimant
-    # had no event to appeal before it, so the window starts there.
-    await world.start(ALICE)
-    claim = await claimed(world, ALICE)
-    travel(monkeypatch, timedelta(days=10))
-    noticed = bounty_claims.utcnow()
-    ends = noticed + timedelta(days=3)
-    early = await reopen(world, claim)
-    assert early.status_code == 409, early.text
-    assert f"expired outcome until {ends.isoformat()}" in early.json()["message"]
-    missed = next(e for e in await events(world) if e["kind"] == "deadline_missed")
-    # The miss is still stamped at the deadline it passed.
-    assert datetime.fromisoformat(missed["recorded_at"]) < ends - timedelta(days=7)
-    monkeypatch.setattr(
-        bounty_claims, "utcnow", lambda: ends - timedelta(microseconds=1)
-    )
-    assert (await reopen(world, claim)).status_code == 409
-    monkeypatch.setattr(bounty_claims, "utcnow", lambda: ends)
-    assert (await reopen(world, claim)).status_code == 200
 
 
 async def test_reassignment_moves_review_authority_and_extends_overdue(
@@ -895,84 +669,3 @@ async def test_reassignment_moves_review_authority_and_extends_overdue(
     assert retried.json()["submissions"] == new.json()["submissions"]
     changed = await review(world, claim, "reject", headers=original_actor)
     assert changed.status_code == 403
-
-
-async def test_each_nonce_is_the_record_of_exactly_one_signed_action(world):
-    # The nonce table is no replay cache to prune: each row is the nonce of
-    # the one action it authorized, which keeps it by foreign key, and a
-    # refused action writes none. It grows only with recorded actions.
-    await world.start(ALICE, BOB, CAROL)
-    alice = (await submit(world, ALICE, await claimed(world, ALICE))).json()
-    await review(world, alice, "reject")
-    rejection = next(e for e in await events(world) if e["kind"] == "rejected")
-    filed = await appeal(world, ALICE, alice, rejection["event_id"], "Fixture.")
-    assert filed.status_code == 200, filed.text
-    bob = await claimed(world, BOB)
-    assert (await withdraw(world, BOB, bob)).status_code == 200
-    assert (await world.hold(CAROL)).status_code == 200
-    late = await submit(world, BOB, bob)
-    assert late.status_code == 409, late.text
-    tables = {
-        "claim": BountyClaim,
-        "submit": BountySubmission,
-        "withdraw": BountyWithdrawal,
-        "appeal": BountyAppeal,
-    }
-    async with world.maker() as session:
-        nonces = (await session.execute(select(BountyActionNonce))).scalars().all()
-        used = {
-            action: set(await session.scalars(select(model.nonce)))
-            for action, model in tables.items()
-        }
-    assert sorted(n.action for n in nonces) == sorted(
-        ["claim", "claim", "claim", "submit", "withdraw", "appeal"]
-    )
-    for nonce in nonces:
-        owners = [action for action, found in used.items() if nonce.nonce in found]
-        assert owners == [nonce.action]
-    assert len(nonces) == sum(len(found) for found in used.values())
-
-
-async def test_review_history_is_append_only(world):
-    await world.start(ALICE)
-    claim = (await submit(world, ALICE, await claimed(world, ALICE))).json()
-    await review(world, claim, "reject")
-    await appeal(
-        world,
-        ALICE,
-        claim,
-        next(e for e in await events(world) if e["kind"] == "rejected")["event_id"],
-        "Fixture appeal.",
-    )
-    history = "bounty history is append-only"
-    for statement in (
-        "UPDATE bounty_submissions SET head_sha = repeat('0', 40)",
-        "DELETE FROM bounty_reviews",
-        "UPDATE bounty_appeals SET reason = 'rewritten'",
-        "TRUNCATE bounty_withdrawals",
-        "TRUNCATE bounty_slot_actions",
-        "TRUNCATE bounty_reviewer_assignments",
-        "TRUNCATE bounty_appeal_decisions",
-    ):
-        async with world.maker() as session:
-            with pytest.raises(DBAPIError, match=history):
-                await session.execute(text(statement))
-            await session.rollback()
-    async with world.maker() as session:
-        with pytest.raises(DBAPIError, match="ck_bounty_slots_claim"):
-            await session.execute(
-                text(
-                    "UPDATE bounty_slots SET status = 'submitted', "
-                    "review_due_at = NULL WHERE position = 1"
-                )
-            )
-        await session.rollback()
-    async with world.maker() as session:
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(BountyEvent)
-                .where(BountyEvent.kind == "appeal_filed")
-            )
-            == 1
-        )

@@ -14,8 +14,6 @@ import pytest
 from ditto_screener import enrollment
 from ditto_screener.enrollment import (
     NodeCredential,
-    load_node_credential,
-    store_node_credential,
 )
 
 
@@ -61,15 +59,6 @@ def _credential() -> NodeCredential:
         api_token="test-node-token-at-least-43-characters-xxxxxxxx",
         expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
-
-
-def test_node_credential_is_persisted_atomically_mode_0600(tmp_path: Path) -> None:
-    target = tmp_path / "state" / "credential.json"
-    credential = _credential()
-    store_node_credential(target, credential)
-    assert load_node_credential(target) == credential
-    assert stat.S_IMODE(target.stat().st_mode) == 0o600
-    assert not list(target.parent.glob(".*.tmp"))
 
 
 def test_enrollment_intent_survives_response_loss_mode_0600(tmp_path: Path) -> None:

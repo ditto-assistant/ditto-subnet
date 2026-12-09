@@ -332,10 +332,14 @@ lookup errors — takes the centralized OpenRouter path byte for byte.
 | --- | --- | --- |
 | `DITTO_ROUTER_UPSTREAM_ENABLED` | `false` | Master switch. |
 | `DITTO_ROUTER_UPSTREAM_URL` | `https://inference.heyditto.ai/v1/chat/completions` | Pinned to Ditto inference hosts (`router.heyditto.ai`, its `inference.heyditto.ai` compatibility host, staging, `pr-N`/`be-N` previews) and to the exact `/v1/chat/completions` path; anything else fails boot. |
-| `DITTO_ROUTER_API_KEY` | — | Owner-minted key on the DittoBench app endpoint. Required when enabled. |
-| `DITTO_ROUTER_LANES` | *(empty)* | csv of `screener`, `competition`. Empty routes nothing. |
+| `DITTO_ROUTER_API_KEY` | — | Owner-minted key on the DittoBench app endpoint. Required when enabled (unless `DITTO_ROUTER_LANES=seed` with `DITTO_ROUTER_SEED_API_KEY`). |
+| `DITTO_ROUTER_SEED_UPSTREAM_URL` | *(falls back to `DITTO_ROUTER_UPSTREAM_URL`)* | Optional dedicated Ditto Router URL for the `seed` lane (`z-ai/glm-5.3-flash`, memories off). |
+| `DITTO_ROUTER_SEED_API_KEY` | *(falls back to `DITTO_ROUTER_API_KEY`)* | Optional dedicated Ditto Router app key for the `seed` lane. |
+| `DITTO_ROUTER_LANES` | *(empty)* | csv of `screener`, `competition`, `seed`. Empty routes nothing. |
 | `DITTO_ROUTER_COMPETITION_ACK` | — | Must be `memories-off-locked-model` before `competition` is accepted. |
 | `DITTO_ROUTER_ON_BEHALF_OF_HEADER` | `X-Ditto-On-Behalf-Of` | Header the Router reads the user id from. |
+
+For miner-billed `POST /seed` grants (`seed_billing_mode = 'miner_ditto_balance'`), the relay **never** falls back to OpenRouter: it requires `seed` in `DITTO_ROUTER_LANES`, verifies active `credits:spend` consent, forwards `X-Ditto-On-Behalf-Of`, and preserves Ditto Router HTTP `402 Payment Required` directly (code `4111`, header `X-Ditto-Seed-Balance-Exhausted: true`) while stamping `seed_balance_exhausted_at` to short-circuit subsequent calls without touching live QA.
 
 Two Router endpoints back the two lanes, and the difference is the point:
 

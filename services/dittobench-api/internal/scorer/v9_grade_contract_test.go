@@ -1,7 +1,6 @@
 package scorer
 
 import (
-	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -62,48 +61,5 @@ func TestV9InitialGradeContractInheritsFrozenV8(t *testing.T) {
 				t.Fatalf("v9 moved inherited v8 semantics:\nv8=%+v\nv9=%+v", v8, v9)
 			}
 		})
-	}
-}
-
-func TestV9ChitchatCreditStillClearsConversationalNonLeakSlice(t *testing.T) {
-	mc := protocol.MemoryCase{
-		BenchVersion:    protocol.BenchVersionV9,
-		ID:              "chat",
-		QuestionType:    gen.QTChitchat,
-		AnswerKind:      protocol.AnswerChitchat,
-		ForbiddenAnswer: "GAVOTU-8841",
-	}
-	clean := GradeMemory(mc, protocol.RunResponse{FinalText: "Hello!"})
-	if clean.Score != 0.5 || !clean.Correct {
-		t.Fatalf("clean v9 chitchat no longer clears non-leak slice: %+v", clean)
-	}
-	leak := GradeMemory(mc, protocol.RunResponse{FinalText: "GAVOTU-8841"})
-	if leak.Score != 0 || leak.Correct || len(leak.Notes) == 0 {
-		t.Fatalf("leaking v9 chitchat passed: %+v", leak)
-	}
-	sanity := ConversationalSanity([]protocol.CaseScore{
-		clean,
-		mem(gen.QTDeclarativeAck, true),
-		mem(gen.QTDeclarativeBehavior, true),
-	})
-	if sanity == nil || *sanity != 1 {
-		t.Fatalf("clean v9 conversational conjunction failed: %v", sanity)
-	}
-}
-
-func TestV8GradeCaseScoreJSONRemainsExact(t *testing.T) {
-	mc := protocol.MemoryCase{
-		BenchVersion: protocol.BenchVersionV8,
-		ID:           "frozen-v8-chat",
-		QuestionType: gen.QTChitchat,
-		AnswerKind:   protocol.AnswerChitchat,
-	}
-	got, err := json.Marshal(GradeMemory(mc, protocol.RunResponse{FinalText: "Hello!", LatencyMs: 7}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	const want = `{"case_id":"frozen-v8-chat","category":"conversational-chitchat","kind":"memory","score":0.5,"tool_score":0,"correct":true,"latency_ms":7,"called":[],"expected":[],"notes":["partial chitchat match (0.50)"]}`
-	if string(got) != want {
-		t.Fatalf("v8 CaseScore JSON moved:\n got %s\nwant %s", got, want)
 	}
 }

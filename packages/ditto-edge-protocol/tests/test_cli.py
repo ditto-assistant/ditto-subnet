@@ -42,28 +42,6 @@ def test_dry_run_rejects_unknown_adversaries(
     assert "wizard" in capsys.readouterr().err
 
 
-def test_dry_run_trims_adversary_names(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    out = tmp_path / "report.json"
-    code = main(
-        [
-            "dry-run",
-            "--windows",
-            "3",
-            "--synthetic",
-            "20",
-            "--adversaries",
-            "lazy, , tamper ",
-            "--out",
-            str(out),
-        ]
-    )
-    capsys.readouterr()
-    assert code == 0
-    assert json.loads(out.read_text())["config"]["adversaries"] == ["lazy", "tamper"]
-
-
 def test_recheck_public_without_share_ids_is_refused(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

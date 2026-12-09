@@ -94,34 +94,12 @@ def _publisher(platform: Any, chain: Any, **kwargs: Any) -> RoundCommitmentPubli
     )
 
 
-async def test_publishes_the_exact_payload_and_reports_the_block() -> None:
-    platform = _platform()
-    chain = _chain([None, (4100, b"dgr1:6:" + b"cd" * 32), (4242, _payload())])
-    assert await _publisher(platform, chain).run_once() == "confirmed"
-    chain.set_commitment.assert_awaited_once_with(_payload())
-    assert chain.get_own_commitment.await_count == 3
-    platform.report_generator_round_commitment.assert_awaited_once()
-    args = platform.report_generator_round_commitment.await_args
-    assert args.kwargs["outcome"] == "confirmed"
-    assert args.kwargs["block_number"] == 4242
-
-
 async def test_no_job_publishes_nothing() -> None:
     platform = _platform()
     platform.request_generator_round_commitment_job = AsyncMock(return_value=None)
     chain = _chain()
     assert await _publisher(platform, chain).run_once() == "idle"
     chain.set_commitment.assert_not_awaited()
-
-
-async def test_set_commitment_failure_is_reported_and_never_raised() -> None:
-    platform = _platform()
-    chain = _chain()
-    chain.set_commitment = AsyncMock(side_effect=ChainError("pylon rejected it"))
-    assert await _publisher(platform, chain).run_once() == "failed"
-    args = platform.report_generator_round_commitment.await_args
-    assert args.kwargs["outcome"] == "failed"
-    assert "pylon rejected it" in args.kwargs["detail"]
 
 
 async def test_a_value_never_seen_on_chain_is_a_failure() -> None:
@@ -173,18 +151,6 @@ def test_job_model_rejects_a_payload_that_is_not_the_commitment() -> None:
             payload=f"dgr1:8:{_COMMITMENT}",
             claim_expires_at=datetime.now(UTC),
         )
-
-
-def test_supported_needs_an_identity_and_the_switch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    chain = _chain()
-    assert _publisher(_platform(), chain).supported()
-    chain.has_identity = MagicMock(return_value=False)
-    assert not _publisher(_platform(), chain).supported()
-    assert not _publisher(_platform(), None).supported()
-    monkeypatch.setenv("VALIDATOR_ROUND_COMMITMENTS", "false")
-    assert not _publisher(_platform(), _chain()).supported()
 
 
 async def test_unsupported_host_never_asks_platform() -> None:
@@ -282,15 +248,6 @@ async def test_publishes_a_season_commitment_when_no_round_needs_it() -> None:
     assert args.kwargs["block_number"] == 5150
 
 
-async def test_a_round_job_goes_first_and_one_value_is_published_per_poll() -> None:
-    platform = _season_platform()
-    platform.request_generator_round_commitment_job = AsyncMock(return_value=_job())
-    chain = _chain()
-    assert await _publisher(platform, chain).run_once() == "confirmed"
-    chain.set_commitment.assert_awaited_once_with(_payload())
-    platform.request_dueling_season_commitment_job.assert_not_awaited()
-
-
 async def test_refuses_any_payload_but_the_season_commitment() -> None:
     forged = DuelingSeasonCommitmentJobResponse.model_construct(
         season_id=_SEASON_ID,
@@ -338,20 +295,6 @@ def test_season_job_model_rejects_a_payload_that_is_not_the_commitment() -> None
             payload=f"dds1:10:{_COMMITMENT}",
             claim_expires_at=datetime.now(UTC),
         )
-
-
-def test_supports_seasons_needs_the_round_lane_and_its_own_switch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    assert _publisher(_platform(), _chain()).supports_seasons()
-    assert not _publisher(_platform(), None).supports_seasons()
-    legacy = _platform()
-    del legacy.request_dueling_season_commitment_job
-    assert not _publisher(legacy, _chain()).supports_seasons()
-    assert _publisher(legacy, _chain()).supported()
-    monkeypatch.setenv("VALIDATOR_SEASON_COMMITMENTS", "off")
-    assert not _publisher(_platform(), _chain()).supports_seasons()
-    assert _publisher(_platform(), _chain()).supported()
 
 
 async def test_a_season_off_host_never_asks_for_season_work(

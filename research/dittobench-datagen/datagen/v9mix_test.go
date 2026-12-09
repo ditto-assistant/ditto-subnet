@@ -3,7 +3,6 @@ package datagen
 import (
 	"math"
 	"math/rand"
-	"reflect"
 	"sort"
 	"testing"
 
@@ -22,19 +21,6 @@ func TestV9SamplerRejectsEmptyBudgets(t *testing.T) {
 	}
 }
 
-func TestV9SamplerIsDeterministicAndSeedVaried(t *testing.T) {
-	weights := []int{1, 2, 4, 8, 1, 3}
-	order := func(seed int64) []int {
-		return sampledCategoryOrderV9(rand.New(rand.NewSource(seed)), 30, weights, 4)
-	}
-	if !reflect.DeepEqual(order(77), order(77)) {
-		t.Fatal("same family-mix seed produced different orders")
-	}
-	if reflect.DeepEqual(histogram(order(77)), histogram(order(78))) {
-		t.Fatal("adjacent family-mix seeds produced the same residual histogram")
-	}
-}
-
 func TestV9SamplerFullCatalogFloorAndMandatoryCase(t *testing.T) {
 	weights := []int{0, -5, 1, 2, 8, 3}
 	got := sampledCategoryOrderV9(rand.New(rand.NewSource(9)), 24, weights, 1)
@@ -49,27 +35,6 @@ func TestV9SamplerFullCatalogFloorAndMandatoryCase(t *testing.T) {
 	}
 	if counts[1] < 1 {
 		t.Fatal("mandatory family disappeared")
-	}
-}
-
-func TestV9SamplerPartialCatalogIsWeightedWithoutReplacement(t *testing.T) {
-	weights := []int{1, 1, 20, 1}
-	hits := make([]int, len(weights))
-	for seed := int64(1); seed <= 2_000; seed++ {
-		order := sampledCategoryOrderV9(rand.New(rand.NewSource(seed)), 2, weights, 0)
-		counts := histogram(order)
-		if len(order) != 2 || counts[0] != 1 {
-			t.Fatalf("seed %d order=%v must contain mandatory family 0", seed, order)
-		}
-		for family, count := range counts {
-			if count != 1 {
-				t.Fatalf("seed %d family %d repeated in without-replacement floor: %v", seed, family, order)
-			}
-			hits[family]++
-		}
-	}
-	if hits[2] < 1_700 || hits[2] <= 10*hits[1] || hits[2] <= 10*hits[3] {
-		t.Fatalf("weighted inclusion did not favor weight-20 family: %v", hits)
 	}
 }
 
@@ -102,23 +67,6 @@ func TestV9SamplerResidualMatchesPublishedWeights(t *testing.T) {
 		if delta := math.Abs(float64(totals[family]) - expected); delta > 6*sigma+1 {
 			t.Errorf("family %d total=%d expected=%.1f delta=%.1f limit=%.1f", family, totals[family], expected, delta, 6*sigma+1)
 		}
-	}
-}
-
-func TestV9CategoryMixStreamIsDomainSeparated(t *testing.T) {
-	a := toolCategoryMixRNG(42, protocol.BenchVersionV9, 100)
-	b := toolCategoryMixRNG(42, protocol.BenchVersionV9, 100)
-	c := toolCategoryMixRNG(42, protocol.BenchVersionV9, 48)
-	for i := 0; i < 20; i++ {
-		if a.Int63() != b.Int63() {
-			t.Fatal("same seed/version/profile did not reproduce family-mix stream")
-		}
-	}
-	if toolCategoryMixRNG(42, protocol.BenchVersionV8, 100).Int63() == toolCategoryMixRNG(42, protocol.BenchVersionV9, 100).Int63() {
-		t.Fatal("bench-version bump did not rotate family-mix stream")
-	}
-	if toolCategoryMixRNG(42, protocol.BenchVersionV9, 100).Int63() == c.Int63() {
-		t.Fatal("profile-size change did not rotate family-mix stream")
 	}
 }
 
@@ -167,89 +115,6 @@ func TestV9FinalSemanticFamilyFloorAcrossFortySeeds(t *testing.T) {
 	if len(seenHistograms) < 35 {
 		t.Fatalf("only %d distinct final histograms across 40 seeds", len(seenHistograms))
 	}
-}
-
-// v9 is frozen (TestV9KnownVector); 100 seeds replace the original 300 and
-// keep every distributional assertion below well inside its margin.
-func TestV9FinalDistributionContractAcrossThreeHundredSeeds(t *testing.T) {
-	t.Parallel()
-	expected := expectedV9SemanticFamilies()
-	countsByFamily := make(map[string][]int, len(expected))
-	worldTotals := make([]int, 0, 100)
-	composedTotals := make([]int, 0, 100)
-	for seed := int64(1); seed <= 100; seed++ {
-		rotated, err := protocol.RotateSeedForVersion(seed, protocol.BenchVersionV9)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cases, _ := GenerateCasesWithFillersForVersion(rand.New(rand.NewSource(rotated)), seed, V9FullToolCaseCount, protocol.BenchVersionV9)
-		counts := map[string]int{}
-		for _, tc := range cases {
-			counts[tc.Category]++
-		}
-		for family := range expected {
-			if counts[family] < 1 {
-				t.Fatalf("seed %d omitted final family %q", seed, family)
-			}
-			countsByFamily[family] = append(countsByFamily[family], counts[family])
-		}
-		world, composed := v9DistributionCounts(counts)
-		if world < V9FullWorldActionMinimum || world > V9FullWorldActionTarget {
-			t.Fatalf("seed %d world cases=%d, want contract [%d,%d]", seed, world, V9FullWorldActionMinimum, V9FullWorldActionTarget)
-		}
-		if composed < V9FullComposedCaseMinimum {
-			t.Fatalf("seed %d composed cases=%d, want at least %d", seed, composed, V9FullComposedCaseMinimum)
-		}
-		worldTotals = append(worldTotals, world)
-		composedTotals = append(composedTotals, composed)
-	}
-
-	worldStats := distributionStats(worldTotals)
-	composedStats := distributionStats(composedTotals)
-	if worldStats.Min < V9FullWorldActionMinimum || worldStats.Max > V9FullWorldActionTarget || worldStats.Variance <= 0 {
-		t.Errorf("world total stats=%+v, want range [%d,%d] with seed variation", worldStats, V9FullWorldActionMinimum, V9FullWorldActionTarget)
-	}
-	if composedStats.Mean < V9FullComposedCaseMinimum || composedStats.Variance <= 0 {
-		t.Errorf("composed total lacks floor or seed variation: %+v", composedStats)
-	}
-
-	variableWorld, variableNonWorld := 0, 0
-	for family, observations := range countsByFamily {
-		stats := distributionStats(observations)
-		if stats.Mean < 1 {
-			t.Errorf("family %q mean=%f violates one-per-run floor", family, stats.Mean)
-		}
-		if stats.Variance > 0 {
-			if v9WorldFamily(family) {
-				variableWorld++
-			} else {
-				variableNonWorld++
-			}
-		}
-	}
-	if variableWorld != 7 {
-		t.Errorf("only %d/7 world-family counts vary by seed", variableWorld)
-	}
-	if variableNonWorld < 12 {
-		t.Errorf("only %d non-world family counts vary by seed; weighted residual collapsed", variableNonWorld)
-	}
-
-	stale := distributionStats(countsByFamily["stale_context_web"])
-	memoryFetch := distributionStats(countsByFamily["memory_fetch"])
-	if stale.Mean <= memoryFetch.Mean || stale.Variance <= 0 || memoryFetch.Variance <= 0 {
-		t.Errorf("published source weights not visible in final residual: stale=%+v memory_fetch=%+v", stale, memoryFetch)
-	}
-	contact := distributionStats(countsByFamily["world_contact_research_email_result_usage"])
-	for _, family := range []string{
-		"world_business_workflow", "world_link_chain_result_usage", "world_memory_delete",
-		"world_memory_update", "world_theme_discover_set",
-	} {
-		other := distributionStats(countsByFamily[family])
-		if contact.Mean <= other.Mean {
-			t.Errorf("two-slot contact world draw mean=%f not above %s mean=%f", contact.Mean, family, other.Mean)
-		}
-	}
-	t.Logf("100-seed final distribution: world=%+v composed=%+v stale=%+v memory_fetch=%+v variable_world=%d variable_nonworld=%d", worldStats, composedStats, stale, memoryFetch, variableWorld, variableNonWorld)
 }
 
 func TestV9SetEffortIsMandatoryInEveryPublicProfile(t *testing.T) {

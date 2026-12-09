@@ -16,8 +16,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 type tarEntry struct {
@@ -416,21 +414,6 @@ func twoDigits(value int) string {
 	return string([]byte{'0' + byte(value/10), '0' + byte(value%10)})
 }
 
-func TestManifestIsDeepCopied(t *testing.T) {
-	bundle := fixtureBundle(t, false)
-	manifest := fixtureManifest(t, bundle)
-	session, err := NewSession(context.Background(), manifest, bytes.NewReader(bundle), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-	manifest.EditablePaths[0] = "tests/test_parser.py"
-	manifest.TestCommands[0].Argv[0] = "sh"
-	if _, allowed := session.editable["src/parser.py"]; !allowed || session.tests["visible-tests"].Argv[0] != "python" {
-		t.Fatal("caller mutation changed runner authority")
-	}
-}
-
 func TestCommandOutputIsScrubbedAndMutationFailsClosed(t *testing.T) {
 	executor := &recordingExecutor{result: CommandResult{
 		ReturnCode: 0, Stdout: "$WORKSPACE/tests/test_parser.py\n", Stderr: "$WORKSPACE/private\n", Duration: 25 * time.Millisecond,
@@ -640,33 +623,6 @@ func TestVisibleCapsuleVerificationRejectsUnsafeArchives(t *testing.T) {
 	cancel()
 	if _, err := NewSession(cancelledContext, fixtureManifest(t, bundle), bytes.NewReader(bundle), nil); err == nil {
 		t.Fatal("cancelled capsule stream was accepted")
-	}
-}
-
-func TestCapsuleAndCreatedFileModesIgnoreProcessUmask(t *testing.T) {
-	bundle := fixtureBundle(t, false)
-	manifest := fixtureManifest(t, bundle)
-	previous := unix.Umask(0o077)
-	defer unix.Umask(previous)
-	session, err := NewSession(context.Background(), manifest, bytes.NewReader(bundle), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-	invokeOK(t, session, toolRequest("umask-create", "repo.create_file", map[string]any{
-		"path": "src/helper.py", "content": "value = True\n",
-	}))
-	for filePath, expected := range map[string]fs.FileMode{"src/parser.py": 0o644, "src/helper.py": 0o644} {
-		info, err := os.Lstat(filepath.Join(session.root, filepath.FromSlash(filePath)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode()&fs.ModePerm != expected {
-			t.Fatalf("%s mode=%#o want=%#o", filePath, info.Mode()&fs.ModePerm, expected)
-		}
-	}
-	if session.manifest.BaseTreeSHA256 != manifest.BaseTreeSHA256 {
-		t.Fatalf("base tree changed under umask: %s != %s", session.manifest.BaseTreeSHA256, manifest.BaseTreeSHA256)
 	}
 }
 

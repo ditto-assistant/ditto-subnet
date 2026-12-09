@@ -102,6 +102,18 @@ variable "cpu_credits" {
   }
 }
 
+variable "user_data_base64" {
+  description = "Base64 user data, for a gzip-compressed script (base64gzip()) that would exceed EC2's 16 KiB raw limit; cloud-init decompresses it. Mutually exclusive with user_data, and like it applied at first boot only."
+  type        = string
+  default     = null
+
+  validation {
+    # base64decode() would reject gzip bytes (not UTF-8), so check the alphabet.
+    condition     = var.user_data_base64 == null || can(regex("^[A-Za-z0-9+/]+={0,2}$", var.user_data_base64))
+    error_message = "user_data_base64 must be base64."
+  }
+}
+
 variable "metadata_hop_limit" {
   description = "IMDSv2 PUT response hop limit. 1 keeps instance credentials out of reach of containers on bridge networks."
   type        = number

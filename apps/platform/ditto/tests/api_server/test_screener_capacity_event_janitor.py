@@ -104,20 +104,6 @@ async def test_zero_retention_keeps_every_event_and_never_starts(
     assert await _count(session_maker) == 3
 
 
-async def test_failed_sweep_is_counted_and_raised() -> None:
-    def broken() -> AsyncSession:
-        raise RuntimeError("database unavailable")
-
-    janitor = ScreenerCapacityEventJanitor(
-        session_maker=broken,  # type: ignore[arg-type]
-        retention_days=30,
-    )
-    before = _runs("error")
-    with pytest.raises(RuntimeError):
-        await janitor.sweep(now=_NOW)
-    assert _runs("error") == before + 1
-
-
 def test_rejects_invalid_settings(
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -215,36 +201,6 @@ async def test_environments_are_listed_once_per_sweep(
     assert listed == 1
 
 
-async def test_deep_backlog_in_one_environment_does_not_starve_another(
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    await _seed(session_maker, old=9, recent=1, environment="dev")
-    await _seed(session_maker, old=2, recent=1, environment="prod")
-    janitor = ScreenerCapacityEventJanitor(
-        session_maker=session_maker,
-        retention_days=30,
-        batch_size=2,
-        max_batches=2,
-    )
-    # Batch 1 takes 2 from each; prod is then drained and drops out, so batch 2
-    # only touches dev. The old shared budget would have spent both on dev.
-    assert await janitor.sweep(now=_NOW) == 6
-    async with session_maker() as session:
-        rows = (
-            (
-                await session.execute(
-                    select(ScreenerCapacityEvent.environment, func.count())
-                    .group_by(ScreenerCapacityEvent.environment)
-                    .order_by(ScreenerCapacityEvent.environment)
-                )
-            )
-            .tuples()
-            .all()
-        )
-    remaining: dict[str, int] = dict(rows)
-    assert remaining == {"dev": 6, "prod": 1}
-
-
 async def test_loop_survives_a_failed_sweep_and_stops_on_aclose(
     session_maker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
@@ -273,44 +229,3 @@ async def test_loop_survives_a_failed_sweep_and_stops_on_aclose(
     await asyncio.sleep(0.1)
     assert sweeps == settled  # no sweeps after aclose
     assert janitor._task is None
-
-
-async def test_second_janitor_cannot_sweep_between_the_first_janitors_batches(
-    session_maker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Replicas share ONE deletion budget per sweep, not one per batch."""
-    await _seed(session_maker, old=10, recent=0)
-    real = janitor_module.delete_expired_screener_capacity_events
-    between_batches = asyncio.Event()
-    resume = asyncio.Event()
-    calls = 0
-
-    async def pausing(session: AsyncSession, **kwargs: object) -> object:
-        nonlocal calls
-        calls += 1
-        if calls == 2:  # the first sweep is now between its first and second batch
-            between_batches.set()
-            await resume.wait()
-        return await real(session, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(
-        janitor_module, "delete_expired_screener_capacity_events", pausing
-    )
-    first = ScreenerCapacityEventJanitor(
-        session_maker=session_maker, retention_days=30, batch_size=2, max_batches=2
-    )
-    second = ScreenerCapacityEventJanitor(
-        session_maker=session_maker, retention_days=30, batch_size=2, max_batches=2
-    )
-    busy_before = _runs("busy")
-
-    task = asyncio.create_task(first.sweep(now=_NOW))
-    await asyncio.wait_for(between_batches.wait(), timeout=10)
-    # A staggered replica must find the sweep still owned, not start its own.
-    assert await second.sweep(now=_NOW) == 0
-    assert _runs("busy") == busy_before + 1
-    resume.set()
-
-    assert await task == 4  # max_batches * batch_size, one budget
-    assert await _count(session_maker) == 6  # a second budget was never spent

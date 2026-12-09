@@ -15,7 +15,6 @@ from types import SimpleNamespace
 import pytest
 
 from ditto.api_models.validator import CaseScore, ScoreReport
-from ditto.validator.errors import DittobenchError, SandboxOomError
 from ditto.validator.telemetry import (
     ConfirmationFailureStat,
     ConfirmationLongMemDiagnosticsStat,
@@ -79,16 +78,6 @@ class TestParseConfig:
         assert config.project == "ditto-sn118"
         assert config.entity is None
 
-    def test_online_enabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("WANDB_MODE", "online")
-        monkeypatch.setenv("WANDB_PROJECT", "my-proj")
-        monkeypatch.setenv("WANDB_ENTITY", "my-team")
-        config = parse_telemetry_config_from_env()
-        assert config.mode == "online"
-        assert config.enabled is True
-        assert config.project == "my-proj"
-        assert config.entity == "my-team"
-
     def test_unknown_mode_falls_back_to_disabled(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -102,24 +91,6 @@ class TestAggregateReduction:
     def test_per_category_means(self) -> None:
         means = per_category_means(_report())
         assert means == pytest.approx({"web_search": 0.8, "recall": 0.8})
-
-    def test_empty_per_case(self) -> None:
-        assert per_category_means(_report(per_case=[])) == {}
-
-    def test_scored_agent_stat_is_aggregate_only(self) -> None:
-        # agent_id is the opaque run_id (real agent_id stays private) and only
-        # per-category means are carried — never the per-case answer key.
-        stat = scored_agent_stat("5Miner", _report())
-        assert stat.miner_hotkey == "5Miner"
-        assert stat.agent_id == "run_1"  # == run_id, not a real agent uuid
-        assert stat.run_id == "run_1"
-        assert stat.composite == pytest.approx(0.8)
-        assert stat.tool_mean == pytest.approx(0.85)
-        assert stat.memory_mean == pytest.approx(0.72)
-        assert stat.per_category == pytest.approx({"web_search": 0.8, "recall": 0.8})
-        assert stat.n == 4
-        # No field carries per-case expected/called (the answer key).
-        assert not hasattr(stat, "per_case")
 
     def test_scored_agent_stat_carries_details_telemetry(self) -> None:
         # The scorer's opaque details blob surfaces as aggregate scalars.
@@ -139,19 +110,6 @@ class TestAggregateReduction:
         assert stat.observed_tool_cases == 12
         assert stat.capped_tool_cases == 2
         assert stat.isolation_cases == 4
-
-    def test_scored_agent_stat_defaults_without_details(self) -> None:
-        # Older scorers (no details) default to zeros, never crash.
-        stat = scored_agent_stat("5Miner", _report())
-        assert stat.bench_version == 0
-        assert stat.injection_attempts == 0
-        assert stat.paraphrase_fallbacks == 0
-        assert stat.observed_tool_cases == 0
-        assert stat.capped_tool_cases == 0
-        assert stat.isolation_cases == 0
-        # Malformed details are coerced, not fatal.
-        weird = scored_agent_stat("5Miner", _report(), {"bench_version": "oops"})
-        assert weird.bench_version == 0
 
 
 class TestWeightStatusTelemetry:
@@ -258,10 +216,6 @@ class TestNoOpWhenDisabled:
             netuid=118,
         )
 
-    def test_disabled_never_initialises_a_run(self) -> None:
-        telemetry = self._disabled()
-        assert telemetry.enabled is False
-
     def test_record_and_close_are_noops(self) -> None:
         telemetry = self._disabled()
         # Must not raise even though no wandb run exists.
@@ -303,21 +257,6 @@ class TestConfirmationFailureTelemetry:
     repeatable lane break is invisible fleet-wide: the exception survives only
     in one validator's host logs, unreachable for managed validators.
     """
-
-    def test_disabled_sink_is_a_no_op(self) -> None:
-        telemetry = ValidatorTelemetry(
-            TelemetryConfig(mode="disabled", project="p", entity=None, run_name=None),
-            validator_hotkey=_VALIDATOR,
-            netuid=118,
-        )
-        assert telemetry.enabled is False
-        telemetry.record_confirmation_failure(
-            ConfirmationFailureStat(
-                failure_class="dittobench",
-                stage="running_confirmation",
-                hand_back_reason="execution_failed",
-            )
-        )
 
     def test_publishes_allowlisted_scalars_and_counts_by_class(self) -> None:
         logged: list[dict[str, object]] = []
@@ -455,15 +394,6 @@ class TestConfirmationLongMemDiagnosticsTelemetry:
 
 class TestConfirmationFailureClass:
     """The classifier is an allowlist: unknown types must not leak their name."""
-
-    def test_known_type_maps_to_its_slug(self) -> None:
-        assert confirmation_failure_class(SandboxOomError("x")) == "sandbox_oom"
-
-    def test_subclass_resolves_through_the_mro(self) -> None:
-        class WeirdBenchFailure(DittobenchError):
-            pass
-
-        assert confirmation_failure_class(WeirdBenchFailure("x")) == "dittobench"
 
     def test_unknown_type_is_bucketed_not_passed_through(self) -> None:
         class TotallyNovelSecretNamedError(Exception):

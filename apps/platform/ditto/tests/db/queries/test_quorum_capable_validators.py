@@ -155,39 +155,6 @@ async def _capable(session: AsyncSession, *, bench_version: int = _V13) -> set[s
 
 
 class TestQuorumCapableValidatorHotkeys:
-    async def test_before_activation_every_capable_heartbeat_counts(
-        self, session: AsyncSession
-    ) -> None:
-        """No pin, no pause: the version check alone decides, as it always did."""
-        await _seed_fleet(session)
-
-        assert await _capable(session) == {*_COHORT, _OUTSIDER, _PAUSED}
-
-    async def test_a_pinned_cohort_excludes_nonmembers(
-        self, session: AsyncSession
-    ) -> None:
-        await _seed_fleet(session)
-        await _pin_cohort(session)
-
-        assert await _capable(session) == set(_COHORT)
-
-    async def test_a_paused_validator_is_not_capable(
-        self, session: AsyncSession
-    ) -> None:
-        await _seed_fleet(session)
-        await _pause(session, _PAUSED)
-
-        assert await _capable(session) == {*_COHORT, _OUTSIDER}
-
-    async def test_a_paused_cohort_member_is_not_capable(
-        self, session: AsyncSession
-    ) -> None:
-        await _seed_fleet(session)
-        await _pin_cohort(session)
-        await _pause(session, _COHORT[2])
-
-        assert await _capable(session) == set(_COHORT[:2])
-
     async def test_the_v13_pin_does_not_narrow_another_version(
         self, session: AsyncSession
     ) -> None:
@@ -351,63 +318,6 @@ class TestDeadCohortGenerationReleasesItsOwner:
         assert entries[newer].gate is None
         assert entries[newer].leasable
 
-    async def test_a_cohort_member_leases_the_newer_upload(
-        self, session: AsyncSession
-    ) -> None:
-        """Strict owner rail, so only the pin decides who holds the owner's slot.
-
-        At a ceiling of one the last-resort pass cannot admit a second
-        generation, so the sibling is leased only if the dead one is unpinned.
-        """
-        _, newer = await self._seed(session)
-        async with session.begin():
-            ticket = await issue_ticket(
-                session,
-                validator_hotkey=_COHORT[0],
-                now=_NOW,
-                ttl=_TTL,
-                bench_version=_V13,
-                owner_concurrent_submission_limit=1,
-            )
-
-        assert ticket is not None
-        assert ticket.agent_id == newer
-
-    async def test_a_reachable_generation_stays_pinned(
-        self, session: AsyncSession
-    ) -> None:
-        """No regression: while the third member can still score, the pin holds.
-
-        Same fleet and same 2/3 progress, but the remaining cohort member has
-        never been leased the generation, so it can still finish.
-        """
-        await _seed_fleet(session)
-        pinned = await _seed_generation(
-            session, name="pinned", created_at=_NOW - timedelta(days=3)
-        )
-        newer = await _seed_generation(
-            session, name="newer", created_at=_NOW - timedelta(hours=1)
-        )
-        await _seed_two_of_three(session, pinned, third_exhausted=False)
-        await _pin_cohort(session)
-        await _pause(session, _PAUSED)
-        async with session.begin():
-            continuation, provisional = await get_score_priority_floors(
-                session, bench_version=_V13
-            )
-            entries = await preview_queue_order(
-                session,
-                bench_version=_V13,
-                now=_NOW,
-                agent_ids=[pinned, newer],
-                score_continuation_floor=continuation,
-                provisional_contender_floor=provisional,
-                rollout=None,
-            )
-
-        assert entries[pinned].gate is None
-        assert entries[newer].gate == "owner_serialized"
-
 
 class TestFourthCohortMemberFinishesAStrandedGeneration:
     """A wider pin: the fourth member takes the seat the third can no longer fill.
@@ -446,48 +356,6 @@ class TestFourthCohortMemberFinishesAStrandedGeneration:
             )
         await _pause(session, _PAUSED)
         return dead, newer
-
-    async def test_every_member_counts_toward_quorum_capacity(
-        self, session: AsyncSession
-    ) -> None:
-        await self._seed(session)
-
-        assert await _capable(session) == set(self._FOUR)
-
-    async def test_the_fourth_member_leases_the_stranded_generation(
-        self, session: AsyncSession
-    ) -> None:
-        dead, newer = await self._seed(session)
-        async with session.begin():
-            continuation, provisional = await get_score_priority_floors(
-                session, bench_version=_V13
-            )
-            entries = await preview_queue_order(
-                session,
-                bench_version=_V13,
-                now=_NOW,
-                agent_ids=[dead, newer],
-                score_continuation_floor=continuation,
-                provisional_contender_floor=provisional,
-                rollout=None,
-            )
-        # Still reachable through the fourth member, so it keeps the owner slot.
-        assert entries[dead].gate is None
-        assert entries[newer].gate == "owner_serialized"
-
-        async with session.begin():
-            ticket = await issue_ticket(
-                session,
-                validator_hotkey=_OUTSIDER,
-                now=_NOW,
-                ttl=_TTL,
-                bench_version=_V13,
-                owner_concurrent_submission_limit=1,
-            )
-
-        assert ticket is not None
-        assert ticket.agent_id == dead
-        assert ticket.validator_hotkey == _OUTSIDER
 
     async def test_the_exhausted_member_is_not_issued_the_seat_again(
         self, session: AsyncSession

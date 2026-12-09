@@ -463,6 +463,9 @@ import {
   agentEmissionEligibilityInputSchema,
   agentEmissionEligibilitySchema,
   burnSettingsControlSchema,
+  gammaRouteControlSchema,
+  gammaRouteSettingsRevisionSchema,
+  setGammaRouteSettingsInputSchema,
   cleanBoardSettingsControlSchema,
   cleanBoardSettingsRevisionSchema,
   setCleanBoardSettingsInputSchema,
@@ -1731,6 +1734,46 @@ export async function setCleanBoardSettings(rawInput: unknown, actor: string) {
     throw cause
   }
   return fetchCleanBoardSettings()
+}
+
+const GAMMA_ROUTE_PATH = '/api/v1/admin/gamma-route'
+
+export async function fetchGammaRoute(decisionLimit = 5) {
+  const payload = await platformAdminRequest(
+    `${GAMMA_ROUTE_PATH}?decision_limit=${encodeURIComponent(String(decisionLimit))}`,
+  )
+  return gammaRouteControlSchema.parse(payload)
+}
+
+// The platform stores the whole policy per revision. The MCP write takes a
+// partial settings object and fills the rest from the effective policy, so an
+// operator flipping mode or emergency_stop cannot silently reset watermarks.
+export async function setGammaRouteSettings(rawInput: unknown, actor: string) {
+  const input = setGammaRouteSettingsInputSchema.parse(rawInput)
+  const current = await fetchGammaRoute(0)
+  try {
+    const payload = await platformAdminRequest(GAMMA_ROUTE_PATH, {
+      method: 'POST',
+      actor,
+      body: {
+        expected_revision: input.expectedRevision,
+        settings: { ...current.effective, ...input.settings },
+        reason: input.reason,
+        actor,
+        confirmation: input.confirmation,
+      },
+    })
+    gammaRouteSettingsRevisionSchema.parse(payload)
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause)
+    if (/gamma route settings changed/i.test(message)) {
+      throw new Error(
+        `${message}. Nothing was applied: re-read get_gamma_route and resubmit with the revision it reports.`,
+      )
+    }
+    throw cause
+  }
+  return fetchGammaRoute()
 }
 
 const BURN_SETTINGS_PATH = '/api/v1/admin/burn-settings'

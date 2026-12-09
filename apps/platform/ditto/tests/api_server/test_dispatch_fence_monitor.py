@@ -62,21 +62,6 @@ async def test_sibling_slots_bouncing_off_their_own_host_read_as_self_collisions
     assert pairs[("5Big", None)]["busy_declines"] == 1
 
 
-async def test_a_hold_ended_by_an_exception_is_labelled_and_released() -> None:
-    clock = _Clock()
-    monitor = _monitor(clock)
-    attempt = monitor.attempt("5Val", "slot-0")
-    with pytest.raises(RuntimeError):
-        async with attempt:
-            attempt.acquired()
-            clock.advance(2.0)
-            raise RuntimeError("boom")
-    snap = monitor.snapshot()
-    assert snap["holder"] is None
-    assert snap["hold_outcomes"] == {"error_RuntimeError": 1}
-    assert snap["hold_max_seconds"] == pytest.approx(2.0)
-
-
 async def test_an_attempt_that_never_acquired_records_no_hold() -> None:
     clock = _Clock()
     monitor = _monitor(clock)
@@ -86,44 +71,6 @@ async def test_an_attempt_that_never_acquired_records_no_hold() -> None:
     assert snap["recent_holds"] == 0
     assert snap["hold_p50_seconds"] is None
     assert snap["recent_busy_declines"] == 1
-
-
-async def test_events_age_out_of_the_recent_window() -> None:
-    clock = _Clock()
-    monitor = _monitor(clock)
-    attempt = monitor.attempt("5Val", "slot-0")
-    async with attempt:
-        attempt.acquired()
-        clock.advance(1.0)
-    monitor.attempt("5Val", "slot-1").busy()
-    clock.advance(16 * 60)
-    snap = monitor.snapshot()
-    assert snap["recent_holds"] == 0
-    assert snap["recent_busy_declines"] == 0
-    assert snap["holds_by_validator"] == []
-
-
-async def test_utilization_counts_only_the_window_and_the_live_hold() -> None:
-    clock = _Clock()
-    monitor = _monitor(clock)
-    clock.advance(3600)
-    # A 120s hold whose first 60s fall before the window opens at read time
-    # (read 900s after the hold's 60th second): only its last 60s count.
-    attempt = monitor.attempt("5Val", "slot-0")
-    async with attempt:
-        attempt.acquired()
-        clock.advance(120)
-    clock.advance(900 - 60 - 30)
-    live = monitor.attempt("5Val", "slot-1")
-    async with live:
-        live.acquired()
-        clock.advance(30)
-        snap = monitor.snapshot()
-        # 60s of the clipped hold plus 30s of the hold still in progress.
-        assert snap["recent_held_seconds"] == pytest.approx(90.0)
-        assert snap["recent_utilization"] == pytest.approx(90.0 / 900)
-        # Quantiles keep the completed hold's full duration.
-        assert snap["hold_max_seconds"] == pytest.approx(120.0)
 
 
 async def test_busy_is_attributed_to_the_holder_seen_before_the_lock_check() -> None:

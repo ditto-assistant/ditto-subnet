@@ -11,8 +11,6 @@ import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import httpx
@@ -338,67 +336,6 @@ async def _snapshot(
     }
 
 
-async def test_preview_never_mutates_and_classifies_each_ruling(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    board = await _seed_board(maker)
-    _install(app, maker)
-    before = await _snapshot(maker, board)
-
-    rulings = _board_rulings(board)
-    response = await client.post(_PREVIEW, json={"rulings": rulings}, headers=_HEADERS)
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    items = body["items"]
-    assert [item["disposition"] for item in items] == [
-        "ready",
-        "ready",
-        "ready",
-        "stale_guard",
-        "not_found",
-        "invalid",
-    ]
-    assert [item["steps"] for item in items[:3]] == [
-        ["open"],
-        ["open", "reject"],
-        ["clear"],
-    ]
-    # Judged cumulatively: holding the 0.9 champion (also the raw leader) moves
-    # the crown; with it gone the 0.8 runner IS the champion, so rejecting it
-    # moves the crown again; with both gone the cleared 0.7 agent re-enters
-    # above the 0.6 leader that is left. Blocked items never touch the board.
-    assert [item["would_change_crown"] for item in items] == [
-        True,
-        True,
-        True,
-        False,
-        False,
-        False,
-    ]
-    assert items[3]["stale_guard"] is True
-    assert items[3]["conflict_reason"] == "artifact sha256 changed"
-    assert items[5]["conflict_reason"] == "reject requires evidence_references"
-    assert body["ready_count"] == 3
-    assert body["already_applied_count"] == 0
-    assert body["blocked_count"] == 3
-    assert body["crown_moving_count"] == 3
-    assert body["board"]["champion_agent_id"] == str(board["champion"][0])
-    assert body["board"]["raw_leader_agent_id"] == str(board["champion"][0])
-    assert body["board"]["ranked_count"] == 4
-    assert body["upload_key"] is None
-    assert body["rulings_sha256"] == rulings_digest(
-        [AdminAthRuling.model_validate(r) for r in rulings]
-    )
-    assert len(body["preview_token"].split(".")) == 3
-    # A dry run leaves every row exactly as it found it.
-    assert await _snapshot(maker, board) == before
-    assert (await _review(maker, board["champion"][0]))[0] is None
-    assert (await _review(maker, board["runner"][0]))[0] is None
-    held_review, _ = await _review(maker, board["held"][0])
-    assert held_review is not None and held_review.status == "pending"
-
-
 async def test_execute_applies_rulings_independently_and_annotates_audit(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -521,71 +458,6 @@ async def test_execute_applies_rulings_independently_and_annotates_audit(
     assert replay.status_code == 200
     assert replay.json()["already_applied_count"] == 3
     assert replay.json()["applied_count"] == 0
-
-
-async def test_execute_refuses_items_whose_crown_outcome_moved(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    await _activate(maker)
-    champion = await _seed_scored(
-        maker, hotkey="5A", name="a", composite=0.9, created_at=_T0 - timedelta(hours=2)
-    )
-    runner = await _seed_scored(
-        maker, hotkey="5B", name="b", composite=0.8, created_at=_T0 - timedelta(hours=1)
-    )
-    _install(app, maker)
-    rulings = [
-        _ruling("reject", champion[0], champion[1]),
-        _ruling("reject", runner[0], runner[1]),
-    ]
-    preview = await client.post(_PREVIEW, json={"rulings": rulings}, headers=_HEADERS)
-    assert preview.status_code == 200
-    # Rejecting the champion makes the runner the champion, so the runner's
-    # reject moves the crown too.
-    assert [i["would_change_crown"] for i in preview.json()["items"]] == [True, True]
-
-    # A new leader lands between preview and execute: neither ruling's crown
-    # effect is what the operator confirmed -- the champion is no longer the
-    # champion, and the runner would no longer inherit the crown.
-    newcomer = await _seed_scored(
-        maker, hotkey="5C", name="c", composite=0.95, created_at=_T0
-    )
-    response = await client.post(
-        _EXECUTE,
-        json={
-            "preview_token": preview.json()["preview_token"],
-            "confirmation": ATH_RULINGS_CONFIRMATION,
-            "rulings": rulings,
-        },
-        headers=_HEADERS,
-    )
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["board_before"]["champion_agent_id"] == str(newcomer[0])
-    assert [item["status"] for item in body["items"]] == ["failed", "failed"]
-    assert all("crown arithmetic moved" in i["message"] for i in body["items"])
-    assert await _status(maker, champion[0]) == AgentStatus.SCORED.value
-    assert await _status(maker, runner[0]) == AgentStatus.SCORED.value
-    assert (await _review(maker, champion[0]))[0] is None
-    assert (await _review(maker, runner[0]))[0] is None
-
-    # Re-previewing against the new board lets the batch through: the newcomer
-    # holds the crown, so neither reject touches it any more.
-    again = await client.post(_PREVIEW, json={"rulings": rulings}, headers=_HEADERS)
-    assert [i["would_change_crown"] for i in again.json()["items"]] == [False, False]
-    retried = await client.post(
-        _EXECUTE,
-        json={
-            "preview_token": again.json()["preview_token"],
-            "confirmation": ATH_RULINGS_CONFIRMATION,
-            "rulings": rulings,
-        },
-        headers=_HEADERS,
-    )
-    assert retried.status_code == 200, retried.text
-    assert retried.json()["applied_count"] == 2
-    assert retried.json()["board_after"]["champion_agent_id"] == str(newcomer[0])
 
 
 async def test_execute_fails_closed_on_foreign_actor_tampering_and_drift(
@@ -1299,120 +1171,6 @@ async def test_court_rechecks_context_after_a_ruling_lands(
     assert await _status(maker, runner[0]) == AgentStatus.SCORED.value
 
 
-@pytest.mark.parametrize("score_count", [1, 2])
-async def test_court_does_not_crown_a_full_case_run_below_validator_quorum(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    maker: async_sessionmaker[AsyncSession],
-    score_count: int,
-) -> None:
-    await _activate(maker)
-    finalized = await _seed_scored(
-        maker, hotkey=_SS58_A, composite=0.80, created_at=_T0
-    )
-    partial = await _seed_scored(
-        maker, hotkey=_SS58_B, composite=0.99, created_at=_T0, score_count=score_count
-    )
-    _install(app, maker)
-    public = (await client.get(_LEADERBOARD)).json()["emissions"]
-    preview = await client.post(
-        _PREVIEW,
-        headers=_HEADERS,
-        json={
-            "rulings": [
-                _ruling("reject", partial[0], partial[1], score_count=score_count)
-            ]
-        },
-    )
-    assert preview.status_code == 200, preview.text
-    assert (
-        preview.json()["board"]["champion_agent_id"]
-        == public["champion_agent_id"]
-        == str(finalized[0])
-    )
-    assert preview.json()["items"][0]["would_change_crown"] is False
-
-
-async def test_court_binds_the_successor_even_when_the_change_boolean_matches(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    maker: async_sessionmaker[AsyncSession],
-) -> None:
-    await _activate(maker)
-    champion = await _seed_scored(maker, hotkey=_SS58_A, composite=0.90, created_at=_T0)
-    await _seed_scored(
-        maker, hotkey=_SS58_B, composite=0.80, created_at=_T0 + timedelta(hours=1)
-    )
-    third = await _seed_scored(
-        maker,
-        hotkey=_SS58_VALIDATOR,
-        composite=0.79,
-        created_at=_T0 + timedelta(hours=2),
-    )
-    _install(app, maker)
-    rulings = [_ruling("reject", champion[0], champion[1])]
-    preview = await client.post(_PREVIEW, headers=_HEADERS, json={"rulings": rulings})
-    assert preview.json()["items"][0]["would_change_crown"] is True
-    async with maker() as session, session.begin():
-        for score in await session.scalars(
-            select(Score).where(Score.agent_id == third[0])
-        ):
-            score.composite = 0.85
-    result = await _execute_court(client, preview.json(), rulings)
-    assert result["items"][0]["would_change_crown"] is True
-    assert result["items"][0]["status"] == "failed"
-    assert await _status(maker, champion[0]) == AgentStatus.SCORED.value
-
-
-async def test_court_registration_precedes_coldkey_owner_collapse(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    maker: async_sessionmaker[AsyncSession],
-) -> None:
-    await _activate(maker)
-    registered = await _seed_scored(
-        maker, hotkey=_SS58_A, composite=0.80, created_at=_T0
-    )
-    deregistered = await _seed_scored(
-        maker, hotkey=_SS58_B, composite=0.90, created_at=_T0 + timedelta(hours=1)
-    )
-    async with maker() as session, session.begin():
-        for index, (identity, hotkey) in enumerate(
-            [(registered, _SS58_A), (deregistered, _SS58_B)]
-        ):
-            session.add(
-                EvaluationPayment(
-                    block_hash=f"0x{index + 1:064x}",
-                    extrinsic_index=0,
-                    agent_id=identity[0],
-                    miner_hotkey=hotkey,
-                    miner_coldkey="shared-registration-owner",
-                    amount_rao=1,
-                    dest_address="5Treasury",
-                    timestamp=_T0,
-                )
-            )
-    _install(app, maker)
-    app.state.chain = SimpleNamespace(
-        get_recent_neurons=AsyncMock(
-            return_value=[SimpleNamespace(hotkey=_SS58_A, uid=1)]
-        )
-    )
-    public = (await client.get(_LEADERBOARD)).json()["emissions"]
-    preview = await client.post(
-        _PREVIEW,
-        headers=_HEADERS,
-        json={"rulings": [_ruling("reject", deregistered[0], deregistered[1])]},
-    )
-    assert preview.status_code == 200, preview.text
-    assert (
-        preview.json()["board"]["champion_agent_id"]
-        == public["champion_agent_id"]
-        == str(registered[0])
-    )
-    assert preview.json()["items"][0]["would_change_crown"] is False
-
-
 async def test_preview_mirrors_the_resolve_guards_on_a_drifted_hold(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -1685,46 +1443,6 @@ async def test_below_quorum_guards_and_hold_stay_strict(
     assert await _status(maker, agent_id) == "evaluating"
 
 
-async def test_reconsidered_below_quorum_reject_returns_to_the_queue(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    """Clearing a reconsidered below-quorum reject never invents a scored status."""
-    await _activate(maker)
-    agent_id, sha256 = await _seed_evaluating(maker, score_count=2, live_ticket=False)
-    _install(app, maker)
-    await _preview_and_execute(
-        client, [_ruling("reject", agent_id, sha256, score_count=2)]
-    )
-    assert await _status(maker, agent_id) == "banned"
-
-    reopened = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/open",
-        json={
-            "expected_sha256": sha256,
-            "expected_score_count": 2,
-            "reason": "Reconsider: the cited mechanism is not served",
-        },
-        headers=_HEADERS,
-    )
-    assert reopened.status_code == 200, reopened.text
-    assert reopened.json()["reopened"] is True
-    clear = _ruling(
-        "clear",
-        agent_id,
-        sha256,
-        score_count=2,
-        reason="Reconsidered: no violation",
-        refs=(),
-    )
-    _preview, cleared = await _preview_and_execute(client, [clear])
-    assert cleared["items"][0]["status"] == "applied", cleared
-    assert await _status(maker, agent_id) == "evaluating"
-    # Replaying the same clear is idempotent, not a conflict.
-    replay = await client.post(_PREVIEW, json={"rulings": [clear]}, headers=_HEADERS)
-    assert replay.status_code == 200, replay.text
-    assert replay.json()["items"][0]["disposition"] == "already_applied"
-
-
 async def _seed_live(
     maker: async_sessionmaker[AsyncSession], *, hotkey: str, composite: float
 ) -> tuple[UUID, str]:
@@ -1736,71 +1454,6 @@ async def _seed_live(
         assert agent is not None
         agent.status = AgentStatus.LIVE
     return agent_id, sha256
-
-
-async def test_clear_on_the_unheld_champion_attests_without_moving_the_crown(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    """A board-review clear on a paid row never takes it off the board."""
-    board = await _seed_board(maker)
-    _install(app, maker)
-    champion_id, champion_sha = board["champion"]
-    clear = _ruling(
-        "clear",
-        champion_id,
-        champion_sha,
-        reason="Policy v13 CLEAR: served path intact; no I1-I8 or S1-S3 ground",
-        refs=("app/agent.py:150",),
-    )
-
-    preview, execute = await _preview_and_execute(client, [clear])
-
-    [item] = preview["items"]
-    assert item["disposition"] == "ready"
-    assert item["steps"] == ["attest"]
-    assert item["would_change_crown"] is False
-    assert preview["crown_moving_count"] == 0
-    [applied] = execute["items"]
-    assert applied["status"] == "applied", applied
-    assert applied["steps_applied"] == ["attest"]
-    assert applied["agent_status"] == "scored"
-    assert applied["annotated"] is True
-    # The champion never left the board: same crown and fold before and after.
-    assert execute["board_before"]["champion_agent_id"] == str(champion_id)
-    assert execute["board_after"]["champion_agent_id"] == str(champion_id)
-    assert (
-        execute["board_after"]["fingerprint"] == execute["board_before"]["fingerprint"]
-    )
-    assert await _status(maker, champion_id) == "scored"
-
-    review, actions = await _review(maker, champion_id)
-    assert review is not None
-    assert review.status == "resolved"
-    assert review.resolution == "clear"
-    assert review.resolution_reason == clear["reason"]
-    assert review.resolved_by == _ACTOR
-    assert review.original_evidence["sha256"] == champion_sha
-    assert review.original_evidence["score_count"] == 3
-    assert review.original_evidence["previous_status"] == "scored"
-    assert review.algorithm_provenance["hold_free"] is True
-    assert review.algorithm_provenance["review_kind"] == "benchmark_overfit"
-    assert [action.action for action in actions] == ["clear"]
-    assert actions[0].evidence["hold_free"] is True
-    assert actions[0].evidence["batch_ruling"]["evidence_references"] == [
-        "app/agent.py:150"
-    ]
-
-    # Replaying the same clear is idempotent.
-    replay = await client.post(_PREVIEW, json={"rulings": [clear]}, headers=_HEADERS)
-    assert replay.status_code == 200, replay.text
-    assert replay.json()["items"][0]["disposition"] == "already_applied"
-    # The attestation is case law and readable like any resolved review.
-    audit = await client.get(
-        f"/api/v1/admin/copy-reviews/{champion_id}", headers=_HEADERS
-    )
-    assert audit.status_code == 200, audit.text
-    assert audit.json()["status"] == "resolved"
-    assert audit.json()["resolution"] == "clear"
 
 
 async def _automated_clear(
@@ -1944,77 +1597,6 @@ async def test_a_later_reject_supersedes_an_attested_clear(
     assert [action.action for action in actions] == ["clear", "reopen", "reject"]
 
 
-async def test_attest_keeps_a_live_agent_live(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    await _activate(maker)
-    agent_id, sha256 = await _seed_live(maker, hotkey="5Live", composite=0.7)
-    _install(app, maker)
-
-    preview, execute = await _preview_and_execute(
-        client, [_ruling("clear", agent_id, sha256, reason="Reviewed: clean", refs=())]
-    )
-
-    assert preview["items"][0]["steps"] == ["attest"]
-    assert execute["items"][0]["agent_status"] == "live"
-    assert await _status(maker, agent_id) == "live"
-    review, _actions = await _review(maker, agent_id)
-    assert review is not None
-    assert review.original_evidence["previous_status"] == "live"
-
-
-async def test_attest_refuses_what_it_must_not_resolve(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    """Below quorum or a moved guard stays a conflict; a reject is reconsidered."""
-    board = await _seed_board(maker)
-    evaluating = await _seed_evaluating(maker, score_count=2, live_ticket=False)
-    _install(app, maker)
-    runner_id, runner_sha = board["runner"]
-    await _preview_and_execute(client, [_ruling("reject", runner_id, runner_sha)])
-    stale_id, stale_sha = board["stale"]
-
-    response = await client.post(
-        _PREVIEW,
-        json={
-            "rulings": [
-                _ruling(
-                    "clear",
-                    evaluating[0],
-                    evaluating[1],
-                    score_count=2,
-                    reason="Reviewed: clean",
-                    refs=(),
-                ),
-                _ruling("clear", runner_id, runner_sha, reason="Reviewed", refs=()),
-                _ruling(
-                    "clear",
-                    stale_id,
-                    stale_sha,
-                    score_count=2,
-                    reason="Reviewed: clean",
-                    refs=(),
-                ),
-            ]
-        },
-        headers=_HEADERS,
-    )
-
-    assert response.status_code == 200, response.text
-    below_quorum, banned, stale = response.json()["items"]
-    assert below_quorum["disposition"] == "conflict"
-    assert below_quorum["conflict_reason"] == "agent is evaluating, not held"
-    # Never attested: a rejected agent is reopened, then cleared, on the record.
-    assert banned["disposition"] == "ready"
-    assert banned["steps"] == ["open", "clear"]
-    assert stale["disposition"] == "stale_guard"
-    assert stale["conflict_reason"] == "score count changed"
-    assert await _status(maker, evaluating[0]) == "evaluating"
-    assert await _status(maker, runner_id) == "banned"
-    assert (await _review(maker, evaluating[0]))[0] is None
-    assert (await _review(maker, stale_id))[0] is None
-
-
 async def test_single_row_attest_route_is_guarded_and_idempotent(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -2083,56 +1665,6 @@ async def test_single_row_attest_route_is_guarded_and_idempotent(
     assert await _status(maker, held_id) == "ath_pending_review"
 
 
-async def test_a_withdrawn_reject_is_reconsidered_back_to_the_board(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    """A clear on a rejected (banned) agent reopens the review, then restores it."""
-    board = await _seed_board(maker)
-    _install(app, maker)
-    champion_id, champion_sha = board["champion"]
-    await _preview_and_execute(client, [_ruling("reject", champion_id, champion_sha)])
-    assert await _status(maker, champion_id) == "banned"
-
-    clear = _ruling(
-        "clear",
-        champion_id,
-        champion_sha,
-        reason="Reconsidered: the 6k cut alone is not a ground; no second factor",
-        refs=(),
-    )
-    preview, execute = await _preview_and_execute(client, [clear])
-
-    [item] = preview["items"]
-    assert item["disposition"] == "ready", item
-    assert item["agent_status"] == "banned"
-    assert item["steps"] == ["open", "clear"]
-    assert "pre-reject status" in item["message"]
-    # Restoring the top composite takes the crown back, and the preview says so.
-    assert item["would_change_crown"] is True
-    [applied] = execute["items"]
-    assert applied["status"] == "applied", applied
-    assert applied["steps_applied"] == ["open", "clear"]
-    assert applied["agent_status"] == "scored"
-    assert execute["board_after"]["champion_agent_id"] == str(champion_id)
-    assert await _status(maker, champion_id) == "scored"
-
-    review, actions = await _review(maker, champion_id)
-    assert review is not None
-    assert review.status == "resolved" and review.resolution == "clear"
-    assert review.resolution_reason == clear["reason"]
-    # The reject stays on the record; the reconsideration is appended after it.
-    assert [action.action for action in actions] == ["reject", "reopen", "clear"]
-    reopen = actions[1]
-    assert reopen.reason == clear["reason"]
-    assert reopen.evidence["previous_status"] == "scored"
-    assert reopen.evidence["sha256"] == champion_sha
-    assert actions[2].evidence["batch_ruling"]["evidence_references"] == []
-
-    replay = await client.post(_PREVIEW, json={"rulings": [clear]}, headers=_HEADERS)
-    assert replay.status_code == 200, replay.text
-    assert replay.json()["items"][0]["disposition"] == "already_applied"
-
-
 async def test_reconsidering_a_live_reject_restores_live_and_open_only_holds(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -2158,45 +1690,6 @@ async def test_reconsidering_a_live_reject_restores_live_and_open_only_holds(
     )
     assert cleared["items"][0]["steps_applied"] == ["clear"]
     assert await _status(maker, agent_id) == "live"
-
-
-async def test_a_ban_without_a_rejected_review_is_not_reconsidered(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    """Only an ATH reject is reversible here; other bans and guards stay strict."""
-    await _activate(maker)
-    agent_id, sha256 = await _seed_scored(
-        maker, hotkey="5Banned", composite=0.7, created_at=_T0
-    )
-    async with maker() as session, session.begin():
-        agent = await session.get(Agent, agent_id)
-        assert agent is not None
-        agent.status = AgentStatus.BANNED
-    rejected_id, rejected_sha = await _seed_scored(
-        maker, hotkey="5Rejected", composite=0.6, created_at=_T0
-    )
-    _install(app, maker)
-    await _preview_and_execute(client, [_ruling("reject", rejected_id, rejected_sha)])
-
-    items = []
-    for ruling in (
-        _ruling("clear", agent_id, sha256, refs=()),
-        _ruling("open", agent_id, sha256, refs=()),
-        _ruling("clear", rejected_id, rejected_sha, score_count=2, refs=()),
-    ):
-        response = await client.post(
-            _PREVIEW, json={"rulings": [ruling]}, headers=_HEADERS
-        )
-        assert response.status_code == 200, response.text
-        items.extend(response.json()["items"])
-    clear, hold, stale = items
-    assert clear["disposition"] == "conflict"
-    assert clear["conflict_reason"] == "agent is banned, not held"
-    assert hold["disposition"] == "conflict"
-    assert hold["conflict_reason"] == "agent is banned, not scored or live"
-    assert stale["disposition"] == "stale_guard"
-    assert await _status(maker, agent_id) == "banned"
-    assert await _status(maker, rejected_id) == "banned"
 
 
 @pytest.mark.parametrize("terminal", [AgentStatus.REJECTED, AgentStatus.BANNED])

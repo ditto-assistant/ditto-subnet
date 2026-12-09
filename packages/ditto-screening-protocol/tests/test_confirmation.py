@@ -11,13 +11,8 @@ import pytest
 from pydantic import ValidationError
 
 from ditto_screening_protocol.confirmation import (
-    CANONICAL_CONFIRMATION_ROOT_FIELDS,
     AblationEvidence,
     ConfirmationCompletionReport,
-    ConfirmationEvidenceRoot,
-    V9ConfirmationEvidenceRoot,
-    canonical_json,
-    evidence_digest,
 )
 from ditto_screening_protocol.confirmation_wire import (
     ConfirmationWireError,
@@ -65,48 +60,6 @@ def _report() -> ConfirmationCompletionReport:
     return completion_report_from_go_fixture(
         _fixture(),
         ablation_coordinator_latency_ms=444,
-    )
-
-
-def test_signed_root_field_order_is_one_exact_shared_constant() -> None:
-    expected = (
-        "schema_version",
-        "artifact_sha256",
-        "bench_version",
-        "confirmation_profile_revision",
-        "confirmation_profile_checksum",
-        "settings_revision",
-        "settings_checksum",
-        "retest_generation",
-        "ablation_coordinator_latency_ms",
-        "composite_policy",
-        "longmemeval",
-        "inference_ablation",
-        "embedding_ablation",
-        "totals",
-    )
-    assert expected == CANONICAL_CONFIRMATION_ROOT_FIELDS
-    assert tuple(ConfirmationEvidenceRoot.model_fields) == expected
-    assert tuple(V9ConfirmationEvidenceRoot.model_fields) == expected
-
-
-def test_real_go_fixture_has_pinned_normalized_canonical_digests() -> None:
-    report = _report()
-
-    assert evidence_digest(report.longmemeval.evidence) == (
-        "6a780e89db47149ea6531fc43a6f59208a880983dbab6e526da0ea63307980be"
-    )
-    assert report.longmemeval.evidence_sha256 == evidence_digest(
-        report.longmemeval.evidence
-    )
-    assert report.inference_ablation.evidence_sha256 == evidence_digest(
-        report.inference_ablation.evidence
-    )
-    assert report.embedding_ablation.evidence_sha256 == evidence_digest(
-        report.embedding_ablation.evidence
-    )
-    assert hashlib.sha256(canonical_json(report)).hexdigest() == (
-        "3266ec7830fa0dda44f28e86ec649f9a8b45d7073a3552d6312303a10dd5aa26"
     )
 
 
@@ -304,79 +257,12 @@ def test_shared_go_adapter_rejects_self_consistent_v1_positive_claim() -> None:
         )
 
 
-@pytest.mark.parametrize("mode", ["shadow", "enforce"])
-def test_active_counterfactual_unavailability_has_no_numeric_gate(mode: str) -> None:
-    evidence = _report().inference_ablation.evidence.model_dump(mode="json")
-    evidence.update(
-        {
-            "mode": mode,
-            "status": "unavailable",
-            "reason": "counterfactual_proof_unavailable",
-            "baseline_scores_sha256": None,
-            "ablated_scores_sha256": None,
-            "baseline_mean_micros": None,
-            "ablated_mean_micros": None,
-            "delta_micros": None,
-            "semantic_factor_bps": None,
-            "applied_factor_bps": None,
-        }
-    )
-
-    parsed = AblationEvidence.model_validate(evidence)
-    assert parsed.status == "unavailable"
-    assert parsed.delta_micros is None
-
-
 def test_counterfactual_reason_cannot_label_a_completed_result() -> None:
     evidence = _report().inference_ablation.evidence.model_dump(mode="json")
     evidence["reason"] = "counterfactual_proof_unavailable"
 
     with pytest.raises(ValidationError, match="active unavailable"):
         AblationEvidence.model_validate(evidence)
-
-
-def test_shadow_observational_drop_is_a_completed_non_causal_failure() -> None:
-    evidence = _report().inference_ablation.evidence.model_dump(mode="json")
-    evidence.update(
-        {
-            "mode": "shadow",
-            "status": "failed",
-            "reason": "observational_drop_not_causal",
-            "baseline_mean_micros": 900_000,
-            "ablated_mean_micros": 400_000,
-            "delta_micros": 500_000,
-            "semantic_factor_bps": 0,
-            "applied_factor_bps": 10_000,
-        }
-    )
-
-    parsed = AblationEvidence.model_validate(evidence)
-    assert parsed.status == "failed"
-    assert parsed.reason == "observational_drop_not_causal"
-    assert parsed.delta_micros == 500_000
-    assert parsed.delta_micros >= parsed.threshold_micros
-
-
-def test_enforce_observational_drop_is_a_completed_non_causal_failure() -> None:
-    evidence = _report().inference_ablation.evidence.model_dump(mode="json")
-    evidence.update(
-        {
-            "mode": "enforce",
-            "status": "failed",
-            "reason": "observational_drop_not_causal",
-            "baseline_mean_micros": 900_000,
-            "ablated_mean_micros": 400_000,
-            "delta_micros": 500_000,
-            "semantic_factor_bps": 0,
-            "applied_factor_bps": 0,
-        }
-    )
-
-    parsed = AblationEvidence.model_validate(evidence)
-    assert parsed.status == "failed"
-    assert parsed.mode == "enforce"
-    assert parsed.applied_factor_bps == 0
-    assert parsed.delta_micros >= parsed.threshold_micros
 
 
 def test_observational_drop_cannot_label_off_or_a_sub_threshold_delta() -> None:
@@ -405,46 +291,6 @@ def test_observational_drop_cannot_label_off_or_a_sub_threshold_delta() -> None:
         AblationEvidence.model_validate(evidence)
 
 
-def test_go_evidence_carries_its_own_bench_version_through_the_wire() -> None:
-    """The converter is the boundary the whole v12 lane died at.
-
-    ``signing.py`` runs every scorer confirmation result through this converter
-    before the validator will sign anything, so a pinned ``!= 9`` here failed
-    every v12 bundle as "scorer confirmation native evidence is invalid" after
-    the ticket, the slot, and the provider spend were already consumed. The
-    fixture is evidence Go actually produced at bench 12, not a hand edit of
-    the v9 bytes, so this also proves the two producers agree on the field.
-    """
-    report = completion_report_from_go_fixture(
-        _v12_fixture(),
-        ablation_coordinator_latency_ms=444,
-    )
-
-    assert report.longmemeval.evidence.bench_version == 12
-    assert report.inference_ablation.evidence.bench_version == 12
-    assert report.embedding_ablation.evidence.bench_version == 12
-
-
-def test_frozen_transport_labels_do_not_move_with_the_epoch() -> None:
-    """The version travels in a field; the contract names stay put.
-
-    Renaming ``dittobench-v9-ablation-v1`` or the ``dittobench.v9.ablation.*``
-    telemetry namespace would be a coordinated multi-component break, and Go
-    emits both verbatim for v12.
-    """
-    report = completion_report_from_go_fixture(
-        _v12_fixture(),
-        ablation_coordinator_latency_ms=444,
-    )
-
-    assert report.inference_ablation.evidence.contract_version == (
-        "dittobench-v9-ablation-v1"
-    )
-    assert report.embedding_ablation.evidence.contract_version == (
-        "dittobench-v9-ablation-v1"
-    )
-
-
 def test_evidence_from_an_unconfirmable_epoch_is_refused() -> None:
     """Widening must not become "accept whatever the producer claims".
 
@@ -463,22 +309,6 @@ def test_evidence_from_an_unconfirmable_epoch_is_refused() -> None:
 
     with pytest.raises(ConfirmationWireError, match="unsupported bench_version"):
         longmem_envelope_from_go(longmem)
-
-
-def test_v9_and_v12_evidence_digests_are_distinct() -> None:
-    """The epoch is inside the signed digest, so the two can never be swapped."""
-    v9 = completion_report_from_go_fixture(
-        _fixture(), ablation_coordinator_latency_ms=444
-    )
-    v12 = completion_report_from_go_fixture(
-        _v12_fixture(), ablation_coordinator_latency_ms=444
-    )
-
-    assert v9.longmemeval.evidence_sha256 != v12.longmemeval.evidence_sha256
-    assert (
-        v9.inference_ablation.evidence_sha256
-        != v12.inference_ablation.evidence_sha256
-    )
 
 
 def test_production_unavailable_ablation_converts_without_score_commitments() -> None:

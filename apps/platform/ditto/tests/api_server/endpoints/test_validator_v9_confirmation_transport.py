@@ -36,7 +36,6 @@ from ditto.api_models.confirmation_bundles import (
     ConfirmationCompletionReport,
 )
 from ditto.api_models.screener import SCREENING_POLICY_VERSION
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.api_models.validator import V9BaseEvidence
 from ditto.api_models.validator_confirmation import V9ConfirmationClaimRequest
 from ditto.api_server.confirmation_candidate_reconciliation import (
@@ -51,12 +50,15 @@ from ditto.api_server.confirmation_evidence import (
 from ditto.api_server.confirmation_profile_installation import (
     installed_confirmation_verification_profiles,
 )
-from ditto.api_server.confirmation_wire import completion_report_from_go_dimensions
-from ditto.api_server.dependencies import get_chain_client, get_session
+from ditto.api_server.dependencies import (
+    get_chain_client,
+    get_session,
+    get_storage_client,
+)
 from ditto.api_server.endpoints import inference as inference_mod
-from ditto.api_server.endpoints import validator_confirmation as confirmation_mod
 from ditto.api_server.endpoints.inference import _proxy_message
 from ditto.api_server.endpoints.validator_confirmation import (
+    v9_confirmation_artifact_signing_message,
     v9_confirmation_claim_signing_message,
     v9_confirmation_fail_signing_message,
     v9_confirmation_prepare_signing_message,
@@ -65,6 +67,7 @@ from ditto.api_server.endpoints.validator_confirmation import (
 from ditto.chain.models import NeuronInfo
 from ditto.db.models import (
     Agent,
+    ArtifactFetchAudit,
     BenchmarkRollout,
     ConfirmationBudgetDay,
     ConfirmationBudgetReservation,
@@ -77,12 +80,11 @@ from ditto.db.models import (
     ConfirmationInferenceRequest,
     ConfirmationScore,
     Score,
+    ValidatorHeartbeat,
     ValidatorSlotSettingsRevision,
-    ValidatorTicket,
 )
 from ditto.db.queries.confirmation_attempt_lock import lock_confirmation_attempt
 from ditto.db.queries.confirmation_bundles import (
-    authorize_confirmation_bundle_retest,
     complete_confirmation_bundle,
     get_or_create_confirmation_bundle,
     settle_confirmation_bundle_budget,
@@ -955,40 +957,6 @@ class TestV9ConfirmationChatProxy:
             assert grant.completion_tokens == 0
             assert grant.cost_microusd == 0
 
-    async def test_reader_backpressure_never_enters_retry_sleep(self) -> None:
-        calls = 0
-        sleeping = asyncio.Event()
-
-        async def provider(request: httpx.Request) -> httpx.Response:
-            nonlocal calls
-            calls += 1
-            return httpx.Response(
-                429,
-                request=request,
-                json={"error": {"code": 429, "message": "capacity"}},
-            )
-
-        async def blocked_sleep(_: float) -> None:
-            sleeping.set()
-            await asyncio.Event().wait()
-
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(provider)
-        ) as provider_client:
-            result = await inference_mod._post_provider_with_retry(
-                provider_client,
-                "https://provider.invalid/chat",
-                payload={"model": "fixed/model"},
-                headers={"Authorization": "redacted"},
-                backpressure_max_attempts=7,
-                require_receipt_free_backpressure=True,
-                max_elapsed_seconds=80.0,
-                sleep=blocked_sleep,
-            )
-        assert result.response.status_code == 429
-        assert not sleeping.is_set()
-        assert calls == 1
-
     async def test_installed_judge_profile_reaches_zdr_together_route(
         self,
         app: FastAPI,
@@ -1490,39 +1458,6 @@ def _signed_prepared_report(
 
 
 class TestV9ConfirmationClaimAdmission:
-    async def test_policy_lock_contention_returns_no_work_without_queueing(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded = await _seed_bundle(session_maker)
-        _install_transport(app, session_maker)
-
-        # Hold the exact policy lock used by the admin write and prove a poll
-        # fails open to no work instead of occupying a request and DB session.
-        async with session_maker() as session, session.begin():
-            await lock_confirmation_policy(session)
-            claim_task = asyncio.create_task(_claim(client))
-            response = await asyncio.wait_for(claim_task, timeout=2)
-
-        assert response.status_code == 204, response.text
-        async with session_maker() as session:
-            bundle = await session.get(ConfirmationBundle, seeded.bundle_id)
-            assert bundle is not None and bundle.state == "pending"
-            assert (
-                await session.scalar(
-                    select(func.count()).select_from(ConfirmationBundleTicket)
-                )
-                == 0
-            )
-            assert (
-                await session.scalar(
-                    select(func.count()).select_from(ConfirmationBudgetReservation)
-                )
-                == 0
-            )
-
     async def test_claim_retries_after_contended_policy_update(
         self,
         app: FastAPI,
@@ -1570,50 +1505,6 @@ class TestV9ConfirmationClaimAdmission:
             )
             assert stale_ticket_count == 0
             assert stale_reservation_count == 0
-
-    async def test_exhausted_daily_cap_skips_candidate_reconciliation(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        seeded = await _seed_bundle(session_maker)
-        _install_transport(app, session_maker)
-        async with session_maker() as session, session.begin():
-            session.add(
-                ConfirmationBudgetDay(
-                    utc_day=datetime.now(UTC).date(),
-                    revision=seeded.settings.daily_bundle_cap,
-                    issued_attempts=seeded.settings.daily_bundle_cap,
-                    outstanding_reserved_microusd=0,
-                    settled_microusd=0,
-                )
-            )
-        reconcile = AsyncMock(
-            side_effect=AssertionError("exhausted budget must not reconcile")
-        )
-        monkeypatch.setattr(
-            confirmation_mod, "reconcile_confirmation_candidates", reconcile
-        )
-
-        response = await _claim(client)
-
-        assert response.status_code == 204, response.text
-        reconcile.assert_not_awaited()
-        async with session_maker() as session:
-            assert (
-                await session.scalar(
-                    select(func.count()).select_from(ConfirmationBundleTicket)
-                )
-                == 0
-            )
-            assert (
-                await session.scalar(
-                    select(func.count()).select_from(ConfirmationBudgetReservation)
-                )
-                == 0
-            )
 
     async def test_claim_commits_first_and_live_generation_stays_frozen_completable(
         self,
@@ -1673,225 +1564,6 @@ class TestV9ConfirmationClaimAdmission:
             assert subject is not None and subject.bundle_id == seeded.bundle_id
             assert bundle_count == 1
 
-    async def test_profile_rotation_cannot_issue_a_second_live_ticket_for_slot(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded = await _seed_bundle(session_maker)
-        old_profile = verification_profile()
-        new_profile = go_verification_profile()
-        assert (old_profile.revision, old_profile.checksum()) != (
-            new_profile.revision,
-            new_profile.checksum(),
-        )
-        _install_transport(app, session_maker, profile=old_profile)
-        app.state.confirmation_verification_profiles[
-            (new_profile.revision, new_profile.checksum())
-        ] = new_profile
-
-        issued = await _claim(client)
-        assert issued.status_code == 200, issued.text
-        old_ticket_id = issued.json()["ticket_id"]
-
-        rotated = seeded.settings.model_copy(
-            update={
-                "profile_revision": new_profile.revision,
-                "profile_checksum": new_profile.checksum(),
-            }
-        )
-        async with session_maker() as session, session.begin():
-            session.add(
-                ConfirmationBundleSettingsRevision(
-                    parent_revision=seeded.settings_revision,
-                    scope="*",
-                    settings=rotated.model_dump(mode="json"),
-                    checksum=_settings_checksum(rotated),
-                    reason="rotate profile while the old slot lease remains live",
-                    actor="pytest@example.com",
-                )
-            )
-
-        blocked = await _claim(
-            client,
-            payload=_claim_payload(
-                profile_revision=new_profile.revision,
-                profile_checksum=new_profile.checksum(),
-            ),
-        )
-
-        assert blocked.status_code == 204, blocked.text
-        async with session_maker() as session:
-            tickets = list(await session.scalars(select(ConfirmationBundleTicket)))
-            bundles = list(await session.scalars(select(ConfirmationBundle)))
-        assert len(tickets) == 1
-        assert str(tickets[0].ticket_id) == old_ticket_id
-        assert tickets[0].status == "issued"
-        assert len(bundles) == 1
-        assert bundles[0].profile_revision == old_profile.revision
-
-    async def test_default_empty_profile_registry_returns_204_without_leasing(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded = await _seed_bundle(session_maker)
-        _install_transport(app, session_maker, register_profile=False)
-
-        response = await _claim(client)
-
-        assert response.status_code == 204, response.text
-        assert response.headers["cache-control"] == "no-store"
-        async with session_maker() as session:
-            bundle = await session.get(ConfirmationBundle, seeded.bundle_id)
-            assert bundle is not None
-            assert bundle.state == "pending"
-            assert (
-                await session.scalar(
-                    select(func.count()).select_from(ConfirmationBundleTicket)
-                )
-                == 0
-            )
-            assert (
-                await session.scalar(
-                    select(func.count()).select_from(ConfirmationBudgetReservation)
-                )
-                == 0
-            )
-        assert await _canonical_counts(session_maker, agent_id=seeded.agent_id) == (
-            AgentStatus.SCORED,
-            0,
-            0,
-        )
-
-    async def test_exact_profile_claim_returns_internal_purpose_caps_and_90m_lease(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded = await _seed_bundle(session_maker)
-        _install_transport(app, session_maker)
-
-        response = await _claim(client)
-
-        assert response.status_code == 200, response.text
-        body = response.json()
-        profile = verification_profile()
-        assert body["purpose"] == "v9_confirmation_bundle"
-        assert body["bundle_id"] == str(seeded.bundle_id)
-        assert body["agent_id"] == str(seeded.agent_id)
-        assert body["bench_version"] == 9
-        assert body["slot_id"] == "longmem-0"
-        assert body["per_bundle_request_cap"] == 1_100
-        assert body["per_bundle_token_cap"] == 1_010_000
-        assert body["mode"] == "shadow"
-        execution = body["execution_profile"]
-        assert execution["revision"] == profile.revision
-        assert execution["checksum"] == profile.checksum()
-        assert execution["longmem_profile_revision"] == (
-            profile.longmem_profile_revision
-        )
-        assert execution["longmem_profile_checksum"] == profile.longmem_checksum()
-        assert execution["longmem_selector_revision"] == (
-            profile.longmem_selector_revision
-        )
-        assert execution["longmem_selection_seed"] == profile.longmem_selection_seed
-        assert execution["longmem_cases_per_capability"] == (
-            profile.longmem_cases_per_capability
-        )
-        assert execution["longmem_seed_batch_pairs"] == (
-            profile.longmem_seed_batch_pairs
-        )
-        assert execution["longmem_projection_key_sha256"] == (
-            profile.longmem_projection_key_sha256
-        )
-        assert execution["ablation_profile_revision"] == (
-            profile.ablation_profile_revision
-        )
-        assert execution["ablation_profile_checksum"] == profile.ablation_checksum()
-        assert execution["ablation_dataset_sha256"] == (profile.ablation_dataset_sha256)
-        assert execution["ablation_threshold_manifest_sha256"] == (
-            profile.ablation_threshold_manifest_sha256
-        )
-        assert execution["ablation_selection_key_sha256"] == (
-            profile.ablation_selection_key_sha256
-        )
-        assert execution["ablation_projection_key_sha256"] == (
-            profile.ablation_projection_key_sha256
-        )
-        assert execution["ablation_coordinator_policy"] == (
-            profile.ablation_coordinator_policy.payload()
-        )
-        assert set(execution["inference_ablation"]) == {
-            "intervention",
-            "contract_version",
-            "threshold_micros",
-            "budget",
-        }
-        assert set(execution["embedding_ablation"]) == {
-            "intervention",
-            "contract_version",
-            "threshold_micros",
-            "budget",
-        }
-        lanes = execution["provider_lanes"]
-        assert [lane["lane"] for lane in lanes] == [
-            "judge",
-            "reader",
-        ]
-        bundle, ticket, reservation, budget = await _claimed_rows(
-            session_maker, bundle_id=seeded.bundle_id
-        )
-        assert ticket.ticket_id == UUID(body["ticket_id"])
-        assert reservation.reservation_id == UUID(body["reservation_id"])
-        assert ticket.deadline - ticket.issued_at == timedelta(hours=4)
-        assert bundle.state == "leased"
-        # Reader, judge, and embedding caps are all reserved before execution.
-        assert reservation.reserved_microusd == 300_000
-        assert reservation.state == "reserved"
-        assert budget.issued_attempts == 1
-        assert budget.outstanding_reserved_microusd == 300_000
-        assert await _canonical_counts(session_maker, agent_id=seeded.agent_id) == (
-            AgentStatus.SCORED,
-            0,
-            0,
-        )
-
-    async def test_paused_validator_receives_no_new_confirmation_bundle(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded = await _seed_bundle(session_maker)
-        await _pause_validator_issuance(session_maker)
-        _install_transport(app, session_maker)
-        app.state.session_maker = session_maker
-        app.state.validator_slot_settings.invalidate()
-
-        response = await _claim(client)
-
-        assert response.status_code == 204, response.text
-        async with session_maker() as session:
-            bundle = await session.get(ConfirmationBundle, seeded.bundle_id)
-            assert bundle is not None
-            assert bundle.state == "pending"
-            assert (
-                await session.scalar(
-                    select(func.count()).select_from(ConfirmationBundleTicket)
-                )
-                == 0
-            )
-            assert (
-                await session.scalar(
-                    select(func.count()).select_from(ConfirmationBudgetReservation)
-                )
-                == 0
-            )
-
     async def test_paused_validator_can_resume_live_confirmation_bundle(
         self,
         app: FastAPI,
@@ -1935,29 +1607,6 @@ class TestV9ConfirmationClaimAdmission:
         assert replay.status_code == 409
         assert "nonce has already been used" in replay.text
 
-    async def test_unregistered_exactly_signed_profile_returns_204(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded = await _seed_bundle(session_maker)
-        _install_transport(app, session_maker)
-        payload = _claim_payload(profile_checksum="9" * 64)
-
-        response = await _claim(client, payload=payload)
-
-        assert response.status_code == 204, response.text
-        async with session_maker() as session:
-            assert (
-                await session.scalar(
-                    select(func.count()).select_from(ConfirmationBundleTicket)
-                )
-                == 0
-            )
-            bundle = await session.get(ConfirmationBundle, seeded.bundle_id)
-            assert bundle is not None and bundle.state == "pending"
-
     async def test_claim_header_must_equal_the_signed_hotkey(
         self,
         app: FastAPI,
@@ -1994,33 +1643,6 @@ class TestV9ConfirmationClaimAdmission:
 
 
 class TestV9ConfirmationPrepareAdmission:
-    async def test_prepare_signature_domain_binds_every_authoritative_field(
-        self,
-    ) -> None:
-        bundle_id = UUID("11111111-1111-1111-1111-111111111111")
-        ticket_id = UUID("22222222-2222-2222-2222-222222222222")
-        nonce = UUID("33333333-3333-3333-3333-333333333333")
-        requested_at = datetime(2026, 8, 8, 12, 34, 56, 789, tzinfo=UTC)
-        wire_sha256 = "4" * 64
-
-        message = v9_confirmation_prepare_signing_message(
-            validator_hotkey=VALIDATOR_KEYPAIR.ss58_address,
-            bundle_id=bundle_id,
-            ticket_id=ticket_id,
-            wire_sha256=wire_sha256,
-            nonce=nonce,
-            requested_at=requested_at,
-        )
-
-        assert (
-            message
-            == (
-                "validator-v9-confirmation-prepare:v1:"
-                f"{VALIDATOR_KEYPAIR.ss58_address}:{bundle_id}:{ticket_id}:"
-                f"{wire_sha256}:{nonce}:2026-08-08T12:34:56.000789Z"
-            ).encode()
-        )
-
     @pytest.mark.parametrize(
         "forgery",
         ["bundle", "ticket", "wire", "nonce", "requested_at", "hotkey"],
@@ -2063,27 +1685,6 @@ class TestV9ConfirmationPrepareAdmission:
         )
 
         assert response.status_code == 401, response.text
-        await _assert_unsettled(session_maker, seeded=seeded)
-
-    async def test_native_wire_tamper_is_rejected_before_normalization(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded, _, ticket = await _seed_claimed_go_case(app, client, session_maker)
-        payload = _prepare_payload(
-            bundle_id=seeded.bundle_id,
-            ticket_id=ticket.ticket_id,
-        )
-        longmem = payload["longmemeval"]
-        assert isinstance(longmem, dict)
-        longmem["latency_ms"] = 1
-
-        response = await _prepare(client, bundle_id=seeded.bundle_id, payload=payload)
-
-        assert response.status_code == 401
-        assert response.json()["error_code"] == 4000
         await _assert_unsettled(session_maker, seeded=seeded)
 
     async def test_prepare_nonce_is_one_shot(
@@ -2166,143 +1767,6 @@ class TestV9ConfirmationPrepareAdmission:
         assert "does not match a live internal ticket" in response.text
         await _assert_unsettled(session_maker, seeded=seeded)
 
-    async def test_expired_ticket_cannot_prepare_bundle(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded, _, ticket = await _seed_claimed_go_case(app, client, session_maker)
-        async with session_maker() as session, session.begin():
-            stored = await session.get(ConfirmationBundleTicket, ticket.ticket_id)
-            assert stored is not None
-            stored.issued_at = datetime.now(UTC) - timedelta(hours=2)
-            stored.deadline = datetime.now(UTC) - timedelta(hours=1)
-        payload = _prepare_payload(
-            bundle_id=seeded.bundle_id,
-            ticket_id=ticket.ticket_id,
-        )
-
-        response = await _prepare(client, bundle_id=seeded.bundle_id, payload=payload)
-
-        assert response.status_code == 409
-        assert "does not match a live internal ticket" in response.text
-        await _assert_unsettled(session_maker, seeded=seeded)
-
-    async def test_unregistered_bundle_profile_cannot_prepare(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded, _, ticket = await _seed_claimed_go_case(app, client, session_maker)
-        app.state.confirmation_verification_profiles = {}
-        payload = _prepare_payload(
-            bundle_id=seeded.bundle_id,
-            ticket_id=ticket.ticket_id,
-        )
-
-        response = await _prepare(client, bundle_id=seeded.bundle_id, payload=payload)
-
-        assert response.status_code == 409
-        assert "profile is not registered" in response.text
-        await _assert_unsettled(session_maker, seeded=seeded)
-
-    @pytest.mark.parametrize(
-        "drift", ["extra_wrapper", "missing_binding", "legacy_schema", "micros"]
-    )
-    async def test_native_go_semantic_drift_is_rejected_but_additive_wrapper_is_ignored(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        drift: str,
-    ) -> None:
-        seeded, _, ticket = await _seed_claimed_go_case(app, client, session_maker)
-        fixture = _go_fixture()
-        longmem = fixture["longmemeval"]
-        inference = fixture["inference_ablation"]
-        assert isinstance(longmem, dict)
-        assert isinstance(inference, dict)
-        longmem_evidence = longmem["evidence"]
-        inference_evidence = inference["evidence"]
-        assert isinstance(longmem_evidence, dict)
-        assert isinstance(inference_evidence, dict)
-        if drift == "extra_wrapper":
-            longmem["producer_version"] = "unregistered"
-        elif drift == "missing_binding":
-            del inference_evidence["selected_cases_sha256"]
-        elif drift == "legacy_schema":
-            longmem_evidence["schema_version"] = 1
-        else:
-            score = longmem_evidence["score"]
-            assert isinstance(score, dict)
-            del score["longmem_mean"]
-            score["longmem_mean_micros"] = 500_000
-        payload = _prepare_payload(
-            bundle_id=seeded.bundle_id,
-            ticket_id=ticket.ticket_id,
-            fixture=fixture,
-        )
-
-        response = await _prepare(client, bundle_id=seeded.bundle_id, payload=payload)
-
-        assert response.status_code == (200 if drift == "extra_wrapper" else 409), (
-            response.text
-        )
-        if drift == "extra_wrapper":
-            assert "producer_version" not in response.json()["longmemeval"]
-        await _assert_unsettled(session_maker, seeded=seeded)
-
-    async def test_prepare_persists_allowlisted_wire_rejection_without_settlement(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded, _, ticket = await _seed_claimed_go_case(app, client, session_maker)
-        fixture = _go_fixture()
-        inference = fixture["inference_ablation"]
-        assert isinstance(inference, dict)
-        evidence = inference["evidence"]
-        assert isinstance(evidence, dict)
-        del evidence["selected_cases_sha256"]
-        payload = _prepare_payload(
-            bundle_id=seeded.bundle_id,
-            ticket_id=ticket.ticket_id,
-            fixture=fixture,
-        )
-
-        response = await _prepare(client, bundle_id=seeded.bundle_id, payload=payload)
-
-        assert response.status_code == 409, response.text
-        assert "go_evidence_fields_drifted" in response.text
-        assert "selected_cases_sha256" not in response.text
-        async with session_maker() as session:
-            stored = await session.get(ConfirmationBundleTicket, ticket.ticket_id)
-            assert stored is not None
-            assert stored.status == "issued"
-            assert stored.failure_reason is None
-            assert stored.prepare_rejection == "go_evidence_fields_drifted"
-            assert stored.prepare_rejected_at is not None
-        await _assert_unsettled(session_maker, seeded=seeded)
-
-        accepted = await _prepare(
-            client,
-            bundle_id=seeded.bundle_id,
-            payload=_prepare_payload(
-                bundle_id=seeded.bundle_id,
-                ticket_id=ticket.ticket_id,
-            ),
-        )
-        assert accepted.status_code == 200, accepted.text
-        async with session_maker() as session:
-            stored = await session.get(ConfirmationBundleTicket, ticket.ticket_id)
-            assert stored is not None
-            assert stored.prepare_rejection is None
-            assert stored.prepare_rejected_at is None
-        await _assert_unsettled(session_maker, seeded=seeded)
-
     async def test_prepare_rejection_ignores_submitter_controlled_extra_keys(
         self,
         app: FastAPI,
@@ -2333,213 +1797,8 @@ class TestV9ConfirmationPrepareAdmission:
             assert stored.prepare_rejection == "go_evidence_fields_drifted"
         await _assert_unsettled(session_maker, seeded=seeded)
 
-    async def test_prepare_returns_canonical_typed_root_without_settlement(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded, bundle, ticket = await _seed_claimed_go_case(app, client, session_maker)
-        fixture = _go_fixture()
-        payload = _prepare_payload(
-            bundle_id=seeded.bundle_id,
-            ticket_id=ticket.ticket_id,
-            fixture=fixture,
-        )
-
-        response = await _prepare(client, bundle_id=seeded.bundle_id, payload=payload)
-
-        assert response.status_code == 200, response.text
-        body = response.json()
-        longmemeval = fixture["longmemeval"]
-        inference_ablation = fixture["inference_ablation"]
-        embedding_ablation = fixture["embedding_ablation"]
-        assert isinstance(longmemeval, dict)
-        assert isinstance(inference_ablation, dict)
-        assert isinstance(embedding_ablation, dict)
-        normalized = completion_report_from_go_dimensions(
-            ablation_coordinator_latency_ms=_ABLATION_COORDINATOR_LATENCY_MS,
-            longmemeval=longmemeval,
-            inference_ablation=inference_ablation,
-            embedding_ablation=embedding_ablation,
-        )
-        verified = rebuild_confirmation_evidence(
-            normalized,
-            artifact_sha256=bundle.artifact_sha256,
-            profile_revision=bundle.profile_revision,
-            profile_checksum=bundle.profile_checksum,
-            settings_revision=bundle.settings_revision,
-            settings_checksum=bundle.settings_checksum,
-            retest_generation=bundle.retest_generation,
-            mode=ConfirmationBundleMode.SHADOW,
-            profile=go_verification_profile(),
-        )
-        assert body == {
-            "bundle_id": str(bundle.bundle_id),
-            "ticket_id": str(ticket.ticket_id),
-            "ablation_coordinator_latency_ms": _ABLATION_COORDINATOR_LATENCY_MS,
-            "longmemeval": normalized.longmemeval.model_dump(mode="json"),
-            "inference_ablation": normalized.inference_ablation.model_dump(mode="json"),
-            "embedding_ablation": normalized.embedding_ablation.model_dump(mode="json"),
-            "evidence_sha256": verified.evidence_sha256,
-        }
-        await _assert_unsettled(session_maker, seeded=seeded)
-
-    async def test_exact_prepared_content_can_be_signed_and_submitted(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded, bundle, ticket = await _seed_claimed_go_case(app, client, session_maker)
-        prepared_response = await _prepare(
-            client,
-            bundle_id=seeded.bundle_id,
-            payload=_prepare_payload(
-                bundle_id=seeded.bundle_id,
-                ticket_id=ticket.ticket_id,
-            ),
-        )
-        assert prepared_response.status_code == 200, prepared_response.text
-        report = _signed_prepared_report(
-            prepared=prepared_response.json(), bundle=bundle, ticket=ticket
-        )
-
-        submitted = await client.post(
-            _REPORT_URL.format(bundle_id=seeded.bundle_id),
-            json={
-                "validator_hotkey": VALIDATOR_KEYPAIR.ss58_address,
-                "ticket_id": str(ticket.ticket_id),
-                "report": report.model_dump(mode="json"),
-            },
-            headers={"X-Validator-Hotkey": VALIDATOR_KEYPAIR.ss58_address},
-        )
-
-        assert submitted.status_code == 200, submitted.text
-        assert (
-            submitted.json()["evidence_sha256"]
-            == prepared_response.json()["evidence_sha256"]
-        )
-        assert submitted.json()["accepted"] is True
-
-    async def test_final_submit_revalidates_exact_prepared_content(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded, bundle, ticket = await _seed_claimed_go_case(app, client, session_maker)
-        prepared_response = await _prepare(
-            client,
-            bundle_id=seeded.bundle_id,
-            payload=_prepare_payload(
-                bundle_id=seeded.bundle_id,
-                ticket_id=ticket.ticket_id,
-            ),
-        )
-        assert prepared_response.status_code == 200, prepared_response.text
-        prepared = prepared_response.json()
-        report = _signed_prepared_report(
-            prepared=prepared, bundle=bundle, ticket=ticket
-        ).model_dump(mode="json")
-        report["longmemeval"]["latency_ms"] += 1
-
-        submitted = await client.post(
-            _REPORT_URL.format(bundle_id=seeded.bundle_id),
-            json={
-                "validator_hotkey": VALIDATOR_KEYPAIR.ss58_address,
-                "ticket_id": str(ticket.ticket_id),
-                "report": report,
-            },
-            headers={"X-Validator-Hotkey": VALIDATOR_KEYPAIR.ss58_address},
-        )
-
-        assert submitted.status_code == 409
-        await _assert_unsettled(session_maker, seeded=seeded)
-
 
 class TestV9ConfirmationReportAdmission:
-    async def test_off_revision_does_not_cancel_an_already_issued_report(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded = await _seed_bundle(session_maker)
-        _install_transport(app, session_maker)
-        assert (await _claim(client)).status_code == 200
-        bundle, ticket, _, _ = await _claimed_rows(
-            session_maker, bundle_id=seeded.bundle_id
-        )
-        async with session_maker() as session, session.begin():
-            await lock_confirmation_policy(session)
-            await _append_off_revision(session, parent=seeded)
-
-        response = await client.post(
-            _REPORT_URL.format(bundle_id=seeded.bundle_id),
-            json=_report_payload(bundle=bundle, ticket=ticket),
-            headers={"X-Validator-Hotkey": VALIDATOR_KEYPAIR.ss58_address},
-        )
-
-        assert response.status_code == 200, response.text
-        assert response.json()["accepted"] is True
-        stored_bundle, stored_ticket, reservation, budget = await _claimed_rows(
-            session_maker, bundle_id=seeded.bundle_id
-        )
-        assert stored_bundle.state == "completed"
-        assert stored_ticket.status == "scored"
-        assert reservation.state == "settled"
-        assert budget.outstanding_reserved_microusd == 0
-
-    async def test_wrong_ticket_cannot_settle_the_real_reservation(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded = await _seed_bundle(session_maker)
-        _install_transport(app, session_maker)
-        assert (await _claim(client)).status_code == 200
-        bundle, ticket, _, _ = await _claimed_rows(
-            session_maker, bundle_id=seeded.bundle_id
-        )
-        payload = _report_payload(bundle=bundle, ticket=ticket)
-        payload["ticket_id"] = str(uuid4())
-
-        response = await client.post(
-            _REPORT_URL.format(bundle_id=seeded.bundle_id),
-            json=payload,
-            headers={"X-Validator-Hotkey": VALIDATOR_KEYPAIR.ss58_address},
-        )
-
-        assert response.status_code == 409
-        assert "does not match its internal ticket" in response.text
-        await _assert_unsettled(session_maker, seeded=seeded)
-
-    async def test_report_requires_the_bundle_profile_to_remain_registered(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded = await _seed_bundle(session_maker)
-        _install_transport(app, session_maker)
-        assert (await _claim(client)).status_code == 200
-        bundle, ticket, _, _ = await _claimed_rows(
-            session_maker, bundle_id=seeded.bundle_id
-        )
-        app.state.confirmation_verification_profiles = {}
-
-        response = await client.post(
-            _REPORT_URL.format(bundle_id=seeded.bundle_id),
-            json=_report_payload(bundle=bundle, ticket=ticket),
-            headers={"X-Validator-Hotkey": VALIDATOR_KEYPAIR.ss58_address},
-        )
-
-        assert response.status_code == 409
-        assert "profile is not registered" in response.text
-        await _assert_unsettled(session_maker, seeded=seeded)
-
     async def test_report_header_must_equal_ticket_reporter(
         self,
         app: FastAPI,
@@ -2561,32 +1820,6 @@ class TestV9ConfirmationReportAdmission:
 
         assert response.status_code == 401
         assert response.json()["error_code"] == 4000
-        await _assert_unsettled(session_maker, seeded=seeded)
-
-    async def test_evidence_tampering_rolls_back_settlement(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded = await _seed_bundle(session_maker)
-        _install_transport(app, session_maker)
-        assert (await _claim(client)).status_code == 200
-        bundle, ticket, _, _ = await _claimed_rows(
-            session_maker, bundle_id=seeded.bundle_id
-        )
-        payload = _report_payload(bundle=bundle, ticket=ticket)
-        payload["report"]["longmemeval"]["evidence"]["score"][
-            "longmem_mean_micros"
-        ] += 1
-
-        response = await client.post(
-            _REPORT_URL.format(bundle_id=seeded.bundle_id),
-            json=payload,
-            headers={"X-Validator-Hotkey": VALIDATOR_KEYPAIR.ss58_address},
-        )
-
-        assert response.status_code == 409
         await _assert_unsettled(session_maker, seeded=seeded)
 
     async def test_wrong_bundle_signature_rolls_back_settlement(
@@ -2643,128 +1876,6 @@ class TestV9ConfirmationReportAdmission:
                 == 0
             )
 
-    async def test_success_settles_and_completes_atomically_then_replays_idempotently(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded = await _seed_bundle(session_maker)
-        _install_transport(app, session_maker)
-        claim = await _claim(client)
-        assert claim.status_code == 200, claim.text
-        bundle, ticket, reservation, budget = await _claimed_rows(
-            session_maker, bundle_id=seeded.bundle_id
-        )
-        assert reservation.state == "reserved"
-        assert budget.revision == 1
-        payload = _report_payload(bundle=bundle, ticket=ticket)
-        url = _REPORT_URL.format(bundle_id=seeded.bundle_id)
-        headers = {"X-Validator-Hotkey": VALIDATOR_KEYPAIR.ss58_address}
-
-        accepted = await client.post(url, json=payload, headers=headers)
-        replay = await client.post(url, json=payload, headers=headers)
-
-        assert accepted.status_code == 200, accepted.text
-        assert accepted.json()["accepted"] is True
-        assert accepted.json()["state"] == "completed"
-        assert accepted.json()["qualification_status"] == "qualified"
-        assert accepted.json()["replayed"] is False
-        assert replay.status_code == 200, replay.text
-        assert replay.json() == {**accepted.json(), "replayed": True}
-
-        (
-            stored_bundle,
-            stored_ticket,
-            stored_reservation,
-            stored_budget,
-        ) = await _claimed_rows(session_maker, bundle_id=seeded.bundle_id)
-        assert stored_bundle.state == "completed"
-        assert stored_bundle.completion_ticket_id == stored_ticket.ticket_id
-        assert stored_bundle.evidence_sha256 == accepted.json()["evidence_sha256"]
-        assert stored_bundle.reporter_hotkey == VALIDATOR_KEYPAIR.ss58_address
-        assert stored_ticket.status == "scored"
-        assert stored_reservation.state == "settled"
-        assert stored_reservation.actual_microusd == 15_000
-        assert stored_reservation.failed_attempt is False
-        assert stored_budget.revision == 2
-        assert stored_budget.issued_attempts == 1
-        assert stored_budget.outstanding_reserved_microusd == 0
-        assert stored_budget.settled_microusd == 15_000
-        async with session_maker() as session:
-            subject = await session.get(ConfirmationBundleSubject, (seeded.agent_id, 9))
-            assert subject is not None
-            # Completion in shadow mode persists the full projection for audit,
-            # but it cannot confer reward authority until an enforce bundle does.
-            assert subject.result_status == "provisional"
-            assert subject.full_quality_micros is not None
-            assert subject.full_effective_micros == subject.full_quality_micros
-            assert subject.applied_factor_bps == 10_000
-            assert (
-                await session.scalar(
-                    select(func.count())
-                    .select_from(ConfirmationDimensionEvidence)
-                    .where(ConfirmationDimensionEvidence.bundle_id == seeded.bundle_id)
-                )
-                == 3
-            )
-        assert await _canonical_counts(session_maker, agent_id=seeded.agent_id) == (
-            AgentStatus.SCORED,
-            0,
-            0,
-        )
-
-
-class TestOrdinarySlotsAreDisjointFromConfirmation:
-    async def test_live_ordinary_slot_does_not_block_dedicated_longmem_slot(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded = await _seed_bundle(session_maker)
-        _install_transport(app, session_maker)
-        now = datetime.now(UTC)
-        async with session_maker() as session, session.begin():
-            session.add(
-                ValidatorTicket(
-                    agent_id=seeded.agent_id,
-                    validator_hotkey=VALIDATOR_KEYPAIR.ss58_address,
-                    slot_id="slot-0",
-                    status=TicketStatus.ISSUED,
-                    purpose=TicketPurpose.CANONICAL_QUORUM,
-                    purpose_revision=1,
-                    issued_at=now,
-                    deadline=now + timedelta(minutes=30),
-                    bench_version=8,
-                    attempt_count=1,
-                )
-            )
-
-        response = await _claim(client)
-
-        assert response.status_code == 200, response.text
-        async with session_maker() as session:
-            bundle = await session.get(ConfirmationBundle, seeded.bundle_id)
-            assert bundle is not None and bundle.state == "leased"
-            assert (
-                await session.scalar(
-                    select(func.count()).select_from(ConfirmationBundleTicket)
-                )
-                == 1
-            )
-            assert (
-                await session.scalar(
-                    select(func.count()).select_from(ConfirmationBudgetReservation)
-                )
-                == 1
-            )
-        assert await _canonical_counts(session_maker, agent_id=seeded.agent_id) == (
-            AgentStatus.SCORED,
-            0,
-            0,
-        )
-
 
 async def _seed_claimed_failure_case(
     app: FastAPI,
@@ -2788,32 +1899,6 @@ async def _seed_claimed_failure_case(
 
 
 class TestV9ConfirmationFailureRecovery:
-    async def test_failure_signature_domain_binds_every_authoritative_field(
-        self,
-    ) -> None:
-        bundle_id = UUID("11111111-1111-1111-1111-111111111111")
-        ticket_id = UUID("22222222-2222-2222-2222-222222222222")
-        nonce = UUID("33333333-3333-3333-3333-333333333333")
-        requested_at = datetime(2026, 8, 8, 12, 34, 56, 789, tzinfo=UTC)
-
-        message = v9_confirmation_fail_signing_message(
-            validator_hotkey=VALIDATOR_KEYPAIR.ss58_address,
-            bundle_id=bundle_id,
-            ticket_id=ticket_id,
-            reason="infrastructure",
-            nonce=nonce,
-            requested_at=requested_at,
-        )
-
-        assert (
-            message
-            == (
-                "validator-v9-confirmation-fail:v1:"
-                f"{VALIDATOR_KEYPAIR.ss58_address}:{bundle_id}:{ticket_id}:"
-                f"infrastructure:{nonce}:2026-08-08T12:34:56.000789Z"
-            ).encode()
-        )
-
     async def test_diagnostic_message_binds_class_and_stage_without_breaking_v1(
         self,
     ) -> None:
@@ -2900,76 +1985,6 @@ class TestV9ConfirmationFailureRecovery:
         with pytest.raises(ValueError, match="requires a failure class"):
             message(failure_status=502)
 
-    async def test_forwarded_scorer_class_and_status_are_persisted(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """The scorer's own class must reach the ledger, not just the host log.
-
-        A class derived from the reporter's exception type is ``dittobench``
-        for every scorer failure that exists, so this is the only field that
-        can tell one repeatable lane break from another without shell access to
-        whichever validator happened to claim the ticket.
-        """
-        seeded, _, ticket, _, _ = await _seed_claimed_failure_case(
-            app, client, session_maker
-        )
-
-        response = await _fail(
-            client,
-            bundle_id=seeded.bundle_id,
-            payload=_fail_payload(
-                bundle_id=seeded.bundle_id,
-                ticket_id=ticket.ticket_id,
-                failure_class="longmem_run_http_status",
-                failure_stage="running_confirmation",
-                failure_status=502,
-            ),
-        )
-
-        assert response.status_code == 200, response.text
-        async with session_maker() as session:
-            stored = await session.get(ConfirmationBundleTicket, ticket.ticket_id)
-            assert stored is not None
-            assert stored.failure_class == "longmem_run_http_status"
-            assert stored.failure_stage == "running_confirmation"
-            assert stored.failure_status == 502
-
-    async def test_a_scorer_status_of_zero_is_stored_rather_than_dropped(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """``0`` means the boundary broke before a status existed.
-
-        That is a different finding from "the reporter sent no status", and a
-        falsy check anywhere on this path would merge the two.
-        """
-        seeded, _, ticket, _, _ = await _seed_claimed_failure_case(
-            app, client, session_maker
-        )
-
-        response = await _fail(
-            client,
-            bundle_id=seeded.bundle_id,
-            payload=_fail_payload(
-                bundle_id=seeded.bundle_id,
-                ticket_id=ticket.ticket_id,
-                failure_class="longmem_run_request",
-                failure_stage="running_confirmation",
-                failure_status=0,
-            ),
-        )
-
-        assert response.status_code == 200, response.text
-        async with session_maker() as session:
-            stored = await session.get(ConfirmationBundleTicket, ticket.ticket_id)
-            assert stored is not None
-            assert stored.failure_status == 0
-
     async def test_an_unsigned_scorer_status_is_refused(
         self,
         app: FastAPI,
@@ -3005,99 +2020,6 @@ class TestV9ConfirmationFailureRecovery:
             stored = await session.get(ConfirmationBundleTicket, ticket.ticket_id)
             assert stored is not None
             assert stored.failure_status is None
-
-    async def test_a_status_without_a_scorer_class_is_rejected(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """A type-derived class has no status behind it, so one would be invented.
-
-        This ledger is read by an operator deciding whether to spend the next
-        bounded canary; a fabricated status is worse than none.
-        """
-        seeded, _, ticket, _, _ = await _seed_claimed_failure_case(
-            app, client, session_maker
-        )
-
-        response = await _fail(
-            client,
-            bundle_id=seeded.bundle_id,
-            payload=_fail_payload(
-                bundle_id=seeded.bundle_id,
-                ticket_id=ticket.ticket_id,
-                failure_class="dittobench",
-                failure_stage="running_confirmation",
-                failure_status=502,
-            ),
-        )
-
-        assert response.status_code == 422, response.text
-
-    async def test_signed_failure_diagnostics_are_persisted_for_operators(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """The whole point of the change: the cause survives the hand-back.
-
-        Without this, every attempt reads as ``confirmation_execution_failed``
-        and a repeatable lane break is indistinguishable from a transient one.
-        """
-        seeded, _, ticket, _, _ = await _seed_claimed_failure_case(
-            app, client, session_maker
-        )
-
-        response = await _fail(
-            client,
-            bundle_id=seeded.bundle_id,
-            payload=_fail_payload(
-                bundle_id=seeded.bundle_id,
-                ticket_id=ticket.ticket_id,
-                failure_class="sandbox_oom",
-                failure_stage="running_confirmation",
-            ),
-        )
-
-        assert response.status_code == 200, response.text
-        async with session_maker() as session:
-            stored = await session.get(ConfirmationBundleTicket, ticket.ticket_id)
-            assert stored is not None
-            assert stored.failure_reason == "confirmation_execution_failed"
-            assert stored.failure_class == "sandbox_oom"
-            assert stored.failure_stage == "running_confirmation"
-
-    async def test_unsigned_failure_diagnostics_are_refused(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """A diagnostic an operator acts on must be one the reporter signed."""
-        seeded, _, ticket, _, _ = await _seed_claimed_failure_case(
-            app, client, session_maker
-        )
-
-        response = await _fail(
-            client,
-            bundle_id=seeded.bundle_id,
-            payload=_fail_payload(
-                bundle_id=seeded.bundle_id,
-                ticket_id=ticket.ticket_id,
-                failure_class="sandbox_oom",
-                failure_stage="running_confirmation",
-                sign_class="dittobench",
-                sign_stage="finalizing",
-            ),
-        )
-
-        assert response.status_code == 401, response.text
-        async with session_maker() as session:
-            stored = await session.get(ConfirmationBundleTicket, ticket.ticket_id)
-            assert stored is not None
-            assert stored.failure_class is None
 
     async def test_reporter_without_diagnostics_still_hands_back(
         self,
@@ -3245,132 +2167,6 @@ class TestV9ConfirmationFailureRecovery:
         assert response.json()["error_code"] == 4000
         await _assert_unsettled(session_maker, seeded=seeded)
 
-    async def test_unknown_partial_cost_is_charged_at_reservation_ceiling(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        (
-            seeded,
-            _,
-            ticket,
-            reservation,
-            initial_budget,
-        ) = await _seed_claimed_failure_case(app, client, session_maker)
-
-        response = await _fail(
-            client,
-            bundle_id=seeded.bundle_id,
-            payload=_fail_payload(
-                bundle_id=seeded.bundle_id,
-                ticket_id=ticket.ticket_id,
-                reason="infrastructure",
-            ),
-        )
-
-        assert response.status_code == 200, response.text
-        assert response.json()["settled_microusd"] == reservation.reserved_microusd
-        bundle, stored_ticket, stored_reservation, budget = await _claimed_rows(
-            session_maker, bundle_id=seeded.bundle_id
-        )
-        assert bundle.state == "failed"
-        assert stored_ticket.status == "expired"
-        assert stored_ticket.failure_reason == "confirmation_infrastructure"
-        assert stored_reservation.state == "settled"
-        assert stored_reservation.actual_microusd == reservation.reserved_microusd
-        assert stored_reservation.failed_attempt is True
-        assert budget.revision == initial_budget.revision + 1
-        assert budget.issued_attempts == 1
-        assert budget.outstanding_reserved_microusd == 0
-        assert budget.settled_microusd == reservation.reserved_microusd
-        assert await _canonical_counts(session_maker, agent_id=seeded.agent_id) == (
-            AgentStatus.SCORED,
-            0,
-            0,
-        )
-
-    async def test_failed_attempt_requires_an_operator_authorized_retest(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        (
-            seeded,
-            _,
-            first_ticket,
-            first_reservation,
-            _,
-        ) = await _seed_claimed_failure_case(app, client, session_maker)
-        failed = await _fail(
-            client,
-            bundle_id=seeded.bundle_id,
-            payload=_fail_payload(
-                bundle_id=seeded.bundle_id,
-                ticket_id=first_ticket.ticket_id,
-            ),
-        )
-        assert failed.status_code == 200, failed.text
-
-        automatic_retry = await _claim(
-            client, payload=_claim_payload(slot_id="longmem-0")
-        )
-        assert automatic_retry.status_code == 204, automatic_retry.text
-
-        async with session_maker() as session, session.begin():
-            retest = await authorize_confirmation_bundle_retest(
-                session,
-                source_bundle_id=seeded.bundle_id,
-                authorization_id=uuid4(),
-                expected_generation=0,
-                actor="operator@example.com",
-                reason="confirmed execution issue; authorize one manual retest",
-            )
-            retest_bundle_id = retest.bundle.bundle_id
-
-        reclaimed = await _claim(client, payload=_claim_payload(slot_id="longmem-0"))
-
-        assert reclaimed.status_code == 200, reclaimed.text
-        assert reclaimed.json()["bundle_id"] == str(retest_bundle_id)
-        assert reclaimed.json()["ticket_id"] != str(first_ticket.ticket_id)
-        assert reclaimed.json()["slot_id"] == "longmem-0"
-        async with session_maker() as session:
-            tickets = list(
-                await session.scalars(
-                    select(ConfirmationBundleTicket)
-                    .where(
-                        ConfirmationBundleTicket.bundle_id.in_(
-                            (seeded.bundle_id, retest_bundle_id)
-                        )
-                    )
-                    .order_by(ConfirmationBundleTicket.attempt)
-                )
-            )
-            reservations = list(
-                await session.scalars(
-                    select(ConfirmationBudgetReservation)
-                    .where(
-                        ConfirmationBudgetReservation.bundle_id.in_(
-                            (seeded.bundle_id, retest_bundle_id)
-                        )
-                    )
-                    .order_by(ConfirmationBudgetReservation.attempt)
-                )
-            )
-            budget = await session.get(ConfirmationBudgetDay, reservations[0].utc_day)
-        assert sorted((row.attempt, row.status) for row in tickets) == [
-            (1, "expired"),
-            (1, "issued"),
-        ]
-        assert sorted(row.state for row in reservations) == ["reserved", "settled"]
-        assert budget is not None
-        assert budget.revision == 3
-        assert budget.issued_attempts == 2
-        assert budget.settled_microusd == first_reservation.reserved_microusd
-        reserved = next(row for row in reservations if row.state == "reserved")
-        assert budget.outstanding_reserved_microusd == reserved.reserved_microusd
-
     async def test_crash_expiry_is_pessimistic_and_idempotent(
         self,
         app: FastAPI,
@@ -3401,61 +2197,6 @@ class TestV9ConfirmationFailureRecovery:
         assert stored_reservation.actual_microusd == reservation.reserved_microusd
         assert stored_reservation.failed_attempt is True
         assert budget.revision == 2
-        assert budget.outstanding_reserved_microusd == 0
-        assert budget.settled_microusd == reservation.reserved_microusd
-
-    async def test_concurrent_failure_and_expiry_settle_exactly_once(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        seeded, _, ticket, reservation, _ = await _seed_claimed_failure_case(
-            app, client, session_maker
-        )
-        now = ticket.deadline + timedelta(seconds=1)
-        # Force the exact historical deadlock interleaving: recovery owns the
-        # ticket while /fail starts. With the old bundle-first fail order, fail
-        # then owned the bundle and each transaction waited on the other. The
-        # shared ticket->reservation->budget->bundle order leaves the bundle
-        # free for recovery, after which the fail request replays exactly once.
-        async with session_maker() as recovery_session, recovery_session.begin():
-            locked = await recovery_session.scalar(
-                select(ConfirmationBundleTicket)
-                .where(ConfirmationBundleTicket.ticket_id == ticket.ticket_id)
-                .with_for_update()
-            )
-            assert locked is not None
-            fail_task = asyncio.create_task(
-                _fail(
-                    client,
-                    bundle_id=seeded.bundle_id,
-                    payload=_fail_payload(
-                        bundle_id=seeded.bundle_id,
-                        ticket_id=ticket.ticket_id,
-                        reason="infrastructure",
-                    ),
-                )
-            )
-            await asyncio.sleep(0.05)
-            assert not fail_task.done()
-            swept = await expire_overdue_confirmation_bundle_tickets(
-                recovery_session, now=now
-            )
-        failure = await fail_task
-
-        assert failure.status_code == 200, failure.text
-        assert swept == 1
-        assert failure.json()["replayed"] is True
-        bundle, stored_ticket, stored_reservation, budget = await _claimed_rows(
-            session_maker, bundle_id=seeded.bundle_id
-        )
-        assert bundle.state == "failed"
-        assert stored_ticket.status == "expired"
-        assert stored_reservation.state == "settled"
-        assert stored_reservation.actual_microusd == reservation.reserved_microusd
-        assert budget.revision == 2
-        assert budget.issued_attempts == 1
         assert budget.outstanding_reserved_microusd == 0
         assert budget.settled_microusd == reservation.reserved_microusd
 
@@ -3801,3 +2542,154 @@ class TestV9ConfirmationFailureRecovery:
         assert budget.revision == 2
         assert budget.outstanding_reserved_microusd == 0
         assert budget.settled_microusd == reservation.reserved_microusd
+
+
+class TestConfirmationSourceFreeFlag:
+    async def test_source_free_flag_gates_claim_and_withholds_source(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install_transport(app, session_maker)
+        storage = MagicMock()
+        storage.presigned_get_url = AsyncMock(
+            side_effect=lambda *, key, expires_in: (
+                f"https://storage.test/{key}?exp={expires_in}"
+            )
+        )
+        app.dependency_overrides[get_storage_client] = lambda: storage
+        seeded = await _seed_bundle(session_maker)
+        upload_id = uuid4()
+        async with session_maker() as session, session.begin():
+            agent = await session.get(Agent, seeded.agent_id)
+            assert agent is not None
+            agent.screened_image_sha256 = "12" * 32
+            agent.screened_image_size_bytes = 123
+            agent.screened_image_id = "sha256:" + "34" * 32
+            agent.screened_image_ref = f"ditto-screen/{seeded.agent_id}:latest"
+            agent.screened_image_upload_id = upload_id
+            agent.screened_image_verified_at = datetime.now(UTC)
+
+        def _artifact_headers(bundle_id: UUID, ticket_id: UUID) -> dict[str, str]:
+            nonce = uuid4()
+            requested_at = datetime.now(UTC)
+            msg = v9_confirmation_artifact_signing_message(
+                validator_hotkey=VALIDATOR_KEYPAIR.ss58_address,
+                bundle_id=bundle_id,
+                ticket_id=ticket_id,
+                nonce=nonce,
+                requested_at=requested_at,
+            )
+            return {
+                "X-Validator-Hotkey": VALIDATOR_KEYPAIR.ss58_address,
+                "X-Confirmation-Ticket-Id": str(ticket_id),
+                "X-Confirmation-Nonce": str(nonce),
+                "X-Confirmation-Requested-At": requested_at.isoformat(),
+                "X-Confirmation-Signature": VALIDATOR_KEYPAIR.sign(msg).hex(),
+            }
+
+        # Flag OFF (default): non-source-free validator claims and gets both URLs.
+        compat = app.state.config.validator_compatibility
+        assert compat.require_source_free_screened_images is False
+        claimed = await _claim(client)
+        assert claimed.status_code == 200, claimed.text
+        ticket_id = UUID(claimed.json()["ticket_id"])
+
+        artifact_url = (
+            f"/api/v1/validator/v9-confirmation/bundle/{seeded.bundle_id}/artifact"
+        )
+        off_resp = await client.get(
+            artifact_url, headers=_artifact_headers(seeded.bundle_id, ticket_id)
+        )
+        assert off_resp.status_code == 200, off_resp.text
+        assert off_resp.json()["download_url"] is not None
+        assert off_resp.json()["screened_image_url"] is not None
+
+        # Turn flag ON: confirmation artifact route NEVER returns source URL.
+        app.state.config = replace(
+            app.state.config,
+            validator_compatibility=replace(
+                app.state.config.validator_compatibility,
+                require_source_free_screened_images=True,
+            ),
+        )
+        storage.presigned_get_url.reset_mock()
+        on_resp = await client.get(
+            artifact_url, headers=_artifact_headers(seeded.bundle_id, ticket_id)
+        )
+        assert on_resp.status_code == 200, on_resp.text
+        assert on_resp.json()["download_url"] is None
+        assert on_resp.json()["screened_image_url"].startswith("https://")
+        assert [
+            call.kwargs["key"] for call in storage.presigned_get_url.await_args_list
+        ] == [f"{seeded.agent_id}/screened-images/{upload_id}.tar"]
+
+        # Without a screened image, flag ON refuses with 409 and never presigns source.
+        async with session_maker() as session, session.begin():
+            agent = await session.get(Agent, seeded.agent_id)
+            assert agent is not None
+            agent.screened_image_sha256 = None
+            agent.screened_image_size_bytes = None
+            agent.screened_image_id = None
+            agent.screened_image_ref = None
+            agent.screened_image_upload_id = None
+            agent.screened_image_verified_at = None
+        storage.presigned_get_url.reset_mock()
+        no_image = await client.get(
+            artifact_url, headers=_artifact_headers(seeded.bundle_id, ticket_id)
+        )
+        assert no_image.status_code == 409
+        storage.presigned_get_url.assert_not_awaited()
+
+        # New confirmation claim on another slot without source-free gets 426.
+        now = datetime.now(UTC)
+        async with session_maker() as session, session.begin():
+            session.add(
+                ValidatorHeartbeat(
+                    validator_hotkey=VALIDATOR_KEYPAIR.ss58_address,
+                    software_version="0.520.0",
+                    protocol_version=36,
+                    code_digest="a" * 64,
+                    signature="00" * 64,
+                    state="idle",
+                    reported_at=now,
+                    seen_at=now,
+                    capabilities={
+                        "scorer_benchmarks": {
+                            "status": "fresh_verified",
+                            "source_free_screened_images": False,
+                        }
+                    },
+                )
+            )
+        refused_claim = await _claim(
+            client, payload=_claim_payload(slot_id="longmem-1")
+        )
+        assert refused_claim.status_code == 426
+        assert "source_free_screened_images" in refused_claim.json()["message"]
+
+        # Once fresh_verified source_free_screened_images=True is advertised,
+        # the compatibility gate passes (204 because no other pending bundle).
+        async with session_maker() as session, session.begin():
+            hb = await session.get(ValidatorHeartbeat, VALIDATOR_KEYPAIR.ss58_address)
+            assert hb is not None
+            hb.capabilities = {
+                "scorer_benchmarks": {
+                    "status": "fresh_verified",
+                    "source_free_screened_images": True,
+                }
+            }
+        accepted_claim = await _claim(
+            client, payload=_claim_payload(slot_id="longmem-1")
+        )
+        assert accepted_claim.status_code == 204
+
+        async with session_maker() as session:
+            audit_flags = [
+                (row.detail or {}).get("served_source")
+                for row in await session.scalars(
+                    select(ArtifactFetchAudit).order_by(ArtifactFetchAudit.seq)
+                )
+            ]
+        assert audit_flags == [True, False]

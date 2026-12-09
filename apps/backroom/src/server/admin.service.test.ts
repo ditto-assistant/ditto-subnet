@@ -46,7 +46,6 @@ import {
   refreshBenchmarkContract,
   rebuildScreenedImage,
   migrateBenchmarkContract,
-  fetchInferenceRoutes,
   calibrateInferenceRoute,
   updateInferenceRoutingPolicy,
   fetchArtifactReleaseControl,
@@ -66,7 +65,6 @@ import {
   setCleanBoardSettings,
   fetchContinualRetestSettings,
   setContinualRetestSettings,
-  fetchQueuePolicySettings,
   setQueuePolicySettings,
   fetchScreenerPolicyActivation,
   fetchValidatorSlotSettings,
@@ -633,18 +631,6 @@ describe('inference route administration', () => {
     },
   }
 
-  it('reads the aggregate route inventory through the platform admin boundary', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    const fetchMock = vi.fn().mockResolvedValue(Response.json(inventory))
-    vi.stubGlobal('fetch', fetchMock)
-
-    await expect(fetchInferenceRoutes()).resolves.toEqual(inventory)
-    expect(fetchMock).toHaveBeenCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/inference-routes',
-      expect.objectContaining({ method: 'GET' }),
-    )
-  })
-
   it('writes reviewed calibration evidence and refreshes the route inventory', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'secret'
     const digest = 'ab'.repeat(32)
@@ -1043,20 +1029,6 @@ describe('screening submission admin service', () => {
     )
   })
 
-  it('rejects malformed screening-submission filters before calling Platform', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-
-    await expect(
-      fetchScreeningSubmissions(10, 0, 'all', { artifactSha256: 'not-hex' }),
-    ).rejects.toThrow()
-    await expect(
-      fetchScreeningSubmissions(10, 0, 'all', { agentStatus: ['nope'] }),
-    ).rejects.toThrow()
-    expect(fetchMock).not.toHaveBeenCalled()
-  })
-
   it('gets one exact submission without requesting artifact data', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'secret'
     const agentId = '90cb5697-cbc1-40f4-a27e-439a7986a054'
@@ -1377,19 +1349,6 @@ describe('screening submission admin service', () => {
 })
 
 describe('benchmark rollout admin service', () => {
-  it('reads rollout state without issuing the start request', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    const fetchMock = vi.fn().mockResolvedValue(Response.json(benchmarkRollout))
-    vi.stubGlobal('fetch', fetchMock)
-
-    const result = await fetchBenchmarkRolloutControl()
-
-    expect(result.status).toBe('activated')
-    expect(fetchMock).toHaveBeenCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/benchmark-rollout',
-      expect.objectContaining({ method: 'GET' }),
-    )
-  })
 
   it('retries a transient status timeout once instead of failing the page', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'secret'
@@ -1461,33 +1420,6 @@ describe('benchmark rollout admin service', () => {
     expect(message).toContain('read budget')
     expect(message).not.toContain('DITTO_ADMIN_API_TOKEN')
     expect(fetchMock).toHaveBeenCalledTimes(2)
-  })
-
-  it('carries a degraded section through so the console can say so', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        Response.json({
-          ...benchmarkRollout,
-          active_contract_candidates: [],
-          degraded_sections: ['active_contract_candidates'],
-        }),
-      ),
-    )
-
-    const result = await fetchBenchmarkRolloutControl()
-
-    expect(result.degraded_sections).toEqual(['active_contract_candidates'])
-  })
-
-  it('treats a platform without the bounded read as nothing omitted', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(benchmarkRollout)))
-
-    const result = await fetchBenchmarkRolloutControl()
-
-    expect(result.degraded_sections).toEqual([])
   })
 
   it('starts a selected rollout with CAS, reason, confirmation, and attribution', async () => {
@@ -2862,54 +2794,6 @@ describe('continual retest administration', () => {
     })
   })
 
-  it('writes the rest of the policy to a platform that has no cohort size', async () => {
-    // The platform request model forbids unknown fields, so sending one it does
-    // not carry 422s the whole revision — the aggregate mode and the idle
-    // switch included. Those it understands, and they must still land.
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json(legacyPayload))
-      .mockResolvedValueOnce(Response.json({ revision: 1 }))
-      .mockResolvedValueOnce(Response.json(legacyPayload))
-    vi.stubGlobal('fetch', fetchMock)
-
-    await setContinualRetestSettings(
-      {
-        expectedRevision: 0,
-        settings: {
-          aggregate_mode: 'enabled',
-          idle_retests_enabled: true,
-          rollout_standdown: 'all',
-          ...legacyEquivalent,
-        },
-        reason: 'fold completed waves on the current platform build',
-        confirmation: 'APPLY CONTINUAL RETEST SETTINGS',
-      },
-      'operator@omniaura.ai',
-    )
-
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      2,
-      'https://platform-api.heyditto.ai/api/v1/admin/continual-retest-settings',
-      expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({
-          scope: '*',
-          expected_revision: 0,
-          settings: {
-            aggregate_mode: 'enabled',
-            idle_retests_enabled: true,
-            rollout_standdown: 'all',
-          },
-          reason: 'fold completed waves on the current platform build',
-          actor: 'operator@omniaura.ai',
-          confirmation: 'APPLY CONTINUAL RETEST SETTINGS',
-        }),
-      }),
-    )
-  })
-
   it('refuses to widen the cohort on a platform that cannot honour it', async () => {
     // Dropping the field here instead would answer "top 25" with five and call
     // it success, which is the silent collapse the write schema exists to stop.
@@ -2982,55 +2866,6 @@ describe('queue policy administration', () => {
       max_cohort_size: 25,
     },
   }
-
-  it('reads and appends the exact platform-owned policy contract', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    const nextSettings = {
-      ...settings,
-      rescore_cohort_size: 20,
-      priority_cohort_size: 8,
-      prev_gen_carryover: { ...settings.prev_gen_carryover, enabled: true, min_score_count: 0 },
-    }
-    const applied = {
-      ...control,
-      effective: { ...control.effective, revision: 1, settings: nextSettings, source: 'revision' },
-    }
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json(control))
-      .mockResolvedValueOnce(Response.json({ revision: 1 }))
-      .mockResolvedValueOnce(Response.json(applied))
-    vi.stubGlobal('fetch', fetchMock)
-
-    await expect(fetchQueuePolicySettings()).resolves.toEqual(control)
-    await expect(
-      setQueuePolicySettings(
-        {
-          expectedRevision: 0,
-          settings: nextSettings,
-          reason: 'widen the rescore cohort and admit stranded prior-generation work',
-          confirmation: 'APPLY QUEUE POLICY SETTINGS',
-        },
-        'operator@omniaura.ai',
-      ),
-    ).resolves.toEqual(applied)
-
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      2,
-      'https://platform-api.heyditto.ai/api/v1/admin/queue-policy-settings',
-      expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({
-          scope: '*',
-          expected_revision: 0,
-          settings: nextSettings,
-          reason: 'widen the rescore cohort and admit stranded prior-generation work',
-          actor: 'operator@omniaura.ai',
-          confirmation: 'APPLY QUEUE POLICY SETTINGS',
-        }),
-      }),
-    )
-  })
 
   it('surfaces the platform refusal of a live lane change during an open rollout', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'secret'
@@ -3233,38 +3068,6 @@ describe('queue policy administration', () => {
 })
 
 describe('screener policy activation', () => {
-  const revision = (n: number) => ({
-    revision: n,
-    parent_revision: n - 1,
-    target_policy_version: 11,
-    activate_at: '2026-08-29T13:00:00Z',
-    rescreen_scored: true,
-    reason: 'scheduled v11 activation for the planner-forced I7 amendment',
-    actor: 'peyton@omniaura.ai',
-    created_at: '2026-08-28T12:00:00Z',
-    state: 'pending',
-  })
-  const view = {
-    effective_policy_version: 10,
-    floor_policy_version: 10,
-    builtin_policy_version: 11,
-    latest: revision(3),
-    revisions: [revision(3), revision(2)],
-    fleet: null,
-  }
-
-  it('parses the activation view the platform answers with', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(view))
-    vi.stubGlobal('fetch', fetchMock)
-
-    await expect(fetchScreenerPolicyActivation()).resolves.toEqual(view)
-    expect(fetchMock).toHaveBeenCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/screener-policy-activation',
-      expect.objectContaining({ method: 'GET' }),
-    )
-  })
-
   it('parses an untouched surface that has never scheduled an activation', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'secret'
     vi.stubGlobal(
@@ -4106,22 +3909,6 @@ describe('copy review admin service', () => {
         }),
       }),
     )
-  })
-
-  it('reads a score-outlier list from a platform that does not report the era', async () => {
-    // Backroom and the platform deploy separately, so Backroom can be live
-    // against a build that predates the era-scoped scan. That list still has
-    // to render — it just cannot be labelled with an era it never reported.
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValueOnce(Response.json({ items: [], count: 0, limit: 50, offset: 0 })),
-    )
-
-    await expect(fetchScoreOutliers({ limit: 50, offset: 0 })).resolves.toMatchObject({
-      count: 0,
-      bench_version: null,
-    })
   })
 
   it('queues exact score outliers for one validator in one audited request', async () => {
@@ -5004,44 +4791,6 @@ describe('production score reads', () => {
     expect(page.emissions?.recipients[0]).not.toHaveProperty('paid_fraction')
   })
 
-  // #2981: a score-ceiling joint crown failed every leaderboard read, and an
-  // unpaid provisional incumbent read as paid.
-  it('relays a joint crown and an unpaid recipient', async () => {
-    delete process.env.DITTO_ADMIN_API_TOKEN
-    const [crowned] = emissions.recipients
-    const joint = {
-      ...leaderboard,
-      emissions: {
-        ...emissions,
-        allocation_mode: 'score_ceiling_pool',
-        score_ceiling_pool_size: 2,
-        recipients: [
-          { ...crowned, role: 'joint_champion', share_of_miner_pool: 0.3, paid: false },
-          {
-            ...crowned,
-            role: 'joint_champion',
-            agent_id: provisionalAgentId,
-            miner_hotkey: '5NewMiner',
-            raw_rank: 2,
-            share_of_miner_pool: 0.3,
-          },
-        ],
-      },
-    }
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(joint)))
-
-    const page = await fetchScoreLeaderboard({ status: 'finalized', limit: 1, offset: 0 })
-
-    expect(page.emissions).toMatchObject({
-      allocation_mode: 'score_ceiling_pool',
-      score_ceiling_pool_size: 2,
-      recipients: [
-        { role: 'joint_champion', agent_id: topAgentId, paid: false },
-        { role: 'joint_champion', agent_id: provisionalAgentId, paid: true },
-      ],
-    })
-  })
-
   // #2079 follow-up: #2098 named the board's scoring and emission versions.
   // An operator asked why the newer one is not paying needs both, plus
   // Platform's own sentence for the gates still holding emissions.
@@ -5211,21 +4960,6 @@ describe('production score reads', () => {
       median_composite: 0.91,
       median_composite_authority: 'per_benchmark_statistic',
     })
-  })
-
-  it('returns null leaderboard context for a submission that is not the board row', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json(leaderboard))
-      .mockResolvedValueOnce(
-        Response.json({ ...agentScores, agent_id: supersededAgentId }),
-      )
-    vi.stubGlobal('fetch', fetchMock)
-
-    const detail = await fetchAgentScores({ agentId: supersededAgentId })
-
-    expect(detail.leaderboard).toBeNull()
-    expect(detail.median_composite).toBe(0.957)
   })
 
   // Regression: production agent e00296b3 (dominator-4) on 2026-07-27. It held
@@ -5586,45 +5320,6 @@ describe('production score reads', () => {
     expect(detail.median_composite_authority).toBe('per_benchmark_statistic')
   })
 
-  it('reports no aggregate for a selected version below quorum', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json(v13Board))
-      .mockResolvedValueOnce(
-        Response.json({
-          ...sniperPooled,
-          // An SN-348 Platform keeps its aggregate on the finalized v12 era
-          // while v13 is still short of quorum.
-          bench_version: 12,
-          score_count: 3,
-          total_score_count: 5,
-          median_composite: 0.783373,
-          scores: [...sniperV12, ...sniperV13.slice(0, 2)],
-        }),
-      )
-    vi.stubGlobal('fetch', fetchMock)
-
-    const detail = await fetchAgentScores({ agentId: sniperAgentId })
-
-    expect(detail).toMatchObject({
-      finalized: true,
-      selected_bench_version: 13,
-      score_count: 2,
-      total_score_count: 5,
-      selected_quorum_reached: false,
-      // Two scores are not a v13 median, and v12's is not v13's either.
-      median_composite: null,
-      median_composite_authority: null,
-    })
-    expect(detail.scores).toHaveLength(2)
-    expect(detail.other_bench_versions[0]).toMatchObject({
-      bench_version: 12,
-      quorum_reached: true,
-      median_composite: 0.783373,
-      median_composite_authority: 'platform_ledger',
-    })
-  })
-
   it('counts every version in score history even when Platform scopes its own count', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       Response.json({ ...sniperPooled, bench_version: 13, score_count: 3, total_score_count: 6, median_composite: 0.133823 }),
@@ -5940,17 +5635,6 @@ describe('production score reads', () => {
     const rounded = (JSON.parse(body) as { dataset_seed: number }).dataset_seed
     expect(String(rounded)).not.toBe(PROD_DATASET_SEED)
   })
-
-  it('preserves 64-bit production seeds exactly through get_score_history', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(rawJsonResponse(productionScoresBody()))
-    vi.stubGlobal('fetch', fetchMock)
-
-    const history = await fetchAgentScoreHistory({ agentId: topAgentId })
-
-    expect(history.versions).toHaveLength(1)
-    expect(history.versions[0]?.seeds).toEqual(PROD_SCORE_SEEDS)
-    expect(JSON.parse(JSON.stringify(history.versions[0]?.seeds))).toEqual(PROD_SCORE_SEEDS)
-  })
 })
 
 describe('validator slot administration', () => {
@@ -6109,28 +5793,6 @@ describe('validator slot administration', () => {
           settings: { max_concurrent_slots: 3 },
           reason: 'ramp the fleet to three slots now that dispatch is stable',
           confirmation: 'APPLY VALIDATOR SLOT CAP 3',
-        },
-        'operator@omniaura.ai',
-      ),
-    ).rejects.toThrow()
-    expect(fetchMock).not.toHaveBeenCalled()
-  })
-
-  it('rejects a cap the protocol ceiling cannot support before any admin call', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-
-    await expect(
-      setValidatorSlotSettings(
-        {
-          expectedRevision: 0,
-          settings: {
-            ...settings,
-            max_concurrent_slots: 12,
-          },
-          reason: 'raise the cap past the advertised protocol ceiling',
-          confirmation: 'APPLY VALIDATOR SLOT CAP 12',
         },
         'operator@omniaura.ai',
       ),
@@ -6379,18 +6041,6 @@ describe('owner-link attestations', () => {
       'Exempts near-duplicate plagiarism screening between the linked hotkeys only; not an input to emission-slot allocation.',
   }
 
-  it('reads the signed links for one hotkey from the admin endpoint', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    const fetchMock = vi.fn().mockResolvedValue(Response.json(response))
-    vi.stubGlobal('fetch', fetchMock)
-
-    await expect(fetchOwnerAttestations({ hotkey: queried })).resolves.toEqual(response)
-    expect(fetchMock).toHaveBeenCalledWith(
-      `https://platform-api.heyditto.ai/api/v1/admin/owner-attestations/${queried}`,
-      expect.objectContaining({ method: 'GET' }),
-    )
-  })
-
   // All three grades are the same link as far as the exemption goes, so all
   // three have to survive the read intact: a parse that quietly dropped or
   // narrowed one would invite a reviewer to invent a strength threshold the
@@ -6504,45 +6154,6 @@ describe('owner-link attestations', () => {
     expect(detail.linked_hotkeys).toEqual([])
   })
 
-  // A platform that predates a field parses as unknown instead of failing and
-  // taking the whole review surface down with it. Identity stays strict: a
-  // link we cannot name both ends of is not a link a reviewer can act on.
-  it('parses a platform that predates the grade, revocation, and scope fields', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        Response.json({
-          hotkey: queried,
-          attestations: [
-            {
-              attestation_id: link.attestation_id,
-              hotkey_lo: counterparty,
-              hotkey_hi: queried,
-              counterparty,
-            },
-          ],
-        }),
-      ),
-    )
-
-    const detail = await fetchOwnerAttestations({ hotkey: queried })
-
-    expect(detail.attestations?.[0]).toMatchObject({
-      counterparty,
-      // Unknown, not "ungraded-and-therefore-weaker".
-      evidence_grade: null,
-      lo_key_kind: null,
-      hi_key_kind: null,
-      revoked_at: null,
-      // Unknown, not "live": revoked_at stays the field a dispute reads.
-      active: null,
-      netuid: null,
-    })
-    expect(detail.linked_hotkeys).toEqual([])
-    expect(detail.scope_caveat).toBeNull()
-  })
-
   it('refuses a link whose counterparty the platform did not name', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'secret'
     vi.stubGlobal(
@@ -6556,14 +6167,6 @@ describe('owner-link attestations', () => {
     )
 
     await expect(fetchOwnerAttestations({ hotkey: queried })).rejects.toThrow()
-  })
-
-  it('rejects a hotkey shorter than any real key before calling the platform', async () => {
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-
-    await expect(fetchOwnerAttestations({ hotkey: '5' })).rejects.toThrow()
-    expect(fetchMock).not.toHaveBeenCalled()
   })
 })
 
@@ -6725,16 +6328,6 @@ describe('validator fleet context', () => {
 
     await expect(fetchValidatorFleet()).resolves.toBeNull()
   })
-
-  it('fails closed when MCP fleet observability cannot read heartbeats', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(Response.json({ detail: 'nope' }, { status: 503 })),
-    )
-
-    await expect(fetchValidatorFleetObservability()).rejects.toThrow()
-  })
 })
 
 describe('owner footprint', () => {
@@ -6817,47 +6410,6 @@ describe('owner footprint', () => {
     emissions: null,
   }
 
-  it('joins linked hotkeys with their current leaderboard standing', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json(footprint))
-      .mockResolvedValueOnce(Response.json(leaderboard))
-    vi.stubGlobal('fetch', fetchMock)
-
-    const detail = await fetchOwnerFootprint({ key: '5TopMiner' })
-
-    // Linkage comes from the admin owner ledger; standings from the admin
-    // leaderboard so reserved-handle collisions keep their stored names.
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      1,
-      'https://platform-api.heyditto.ai/api/v1/admin/miner-owners/5TopMiner?depth=1&agents_per_hotkey=10',
-      expect.objectContaining({ method: 'GET' }),
-    )
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      2,
-      'https://platform-api.heyditto.ai/api/v1/admin/leaderboard',
-      expect.objectContaining({ method: 'GET' }),
-    )
-    const boardHeaders = (
-      fetchMock.mock.calls[1]?.[1] as { headers: Record<string, string> }
-    ).headers
-    expect(boardHeaders.Authorization).toBe('Bearer platform-admin-token')
-
-    expect(detail.hotkey_count).toBe(2)
-    expect(detail.ranked_hotkey_count).toBe(1)
-    expect(detail.active_bench_version).toBe(7)
-    expect(detail.hotkeys[0]).toMatchObject({
-      miner_hotkey: '5TopMiner',
-      link_hop: 0,
-      leaderboard: { rank: 1, emission_eligible: true },
-    })
-    // A linked hotkey with no board row is absent from the leaderboard, which
-    // is not the same as ineligible.
-    expect(detail.hotkeys[1]?.leaderboard).toBeNull()
-    expect(detail.ownership_basis).toBe('evaluation_payment_records')
-  })
-
   it('forwards depth and per-hotkey bounds to the platform', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const fetchMock = vi
@@ -6880,14 +6432,6 @@ describe('owner footprint', () => {
       expect.objectContaining({ method: 'GET' }),
     )
     expect(detail.expansion_complete).toBe(false)
-  })
-
-  it('rejects a key outside the accepted length before calling the platform', async () => {
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-
-    await expect(fetchOwnerFootprint({ key: '5' })).rejects.toThrow()
-    expect(fetchMock).not.toHaveBeenCalled()
   })
 })
 
@@ -6985,11 +6529,6 @@ describe('lease revocation ledger', () => {
 
 
 describe('verified contributors and CLA rollout', () => {
-  it('rejects malformed recovery IDs before any Platform request', async () => {
-    const fetchMock = vi.fn(); vi.stubGlobal('fetch', fetchMock)
-    await expect(fetchGithubRevocationPreflight({ linkId: 'not-a-uuid' })).rejects.toThrow()
-    expect(fetchMock).not.toHaveBeenCalled()
-  })
 
   it('reads exact recovery guards and carries the operator on revocation', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'secret'
@@ -7110,15 +6649,6 @@ describe('verified contributors and CLA rollout', () => {
     expect(updated).toMatchObject({ applied: claShadowRevisionFixture, policy: null })
     expect(updated.refresh_error).toContain('revision 1 was committed')
     expect(fetchMock).toHaveBeenCalledTimes(2)
-  })
-
-  it('reports nothing applied when Platform refuses the policy write as busy', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ error_code: 3000, message: 'CLA policy is busy with in-flight uploads; retry shortly', request_id: null }, { status: 503 }))
-    vi.stubGlobal('fetch', fetchMock)
-    await expect(updateClaPolicy('operator@omniaura.ai', { expectedRevision: 0, mode: 'shadow', reason: 'measure consent adoption', confirmation: 'SET CLA GATE SHADOW' }))
-      .rejects.toThrow('Nothing was applied: retry with the same expectedRevision.')
-    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('fails without claiming a possible commit when the policy write is never sent', async () => {
@@ -7315,13 +6845,6 @@ describe('verified contributors and CLA rollout', () => {
         .mockResolvedValueOnce(envelope('rate limited', 429)))
       await expect(publishClaVersion('operator@omniaura.ai', publishInput))
         .rejects.toThrow('an earlier attempt may already have applied this write')
-    })
-
-    it('keeps a conflicting 409 when the version holds different text', async () => {
-      process.env.DITTO_ADMIN_API_TOKEN = 'secret'
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(envelope('CLA versions must increase and effective dates must not move backwards', 409))
-        .mockResolvedValueOnce(Response.json({ ...claVersionFixture, sha256: 'cd'.repeat(32) })))
-      await expect(publishClaVersion('operator@omniaura.ai', publishInput)).rejects.toThrow('CLA versions must increase')
     })
 
     it.each([

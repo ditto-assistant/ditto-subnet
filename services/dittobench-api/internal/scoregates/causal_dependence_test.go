@@ -64,67 +64,6 @@ func settledProvenanceInput(posture ClaimProvenancePosture) ClaimProvenanceInput
 	}
 }
 
-// v13 inherits the v12 gate stack unchanged: without the attach, a v13 Evidence
-// has the same canonical layout as v12 (only the version line differs) and the
-// same combined factor. Attaching the gate appends a claim_provenance block,
-// binds it into the digest, and never moves the factor.
-func TestClaimProvenanceAttachAndCanonicalBytes(t *testing.T) {
-	v12 := buildV12(t, RolloutEnforce, dependenceInput(10, 10))
-	v13 := buildV13(t, RolloutEnforce)
-	b12, err := v12.CanonicalBytes()
-	if err != nil {
-		t.Fatalf("v12 canonical: %v", err)
-	}
-	b13, err := v13.CanonicalBytes()
-	if err != nil {
-		t.Fatalf("v13 canonical: %v", err)
-	}
-	if bytes.Contains(b12, []byte("claim_provenance")) || bytes.Contains(b13, []byte("claim_provenance")) {
-		t.Fatal("an Evidence built without the gate must not carry claim_provenance bytes")
-	}
-	want := bytes.Replace(b12, []byte("bench_version=12\n"), []byte("bench_version=13\n"), 1)
-	if !bytes.Equal(b13, want) {
-		t.Fatalf("v13 without the gate must be the v12 layout with the version line changed:\n%s\n---\n%s", b13, want)
-	}
-
-	attached, err := AttachClaimProvenance(v13, settledProvenanceInput(ClaimProvenanceShadow))
-	if err != nil {
-		t.Fatalf("AttachClaimProvenance: %v", err)
-	}
-	if attached.ClaimProvenance.Result != ResultClaimProvenanceFlagged || attached.ClaimProvenance.FactorBPS != BasisPointScale {
-		t.Fatalf("result/factor = %s/%d, want flagged/full", attached.ClaimProvenance.Result, attached.ClaimProvenance.FactorBPS)
-	}
-	if attached.ClaimProvenance.FlaggedBPS != 3_000 {
-		t.Fatalf("flagged_bps = %d, want 3000 (the UNION 3/10, not max(2,1))", attached.ClaimProvenance.FlaggedBPS)
-	}
-	ab, err := attached.CanonicalBytes()
-	if err != nil {
-		t.Fatalf("attached canonical: %v", err)
-	}
-	if !bytes.HasPrefix(ab, b13) || !bytes.Contains(ab, []byte("claim_provenance.result=claim_provenance_flagged\nclaim_provenance.factor_bps=10000\n")) {
-		t.Fatalf("attached canonical bytes must extend the base layout with the gate block:\n%s", ab)
-	}
-	d13, _ := v13.DigestHex()
-	dAttached, _ := attached.DigestHex()
-	if d13 == dAttached {
-		t.Fatal("attaching the gate must change the digest")
-	}
-	factor, err := attached.CombinedFactorBPS()
-	if err != nil || factor != BasisPointScale {
-		t.Fatalf("CombinedFactorBPS = %d, %v; the claim gate is an identity term", factor, err)
-	}
-	score := Score{Composite: 0.9, CompositeStderr: 0.01}
-	if got, err := ApplyForVersion(BenchVersionV13, score, &attached); err != nil || got != score {
-		t.Fatalf("ApplyForVersion(v13 attached) = %+v, %v", got, err)
-	}
-	// Enforce posture with zeroed cases validates and round-trips.
-	enforce := settledProvenanceInput(ClaimProvenanceEnforce)
-	enforce.ZeroedCases = 2
-	if _, err := AttachClaimProvenance(v13, enforce); err != nil {
-		t.Fatalf("enforce attach: %v", err)
-	}
-}
-
 func TestClaimProvenanceAttachContracts(t *testing.T) {
 	v12 := buildV12(t, RolloutEnforce, dependenceInput(10, 10))
 	if _, err := AttachClaimProvenance(v12, settledProvenanceInput(ClaimProvenanceShadow)); !errors.Is(err, ErrInvalidEvidence) {

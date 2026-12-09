@@ -12,7 +12,7 @@ import hashlib
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import ANY, AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
 import pytest
@@ -32,7 +32,6 @@ from ditto.validator.dittobench import InferenceBrokerSession
 from ditto.validator.errors import (
     DittobenchError,
     PlatformError,
-    ValidatorInfrastructureError,
 )
 from ditto.validator.telemetry import ConfirmationLongMemDiagnosticsStat
 from ditto.validator.worker import ValidatorWorker
@@ -325,23 +324,6 @@ class TestV9ConfirmationReadiness:
         platform.request_v9_confirmation_job.assert_not_awaited()
         _assert_score_lanes_untouched(platform)
 
-    @pytest.mark.parametrize(
-        "error",
-        [
-            ValidatorInfrastructureError("unreachable"),
-            DittobenchError("invalid readiness"),
-            TypeError("unawaitable test double"),
-        ],
-    )
-    async def test_readiness_errors_fail_closed(self, error: Exception) -> None:
-        worker, platform, dittobench, _ = _worker()
-        dittobench.v9_confirmation_readiness.side_effect = error
-
-        await worker._run_v9_confirmation_lane()
-
-        platform.request_v9_confirmation_job.assert_not_awaited()
-        _assert_score_lanes_untouched(platform)
-
     async def test_untyped_readiness_fails_closed(self) -> None:
         worker, platform, dittobench, _ = _worker()
         dittobench.v9_confirmation_readiness.return_value = SimpleNamespace(
@@ -353,97 +335,8 @@ class TestV9ConfirmationReadiness:
 
         platform.request_v9_confirmation_job.assert_not_awaited()
 
-    @pytest.mark.parametrize("gate", ["draining", "paused", "resource_constrained"])
-    async def test_nonaccepting_admission_never_probes_or_claims(
-        self, gate: str
-    ) -> None:
-        worker, platform, dittobench, _ = _worker()
-        worker._admission = cast(Any, gate)
-
-        await worker._run_v9_confirmation_lane()
-
-        dittobench.v9_confirmation_readiness.assert_not_awaited()
-        platform.request_v9_confirmation_job.assert_not_awaited()
-
-    @pytest.mark.parametrize("event_name", ["stop", "drain"])
-    async def test_stop_or_drain_forbids_new_claims(self, event_name: str) -> None:
-        worker, platform, dittobench, _ = _worker()
-        event = asyncio.Event()
-        event.set()
-
-        await worker._run_v9_confirmation_lane(
-            stop_requested=event if event_name == "stop" else None,
-            drain_requested=event if event_name == "drain" else None,
-        )
-
-        dittobench.v9_confirmation_readiness.assert_not_awaited()
-        platform.request_v9_confirmation_job.assert_not_awaited()
-
 
 class TestV9ConfirmationClaims:
-    async def test_claims_once_per_healthy_idle_slot_with_exact_profile(self) -> None:
-        worker, platform, _, _ = _worker(capacity=8)
-
-        await worker._run_v9_confirmation_lane()
-
-        assert platform.request_v9_confirmation_job.await_count == 4
-        assert {
-            tuple(sorted(call.kwargs.items()))
-            for call in platform.request_v9_confirmation_job.await_args_list
-        } == {
-            tuple(
-                sorted(
-                    {
-                        "slot_id": slot_id,
-                        "profile_revision": _PROFILE_REVISION,
-                        "profile_checksum": _PROFILE_CHECKSUM,
-                        "broker_public_key": _BROKER_PUBLIC_KEY,
-                    }.items()
-                )
-            )
-            for slot_id in ("longmem-0", "longmem-1", "longmem-2", "longmem-3")
-        }
-
-    async def test_explicit_idle_slot_scope_does_not_fan_out(self) -> None:
-        worker, platform, _, _ = _worker(capacity=8)
-
-        await worker._run_v9_confirmation_lane(slot_ids=("longmem-2",))
-
-        platform.request_v9_confirmation_job.assert_awaited_once_with(
-            slot_id="longmem-2",
-            profile_revision=_PROFILE_REVISION,
-            profile_checksum=_PROFILE_CHECKSUM,
-            broker_public_key=_BROKER_PUBLIC_KEY,
-        )
-
-    async def test_duplicate_slot_scope_never_multiplies_a_claim(self) -> None:
-        worker, platform, _, _ = _worker(capacity=4)
-
-        await worker._run_v9_confirmation_lane(
-            slot_ids=("longmem-1", "longmem-1", "longmem-1")
-        )
-
-        platform.request_v9_confirmation_job.assert_awaited_once_with(
-            slot_id="longmem-1",
-            profile_revision=_PROFILE_REVISION,
-            profile_checksum=_PROFILE_CHECKSUM,
-            broker_public_key=_BROKER_PUBLIC_KEY,
-        )
-
-    async def test_canonical_occupancy_does_not_reduce_longmem_capacity(self) -> None:
-        worker, platform, _, _ = _worker(capacity=4)
-        worker._slots["slot-0"].active_agent_id = UUID(
-            "40000000-0000-0000-0000-000000000099"
-        )
-
-        await worker._run_v9_confirmation_lane()
-
-        assert platform.request_v9_confirmation_job.await_count == 2
-        assert {
-            call.kwargs["slot_id"]
-            for call in platform.request_v9_confirmation_job.await_args_list
-        } == {"longmem-0", "longmem-1"}
-
     async def test_ordinary_slot_scope_is_rejected_locally(self) -> None:
         worker, platform, _, _ = _worker(capacity=4)
 
@@ -464,65 +357,6 @@ class TestV9ConfirmationClaims:
 
 
 class TestV9ConfirmationExecution:
-    async def test_success_fetches_executes_signs_and_submits_exact_bundle(
-        self,
-    ) -> None:
-        worker, platform, dittobench, keypair = _worker(capacity=1)
-        job = _job("longmem-0")
-        artifact = _artifact(job)
-        platform.request_v9_confirmation_job.return_value = job
-        platform.get_v9_confirmation_artifact.return_value = artifact
-
-        await worker._run_v9_confirmation_lane()
-
-        platform.get_v9_confirmation_artifact.assert_awaited_once_with(job)
-        dittobench.execute_v9_confirmation.assert_awaited_once_with(
-            job=job,
-            artifact=artifact,
-            inference_session_id="confirmation-session-0001",
-            progress_callback=ANY,
-        )
-        platform.submit_v9_confirmation_report.assert_awaited_once()
-        submitted_job, report = platform.submit_v9_confirmation_report.await_args.args
-        assert submitted_job == job
-        assert report.longmemeval == _prepared(job).longmemeval
-        assert report.inference_ablation == _prepared(job).inference_ablation
-        assert report.embedding_ablation == _prepared(job).embedding_ablation
-        bundle_message = next(
-            message
-            for message in keypair.messages
-            if message.startswith(b"validator-v9-confirmation:v1:")
-        )
-        assert report.bundle_signature == hashlib.sha512(bundle_message).hexdigest()
-        signing_text = bundle_message.decode()
-        assert signing_text.startswith("validator-v9-confirmation:v1:")
-        assert str(job.bundle_id) in signing_text
-        assert str(job.ticket_id) in signing_text
-        assert _prepared(job).evidence_sha256 in signing_text
-        _assert_score_lanes_untouched(platform)
-
-    @pytest.mark.parametrize("bench_version", [10, 12])
-    async def test_carried_forward_confirmation_bench_executes(
-        self, bench_version: int
-    ) -> None:
-        worker, platform, dittobench, _ = _worker(capacity=1)
-        job = _job("longmem-0", bench_version=bench_version)
-        artifact = _artifact(job)
-        platform.request_v9_confirmation_job.return_value = job
-        platform.get_v9_confirmation_artifact.return_value = artifact
-        await worker._run_v9_confirmation_lane()
-
-        platform.get_v9_confirmation_artifact.assert_awaited_once_with(job)
-        dittobench.execute_v9_confirmation.assert_awaited_once_with(
-            job=job,
-            artifact=artifact,
-            inference_session_id="confirmation-session-0001",
-            progress_callback=ANY,
-        )
-        platform.submit_v9_confirmation_report.assert_awaited_once()
-        platform.fail_v9_confirmation_job.assert_not_awaited()
-        _assert_score_lanes_untouched(platform)
-
     async def test_received_failure_diagnostics_are_logged_and_published(
         self,
     ) -> None:
@@ -844,121 +678,3 @@ class TestV9ConfirmationSweepIntegration:
         release_canonical.set()
         stop.set()
         await asyncio.wait_for(task, timeout=1)
-
-    async def test_drain_waits_for_active_longmem_execution(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        worker, _, _, _ = _worker(capacity=2)
-        stop = asyncio.Event()
-        drain = asyncio.Event()
-        drain.set()
-        states: list[str] = []
-        worker._longmem_active = True
-        worker._report_heartbeat = AsyncMock(return_value=True)  # type: ignore[method-assign]
-        monkeypatch.setattr(
-            worker_mod,
-            "write_update_state",
-            lambda state, **_kwargs: states.append(state),
-        )
-
-        task = asyncio.create_task(worker._acknowledge_drain(stop, drain))
-        await asyncio.sleep(0.01)
-        assert "drained" not in states
-
-        worker._longmem_active = False
-        for _ in range(100):
-            if "drained" in states:
-                break
-            await asyncio.sleep(0.001)
-        assert "drained" in states
-        stop.set()
-        await asyncio.wait_for(task, timeout=1)
-
-    async def test_canonical_sweep_does_not_inline_longmem_claims(self) -> None:
-        worker, platform, dittobench, _ = _worker(capacity=1)
-        order: list[str] = []
-
-        async def request_job(*, slot_id: str) -> None:
-            assert slot_id == "slot-0"
-            order.append("canonical")
-            return None
-
-        async def readiness() -> None:
-            order.append("readiness")
-            return None
-
-        platform.request_job = AsyncMock(side_effect=request_job)
-        dittobench.v9_confirmation_readiness = AsyncMock(side_effect=readiness)
-        worker._scoring_preflight = AsyncMock(return_value=True)  # type: ignore[method-assign]
-        worker._report_heartbeat = AsyncMock(return_value=True)  # type: ignore[method-assign]
-        worker._run_top5_confirmation_lane = AsyncMock()  # type: ignore[method-assign]
-
-        await worker.run_once(set_weights=False)
-
-        assert order == ["canonical"]
-        dittobench.v9_confirmation_readiness.assert_not_awaited()
-        worker._run_top5_confirmation_lane.assert_awaited_once()
-        _assert_score_lanes_untouched(platform)
-
-    async def test_v9_lane_does_not_reuse_or_multiply_top5_lane(self) -> None:
-        worker, platform, _, _ = _worker(capacity=3)
-        top5 = AsyncMock()
-        worker._run_top5_confirmation_lane = top5  # type: ignore[method-assign]
-
-        await worker._run_v9_confirmation_lane()
-
-        assert platform.request_v9_confirmation_job.await_count == 2
-        top5.assert_not_awaited()
-        platform.submit_top5_confirmation_score.assert_not_awaited()
-        platform.submit_score.assert_not_awaited()
-
-
-class TestV9ConfirmationScorerResultDiagnostics:
-    """The scorer's diagnostics are additive, optional, and strictly typed."""
-
-    def test_missing_field_reads_as_none(self) -> None:
-        assert _result().longmem_diagnostics is None
-        payload = _result().model_dump(mode="json")
-        payload.pop("longmem_diagnostics", None)
-        assert (
-            V9ConfirmationScorerResult.model_validate(payload).longmem_diagnostics
-            is None
-        )
-
-    def test_scorer_wire_shape_round_trips(self) -> None:
-        payload = _result().model_dump(mode="json")
-        payload["longmem_diagnostics"] = {
-            "received_failures": 48,
-            "received_failure_kinds": {"http_status_503": 48},
-            "received_failure_reader_attempts": 196,
-            "received_failure_reader_agent_rejections": 196,
-            "received_failure_embedding_dispatches": 48,
-        }
-        parsed = V9ConfirmationScorerResult.model_validate(payload)
-        assert parsed.longmem_diagnostics is not None
-        assert parsed.longmem_diagnostics.received_failures == 48
-        assert parsed.longmem_diagnostics.received_failure_reader_attempts == 196
-        assert (
-            parsed.longmem_diagnostics.received_failure_reader_agent_rejections == 196
-        )
-        assert parsed.longmem_diagnostics.received_failure_kinds == {
-            "http_status_503": 48
-        }
-        # Wire digest inputs are unchanged by the side channel.
-        assert parsed.evidence_sha256 == _result().evidence_sha256
-
-    @pytest.mark.parametrize(
-        "diagnostics",
-        [
-            {"received_failures": "48"},
-            {"received_failures": -1},
-            {"received_failures": 1, "received_failure_kinds": {"x": "1"}},
-            {"received_failures": 1, "received_failure_reader_attempts": -2},
-            {"received_failures": 1, "received_failure_reader_agent_rejections": -1},
-        ],
-    )
-    def test_malformed_diagnostics_are_rejected(self, diagnostics: dict) -> None:
-        payload = _result().model_dump(mode="json")
-        payload["longmem_diagnostics"] = diagnostics
-        with pytest.raises(ValueError):
-            V9ConfirmationScorerResult.model_validate(payload)

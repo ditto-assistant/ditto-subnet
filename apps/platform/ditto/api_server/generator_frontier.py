@@ -83,6 +83,11 @@ from ditto.api_models.generator_round_validator import (
     GeneratorRoundCaseResult,
 )
 from ditto.api_models.generator_rounds import (
+    DEFAULT_FRONTIER_RESELECT_DATASETS,
+    FrontierAffectedReason,
+    FrontierReselectDisposition,
+    GeneratorFrontierAffectedDatasetView,
+    GeneratorFrontierAffectedReport,
     GeneratorFrontierAuditView,
     GeneratorFrontierCaseView,
     GeneratorFrontierEscalationView,
@@ -93,6 +98,7 @@ from ditto.api_models.generator_rounds import (
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.api_models.validator_capabilities import ValidatorCapabilities
 from ditto.db.models import (
+    GeneratorOperatorAction,
     GeneratorRound,
     GeneratorRoundAttempt,
     GeneratorRoundCaseVerdict,
@@ -1499,6 +1505,726 @@ async def advance_frontier_rounds(
             f"{cases} frontier case(s) on {len(applied)} column(s)"
         )
     return notes
+
+
+# --- broken-oracle affected dataset recovery --------------------------------
+
+BROKEN_ORACLE_RESELECT_ACTION = "broken_oracle_reselect"
+AFFECTED_REASON_FRONTIER_HELD: FrontierAffectedReason = "frontier_held"
+AFFECTED_REASON_ZERO_CREDIT_SETTLED: FrontierAffectedReason = "zero_credit_settled"
+AFFECTED_REASON_NO_FRONTIER_LANE: FrontierAffectedReason = "no_frontier_lane"
+
+
+def _aware_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+async def live_oracle_round_indexes(
+    session: AsyncSession, round_indexes: Sequence[int], *, now: datetime
+) -> set[int]:
+    """Round indexes from ``round_indexes`` that currently have a live oracle
+    lease (mirrors :func:`live_oracle_lease` in one batched query)."""
+    if not round_indexes:
+        return set()
+    return {
+        int(idx)
+        for idx in await session.scalars(
+            select(GeneratorRoundAttempt.round_index)
+            .join(
+                ValidatorTicket,
+                (ValidatorTicket.agent_id == GeneratorRoundAttempt.agent_id)
+                & (
+                    ValidatorTicket.validator_hotkey
+                    == GeneratorRoundAttempt.validator_hotkey
+                )
+                & (ValidatorTicket.deadline == GeneratorRoundAttempt.ticket_deadline),
+            )
+            .where(
+                GeneratorRoundAttempt.round_index.in_(list(round_indexes)),
+                GeneratorRoundAttempt.kind == "oracle",
+                GeneratorRoundAttempt.status == "leased",
+                ValidatorTicket.status == TicketStatus.ISSUED,
+                ValidatorTicket.purpose == TicketPurpose.GENERATOR_ROUND,
+                ValidatorTicket.deadline > now,
+            )
+            .distinct()
+        )
+    }
+
+
+async def pending_broken_oracle_reselections(
+    session: AsyncSession, submissions: Sequence[GeneratorSubmission]
+) -> dict[UUID, datetime]:
+    """Submissions with an outstanding ``broken_oracle_reselect`` operator
+    request for their current ``round_scored_index``, mapped to the earliest
+    request timestamp (FIFO priority order in ``exploration_pool``).
+
+    Keeping ``round_score`` intact avoids moving re-selected datasets into the
+    never-scored ``challenger_queue`` (where they would compete for new-miner
+    family-head seats and blank the public score) and lets ``settle_frontier``
+    restore a corrected score if the held round's oracle still delivers. As
+    soon as the submission scores in any newer round (``round_scored_index``
+    advances past ``previous_round_scored_index``), the pending request clears
+    automatically.
+    """
+    scored_by_subject: dict[str, tuple[UUID, int]] = {}
+    for row in submissions:
+        if row.round_scored_index is not None:
+            scored_by_subject[f"submission:{row.submission_id}"] = (
+                row.submission_id,
+                int(row.round_scored_index),
+            )
+    if not scored_by_subject:
+        return {}
+    pending: dict[UUID, datetime] = {}
+    rows = await session.execute(
+        select(
+            GeneratorOperatorAction.subject,
+            GeneratorOperatorAction.created_at,
+            GeneratorOperatorAction.detail,
+        )
+        .where(
+            GeneratorOperatorAction.action == BROKEN_ORACLE_RESELECT_ACTION,
+            GeneratorOperatorAction.subject.in_(list(scored_by_subject)),
+        )
+        .order_by(GeneratorOperatorAction.created_at, GeneratorOperatorAction.id)
+    )
+    for subject, created_at, detail in rows:
+        target = scored_by_subject.get(str(subject))
+        if target is None:
+            continue
+        sid, current_round = target
+        prev_round = (detail or {}).get("previous_round_scored_index")
+        if prev_round is None or int(prev_round) < current_round:
+            continue
+        pending.setdefault(sid, _aware_utc(created_at))
+    return pending
+
+
+def round_frontier_broken_reason(
+    row: GeneratorRound,
+    *,
+    now: datetime,
+    oracle_running: bool = False,
+    include_no_frontier_lane: bool = False,
+) -> FrontierAffectedReason | None:
+    """Why ``row``'s frontier lane failed to evaluate unsolved cases, or None.
+
+    Returns:
+    * ``"frontier_held"`` when an open frontier lane is held (oracle timeout,
+      attempts exhausted, zero oracle attestations across every column, or
+      skipped audit stage). Never returned while ``oracle_running`` is true.
+    * ``"zero_credit_settled"`` when a settled frontier lane had candidates yet
+      applied zero credit and attested zero cases across every column (the
+      pre-hold broken-oracle / context-window-overflow auto-settle signature).
+      A round whose oracle did attest cases that failed operator audits is
+      **not** considered broken.
+    * ``"no_frontier_lane"`` (only when ``include_no_frontier_lane`` is true,
+      intended for use with an explicit round window) when the scored round has
+      no frontier document at all.
+    """
+    if row.status != "scored":
+        return None
+    frontier = row.frontier
+    if not frontier:
+        return AFFECTED_REASON_NO_FRONTIER_LANE if include_no_frontier_lane else None
+    if not (frontier.get("candidates") or ()):
+        return None
+    state = frontier.get("state")
+    if state != STATE_SETTLED:
+        held = frontier.get("held_reason") or frontier_hold_reason(
+            row, now=now, oracle_running=oracle_running
+        )
+        if oracle_running and state == STATE_ORACLE_PENDING:
+            return None
+        return AFFECTED_REASON_FRONTIER_HELD if held is not None else None
+    applied = frontier.get("applied") or {}
+    if any(bool(ids) for ids in applied.values()):
+        return None
+    if _attested_columns(frontier):
+        # The oracle attested cases, but operator audits voided them.
+        return None
+    return AFFECTED_REASON_ZERO_CREDIT_SETTLED
+
+
+def _round_column_pack(
+    row: GeneratorRound, submission_id: UUID
+) -> tuple[str, dict[str, Any]] | None:
+    target = str(submission_id)
+    column = next(
+        (
+            c
+            for c in row.columns or ()
+            if not c.get("public_default") and str(c.get("submission_id")) == target
+        ),
+        None,
+    )
+    if column is None:
+        return None
+    column_id = str(column["column_id"])
+    for scored in (row.score or {}).get("columns", ()):
+        if str(scored.get("column_id")) == column_id:
+            pack = scored.get("pack")
+            if isinstance(pack, dict):
+                return column_id, pack
+    return None
+
+
+def _reselection_blockers(settings: GeneratorCompetitionSettings) -> list[str]:
+    blockers: list[str] = []
+    if settings.mode == "off":
+        blockers.append("generator competition mode is off")
+    if not settings.frontier_enabled:
+        blockers.append(
+            "frontier scoring is not enabled in current generator competition settings"
+        )
+    if settings.challenger_columns == 0:
+        blockers.append(
+            "challenger_columns is 0: re-selected datasets cannot take a challenger "
+            "column"
+        )
+    return blockers
+
+
+async def plan_frontier_affected_reselection(
+    session: AsyncSession,
+    *,
+    settings: GeneratorCompetitionSettings,
+    now: datetime,
+    max_datasets: int = DEFAULT_FRONTIER_RESELECT_DATASETS,
+    min_round_index: int | None = None,
+    max_round_index: int | None = None,
+    include_no_frontier_lane: bool = False,
+    submission_ids: Sequence[UUID] | None = None,
+) -> GeneratorFrontierAffectedReport:
+    """Build a read-only dry-run report of non-top-N datasets excluded during a
+    broken-oracle window and select a bounded batch for re-selection.
+
+    A dataset is affected when its latest scored round (``round_scored_index``)
+    left unsolved cases on its column, the column did not fail an operator
+    frontier audit, and the round's frontier lane failed to produce valid
+    oracle evaluation (:func:`round_frontier_broken_reason`). Eligible datasets
+    are prioritized deterministically by severity (most unsolved cases, highest
+    current score, oldest scored round, submission id), deduplicated to one per
+    owner, and bounded by ``max_datasets``.
+    """
+    from ditto.api_server.generator_rounds import (
+        _in_flight_submissions,
+        _qualified_generators,
+        select_round_columns,
+    )
+
+    qualified = await _qualified_generators(session)
+    in_flight = await _in_flight_submissions(session)
+    selection = await select_round_columns(session, settings)
+    counted_ids = {
+        UUID(c["submission_id"])
+        for c in selection.columns
+        if c.get("counted") and not c.get("public_default")
+    }
+    counted_owners = {
+        str(c["owner_key"])
+        for c in selection.columns
+        if c.get("counted") and not c.get("public_default")
+    }
+    by_id = {row.submission_id: row for row in qualified}
+    counted_scores = [
+        float(score)
+        for sid in counted_ids
+        if sid in by_id and (score := by_id[sid].round_score) is not None
+    ]
+    top_n_cutoff = (
+        min(counted_scores) if len(counted_scores) >= settings.counted_columns else None
+    )
+    in_flight_owners = {
+        row.owner_key for row in qualified if row.submission_id in in_flight
+    }
+    waiting_owners = {
+        entry.row.owner_key
+        for entry in selection.queue
+        if entry.in_flight_round is None
+    }
+    pending_reselections = await pending_broken_oracle_reselections(session, qualified)
+    reselected_owners = {
+        row.owner_key for row in qualified if row.submission_id in pending_reselections
+    }
+
+    explicit_ids = list(dict.fromkeys(submission_ids)) if submission_ids else None
+    if explicit_ids is not None:
+        scan_rows = [by_id[sid] for sid in explicit_ids if sid in by_id]
+    else:
+        scan_rows = list(qualified)
+
+    round_indexes = sorted(
+        {
+            int(row.round_scored_index)
+            for row in scan_rows
+            if row.round_scored_index is not None
+        }
+    )
+    rounds_by_index: dict[int, GeneratorRound] = {}
+    if round_indexes:
+        for round_row in await session.scalars(
+            select(GeneratorRound)
+            .options(*_SCAN_DEFERRED)
+            .where(GeneratorRound.round_index.in_(round_indexes))
+        ):
+            rounds_by_index[int(round_row.round_index)] = round_row
+    live_oracle_rounds = await live_oracle_round_indexes(
+        session, round_indexes, now=now
+    )
+
+    since = now - timedelta(days=settings.window_days)
+    skipped_items: list[GeneratorFrontierAffectedDatasetView] = []
+    affected_skipped: list[GeneratorFrontierAffectedDatasetView] = []
+    eligible_entries: list[
+        tuple[
+            tuple[int, float, int, str],
+            GeneratorSubmission,
+            GeneratorFrontierAffectedDatasetView,
+        ]
+    ] = []
+
+    if explicit_ids is not None:
+        for sid in explicit_ids:
+            if sid not in by_id:
+                skipped_items.append(
+                    GeneratorFrontierAffectedDatasetView(
+                        submission_id=sid,
+                        disposition="not_eligible_submission",
+                        detail="submission is not an active qualified miner generator",
+                    )
+                )
+
+    def _note_skip(
+        row: GeneratorSubmission,
+        disposition: FrontierReselectDisposition,
+        detail: str,
+        *,
+        rnd: GeneratorRound | None = None,
+        column_id: str | None = None,
+        unsolved_cases: int = 0,
+        column_cases: int = 0,
+        unsolved_rate: float | None = None,
+        affected_reason: FrontierAffectedReason | None = None,
+        frontier_rerun_available: bool = False,
+    ) -> None:
+        frontier = (rnd.frontier or {}) if rnd is not None else {}
+        oracle_running = rnd is not None and rnd.round_index in live_oracle_rounds
+        hold = frontier.get("held_reason") or (
+            frontier_hold_reason(rnd, now=now, oracle_running=oracle_running)
+            if rnd is not None and frontier
+            else None
+        )
+        view = GeneratorFrontierAffectedDatasetView(
+            submission_id=row.submission_id,
+            last_round_index=row.round_scored_index,
+            column_id=column_id,
+            current_round_score=row.round_score,
+            unsolved_cases=unsolved_cases,
+            column_cases=column_cases,
+            unsolved_rate=unsolved_rate,
+            frontier_state=frontier.get("state"),
+            frontier_hold_reason=hold,
+            frontier_settle_reason=frontier.get("settle_reason"),
+            affected_reason=affected_reason,
+            frontier_rerun_available=frontier_rerun_available,
+            disposition=disposition,
+            detail=detail,
+        )
+        if affected_reason is not None:
+            affected_skipped.append(view)
+        elif explicit_ids is not None:
+            skipped_items.append(view)
+
+    for row in scan_rows:
+        if row.submission_id in counted_ids:
+            _note_skip(
+                row,
+                "in_counted_top_n",
+                "submission currently holds a top-N counted column",
+            )
+            continue
+        if row.round_score is None or row.round_scored_index is None:
+            _note_skip(
+                row,
+                "already_queued",
+                "submission has no round score and is already queued as a challenger",
+            )
+            continue
+        if row.submission_id in pending_reselections:
+            _note_skip(
+                row,
+                "already_queued",
+                "submission already has a pending broken-oracle re-selection request",
+            )
+            continue
+        if row.submission_id in in_flight:
+            _note_skip(
+                row,
+                "in_flight",
+                f"submission is in flight in round {in_flight[row.submission_id]}",
+            )
+            continue
+        rnd = rounds_by_index.get(int(row.round_scored_index))
+        if rnd is None or rnd.status != "scored":
+            _note_skip(
+                row,
+                "round_not_scored",
+                f"round {row.round_scored_index} is unavailable or not scored",
+            )
+            continue
+        if rnd.round_index in live_oracle_rounds:
+            _note_skip(
+                row,
+                "in_flight",
+                f"round {rnd.round_index} has a live frontier oracle lease",
+                rnd=rnd,
+            )
+            continue
+        if (min_round_index is not None and rnd.round_index < min_round_index) or (
+            max_round_index is not None and rnd.round_index > max_round_index
+        ):
+            _note_skip(
+                row,
+                "outside_round_window",
+                f"round {rnd.round_index} is outside the requested round window",
+                rnd=rnd,
+            )
+            continue
+        found = _round_column_pack(rnd, row.submission_id)
+        if found is None:
+            _note_skip(
+                row,
+                "round_not_scored",
+                f"round {rnd.round_index} has no scored pack for this submission",
+                rnd=rnd,
+            )
+            continue
+        column_id, pack = found
+        unsolved_cases = int(pack.get("unsolved") or 0)
+        column_cases = len(pack.get("cases") or ())
+        raw_rate = pack.get("unsolved_rate")
+        unsolved_rate = float(raw_rate) if raw_rate is not None else None
+        if unsolved_cases <= 0:
+            _note_skip(
+                row,
+                "no_unsolved_cases",
+                f"column {column_id} had 0 unsolved cases in round {rnd.round_index}",
+                rnd=rnd,
+                column_id=column_id,
+                unsolved_cases=unsolved_cases,
+                column_cases=column_cases,
+                unsolved_rate=unsolved_rate,
+            )
+            continue
+        frontier = rnd.frontier or {}
+        audit = (frontier.get("audits") or {}).get(column_id) or {}
+        if audit.get("status") == AUDIT_FAILED:
+            _note_skip(
+                row,
+                "audit_failed",
+                f"column {column_id} failed frontier audit in round {rnd.round_index}",
+                rnd=rnd,
+                column_id=column_id,
+                unsolved_cases=unsolved_cases,
+                column_cases=column_cases,
+                unsolved_rate=unsolved_rate,
+            )
+            continue
+        affected_reason = round_frontier_broken_reason(
+            rnd,
+            now=now,
+            oracle_running=rnd.round_index in live_oracle_rounds,
+            include_no_frontier_lane=include_no_frontier_lane,
+        )
+        if affected_reason is None:
+            _note_skip(
+                row,
+                "round_frontier_not_broken",
+                f"round {rnd.round_index} frontier lane was not broken",
+                rnd=rnd,
+                column_id=column_id,
+                unsolved_cases=unsolved_cases,
+                column_cases=column_cases,
+                unsolved_rate=unsolved_rate,
+            )
+            continue
+        rerun_available = bool(
+            rnd.dataset_sha256 is not None
+            and rnd.frontier is not None
+            and affected_reason
+            in (AFFECTED_REASON_FRONTIER_HELD, AFFECTED_REASON_ZERO_CREDIT_SETTLED)
+            and rnd.scored_at is not None
+            and _aware_utc(rnd.scored_at) >= since
+        )
+        if row.owner_key in counted_owners:
+            _note_skip(
+                row,
+                "owner_in_counted_top_n",
+                "owner already holds a top-N counted column with another submission",
+                rnd=rnd,
+                column_id=column_id,
+                unsolved_cases=unsolved_cases,
+                column_cases=column_cases,
+                unsolved_rate=unsolved_rate,
+                affected_reason=affected_reason,
+                frontier_rerun_available=rerun_available,
+            )
+            continue
+        if row.owner_key in in_flight_owners:
+            _note_skip(
+                row,
+                "owner_in_flight",
+                "owner already has another submission in flight in an active round",
+                rnd=rnd,
+                column_id=column_id,
+                unsolved_cases=unsolved_cases,
+                column_cases=column_cases,
+                unsolved_rate=unsolved_rate,
+                affected_reason=affected_reason,
+                frontier_rerun_available=rerun_available,
+            )
+            continue
+        if row.owner_key in waiting_owners or row.owner_key in reselected_owners:
+            _note_skip(
+                row,
+                "owner_has_pending_submission",
+                "owner already has an unmeasured or re-selected submission queued",
+                rnd=rnd,
+                column_id=column_id,
+                unsolved_cases=unsolved_cases,
+                column_cases=column_cases,
+                unsolved_rate=unsolved_rate,
+                affected_reason=affected_reason,
+                frontier_rerun_available=rerun_available,
+            )
+            continue
+        hold = frontier.get("held_reason") or (
+            frontier_hold_reason(rnd, now=now, oracle_running=False)
+            if frontier
+            else None
+        )
+        view = GeneratorFrontierAffectedDatasetView(
+            submission_id=row.submission_id,
+            last_round_index=rnd.round_index,
+            column_id=column_id,
+            current_round_score=float(row.round_score),
+            unsolved_cases=unsolved_cases,
+            column_cases=column_cases,
+            unsolved_rate=unsolved_rate,
+            frontier_state=frontier.get("state"),
+            frontier_hold_reason=hold,
+            frontier_settle_reason=frontier.get("settle_reason"),
+            affected_reason=affected_reason,
+            frontier_rerun_available=rerun_available,
+            disposition="ready",
+            detail=(
+                f"excluded from top-{settings.counted_columns} after round "
+                f"{rnd.round_index} ({affected_reason}, {unsolved_cases} unsolved)"
+            ),
+        )
+        priority = (
+            -unsolved_cases,
+            -float(row.round_score),
+            int(rnd.round_index),
+            str(row.submission_id),
+        )
+        eligible_entries.append((priority, row, view))
+
+    eligible_entries.sort(key=lambda item: item[0])
+    chosen_owners: set[str] = set()
+    ready_items: list[GeneratorFrontierAffectedDatasetView] = []
+    capped_items: list[GeneratorFrontierAffectedDatasetView] = []
+    for _priority, row, view in eligible_entries:
+        if row.owner_key in chosen_owners:
+            affected_skipped.append(
+                view.model_copy(
+                    update={
+                        "disposition": "owner_already_selected",
+                        "detail": (
+                            "owner already has a higher-priority affected submission "
+                            "in this recovery batch"
+                        ),
+                    }
+                )
+            )
+            continue
+        chosen_owners.add(row.owner_key)
+        if len(ready_items) < max_datasets:
+            ready_items.append(view)
+        else:
+            capped_items.append(
+                view.model_copy(
+                    update={
+                        "disposition": "capped",
+                        "detail": (
+                            f"eligible, deferred by max_datasets={max_datasets} bound"
+                        ),
+                    }
+                )
+            )
+
+    items = [*ready_items, *capped_items, *affected_skipped, *skipped_items]
+    return GeneratorFrontierAffectedReport(
+        dry_run=True,
+        counted_columns=settings.counted_columns,
+        challenger_columns=settings.challenger_columns,
+        top_n_cutoff_score=top_n_cutoff,
+        max_datasets=max_datasets,
+        min_round_index=min_round_index,
+        max_round_index=max_round_index,
+        include_no_frontier_lane=include_no_frontier_lane,
+        blockers=_reselection_blockers(settings),
+        affected_count=len(ready_items) + len(capped_items) + len(affected_skipped),
+        eligible_count=len(ready_items) + len(capped_items),
+        selected_count=len(ready_items),
+        capped_count=len(capped_items),
+        items=items,
+    )
+
+
+async def execute_frontier_affected_reselection(
+    session: AsyncSession,
+    *,
+    settings: GeneratorCompetitionSettings,
+    reason: str,
+    actor: str,
+    now: datetime,
+    max_datasets: int = DEFAULT_FRONTIER_RESELECT_DATASETS,
+    min_round_index: int | None = None,
+    max_round_index: int | None = None,
+    include_no_frontier_lane: bool = False,
+    submission_ids: Sequence[UUID] | None = None,
+) -> GeneratorFrontierAffectedReport:
+    """Queue a bounded batch of broken-oracle-affected datasets for priority
+    exploration re-selection (caller commits).
+
+    Records an audited ``broken_oracle_reselect`` ``GeneratorOperatorAction``
+    per selected submission while keeping ``round_score`` and
+    ``round_scored_index`` intact. ``select_round_columns`` places pending
+    re-selected submissions ahead of ordinary stale owners in
+    ``exploration_pool`` without competing for never-scored family-head seats,
+    blanking public scores, touching live ledger verdicts, or preventing a
+    late-settling oracle from restoring the score on the prior round.
+    """
+    from ditto.api_server.generator_rounds import _in_flight_submissions
+    from ditto.db.queries.generator import record_operator_action
+
+    plan = await plan_frontier_affected_reselection(
+        session,
+        settings=settings,
+        now=now,
+        max_datasets=max_datasets,
+        min_round_index=min_round_index,
+        max_round_index=max_round_index,
+        include_no_frontier_lane=include_no_frontier_lane,
+        submission_ids=submission_ids,
+    )
+    if plan.blockers:
+        raise FrontierRejected("; ".join(plan.blockers))
+
+    ready_by_id = {
+        item.submission_id: item for item in plan.items if item.disposition == "ready"
+    }
+    in_flight = await _in_flight_submissions(session) if ready_by_id else {}
+    ready_round_indexes = sorted(
+        {
+            int(item.last_round_index)
+            for item in ready_by_id.values()
+            if item.last_round_index is not None
+        }
+    )
+    live_oracle_rounds = await live_oracle_round_indexes(
+        session, ready_round_indexes, now=now
+    )
+    reselected: set[UUID] = set()
+    stale: dict[UUID, str] = {}
+
+    for sid in sorted(ready_by_id):
+        item = ready_by_id[sid]
+        sub = await session.get(
+            GeneratorSubmission, sid, with_for_update=True, populate_existing=True
+        )
+        if (
+            sub is None
+            or sub.status != "active"
+            or sub.qualified_at is None
+            or sub.copy_held_at is not None
+            or sub.public_default
+        ):
+            stale[sid] = "submission is no longer an active qualified miner generator"
+            continue
+        if sub.round_score is None or sub.round_scored_index != item.last_round_index:
+            stale[sid] = (
+                "submission round score changed concurrently; re-run dry-run report"
+            )
+            continue
+        if sid in in_flight:
+            stale[sid] = f"submission entered round {in_flight[sid]} concurrently"
+            continue
+        if (
+            item.last_round_index is not None
+            and item.last_round_index in live_oracle_rounds
+        ):
+            stale[sid] = (
+                f"round {item.last_round_index} now has a live frontier oracle lease"
+            )
+            continue
+        if await pending_broken_oracle_reselections(session, [sub]):
+            stale[sid] = "submission already has a pending broken-oracle re-selection"
+            continue
+        record_operator_action(
+            session,
+            action=BROKEN_ORACLE_RESELECT_ACTION,
+            subject=f"submission:{sub.submission_id}",
+            actor=actor,
+            reason=reason,
+            detail={
+                "previous_round_score": sub.round_score,
+                "previous_round_scored_index": sub.round_scored_index,
+                "column_id": item.column_id,
+                "unsolved_cases": item.unsolved_cases,
+                "column_cases": item.column_cases,
+                "affected_reason": item.affected_reason,
+                "max_datasets": max_datasets,
+            },
+        )
+        reselected.add(sid)
+
+    await session.flush()
+    updated_items: list[GeneratorFrontierAffectedDatasetView] = []
+    for item in plan.items:
+        if item.submission_id in reselected:
+            updated_items.append(
+                item.model_copy(
+                    update={
+                        "disposition": "reselected",
+                        "detail": (
+                            "queued for priority exploration re-selection without "
+                            "clearing round_score"
+                        ),
+                    }
+                )
+            )
+        elif item.submission_id in stale:
+            updated_items.append(
+                item.model_copy(
+                    update={
+                        "disposition": "stale_guard",
+                        "detail": stale[item.submission_id],
+                    }
+                )
+            )
+        else:
+            updated_items.append(item)
+    return plan.model_copy(
+        update={
+            "dry_run": False,
+            "selected_count": len(reselected),
+            "items": updated_items,
+        }
+    )
 
 
 # --- views ------------------------------------------------------------------

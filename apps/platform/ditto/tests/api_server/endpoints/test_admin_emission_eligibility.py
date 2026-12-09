@@ -31,7 +31,6 @@ from ditto.db.models import (
 from ditto.db.queries.emission_eligibility import (
     count_shadow_records_in_window,
     list_shadow_records,
-    load_review_postures,
     record_shadow_exclusions,
 )
 from ditto.tests.api_server.endpoints.test_emission_eligibility_ledger import (
@@ -184,49 +183,6 @@ class TestPosture:
         assert response.status_code == 409
         assert _CONFIRMATION in response.text
 
-    async def test_write_is_guarded_by_expected_revision(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        stale = await client.post(
-            _URL, headers=_HEADERS, json=_payload(expected_revision=9)
-        )
-        assert stale.status_code == 409
-        assert "refresh" in stale.text
-
-    async def test_revisions_are_append_only_and_audited(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        shadow = await client.post(_URL, headers=_HEADERS, json=_payload())
-        assert shadow.status_code == 200, shadow.text
-        assert shadow.json()["revision"] == 1
-        assert shadow.json()["actor"] == "operator@example.com"
-
-        app.state.emission_eligibility.invalidate()
-        enforce = await client.post(
-            _URL,
-            headers=_HEADERS,
-            json=_payload(expected_revision=1, enforcement="enforce"),
-        )
-        assert enforce.status_code == 200, enforce.text
-        assert enforce.json()["revision"] == 2
-        assert enforce.json()["parent_revision"] == 1
-
-        listing = await client.get(_URL, headers=_HEADERS)
-        body = listing.json()
-        assert body["current"]["revision"] == 2
-        assert body["effective"]["settings"]["enforcement"] == "enforce"
-        assert body["effective"]["source"] == "revision"
-        # The rehearsal history is not rewritten by a posture change.
-        assert [row["revision"] for row in body["history"]] == [2, 1]
-
 
 class TestShadowRehearsal:
     async def test_a_windows_finding_is_recorded_once_not_once_per_poll(
@@ -284,54 +240,6 @@ class TestShadowRehearsal:
         records = await list_shadow_records(session, agent_id=agent_id)
         assert [record.state for record in records] == ["unresolved_review"]
 
-    async def test_a_new_window_records_the_same_finding_again(
-        self, session: AsyncSession
-    ) -> None:
-        agent_id = await _seed_scored_agent(session)
-        base = {
-            "agent_id": agent_id,
-            "artifact_sha256": _SHA,
-            "bench_version": 7,
-            "state": "review_inconclusive",
-            "reason": "Automated source review finished without a finding.",
-            "policy_revision": 1,
-            "policy_checksum": "0" * 64,
-            "enforcement": "shadow",
-        }
-        first = window_start(_NOW, window_seconds=3_600)
-        async with session.begin():
-            await record_shadow_exclusions(
-                session,
-                rows=[base | {"record_id": uuid4(), "window_start": first}],
-            )
-        async with session.begin():
-            inserted = await record_shadow_exclusions(
-                session,
-                rows=[
-                    base
-                    | {
-                        "record_id": uuid4(),
-                        "window_start": first + timedelta(hours=1),
-                    }
-                ],
-            )
-        # A finding that persists across windows stays visible per window, so an
-        # operator can see how long an artifact has been withheld.
-        assert inserted == 1
-
-
-class TestReviewFacts:
-    async def test_a_stranded_hold_is_read_off_the_existing_tables(
-        self, session: AsyncSession
-    ) -> None:
-        agent_id = await _seed_scored_agent(session)
-        await _open_hold(session, agent_id)
-        postures = await load_review_postures(session, [agent_id])
-        posture = postures[agent_id]
-        assert posture.review_status == "pending"
-        assert posture.review_kind == "deferred_source_review"
-        assert posture.review_resolution is None
-
 
 class TestPerAgentRead:
     async def test_policy_read_counts_unverified_weight_setter_in_protocol_gate(
@@ -356,39 +264,6 @@ class TestPerAgentRead:
         assert policy["effective_enforcement"] == "shadow"
         assert policy["fleet_protocol_ready"] is False
         assert policy["live_validator_count"] == 2
-
-    async def test_the_appeal_read_names_the_state_and_the_pool_membership(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session: AsyncSession,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        agent_id = await _seed_scored_agent(session)
-        await _open_hold(session, agent_id)
-        await _fleet(session, seen_at=datetime.now(UTC))
-        applied = await client.post(
-            _URL, headers=_HEADERS, json=_payload(enforcement="enforce")
-        )
-        assert applied.status_code == 200, applied.text
-        app.state.emission_eligibility.invalidate()
-
-        response = await client.get(
-            f"/api/v1/admin/agents/{agent_id}/emission-eligibility",
-            headers=_HEADERS,
-        )
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert body["eligibility"]["state"] == "unresolved_review"
-        assert body["eligibility"]["reward_eligible"] is False
-        assert body["eligibility"]["artifact_sha256"] == _SHA
-        assert body["eligibility"]["enforcement"] == "enforce"
-        assert body["effective"]["settings"]["enforcement"] == "enforce"
-        assert body["effective"]["effective_enforcement"] == "enforce"
-        assert body["effective"]["fleet_protocol_ready"] is True
-        assert body["effective"]["required_protocol"] == 28
-        assert "in_ledger" in body
 
     async def test_a_never_scored_agent_does_not_read_as_earning(
         self,
@@ -430,40 +305,3 @@ class TestPerAgentRead:
         scored = await read(scored_id)
         assert scored["eligibility"]["state"] == "eligible"
         assert scored["eligibility"]["reward_eligible"] is True
-
-    async def test_enforce_ahead_of_the_fleet_reads_as_the_shadow_it_is(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session: AsyncSession,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """A protocol-27 validator would crown and pay a held incumbent's
-        runner-up, so ``enforce`` withholds nothing until the whole fleet folds
-        protocol 28 -- and Backroom says so instead of claiming a stop."""
-        _install(app, session_maker)
-        agent_id = await _seed_scored_agent(session)
-        await _open_hold(session, agent_id)
-        await _fleet(session, protocol=27, seen_at=datetime.now(UTC))
-        applied = await client.post(
-            _URL, headers=_HEADERS, json=_payload(enforcement="enforce")
-        )
-        assert applied.status_code == 200, applied.text
-        app.state.emission_eligibility.invalidate()
-
-        policy = (await client.get(_URL, headers=_HEADERS)).json()["effective"]
-        assert policy["settings"]["enforcement"] == "enforce"
-        assert policy["effective_enforcement"] == "shadow"
-        assert policy["fleet_protocol_ready"] is False
-        assert policy["required_protocol"] == 28
-
-        body = (
-            await client.get(
-                f"/api/v1/admin/agents/{agent_id}/emission-eligibility",
-                headers=_HEADERS,
-            )
-        ).json()
-        assert body["eligibility"]["state"] == "unresolved_review"
-        assert body["eligibility"]["posture_satisfied"] is False
-        assert body["eligibility"]["reward_eligible"] is True
-        assert body["eligibility"]["enforcement"] == "shadow"

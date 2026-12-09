@@ -1054,16 +1054,26 @@ async def get_score_for_validator(
     *,
     agent_id: UUID,
     validator_hotkey: str,
+    run_id: str | None = None,
 ) -> Score | None:
     """One validator's recorded score row for an agent, or ``None``.
 
     Backs the transcript upload path: the declared ``transcript_sha256`` in
     this row's details is what an uploaded artifact's bytes must hash to.
+    When an agent has been scored across multiple benchmark eras by the same
+    validator (e.g. a rollout cohort member scored on both v18 and v19),
+    ``run_id`` selects the exact score row whose transcript is being uploaded.
     """
     stmt = select(Score).where(
         Score.agent_id == agent_id,
         Score.validator_hotkey == validator_hotkey,
     )
+    if run_id is not None:
+        stmt = (
+            stmt.where(Score.run_id == run_id)
+            .order_by(Score.bench_version.desc())
+            .limit(1)
+        )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
@@ -1787,6 +1797,120 @@ async def v9_confirmation_enforcement_active(session: AsyncSession) -> bool:
     """Whether the latest valid immutable policy enables v9 rewards."""
 
     return await _v9_confirmation_enforcement_settings(session) is not None
+
+
+OWNER_LINEAGE_HISTORY_STATUSES: tuple[AgentStatus, ...] = (
+    AgentStatus.SCREENING_PASSED,
+    AgentStatus.EVALUATING,
+    AgentStatus.SCORED,
+    AgentStatus.LIVE,
+)
+"""Statuses admissible as an owner's own prior-lineage alibi.
+
+Excludes rejected, banned, quarantined, unscreened, and unresolved-hold
+submissions so disputed or refused artifacts never serve as a copy alibi,
+while retaining earlier-era scored generations, live champions, and earlier
+in-flight uploads that have passed screening.
+"""
+
+
+@dataclass(frozen=True)
+class OwnerHistoryRow:
+    """Moderation-only metadata for one earlier same-owner submission.
+
+    Unlike :class:`LedgerRow`, this carries no score or ranking fields because
+    an owner's earlier generation may belong to a previous benchmark era, hold
+    ``live`` status, or still be evaluating on the current era. All identity
+    and anti-copy fingerprint columns are computed at upload time on
+    ``agents``, independent of ``scores`` and ``bench_version``.
+    """
+
+    agent_id: UUID
+    miner_hotkey: str
+    first_seen: datetime
+    sha256: str
+    size_bytes: int | None
+    status: AgentStatus
+    miner_coldkey: str | None = None
+    normalized_source_hash: str | None = None
+    content_fingerprint: dict | None = None
+    structural_fingerprint: dict | None = None
+    composite: float | None = None
+
+
+async def list_owner_anti_copy_history(
+    session: AsyncSession,
+    *,
+    miner_hotkey: str,
+    before: datetime,
+    miner_coldkey: str | None = None,
+    linked_owner_hotkeys: frozenset[str] = frozenset(),
+    exclude_agent_id: UUID | None = None,
+    statuses: tuple[AgentStatus, ...] = OWNER_LINEAGE_HISTORY_STATUSES,
+) -> list[OwnerHistoryRow]:
+    """Every earlier clean submission by this owner across eras and statuses.
+
+    :func:`list_anti_copy_history` is intentionally scoped to ``scored`` rows
+    with scores on the finalizing ticket's ``bench_version``. That hides a
+    miner's continuous lineage whenever prior generations were scored on an
+    earlier bench version, are currently ``live``, or were uploaded earlier
+    (before a matched third-party agent) and have not yet finished quorum on
+    the current era.
+
+    This query loads only the finalizing owner's own prior submissions (same
+    hotkey, same payment-time coldkey, or cryptographically linked hotkeys —
+    matching ``_same_owner`` in :mod:`ditto.api_server.scoring_gate`), with no
+    ``scores`` join and no ``bench_version`` filter. Consumers use these rows
+    strictly as a same-owner alibi: they never trigger holds and never accuse
+    another owner.
+    """
+    owner_hotkeys = sorted({miner_hotkey, *linked_owner_hotkeys})
+    owner_clauses: list[ColumnElement[bool]] = [
+        Agent.miner_hotkey.in_(owner_hotkeys),
+    ]
+    if miner_coldkey is not None:
+        owner_clauses.append(EvaluationPayment.miner_coldkey == miner_coldkey)
+    filters: list[ColumnElement[bool]] = [
+        or_(*owner_clauses),
+        Agent.status.in_(statuses),
+        Agent.created_at <= before,
+    ]
+    if exclude_agent_id is not None:
+        filters.append(Agent.agent_id != exclude_agent_id)
+    rows = (
+        await session.execute(
+            select(
+                Agent.agent_id,
+                Agent.miner_hotkey,
+                Agent.created_at,
+                Agent.status,
+                Agent.sha256,
+                Agent.size_bytes,
+                Agent.normalized_source_hash,
+                Agent.content_fingerprint,
+                Agent.structural_fingerprint,
+                EvaluationPayment.miner_coldkey,
+            )
+            .outerjoin(EvaluationPayment, EvaluationPayment.agent_id == Agent.agent_id)
+            .where(*filters)
+            .order_by(Agent.created_at.asc(), Agent.agent_id.asc())
+        )
+    ).all()
+    return [
+        OwnerHistoryRow(
+            agent_id=row.agent_id,
+            miner_hotkey=row.miner_hotkey,
+            first_seen=row.created_at,
+            sha256=row.sha256,
+            size_bytes=row.size_bytes,
+            status=AgentStatus(row.status),
+            miner_coldkey=row.miner_coldkey,
+            normalized_source_hash=row.normalized_source_hash,
+            content_fingerprint=row.content_fingerprint,
+            structural_fingerprint=row.structural_fingerprint,
+        )
+        for row in rows
+    ]
 
 
 async def list_anti_copy_history(

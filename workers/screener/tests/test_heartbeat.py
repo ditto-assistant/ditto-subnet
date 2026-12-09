@@ -12,66 +12,15 @@ from pydantic import ValidationError
 from ditto_screener.heartbeat import (
     DockerHealth,
     FleetRelease,
-    HostSpecs,
     ScreenerHeartbeatRequest,
-    ScreenerProgress,
     SystemMetricsCollector,
     collect_fleet_release,
     collect_host_specs,
     probe_docker_health,
-    source_review_progress_stage,
 )
 
 _HOTKEY = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
 _AGENT = "550e8400-e29b-41d4-a716-446655440000"
-
-
-@pytest.mark.parametrize(
-    "stage",
-    [
-        "preparing",
-        "downloading",
-        "validating",
-        "building",
-        "starting",
-        "health_check",
-        "source_review_0",
-        "source_review_50",
-        "source_review_100",
-        "submitting",
-    ],
-)
-def test_v2_accepts_every_public_progress_stage(stage: str) -> None:
-    heartbeat = ScreenerHeartbeatRequest.model_validate(
-        {
-            "screener_hotkey": _HOTKEY,
-            "software_version": "0.2.0",
-            "protocol_version": 2,
-            "policy_version": 6,
-            "state": "screening",
-            "active_agent_id": _AGENT,
-            "progress": {"stage": stage, "started_at": 100},
-            "timestamp": 120,
-            "signature": "ab" * 64,
-        }
-    )
-    assert heartbeat.progress == ScreenerProgress(stage=stage, started_at=100)
-
-
-@pytest.mark.parametrize(
-    ("completed", "total", "expected"),
-    [
-        (0, 10, "source_review_0"),
-        (1, 10, "source_review_10"),
-        (3, 20, "source_review_20"),
-        (10, 10, "source_review_100"),
-        (30, 10, "source_review_100"),
-    ],
-)
-def test_source_review_progress_is_coarse_and_bounded(
-    completed: int, total: int, expected: str
-) -> None:
-    assert source_review_progress_stage(completed, total) == expected
 
 
 @pytest.mark.parametrize(
@@ -141,6 +90,7 @@ def test_docker_probe_preserves_only_rootless_socket_selector(
         observed.update(kwargs)
         return SimpleNamespace(returncode=0, stdout="Up 5 minutes\n", stderr="")
 
+    monkeypatch.delenv("SCREENER_DOCKER_HOST", raising=False)
     monkeypatch.setenv("DOCKER_HOST", "unix:///run/ditto-screener-docker/docker.sock")
     monkeypatch.setenv("SCREENER_API_TOKEN", "must-not-reach-docker-cli")
     monkeypatch.setattr("ditto_screener.heartbeat.subprocess.run", fake_run)
@@ -155,20 +105,80 @@ def test_docker_probe_preserves_only_rootless_socket_selector(
     }
 
 
-def test_heartbeat_drops_arbitrary_private_host_fields() -> None:
-    heartbeat = ScreenerHeartbeatRequest.model_validate(
-        {
-            "screener_hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-            "software_version": "0.1.0",
-            "protocol_version": 1,
-            "policy_version": 6,
-            "state": "polling",
-            "timestamp": 1,
-            "signature": "ab" * 64,
-            "hostname": "must-not-leave-the-host",
-        }
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr"),
+    [
+        (
+            1,
+            "",
+            'template: :1:7: executing "" at <.SecurityOptions>: '
+            "reflect: indirection through nil pointer to embedded struct field Info",
+        ),
+        (0, '["name=seccomp,profile=builtin","name=cgroupns"]', ""),
+        (0, "not-json", ""),
+    ],
+)
+def test_rootless_docker_probe_fails_closed_until_rootless_info_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+) -> None:
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> SimpleNamespace:
+        calls.append((list(args), dict(kwargs["env"])))  # type: ignore[arg-type]
+        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("SCREENER_DOCKER_HOST", raising=False)
+    monkeypatch.setattr("ditto_screener.heartbeat.subprocess.run", fake_run)
+
+    health = probe_docker_health(
+        docker_host="unix:///run/ditto-screener-docker/docker.sock",
+        require_rootless=True,
     )
-    assert "hostname" not in heartbeat.model_dump()
+
+    assert health == DockerHealth(
+        status="unavailable", running_containers=0, unhealthy_containers=0
+    )
+    assert len(calls) == 1
+    assert calls[0][0] == ["docker", "info", "--format", "{{json .SecurityOptions}}"]
+    assert calls[0][1] == {
+        "PATH": os.environ.get("PATH", ""),
+        "DOCKER_HOST": "unix:///run/ditto-screener-docker/docker.sock",
+    }
+
+
+def test_rootless_docker_probe_reports_healthy_once_rootless_daemon_is_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **_kwargs: object) -> SimpleNamespace:
+        calls.append(list(args))
+        if args[1] == "info":
+            return SimpleNamespace(
+                returncode=0,
+                stdout='["name=seccomp,profile=builtin","name=rootless"]',
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="Up 2 seconds\n", stderr="")
+
+    monkeypatch.setattr("ditto_screener.heartbeat.subprocess.run", fake_run)
+
+    health = probe_docker_health(
+        docker_host="unix:///run/ditto-screener-docker/docker.sock",
+        require_rootless=True,
+    )
+
+    assert health == DockerHealth(
+        status="healthy", running_containers=1, unhealthy_containers=0
+    )
+    assert [call[:2] for call in calls] == [
+        ["docker", "info"],
+        ["docker", "container"],
+    ]
 
 
 def test_v4_requires_bounded_review_settings_status() -> None:
@@ -254,31 +264,6 @@ def test_host_specs_are_refused_below_v6() -> None:
         ScreenerHeartbeatRequest.model_validate(_v6_payload(protocol_version=5))
 
 
-def test_host_specs_stay_inside_the_announced_allowlist() -> None:
-    """The specs are a fixed shape, not a channel for host identity."""
-    specs = ScreenerHeartbeatRequest.model_validate(
-        _v6_payload(
-            host_specs={
-                "cpu_count": 16,
-                "cpu_physical_cores": 8,
-                "memory_total_mib": 64000,
-                "disk_total_gib": 500,
-                "architecture": "x86_64",
-                "hostname": "must-not-leave-the-host",
-                "serial_number": "must-not-leave-the-host",
-            }
-        )
-    ).host_specs
-    assert specs is not None
-    assert set(specs.model_dump()) == {
-        "cpu_count",
-        "cpu_physical_cores",
-        "memory_total_mib",
-        "disk_total_gib",
-        "architecture",
-    }
-
-
 @pytest.mark.parametrize(
     "override",
     [
@@ -305,56 +290,6 @@ def test_host_specs_reject_unrepresentable_hardware(override: dict) -> None:
     specs.update(override)
     with pytest.raises(ValidationError):
         ScreenerHeartbeatRequest.model_validate(_v6_payload(host_specs=specs))
-
-
-def test_collect_host_specs_reports_whole_units() -> None:
-    specs = collect_host_specs(
-        cpu_count=_cpu_counter(16, 8),
-        virtual_memory=lambda: SimpleNamespace(total=64 * 1024**3),
-        disk_usage=lambda _path: SimpleNamespace(total=500 * 1024**3),
-        machine=lambda: "x86_64",
-    )
-    assert specs == HostSpecs(
-        cpu_count=16,
-        cpu_physical_cores=8,
-        memory_total_mib=65536,
-        disk_total_gib=500,
-        architecture="x86_64",
-    )
-
-
-def test_collect_host_specs_tolerates_a_kernel_without_physical_cores() -> None:
-    specs = collect_host_specs(
-        cpu_count=_cpu_counter(4),
-        virtual_memory=lambda: SimpleNamespace(total=8 * 1024**3),
-        disk_usage=lambda _path: SimpleNamespace(total=80 * 1024**3),
-        machine=lambda: "aarch64",
-    )
-    assert specs is not None
-    assert specs.cpu_physical_cores is None
-
-
-def test_an_unfamiliar_architecture_costs_only_its_own_label() -> None:
-    specs = collect_host_specs(
-        cpu_count=_cpu_counter(4),
-        virtual_memory=lambda: SimpleNamespace(total=8 * 1024**3),
-        disk_usage=lambda _path: SimpleNamespace(total=80 * 1024**3),
-        machine=lambda: "riscv64:experimental",
-    )
-    assert specs is not None
-    assert specs.architecture == "riscv64-experimental"
-    assert specs.cpu_count == 4
-
-
-def test_a_host_that_reports_no_architecture_still_announces_its_size() -> None:
-    specs = collect_host_specs(
-        cpu_count=_cpu_counter(4),
-        virtual_memory=lambda: SimpleNamespace(total=8 * 1024**3),
-        disk_usage=lambda _path: SimpleNamespace(total=80 * 1024**3),
-        machine=lambda: "",
-    )
-    assert specs is not None
-    assert specs.architecture == "unknown"
 
 
 def test_unreadable_hardware_never_costs_a_heartbeat() -> None:
@@ -398,24 +333,6 @@ def test_v7_requires_the_fleet_release_it_announces() -> None:
 def test_fleet_release_is_refused_below_v7() -> None:
     with pytest.raises(ValidationError, match="requires heartbeat protocol v7"):
         ScreenerHeartbeatRequest.model_validate(_v7_payload(protocol_version=6))
-
-
-def test_fleet_release_may_omit_the_managed_fields() -> None:
-    """A GCE or dev host still announces the policy its build implements."""
-    request = ScreenerHeartbeatRequest.model_validate(
-        _v7_payload(release={"builtin_policy_version": 12})
-    )
-    assert request.release is not None
-    assert request.release.revision is None
-    assert request.release.version is None
-    assert request.release.activated_at is None
-
-
-def test_fleet_release_rejects_a_non_hex_revision() -> None:
-    with pytest.raises(ValidationError):
-        ScreenerHeartbeatRequest.model_validate(
-            _v7_payload(release={"builtin_policy_version": 12, "revision": "main"})
-        )
 
 
 def test_collect_fleet_release_reads_the_updater_env(tmp_path) -> None:

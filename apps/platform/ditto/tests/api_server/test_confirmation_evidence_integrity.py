@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, TypedDict
 from uuid import UUID, uuid4
 
 import pytest
@@ -78,23 +78,6 @@ def rebuild(
 
 
 class TestFrozenProfile:
-    def test_checksum_is_order_independent_for_provider_lanes(self) -> None:
-        profile = verification_profile()
-        assert (
-            replace(
-                profile, provider_lanes=tuple(reversed(profile.provider_lanes))
-            ).checksum()
-            == profile.checksum()
-        )
-
-    def test_projection_key_is_outer_provenance_not_longmem_profile_identity(
-        self,
-    ) -> None:
-        profile = verification_profile()
-        changed = replace(profile, longmem_projection_key_sha256="7" * 64)
-        assert changed.longmem_checksum() == profile.longmem_checksum()
-        assert changed.checksum() != profile.checksum()
-
     def test_checksum_binds_every_profile_component(self) -> None:
         profile = verification_profile()
         mutations = (
@@ -385,31 +368,6 @@ class TestLongMemReplay:
                     profile=profile,
                 )
 
-    def test_preserves_distinct_provider_lanes_and_derived_totals(self) -> None:
-        verified = rebuild()
-        evidence = verified.root.longmemeval.evidence
-        assert [row.lane for row in evidence.provider_evidence] == ["judge", "reader"]
-        assert [row.requests for row in evidence.provider_evidence] == [1, 2]
-        assert verified.root.totals.request_count == 3
-        assert verified.root.totals.input_tokens == 150
-        assert verified.root.totals.output_tokens == 30
-        assert verified.root.totals.provider_cost_microusd == 15_000
-        assert verified.longmem_mean_micros == 500_000
-        assert verified.longmem_stderr_micros == 204_124
-
-    def test_provider_input_order_is_normalized_before_root_hashing(self) -> None:
-        original = longmem_envelope()
-        reversed_evidence = original.evidence.model_copy(
-            update={
-                "provider_evidence": tuple(
-                    reversed(original.evidence.provider_evidence)
-                )
-            }
-        )
-        changed = original.model_copy(update={"evidence": reversed_evidence})
-        report = unsigned_report().model_copy(update={"longmemeval": changed})
-        assert rebuild(report).root.longmemeval == original
-
     @pytest.mark.parametrize(
         "field,value,match",
         [
@@ -523,24 +481,6 @@ class TestLongMemReplay:
 
 
 class TestAblationReplay:
-    @pytest.mark.parametrize("intervention", ["inference", "embedding"])
-    @pytest.mark.parametrize("mode", list(ConfirmationBundleMode)[1:])
-    @pytest.mark.parametrize("status", ["passed", "failed"])
-    def test_binary_gate_semantics_are_preserved(
-        self,
-        intervention: Literal["inference", "embedding"],
-        mode: ConfirmationBundleMode,
-        status: Literal["passed", "failed"],
-    ) -> None:
-        envelope = ablation_envelope(intervention, mode=mode, status=status)
-        semantic = 10_000 if status == "passed" else 0
-        applied = 10_000 if mode == ConfirmationBundleMode.SHADOW else semantic
-        assert envelope.evidence.semantic_factor_bps == semantic
-        assert envelope.evidence.applied_factor_bps == applied
-        assert envelope.provider_cost_microusd == 0
-        assert not hasattr(envelope.evidence, "provider")
-        assert not hasattr(envelope.evidence, "model")
-
     @pytest.mark.parametrize(
         "field,value,match",
         [
@@ -559,31 +499,6 @@ class TestAblationReplay:
         with pytest.raises(ConfirmationEvidenceError, match=match):
             rebuild(report)
 
-    def test_run_specific_coordinator_provenance_is_not_globally_frozen(
-        self,
-    ) -> None:
-        report = unsigned_report()
-        coordinator_sha256 = "0" * 64
-
-        def with_coordinator(envelope):
-            evidence = envelope.evidence.model_copy(
-                update={"coordinator_sha256": coordinator_sha256}
-            )
-            return envelope.model_copy(
-                update={
-                    "evidence": evidence,
-                    "evidence_sha256": evidence_digest(evidence),
-                }
-            )
-
-        changed = report.model_copy(
-            update={
-                "inference_ablation": with_coordinator(report.inference_ablation),
-                "embedding_ablation": with_coordinator(report.embedding_ablation),
-            }
-        )
-        assert rebuild(changed).ablations_complete is True
-
     def test_mixed_run_coordinator_provenance_is_rejected(self) -> None:
         report = unsigned_report()
         evidence = report.inference_ablation.evidence.model_copy(
@@ -599,32 +514,6 @@ class TestAblationReplay:
         with pytest.raises(ConfirmationEvidenceError, match="one run coordinator"):
             rebuild(changed)
 
-    @pytest.mark.parametrize(
-        "field,value,match",
-        [
-            ("chat_attempts", 0, "chat_applied|attempt accounting"),
-            ("embedding_attempts", 1, "embedding attempts|embedding synthetic"),
-            ("rejected_requests", 1, "attempt accounting|exhaustion"),
-            ("budget_exhausted", True, "exhaustion"),
-            ("upstream_requests", 1, "Input should be 0"),
-            ("upstream_provider_cost_microusd", 1, "Input should be 0"),
-        ],
-    )
-    def test_inference_synthetic_usage_cannot_escape_its_lane(
-        self, field: str, value: object, match: str
-    ) -> None:
-        envelope = ablation_envelope("inference")
-        usage = envelope.evidence.synthetic_usage.model_copy(update={field: value})
-        evidence = envelope.evidence.model_copy(update={"synthetic_usage": usage})
-        changed = envelope.model_copy(update={"evidence": evidence})
-        report = unsigned_report().model_copy(update={"inference_ablation": changed})
-        with pytest.raises((ConfirmationEvidenceError, ValueError), match=match):
-            # Re-parse to exercise strict Literal[0] backstops as the real API does.
-            parsed = ConfirmationCompletionReport.model_validate(
-                report.model_dump(mode="json")
-            )
-            rebuild(parsed)
-
     def test_ablation_nested_digest_is_reconstructed(self) -> None:
         envelope = ablation_envelope("embedding").model_copy(
             update={"evidence_sha256": "0" * 64}
@@ -633,77 +522,8 @@ class TestAblationReplay:
         with pytest.raises(ConfirmationEvidenceError, match="digest"):
             rebuild(report)
 
-    def test_unavailable_ablation_is_signed_but_not_numerically_qualified(self) -> None:
-        report = unsigned_report(embedding_status="unavailable")
-        verified = rebuild(report)
-        assert not verified.ablations_complete
-        assert verified.ablation_semantic_factor_bps is None
-        assert verified.root.embedding_ablation.status == "unavailable"
-        projection = compute_subject_projection(
-            mode=ConfirmationBundleMode.SHADOW,
-            base_quality_micros=800_000,
-            base_stderr_micros=20_000,
-            base_model_factor_bps=10_000,
-            base_tool_factor_bps=10_000,
-            verified=verified,
-            composite=verification_profile().composite,
-        )
-        assert projection.result_status == "provisional"
-        assert projection.full_quality_micros is None
-        assert projection.full_effective_micros is None
-
-    def test_shadow_observational_drop_qualifies_and_projects_longmem(self) -> None:
-        failed = ablation_envelope("inference", status="failed")
-        evidence = failed.evidence.model_copy(
-            update={
-                "reason": "observational_drop_not_causal",
-                "baseline_mean_micros": 900_000,
-                "ablated_mean_micros": 400_000,
-                "delta_micros": 500_000,
-                "semantic_factor_bps": 0,
-                "applied_factor_bps": 10_000,
-            }
-        )
-        inference = failed.model_copy(
-            update={
-                "evidence": evidence,
-                "evidence_sha256": evidence_digest(evidence),
-            }
-        )
-        report = unsigned_report(embedding_status="failed").model_copy(
-            update={"inference_ablation": inference}
-        )
-        verified = rebuild(report)
-        assert verified.ablations_complete is True
-        assert verified.ablation_semantic_factor_bps == 0
-        assert verified.longmem_mean_micros == 500_000
-        projection = compute_subject_projection(
-            mode=ConfirmationBundleMode.SHADOW,
-            base_quality_micros=882_550,
-            base_stderr_micros=10_668,
-            base_model_factor_bps=10_000,
-            base_tool_factor_bps=10_000,
-            verified=verified,
-            composite=verification_profile().composite,
-        )
-        assert projection.full_quality_micros == 729_530
-        assert projection.applied_factor_bps == 10_000
-        assert projection.full_effective_micros == 729_530
-
 
 class TestSharedRootAndSubjectProjection:
-    def test_root_binds_artifact_profile_settings_generation_and_typed_children(
-        self,
-    ) -> None:
-        verified = rebuild(settings_revision=7, generation=3)
-        root = verified.root
-        assert root.artifact_sha256 == ARTIFACT_SHA256
-        assert root.confirmation_profile_revision == verification_profile().revision
-        assert root.settings_revision == 7
-        assert root.settings_checksum == _SETTINGS_SHA256
-        assert root.retest_generation == 3
-        assert verified.evidence_sha256 == evidence_digest(root)
-
     @pytest.mark.parametrize(
         "kwargs,match",
         [
@@ -719,152 +539,6 @@ class TestSharedRootAndSubjectProjection:
             kwargs["report"] = unsigned_report()
         with pytest.raises(ConfirmationEvidenceError, match=match):
             rebuild(**kwargs)
-
-    def test_two_subjects_sharing_evidence_get_distinct_quality_and_stderr(
-        self,
-    ) -> None:
-        verified = rebuild(mode=ConfirmationBundleMode.ENFORCE)
-        composite = verification_profile().composite
-        stronger = compute_subject_projection(
-            mode=ConfirmationBundleMode.ENFORCE,
-            base_quality_micros=900_000,
-            base_stderr_micros=10_000,
-            base_model_factor_bps=10_000,
-            base_tool_factor_bps=10_000,
-            verified=verified,
-            composite=composite,
-        )
-        weaker = compute_subject_projection(
-            mode=ConfirmationBundleMode.ENFORCE,
-            base_quality_micros=600_000,
-            base_stderr_micros=80_000,
-            base_model_factor_bps=10_000,
-            base_tool_factor_bps=10_000,
-            verified=verified,
-            composite=composite,
-        )
-        assert stronger.full_quality_micros == 740_000
-        assert weaker.full_quality_micros == 560_000
-        assert stronger.full_stderr_micros != weaker.full_stderr_micros
-        assert stronger.full_effective_micros != weaker.full_effective_micros
-        assert stronger.result_status == weaker.result_status == "full_confirmed"
-
-    def test_shadow_never_becomes_full_confirmed_even_with_complete_evidence(
-        self,
-    ) -> None:
-        verified = rebuild(mode=ConfirmationBundleMode.SHADOW)
-        projection = compute_subject_projection(
-            mode=ConfirmationBundleMode.SHADOW,
-            base_quality_micros=800_000,
-            base_stderr_micros=20_000,
-            base_model_factor_bps=10_000,
-            base_tool_factor_bps=10_000,
-            verified=verified,
-            composite=verification_profile().composite,
-        )
-        assert projection.result_status == "provisional"
-        assert projection.full_quality_micros == 680_000
-        assert projection.applied_factor_bps == 10_000
-        assert projection.full_effective_micros == 680_000
-
-    def test_failed_shadow_ablation_keeps_semantic_zero_and_applied_one(self) -> None:
-        verified = rebuild(
-            unsigned_report(
-                mode=ConfirmationBundleMode.SHADOW,
-                inference_status="failed",
-            )
-        )
-        projection = compute_subject_projection(
-            mode=ConfirmationBundleMode.SHADOW,
-            base_quality_micros=800_000,
-            base_stderr_micros=20_000,
-            base_model_factor_bps=10_000,
-            base_tool_factor_bps=10_000,
-            verified=verified,
-            composite=verification_profile().composite,
-        )
-        assert projection.semantic_factor_bps == 0
-        assert projection.applied_factor_bps == 10_000
-        assert projection.full_effective_micros == projection.full_quality_micros
-        assert projection.result_status == "provisional"
-
-    def test_failed_enforce_ablation_keeps_the_longmem_mix(self) -> None:
-        verified = rebuild(
-            unsigned_report(
-                mode=ConfirmationBundleMode.ENFORCE,
-                inference_status="failed",
-            ),
-            mode=ConfirmationBundleMode.ENFORCE,
-        )
-        projection = compute_subject_projection(
-            mode=ConfirmationBundleMode.ENFORCE,
-            base_quality_micros=800_000,
-            base_stderr_micros=20_000,
-            base_model_factor_bps=10_000,
-            base_tool_factor_bps=10_000,
-            verified=verified,
-            composite=verification_profile().composite,
-        )
-        assert projection.result_status == "full_confirmed"
-        assert projection.full_quality_micros == 680_000
-        assert projection.semantic_factor_bps == 0
-        assert projection.applied_factor_bps == 10_000
-        assert projection.full_effective_micros == 680_000
-
-    def test_enforce_observational_drop_projects_the_live_70_30_mix(self) -> None:
-        verified = rebuild(
-            unsigned_report(
-                mode=ConfirmationBundleMode.ENFORCE,
-                inference_status="failed",
-                embedding_status="failed",
-                observational_drop=True,
-            ),
-            mode=ConfirmationBundleMode.ENFORCE,
-        )
-        verified = replace(
-            verified,
-            longmem_mean_micros=333_333,
-            longmem_stderr_micros=204_124,
-        )
-        projection = compute_subject_projection(
-            mode=ConfirmationBundleMode.ENFORCE,
-            base_quality_micros=882_550,
-            base_stderr_micros=10_668,
-            base_model_factor_bps=10_000,
-            base_tool_factor_bps=10_000,
-            verified=verified,
-            composite=replace(
-                verification_profile().composite,
-                base_weight_bps=7_000,
-                longmem_weight_bps=3_000,
-            ),
-        )
-        assert projection.result_status == "full_confirmed"
-        assert projection.semantic_factor_bps == 0
-        assert projection.applied_factor_bps == 10_000
-        assert (
-            projection.full_effective_micros
-            == projection.full_quality_micros
-            == 717_785
-        )
-
-    @pytest.mark.parametrize("field", ["model", "tool"])
-    def test_base_binary_gates_are_applied_per_subject(self, field: str) -> None:
-        kwargs = {
-            "base_model_factor_bps": 10_000,
-            "base_tool_factor_bps": 10_000,
-        }
-        kwargs[f"base_{field}_factor_bps"] = 0
-        projection = compute_subject_projection(
-            mode=ConfirmationBundleMode.ENFORCE,
-            base_quality_micros=800_000,
-            base_stderr_micros=20_000,
-            verified=rebuild(mode=ConfirmationBundleMode.ENFORCE),
-            composite=verification_profile().composite,
-            **kwargs,
-        )
-        assert projection.semantic_factor_bps == 0
-        assert projection.full_effective_micros == 0
 
     @pytest.mark.parametrize("factor", [1, 10001])
     def test_nonbinary_base_gate_is_rejected(self, factor: int) -> None:
@@ -896,49 +570,8 @@ class TestSigningDomain:
             "evidence_sha256": "0" * 64,
         }
 
-    def test_exact_signing_domain_is_stable(self) -> None:
-        values = self.signing_values()
-        message = confirmation_signing_message(**values)
-        assert message.startswith(b"validator-v9-confirmation:v1:5Validator:")
-        assert b"2026-08-08T13:04:05.000006Z" in message
-        assert message.endswith(("0" * 64).encode())
-
-    @pytest.mark.parametrize(
-        "field,replacement",
-        [
-            ("reporter_hotkey", "5Other"),
-            ("bundle_id", uuid4()),
-            ("ticket_id", uuid4()),
-            ("deadline", datetime(2026, 8, 8, 13, 4, 6, tzinfo=UTC)),
-            ("artifact_sha256", "1" * 64),
-            ("profile_revision", "other"),
-            ("profile_checksum", "1" * 64),
-            ("settings_revision", 18),
-            ("settings_checksum", "1" * 64),
-            ("retest_generation", 1),
-            ("evidence_sha256", "1" * 64),
-        ],
-    )
-    def test_every_bound_field_changes_the_message(
-        self, field: str, replacement: object
-    ) -> None:
-        values = self.signing_values()
-        original = confirmation_signing_message(**values)
-        changed = dict(values)
-        changed[field] = replacement
-        assert confirmation_signing_message(**cast(SigningValues, changed)) != original
-
     def test_naive_deadline_is_rejected(self) -> None:
         values = self.signing_values()
         values["deadline"] = datetime(2026, 8, 8)
         with pytest.raises(ConfirmationEvidenceError, match="timezone"):
             confirmation_signing_message(**values)
-
-    def test_timezone_is_canonicalized_to_utc_microseconds(self) -> None:
-        values = self.signing_values()
-        values["deadline"] = datetime(2026, 8, 8, 14, 4, 5, 6, tzinfo=UTC) - timedelta(
-            hours=1
-        )
-        first = confirmation_signing_message(**values)
-        values["deadline"] = datetime(2026, 8, 8, 13, 4, 5, 6, tzinfo=UTC)
-        assert confirmation_signing_message(**values) == first

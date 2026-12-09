@@ -10,6 +10,17 @@ was private: the audit is fail-open and an earlier shorter release window may
 be omitted. Private operator/validator reads never count. Only `backroom:read`
 is needed; no URL, IP, requester identity or source bytes are returned.
 
+`get_first_seen_proof` (`backroom:read`, SN-521) reads Platform's append-only
+signed first-seen commitment log (`GET /api/v1/admin/first-seen/proof`) for
+exactly one of `artifactId`, `sourceSha256`, or `treeSha256` (optional `lane`
+and `checkpointId`). It returns the signed leaf commitment, RFC-6962 Merkle
+`audit_path`, covering signed checkpoint (`merkle_root`, `signature`),
+`signer_public_keys`, and `first_seen` earliest match so anyone can verify
+upload inclusion and strict upload order offline against the public checkpoint
+feed (`GET /api/v1/public/first-seen/checkpoints`) without trusting Backroom.
+Only hashes and a keyed `owner_commitment` are returned — never source bytes,
+raw coldkeys, or raw hotkeys.
+
 `get_screening_verification_readiness` also reports the existing source-review
 job for that exact agent and attempt, when present. It checks the current
 artifact binding, completion state, canonical finding digest, policy suffix and
@@ -45,6 +56,40 @@ was unreadable on the node, not a healthy result.
 `get_validator_capacity` reads `GET /api/v1/admin/validator-capacity`, a
 bounded roll-up of the same heartbeat, slot-policy, and lease reconciliation
 `get_validator_fleet` serves, limited to validators inside its online window.
+When Platform enforces `DITTO_VALIDATOR_REQUIRE_SOURCE_FREE_SCREENED_IMAGES=true`,
+a validator that does not advertise `fresh_verified`
+`source_free_screened_images=true` reports `serviceable_slots = 0` with slot
+reason `source_free_required` here, and `health = "critical"` with an explicit
+`health_reasons` entry in `get_validator_fleet`.
+
+Each `get_validator_capacity` row also carries `run_health` (#2921): the
+validator's canonical runs on the active benchmark over the last
+`run_health_window_hours` (48), compared with the other validators that ran the
+same agents. `median_peer_run_ratio` is its run divided by the peers' median
+run on the same agent, published only from five shared runs. `dropped_leases`
+counts expired leases on agents a peer scored, excluding fleet causes the
+platform names and agent-owned verdicts, and `seed_deadline_expiries` the ones
+stopped in `starting_harness` at the scorer's `/seed` deadline. `reasons`
+(`slow_runs` at a 1.75x ratio, `peer_scored_expiries` at three drops and 20%,
+`seed_deadline_expiries` at two) flag a host that heartbeats healthy and
+serving while running slowly or dropping leases. It is telemetry only.
+
+`get_validator_fleet` exposes per-validator `source_free_screened_images` and
+`scorer_benchmarks_status` (alongside `scorer.status` and
+`scorer.source_free_screened_images`), plus whole-fleet
+`require_source_free_screened_images`, `source_free_serving_count`,
+`online_source_free_serving_count`, `source_free_summary` ("N of M serving
+validators advertise source-free"), and `rollout.source_free_screened_images`.
+
+`get_validator_artifact_fetch_summary` reads
+`GET /api/v1/admin/artifact-fetch-audit/validator-summary` for a bounded window
+(`windowDays` 1–90, default 30; optional `before` timestamp, default now). It
+summarizes `requester_kind=validator` fetches grouped by endpoint,
+`served_source`, and `served_screened_image`, plus per-validator counts
+identified only by a short hotkey prefix and 12-character keyed hash (never full
+hotkeys). Like `get_artifact_fetch_audit`, it carries
+`absence_proves_no_fetch: false` because the underlying audit is fail-open.
+Requires `backroom:read` and changes nothing.
 It reports serviceable against claimed ordinary slots, each live lease's age and
 check progress, the oldest active-era submission that passes the fleet-wide
 queue filter and holds no lease, and live chat and embedding load against the
@@ -388,7 +433,18 @@ opens, once it is scored or void.
     round's oracle through the full oracle -> audit -> settle lifecycle, or
     with `replaceSettled: true` (`REPLACE SETTLED GENERATOR FRONTIER {round}`)
     reverts a settled nonzero-credit round to its pre-frontier `base_columns`
-    snapshot and re-runs it. Until a round settles it pays its unattested score.
+    snapshot and re-runs it. `preview_generator_frontier_affected_datasets`
+    (`backroom:read`) produces a dry-run report of active qualified non-top-N
+    datasets whose latest scored round had unsolved cases in a broken-oracle
+    window (held or zero-credit settled; pair `includeNoFrontierLane: true`
+    with an explicit `minRoundIndex`/`maxRoundIndex` window);
+    `reselect_generator_frontier_affected_datasets` (`dryRun: true` by default;
+    `RESELECT FRONTIER AFFECTED DATASETS` when `dryRun: false`) records an
+    audited priority re-selection request for a bounded batch (`maxDatasets`
+    1..20, default 5) so they run first in the exploration slot without
+    clearing `round_score`, overtaking genuinely new waiting miners, or
+    altering live ledger verdicts or top-N counted columns. Until a round
+    settles it pays its unattested score.
     With `frontier_escalation_agent_id` set (off by default), the oracle's
     report does not open the audits yet: a stronger escalation agent
     re-checks a capped, secret-seed sample of the cases the oracle failed,
@@ -700,6 +756,31 @@ nothing moves. A `live` run is refused for every asset until SN-490 decides
 what an airdrop pays and a reviewed live executor and funding source are
 wired in. `list_airdrop_runs` reports the caps, executors and funding source
 in force.
+
+### SN117 gamma route (EveryFrame video reserve)
+
+`get_gamma_route` (`backroom:read`) and `set_gamma_route_settings`
+(`backroom:write`) drive Platform's gamma-route controller
+(`/api/v1/admin/gamma-route`). It sizes the share of SN118 emission routed into
+SN117 gamma, which pays EveryFrame for Ditto's video, so the reserve stays
+between two USD watermarks without overpaying. Design and runbook:
+`docs/design/sn117-gamma-route.md`.
+
+The read returns the effective policy, `apply_path` (always `none`), the loop
+state and the newest decisions (`decisionLimit`, default 5). Each decision
+records the finalized block, the on-chain share (`current_bps`), `target_bps`,
+`reasons`, the reserve (SN117 deposits plus EveryFrame `remaining_usd`), the
+spend rate and the forecast. A `would_set` decision carries
+`signing_request`: the exact unsigned
+`AdminUtils.sudo_set_subnet_emission_weights_v2` call, its sha256 `digest` and
+the preconditions a signer re-checks.
+
+The write appends one policy revision. `settings` may be partial, and omitted
+fields keep their effective values. `mode` is `off` (reads nothing) or
+`dry_run` (records decisions). No mode signs or submits. `emergency_stop`
+makes the next decision a request to 0%, which a human still signs. It needs
+`expectedRevision`, a reason, and the confirmation
+`APPLY GAMMA ROUTE SETTINGS`.
 
 ## Bindings
 
@@ -1145,6 +1226,14 @@ copy court always escalates to an operator; nothing rejects automatically,
 and earlier flags stay on the review list. `get_copy_court_settings` also
 returns the posture, coverage and top flags under `unreleased_copy`. Design and calibration live in
 `apps/platform/docs/unreleased-copy-signal.md`.
+
+For the generator competition (SN-520 / SN-479), `list_generator_unreleased_copy_signals` (`backroom:read`)
+pages recorded generator unreleased-copy signals with coverage and effective mode/threshold without returning
+source text, and `get_generator_unreleased_copy_signal(submissionId, live?)` (`backroom:artifact:read`)
+returns one submission's recorded or live read-only evaluation with `path:line` evidence on both sides.
+In `enforce` mode (configured via `unreleased_copy_mode` on generator competition settings, default `off`),
+flagged cross-owner copies of earlier unreleased generators are placed on an operator review hold and never
+auto-rejected.
 
 ## Ditto Edge shadow lane (SN-481)
 

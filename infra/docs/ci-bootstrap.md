@@ -69,7 +69,7 @@ the same change plan.
 
 ## AWS roots
 
-AWS roots (`aws-generator-scorer` and `aws-screener`) use the same `infra-plan` and
+AWS roots (`aws-generator-scorer`, `aws-screener` and `aws-fast-executor`) use the same `infra-plan` and
 `infra-apply` environments. GCP auth still seals and fetches the saved plan in
 `gs://ditto-app-dev-tfstate/ci-plans/`; the plan and apply jobs then assume
 `ditto-subnet-infra-plan` or `ditto-subnet-infra-apply` in account
@@ -95,12 +95,34 @@ The plan should import the five bucket resources and create the bucket
 lifecycle and TLS-only policy, the OIDC provider, and the two roles with their
 inline policies. The plan role reads each AWS root's state, takes its lock and
 reads its resources. The apply role can also write those state objects, make
-region-scoped EC2 network/instance changes on resources carrying an
-`aws-generator-scorer` or `aws-screener` `stack` tag, read the
-`ditto-generator-scorer` and `ditto-screener-node` roles and instance profiles,
-pass those two roles to EC2 only, and manage only the scorer's SSM transfer
-bucket. It can write no IAM role or instance profile. Widen it in this root,
-reviewed, when a new AWS root is added.
+region-scoped EC2 network/instance changes on resources carrying one of those
+roots' `stack` tags, read the `ditto-generator-scorer`, `ditto-screener-node`
+and `ditto-fast-executor` roles and instance profiles, pass those three roles
+to EC2 only, manage only the scorer's SSM transfer bucket and the fast
+executor's code bucket (objects: exactly `code/prepare.py`,
+`code/cpm_server.py`, `code/docpointer_server.py` and `code/config.json`), and
+create, tag and delete only the fast executor's two
+secret containers. It can write no IAM role or instance profile, and neither
+role can read, write or restage any Secrets Manager value. No CI grant
+authorizes ingress on any security group: the fast executor's one inbound rule
+(TCP 443) belongs to this root, and the apply role may only launch an
+`aws-fast-executor`-tagged instance into that subnet and group. Widen it in
+this root, reviewed, when a new AWS root is added.
+
+**Trust boundary.** Only a job in `infra-apply` can assume the apply role
+(exact OIDC subject), and that environment deploys only protected `main`,
+needs a required reviewer, and applies only the exact saved plan of the
+current `main` commit. Passing a host role to EC2 hands it to whatever code
+the launch request boots: user data is not an IAM condition key, so no policy
+can let a principal launch an instance with a role without also letting it
+choose that instance's code. A reviewed apply is therefore trusted with what
+each host role can do, the same as it already is with the GCP federation of
+the scorer and screener node roles: for the fast executor, its two secret
+values. The plan role, whose environment has no required reviewer, can pass no
+role, launch nothing and write no object but its state lock. Moving the
+executor's launch to an administrator would remove it from the reviewed
+workflow; if that boundary is ever needed, the executor belongs in this root,
+not in a CI root.
 
 ### Generator scorer identity
 
@@ -128,6 +150,51 @@ Expect only the role, its SSM policy attachment and the instance profile. Keep
 the value in every later bootstrap plan (or the identity is destroyed). The
 scorer root reads the profile by name and fails its plan unless the profile
 wraps `ditto-generator-scorer`.
+
+### Fast executor identity
+
+`aws-bootstrap` (`fast-executor-identity.tf`), not the CI-applied
+`aws-fast-executor` root, owns the `ditto-fast-executor` instance role (EC2
+trust, `AmazonSSMManagedInstanceCore`, `secretsmanager:GetSecretValue` on
+exactly `ditto-fast-executor/hippius-registry-read-??????` and
+`ditto-fast-executor/api-key-??????`, and `s3:GetObject` on the executor's
+code bucket under `code/`) and its instance profile. Since the model pulls
+went anonymous (Hippius retires its Harbor registry on 2026-12-15) the host
+reads only the API key, but the read-key grant and secret stay in place.
+Whoever can retrust that role can read both secrets, so the CI apply role is denied every IAM write on
+it (`NeverWriteFastExecutorIdentity`), like the generator scorer's. The apply
+role can pass it to EC2 (see the trust boundary above), but only into a launch
+with the reviewed shape: an `aws-fast-executor`-tagged instance with IMDSv2
+required and a hop limit of 1 (`NeverLaunchFastExecutorRole*`). It can never
+attach the profile to an existing instance (`NeverAttachFastExecutorRole`).
+
+It also owns the executor's network (`fast-executor-network.tf`): a VPC, one
+public subnet and route, and the security group that opens TCP 443 from
+`fast_executor_ingress_cidrs` (IPv4 only) with egress 80/443. These carry this
+root's own `stack` tag, so no CI role can modify, re-tag or delete them, and no
+CI role holds any ingress grant.
+
+This root carries the CI grants `aws-fast-executor` needs, so the owner
+applies it, root-applied as an SSO administrator, **before** the first
+`aws-fast-executor` plan. Add the identity and the network in the same apply:
+
+```bash
+terraform -chdir=infra/terraform/stacks/aws-bootstrap plan -out=bootstrap.tfplan \
+  <-var flags of the last bootstrap apply> \
+  -var enable_fast_executor_identity=true -var enable_fast_executor_network=true
+terraform -chdir=infra/terraform/stacks/aws-bootstrap apply bootstrap.tfplan
+```
+
+Expect in-place updates of the two CI role policies, a new managed policy
+`ditto-subnet-infra-apply-fast-executor` attached to the apply role (it holds
+every fast-executor grant and deny, including `LaunchIntoFastExecutorNetwork`
+for the new subnet and group; inline, they would pass IAM's 10,240-byte
+per-role inline limit), plus the role,
+its SSM attachment, its inline policy, the instance profile and the seven
+network resources plus one ingress and two egress rules. Keep both values in
+every later bootstrap plan. The executor root reads the profile by
+name and fails its plan unless the profile wraps `ditto-fast-executor`. The
+runbook is `infra/terraform/stacks/aws-fast-executor/README.md`.
 
 ### On-demand screener identities
 

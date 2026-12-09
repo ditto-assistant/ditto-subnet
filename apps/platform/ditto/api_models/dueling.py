@@ -462,8 +462,9 @@ class PublicGeneratorSource(DuelingModel):
     source_sha256: str
     public_default: bool
     release_at: datetime | None = None
-    """``max(last pinning season's reveal, first pinning season's close +
-    embargo_hours)``; null while a pinning season is still open or unrevealed."""
+    """``max(first pinning season's reveal, first pinning season's close +
+    embargo_hours)``; null while the first pinning season is still open or
+    unrevealed."""
     released_at: datetime | None = None
     available: bool
     """Whether ``archive_path`` serves the archive now."""
@@ -532,6 +533,7 @@ class GeneratorSourceReleaseView(DuelingModel):
     last_season_id: UUID
     seasons: int
     first_closed_at: datetime | None
+    first_revealed_at: datetime | None = None
     last_revealed_at: datetime | None
     embargo_hours: int
     disclosure: str

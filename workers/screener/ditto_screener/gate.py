@@ -133,6 +133,7 @@ from ditto_screening_protocol import (
 )
 from ditto_screening_protocol.reason_codes import (
     DOCKER_BUILD_INFRASTRUCTURE,
+    EXECUTOR_ISOLATION_UNAVAILABLE,
     IMAGE_UPLOAD_PLATFORM_UNAVAILABLE,
 )
 from ditto_screening_protocol.reason_codes import (
@@ -1677,6 +1678,20 @@ class BuildGate:
 
             preflight_clearance: SourceReviewObservation | None = None
 
+            # Verify required rootless Docker isolation before any paid
+            # pre-execution source review or build runs (policy-only rescreens
+            # reuse a retained image and never invoke local Docker).
+            if (
+                not policy_only
+                and (
+                    executor_decision := await self._ensure_executor_ready(
+                        deadline=deadline, policy_version=policy_version
+                    )
+                )
+                is not None
+            ):
+                return executor_decision
+
             # The mechanical lane deliberately skips source / pre-execution
             # review (the static lead and agentic reviewer): no lead is
             # resolved, no reviewer is launched, and the policy receives no
@@ -1909,14 +1924,12 @@ class BuildGate:
             build_detail = ""
             built_image_id: str | None = None
             if preverified_image is not None:
-                executor_error = await self._verify_executor()
-                if executor_error is not None:
-                    return core_decision(
-                        ScreeningOutcome.RETRYABLE_INFRA,
-                        code="executor-isolation-unavailable",
-                        summary="screener executor isolation is unavailable",
-                        detail=f"screener error: {executor_error}",
+                if (
+                    executor_decision := await self._ensure_executor_ready(
+                        deadline=deadline, policy_version=policy_version
                     )
+                ) is not None:
+                    return executor_decision
                 used_local_docker = True
                 image_path, expected_image_id = preverified_image
                 if not self._replay_image_config_matches(image_path, expected_image_id):
@@ -1938,14 +1951,12 @@ class BuildGate:
                     assert record_preverified_image is not None
                     await record_preverified_image()
             if not built and preverified_image is None:
-                executor_error = await self._verify_executor()
-                if executor_error is not None:
-                    return core_decision(
-                        ScreeningOutcome.RETRYABLE_INFRA,
-                        code="executor-isolation-unavailable",
-                        summary="screener executor isolation is unavailable",
-                        detail=f"screener error: {executor_error}",
+                if (
+                    executor_decision := await self._ensure_executor_ready(
+                        deadline=deadline, policy_version=policy_version
                     )
+                ) is not None:
+                    return executor_decision
                 used_local_docker = True
                 built, build_detail, built_image_id = await self._build(
                     tmp_path,
@@ -3291,26 +3302,124 @@ class BuildGate:
                     paths.append(name)
         return digest.hexdigest(), tuple(paths)
 
-    async def _verify_executor(self) -> str | None:
-        """Fail closed when deployment policy requires a rootless daemon."""
+    # Bounded readiness retry when rootless Docker is waking up or restarting
+    # after a claim is already held. A reachable daemon returning valid JSON
+    # without ``rootless`` is a misconfigured socket and fails closed at once.
+    _EXECUTOR_VERIFY_MAX_ATTEMPTS = 5
+    _EXECUTOR_VERIFY_BASE_BACKOFF_SECONDS = 1.0
+    _EXECUTOR_VERIFY_MAX_BACKOFF_SECONDS = 8.0
+    _EXECUTOR_VERIFY_PROBE_TIMEOUT_SECONDS = 15.0
+    _EXECUTOR_VERIFY_LEASE_EXHAUSTED = object()
+
+    async def _ensure_executor_ready(
+        self,
+        *,
+        deadline: Deadline = None,
+        policy_version: int = SCREENING_POLICY_VERSION,
+    ) -> ScreeningDecision | None:
+        """Verify rootless isolation, routing lease exhaustion to operator retry.
+
+        Only genuine Docker isolation failures emit
+        ``EXECUTOR_ISOLATION_UNAVAILABLE`` (``FLEET_INFRA``). Running out of
+        lease budget before or during readiness retries routes through
+        ``lease-budget-exhausted`` (``OPERATOR_RETRY``) so an exhausted lease
+        never enters automatic fleet retries or marks a healthy worker unready.
+        """
+        result = await self._verify_executor(deadline=deadline)
+        if result is None:
+            return None
+        if result is self._EXECUTOR_VERIFY_LEASE_EXHAUSTED:
+            exhausted = self._lease_exhausted(
+                deadline, "executor verification", policy_version=policy_version
+            )
+            if exhausted is not None:
+                return exhausted
+            return make_core_decision(
+                ScreeningOutcome.RETRYABLE_INFRA,
+                code="lease-budget-exhausted",
+                summary="screening lease budget exhausted before completion",
+                detail=(
+                    "screener error: lease budget exhausted during "
+                    "executor verification"
+                ),
+                policy_version=policy_version,
+            )
+        assert isinstance(result, str)
+        return make_core_decision(
+            ScreeningOutcome.RETRYABLE_INFRA,
+            code=EXECUTOR_ISOLATION_UNAVAILABLE,
+            summary="screener executor isolation is unavailable",
+            detail=f"screener error: {result}",
+            policy_version=policy_version,
+        )
+
+    async def _verify_executor(
+        self, *, deadline: Deadline = None
+    ) -> str | object | None:
+        """Wait with bounded backoff for a waking rootless daemon; fail closed."""
         if not self._config.require_rootless_docker or self._executor_verified:
             return None
-        code, output = await self._run(
-            ["info", "--format", "{{json .SecurityOptions}}"], timeout=15.0
+        last_error = "rootless Docker readiness probe did not run"
+        attempts = 0
+        for attempt in range(1, self._EXECUTOR_VERIFY_MAX_ATTEMPTS + 1):
+            remaining = self._lease_remaining(deadline)
+            if remaining is not None and remaining <= _LEASE_MIN_STAGE_SECONDS:
+                return self._EXECUTOR_VERIFY_LEASE_EXHAUSTED
+            probe_timeout = self._EXECUTOR_VERIFY_PROBE_TIMEOUT_SECONDS
+            if remaining is not None:
+                probe_timeout = min(probe_timeout, max(1.0, remaining))
+            attempts = attempt
+            code, output = await self._run(
+                ["info", "--format", "{{json .SecurityOptions}}"],
+                timeout=probe_timeout,
+                deadline=deadline,
+            )
+            if code == 124 and output.startswith("[lease expired after"):
+                return self._EXECUTOR_VERIFY_LEASE_EXHAUSTED
+            if code != 0:
+                last_error = (
+                    f"could not inspect Docker security options: {_log_tail(output)}"
+                )
+            else:
+                try:
+                    options = json.loads(output)
+                except json.JSONDecodeError:
+                    last_error = "Docker returned invalid security options"
+                else:
+                    if not isinstance(options, list):
+                        last_error = "Docker returned invalid security options"
+                    elif any(
+                        isinstance(option, str) and "rootless" in option.casefold()
+                        for option in options
+                    ):
+                        self._executor_verified = True
+                        return None
+                    else:
+                        return "Docker endpoint is not rootless"
+            if attempt < self._EXECUTOR_VERIFY_MAX_ATTEMPTS:
+                delay = min(
+                    self._EXECUTOR_VERIFY_MAX_BACKOFF_SECONDS,
+                    self._EXECUTOR_VERIFY_BASE_BACKOFF_SECONDS * (2 ** (attempt - 1)),
+                )
+                remaining_after = self._lease_remaining(deadline)
+                if remaining_after is not None:
+                    usable = remaining_after - _LEASE_MIN_STAGE_SECONDS
+                    if usable <= 0:
+                        return self._EXECUTOR_VERIFY_LEASE_EXHAUSTED
+                    delay = min(delay, usable)
+                logger.warning(
+                    "rootless Docker isolation unavailable (attempt %d/%d); "
+                    "retrying in %.1fs: %s",
+                    attempt,
+                    self._EXECUTOR_VERIFY_MAX_ATTEMPTS,
+                    delay,
+                    last_error,
+                )
+                await asyncio.sleep(delay)
+        return (
+            f"rootless Docker isolation remained unavailable after "
+            f"{attempts} attempts: {last_error}"
         )
-        if code != 0:
-            return f"could not inspect Docker security options: {_log_tail(output)}"
-        try:
-            options = json.loads(output)
-        except json.JSONDecodeError:
-            return "Docker returned invalid security options"
-        if not isinstance(options, list) or not any(
-            isinstance(option, str) and "rootless" in option.casefold()
-            for option in options
-        ):
-            return "Docker endpoint is not rootless"
-        self._executor_verified = True
-        return None
 
     async def _build(
         self,

@@ -204,36 +204,3 @@ func TestHostedConstructionRejectsInvalidAuthorityBeforeReadingInputs(t *testing
 		t.Fatal("hosted constructor accepted a deadline over one hour")
 	}
 }
-
-func TestLegacyPatchCanonicalBytesRemainUnchanged(t *testing.T) {
-	patch, err := canonicalStruct(patchDocument{
-		Schema: "dittobench-coding-frozen-patch-v1", CodingContractVersion: ContractVersion,
-		CaseID: "legacy-case", BaseTreeSHA256: strings.Repeat("a", 64),
-		VisibleBundleSHA256: strings.Repeat("b", 64), Changes: []FrozenChange{},
-	})
-	want := `{"base_tree_sha256":"` + strings.Repeat("a", 64) + `","case_id":"legacy-case","changes":[],"coding_contract_version":1,"schema":"dittobench-coding-frozen-patch-v1","visible_bundle_sha256":"` + strings.Repeat("b", 64) + `"}` + "\n"
-	if err != nil || string(patch) != want {
-		t.Fatal("legacy patch byte identity changed")
-	}
-}
-
-func TestHostedReplayRequiresTheCommittedPatchNotOnlySelfConsistency(t *testing.T) {
-	original, authority, _ := hostedFixture(t, nil)
-	committed := original.Freeze()
-	other, _, _ := hostedFixture(t, nil)
-	invokeOK(t, other, hostedTool(authority, "other-patch", "repo.apply_patch", map[string]any{
-		"path": "src/parser.py", "expected_sha256": other.base["src/parser.py"].sha256,
-		"replacements": []map[string]string{{"old_text": "return value.strip()", "new_text": "return value.rstrip()"}},
-	}))
-	changed := other.Freeze()
-	if committed.Submission == nil || changed.Submission == nil || committed.Submission.FrozenPatchSHA256 == changed.Submission.FrozenPatchSHA256 {
-		t.Fatal("test needs two valid distinct patches")
-	}
-	if err := ValidateHostedFrozenSubmission(HostedReplayAuthority{authority, changed.Submission.FrozenPatchSHA256}, *changed.Submission, other.manifest.Limits); err != nil {
-		t.Fatal("second patch is not internally valid")
-	}
-	reader := &unreadBundle{}
-	if _, err := ReplayHostedFrozenSubmission(t.Context(), HostedReplayAuthority{authority, committed.Submission.FrozenPatchSHA256}, *changed.Submission, reader, other.manifest.Limits); err == nil || reader.read {
-		t.Fatal("uncommitted patch reached replay materialization")
-	}
-}

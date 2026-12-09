@@ -22,6 +22,7 @@ resource "aws_instance" "this" {
   iam_instance_profile        = var.instance_profile_name == "" ? null : var.instance_profile_name
 
   user_data                   = var.user_data
+  user_data_base64            = var.user_data_base64
   user_data_replace_on_change = false
 
   disable_api_termination              = var.deletion_protection
@@ -58,6 +59,10 @@ resource "aws_instance" "this" {
 
   lifecycle {
     precondition {
+      condition     = var.user_data == null || var.user_data_base64 == null
+      error_message = "Pass user_data or user_data_base64, not both."
+    }
+    precondition {
       condition     = local.instance_type != null
       error_message = "Unsupported logical size '${var.size}'. Add it to modules/compute/aws/locals.tf and every other provider map."
     }
@@ -73,6 +78,7 @@ resource "aws_instance" "this" {
       associate_public_ip_address,
       # cloud-init user data runs once. Editing it would stop the instance.
       user_data,
+      user_data_base64,
     ]
   }
 }

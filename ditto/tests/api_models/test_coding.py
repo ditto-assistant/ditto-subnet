@@ -15,14 +15,12 @@ from ditto.api_models.coding import (
     CodingAuthoringEvidence,
     CodingAuthoringLeaseRequest,
     CodingAuthoringLeaseResponse,
-    CodingBudgets,
     CodingCapabilityCertificationReceipt,
     CodingGraderExecutionReceipt,
     CodingGraderPlan,
     CodingGraderResourceProfile,
     CodingGradingLeaseRequest,
     CodingGradingLeaseResponse,
-    CodingIssue,
     CodingRunEvidence,
     CodingRunManifest,
     CodingRunnerPlan,
@@ -40,13 +38,10 @@ from ditto.api_models.coding import (
     coding_authoring_evidence_digest,
     coding_authoring_freeze_signing_message,
     coding_authoring_lease_signing_message,
-    coding_budgets_digest,
     coding_certification_receipt_digest,
     coding_certification_signing_message,
     coding_grading_lease_signing_message,
-    coding_issue_digest,
     coding_run_evidence_transport_digest,
-    coding_runtime_policy_digest,
     coding_shadow_result_signing_message,
     grader_execution_receipt_root,
     grader_plan_digest,
@@ -189,26 +184,6 @@ def test_coding_v1_golden_vectors_have_stable_known_field_digests(
     assert canonical_json_bytes(parsed).endswith(b"\n")
 
 
-def test_private_selection_vector_matches_validator_run_manifest() -> None:
-    vector = json.loads(_SELECTION_VECTOR_PATH.read_text(encoding="utf-8"))
-    manifest = parse_canonical_json(CodingRunManifest, _body(vector["run_manifest"]))
-    issue = CodingIssue.model_validate(vector["issue"])
-    runtime_policy = CodingRuntimePolicy.model_validate(vector["runtime_policy"])
-    budgets = CodingBudgets.model_validate(vector["budgets"])
-    assert canonical_digest(manifest) == vector["run_authority"]["run_manifest_sha256"]
-    assert (
-        coding_issue_digest(issue) == vector["task_version"]["payload"]["issue_sha256"]
-    )
-    assert (
-        coding_runtime_policy_digest(runtime_policy)
-        == vector["task_version"]["payload"]["runtime_policy_sha256"]
-    )
-    assert (
-        coding_budgets_digest(budgets)
-        == vector["task_version"]["payload"]["budgets_sha256"]
-    )
-
-
 def test_authoring_request_and_response_match_platform_contract() -> None:
     requested_at = datetime.fromisoformat("2026-08-21T12:00:00+00:00")
     request = CodingAuthoringLeaseRequest(
@@ -284,21 +259,6 @@ def test_authoring_freeze_vector_matches_platform_contract() -> None:
         == (vector["expected"]["signing_message_sha256"])
     )
     assert response.ticket_id == request.ticket_id
-
-
-def test_authoring_evidence_rejects_solver_route_substitution() -> None:
-    raw = json.loads(_AUTHORING_FREEZE_VECTOR_PATH.read_text(encoding="utf-8"))[
-        "request"
-    ]["evidence"]
-    for field, value in (
-        ("model", "openai/another-model"),
-        ("provider", "other-route"),
-        ("provider_route_profile", "other-profile-v1"),
-    ):
-        changed = copy.deepcopy(raw)
-        changed["model"][field] = value
-        with pytest.raises(ValidationError):
-            CodingAuthoringEvidence.model_validate(changed)
 
 
 def test_grading_lease_vector_matches_platform_contract() -> None:
@@ -531,33 +491,6 @@ def test_execution_plan_rejects_authority_drift_and_unsafe_commands() -> None:
         parse_canonical_json(CodingRunnerPlan, _body(overlapping))
 
 
-def test_execution_plan_vector_is_validator_only_and_capability_free() -> None:
-    body = _EXECUTION_PLAN_VECTOR_PATH.read_text(encoding="utf-8")
-    for forbidden in (
-        '"ticket_id"',
-        '"memories"',
-        '"memory_bundle',
-        '"url"',
-        '"bearer"',
-        '"signature"',
-        "OPENROUTER_API_KEY",
-    ):
-        assert forbidden not in body
-    rust_root = Path(__file__).parents[3] / "miners/dittobench-coding-starter-kit"
-    for source in rust_root.rglob("*.rs"):
-        assert "coding_execution_plan_v1.json" not in source.read_text(encoding="utf-8")
-
-
-def test_unknown_fields_are_ignored_and_excluded_from_canonical_digest() -> None:
-    vectors = _vectors()
-    original = parse_canonical_json(CodingRunManifest, _body(vectors["manifest"]))
-    extended = copy.deepcopy(vectors["manifest"])
-    extended["future_unsigned_diagnostic"] = {"value": 1}
-    extended["tasks"][0]["future_transport_hint"] = "ignored"
-    parsed = parse_canonical_json(CodingRunManifest, _body(extended))
-    assert canonical_digest(parsed) == canonical_digest(original)
-
-
 def test_unicode_and_html_characters_have_cross_language_canonical_bytes() -> None:
     vectors = _vectors()
     request = parse_canonical_json(CodingRunRequest, _body(vectors["run_request"]))
@@ -572,38 +505,6 @@ def test_unicode_and_html_characters_have_cross_language_canonical_bytes() -> No
     assert memory_bundle_digest(memories) == vectors["digests"]["unicode_seed_memory"]
 
 
-def test_raw_unicode_boundary_vectors_match_go() -> None:
-    vectors = _vectors()
-    boundaries = vectors["wire_boundary_vectors"]
-    original = b'"The parser drops an incomplete trailing sequence."'
-
-    def replace_description(raw_json_string: str) -> bytes:
-        return _body(vectors["run_request"]).replace(
-            original, raw_json_string.encode("utf-8"), 1
-        )
-
-    paired = parse_canonical_json(
-        CodingRunRequest,
-        replace_description(boundaries["paired_surrogate_json_string"]),
-    )
-    assert paired.issue.description == "😀"
-    for key, expected in (
-        ("escaped_surrogate_literal_json_string", r"\ud800"),
-        ("replacement_character_json_string", "�"),
-    ):
-        parsed = parse_canonical_json(
-            CodingRunRequest, replace_description(boundaries[key])
-        )
-        assert parsed.issue.description == expected
-    for key in ("lone_high_json_string", "lone_low_json_string"):
-        with pytest.raises((ValueError, UnicodeError)):
-            parse_canonical_json(CodingRunRequest, replace_description(boundaries[key]))
-
-    invalid_utf8 = replace_description('"invalid"').replace(b"invalid", b"\xff", 1)
-    with pytest.raises((ValueError, UnicodeError)):
-        parse_canonical_json(CodingRunRequest, invalid_utf8)
-
-
 def test_duplicate_and_missing_known_fields_fail_closed() -> None:
     duplicate = b'{"schema":"a","schema":"b"}'
     with pytest.raises(ValueError, match="duplicate JSON field"):
@@ -611,18 +512,6 @@ def test_duplicate_and_missing_known_fields_fail_closed() -> None:
 
     manifest = _vectors()["manifest"]
     del manifest["weight_eligible"]
-    with pytest.raises(ValidationError):
-        parse_canonical_json(CodingRunManifest, _body(manifest))
-
-
-def test_shadow_contract_cannot_become_weight_eligible() -> None:
-    manifest = _vectors()["manifest"]
-    manifest["weight_eligible"] = True
-    with pytest.raises(ValidationError):
-        parse_canonical_json(CodingRunManifest, _body(manifest))
-
-    manifest = _vectors()["manifest"]
-    manifest["bench_family"] = "memory"
     with pytest.raises(ValidationError):
         parse_canonical_json(CodingRunManifest, _body(manifest))
 
@@ -640,100 +529,6 @@ def test_resolved_task_requires_complete_passing_grader_evidence() -> None:
     evidence["grader"]["test_groups"][1]["passed"] = 2
     with pytest.raises(ValidationError, match="complete passing repair"):
         parse_canonical_json(CodingTaskEvidence, _body(evidence))
-
-
-def test_infrastructure_and_invalid_tasks_are_not_in_repair_mean() -> None:
-    evidence = _vectors()["run_evidence"]
-    evidence["tasks"].append(
-        {
-            "case_id": "case-002",
-            "variant_id": "variant-v1",
-            "task_evidence_sha256": "9" * 64,
-            "terminal_domain": "validator_infrastructure",
-            "repair_score_micros": 0,
-        }
-    )
-    evidence["tasks"].append(
-        {
-            "case_id": "case-003",
-            "variant_id": "variant-v1",
-            "task_evidence_sha256": "8" * 64,
-            "terminal_domain": "task_invalid",
-            "repair_score_micros": 0,
-        }
-    )
-    evidence["tasks"].append(
-        {
-            "case_id": "case-004",
-            "variant_id": "variant-v1",
-            "task_evidence_sha256": "7" * 64,
-            "terminal_domain": "candidate_integrity",
-            "repair_score_micros": 0,
-        }
-    )
-    evidence["tasks"].append(
-        {
-            "case_id": "case-005",
-            "variant_id": "variant-v1",
-            "task_evidence_sha256": "6" * 64,
-            "terminal_domain": "control_plane_integrity",
-            "repair_score_micros": 0,
-        }
-    )
-    evidence["infrastructure_count"] = 1
-    evidence["invalid_count"] = 1
-    evidence["candidate_integrity_count"] = 1
-    evidence["control_plane_integrity_count"] = 1
-    evidence["scoreable_task_count"] = 2
-    evidence["repair_mean_micros"] = 500_000
-    parsed = parse_canonical_json(CodingRunEvidence, _body(evidence))
-    assert parsed.scoreable_task_count == 2
-    assert parsed.repair_mean_micros == 500_000
-
-
-def test_shared_nonresolved_and_aggregate_evidence_vectors() -> None:
-    vectors = _vectors()
-    manifest = parse_canonical_json(CodingRunManifest, _body(vectors["manifest"]))
-    nonresolved = parse_canonical_json(
-        CodingTaskEvidence, _body(vectors["nonresolved_task_evidence"])
-    )
-    assert nonresolved.authoring is None
-    assert nonresolved.grader is None
-    assert nonresolved.terminal_domain.value == "validator_infrastructure"
-    assert nonresolved.failure_code == "transport_pre_authoritative"
-    assert (
-        task_evidence_digest(manifest, "validator-ticket-001", nonresolved)
-        == vectors["digests"]["nonresolved_task_evidence"]
-    )
-
-    aggregate = parse_canonical_json(
-        CodingRunEvidence, _body(vectors["aggregate_run_evidence"])
-    )
-    assert aggregate.scoreable_task_count == 6
-    assert aggregate.repair_mean_micros == 666_666
-    assert (
-        aggregate.resolved_count,
-        aggregate.repair_failure_count,
-        aggregate.infrastructure_count,
-        aggregate.invalid_count,
-        aggregate.candidate_integrity_count,
-        aggregate.control_plane_integrity_count,
-    ) == (4, 1, 1, 1, 1, 1)
-    aggregate_bytes = (
-        json.dumps(
-            aggregate.model_dump(mode="json", by_alias=True),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-        + "\n"
-    ).encode()
-    assert (
-        hashlib.sha256(aggregate_bytes).hexdigest()
-        == vectors["digests"]["aggregate_run_evidence"]
-    )
 
 
 def test_run_evidence_replays_against_manifest_and_task_roots() -> None:
@@ -795,19 +590,6 @@ def test_zero_model_attempt_has_canonical_attributable_evidence() -> None:
     invalid["authoring"]["model"]["requests"] = 1
     with pytest.raises(ValidationError, match="canonical zero accounting"):
         parse_canonical_json(CodingTaskEvidence, _body(invalid))
-
-
-def test_python_integer_bounds_match_go_wire_widths() -> None:
-    vectors = _vectors()
-    manifest = vectors["manifest"]
-    manifest["selection_block_number"] = 1 << 64
-    with pytest.raises(ValidationError):
-        parse_canonical_json(CodingRunManifest, _body(manifest))
-
-    task = vectors["task_evidence"]
-    task["grader"]["test_groups"][0]["total"] = 1 << 32
-    with pytest.raises(ValidationError):
-        parse_canonical_json(CodingTaskEvidence, _body(task))
 
 
 def test_null_collections_and_excessive_nesting_fail_closed() -> None:

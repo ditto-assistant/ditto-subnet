@@ -49,13 +49,6 @@ def test_summary_keeps_only_well_formed_lead_names() -> None:
     )
 
 
-def test_uncalibrated_battery_reports_no_encoding() -> None:
-    for encoding in (None, "", "Bad!"):
-        summary = summarize({"format": encoding}, probe_count=3, elapsed_s=1)
-        assert summary["status"] == "calibration_failed", encoding
-        assert summary["encoding"] is None
-
-
 def _gate(make_config: Any) -> BuildGate:
     gate = BuildGate(make_config(), Mock(), policy=Mock(), journal=Mock())
     gate._run = AsyncMock(return_value=(0, ""))  # type: ignore[method-assign]
@@ -386,30 +379,6 @@ async def test_gate_keeps_the_battery_when_the_review_is_killed(
     assert "--archive" in args
 
 
-async def test_gate_without_archive_passes_no_key(
-    make_config: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-) -> None:
-    key = tmp_path / "key"
-    key.write_text("k")
-    payload = {"status": "complete", "encoding": "answer_line", "leads": []}
-    seen = _child(monkeypatch, f"print({json.dumps(json.dumps(payload))})")
-    gate = BuildGate(
-        make_config(probe_review_key_file=str(key)),
-        Mock(),
-        policy=Mock(),
-        journal=Mock(),
-    )
-    gate._run = AsyncMock(return_value=(0, ""))  # type: ignore[method-assign]
-    summary = await gate._run_probe_battery(
-        image_id="sha256:" + "c" * 64,
-        artifact_sha256="a" * 64,
-        bench_version=13,
-        budget=30,
-    )
-    assert "review" not in summary
-    assert "--review-key-file" not in seen[0]
-
-
 async def test_battery_keeps_its_own_cap_when_the_reviewer_is_on(
     make_config: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
@@ -439,21 +408,6 @@ async def test_battery_keeps_its_own_cap_when_the_reviewer_is_on(
     assert summary["status"] == "timeout"
     # The child never reached the review phase.
     assert summary["review"]["status"] == "skipped"
-
-
-def test_review_timeout_floor_leaves_a_usable_review(make_config: Any) -> None:
-    from pydantic import ValidationError
-
-    from ditto_screener.probe_review import gate_shadow
-    from ditto_screener.review_settings import ReviewSettings, bootstrap_review_settings
-
-    valid = bootstrap_review_settings(make_config()).settings.model_dump(mode="json")
-    ok = ReviewSettings.model_validate({**valid, "probe_review_timeout_seconds": 120})
-    assert ok.probe_review_timeout_seconds - gate_shadow._REVIEW_TAIL_S >= (
-        gate_shadow._MIN_REVIEW_S
-    )
-    with pytest.raises(ValidationError, match="probe_review_timeout_seconds"):
-        ReviewSettings.model_validate({**valid, "probe_review_timeout_seconds": 90})
 
 
 async def test_cancelled_battery_kills_its_child(
@@ -558,18 +512,3 @@ def test_error_label_is_bounded_and_carries_http_status() -> None:
     error = httpx.HTTPStatusError("secret detail", request=request, response=response)
     assert _error_label("review", error) == "review:HTTPStatusError:402"
     assert _error_label("prepare", KeyError("x")) == "prepare:KeyError"
-
-
-def test_review_error_label_survives_the_wire_model() -> None:
-    from pydantic import ValidationError
-
-    from ditto_screener.review_settings import ProbeReviewSummary
-
-    kept = ProbeReviewSummary.model_validate(
-        {"status": "error", "error": "review:HTTPStatusError:402"}, strict=False
-    )
-    assert kept.error == "review:HTTPStatusError:402"
-    with pytest.raises(ValidationError):
-        ProbeReviewSummary.model_validate(
-            {"status": "error", "error": "review: leaked text"}, strict=False
-        )

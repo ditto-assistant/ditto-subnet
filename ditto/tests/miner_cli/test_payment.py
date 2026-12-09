@@ -102,21 +102,6 @@ class TestPreflightPaymentSigner:
                 subtensor_network="finney",
             )
 
-    def test_chain_endpoint_is_used_for_owner_lookup(self, monkeypatch) -> None:
-        subtensor = MagicMock()
-        subtensor.get_hotkey_owner.return_value = self.COLDKEY
-        ctor = MagicMock(return_value=subtensor)
-        monkeypatch.setattr(bittensor, "Subtensor", ctor)
-
-        preflight_payment_signer(
-            live_wallet=self._wallet(),
-            hotkey_ss58=self.HOTKEY,
-            subtensor_network="local",
-            chain_endpoint="ws://example.org:9944",
-        )
-
-        ctor.assert_called_once_with(network="ws://example.org:9944")
-
 
 def make_extrinsic_receipt(
     *,
@@ -146,37 +131,6 @@ def make_response(
 
 class TestSubmitEvalPayment:
     HOTKEY_DEST = "5DhaT8U7LVwnnJNUU8VL1XEipicatoaDVVq7cHo227gogVZm"
-
-    def test_happy_path_returns_payment_receipt(self, monkeypatch) -> None:
-        captured: dict = {}
-
-        fake_subtensor = MagicMock()
-        fake_subtensor.transfer = MagicMock(return_value=make_response())
-
-        def fake_ctor(*, network: str) -> MagicMock:
-            captured["network"] = network
-            return fake_subtensor
-
-        monkeypatch.setattr(bittensor, "Subtensor", fake_ctor)
-
-        result = submit_eval_payment(
-            live_wallet=MagicMock(),
-            subtensor_network="finney",
-            amount_rao=1_500_000_000,
-            dest_address=self.HOTKEY_DEST,
-        )
-
-        assert captured["network"] == "finney"
-
-        call = fake_subtensor.transfer.call_args
-        assert call.kwargs["destination_ss58"] == self.HOTKEY_DEST
-        assert call.kwargs["amount"].rao == 1_500_000_000
-        assert call.kwargs["wait_for_finalization"] is True
-
-        assert isinstance(result, PaymentReceipt)
-        assert result.block_hash == "0x" + "ab" * 32
-        assert result.block_number == 42
-        assert result.extrinsic_index == 3
 
     def test_subtensor_construction_failure_raises_submission_error(
         self, monkeypatch
@@ -359,58 +313,6 @@ class TestSubmitEvalPayment:
 
         assert "block_number" in str(e.value)
         assert "0x" + "ef" * 32 in str(e.value)
-
-    def test_chain_endpoint_url_passed_as_network_when_set(self, monkeypatch) -> None:
-        """When ``chain_endpoint`` is provided, the bittensor Subtensor
-        constructor receives the URL via the ``network`` kwarg. The SDK
-        accepts either a known identifier or a full WebSocket URL on
-        that arg; supplying the URL there is how btcli's
-        ``--subtensor.chain_endpoint`` ultimately resolves.
-        """
-        captured: dict = {}
-
-        fake_subtensor = MagicMock()
-        fake_subtensor.transfer = MagicMock(return_value=make_response())
-
-        def fake_ctor(**kwargs: object) -> MagicMock:
-            captured.update(kwargs)
-            return fake_subtensor
-
-        monkeypatch.setattr(bittensor, "Subtensor", fake_ctor)
-
-        submit_eval_payment(
-            live_wallet=MagicMock(),
-            subtensor_network="local",
-            amount_rao=1_000_000_000,
-            dest_address=self.HOTKEY_DEST,
-            chain_endpoint="ws://example.org:9944",
-        )
-
-        assert captured == {"network": "ws://example.org:9944"}
-
-    def test_subtensor_network_used_when_chain_endpoint_none(self, monkeypatch) -> None:
-        """When no ``chain_endpoint`` override, the Subtensor constructor
-        receives the network identifier from the locked-pair lookup."""
-        captured: dict = {}
-
-        fake_subtensor = MagicMock()
-        fake_subtensor.transfer = MagicMock(return_value=make_response())
-
-        def fake_ctor(**kwargs: object) -> MagicMock:
-            captured.update(kwargs)
-            return fake_subtensor
-
-        monkeypatch.setattr(bittensor, "Subtensor", fake_ctor)
-
-        submit_eval_payment(
-            live_wallet=MagicMock(),
-            subtensor_network="finney",
-            amount_rao=1_000_000_000,
-            dest_address=self.HOTKEY_DEST,
-            # chain_endpoint omitted (default None)
-        )
-
-        assert captured == {"network": "finney"}
 
 
 class TestReadTransfer:

@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import func, literal, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -37,6 +37,7 @@ from ditto.api_models.dueling import (
     PublicDuelingSlicePage,
     PublicGeneratorSource,
 )
+from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.generator_source_releases import season_pins, slice_pins
 from ditto.db.models import (
@@ -44,6 +45,10 @@ from ditto.db.models import (
     DuelingSlicePreparation,
     GeneratorSourceRelease,
     GeneratorSubmission,
+)
+from ditto.db.queries.artifact_fetch_audit import (
+    ENDPOINT_PUBLIC_GENERATOR_ARCHIVE,
+    record_artifact_fetch,
 )
 from ditto.db.queries.artifact_release_settings import artifact_release_policy
 
@@ -276,10 +281,17 @@ async def _source(
     sub = await session.scalar(stmt)
     release = await session.get(GeneratorSourceRelease, submission_id)
     if sub is None or (
-        not sub.public_default and (release is None or release.last_revealed_at is None)
+        not sub.public_default
+        and (
+            release is None
+            or (release.release_at is None and release.released_at is None)
+        )
     ):
-        # Only a generator pinned by a revealed season (or the public default)
-        # has a public source status; an unrevealed pin stays private.
+        # Only a generator whose first pinning season has revealed (or the
+        # public default) has a public source status; an unrevealed first pin
+        # stays private, while a re-pinned generator whose first season already
+        # revealed remains readable and downloadable once released even while
+        # pinned in a later open season.
         raise HTTPException(status_code=404, detail="no dueling source release")
     return sub, release
 
@@ -307,7 +319,7 @@ async def public_generator_source(
     },
 )
 async def public_generator_source_archive(
-    submission_id: UUID, session: SessionDep
+    submission_id: UUID, request: Request, session: SessionDep
 ) -> Response:
     """The exact pinned archive (``source_sha256``) once it is released.
 
@@ -330,15 +342,31 @@ async def public_generator_source_archive(
                 if release.release_at <= datetime.now(UTC):
                     detail = "generator source release is due on the next tick"
             raise HTTPException(status_code=425, detail=detail)
+    content = bytes(sub.source_bytes)
+    source_sha256 = sub.source_sha256
+    tree_sha256 = sub.tree_sha256
+    sub_id = sub.submission_id
+    await record_artifact_fetch(
+        session,
+        agent_id=sub_id,
+        endpoint=ENDPOINT_PUBLIC_GENERATOR_ARCHIVE,
+        requester_kind="public",
+        requester_id=None,
+        artifact_sha256=source_sha256,
+        source_ip=client_ip(request),
+        detail=request_detail(
+            request, served_source=True, public_default=bool(sub.public_default)
+        ),
+    )
     return Response(
-        content=sub.source_bytes,
+        content=content,
         media_type="application/gzip",
         headers={
             "Cache-Control": "public, max-age=3600, immutable",
             "Content-Disposition": (
-                f'attachment; filename="ditto-generator-{sub.submission_id}.tar.gz"'
+                f'attachment; filename="ditto-generator-{sub_id}.tar.gz"'
             ),
-            "X-Source-SHA256": sub.source_sha256,
-            "X-Tree-SHA256": sub.tree_sha256,
+            "X-Source-SHA256": source_sha256,
+            "X-Tree-SHA256": tree_sha256,
         },
     )

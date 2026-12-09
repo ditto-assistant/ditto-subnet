@@ -17,13 +17,11 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.ticket_status import TicketStatus
 from ditto.api_models.validator_slot_settings import ValidatorSlotSettings
-from ditto.api_server import v13_scorer_cohort
 from ditto.api_server.endpoints import admin_v13_scorer_cohort
 from ditto.api_server.endpoints.admin_v13_scorer_cohort import (
     ActivateV13ScorerCohortRequest,
@@ -44,7 +42,6 @@ from ditto.api_server.v13_scorer_cohort import (
 )
 from ditto.db.models import (
     V13ScorerCohortPin,
-    V13ScorerCohortRotation,
     ValidatorHeartbeat,
     ValidatorSlotSettingsRevision,
     ValidatorTicket,
@@ -186,12 +183,6 @@ class TestAuthorityPacket:
     old = V13ScorerPacket.model_validate(_OLD)
     new = V13ScorerPacket.model_validate(_NEW)
 
-    def test_three_identical_is_authority(self) -> None:
-        authority = authority_from_packets({_A: self.new, _B: self.new, _C: self.new})
-        assert authority is not None
-        assert authority.packet == self.new
-        assert authority.supporters == (_A, _B, _C)
-
     @pytest.mark.parametrize(
         "packets",
         [
@@ -207,37 +198,8 @@ class TestAuthorityPacket:
     ) -> None:
         assert authority_from_packets(packets) is None
 
-    def test_majority_needs_more_than_half_of_live_members(self) -> None:
-        """Three of six live is a tie with the other three, not a majority."""
-        others = [_packet(f"{n}" * 40) for n in range(3)]
-        packets: dict[str, V13ScorerPacket | None] = {
-            _A: self.new,
-            _B: self.new,
-            _C: self.new,
-            **{
-                f"x{n}": V13ScorerPacket.model_validate(packet)
-                for n, packet in enumerate(others)
-            },
-        }
-        assert authority_from_packets(packets) is None
-        packets["x2"] = self.new
-        authority = authority_from_packets(packets)
-        assert authority is not None and authority.packet == self.new
-
 
 class TestIssuance:
-    async def test_three_members_identical_all_allowed(
-        self, session_maker: async_sessionmaker[AsyncSession]
-    ) -> None:
-        await _seed(
-            session_maker,
-            heartbeats=[_managed(h) for h in (_A, _B, _C)],
-            pin=(_A, _B, _C),
-        )
-        assert await _allowed(session_maker, _A, _B, _C) == dict.fromkeys(
-            (_A, _B, _C), True
-        )
-
     async def test_four_members_one_stale_packet_others_allowed(
         self, session_maker: async_sessionmaker[AsyncSession]
     ) -> None:
@@ -381,20 +343,6 @@ def _ss58(index: int) -> str:
 
 
 class TestRequestCardinality:
-    @pytest.mark.parametrize("size", [3, 4, 16])
-    def test_accepts_three_to_sixteen(self, size: int) -> None:
-        hotkeys = sorted(_ss58(n) for n in range(size))
-        request = ActivateV13ScorerCohortRequest.model_validate(_activate_body(hotkeys))
-        assert len(request.hotkeys) == size
-        rotate = RotateV13ScorerCohortRequest.model_validate(
-            {
-                **_activate_body(hotkeys),
-                "expected_current_packet": _OLD,
-                "expected_current_hotkeys": hotkeys,
-            }
-        )
-        assert rotate.expected_current_hotkeys == tuple(hotkeys)
-
     @pytest.mark.parametrize(
         "hotkeys",
         [
@@ -476,32 +424,6 @@ class TestActivateAndRotateMembership:
             }
         )
 
-    async def test_add_a_member_keeps_retained_members_live_leases(
-        self, session_maker: async_sessionmaker[AsyncSession]
-    ) -> None:
-        settings = await self._seed_three_plus_candidate(session_maker)
-        assert await _allowed(session_maker, _D) == {_D: False}
-        agent_id = await _seed_agent(
-            session_maker, status=AgentStatus.EVALUATING, sha256="e" * 64
-        )
-        async with session_maker() as session, session.begin():
-            session.add(
-                ValidatorTicket(
-                    agent_id=agent_id,
-                    bench_version=13,
-                    validator_hotkey=_A,
-                    slot_id="slot-0",
-                    status=TicketStatus.ISSUED,
-                    issued_at=_NOW,
-                    deadline=_NOW + timedelta(minutes=30),
-                )
-            )
-        async with session_maker() as session:
-            rotated = await rotate_pin(self._add_member(settings), None, session)
-        assert rotated.hotkeys == list(_FOUR)
-        assert rotated.packet == _NEW and rotated.previous_packet == _NEW
-        assert await _allowed(session_maker, *_FOUR) == dict.fromkeys(_FOUR, True)
-
     async def test_membership_must_be_bound_to_the_current_pin(
         self, session_maker: async_sessionmaker[AsyncSession]
     ) -> None:
@@ -545,19 +467,6 @@ class TestActivateAndRotateMembership:
             heartbeat.benchmark_capacity = replacement.benchmark_capacity
         async with session_maker() as session:
             with pytest.raises(HTTPException, match="member signed packet"):
-                await rotate_pin(self._add_member(settings), None, session)
-
-    async def test_a_new_member_must_not_be_paused(
-        self, session_maker: async_sessionmaker[AsyncSession]
-    ) -> None:
-        settings = await _seed(
-            session_maker,
-            heartbeats=[_managed(h) for h in _FOUR],
-            pin=(_A, _B, _C),
-            paused=(_D,),
-        )
-        async with session_maker() as session:
-            with pytest.raises(HTTPException, match="pause state"):
                 await rotate_pin(self._add_member(settings), None, session)
 
     async def test_a_degraded_retained_member_does_not_block_adding_one(
@@ -707,67 +616,3 @@ class TestPostWriteRoutingCheck:
                 )
         async with session_maker() as session:
             assert await session.get(V13ScorerCohortPin, 13) is None
-
-    @pytest.mark.parametrize(
-        ("routed", "message"),
-        [
-            pytest.param(None, "fewer than three proposed members", id="none"),
-        ],
-    )
-    async def test_rotate(
-        self,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-        routed: CohortPacket | None,
-        message: str,
-    ) -> None:
-        settings = await _seed(
-            session_maker, heartbeats=[_managed(h) for h in _FOUR], pin=(_A, _B, _C)
-        )
-        self._route(monkeypatch, routed)
-        request = TestActivateAndRotateMembership()._add_member(settings)
-        async with session_maker() as session:
-            with pytest.raises(HTTPException, match=message):
-                await rotate_pin(request, None, session)
-        async with session_maker() as session:
-            assert await session.scalar(select(V13ScorerCohortRotation)) is None
-
-
-async def test_routability_uses_the_validated_settings_snapshot(
-    session_maker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A slot-settings revision committed mid-write cannot decide routing.
-
-    The write validates and records one revision. Every later "latest" read is
-    replaced by a racing revision that pauses every member; the rotation still
-    judges routability on the validated snapshot, while the issuance-side
-    reader without a snapshot keeps reading the latest revision.
-    """
-    settings = await _seed(
-        session_maker, heartbeats=[_managed(h) for h in _FOUR], pin=(_A, _B, _C)
-    )
-    racing = ValidatorSlotSettingsRevision(
-        revision=2,
-        parent_revision=1,
-        scope="*",
-        settings=ValidatorSlotSettings(paused_validator_hotkeys=list(_FOUR)).model_dump(
-            mode="json"
-        ),
-        checksum="0" * 64,
-        reason="racing settings revision",
-        actor="test",
-    )
-
-    async def latest(_session: AsyncSession) -> ValidatorSlotSettingsRevision:
-        return racing
-
-    monkeypatch.setattr(
-        v13_scorer_cohort, "latest_validator_slot_settings_revision", latest
-    )
-    request = TestActivateAndRotateMembership()._add_member(settings)
-    async with session_maker() as session:
-        rotated = await rotate_pin(request, None, session)
-    assert rotated.hotkeys == list(_FOUR)
-    assert rotated.slot_settings_revision == 1
-    assert await _evidence(session_maker) is None

@@ -14,22 +14,23 @@ import (
 
 // finishParams are the inputs of finish_inference_request.
 type finishParams struct {
-	grantID            uuid.UUID
-	nonce              uuid.UUID
-	generation         int64
-	status             string // "completed" | "failed"
-	promptTokens       int64
-	completionTokens   int64
-	costMicrousd       int64
-	usageAvailable     bool
-	now                time.Time
-	upstreamProvider   pgtype.Text
-	timedOut           bool
-	latencyMs          int32
-	upstreamAttempts   int32
-	openrouterAttempts int32
-	fallbackPhase      int32
-	terminalErrorCode  pgtype.Text
+	grantID                  uuid.UUID
+	nonce                    uuid.UUID
+	generation               int64
+	status                   string // "completed" | "failed"
+	promptTokens             int64
+	completionTokens         int64
+	costMicrousd             int64
+	usageAvailable           bool
+	now                      time.Time
+	upstreamProvider         pgtype.Text
+	timedOut                 bool
+	latencyMs                int32
+	upstreamAttempts         int32
+	openrouterAttempts       int32
+	fallbackPhase            int32
+	terminalErrorCode        pgtype.Text
+	markSeedBalanceExhausted bool
 	// bookedLedger, when set, receives the ledger cost this call booked on
 	// the run ledger (#3271). It is written only once the request settles
 	// here, so a replayed or already-reclaimed request, and a seed call,
@@ -222,6 +223,15 @@ func finishInferenceRequest(ctx context.Context, q *postgres.Queries, p finishPa
 		})
 		if err != nil {
 			return false, nil, err
+		}
+		if p.markSeedBalanceExhausted {
+			updated, err = q.MarkGrantSeedBalanceExhausted(ctx, postgres.MarkGrantSeedBalanceExhaustedParams{
+				Now:     pgTime(p.now),
+				GrantID: pgUUID(p.grantID),
+			})
+			if err != nil {
+				return false, nil, err
+			}
 		}
 	} else {
 		active := grant.EmbeddingActiveRequests

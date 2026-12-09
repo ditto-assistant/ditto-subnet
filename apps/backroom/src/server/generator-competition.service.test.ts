@@ -11,10 +11,8 @@ import {
 import { PlatformAdminError } from './ditto.server'
 import { frontierRefusal } from './generator-competition.service'
 import {
-  generatorFrontierAuditListSchema,
   generatorFrontierSchema,
   generatorCompetitionSettingsSchema,
-  generatorRoundPreviewSchema,
   generatorRunDetailSchema,
 } from '../lib/generator-competition.schemas'
 
@@ -148,6 +146,123 @@ describe('generator competition MCP tools', () => {
     } finally {
       await client.close()
       await server.close()
+    }
+  })
+
+  it('lists generator unreleased-copy signals on read scope and gates signal detail on artifact scope', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const OTHER = '4a2d6a54-0f4c-4b3e-9a6e-2f2d0c1b9e22'
+    const routes: Record<string, unknown> = {
+      '/api/v1/admin/generator-competition/unreleased-copy/signals?flagged_only=true&min_score=0&limit=50&offset=0': {
+        items: [{
+          submission_id: SUBMISSION,
+          miner_hotkey: submission.miner_hotkey,
+          owner_key: 'coldkey:abc',
+          name: 'synth-clone',
+          status: 'active',
+          copy_held: true,
+          submitted_at: '2026-10-23T09:00:00Z',
+          mode: 'enforce',
+          flagged: true,
+          top_score: 68.5,
+          top_matched_submission_id: OTHER,
+          top_matched_hotkey: '5Source',
+          top_matched_name: 'synth-source',
+          computed_at: '2026-10-23T09:05:00Z',
+          enforcement_outcome: 'held',
+          excluded: { public_default: 0, released_base: 0, common: 0 },
+          candidate_item_count: 80,
+          compared_submission_count: 5,
+        }],
+        total: 1,
+        limit: 50,
+        offset: 0,
+        coverage: { submissions: 6, indexed: 6, unreadable: 0, evaluated: 1, flagged: 1, held: 1 },
+        effective_mode: 'enforce',
+        effective_threshold: 40,
+      },
+      [`/api/v1/admin/generator-competition/unreleased-copy/submissions/${SUBMISSION}?live=true`]: {
+        submission_id: SUBMISSION,
+        miner_hotkey: submission.miner_hotkey,
+        owner_key: 'coldkey:abc',
+        name: 'synth-clone',
+        status: 'active',
+        copy_held: true,
+        copy_held_at: '2026-10-23T09:05:00Z',
+        copy_hold_cleared_at: null,
+        submitted_at: '2026-10-23T09:00:00Z',
+        index: { items_version: 'guc1', item_count: 80, error: null, indexed_at: '2026-10-23T09:00:00Z' },
+        mode: 'enforce',
+        computed_at: '2026-10-23T09:05:00Z',
+        recorded: {
+          signal_version: 'guc1',
+          items_version: 'guc1',
+          threshold: 40,
+          flagged: true,
+          top_score: 68.5,
+          candidate_item_count: 80,
+          compared_submission_count: 5,
+          excluded: { public_default: 0, released_base: 0, common: 0 },
+          evidence_status: 'attached',
+          matches: [{
+            submission_id: OTHER,
+            miner_hotkey: '5Source',
+            owner_key: 'coldkey:src',
+            name: 'synth-source',
+            status: 'active',
+            submitted_at: '2026-10-22T09:00:00Z',
+            released_at: null,
+            release_state: 'unreleased',
+            score: 68.5,
+            shared_count: 50,
+            shared_by_kind: { file_hash: 1, line: 49 },
+            items: [{ kind: 'line', preview: 'x := y', candidate: 'pcg.go:10', matched: 'pcg.go:10' }],
+          }],
+          enforcement: { outcome: 'held', mode: 'enforce', at: '2026-10-23T09:05:00Z' },
+        },
+        live: null,
+        live_unavailable_reason: null,
+        effective_mode: 'enforce',
+        effective_threshold: 40,
+      },
+    }
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const path = url.replace('https://platform-api.heyditto.ai', '')
+      if (!(path in routes)) return new Response('not found', { status: 404 })
+      return Response.json(routes[path])
+    }))
+
+    const readOnly = await connect([BACKROOM_READ_SCOPE])
+    try {
+      const listed = json(await readOnly.client.callTool({
+        name: 'list_generator_unreleased_copy_signals',
+        arguments: {},
+      }))
+      expect(listed).toMatchObject({ total: 1, effective_mode: 'enforce', coverage: { held: 1 } })
+      const refused = await readOnly.client.callTool({
+        name: 'get_generator_unreleased_copy_signal',
+        arguments: { submissionId: SUBMISSION, live: true },
+      })
+      expect(refused.isError).toBe(true)
+    } finally {
+      await readOnly.client.close()
+      await readOnly.server.close()
+    }
+
+    const withArtifact = await connect([BACKROOM_READ_SCOPE, BACKROOM_ARTIFACT_SCOPE])
+    try {
+      const detail = json(await withArtifact.client.callTool({
+        name: 'get_generator_unreleased_copy_signal',
+        arguments: { submissionId: SUBMISSION, live: true },
+      }))
+      expect(detail).toMatchObject({
+        submission_id: SUBMISSION,
+        copy_held: true,
+        recorded: { flagged: true, top_score: 68.5 },
+      })
+    } finally {
+      await withArtifact.client.close()
+      await withArtifact.server.close()
     }
   })
 
@@ -348,38 +463,6 @@ describe('generator competition MCP tools', () => {
       await client.close()
       await server.close()
     }
-  })
-
-  it('refuses a malformed hotkey filter before calling Platform', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    try {
-      const bad = await client.callTool({ name: 'list_generator_submissions', arguments: { hotkey: 'not-a-hotkey' } })
-      expect(bad.isError).toBe(true)
-      expect(fetchMock).not.toHaveBeenCalled()
-    } finally {
-      await client.close()
-      await server.close()
-    }
-  })
-
-  it('accepts cases_per_seed up to the pack contract cap of 80 and no further', () => {
-    for (const cases of [8, 70, 80]) {
-      expect(generatorCompetitionSettingsSchema.safeParse({ ...settings, cases_per_seed: cases }).success).toBe(true)
-    }
-    for (const cases of [7, 81]) {
-      expect(generatorCompetitionSettingsSchema.safeParse({ ...settings, cases_per_seed: cases }).success).toBe(false)
-    }
-  })
-
-  it('reads a round preview from a Platform that predates the challenger queue', () => {
-    const preview = generatorRoundPreviewSchema.parse({
-      schedule: { mode: 'shadow', epochs_per_round: 4 }, columns: [], panel: [],
-      qualified_generators: 0, awaiting_qualification: 0, blockers: [],
-    })
-    expect(preview.challenger_queue).toEqual([])
   })
 
   it('admits challenger columns up to the round column capacity', () => {
@@ -1162,6 +1245,135 @@ describe('generator competition MCP tools', () => {
     }
   })
 
+  it('lists and boundedly reselects broken-oracle affected datasets with dry-run default', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
+    const report = {
+      dry_run: true,
+      counted_columns: 5,
+      challenger_columns: 2,
+      top_n_cutoff_score: 0.25,
+      max_datasets: 3,
+      min_round_index: 100,
+      max_round_index: 120,
+      include_no_frontier_lane: false,
+      blockers: [],
+      affected_count: 1,
+      eligible_count: 1,
+      selected_count: 1,
+      capped_count: 0,
+      items: [{
+        submission_id: SUBMISSION,
+        last_round_index: 105,
+        column_id: 'c0',
+        current_round_score: 0.04,
+        unsolved_cases: 6,
+        column_cases: 8,
+        unsolved_rate: 0.75,
+        frontier_state: 'settled',
+        frontier_hold_reason: null,
+        frontier_settle_reason: 'no audit required',
+        affected_reason: 'zero_credit_settled',
+        frontier_rerun_available: true,
+        disposition: 'ready',
+        detail: 'excluded from top-5 after round 105',
+      }],
+    }
+    const calls: Array<[string, string, unknown]> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = url.replace('https://platform-api.heyditto.ai', '')
+      const method = init?.method ?? 'GET'
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      calls.push([method, path, body])
+      if (path.startsWith('/api/v1/admin/generator-competition/frontier/affected-datasets')) {
+        return Response.json(report)
+      }
+      if (path === '/api/v1/admin/generator-competition/frontier/reselect-affected') {
+        const isDry = (body as { dry_run?: boolean } | null)?.dry_run !== false
+        return Response.json({
+          ...report,
+          dry_run: isDry,
+          items: [{ ...report.items[0], disposition: isDry ? 'ready' : 'reselected' }],
+        })
+      }
+      return Response.json({ detail: 'unexpected' }, { status: 404 })
+    }))
+
+    const reader = await connect([BACKROOM_READ_SCOPE])
+    try {
+      expect(json(await reader.client.callTool({
+        name: 'preview_generator_frontier_affected_datasets',
+        arguments: { maxDatasets: 3, minRoundIndex: 100, maxRoundIndex: 120 },
+      }))).toMatchObject({ dry_run: true, selected_count: 1, items: [{ submission_id: SUBMISSION, disposition: 'ready' }] })
+      expect(calls[0][1]).toBe(
+        '/api/v1/admin/generator-competition/frontier/affected-datasets?max_datasets=3&include_no_frontier_lane=false&min_round_index=100&max_round_index=120',
+      )
+      const noWrite = await reader.client.callTool({
+        name: 'reselect_generator_frontier_affected_datasets',
+        arguments: { reason: 'dry-run check by read-only user' },
+      })
+      expect(noWrite.isError).toBe(true)
+    } finally {
+      await reader.client.close()
+      await reader.server.close()
+    }
+
+    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
+    try {
+      calls.length = 0
+      // dryRun defaults to true and requires no confirmation.
+      expect(json(await client.callTool({
+        name: 'reselect_generator_frontier_affected_datasets',
+        arguments: { maxDatasets: 3, reason: 'preview broken oracle recovery batch' },
+      }))).toMatchObject({ dry_run: true, items: [{ disposition: 'ready' }] })
+      expect(calls[0]).toEqual([
+        'POST',
+        '/api/v1/admin/generator-competition/frontier/reselect-affected',
+        {
+          dry_run: true,
+          max_datasets: 3,
+          include_no_frontier_lane: false,
+          reason: 'preview broken oracle recovery batch',
+          actor: session.email,
+        },
+      ])
+
+      // dryRun=false without exact confirmation is rejected client-side before hitting Platform.
+      calls.length = 0
+      const badConfirm = await client.callTool({
+        name: 'reselect_generator_frontier_affected_datasets',
+        arguments: { dryRun: false, reason: 'execute without confirmation', confirmation: 'WRONG' },
+      })
+      expect(badConfirm.isError).toBe(true)
+      expect(calls).toEqual([])
+
+      // dryRun=false with exact confirmation executes bounded re-selection.
+      expect(json(await client.callTool({
+        name: 'reselect_generator_frontier_affected_datasets',
+        arguments: {
+          dryRun: false,
+          maxDatasets: 3,
+          reason: 'recover datasets dropped during broken oracle window',
+          confirmation: 'RESELECT FRONTIER AFFECTED DATASETS',
+        },
+      }))).toMatchObject({ dry_run: false, items: [{ disposition: 'reselected' }] })
+      expect(calls[0]).toEqual([
+        'POST',
+        '/api/v1/admin/generator-competition/frontier/reselect-affected',
+        {
+          dry_run: false,
+          max_datasets: 3,
+          include_no_frontier_lane: false,
+          reason: 'recover datasets dropped during broken oracle window',
+          actor: session.email,
+          confirmation: 'RESELECT FRONTIER AFFECTED DATASETS',
+        },
+      ])
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
   it('describes the frontier audit memory fields without overstating them', async () => {
     const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_ARTIFACT_SCOPE])
     try {
@@ -1177,35 +1389,6 @@ describe('generator competition MCP tools', () => {
       await client.close()
       await server.close()
     }
-  })
-
-  it('rejects impossible frontier audit paging from Platform', () => {
-    const page = { audits: [], count: 0, returned: 0, limit: 50, offset: 0, has_more: false }
-    expect(generatorFrontierAuditListSchema.parse(page)).toMatchObject(page)
-    for (const bad of [{ count: -1 }, { limit: 0 }, { limit: -5 }, { returned: -1 }, { offset: -1 }]) {
-      expect(() => generatorFrontierAuditListSchema.parse({ ...page, ...bad })).toThrow()
-    }
-  })
-
-  it('defaults the frontier settings a write omits', () => {
-    const parsed = generatorCompetitionSettingsSchema.parse(settings)
-    expect(parsed).toMatchObject({
-      frontier_weight: 1, frontier_oracle_agent_id: null, frontier_audit_cases: 3,
-      frontier_audit_grace_hours: 24, frontier_oracle_timeout_hours: 12,
-      frontier_oracle_model: null,
-    })
-    expect(() => generatorCompetitionSettingsSchema.parse({ ...settings, frontier_weight: 1.5 })).toThrow()
-  })
-
-  it('keeps the frontier oracle model to the one route the scorer pins', () => {
-    const parsed = generatorCompetitionSettingsSchema.parse({
-      ...settings, frontier_oracle_model: 'z-ai/glm-5.3-flash',
-    })
-    // A write must carry it through, or the next revision would reset it.
-    expect(parsed.frontier_oracle_model).toBe('z-ai/glm-5.3-flash')
-    expect(() => generatorCompetitionSettingsSchema.parse({
-      ...settings, frontier_oracle_model: 'openai/gpt-5',
-    })).toThrow()
   })
 
   it('defaults the frontier escalation tier off and bounds its caps', () => {

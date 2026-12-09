@@ -1059,6 +1059,52 @@ class EfficiencyStateMaterializer:
         self._last_scope: tuple[EfficiencyBonusConfig, int] | None = None
         self._last_watermark: EfficiencyEvidenceWatermark | None = None
         self._last_checked_at = 0.0
+        self._inflight_scope: tuple[EfficiencyBonusConfig, int] | None = None
+        self._inflight_future: asyncio.Future[None] | None = None
+
+    def _is_fresh(
+        self, scope: tuple[EfficiencyBonusConfig, int], checked_at: float
+    ) -> bool:
+        return (
+            self._last_scope == scope
+            and self._last_watermark is not None
+            and checked_at - self._last_checked_at < self._poll_seconds
+        )
+
+    def _inflight_for(
+        self, scope: tuple[EfficiencyBonusConfig, int]
+    ) -> asyncio.Future[None] | None:
+        fut = self._inflight_future
+        if self._inflight_scope == scope and fut is not None and not fut.done():
+            return fut
+        return None
+
+    async def await_fast_path(
+        self,
+        config: EfficiencyBonusConfig,
+        *,
+        now: datetime,
+    ) -> bool:
+        """Return ``True`` if satisfied by the TTL cache or an in-flight leader.
+
+        Allows callers with a session maker to coalesce onto a running check
+        without opening a redundant session.
+        """
+        if not config.enabled:
+            return True
+        scope = (config, epoch_index_for(now, config.epoch_hours))
+        if self._is_fresh(scope, time.monotonic()):
+            return True
+        inflight = self._inflight_for(scope)
+        if inflight is None:
+            return False
+        try:
+            await asyncio.shield(inflight)
+            return True
+        except asyncio.CancelledError:
+            if inflight.cancelled():
+                return False
+            raise
 
     async def ensure(
         self,
@@ -1070,32 +1116,53 @@ class EfficiencyStateMaterializer:
         if not config.enabled:
             return
         scope = (config, epoch_index_for(now, config.epoch_hours))
-        checked_at = time.monotonic()
-        if (
-            self._last_scope == scope
-            and self._last_watermark is not None
-            and checked_at - self._last_checked_at < self._poll_seconds
-        ):
-            return
-
-        async with self._lock:
-            checked_at = time.monotonic()
-            if (
-                self._last_scope == scope
-                and self._last_watermark is not None
-                and checked_at - self._last_checked_at < self._poll_seconds
-            ):
+        while True:
+            if self._is_fresh(scope, time.monotonic()):
                 return
-            async with session.begin():
-                watermark = await _efficiency_evidence_watermark(session)
-            if self._last_scope == scope and self._last_watermark == watermark:
-                self._last_checked_at = time.monotonic()
-                return
+            inflight = self._inflight_for(scope)
+            if inflight is not None:
+                try:
+                    await asyncio.shield(inflight)
+                    return
+                except asyncio.CancelledError:
+                    if inflight.cancelled():
+                        # Leader was cancelled (e.g. client disconnect); retry
+                        # so this live caller can run or join a new leader.
+                        continue
+                    raise
 
-            await ensure_efficiency_state(session, config, now=now)
-            self._last_scope = scope
-            self._last_watermark = watermark
-            self._last_checked_at = time.monotonic()
+            async with self._lock:
+                if self._is_fresh(scope, time.monotonic()):
+                    return
+                fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                self._inflight_scope = scope
+                self._inflight_future = fut
+                try:
+                    async with session.begin():
+                        watermark = await _efficiency_evidence_watermark(session)
+                    if self._last_scope == scope and self._last_watermark == watermark:
+                        self._last_checked_at = time.monotonic()
+                        fut.set_result(None)
+                        return
+
+                    await ensure_efficiency_state(session, config, now=now)
+                    self._last_scope = scope
+                    self._last_watermark = watermark
+                    self._last_checked_at = time.monotonic()
+                    fut.set_result(None)
+                    return
+                except Exception as exc:
+                    if not fut.done():
+                        fut.set_exception(exc)
+                        # Retrieve immediately so Python does not warn if no
+                        # concurrent waiter joined this future.
+                        _ = fut.exception()
+                    raise
+                finally:
+                    if not fut.done():
+                        fut.cancel()
+                    self._inflight_scope = None
+                    self._inflight_future = None
 
 
 async def ensure_current_efficiency_state(
@@ -1114,6 +1181,10 @@ async def ensure_current_efficiency_state(
     """
 
     if not config.enabled:
+        return
+
+    materializer = getattr(app_state, "efficiency_materializer", None)
+    if materializer is not None and await materializer.await_fast_path(config, now=now):
         return
 
     maker = getattr(app_state, "session_maker", None)

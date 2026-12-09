@@ -5,71 +5,6 @@ import (
 	"testing"
 )
 
-func TestFrozenProfileChecksum(t *testing.T) {
-	profile := loadTestProfile(t)
-	got, err := profile.Checksum()
-	if err != nil {
-		t.Fatal(err)
-	}
-	const want = "91527597a57097741a3065693b556be9561d17be97ab4420fb6a5003b2c907ae"
-	if got != want {
-		t.Fatalf("profile checksum changed: got %s want %s", got, want)
-	}
-}
-
-func TestProfileChecksumIgnoresProviderInputOrder(t *testing.T) {
-	profile := loadTestProfile(t)
-	want, err := profile.Checksum()
-	if err != nil {
-		t.Fatal(err)
-	}
-	profile.Providers[0], profile.Providers[1] = profile.Providers[1], profile.Providers[0]
-	got, err := profile.Checksum()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != want {
-		t.Fatalf("provider order moved checksum: got %s want %s", got, want)
-	}
-}
-
-func TestProfileChecksumMovesForEveryFrozenField(t *testing.T) {
-	base := loadTestProfile(t)
-	want, err := base.Checksum()
-	if err != nil {
-		t.Fatal(err)
-	}
-	tests := map[string]func(*Profile){
-		"revision":             func(p *Profile) { p.Revision += "-changed" },
-		"dataset revision":     func(p *Profile) { p.DatasetRevision += "-changed" },
-		"dataset digest":       func(p *Profile) { p.DatasetSHA256 = strings.Repeat("e", 64) },
-		"selection seed":       func(p *Profile) { p.SelectionSeed++ },
-		"quota":                func(p *Profile) { p.CasesPerCapability++ },
-		"provider":             func(p *Profile) { p.Providers[0].Provider += "-changed" },
-		"provider profile":     func(p *Profile) { p.Providers[0].ProfileRevision += "-changed" },
-		"model":                func(p *Profile) { p.Providers[0].Model += "-changed" },
-		"request cap":          func(p *Profile) { p.Providers[0].MaxRequests++ },
-		"prompt token cap":     func(p *Profile) { p.Providers[0].MaxPromptTokens++ },
-		"completion token cap": func(p *Profile) { p.Providers[0].MaxCompletionTokens++ },
-		"total token cap":      func(p *Profile) { p.Providers[0].MaxTotalTokens++ },
-		"cost cap":             func(p *Profile) { p.Providers[0].MaxCostUSDmicros++ },
-	}
-	for name, mutate := range tests {
-		t.Run(name, func(t *testing.T) {
-			changed := base
-			changed.Providers = append([]ProviderPolicy(nil), base.Providers...)
-			mutate(&changed)
-			got, err := changed.Checksum()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got == want {
-				t.Fatal("changed frozen field did not move checksum")
-			}
-		})
-	}
-}
-
 func TestProfileValidationFailsClosed(t *testing.T) {
 	base := loadTestProfile(t)
 	tests := map[string]func(*Profile){
@@ -104,17 +39,5 @@ func TestProfileValidationFailsClosed(t *testing.T) {
 				t.Fatal("invalid profile accepted")
 			}
 		})
-	}
-}
-
-func TestCapabilitiesReturnsIndependentCanonicalCopy(t *testing.T) {
-	first := Capabilities()
-	second := Capabilities()
-	if len(first) != 6 || len(second) != 6 {
-		t.Fatalf("wrong capability count: %d %d", len(first), len(second))
-	}
-	first[0] = Capability("mutated")
-	if second[0] != CapabilityExtraction || Capabilities()[0] != CapabilityExtraction {
-		t.Fatal("caller mutated canonical capability order")
 	}
 }

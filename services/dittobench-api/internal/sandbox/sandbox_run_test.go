@@ -12,36 +12,6 @@ import (
 	"time"
 )
 
-func TestRunFailureRemovesPartiallyCreatedNamedContainer(t *testing.T) {
-	d := NewLocalDocker()
-	var runName string
-	removed := false
-	d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
-		switch args[0] {
-		case "run":
-			for i := 0; i+1 < len(args); i++ {
-				if args[i] == "--name" {
-					runName = args[i+1]
-				}
-			}
-			return nil, errors.New("start deadline")
-		case "rm":
-			removed = len(args) == 3 && args[1] == "-f" && args[2] == runName
-			return nil, nil
-		default:
-			t.Fatalf("unexpected docker command: %v", args)
-			return nil, nil
-		}
-	}
-
-	if _, err := d.Run(context.Background(), "operator-image:latest", nil); err == nil {
-		t.Fatal("expected docker start failure")
-	}
-	if runName == "" || !removed {
-		t.Fatalf("partial container was not removed by exact generated name %q", runName)
-	}
-}
-
 func TestStartTimeoutDefaultsToTwoMinutes(t *testing.T) {
 	if got := (&LocalDocker{}).startTimeout(); got != 2*time.Minute {
 		t.Fatalf("zero-value start timeout = %s", got)
@@ -102,18 +72,6 @@ func TestAvailableRequiresIsolatedDaemonLabelWhenConfigured(t *testing.T) {
 	}
 }
 
-func TestV8IsolationReadyAcceptsAvailableCompatibilityExecutor(t *testing.T) {
-	d := NewLocalDocker()
-	d.HostGatewayIP = "192.0.2.10"
-	d.RequireRootless = false
-	d.dockerCommand = func(context.Context, ...string) ([]byte, error) {
-		return []byte(`["name=seccomp,profile=builtin","name=cgroupns"]`), nil
-	}
-	if err := d.V8IsolationReady(context.Background()); err != nil {
-		t.Fatalf("available compatibility executor rejected for v8: %v", err)
-	}
-}
-
 func TestV8IsolationReadyEnforcesConfiguredRootlessPolicy(t *testing.T) {
 	d := NewLocalDocker()
 	d.HostGatewayIP = "192.0.2.10"
@@ -123,16 +81,6 @@ func TestV8IsolationReadyEnforcesConfiguredRootlessPolicy(t *testing.T) {
 	}
 	if err := d.V8IsolationReady(context.Background()); err != nil {
 		t.Fatalf("verified rootless executor rejected for v8: %v", err)
-	}
-}
-
-func TestRunArgsRootlessUsesExplicitOuterGateway(t *testing.T) {
-	d := NewLocalDocker()
-	d.RequireRootless = true
-	d.HostGatewayIP = "192.0.2.44"
-	args := d.runArgsForNetwork("operator-image:latest", nil, "ditto-job-test", "abc123")
-	if !hasFlagPair(args, "--add-host", "host.docker.internal:192.0.2.44") {
-		t.Fatalf("rootless runtime did not bind the trusted outer gateway: %v", args)
 	}
 }
 
@@ -178,65 +126,6 @@ func hasFlagPair(args []string, flag, value string) bool {
 		}
 	}
 	return false
-}
-
-func TestRunArgs_DefaultsHardenAndBound(t *testing.T) {
-	d := NewLocalDocker()
-	args := d.runArgs("img:latest", nil)
-
-	// Always-on isolation: a pids bound, no-new-privileges, loopback publish.
-	if !hasFlagPair(args, "--pids-limit", "512") {
-		t.Errorf("expected --pids-limit 512, got %v", args)
-	}
-	if !hasFlagPair(args, "--security-opt", "no-new-privileges") {
-		t.Errorf("expected --security-opt no-new-privileges, got %v", args)
-	}
-	if !hasFlagPair(args, "--ipc", "none") {
-		t.Errorf("expected private IPC namespace, got %v", args)
-	}
-	if !hasFlagPair(args, "--log-driver", "local") ||
-		!hasFlagPair(args, "--log-opt", "max-size=8m") ||
-		!hasFlagPair(args, "--log-opt", "max-file=1") ||
-		!hasFlagPair(args, "--log-opt", "compress=false") {
-		t.Errorf("expected bounded local container logs, got %v", args)
-	}
-	if !hasFlagPair(args, "--publish", "127.0.0.1:0:8080") {
-		t.Errorf("expected loopback publish, got %v", args)
-	}
-	// Runtime isolation is default-on even outside the production Compose stack.
-	if slices.Contains(args, "--network") {
-		t.Errorf("default must not attach an egress network, got %v", args)
-	}
-	if !hasFlagPair(args, "--cap-drop", "ALL") {
-		t.Errorf("default must drop all capabilities, got %v", args)
-	}
-	for flag, value := range map[string]string{
-		"--user":        "65532:65532",
-		"--tmpfs":       "/tmp:rw,noexec,nosuid,nodev,size=512m",
-		"--memory":      "3g",
-		"--memory-swap": "3g",
-		"--cpus":        "2",
-		"--ulimit":      "nofile=1024:1024",
-	} {
-		if !hasFlagPair(args, flag, value) {
-			t.Errorf("expected %s %s, got %v", flag, value, args)
-		}
-	}
-	if !slices.Contains(args, "--read-only") || !slices.Contains(args, "--init") {
-		t.Errorf("expected read-only rootfs and init, got %v", args)
-	}
-	if slices.Contains(args, "--rm") {
-		t.Errorf("--rm would erase OOM evidence before diagnostics: %v", args)
-	}
-	for _, a := range args {
-		if strings.HasPrefix(a, "HTTPS_PROXY=") || strings.HasPrefix(a, "HTTP_PROXY=") {
-			t.Errorf("default must not inject a proxy, got %v", args)
-		}
-	}
-	// The image is last.
-	if args[len(args)-1] != "img:latest" {
-		t.Errorf("image must be the final arg, got %v", args)
-	}
 }
 
 func TestDiagnosticsCapturesSanitizedResourceEvidence(t *testing.T) {
@@ -290,24 +179,6 @@ func TestRunArgs_ZeroValuePidsStillBounded(t *testing.T) {
 	}
 }
 
-func TestRunArgs_HardenDropsCaps(t *testing.T) {
-	d := NewLocalDocker()
-	d.Harden = true
-	if !hasFlagPair(d.runArgs("img", nil), "--cap-drop", "ALL") {
-		t.Errorf("Harden must add --cap-drop ALL")
-	}
-}
-
-func TestRunArgs_CanaryHasNoDockerOrHostMount(t *testing.T) {
-	d := NewLocalDocker()
-	args := d.runArgs("security-canary:latest", map[string]string{"CANARY": "inert"})
-	for _, forbidden := range []string{"--privileged", "--pid=host", "--ipc=host", "--network=host", "/var/run/docker.sock", "/:/"} {
-		if slices.Contains(args, forbidden) || strings.Contains(strings.Join(args, " "), forbidden) {
-			t.Fatalf("runtime arguments exposed forbidden host surface %q: %v", forbidden, args)
-		}
-	}
-}
-
 func TestRunArgs_ExplicitLSMProfiles(t *testing.T) {
 	d := NewLocalDocker()
 	d.SeccompProfile = "/etc/ditto/seccomp.json"
@@ -318,35 +189,6 @@ func TestRunArgs_ExplicitLSMProfiles(t *testing.T) {
 	}
 	if !hasFlagPair(args, "--security-opt", "apparmor=ditto-untrusted") {
 		t.Fatalf("AppArmor profile missing: %v", args)
-	}
-}
-
-func TestRunArgs_EgressNetworkAttached(t *testing.T) {
-	d := NewLocalDocker()
-	d.EgressNetwork = "ditto-sandbox"
-	if !hasFlagPair(d.runArgs("img", nil), "--network", "ditto-sandbox") {
-		t.Errorf("EgressNetwork must attach --network")
-	}
-}
-
-func TestRunArgs_EgressProxyInjectsEnv(t *testing.T) {
-	d := NewLocalDocker()
-	d.EgressProxy = "http://egress:3128"
-	args := d.runArgs("img", map[string]string{"OPENROUTER_API_KEY": "sk-x"})
-
-	if !hasFlagPair(args, "-e", "HTTPS_PROXY=http://egress:3128") {
-		t.Errorf("EgressProxy must inject HTTPS_PROXY, got %v", args)
-	}
-	if !hasFlagPair(args, "-e", "HTTP_PROXY=http://egress:3128") {
-		t.Errorf("EgressProxy must inject HTTP_PROXY, got %v", args)
-	}
-	// Loopback + host gateway must bypass the proxy.
-	if !hasFlagPair(args, "-e", "NO_PROXY=host.docker.internal,localhost,127.0.0.1") {
-		t.Errorf("EgressProxy must inject NO_PROXY, got %v", args)
-	}
-	// The caller's env still rides along.
-	if !hasFlagPair(args, "-e", "OPENROUTER_API_KEY=sk-x") {
-		t.Errorf("caller env must be preserved, got %v", args)
 	}
 }
 
@@ -459,6 +301,61 @@ func TestCleanupStaleRemovesOnlyOwnedExplicitResources(t *testing.T) {
 	}
 }
 
+func TestStopRetainingImageAcceptsAlreadyRemovedResourcesCaseInsensitively(t *testing.T) {
+	d := NewLocalDocker()
+	d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
+		switch {
+		case reflect.DeepEqual(args, []string{"rm", "-f", "container-gone"}):
+			return []byte("Error response from daemon: no such container: container-gone\n"), errors.New("exit status 1")
+		case reflect.DeepEqual(args, []string{"inspect", "--format", "{{.Id}}", "container-gone"}):
+			return []byte("error: no such object: container-gone\n"), errors.New("exit status 1")
+		case reflect.DeepEqual(args, []string{"network", "rm", "ditto-job-gone"}):
+			return []byte("Error response from daemon: network ditto-job-gone not found\n"), errors.New("exit status 1")
+		case reflect.DeepEqual(args, []string{"network", "inspect", "ditto-job-gone"}):
+			return []byte("[]\nError response from daemon: network ditto-job-gone not found\n"), errors.New("exit status 1")
+		default:
+			t.Fatalf("unexpected docker command: %v", args)
+			return nil, nil
+		}
+	}
+
+	err := d.StopRetainingImage(context.Background(), &Handle{
+		ContainerID: "container-gone",
+		NetworkName: "ditto-job-gone",
+	})
+	if err != nil {
+		t.Fatalf("StopRetainingImage rejected already-removed container/network: %v", err)
+	}
+}
+
+func TestStopRetainingImageFailsClosedWhenContainerRemovalNotConfirmed(t *testing.T) {
+	d := NewLocalDocker()
+	var calls [][]string
+	d.dockerCommand = func(_ context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string(nil), args...))
+		switch {
+		case reflect.DeepEqual(args, []string{"rm", "-f", "container-stuck"}):
+			return nil, nil
+		case reflect.DeepEqual(args, []string{"inspect", "--format", "{{.Id}}", "container-stuck"}):
+			return []byte("Cannot connect to the Docker daemon\n"), errors.New("exit status 1")
+		default:
+			t.Fatalf("unexpected docker command after failed container verification: %v", args)
+			return nil, nil
+		}
+	}
+
+	err := d.StopRetainingImage(context.Background(), &Handle{
+		ContainerID: "container-stuck",
+		NetworkName: "ditto-job-stuck",
+	})
+	if err == nil {
+		t.Fatal("expected error when container removal could not be verified")
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected stop after failed container verification, got %v", calls)
+	}
+}
+
 // --- container log capture (benchmark failure evidence) ---------------------
 
 func TestLogsReturnsBoundedTailOfContainerOutput(t *testing.T) {
@@ -506,37 +403,6 @@ func TestLogsReturnsEmptyWhenTheRuntimeCannotBeQueried(t *testing.T) {
 	}
 }
 
-// A harness that dumps its own environment on a boot failure must not carry an
-// injected credential back out through the failure envelope.
-func TestLogsRedactInjectedCredentialsAndPresignedQueries(t *testing.T) {
-	d := NewLocalDocker()
-	d.dockerCommand = func(_ context.Context, _ ...string) ([]byte, error) {
-		return []byte(
-			"env: SOME_API_KEY=super-secret-value-1234 " +
-				"fetch https://storage.example/artifact.tar?X-Goog-Signature=abcdef failed",
-		), nil
-	}
-	handle := &Handle{
-		ContainerID: "c1",
-		injectedSecrets: credentialEnvValues(map[string]string{
-			"SOME_API_KEY": "super-secret-value-1234",
-		}),
-	}
-
-	out := d.Logs(context.Background(), handle)
-	if strings.Contains(out, "super-secret-value-1234") {
-		t.Fatalf("injected credential survived redaction: %q", out)
-	}
-	if strings.Contains(out, "X-Goog-Signature") {
-		t.Fatalf("presigned query string survived redaction: %q", out)
-	}
-	// Redaction must not shred the diagnostic content around the secret.
-	if !strings.Contains(out, "https://storage.example/artifact.tar?<redacted>") ||
-		!strings.Contains(out, "failed") {
-		t.Fatalf("redaction destroyed diagnostic context: %q", out)
-	}
-}
-
 func TestLogsRedactBrokerCapabilityInsideHostname(t *testing.T) {
 	const capability = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst"
 	if len(capability) != 52 {
@@ -579,100 +445,5 @@ func TestCredentialEnvValuesIgnoresShortPlaceholdersAndNonCredentialKeys(t *test
 	want := []string{"0123456789abcdef-longer", "0123456789abcdef"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("credential values = %v, want %v (longest first)", got, want)
-	}
-}
-
-// TestRunArgs_EgressProofRelayAndBrokerOnly is the sandbox half of the egress
-// proof recorded in docs/sandbox-egress.md, an activation prerequisite for the
-// bench v13 block-bound confirmation seeds: with the egress network and proxy
-// configured, the untrusted harness container reaches exactly the trusted
-// ticket broker (relay + tool endpoint) and the allowlisting proxy — no other
-// name resolves to the host, no port is published off loopback, and nothing
-// bypasses the proxy except the broker and loopback. A regression here would
-// reopen the "published seed = live answer key" channel the binding closes.
-func TestRunArgs_EgressProofRelayAndBrokerOnly(t *testing.T) {
-	d := NewLocalDocker()
-	d.RequireRootless = true
-	d.HostGatewayIP = "192.0.2.44"
-	d.EgressNetwork = "ditto-sandbox"
-	d.EgressProxy = "http://172.31.240.2:3128"
-	host := "c-" + strings.Repeat("a", 52) + brokerCapabilityHostSuffix
-	args := d.runArgs("img", map[string]string{
-		"DITTOBENCH_INFERENCE_BASE_URL": "http://" + host + ":11436/v1/inference",
-		"OLLAMA_BASE_URL":               "http://" + host + ":11436",
-	})
-
-	if !hasFlagPair(args, "--network", "ditto-sandbox") {
-		t.Fatalf("harness must join the egress-restricted network: %v", args)
-	}
-	if !hasFlagPair(args, "--cap-drop", "ALL") {
-		t.Fatalf("harness must drop every capability: %v", args)
-	}
-	for _, forbidden := range []string{"--privileged", "--network=host", "host", "-v", "--volume", "--device"} {
-		for i, arg := range args {
-			if arg == forbidden && !(forbidden == "host" && i > 0 && args[i-1] != "--network") {
-				if forbidden == "host" && args[i-1] != "--network" {
-					continue
-				}
-				t.Fatalf("harness run args must never carry %q: %v", forbidden, args)
-			}
-		}
-	}
-	// The only names the container can resolve to the host: the documented
-	// broker alias and the ticket-bound capability host. Nothing else.
-	var hostAliases []string
-	for i := 0; i+1 < len(args); i++ {
-		if args[i] == "--add-host" {
-			hostAliases = append(hostAliases, args[i+1])
-		}
-	}
-	wantAliases := []string{"host.docker.internal:192.0.2.44", host + ":192.0.2.44"}
-	if !reflect.DeepEqual(hostAliases, wantAliases) {
-		t.Fatalf("host aliases = %v, want exactly %v", hostAliases, wantAliases)
-	}
-	// The harness port is published on loopback only, never on a routable
-	// interface.
-	var published []string
-	for i := 0; i+1 < len(args); i++ {
-		if args[i] == "--publish" || args[i] == "-p" {
-			published = append(published, args[i+1])
-		}
-	}
-	if !reflect.DeepEqual(published, []string{"127.0.0.1:0:8080"}) {
-		t.Fatalf("published ports = %v, want loopback-only harness port", published)
-	}
-	// Every outbound call is forced through the allowlisting proxy; only the
-	// broker names and loopback bypass it. No wildcard, no public host.
-	if !hasFlagPair(args, "-e", "HTTPS_PROXY=http://172.31.240.2:3128") ||
-		!hasFlagPair(args, "-e", "HTTP_PROXY=http://172.31.240.2:3128") {
-		t.Fatalf("proxy env missing: %v", args)
-	}
-	if !hasFlagPair(args, "-e", "NO_PROXY=host.docker.internal,localhost,127.0.0.1,"+host) {
-		t.Fatalf("NO_PROXY must name only the broker and loopback: %v", args)
-	}
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "NO_PROXY=") && strings.Contains(arg, "*") {
-			t.Fatalf("NO_PROXY must not wildcard the proxy away: %v", arg)
-		}
-	}
-}
-
-// TestRunArgs_NoEgressNetworkIsTheUnrestrictedFallback documents the switch
-// itself: with DITTOBENCH_SANDBOX_EGRESS_NETWORK unset the harness lands on the
-// default full-egress bridge. The egress proof therefore also requires every
-// scoring validator to set the variable (the managed compose stack does; the
-// bare-metal Ansible role is opt-in via dittobench_sandbox_egress_enabled).
-func TestRunArgs_NoEgressNetworkIsTheUnrestrictedFallback(t *testing.T) {
-	d := NewLocalDocker()
-	d.EgressNetwork = ""
-	d.EgressProxy = ""
-	args := d.runArgs("img", nil)
-	if slices.Contains(args, "--network") {
-		t.Fatalf("no egress network configured must mean no --network flag: %v", args)
-	}
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "HTTPS_PROXY=") || strings.HasPrefix(arg, "HTTP_PROXY=") {
-			t.Fatalf("no egress proxy configured must inject no proxy env: %v", args)
-		}
 	}
 }

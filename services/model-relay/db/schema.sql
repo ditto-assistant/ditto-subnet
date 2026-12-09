@@ -176,10 +176,17 @@ CREATE FUNCTION public.bounty_transfer_outcome_only() RETURNS trigger
           IF OLD.state = 'uncertain' AND NEW.state = 'dispatched' THEN
             RAISE EXCEPTION 'an uncertain bounty transfer cannot return to dispatched';
           END IF;
+          IF OLD.abandon_scan_through_block IS NOT NULL
+             AND (NEW.abandon_scan_through_block IS NULL
+                  OR NEW.abandon_scan_through_block < OLD.abandon_scan_through_block)
+          THEN
+            RAISE EXCEPTION 'abandon_scan_through_block cannot move backwards';
+          END IF;
           IF to_jsonb(NEW) - 'state' - 'block_hash' - 'block_number'
-               - 'extrinsic_index' - 'settled_at'
+               - 'extrinsic_index' - 'settled_at' - 'abandon_scan_through_block'
              IS DISTINCT FROM to_jsonb(OLD) - 'state' - 'block_hash'
                - 'block_number' - 'extrinsic_index' - 'settled_at'
+               - 'abandon_scan_through_block'
           THEN
             RAISE EXCEPTION 'only a bounty transfer outcome can change';
           END IF;
@@ -783,6 +790,32 @@ CREATE FUNCTION public.guard_efficiency_snapshot_curve() RETURNS trigger
                     USING ERRCODE = '23514';
             END IF;
             RETURN NEW;
+        END;
+        $$;
+
+
+--
+-- Name: guard_first_seen_log_append_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.guard_first_seen_log_append_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+          RAISE EXCEPTION '% is append-only', TG_TABLE_NAME;
+        END $$;
+
+
+--
+-- Name: guard_gamma_route_append_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.guard_gamma_route_append_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+            RAISE EXCEPTION '% is append-only', TG_TABLE_NAME
+                USING ERRCODE = 'check_violation';
         END;
         $$;
 
@@ -1531,7 +1564,7 @@ CREATE TABLE public.artifact_fetch_audit (
     detail jsonb,
     fetched_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_bench_vers_dafe CHECK (((bench_version IS NULL) OR (bench_version > 0))),
-    CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_requester__148f CHECK ((requester_kind = ANY (ARRAY['validator'::text, 'screener'::text, 'admin'::text, 'public'::text, 'miner'::text]))),
+    CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_requester__148f CHECK ((requester_kind = ANY (ARRAY['validator'::text, 'screener'::text, 'admin'::text, 'public'::text, 'miner'::text, 'generator_scorer'::text]))),
     CONSTRAINT ck_artifact_fetch_audit_artifact_fetch_audit_requester__901e CHECK (((requester_kind = 'public'::text) = (requester_id IS NULL)))
 );
 
@@ -2296,6 +2329,7 @@ CREATE TABLE public.bounty_transfer_reconciliations (
     requested text,
     state text NOT NULL,
     recorded_at timestamp with time zone NOT NULL,
+    reason text,
     CONSTRAINT ck_bounty_transfer_reconciliations_reconciliation CHECK (((state = ANY (ARRAY['dispatched'::text, 'confirmed'::text, 'failed'::text, 'expired'::text, 'uncertain'::text])) AND ((requested IS NULL) OR (requested = ANY (ARRAY['confirmed'::text, 'failed'::text, 'expired'::text, 'unknown'::text])))))
 );
 
@@ -2331,6 +2365,10 @@ CREATE TABLE public.bounty_transfers (
     actor text NOT NULL,
     dispatched_at timestamp with time zone NOT NULL,
     settled_at timestamp with time zone,
+    dispatched_block_number bigint,
+    abandon_scan_through_block bigint,
+    CONSTRAINT ck_bounty_transfers_bounty_transfers_abandon_scan_block_55bc CHECK (((abandon_scan_through_block IS NULL) OR (abandon_scan_through_block > 0))),
+    CONSTRAINT ck_bounty_transfers_bounty_transfers_dispatched_block_positive CHECK (((dispatched_block_number IS NULL) OR (dispatched_block_number > 0))),
     CONSTRAINT ck_bounty_transfers_transfer CHECK (((state = ANY (ARRAY['dispatched'::text, 'confirmed'::text, 'failed'::text, 'expired'::text, 'uncertain'::text])) AND (round > 0) AND ((state = 'confirmed'::text) = (block_hash IS NOT NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((block_hash IS NULL) = (block_number IS NULL)) AND ((state = ANY (ARRAY['dispatched'::text, 'uncertain'::text])) = (settled_at IS NULL))))
 );
 
@@ -3341,6 +3379,38 @@ CREATE TABLE public.coding_shadow_tickets (
     CONSTRAINT ck_coding_shadow_tickets_coding_shadow_tickets_deadline_check CHECK (((deadline > issued_at) AND (deadline <= (issued_at + '02:00:00'::interval)))),
     CONSTRAINT ck_coding_shadow_tickets_coding_shadow_tickets_task_count_check CHECK (((task_count >= 1) AND (task_count <= 100))),
     CONSTRAINT ck_coding_shadow_tickets_coding_shadow_tickets_validator_check CHECK ((validator_hotkey ~ '^[1-9A-HJ-NP-Za-km-z]{47,48}$'::text))
+);
+
+
+--
+-- Name: coldkey_ditto_link_nonces; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.coldkey_ditto_link_nonces (
+    nonce uuid NOT NULL,
+    miner_coldkey text NOT NULL,
+    action text NOT NULL,
+    used_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_coldkey_ditto_link_nonces_coldkey_ditto_link_nonces__ac32 CHECK ((action = ANY (ARRAY['start'::text, 'confirm'::text, 'unlink'::text, 'status'::text])))
+);
+
+
+--
+-- Name: coldkey_ditto_links; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.coldkey_ditto_links (
+    miner_coldkey text NOT NULL,
+    ditto_user_id text NOT NULL,
+    ditto_email text,
+    granted_scopes text DEFAULT 'openid email'::text NOT NULL,
+    credits_spend_enabled boolean DEFAULT false NOT NULL,
+    linked_via text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    revoked_at timestamp with time zone,
+    CONSTRAINT ck_coldkey_ditto_links_coldkey_ditto_links_linked_via_check CHECK ((linked_via = ANY (ARRAY['dashboard'::text, 'cli'::text]))),
+    CONSTRAINT ck_coldkey_ditto_links_coldkey_ditto_links_user_id_len CHECK (((length(ditto_user_id) >= 1) AND (length(ditto_user_id) <= 128)))
 );
 
 
@@ -4706,6 +4776,159 @@ CREATE TABLE public.feedback_track_contributions (
 
 
 --
+-- Name: first_seen_checkpoints; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.first_seen_checkpoints (
+    checkpoint_id bigint NOT NULL,
+    schema_version integer DEFAULT 1 NOT NULL,
+    tree_size bigint NOT NULL,
+    first_seq bigint DEFAULT '1'::bigint NOT NULL,
+    last_seq bigint NOT NULL,
+    head_entry_hash text NOT NULL,
+    merkle_root text NOT NULL,
+    prev_checkpoint_hash text NOT NULL,
+    checkpoint_hash text NOT NULL,
+    published_at timestamp with time zone NOT NULL,
+    signer_key_id text NOT NULL,
+    signature text NOT NULL,
+    chain_anchor_tx text,
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_che_9026 CHECK ((checkpoint_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_hea_1ad5 CHECK ((head_entry_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_id CHECK ((checkpoint_id >= 1)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_merkle_root CHECK ((merkle_root ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_pre_034e CHECK ((prev_checkpoint_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_sch_cd83 CHECK ((schema_version >= 1)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_seq_range CHECK (((first_seq = 1) AND (last_seq = tree_size))),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_sig_52e4 CHECK ((signer_key_id ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_signature CHECK ((signature ~ '^[0-9a-f]{128}$'::text)),
+    CONSTRAINT ck_first_seen_checkpoints_ck_first_seen_checkpoints_tree_size CHECK ((tree_size >= 1))
+);
+
+
+--
+-- Name: first_seen_log_entries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.first_seen_log_entries (
+    seq bigint NOT NULL,
+    schema_version integer DEFAULT 1 NOT NULL,
+    artifact_id uuid NOT NULL,
+    lane text NOT NULL,
+    source_sha256 text NOT NULL,
+    tree_sha256 text,
+    owner_commitment text NOT NULL,
+    uploaded_at timestamp with time zone NOT NULL,
+    prev_entry_hash text NOT NULL,
+    entry_hash text NOT NULL,
+    leaf_hash text NOT NULL,
+    signer_key_id text NOT NULL,
+    entry_signature text NOT NULL,
+    backfilled boolean DEFAULT false NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_ent_b1f4 CHECK ((entry_signature ~ '^[0-9a-f]{128}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_entry_hash CHECK ((entry_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_lane CHECK ((lane = ANY (ARRAY['agent'::text, 'generator'::text]))),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_leaf_hash CHECK ((leaf_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_own_e570 CHECK ((owner_commitment ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_pre_e101 CHECK ((prev_entry_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_sch_36df CHECK ((schema_version >= 1)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_seq CHECK ((seq >= 1)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_sig_e3e9 CHECK ((signer_key_id ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_sou_cd27 CHECK ((source_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_first_seen_log_entries_ck_first_seen_log_entries_tree_sha256 CHECK (((tree_sha256 IS NULL) OR (tree_sha256 ~ '^[0-9a-f]{64}$'::text)))
+);
+
+
+--
+-- Name: gamma_route_decisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.gamma_route_decisions (
+    id bigint NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    settings_revision integer NOT NULL,
+    mode text NOT NULL,
+    action text NOT NULL,
+    block_number bigint,
+    block_hash text,
+    spec_version integer,
+    current_bps integer,
+    target_bps integer,
+    desired_bps integer,
+    reasons jsonb NOT NULL,
+    reserve_usd double precision,
+    chain_reserve_usd double precision,
+    everyframe_remaining_usd double precision,
+    everyframe_used_usd double precision,
+    spend_usd_per_hour double precision,
+    accrual_usd_per_hour_per_bps double precision,
+    forecast_usd double precision,
+    earliest_change_block bigint,
+    signing_request jsonb,
+    evidence jsonb NOT NULL,
+    error text,
+    CONSTRAINT ck_gamma_route_decisions_action CHECK ((action = ANY (ARRAY['hold'::text, 'would_set'::text, 'error'::text]))),
+    CONSTRAINT ck_gamma_route_decisions_error CHECK (((action = 'error'::text) = (error IS NOT NULL))),
+    CONSTRAINT ck_gamma_route_decisions_mode CHECK ((mode = ANY (ARRAY['off'::text, 'dry_run'::text]))),
+    CONSTRAINT ck_gamma_route_decisions_signing_request CHECK (((action = 'would_set'::text) = (signing_request IS NOT NULL)))
+);
+
+
+--
+-- Name: gamma_route_decisions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.gamma_route_decisions ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.gamma_route_decisions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: gamma_route_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.gamma_route_settings_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    settings jsonb NOT NULL,
+    checksum text NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_gamma_route_settings_revisions_actor CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_gamma_route_settings_revisions_checksum CHECK ((length(checksum) = 64)),
+    CONSTRAINT ck_gamma_route_settings_revisions_parent_revision CHECK ((parent_revision >= 0)),
+    CONSTRAINT ck_gamma_route_settings_revisions_reason CHECK ((length(TRIM(BOTH FROM reason)) >= 8))
+);
+
+
+--
+-- Name: gamma_route_settings_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.gamma_route_settings_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: gamma_route_settings_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.gamma_route_settings_revisions_revision_seq OWNED BY public.gamma_route_settings_revisions.revision;
+
+
+--
 -- Name: generator_case_verdicts; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4766,6 +4989,20 @@ CREATE SEQUENCE public.generator_competition_settings_revisions_revision_seq
 --
 
 ALTER SEQUENCE public.generator_competition_settings_revisions_revision_seq OWNED BY public.generator_competition_settings_revisions.revision;
+
+
+--
+-- Name: generator_distinctive_items; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_distinctive_items (
+    submission_id uuid NOT NULL,
+    items_version text NOT NULL,
+    item_keys bigint[] NOT NULL,
+    item_count integer NOT NULL,
+    error text,
+    indexed_at timestamp with time zone DEFAULT now() NOT NULL
+);
 
 
 --
@@ -5222,12 +5459,37 @@ CREATE TABLE public.generator_submissions (
     name text,
     prescreen_score double precision,
     prescreen_index bigint,
+    copy_held_at timestamp with time zone,
+    copy_hold_reason text,
+    copy_hold_matched_submission_id uuid,
+    copy_hold_cleared_at timestamp with time zone,
+    copy_hold_cleared_by text,
     CONSTRAINT ck_generator_submissions_generator_submissions_attempts_check CHECK ((attempts >= 0)),
     CONSTRAINT ck_generator_submissions_generator_submissions_digest_check CHECK (((source_sha256 ~ '^[0-9a-f]{64}$'::text) AND (tree_sha256 ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_generator_submissions_generator_submissions_lease_check CHECK ((((lease_id IS NULL) = (lease_expires_at IS NULL)) AND ((lease_id IS NULL) = (lease_run_id IS NULL)))),
     CONSTRAINT ck_generator_submissions_generator_submissions_name_check CHECK (((name IS NULL) OR ((char_length(name) >= 1) AND (char_length(name) <= 64)))),
     CONSTRAINT ck_generator_submissions_generator_submissions_size_check CHECK (((size_bytes > 0) AND (size_bytes = octet_length(source_bytes)) AND (size_bytes <= 4194304))),
     CONSTRAINT ck_generator_submissions_generator_submissions_status_check CHECK ((status = ANY (ARRAY['active'::text, 'superseded'::text, 'rejected'::text])))
+);
+
+
+--
+-- Name: generator_unreleased_copy_signals; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_unreleased_copy_signals (
+    submission_id uuid NOT NULL,
+    signal_version text NOT NULL,
+    mode text NOT NULL,
+    threshold double precision NOT NULL,
+    flagged boolean NOT NULL,
+    top_score double precision NOT NULL,
+    top_matched_submission_id uuid,
+    compared_submission_count integer NOT NULL,
+    candidate_item_count integer NOT NULL,
+    evidence jsonb NOT NULL,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT generator_unreleased_copy_signals_mode_check CHECK ((mode = ANY (ARRAY['shadow'::text, 'enforce'::text])))
 );
 
 
@@ -5447,6 +5709,9 @@ CREATE TABLE public.inference_grants (
     seed_completion_tokens bigint DEFAULT 0 NOT NULL,
     seed_cost_microusd bigint DEFAULT 0 NOT NULL,
     seed_active_requests integer DEFAULT 0 NOT NULL,
+    seed_billing_mode text DEFAULT 'platform'::text NOT NULL,
+    seed_billing_ditto_user_id text,
+    seed_balance_exhausted_at timestamp with time zone,
     CONSTRAINT ck_inference_grants_inference_grants_active_requests CHECK ((active_requests >= 0)),
     CONSTRAINT ck_inference_grants_inference_grants_cost_ceiling_microusd CHECK (((cost_ceiling_microusd IS NULL) OR (cost_ceiling_microusd > 0))),
     CONSTRAINT ck_inference_grants_inference_grants_cost_ceiling_mode CHECK ((cost_ceiling_mode = ANY (ARRAY['off'::text, 'shadow'::text, 'enforce'::text]))),
@@ -5460,6 +5725,7 @@ CREATE TABLE public.inference_grants (
     CONSTRAINT ck_inference_grants_inference_grants_ledger_cost_microusd CHECK ((ledger_cost_microusd >= 0)),
     CONSTRAINT ck_inference_grants_inference_grants_request_budget CHECK ((request_budget > 0)),
     CONSTRAINT ck_inference_grants_inference_grants_seed_accounting CHECK (((seed_prompt_microusd_per_mtok >= 0) AND (seed_completion_microusd_per_mtok >= 0) AND (seed_cost_ceiling_microusd >= 0) AND (seed_request_budget >= 0) AND (seed_token_budget >= 0) AND (seed_request_count >= 0) AND (seed_prompt_tokens >= 0) AND (seed_completion_tokens >= 0) AND (seed_cost_microusd >= 0) AND (seed_active_requests >= 0) AND ((seed_model IS NULL) OR ((seed_cost_ceiling_microusd > 0) AND (seed_request_budget > 0) AND (seed_token_budget > 0))))),
+    CONSTRAINT ck_inference_grants_inference_grants_seed_billing CHECK (((seed_billing_mode = ANY (ARRAY['platform'::text, 'miner_ditto_balance'::text])) AND ((seed_billing_mode <> 'miner_ditto_balance'::text) OR (seed_model IS NULL) OR ((seed_billing_ditto_user_id IS NOT NULL) AND ((length(seed_billing_ditto_user_id) >= 1) AND (length(seed_billing_ditto_user_id) <= 128)))))),
     CONSTRAINT ck_inference_grants_inference_grants_status CHECK ((status = ANY (ARRAY['pending'::text, 'active'::text, 'revoked'::text, 'exhausted'::text]))),
     CONSTRAINT ck_inference_grants_inference_grants_token_budget CHECK ((token_budget > 0))
 );
@@ -5675,8 +5941,8 @@ CREATE TABLE public.miner_device_grants (
 
 CREATE TABLE public.miner_ditto_link_attempts (
     attempt_id uuid NOT NULL,
-    miner_hotkey text NOT NULL,
-    session_id uuid NOT NULL,
+    miner_hotkey text,
+    session_id uuid,
     state_hash text NOT NULL,
     nonce text NOT NULL,
     code_verifier text NOT NULL,
@@ -5693,8 +5959,16 @@ CREATE TABLE public.miner_ditto_link_attempts (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     expires_at timestamp with time zone NOT NULL,
     completed_at timestamp with time zone,
+    subject_kind text DEFAULT 'hotkey'::text NOT NULL,
+    miner_coldkey text,
+    requested_scopes text DEFAULT 'openid email'::text NOT NULL,
+    granted_scopes text,
+    credits_spend_enabled boolean DEFAULT false NOT NULL,
+    confirm_token_hash text,
+    CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__1764 CHECK ((((subject_kind = 'hotkey'::text) AND (miner_hotkey IS NOT NULL) AND (session_id IS NOT NULL)) OR ((subject_kind = 'coldkey'::text) AND (miner_coldkey IS NOT NULL)))),
     CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__a335 CHECK ((length(state_hash) = 64)),
     CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__dbac CHECK ((status = ANY (ARRAY['pending'::text, 'identity_verified'::text, 'authenticated'::text, 'linked'::text, 'failed'::text, 'expired'::text]))),
+    CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__e8e6 CHECK ((subject_kind = ANY (ARRAY['hotkey'::text, 'coldkey'::text]))),
     CONSTRAINT ck_miner_ditto_link_attempts_miner_ditto_link_attempts__f3b8 CHECK ((client = ANY (ARRAY['dashboard'::text, 'cli'::text])))
 );
 
@@ -5713,6 +5987,8 @@ CREATE TABLE public.miner_ditto_links (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     revoked_at timestamp with time zone,
+    granted_scopes text DEFAULT 'openid email'::text NOT NULL,
+    credits_spend_enabled boolean DEFAULT false NOT NULL,
     CONSTRAINT ck_miner_ditto_links_miner_ditto_links_linked_via_check CHECK ((linked_via = ANY (ARRAY['dashboard'::text, 'cli'::text]))),
     CONSTRAINT ck_miner_ditto_links_miner_ditto_links_user_id_len CHECK (((length(ditto_user_id) >= 1) AND (length(ditto_user_id) <= 128)))
 );
@@ -5852,6 +6128,22 @@ CREATE TABLE public.miner_profiles (
     CONSTRAINT ck_miner_profiles_miner_profiles_discord_len CHECK (((discord_handle IS NULL) OR ((length(discord_handle) >= 2) AND (length(discord_handle) <= 32)))),
     CONSTRAINT ck_miner_profiles_miner_profiles_github_url_len CHECK (((github_url IS NULL) OR ((length(github_url) >= 8) AND (length(github_url) <= 200)))),
     CONSTRAINT ck_miner_profiles_miner_profiles_x_url_len CHECK (((x_url IS NULL) OR ((length(x_url) >= 8) AND (length(x_url) <= 200))))
+);
+
+
+--
+-- Name: miner_seed_billing_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.miner_seed_billing_settings (
+    ditto_user_id text NOT NULL,
+    per_run_cap_microusd bigint DEFAULT 500000 NOT NULL,
+    daily_cap_microusd bigint,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_by_hotkey text,
+    CONSTRAINT ck_miner_seed_billing_settings_daily_cap CHECK (((daily_cap_microusd IS NULL) OR ((daily_cap_microusd >= 0) AND (daily_cap_microusd <= 1000000000)))),
+    CONSTRAINT ck_miner_seed_billing_settings_per_run_cap CHECK (((per_run_cap_microusd >= 0) AND (per_run_cap_microusd <= 10000000))),
+    CONSTRAINT ck_miner_seed_billing_settings_user_id_len CHECK (((length(ditto_user_id) >= 1) AND (length(ditto_user_id) <= 128)))
 );
 
 
@@ -8960,6 +9252,13 @@ ALTER TABLE ONLY public.emission_eligibility_settings_revisions ALTER COLUMN rev
 
 
 --
+-- Name: gamma_route_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.gamma_route_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.gamma_route_settings_revisions_revision_seq'::regclass);
+
+
+--
 -- Name: generator_competition_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -10083,6 +10382,14 @@ ALTER TABLE ONLY public.feedback_track_contributions
 
 
 --
+-- Name: generator_distinctive_items generator_distinctive_items_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_distinctive_items
+    ADD CONSTRAINT generator_distinctive_items_pkey PRIMARY KEY (submission_id);
+
+
+--
 -- Name: generator_competition_settings_revisions generator_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10112,6 +10419,14 @@ ALTER TABLE ONLY public.generator_submission_payments
 
 ALTER TABLE ONLY public.generator_submissions
     ADD CONSTRAINT generator_submissions_sha256_key UNIQUE (source_sha256);
+
+
+--
+-- Name: generator_unreleased_copy_signals generator_unreleased_copy_signals_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_unreleased_copy_signals
+    ADD CONSTRAINT generator_unreleased_copy_signals_pkey PRIMARY KEY (submission_id, signal_version);
 
 
 --
@@ -10811,6 +11126,22 @@ ALTER TABLE ONLY public.coding_hosted_terminal_reservations
 
 
 --
+-- Name: coldkey_ditto_link_nonces pk_coldkey_ditto_link_nonces; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.coldkey_ditto_link_nonces
+    ADD CONSTRAINT pk_coldkey_ditto_link_nonces PRIMARY KEY (nonce);
+
+
+--
+-- Name: coldkey_ditto_links pk_coldkey_ditto_links; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.coldkey_ditto_links
+    ADD CONSTRAINT pk_coldkey_ditto_links PRIMARY KEY (miner_coldkey);
+
+
+--
 -- Name: competition_improvement_daily pk_competition_improvement_daily; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11107,6 +11438,38 @@ ALTER TABLE ONLY public.feedback_track_contributions
 
 
 --
+-- Name: first_seen_checkpoints pk_first_seen_checkpoints; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_checkpoints
+    ADD CONSTRAINT pk_first_seen_checkpoints PRIMARY KEY (checkpoint_id);
+
+
+--
+-- Name: first_seen_log_entries pk_first_seen_log_entries; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_log_entries
+    ADD CONSTRAINT pk_first_seen_log_entries PRIMARY KEY (seq);
+
+
+--
+-- Name: gamma_route_decisions pk_gamma_route_decisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.gamma_route_decisions
+    ADD CONSTRAINT pk_gamma_route_decisions PRIMARY KEY (id);
+
+
+--
+-- Name: gamma_route_settings_revisions pk_gamma_route_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.gamma_route_settings_revisions
+    ADD CONSTRAINT pk_gamma_route_settings_revisions PRIMARY KEY (revision);
+
+
+--
 -- Name: generator_case_verdicts pk_generator_case_verdicts; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11360,6 +11723,14 @@ ALTER TABLE ONLY public.miner_github_links
 
 ALTER TABLE ONLY public.miner_github_operator_revocations
     ADD CONSTRAINT pk_miner_github_operator_revocations PRIMARY KEY (link_id);
+
+
+--
+-- Name: miner_seed_billing_settings pk_miner_seed_billing_settings; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.miner_seed_billing_settings
+    ADD CONSTRAINT pk_miner_seed_billing_settings PRIMARY KEY (ditto_user_id);
 
 
 --
@@ -12723,6 +13094,54 @@ ALTER TABLE ONLY public.edge_nodes
 
 
 --
+-- Name: first_seen_checkpoints uq_first_seen_checkpoints_checkpoint_hash; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_checkpoints
+    ADD CONSTRAINT uq_first_seen_checkpoints_checkpoint_hash UNIQUE (checkpoint_hash);
+
+
+--
+-- Name: first_seen_checkpoints uq_first_seen_checkpoints_tree_size; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_checkpoints
+    ADD CONSTRAINT uq_first_seen_checkpoints_tree_size UNIQUE (tree_size);
+
+
+--
+-- Name: first_seen_log_entries uq_first_seen_log_entries_entry_hash; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_log_entries
+    ADD CONSTRAINT uq_first_seen_log_entries_entry_hash UNIQUE (entry_hash);
+
+
+--
+-- Name: first_seen_log_entries uq_first_seen_log_entries_lane_artifact; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_log_entries
+    ADD CONSTRAINT uq_first_seen_log_entries_lane_artifact UNIQUE (lane, artifact_id);
+
+
+--
+-- Name: first_seen_log_entries uq_first_seen_log_entries_leaf_hash; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.first_seen_log_entries
+    ADD CONSTRAINT uq_first_seen_log_entries_leaf_hash UNIQUE (leaf_hash);
+
+
+--
+-- Name: gamma_route_settings_revisions uq_gamma_route_settings_revisions_parent_revision; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.gamma_route_settings_revisions
+    ADD CONSTRAINT uq_gamma_route_settings_revisions_parent_revision UNIQUE (parent_revision);
+
+
+--
 -- Name: miner_github_link_attempts uq_miner_github_link_attempts_launch_hash; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -12997,6 +13416,20 @@ CREATE INDEX artifact_fetch_audit_requester_idx ON public.artifact_fetch_audit U
 
 
 --
+-- Name: artifact_fetch_audit_sha_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX artifact_fetch_audit_sha_idx ON public.artifact_fetch_audit USING btree (artifact_sha256, fetched_at);
+
+
+--
+-- Name: artifact_fetch_audit_validator_fetched_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX artifact_fetch_audit_validator_fetched_idx ON public.artifact_fetch_audit USING btree (fetched_at) WHERE (requester_kind = 'validator'::text);
+
+
+--
 -- Name: ath_copy_court_recommendations_agent_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13134,6 +13567,13 @@ CREATE INDEX bounty_transfer_reconciliations_transfer_idx ON public.bounty_trans
 --
 
 CREATE UNIQUE INDEX bounty_transfers_live_idx ON public.bounty_transfers USING btree (obligation_id) WHERE (state = ANY (ARRAY['dispatched'::text, 'uncertain'::text, 'confirmed'::text]));
+
+
+--
+-- Name: bounty_transfers_live_receipt_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX bounty_transfers_live_receipt_idx ON public.bounty_transfers USING btree (block_hash, extrinsic_index) WHERE ((block_hash IS NOT NULL) AND (simulated = false));
 
 
 --
@@ -13323,6 +13763,20 @@ CREATE UNIQUE INDEX coding_shadow_tickets_claim_instance_key ON public.coding_sh
 --
 
 CREATE INDEX coding_shadow_tickets_validator_deadline_idx ON public.coding_shadow_tickets USING btree (validator_hotkey, deadline);
+
+
+--
+-- Name: coldkey_ditto_link_nonces_used_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX coldkey_ditto_link_nonces_used_at_idx ON public.coldkey_ditto_link_nonces USING btree (used_at);
+
+
+--
+-- Name: coldkey_ditto_links_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX coldkey_ditto_links_user_idx ON public.coldkey_ditto_links USING btree (ditto_user_id);
 
 
 --
@@ -13648,6 +14102,13 @@ CREATE INDEX generator_case_verdicts_fingerprint_idx ON public.generator_case_ve
 
 
 --
+-- Name: generator_distinctive_items_keys_gin_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_distinctive_items_keys_gin_idx ON public.generator_distinctive_items USING gin (item_keys);
+
+
+--
 -- Name: generator_operator_actions_subject_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13739,6 +14200,13 @@ CREATE INDEX generator_submission_payments_miner_coldkey_idx ON public.generator
 
 
 --
+-- Name: generator_submissions_copy_held_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_submissions_copy_held_idx ON public.generator_submissions USING btree (copy_held_at) WHERE ((status = 'active'::text) AND (copy_held_at IS NOT NULL));
+
+
+--
 -- Name: generator_submissions_hotkey_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13764,6 +14232,13 @@ CREATE INDEX generator_submissions_runnable_idx ON public.generator_submissions 
 --
 
 CREATE INDEX generator_submissions_tree_idx ON public.generator_submissions USING btree (tree_sha256);
+
+
+--
+-- Name: generator_unreleased_copy_signals_flagged_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX generator_unreleased_copy_signals_flagged_idx ON public.generator_unreleased_copy_signals USING btree (signal_version, flagged, top_score);
 
 
 --
@@ -13844,6 +14319,48 @@ CREATE INDEX inference_routing_audit_history_idx ON public.inference_routing_aud
 
 
 --
+-- Name: ix_first_seen_checkpoints_published_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_first_seen_checkpoints_published_at ON public.first_seen_checkpoints USING btree (published_at);
+
+
+--
+-- Name: ix_first_seen_log_entries_artifact_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_first_seen_log_entries_artifact_id ON public.first_seen_log_entries USING btree (artifact_id);
+
+
+--
+-- Name: ix_first_seen_log_entries_source_sha256; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_first_seen_log_entries_source_sha256 ON public.first_seen_log_entries USING btree (source_sha256, seq);
+
+
+--
+-- Name: ix_first_seen_log_entries_tree_sha256; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_first_seen_log_entries_tree_sha256 ON public.first_seen_log_entries USING btree (tree_sha256, seq);
+
+
+--
+-- Name: ix_gamma_route_decisions_created_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_gamma_route_decisions_created_at ON public.gamma_route_decisions USING btree (created_at);
+
+
+--
+-- Name: ix_inference_grants_seed_billing_user_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_inference_grants_seed_billing_user_created ON public.inference_grants USING btree (seed_billing_ditto_user_id, created_at DESC) WHERE (seed_billing_ditto_user_id IS NOT NULL);
+
+
+--
 -- Name: ix_private_benchmark_preparation_claim; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -13869,6 +14386,13 @@ CREATE INDEX miner_avatar_nonces_hotkey_idx ON public.miner_avatar_nonces USING 
 --
 
 CREATE INDEX miner_device_grants_status_idx ON public.miner_device_grants USING btree (status, expires_at);
+
+
+--
+-- Name: miner_ditto_link_attempts_coldkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX miner_ditto_link_attempts_coldkey_idx ON public.miner_ditto_link_attempts USING btree (miner_coldkey, created_at) WHERE (miner_coldkey IS NOT NULL);
 
 
 --
@@ -14330,7 +14854,7 @@ CREATE INDEX screening_attempts_agent_started_idx ON public.screening_attempts U
 -- Name: screening_attempts_infra_failed_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX screening_attempts_infra_failed_idx ON public.screening_attempts USING btree (finished_at) WHERE ((status = 'failed'::text) AND (reason_code = ANY (ARRAY['docker-build-infrastructure'::text, 'worker-claim-not-started'::text, 'l2-runtime-evidence-unavailable'::text, 'source-review-adjudicator-key-unavailable'::text, 'image-upload-platform-unavailable'::text, 'l2-late-result'::text])));
+CREATE INDEX screening_attempts_infra_failed_idx ON public.screening_attempts USING btree (finished_at) WHERE ((status = 'failed'::text) AND (reason_code = ANY (ARRAY['docker-build-infrastructure'::text, 'worker-claim-not-started'::text, 'l2-runtime-evidence-unavailable'::text, 'source-review-adjudicator-key-unavailable'::text, 'image-upload-platform-unavailable'::text, 'l2-late-result'::text, 'executor-isolation-unavailable'::text])));
 
 
 --
@@ -15381,6 +15905,48 @@ CREATE TRIGGER efficiency_bonuses_curve_guard BEFORE INSERT OR UPDATE OF agent_i
 --
 
 CREATE TRIGGER efficiency_cohort_snapshots_curve_guard BEFORE INSERT OR UPDATE ON public.efficiency_cohort_snapshots FOR EACH ROW EXECUTE FUNCTION public.guard_efficiency_snapshot_curve();
+
+
+--
+-- Name: first_seen_checkpoints first_seen_checkpoints_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER first_seen_checkpoints_immutable BEFORE DELETE OR UPDATE ON public.first_seen_checkpoints FOR EACH ROW EXECUTE FUNCTION public.guard_first_seen_log_append_only();
+
+
+--
+-- Name: first_seen_checkpoints first_seen_checkpoints_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER first_seen_checkpoints_no_truncate BEFORE TRUNCATE ON public.first_seen_checkpoints FOR EACH STATEMENT EXECUTE FUNCTION public.guard_first_seen_log_append_only();
+
+
+--
+-- Name: first_seen_log_entries first_seen_log_entries_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER first_seen_log_entries_immutable BEFORE DELETE OR UPDATE ON public.first_seen_log_entries FOR EACH ROW EXECUTE FUNCTION public.guard_first_seen_log_append_only();
+
+
+--
+-- Name: first_seen_log_entries first_seen_log_entries_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER first_seen_log_entries_no_truncate BEFORE TRUNCATE ON public.first_seen_log_entries FOR EACH STATEMENT EXECUTE FUNCTION public.guard_first_seen_log_append_only();
+
+
+--
+-- Name: gamma_route_decisions gamma_route_decisions_append_only_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER gamma_route_decisions_append_only_guard BEFORE DELETE OR UPDATE ON public.gamma_route_decisions FOR EACH ROW EXECUTE FUNCTION public.guard_gamma_route_append_only();
+
+
+--
+-- Name: gamma_route_settings_revisions gamma_route_settings_revisions_append_only_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER gamma_route_settings_revisions_append_only_guard BEFORE DELETE OR UPDATE ON public.gamma_route_settings_revisions FOR EACH ROW EXECUTE FUNCTION public.guard_gamma_route_append_only();
 
 
 --
@@ -17401,11 +17967,27 @@ ALTER TABLE ONLY public.v13_replay_private_generation_groups
 
 
 --
+-- Name: generator_distinctive_items generator_distinctive_items_submission_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_distinctive_items
+    ADD CONSTRAINT generator_distinctive_items_submission_id_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
 -- Name: generator_submission_payments generator_submission_payments_submission_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.generator_submission_payments
     ADD CONSTRAINT generator_submission_payments_submission_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: generator_unreleased_copy_signals generator_unreleased_copy_signals_submission_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_unreleased_copy_signals
+    ADD CONSTRAINT generator_unreleased_copy_signals_submission_id_fkey FOREIGN KEY (submission_id) REFERENCES public.generator_submissions(submission_id) ON DELETE CASCADE;
 
 
 --

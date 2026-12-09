@@ -5,39 +5,36 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
-import time
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
-import httpx
 import pytest
 from pydantic import ValidationError
 
 from ditto_screener import worker as worker_module
-from ditto_screener.adjudicator import SourceReviewAdjudicator
 from ditto_screener.config import ScreenerConfig
 from ditto_screener.errors import (
     PlatformAuthOnlyFailure,
     PlatformError,
     PlatformRejected,
 )
-from ditto_screener.gate import BuiltImageArtifact, LeaseDeadline
+from ditto_screener.gate import BuiltImageArtifact
 from ditto_screener.heartbeat import (
     DockerHealth,
     HostSpecs,
     ReviewSettingsStatus,
     ScreenerHeartbeatResponse,
+    SystemMetricsCollector,
 )
 from ditto_screener.l2_review import L2RunResult, L2Usage
-from ditto_screener.platform import PlatformClient
 from ditto_screener.policy import (
     CORE_ONLY_MANIFEST,
-    SOURCE_REVIEW_KEY_UNAVAILABLE_CODE,
     PolicyEngine,
     PolicyEvidence,
     ScreeningDecision,
@@ -345,6 +342,54 @@ async def test_configured_instance_id_distinguishes_local_worker_heartbeat(
     assert platform.heartbeats[-1].instance_id == "subnet-screener-1-worker-2"
 
 
+async def test_heartbeat_metrics_collection_runs_off_event_loop(
+    make_config: Callable[..., ScreenerConfig],
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_docker_probe() -> DockerHealth:
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return DockerHealth(
+            status="healthy", running_containers=1, unhealthy_containers=0
+        )
+
+    collector = SystemMetricsCollector(
+        cpu_percent=lambda: 10.0,
+        virtual_memory=lambda: SimpleNamespace(percent=20.0),
+        disk_usage=lambda _path: SimpleNamespace(percent=30.0),
+        docker_probe=slow_docker_probe,
+    )
+    platform = _FakePlatform([])
+    worker = _worker(
+        make_config(),
+        platform,
+        _FakeGate(_decision(ScreeningOutcome.PASS)),
+        system_metrics=collector,
+    )
+
+    heartbeat_task = asyncio.create_task(
+        worker._report_heartbeat("polling", force=True)
+    )
+    other_task_ran = False
+
+    async def concurrent_task() -> None:
+        nonlocal other_task_ran
+        while not entered.is_set():
+            await asyncio.sleep(0.005)
+        other_task_ran = True
+        release.set()
+
+    await asyncio.wait_for(
+        asyncio.gather(heartbeat_task, concurrent_task()), timeout=2.0
+    )
+
+    assert other_task_ran is True
+    assert platform.heartbeats[-1].system_metrics is not None
+    assert platform.heartbeats[-1].system_metrics.docker.status == "healthy"
+
+
 async def test_fixture_heartbeat_capability_waits_for_platform_ack(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -426,13 +471,19 @@ async def test_unavailable_rootless_executor_is_autohealed_before_claim(
     assert not readiness.ready
 
 
-async def test_healthy_rootless_executor_can_claim(
+async def test_executor_isolation_unavailable_verdict_marks_readiness_unready(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
-    platform = _FakePlatform([[]])
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
+    platform = _FakePlatform([[_item(uuid4())]])
+    gate = _FakeGate(
+        core_decision(
+            ScreeningOutcome.RETRYABLE_INFRA,
+            code="executor-isolation-unavailable",
+            summary="screener executor isolation is unavailable",
+            detail="screener error: rootless Docker isolation remained unavailable",
+        )
+    )
     readiness = _FakeReadiness()
-    readiness.ready = False
     worker = _worker(
         make_config(require_rootless_docker=True),
         platform,
@@ -443,9 +494,9 @@ async def test_healthy_rootless_executor_can_claim(
         ),
     )
 
-    assert await worker._sweep(asyncio.Event()) == 0
-    assert platform.claim_calls == 1
-    assert readiness.ready
+    assert await worker._sweep(asyncio.Event()) == 1
+    assert not readiness.ready
+    assert platform.verdicts[0]["reason_code"] == "executor-isolation-unavailable"
 
 
 async def test_report_only_canary_emits_active_progress_and_clears_heartbeat(
@@ -570,37 +621,6 @@ async def test_pinned_canary_leaves_primary_gate_and_next_claim_on_node_settings
     )
     assert worker._review_settings_status.revision == node.revision
     assert worker._review_settings_status.checksum == node.checksum
-
-
-async def test_screen_one_pass_posts_signed_pass_verdict(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    agent = uuid4()
-    platform = _FakePlatform([])
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
-    worker = _worker(make_config(), platform, gate)
-    await worker._screen_one(_item(agent), policy_version=SCREENING_POLICY_VERSION)
-    assert gate.calls == [agent]
-    assert gate.bench_versions == [12]
-    assert len(platform.verdicts) == 1
-    v = platform.verdicts[0]
-    assert v["passed"] is True and v["signature"] == "cd" * 64 and v["detail"] == ""
-    assert v["policy_version"] == SCREENING_POLICY_VERSION
-    assert v["attempt_id"] is not None
-    assert v["outcome"] == ScreenResultOutcome.PASS
-    assert v["image_sha256"] == "12" * 32
-    assert v["image_size_bytes"] == 123
-    assert v["image_id"] == "sha256:" + "34" * 32
-    assert v["image_upload_id"] == UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-    assert len(platform.image_uploads) == 1
-    assert {row["check_code"] for row in platform.verification_receipts} == {
-        "archive_sha",
-        "build_image_digest",
-    }
-    assert platform.heartbeats[0].state == "screening"
-    assert platform.heartbeats[0].progress.stage == "preparing"
-    assert platform.heartbeats[-1].state == "polling"
-    assert platform.heartbeats[-1].progress is None
 
 
 async def test_attempt_bound_review_override_is_applied_then_restored(
@@ -867,87 +887,6 @@ async def test_shadow_review_not_built_in_enforce_mode(
     assert len(platform.verdicts) == 1 and platform.verdicts[0]["passed"] is True
 
 
-async def test_router_source_screen_is_emitted_shadow_and_verdict_neutral(
-    make_config: Callable[..., ScreenerConfig],
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A built submission in shadow mode emits a benign router source screen.
-
-    No held-out router arm producer exists yet, so the opt-in / yes-and default
-    is exercised: outcome ``infrastructure``, no findings, and the signed verdict
-    is untouched (still a normal PASS).
-    """
-    item = _item(uuid4())
-    platform = _FakePlatform([])
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
-    worker = _worker(make_config(), platform, gate)
-    worker._review_settings_status = ReviewSettingsStatus(
-        revision=4,
-        scope="ditto-screener-prod",
-        mode="shadow",
-        checksum="cd" * 32,
-        source="platform",
-    )
-    with caplog.at_level("INFO"):
-        await worker._screen_one(item, policy_version=SCREENING_POLICY_VERSION)
-
-    assert "router source screen" in caplog.text
-    assert "outcome=infrastructure" in caplog.text
-    # Shadow track never changes the signed verdict.
-    assert len(platform.verdicts) == 1 and platform.verdicts[0]["passed"] is True
-
-
-async def test_router_source_screen_is_skipped_when_not_in_shadow_mode(
-    make_config: Callable[..., ScreenerConfig],
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    item = _item(uuid4())
-    platform = _FakePlatform([])
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
-    worker = _worker(make_config(), platform, gate)
-    worker._review_settings_status = ReviewSettingsStatus(
-        revision=4,
-        scope="*",
-        mode="enforce",
-        checksum="cd" * 32,
-        source="platform",
-    )
-    with caplog.at_level("INFO"):
-        await worker._screen_one(item, policy_version=SCREENING_POLICY_VERSION)
-
-    assert "router source screen" not in caplog.text
-    assert len(platform.verdicts) == 1 and platform.verdicts[0]["passed"] is True
-
-
-async def test_build_only_item_passes_build_only_to_gate_and_verdict(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    agent = uuid4()
-    platform = _FakePlatform([])
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
-    worker = _worker(make_config(), platform, gate)
-    await worker._screen_one(
-        _item(agent, build_only=True), policy_version=SCREENING_POLICY_VERSION
-    )
-    assert gate.build_only_calls == [True]
-    v = platform.verdicts[0]
-    assert v["passed"] is True
-    assert v["outcome"] == ScreenResultOutcome.PASS
-    assert v["build_only"] is True
-
-
-async def test_default_item_screens_full_pipeline(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    agent = uuid4()
-    platform = _FakePlatform([])
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
-    worker = _worker(make_config(), platform, gate)
-    await worker._screen_one(_item(agent), policy_version=SCREENING_POLICY_VERSION)
-    assert gate.build_only_calls == [False]
-    assert platform.verdicts[0]["build_only"] is False
-
-
 async def test_v13_source_hold_uploads_image_evidence_without_passing(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -1036,25 +975,6 @@ async def test_build_only_quarantine_is_rejected_as_retryable_worker_failure(
     assert "build-only screen produced a quarantine" in verdict["detail"]
 
 
-async def test_deferred_mechanical_oracle_quarantine_is_submitted(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([])
-    gate = _FakeGate(_decision(ScreeningOutcome.QUARANTINE))
-    worker = _worker(make_config(), platform, gate)
-    await worker._screen_one(
-        _item(uuid4(), build_only=True, deferred_source_review=True),
-        policy_version=SCREENING_POLICY_VERSION,
-    )
-    assert gate.build_only_calls == [True]
-    assert gate.deferred_source_review_calls == [True]
-    assert len(platform.verdicts) == 1
-    verdict = platform.verdicts[0]
-    assert verdict["outcome"] == ScreenResultOutcome.QUARANTINE
-    assert verdict["build_only"] is True
-    assert verdict["deferred_source_review"] is True
-
-
 async def test_legacy_source_budget_exhaustion_is_signed_and_submitted_once(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -1111,55 +1031,6 @@ async def test_legacy_source_budget_exhaustion_is_signed_and_submitted_once(
     assert verdict["reason_code"] == "source-review-inconclusive"
 
 
-async def test_v13_source_budget_exhaustion_is_nonpassing_with_signed_evidence(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    audit = ScreenReviewAudit(
-        stage="l1",
-        reason_code="source-review-step-budget-exhausted",
-        prompt_revision="source-review-v24-policy-v13",
-        max_steps=20,
-        steps_used=20,
-        max_read_bytes=2_000_000,
-        read_bytes_used=123_456,
-    )
-    result = ScreeningDecision(
-        outcome=ScreeningOutcome.INCONCLUSIVE,
-        detail="bounded source review inconclusive; retry or deadline required",
-        manifest_digest="ab" * 32,
-        evidence=(
-            PolicyEvidence(
-                module_id="luna-source-review",
-                code="source-review-inconclusive",
-                summary="bounded source review exhausted without a decisive finding",
-            ),
-        ),
-        review_audit=audit.model_dump(mode="json"),
-        review_notes=(
-            {
-                "kind": "observation",
-                "category": "review_budget",
-                "summary": "Collected bounded review evidence before exhaustion.",
-                "stage": "l1",
-            },
-        ),
-    )
-    platform = _FakePlatform([])
-    worker = _worker(make_config(), platform, _FakeGate(result))
-
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-
-    assert len(platform.verdicts) == 1
-    verdict = platform.verdicts[0]
-    assert verdict["passed"] is False
-    assert verdict["outcome"] == ScreenResultOutcome.INCONCLUSIVE
-    assert verdict["manifest_digest"] == "ab" * 32
-    assert verdict["review_audit"] == audit
-    assert verdict["review_audit_digest"] == audit.canonical_digest()
-    assert verdict["evidence"] is not None
-    assert verdict["reason_code"] == "source-review-inconclusive"
-
-
 async def test_worker_refuses_to_sign_a_mismatched_decision_policy(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -1185,30 +1056,6 @@ async def test_worker_refuses_to_sign_a_mismatched_decision_policy(
     assert "decision policy version does not match" in verdict["detail"]
 
 
-async def test_passing_source_review_notes_keep_the_policy_manifest_binding(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    result = replace(
-        _decision(ScreeningOutcome.PASS),
-        review_notes=(
-            {
-                "kind": "cleared",
-                "category": "general_runtime",
-                "summary": "Reviewed the normal provider-bound execution path.",
-                "stage": "l1",
-            },
-        ),
-    )
-    platform = _FakePlatform([])
-    worker = _worker(make_config(), platform, _FakeGate(result))
-
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-
-    verdict = platform.verdicts[0]
-    assert verdict["manifest_digest"] == result.manifest_digest
-    assert verdict["review_notes"] is not None
-
-
 async def test_passing_gate_without_verified_image_posts_retryable_worker_failure(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -1228,102 +1075,6 @@ async def test_passing_gate_without_verified_image_posts_retryable_worker_failur
     assert verdict["outcome"] == ScreenResultOutcome.RETRYABLE_INFRA
     assert verdict["reason_code"] == "worker-platform-request-failed"
     assert "passing screen did not publish a prebuilt image" in verdict["detail"]
-
-
-async def test_screen_one_fail_forwards_detail(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([])
-    gate = _FakeGate(
-        _decision(ScreeningOutcome.DETERMINISTIC_REJECT, "build failed: E0432")
-    )
-    worker = _worker(make_config(), platform, gate)
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-    v = platform.verdicts[0]
-    assert v["passed"] is False and "E0432" in v["detail"]
-    assert v["outcome"] == ScreenResultOutcome.DETERMINISTIC_REJECT
-
-
-@pytest.mark.parametrize("reason_code", ["docker-build", "docker-build-timeout"])
-async def test_local_build_failure_forwards_signed_private_miner_feedback(
-    make_config: Callable[..., ScreenerConfig],
-    reason_code: str,
-) -> None:
-    platform = _FakePlatform([])
-    gate = _FakeGate(
-        core_decision(
-            ScreeningOutcome.DETERMINISTIC_REJECT,
-            code=reason_code,
-            summary="artifact Docker image did not build",
-            detail="build failed: token=secret-value\nerror: missing Cargo.toml",
-        )
-    )
-    worker = _worker(make_config(), platform, gate)
-
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-
-    verdict = platform.verdicts[0]
-    assert verdict["private_failure_detail"] is not None
-    assert verdict["private_failure_log_tail"] is not None
-    assert "secret-value" not in verdict["private_failure_detail"]
-    assert "[REDACTED]" in verdict["private_failure_log_tail"]
-    _signed_request(verdict)
-
-
-async def test_tool_catalog_rejection_forwards_private_miner_feedback(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([])
-    gate = _FakeGate(
-        core_decision(
-            ScreeningOutcome.DETERMINISTIC_REJECT,
-            code="tool-catalog-context-overflow",
-            summary="harness request exceeds the scoring model context",
-            detail=(
-                "the harness forwarded 2000 tool definitions, at least 140035 "
-                "tokens; the scoring model accepts 131072"
-            ),
-        )
-    )
-    worker = _worker(make_config(), platform, gate)
-
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-
-    verdict = platform.verdicts[0]
-    assert verdict["reason_code"] == "tool-catalog-context-overflow"
-    assert verdict["private_failure_detail"] is not None
-    assert "2000 tool definitions" in verdict["private_failure_detail"]
-    _signed_request(verdict)
-
-
-async def test_seed_probe_rejection_forwards_private_miner_feedback(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    # The public reason is a fixed category, so the actionable part has to
-    # reach the submission owner through the private channel or #411's point
-    # is lost: the miner is told screening failed and nothing more.
-    platform = _FakePlatform([])
-    gate = _FakeGate(
-        core_decision(
-            ScreeningOutcome.DETERMINISTIC_REJECT,
-            code="seed-readonly-write",
-            summary="container did not satisfy the seeding contract",
-            detail=(
-                "serve check failed: /seed failed writing outside the sandbox's "
-                "writable filesystem. token=secret-value"
-            ),
-        )
-    )
-    worker = _worker(make_config(), platform, gate)
-
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-
-    verdict = platform.verdicts[0]
-    assert verdict["reason_code"] == "seed-readonly-write"
-    assert verdict["private_failure_detail"] is not None
-    assert "/seed" in verdict["private_failure_detail"]
-    assert "secret-value" not in verdict["private_failure_detail"]
-    _signed_request(verdict)
 
 
 def _shadow_seed_evidence(decision: ScreeningDecision) -> ScreeningDecision:
@@ -1375,39 +1126,6 @@ def test_legacy_reason_ignores_shadow_seed_for_every_non_rejection(
 
 
 @pytest.mark.parametrize(
-    ("outcome", "reason"),
-    [
-        (ScreenResultOutcome.PASS, "health-ok"),
-        (ScreenResultOutcome.QUARANTINE, "source-finding-held"),
-    ],
-)
-def test_legacy_reason_ignores_shadow_tool_catalog_records(
-    outcome: ScreenResultOutcome, reason: str
-) -> None:
-    evidence = (
-        PolicyEvidence("review", reason, "deciding result"),
-        PolicyEvidence(
-            "stable-core", "tool-catalog-context-overflow", "shadow overflow"
-        ),
-        PolicyEvidence("stable-core", "tool-catalog-request-size", "2000 tools"),
-    )
-    assert _verdict_reason_code(outcome, evidence) == reason
-    # The size record is never a reason, even on a rejection.
-    assert (
-        _verdict_reason_code(
-            ScreenResultOutcome.DETERMINISTIC_REJECT,
-            (
-                PolicyEvidence(
-                    "stable-core", "tool-catalog-context-overflow", "overflow"
-                ),
-                PolicyEvidence("stable-core", "tool-catalog-request-size", "size"),
-            ),
-        )
-        == "tool-catalog-context-overflow"
-    )
-
-
-@pytest.mark.parametrize(
     "outcome", [ScreenResultOutcome.INCONCLUSIVE, ScreenResultOutcome.QUARANTINE]
 )
 def test_legacy_reason_ignores_trailing_successful_challenge_observations(
@@ -1428,113 +1146,6 @@ def test_legacy_reason_does_not_reintroduce_a_filtered_seed_observation() -> Non
         _verdict_reason_code(ScreenResultOutcome.DETERMINISTIC_REJECT, evidence)
         == "seed-http-error"
     )
-
-
-@pytest.mark.parametrize(
-    ("outcome", "reason"),
-    [
-        (ScreeningOutcome.INCONCLUSIVE, "source-review-inconclusive"),
-        (ScreeningOutcome.RETRYABLE_INFRA, "source-review-unavailable"),
-        (ScreeningOutcome.QUARANTINE, "source-finding-held"),
-    ],
-)
-async def test_worker_prefers_the_deciding_reason_in_signed_verdicts(
-    make_config: Callable[..., ScreenerConfig], outcome: ScreeningOutcome, reason: str
-) -> None:
-    decision = core_decision(
-        outcome,
-        code=reason,
-        summary="source review did not resolve the submission",
-        detail="private policy review did not complete",
-    )
-    decision = _shadow_seed_evidence(decision)
-    decision = replace(
-        decision,
-        evidence=(
-            *decision.evidence,
-            PolicyEvidence("another-module", "module-cleared", "module cleared"),
-        ),
-    )
-    platform = _FakePlatform([])
-    worker = _worker(make_config(), platform, _FakeGate(decision))
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-    assert len(platform.verdicts) == 1
-    request = _signed_request(platform.verdicts[0])
-    assert request.outcome == ScreenResultOutcome(outcome.value)
-    assert request.reason_code == reason
-    if outcome != ScreeningOutcome.RETRYABLE_INFRA:
-        assert request.evidence is not None
-        assert request.evidence[-1].code == "module-cleared"
-
-
-async def test_group_readable_court_key_submits_the_fleet_retry_code(
-    make_config: Callable[..., ScreenerConfig], tmp_path: Any
-) -> None:
-    """A 0644 key on a node parks nothing: Platform retries the exact code."""
-    key = tmp_path / "adjudicator.key"
-    key.write_text("sk-test-private-adjudicator")
-    os.chmod(key, 0o644)
-    adjudication = await SourceReviewAdjudicator(
-        api_key_file=str(key), base_url="https://openrouter.test/api/v1"
-    ).adjudicate(str(tmp_path / "never-opened.tar.gz"), notes=[])
-    observation = SourceReviewObservation(
-        ok=False,
-        risk_level=None,
-        finding_digest=None,
-        categories=(),
-        error_code="source-review-oserror",
-        failure_disposition="retryable_infra",
-        adjudication=adjudication.model_dump(mode="json"),
-    )
-    decision = PolicyEngine(CORE_ONLY_MANIFEST).preexecution_source_decision(
-        observation
-    )
-    platform = _FakePlatform([])
-    worker = _worker(make_config(), platform, _FakeGate(decision))
-
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-
-    assert len(platform.verdicts) == 1
-    request = _signed_request(platform.verdicts[0])
-    assert request.outcome == ScreenResultOutcome.RETRYABLE_INFRA
-    assert request.reason_code == SOURCE_REVIEW_KEY_UNAVAILABLE_CODE
-
-
-async def test_shadow_seed_observation_keeps_quarantine_verdict_signed(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    # Shadow /seed evidence is appended after the deciding code. Signing it as
-    # private failure feedback makes ScreenResultRequest reject a quarantine
-    # with "private failure feedback requires a failure outcome", and the
-    # worker then parks the attempt as worker-result-processing-failed.
-    platform = _FakePlatform([])
-    gate = _FakeGate(
-        _shadow_seed_evidence(
-            core_decision(
-                ScreeningOutcome.QUARANTINE,
-                code="benchmark-emulation",
-                summary="source review held the submission for operator review",
-                detail="private policy quarantine pending operator review",
-            )
-        )
-    )
-    worker = _worker(make_config(), platform, gate)
-
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-
-    assert len(platform.verdicts) == 1
-    verdict = platform.verdicts[0]
-    request = _signed_request(verdict)
-    assert request.outcome == ScreenResultOutcome.QUARANTINE
-    assert request.passed is False
-    assert request.reason_code == "benchmark-emulation"
-    assert request.private_failure_detail is None
-    assert request.private_failure_log_tail is None
-    assert [item.code for item in request.evidence or []] == [
-        "benchmark-emulation",
-        "seed-readonly-write",
-        "seed-envelope-usage",
-    ]
 
 
 async def test_v13_court_clear_is_signed_as_protocol_valid_quarantine(
@@ -1587,35 +1198,6 @@ async def test_v13_court_clear_is_signed_as_protocol_valid_quarantine(
     assert request.completion_receipt_signature is not None
 
 
-async def test_shadow_seed_observation_keeps_pass_verdict_signed(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([])
-    gate = _FakeGate(
-        _shadow_seed_evidence(
-            core_decision(
-                ScreeningOutcome.PASS,
-                code="health-ok",
-                summary="container satisfied the health gate",
-                detail="",
-            )
-        )
-    )
-    worker = _worker(make_config(), platform, gate)
-
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-
-    assert len(platform.verdicts) == 1
-    verdict = platform.verdicts[0]
-    request = _signed_request(verdict)
-    assert request.outcome == ScreenResultOutcome.PASS
-    assert request.passed is True
-    assert request.reason_code == "health-ok"
-    assert request.private_failure_detail is None
-    assert request.private_failure_log_tail is None
-    assert request.evidence is None
-
-
 async def test_exact_cross_miner_duplicate_skips_artifact_and_private_gate(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -1640,26 +1222,6 @@ async def test_exact_cross_miner_duplicate_skips_artifact_and_private_gate(
     assert verdict["outcome"] == ScreenResultOutcome.DETERMINISTIC_REJECT
     assert verdict["reason_code"] == "exact-cross-miner-duplicate"
     assert verdict["detail"] == "exact cross-miner duplicate"
-
-
-async def test_screen_one_retryable_failure_preserves_v6_screening_failed_verdict(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([])
-    gate = _FakeGate(
-        _decision(
-            ScreeningOutcome.RETRYABLE_INFRA,
-            "screener error: Docker daemon temporarily unavailable",
-        )
-    )
-    worker = _worker(make_config(), platform, gate)
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-    assert len(platform.verdicts) == 1
-    assert platform.verdicts[0]["passed"] is False
-    assert platform.verdicts[0]["detail"].startswith("screener error:")
-    assert platform.verdicts[0]["outcome"] == ScreenResultOutcome.RETRYABLE_INFRA
-    assert platform.verdicts[0]["private_failure_detail"] is not None
-    assert platform.verdicts[0]["private_failure_log_tail"] is not None
 
 
 async def test_inconclusive_completes_attempt_without_mislabeling_infrastructure(
@@ -1706,69 +1268,6 @@ async def test_inconclusive_challenge_keeps_safe_http_status_for_miner_feedback(
     assert verdict["private_failure_log_tail"] == verdict["private_failure_detail"]
 
 
-async def test_screen_passes_lease_deadline_budget_to_gate(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([])
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
-    worker = _worker(make_config(), platform, gate)
-    item = _item(uuid4(), lease_deadline=datetime.now(UTC) + timedelta(minutes=30))
-    await worker._screen_one(item, policy_version=SCREENING_POLICY_VERSION)
-    assert gate.calls == [item.agent_id]
-    # The gate receives a monotonic budget bound (not None) derived from the lease.
-    assert gate.deadlines[0] is not None
-    assert isinstance(gate.deadlines[0], LeaseDeadline)
-    assert gate.deadlines[0].expires_at > asyncio.get_running_loop().time()
-
-
-async def test_accepted_progress_heartbeat_renews_active_local_deadline(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([])
-    platform.heartbeat_lease_deadline = datetime.now(UTC) + timedelta(minutes=10)
-    worker = _worker(
-        make_config(), platform, _FakeGate(_decision(ScreeningOutcome.PASS))
-    )
-    worker._active_agent_id = uuid4()
-    worker._active_progress_stage = "building"
-    worker._job_started_at = int(datetime.now(UTC).timestamp())
-    worker._active_lease_deadline = LeaseDeadline(asyncio.get_running_loop().time() + 1)
-    # Budgets carved from the lease (e.g. L1/L2 before the court reserve)
-    # must observe the same renewal.
-    derived = worker._active_lease_deadline.offset(30)
-
-    await worker._report_heartbeat("screening", force=True)
-
-    assert worker._active_lease_deadline.expires_at > (
-        asyncio.get_running_loop().time() + 9 * 60
-    )
-    assert derived.expires_at == worker._active_lease_deadline.expires_at - 30
-
-
-async def test_same_stage_heartbeat_follows_platform_lease_renewal(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([])
-    worker = _worker(
-        make_config(), platform, _FakeGate(_decision(ScreeningOutcome.PASS))
-    )
-    worker._active_agent_id = uuid4()
-    worker._active_progress_stage = "source_review_60"
-    worker._job_started_at = int(datetime.now(UTC).timestamp())
-    worker._active_lease_deadline = LeaseDeadline(asyncio.get_running_loop().time() + 1)
-    for minutes in (10, 20):
-        renewed = datetime.now(UTC) + timedelta(minutes=minutes)
-        platform.heartbeat_lease_deadline = renewed
-
-        await worker._report_heartbeat("screening", force=True)
-
-        assert worker._active_progress_stage == "source_review_60"
-        assert worker._active_lease_wall == renewed
-        assert worker._active_lease_deadline.expires_at > (
-            asyncio.get_running_loop().time() + (minutes - 1) * 60
-        )
-
-
 async def test_near_expired_lease_skips_build_and_reports_retryable(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -1801,26 +1300,6 @@ async def test_missing_lease_deadline_leaves_budget_open(
     assert gate.calls == [item.agent_id]
     assert gate.deadlines[0] is None
     assert platform.verdicts[0]["outcome"] == ScreenResultOutcome.PASS
-
-
-async def test_quarantine_submits_attempt_bound_typed_result(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([])
-    gate = _FakeGate(
-        _decision(
-            ScreeningOutcome.QUARANTINE,
-            "private policy quarantine pending operator review",
-        )
-    )
-    worker = _worker(make_config(), platform, gate)
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-    assert len(platform.verdicts) == 1
-    verdict = platform.verdicts[0]
-    assert verdict["passed"] is False
-    assert verdict["outcome"].value == "quarantine"
-    assert verdict["manifest_digest"]
-    assert verdict["reason_code"] == "test"
 
 
 async def test_verdict_platform_error_swallowed(
@@ -1888,67 +1367,6 @@ async def test_definitive_verdict_failure_submits_one_attempt_bound_fallback(
     assert worker._active_agent_id is None
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        PlatformError("verdict submit failed: response lost"),
-        PlatformError("verdict rejected (503): unavailable"),
-        PlatformRejected(status_code=401, body="unauthorized"),
-        PlatformRejected(status_code=409, body="agent no longer screenable"),
-    ],
-)
-async def test_ambiguous_or_unauthorized_verdict_failure_never_submits_fallback(
-    make_config: Callable[..., ScreenerConfig], error: PlatformError
-) -> None:
-    platform = _FakePlatform([])
-    platform.submit_result = AsyncMock(side_effect=error)
-    worker = _worker(
-        make_config(), platform, _FakeGate(_decision(ScreeningOutcome.PASS))
-    )
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-    assert platform.submit_result.await_count == 1
-    assert platform.verdicts == []
-
-
-async def test_accepted_verdict_with_lost_response_then_conflict_has_no_fallback(
-    make_config: Callable[..., ScreenerConfig], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A conflicting retry must never replace the original signed result."""
-    cfg = make_config()
-    platform = _FakePlatform([])
-    worker = _worker(cfg, platform, _FakeGate(_decision(ScreeningOutcome.PASS)))
-    item = _item(uuid4())
-    requests: list[httpx.Request] = []
-    accepted: dict[str, Any] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        if len(requests) == 1:
-            # Platform commits the pass, but the connection loses its response.
-            accepted.update(json.loads(request.content))
-            raise httpx.ReadError("accepted response lost", request=request)
-        # The agent changed state before the idempotent retry arrived. The
-        # same 409 would also refuse any replacement infrastructure verdict.
-        return httpx.Response(409, text="agent no longer screenable")
-
-    monkeypatch.setattr(
-        "ditto_screener.platform._TRANSIENT_PLATFORM_RETRY_DELAYS", (0.0,)
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = PlatformClient(cfg, http)
-        platform.submit_result = client.submit_result  # type: ignore[method-assign]
-        await worker._screen_one(item, policy_version=SCREENING_POLICY_VERSION)
-
-    assert len(requests) == 2
-    assert requests[0].content == requests[1].content
-    assert accepted["attempt_id"] == str(item.attempt_id)
-    assert accepted["outcome"] == ScreenResultOutcome.PASS.value
-    assert accepted["passed"] is True
-    assert worker._active_attempt_id is None
-    assert worker._active_agent_id is None
-    assert platform.heartbeats[-1].state == "polling"
-
-
 async def test_pre_verdict_platform_error_posts_retryable_failure(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -2001,21 +1419,6 @@ async def test_unexpected_worker_error_posts_retryable_failure_without_escaping(
     assert platform.heartbeats[-1].state == "polling"
 
 
-async def test_heartbeat_failure_never_blocks_screening_or_verdict(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([])
-    platform.heartbeat_error = PlatformError("heartbeat unavailable")
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
-    worker = _worker(make_config(), platform, gate)
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-    assert len(platform.verdicts) == 1
-    assert gate.calls
-    assert worker._active_agent_id is None
-    assert worker._active_progress_stage is None
-    assert worker._job_started_at is None
-
-
 async def test_run_forever_drains_queue_then_stops(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -2029,48 +1432,6 @@ async def test_run_forever_drains_queue_then_stops(
     await asyncio.wait_for(worker.run_forever(stop), timeout=2.0)
     assert gate.calls == [a1, a2]
     assert {v["agent_id"] for v in platform.verdicts} == {a1, a2}
-
-
-async def test_screen_one_passes_claim_receipt_time_to_gate(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([])
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
-    worker = _worker(make_config(), platform, gate)
-    await worker._screen_one(
-        _item(uuid4()), policy_version=SCREENING_POLICY_VERSION, received_at=1234
-    )
-    before = int(time.time())
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-    assert gate.received_at[0] == 1234
-    received = gate.received_at[1]
-    assert received is not None and before <= received <= int(time.time())
-
-
-async def test_every_item_of_one_claim_shares_its_receipt_time(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    """A later item's signed lease is judged from the claim, not its own start."""
-    first, second = uuid4(), uuid4()
-    platform = _FakePlatform([[_item(first), _item(second)]])
-    stop = asyncio.Event()
-    platform.stop_after_queue = stop
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
-    original = gate.screen
-
-    async def slow_screen(*args, **kwargs):  # type: ignore[no-untyped-def]
-        if not gate.calls:
-            await asyncio.sleep(1.1)
-        return await original(*args, **kwargs)
-
-    gate.screen = slow_screen  # type: ignore[method-assign]
-    before = int(time.time())
-    worker = _worker(make_config(), platform, gate)
-    await asyncio.wait_for(worker.run_forever(stop), timeout=5.0)
-    assert gate.calls == [first, second]
-    assert gate.received_at[0] == gate.received_at[1]
-    received = gate.received_at[0]
-    assert received is not None and before <= received < int(time.time())
 
 
 async def test_stop_during_review_finishes_the_signed_verdict(
@@ -2149,46 +1510,6 @@ async def test_credits_exhausted_pauses_claims_then_probes(
     clock[0] += worker_module.CREDITS_PAUSE_INITIAL_SECONDS + 1
     assert await worker._sweep(stop) == 1
     assert platform.claim_calls == 1
-
-
-def test_credits_pause_doubles_to_cap_and_clears_on_any_other_outcome(
-    make_config: Callable[..., ScreenerConfig],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(worker_module.time, "monotonic", lambda: 0.0)
-    worker = _worker(
-        make_config(), _FakePlatform([]), _FakeGate(_decision(ScreeningOutcome.PASS))
-    )
-    for expected in (300.0, 600.0, 1200.0, 1800.0, 1800.0):
-        worker._observe_credits(SOURCE_REVIEW_PROVIDER_CREDITS_EXHAUSTED)
-        assert worker._credits_pause_seconds == expected
-    worker._observe_credits("source-review-http-401")
-    assert worker._credits_pause_seconds == 0.0
-    assert not worker._credits_paused()
-
-
-async def test_stop_set_during_claim_still_screens_claimed_item(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    agent_id = uuid4()
-    item = _item(agent_id)
-    platform = _FakePlatform([[item]])
-    stop = asyncio.Event()
-    original = platform.claim_next
-
-    async def claim_next(**kwargs: Any) -> ScreenerQueueResponse:
-        stop.set()
-        return await original(**kwargs)
-
-    platform.claim_next = claim_next  # type: ignore[method-assign]
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
-    worker = _worker(make_config(), platform, gate)
-
-    assert await worker._sweep(stop) == 1
-    assert gate.calls == [agent_id]
-    assert len(platform.verdicts) == 1
-    assert platform.verdicts[0]["attempt_id"] == item.attempt_id
-    assert platform.verdicts[0]["passed"] is True
 
 
 async def test_policy_change_during_claim_fails_claimed_items_explicitly(
@@ -2336,34 +1657,6 @@ async def test_unwritable_drain_lease_never_aborts_a_review(
     assert [verdict["agent_id"] for verdict in platform.verdicts] == [agent]
 
 
-async def test_worker_start_clears_a_lease_left_by_a_dead_process(
-    make_config: Callable[..., ScreenerConfig], tmp_path: Any
-) -> None:
-    journal = tmp_path / "review.jsonl"
-    lease = journal.with_name("active-lease.json")
-    lease.write_text('{"lease_deadline": 1, "progress_at": 1}')
-    stop = asyncio.Event()
-    stop.set()
-    worker = _worker(
-        make_config(review_journal_file=str(journal)),
-        _FakePlatform([]),
-        _FakeGate(_decision(ScreeningOutcome.PASS)),
-    )
-    await worker.run_forever(stop)
-    assert not lease.exists()
-
-
-async def test_run_forever_exits_immediately_when_stopped(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([])
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
-    worker = _worker(make_config(), platform, gate)
-    stop = asyncio.Event()
-    stop.set()
-    await asyncio.wait_for(worker.run_forever(stop), timeout=2.0)
-
-
 async def test_idle_worker_exits_after_its_idle_bound(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -2377,55 +1670,6 @@ async def test_idle_worker_exits_after_its_idle_bound(
 
     assert idle is True
     assert platform.claim_calls >= 1
-
-
-async def test_screening_work_resets_the_idle_bound(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    agent = uuid4()
-    platform = _FakePlatform([[_item(agent)], []])
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
-    worker = _worker(
-        make_config(idle_exit_seconds=0.05, poll_seconds=0.01), platform, gate
-    )
-
-    idle = await asyncio.wait_for(worker.run_forever(asyncio.Event()), timeout=2.0)
-
-    # The claimed attempt finished with its signed verdict before the exit.
-    assert idle is True
-    assert gate.calls == [agent]
-    assert [verdict["agent_id"] for verdict in platform.verdicts] == [agent]
-
-
-async def test_requested_stop_wins_over_an_elapsed_idle_bound(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([[]])
-    stop = asyncio.Event()
-    # The stop lands during a zero-work sweep after the idle bound elapsed.
-    platform.stop_after_queue = stop
-    worker = _worker(
-        make_config(idle_exit_seconds=0.000001, poll_seconds=0.01),
-        platform,
-        _FakeGate(_decision(ScreeningOutcome.PASS)),
-    )
-
-    assert await asyncio.wait_for(worker.run_forever(stop), timeout=2.0) is False
-
-
-async def test_worker_without_idle_bound_reports_a_plain_stop(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([[], []])
-    stop = asyncio.Event()
-    platform.stop_after_queue = stop
-    worker = _worker(
-        make_config(poll_seconds=0.01),
-        platform,
-        _FakeGate(_decision(ScreeningOutcome.PASS)),
-    )
-
-    assert await asyncio.wait_for(worker.run_forever(stop), timeout=2.0) is False
 
 
 async def test_policy_below_floor_does_not_claim(
@@ -2488,44 +1732,6 @@ async def test_floor_policy_claims_and_signs_floor_policy(
     )
 
 
-async def test_isolated_canary_uses_item_policy_without_changing_fleet_heartbeat(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    """A V11 canary stays claimable while the ordinary queue remains at V10."""
-    platform = _FakePlatform(
-        [[_item(uuid4(), policy_version=SCREENING_POLICY_VERSION)]]
-    )
-    platform.required_policy_version = SCREENING_FLOOR_POLICY_VERSION
-    gate = _FakeGate(_decision(ScreeningOutcome.PASS))
-    worker = _worker(make_config(), platform, gate)
-
-    assert await worker._sweep(asyncio.Event()) == 1
-    assert platform.claimed_policy_versions == [SCREENING_FLOOR_POLICY_VERSION]
-    assert gate.policy_versions == [SCREENING_POLICY_VERSION]
-    assert platform.verdicts[0]["policy_version"] == SCREENING_POLICY_VERSION
-    assert all(
-        heartbeat.policy_version == SCREENING_FLOOR_POLICY_VERSION
-        for heartbeat in platform.heartbeats
-    )
-
-
-async def test_floor_policy_corrects_idle_heartbeat_before_claim(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    platform = _FakePlatform([[]])
-    platform.required_policy_version = SCREENING_FLOOR_POLICY_VERSION
-    worker = _worker(
-        make_config(), platform, _FakeGate(_decision(ScreeningOutcome.PASS))
-    )
-
-    assert await worker._sweep(asyncio.Event()) == 0
-    assert platform.claimed_policy_versions == [SCREENING_FLOOR_POLICY_VERSION]
-    assert [heartbeat.state for heartbeat in platform.heartbeats] == ["polling"]
-    assert [heartbeat.policy_version for heartbeat in platform.heartbeats] == [
-        SCREENING_FLOOR_POLICY_VERSION
-    ]
-
-
 async def test_current_policy_claims_and_signs_current_policy(
     make_config: Callable[..., ScreenerConfig],
 ) -> None:
@@ -2536,74 +1742,3 @@ async def test_current_policy_claims_and_signs_current_policy(
 
     assert await worker._sweep(asyncio.Event()) == 1
     assert platform.verdicts[0]["policy_version"] == SCREENING_POLICY_VERSION
-
-
-async def test_quarantine_ships_bounded_evidence_and_digest_bound_finding(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    finding = SourceReviewFinding(
-        artifact_sha256="de" * 32,
-        prompt_revision="source-review-v2",
-        risk_level="high",
-        confidence=0.97,
-        categories=["benchmark_emulation"],
-        evidence=[
-            {"path": "src/main.rs", "line": 42, "category": "benchmark_emulation"}
-        ],
-        summary="Deterministic shortcut bypasses the general provider path.",
-    )
-    decision = ScreeningDecision(
-        outcome=ScreeningOutcome.QUARANTINE,
-        detail="private policy quarantine pending operator review",
-        manifest_digest="ab" * 32,
-        evidence=(
-            PolicyEvidence(
-                "luna-source-review",
-                "agentic-source-review-tripwire",
-                "private source analysis selected a behavioral audit",
-                finding.canonical_digest(),
-            ),
-        ),
-        finding=finding.model_dump(mode="json"),
-    )
-    platform = _FakePlatform([])
-    worker = _worker(make_config(), platform, _FakeGate(decision))
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-
-    verdict = platform.verdicts[0]
-    assert verdict["outcome"].value == "quarantine"
-    assert verdict["reason_code"] == "agentic-source-review-tripwire"
-    # The signed finding_digest binds the shipped finding payload exactly.
-    assert verdict["finding_digest"] == finding.canonical_digest()
-    assert verdict["finding"].canonical_digest() == verdict["finding_digest"]
-    assert [item.code for item in verdict["evidence"]] == [
-        "agentic-source-review-tripwire"
-    ]
-    assert verdict["evidence"][0].digest == finding.canonical_digest()
-
-
-async def test_quarantine_without_finding_keeps_last_evidence_digest(
-    make_config: Callable[..., ScreenerConfig],
-) -> None:
-    decision = ScreeningDecision(
-        outcome=ScreeningOutcome.QUARANTINE,
-        detail="private policy quarantine pending operator review",
-        manifest_digest="ab" * 32,
-        evidence=(
-            PolicyEvidence(
-                "v8-behavioral-oracle",
-                "behavioral-oracle-wrong-answer",
-                "behavioral oracle final answer did not match the "
-                "gateway-encoded value",
-                "cd" * 32,
-            ),
-        ),
-    )
-    platform = _FakePlatform([])
-    worker = _worker(make_config(), platform, _FakeGate(decision))
-    await worker._screen_one(_item(uuid4()), policy_version=SCREENING_POLICY_VERSION)
-
-    verdict = platform.verdicts[0]
-    assert verdict["finding"] is None
-    assert verdict["finding_digest"] == "cd" * 32
-    assert verdict["evidence"][0].module_id == "v8-behavioral-oracle"

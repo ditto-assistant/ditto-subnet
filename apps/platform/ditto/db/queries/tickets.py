@@ -41,6 +41,7 @@ from ditto.db.queries.benchmark_admission import (
     benchmark_admission_predicate,
 )
 from ditto.db.queries.benchmark_rollout import MIN_SCOREABLE_BENCH_VERSION
+from ditto.db.queries.dueling_season_window import dueling_slice_states_for_agents
 from ditto.db.queries.lease_liveness import maybe_force_expire_lease
 from ditto.db.queries.queue_order import (
     EMISSION_CONTENDER_COUNT,
@@ -82,6 +83,7 @@ from ditto.db.queries.validator_slot_occupancy import (
     live_v9_confirmation_slot_ticket,
     lock_validator_slot,
 )
+from ditto_screening_protocol.dueling import is_dueling_bench_version
 
 if TYPE_CHECKING:
     from sqlalchemy import ColumnElement, Select
@@ -561,6 +563,7 @@ async def issue_ticket(
     similarity_concurrent_submission_limit: int = (
         SIMILARITY_CONCURRENT_SUBMISSION_LIMIT_DEFAULT
     ),
+    only_ready_dueling_slices: bool = False,
 ) -> ValidatorTicket | None:
     """Issue a ticket to ``validator_hotkey`` for the next eligible agent.
 
@@ -828,10 +831,45 @@ async def issue_ticket(
             statement = statement.where(Agent.agent_id.not_in(skipped))
         return statement
 
+    # At dueling bench versions (v16+), probe the top of this validator's
+    # eligible queue for already-prepared slices so a validator whose canonical
+    # head is already queued for slice preparation does not spin on 503 while
+    # another eligible submission's slice is ready to score now. Unreserved
+    # heads still claim the first poll so they never starve.
+    ready_slice_agent_ids: set[UUID] = set()
+    pending_slice_agent_ids: set[UUID] = set()
+    if is_dueling_bench_version(bench_version):
+        probe_ids = list(
+            await session.scalars(
+                eligible_candidates()
+                .where(Agent.agent_id.not_in(already_mine))
+                .order_by(*queue_order)
+                .limit(200)
+            )
+        )
+        if probe_ids:
+            (
+                ready_slice_agent_ids,
+                pending_slice_agent_ids,
+            ) = await dueling_slice_states_for_agents(
+                session,
+                bench_version=bench_version,
+                validator_hotkey=validator_hotkey,
+                agent_ids=probe_ids,
+            )
+    deferred_pending_agent_id: UUID | None = None
+    ready_only_pass = False
+    if only_ready_dueling_slices and is_dueling_bench_version(bench_version):
+        if not ready_slice_agent_ids:
+            return None
+        ready_only_pass = True
+
     while True:
         candidate = eligible_candidates()
         if reconsidered is not None:
             candidate = candidate.where(Agent.agent_id.in_(reconsidered))
+        if ready_only_pass:
+            candidate = candidate.where(Agent.agent_id.in_(ready_slice_agent_ids))
         candidate = (
             # The ordinary queue first advances the bounded set of strongest
             # scored provisional contenders, one best submission per miner. A
@@ -846,6 +884,12 @@ async def issue_ticket(
         )
         agent_id = (await session.execute(candidate)).scalar_one_or_none()
         if agent_id is None:
+            if ready_only_pass and deferred_pending_agent_id is not None:
+                # No ready-slice candidate cleared the owner/similarity/quorum
+                # rails; fall back to the canonical pending head so the lease
+                # answers 503 (slice pending) instead of a misleading 204.
+                agent_id = deferred_pending_agent_id
+                break
             if (
                 last_resort
                 or not owner_capacity_skips
@@ -1063,6 +1107,20 @@ async def issue_ticket(
             )
             is not None
         ):
+            skipped.append(agent_id)
+            continue
+        if (
+            not ready_only_pass
+            and ready_slice_agent_ids
+            and agent_id in pending_slice_agent_ids
+            and agent_id not in ready_slice_agent_ids
+        ):
+            # Canonical head already has a pending/leased dueling slice for
+            # this validator (returning it now would 503 without reserving new
+            # work). Try to dispatch an eligible ready-slice candidate in
+            # canonical queue order instead; fall back here if none qualifies.
+            deferred_pending_agent_id = agent_id
+            ready_only_pass = True
             skipped.append(agent_id)
             continue
         break

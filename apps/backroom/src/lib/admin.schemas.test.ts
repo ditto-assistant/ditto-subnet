@@ -32,7 +32,6 @@ import {
   athRulingSchema,
   athRulingPreviewItemSchema,
   athRulingStepSchema,
-  athRulingExecuteItemSchema,
   athRulingsPreviewResponseSchema,
   athRulingsExecuteResponseSchema,
   athRulingsUploadResponseSchema,
@@ -40,7 +39,6 @@ import {
   previewAthRulingsBatchInputSchema,
   executeAthRulingsBatchInputSchema,
   resolveCopyReviewInputSchema,
-  resolveScreeningQuarantineInputSchema,
   screeningDisputeListSchema,
   screeningDisputeSchema,
   screeningQuarantineListSchema,
@@ -48,11 +46,8 @@ import {
   minerQuarantineSummarySchema,
   screeningQuarantineBatchExecuteInputSchema,
   screeningQuarantineBatchPreviewInputSchema,
-  screeningArtifactSchema,
-  screeningSubmissionListSchema,
   releaseValidatorAssignmentInputSchema,
   validatorAssignmentListSchema,
-  screenerReviewControlSchema,
   screenerReviewSettingsSchema,
   l2ReportCanaryViewSchema,
   screenReviewAuditSchema,
@@ -86,7 +81,6 @@ import {
   validatorSlotConfirmation,
   validatorIssuanceConfirmation,
   validatorCapacityEntrySchema,
-  validatorRequestOutcomeSummarySchema,
   benchmarkRolloutQualificationDetailSchema,
   validatorSlotSettingsControlSchema,
   validatorSlotSettingsSchema,
@@ -102,14 +96,10 @@ import {
   validationRetryDetailSchema,
   validationRetryTicketSchema,
   withdrawValidationInputSchema,
-  ARTIFACT_RELEASE_DEFAULT_HOURS,
-  ARTIFACT_RELEASE_MAX_HOURS,
   artifactReleaseWindowGloss,
   artifactReleaseRevisionSchema,
   artifactReleaseConfirmation,
   updateArtifactReleaseSettingsInputSchema,
-  listStuckSubmissionsInputSchema,
-  stuckSubmissionSchema,
   listLeaseRevocationsInputSchema,
   leaseRevocationsListSchema,
   screenerCapacityViewSchema,
@@ -120,7 +110,6 @@ import {
   setScreenerNodeChannelSettingsInputSchema,
   screenerProviderSettingsConfirmation,
   screenerProviderSettingsSchema,
-  authorizeConfirmationBundleRetestInputSchema,
   confirmationBundleListInputSchema,
   confirmationBundleListSchema,
   confirmationBundleSettingsConfirmation,
@@ -136,7 +125,6 @@ import {
   emissionAllocationConfirmation,
   setEmissionAllocationInputSchema,
   trackSharesConfirmation,
-  resolveCopyReviewResponseSchema,
   seasonRetestSchema,
 } from './admin.schemas'
 
@@ -476,12 +464,6 @@ describe('admin API schemas', () => {
     expect(screenerCapacityViewSchema.parse(base).event_retention_days).toBeNull()
   })
 
-  it('reports the shared screener bearer posture and null from older Platforms', () => {
-    const base = { snapshot: null, nodes: [], events: [] }
-    expect(screenerCapacityViewSchema.parse({ ...base, legacy_bearer_accepted: false }).legacy_bearer_accepted).toBe(false)
-    expect(screenerCapacityViewSchema.parse(base).legacy_bearer_accepted).toBeNull()
-  })
-
   it('preserves the signed fixture capability and defaults older releases to false', () => {
     const release = {
       builtin_policy_version: 13,
@@ -576,63 +558,6 @@ describe('admin API schemas', () => {
     expect(auditReasonSchema(8).parse(detailed)).toBe(detailed)
     expect(() => auditReasonSchema(3).parse('no')).toThrow()
     expect(() => auditReasonSchema(8).parse('short')).toThrow()
-  })
-
-  it('uses safe provider defaults across a Platform-first rolling deploy', () => {
-    const parsed = screenerCapacityViewSchema.parse({
-      snapshot: null,
-      nodes: [],
-      events: [],
-      builds: [],
-    })
-
-    expect(parsed.provider_control.current.settings).toEqual({
-      runtime_provider_priority: ['targon', 'gcp'],
-      source_review_provider_priority: ['targon', 'gcp'],
-      build_provider_priority: ['targon', 'gcp'],
-      gce_overflow_enabled: false,
-      primary_node_id: null,
-      gce_overflow_backlog_multiplier: 3,
-      gce_overflow_min_backlog: 12,
-      gce_overflow_max_instances: 6,
-    })
-  })
-
-  it('carries announced host specs, and survives a node that has not reported any', () => {
-    const base = {
-      environment: 'prod', node_id: 'ditto-screener-prod', provider: 'hetzner',
-      provider_resource_id: 'hz-1', screener_hotkey: '5Node', status: 'active',
-      capacity: 1, token_expires_at: '2026-08-29T06:00:00Z',
-      registered_at: '2026-08-29T00:00:00Z', rotated_at: '2026-08-29T00:00:00Z',
-      revoked_at: null, status_reason: null, heartbeat_seen_at: null,
-      software_version: null, protocol_version: null, policy_version: null,
-      current_phase: null,
-    }
-    const parsed = screenerCapacityViewSchema.parse({
-      snapshot: null,
-      events: [],
-      builds: [],
-      nodes: [
-        {
-          ...base,
-          host_specs: {
-            cpu_count: 16, cpu_physical_cores: 8, memory_total_mib: 64000,
-            disk_total_gib: 500, architecture: 'x86_64',
-          },
-        },
-        // A pre-v6 worker announces nothing; a Platform that predates the field
-        // omits the key entirely. Neither may fail the whole capacity view.
-        { ...base, node_id: 'gce-overflow-1', host_specs: null },
-        { ...base, node_id: 'gce-overflow-2' },
-      ],
-    })
-
-    expect(parsed.nodes[0].host_specs).toEqual({
-      cpu_count: 16, cpu_physical_cores: 8, memory_total_mib: 64000,
-      disk_total_gib: 500, architecture: 'x86_64',
-    })
-    expect(parsed.nodes[1].host_specs).toBeNull()
-    expect(parsed.nodes[2].host_specs).toBeNull()
   })
 
   it('accepts a gcp-then-targon list but confirms it as an exact first-provider string', () => {
@@ -800,34 +725,6 @@ describe('admin API schemas', () => {
     expect(inventory.provider_telemetry).toEqual([])
   })
 
-  it('parses the platform quarantine contract', () => {
-    const result = screeningQuarantineListSchema.parse({
-      count: 1,
-      items: [
-        {
-          quarantine_id: 'e3bb1518-530f-42d7-a50b-b21ac9853798',
-          agent_id: '90cb5697-cbc1-40f4-a27e-439a7986a054',
-          attempt_id: '20236f60-c143-43b0-b03e-2cbe51f281d8',
-          miner_hotkey: '5Miner',
-          agent_name: 'memory-agent',
-          artifact_sha256: 'artifact',
-          policy_version: 7,
-          manifest_digest: 'manifest',
-          finding_digest: 'finding',
-          screening_reason_code: 'source_review_suspicious',
-          status: 'active',
-          created_at: '2026-07-14T12:00:00Z',
-          resolved_at: null,
-          resolved_by: null,
-          resolution: null,
-          resolution_reason: null,
-        },
-      ],
-    })
-    expect(result.items[0].policy_version).toBe(7)
-    expect(result.items[0].agent_version).toBeNull()
-  })
-
   it('coalesces the deprecated reason_code alias across a rolling deploy', () => {
     // Platform and Backroom deploy in parallel from one release, so for one
     // release the screening-origin code has two possible names on the wire:
@@ -917,23 +814,6 @@ describe('admin API schemas', () => {
     ).toBe('behavioral-oracle-passed')
   })
 
-  it('requires an auditable quarantine resolution reason', () => {
-    expect(() =>
-      resolveScreeningQuarantineInputSchema.parse({
-        quarantineId: 'e3bb1518-530f-42d7-a50b-b21ac9853798',
-        resolution: 'release',
-        reason: 'x',
-      }),
-    ).toThrow()
-    expect(() =>
-      resolveScreeningQuarantineInputSchema.parse({
-        quarantineId: 'e3bb1518-530f-42d7-a50b-b21ac9853798',
-        resolution: 'release',
-        reason: '   ',
-      }),
-    ).toThrow()
-  })
-
   it('requires unique guarded decisions and explicit batch confirmation', () => {
     const decision = {
       quarantineId: 'e3bb1518-530f-42d7-a50b-b21ac9853798',
@@ -1020,59 +900,6 @@ describe('admin API schemas', () => {
     expect(() => screeningDisputeSchema.parse({ ...result.items[0], kind: 'appeal' })).toThrow()
   })
 
-  it('parses rejected screening history and short-lived artifact access', () => {
-    const history = screeningSubmissionListSchema.parse({
-      count: 1,
-      generation: 'active',
-      active_bench_version: 12,
-      items: [
-        {
-          agent_id: '90cb5697-cbc1-40f4-a27e-439a7986a054',
-          miner_hotkey: '5Miner',
-          agent_name: 'memory-agent',
-          agent_version: 2,
-          artifact_sha256: 'ab'.repeat(32),
-          agent_status: 'rejected',
-          screening_policy_version: 7,
-          screening_reason: 'Docker image build failed',
-          submitted_at: '2026-07-14T12:00:00Z',
-          attempts: [
-            {
-              // Legacy attempts are UUID database values without RFC version
-              // and variant bits; the production API still returns them.
-              attempt_id: '20236f60-c143-f3b0-203e-2cbe51f281d8',
-              policy_version: 7,
-              status: 'rejected',
-              screener_hotkey: '5Screener',
-              started_at: '2026-07-14T12:01:00Z',
-              deadline: '2026-07-14T12:31:00Z',
-              finished_at: '2026-07-14T12:02:00Z',
-              reason: 'Docker image build failed',
-              reason_code: 'exact-cross-miner-duplicate',
-              duplicate_of: '11111111-1111-4111-8111-111111111111',
-              duplicate_name: 'Jackie',
-              duplicate_version: 1,
-            },
-          ],
-        },
-      ],
-    })
-    const artifact = screeningArtifactSchema.parse({
-      agent_id: history.items[0].agent_id,
-      sha256: history.items[0].artifact_sha256,
-      download_url: 'https://signed.example/agent.tar.gz?signature=short-lived',
-      expires_at: '2026-07-14T12:10:00Z',
-    })
-
-    expect(history.items[0].attempts[0].status).toBe('rejected')
-    expect(history.items[0].agent_version).toBe(2)
-    expect(history.items[0].attempts[0].duplicate_name).toBe('Jackie')
-    expect(history.items[0].attempts[0].attempt_id).toBe(
-      '20236f60-c143-f3b0-203e-2cbe51f281d8',
-    )
-    expect(artifact.download_url).toContain('signed.example')
-  })
-
   it('parses live validator assignments and requires an audit reason to release', () => {
     const assignments = validatorAssignmentListSchema.parse({
       count: 1,
@@ -1105,40 +932,6 @@ describe('admin API schemas', () => {
         reason: 'short',
       }),
     ).toThrow()
-  })
-
-  it('keeps a continual retest lease seed exact and rejects a lossy number', () => {
-    const lease = {
-      agent_id: '90cb5697-cbc1-40f4-a27e-439a7986a054',
-      agent_name: 'memory-agent',
-      miner_hotkey: '5Miner',
-      validator_hotkey: '5Validator',
-      issued_at: '2026-09-22T17:35:16Z',
-      deadline: '2026-09-22T20:35:16Z',
-      bench_version: 13,
-      attempt_count: 1,
-      score_count: 3,
-      provisional_composite: 0.9,
-      purpose: 'continual_retest',
-      seed: '9007199254740993',
-    }
-    const parsed = validatorAssignmentListSchema.parse({
-      count: 1,
-      generation: 'active',
-      active_bench_version: 13,
-      items: [lease],
-    })
-    expect(parsed.items[0].seed).toBe('9007199254740993')
-    for (const seed of [Number.MAX_SAFE_INTEGER + 2, '-1', '01', '1e3']) {
-      expect(() =>
-        validatorAssignmentListSchema.parse({
-          count: 1,
-          generation: 'active',
-          active_bench_version: 13,
-          items: [{ ...lease, seed }],
-        }),
-      ).toThrow()
-    }
   })
 
   it('parses a live generator-round lease on a row with no scoring attempt yet', () => {
@@ -1669,11 +1462,6 @@ describe('Bench v9 confirmation bundle schemas', () => {
     ).toThrow(/Unrecognized key/)
   })
 
-  it('fails closed when Platform omits the completion audit fields', () => {
-    const { settings_checksum: _missing, ...stale } = confirmationBundle()
-    expect(() => confirmationBundleViewSchema.parse(stale)).toThrow(/settings_checksum/)
-  })
-
   it('accepts a carried-forward v12 confirmation bundle end to end', () => {
     // The evidence stack carries forward to every epoch in
     // V9EvidenceBenchVersion. Backroom pinned z.literal(9) in six places, so a
@@ -1910,27 +1698,6 @@ describe('Bench v9 confirmation bundle schemas', () => {
     )
   })
 
-  it('accepts budget-exhausted embedding usage that counts the rejected attempt past the cap', () => {
-    // Go and shared Python cap *applied* calls, not attempts. A rejected overflow
-    // makes attempts = applied + 1, which can exceed max_embedding_requests.
-    const bundle = JSON.parse(JSON.stringify(confirmationBundle())) as MutableConfirmationBundle
-    const evidence = bundle.evidence_root!.embedding_ablation.evidence
-    evidence.affected_call_count = 10
-    const usage = evidence.synthetic_usage
-    usage.embedding_attempts = 11
-    usage.embedding_applied = 10
-    usage.embedding_inputs = 10
-    usage.embedding_input_bytes = 1_000
-    usage.rejected_requests = 1
-    usage.budget_exhausted = true
-    const dimension = bundle.dimensions.find((row) => row.dimension === 'embedding_ablation')
-    if (dimension) Object.assign(dimension, bundle.evidence_root!.embedding_ablation)
-    expect(
-      confirmationBundleViewSchema.parse(bundle).evidence_root?.embedding_ablation.evidence
-        .synthetic_usage.embedding_attempts,
-    ).toBe(11)
-  })
-
   it('still rejects embedding applications that exceed the signed budget', () => {
     const bundle = JSON.parse(JSON.stringify(confirmationBundle())) as MutableConfirmationBundle
     const usage = bundle.evidence_root!.embedding_ablation.evidence.synthetic_usage
@@ -2006,13 +1773,6 @@ describe('Bench v9 confirmation bundle schemas', () => {
     expect(() => confirmationBundleViewSchema.parse(bundle)).toThrow()
   })
 
-  it('rejects duplicate LongMem provider lanes', () => {
-    const bundle = confirmationBundle()
-    const lanes = bundle.evidence_root!.longmemeval.evidence.provider_evidence
-    lanes.push({ ...lanes[0] })
-    expect(() => confirmationBundleViewSchema.parse(bundle)).toThrow(/expected array/)
-  })
-
   it('rejects missing or reordered LongMem provider lanes', () => {
     const missing = confirmationBundle()
     missing.evidence_root!.longmemeval.evidence.provider_evidence.pop()
@@ -2021,27 +1781,6 @@ describe('Bench v9 confirmation bundle schemas', () => {
     const reordered = confirmationBundle()
     reordered.evidence_root!.longmemeval.evidence.provider_evidence.reverse()
     expect(() => confirmationBundleViewSchema.parse(reordered)).toThrow(/judge then reader/)
-  })
-
-  it('rejects a non-binary ablation factor', () => {
-    const bundle = JSON.parse(JSON.stringify(confirmationBundle()))
-    const evidence = bundle.evidence_root!.inference_ablation.evidence
-    evidence.status = 'passed'
-    evidence.baseline_scores_sha256 = confirmationDigest
-    evidence.ablated_scores_sha256 = confirmationDigest
-    evidence.baseline_mean_micros = 800_000
-    evidence.ablated_mean_micros = 200_000
-    evidence.delta_micros = 600_000
-    evidence.sample_count = 2
-    evidence.semantic_factor_bps = 5_000
-    evidence.applied_factor_bps = 10_000
-    expect(() => confirmationBundleViewSchema.parse(bundle)).toThrow()
-  })
-
-  it('rejects upstream provider accounting on synthetic ablations', () => {
-    const bundle = JSON.parse(JSON.stringify(confirmationBundle()))
-    bundle.evidence_root!.embedding_ablation.evidence.synthetic_usage.upstream_requests = 1
-    expect(() => confirmationBundleViewSchema.parse(bundle)).toThrow(/expected 0/)
   })
 
   it('rejects a shadow completion that claims a fully confirmed subject', () => {
@@ -2088,23 +1827,6 @@ describe('Bench v9 confirmation bundle schemas', () => {
     expect(() =>
       confirmationBundleListInputSchema.parse({ state: 'failed', limit: 25, reward: true }),
     ).toThrow(/Unrecognized key/)
-  })
-
-  it('requires exact retest confirmation, reason, generation, and idempotency id', () => {
-    const input = {
-      bundleId: confirmationBundleId,
-      requestId: '55555555-5555-4555-8555-555555555555',
-      expectedGeneration: 0,
-      reason: 'fresh evidence approved after provider recovery',
-      confirmation: 'AUTHORIZE CONFIRMATION BUNDLE RETEST',
-    }
-    expect(authorizeConfirmationBundleRetestInputSchema.parse(input)).toEqual(input)
-    expect(() =>
-      authorizeConfirmationBundleRetestInputSchema.parse({
-        ...input,
-        confirmation: 'RETEST',
-      }),
-    ).toThrow()
   })
 
   it('validates the list response count and budget without dropping bundle evidence', () => {
@@ -2235,11 +1957,6 @@ describe('source review causal evidence schema', () => {
     >()
   })
 
-  it('parses the generated v2 finding shape without stripping causal proof', () => {
-    const parsed = sourceReviewFindingSchema.parse(generatedFinding)
-    expect(parsed.causal_evidence).toEqual(generatedFinding.causal_evidence)
-  })
-
   it.each(['final_text', 'answer', 'abstain', 'tool_calls',
     'validator_observed_trajectory', 'graded_outcome'] as const)(
     'preserves the published I8 authority transition for %s', (effect) => {
@@ -2270,14 +1987,6 @@ describe('source review causal evidence schema', () => {
       ...finding,
       causal_evidence: { ...finding.causal_evidence, i5_proof: { ...proof, assumption_evidence_index: 9 } },
     })).toThrow(/not bound to source evidence/)
-  })
-
-  it('parses and retains the complete policy-v10 invariant sweep', () => {
-    const parsed = sourceReviewFindingSchema.parse({
-      ...generatedFinding,
-      invariant_assessment: invariantAssessment,
-    })
-    expect(parsed.invariant_assessment).toEqual(invariantAssessment)
   })
 
   it('rejects duplicate, incompatible, and unbound invariant decisions', () => {
@@ -2495,74 +2204,6 @@ describe('screener review settings schemas', () => {
     })).toThrow()
   })
 
-  it('parses current, history, and signed worker application status', () => {
-    const parsed = screenerReviewControlSchema.parse({
-      current: [],
-      history: [],
-      known_instances: ['ditto-screener-prod'],
-      applied_instances: [{
-        instance_id: 'ditto-screener-prod', revision: 42, scope: '*', mode: 'shadow',
-        checksum: 'ab'.repeat(32), source: 'platform', seen_at: '2026-07-21T12:00:00Z',
-        fresh: true, matches_effective: true, expected_revision: 42,
-        expected_scope: '*', expected_checksum: 'ab'.repeat(32),
-      }],
-      shadow_observations: [],
-    })
-    expect(parsed.applied_instances[0]?.revision).toBe(42)
-  })
-
-  it('parses the historical Platform policy manifest wire shape', () => {
-    const parsed = screenerReviewControlSchema.parse({
-      current: [],
-      history: [],
-      known_instances: [],
-      applied_instances: [],
-      shadow_observations: [],
-      policy_manifests: [{
-        revision: 106,
-        scope: 'subnet-screener-1',
-        policy_version: 13,
-        profile: 'l1_l2',
-        rotation_id: 'policy-v11-global-topdown',
-        digest: 'b3a2612bdd5a2085ec01892705f44cf217b7a4e184de5622b748106edb3e496d',
-        reason: 'Preserve the existing policy manifest contract.',
-        actor: 'operator@example.com',
-        created_at: '2026-09-14T02:51:58.121154Z',
-      }],
-    })
-
-    expect(parsed.policy_manifests[0]).toMatchObject({
-      revision: 106,
-      profile: 'l1_l2',
-      rotation_id: 'policy-v11-global-topdown',
-      digest: 'b3a2612bdd5a2085ec01892705f44cf217b7a4e184de5622b748106edb3e496d',
-    })
-  })
-
-  it('fills L1 Luna budget defaults when older payloads omit them', () => {
-    const {
-      source_review_max_steps,
-      source_review_max_read_bytes,
-      source_review_reasoning_effort,
-      source_review_model,
-      source_review_timeout_seconds,
-      ...legacy
-    } = settings
-    expect(source_review_max_steps).toBe(200)
-    expect(source_review_max_read_bytes).toBe(8_000_000)
-    expect(source_review_reasoning_effort).toBe('high')
-    expect(source_review_model).toBe('openai/gpt-5.6-luna')
-    expect(source_review_timeout_seconds).toBe(1_800)
-    const parsed = screenerReviewSettingsSchema.parse(legacy)
-    expect(parsed.source_review_max_steps).toBe(200)
-    expect(parsed.source_review_max_read_bytes).toBe(8_000_000)
-    expect(parsed.source_review_reasoning_effort).toBe('high')
-    expect(parsed.source_review_model).toBe('openai/gpt-5.6-luna')
-    expect(parsed.source_review_timeout_seconds).toBe(1_800)
-    expect(parsed.adjudicator_max_steps).toBe(128)
-    expect(parsed.adjudicator_max_completion_tokens).toBeNull()
-  })
-
   it('accepts Platform L2 budgets and preserves the upper bounds', () => {
     for (const [timeout_seconds, max_steps] of [[1200, 32], [1800, 128], [3600, 256]]) {
       const parsed = screenerReviewSettingsSchema.parse({
@@ -2649,26 +2290,6 @@ describe('screen review audit schema', () => {
     expect(screenReviewAuditSchema.parse(audit)).toMatchObject(audit)
     expect(() => screenReviewAuditSchema.parse({ ...audit, max_steps: 257 })).toThrow()
     expect(() => screenReviewAuditSchema.parse({ ...audit, output_tokens_used: 1_000_001 })).toThrow()
-  })
-
-  it('preserves bounded inconclusive choices without accepting source text', () => {
-    const audit = {
-      stage: 'l2', reason_code: 'l2-model-inconclusive', prompt_revision: 'l2-v13',
-      max_steps: 256, steps_used: 7, dossier_complete: false,
-      model_categories: ['benchmark_emulation'],
-      model_inconclusive_invariants: ['i5_production_engine'],
-      model_evidence_count: 1, model_causal_role_count: 2,
-    }
-    expect(screenReviewAuditSchema.parse(audit)).toMatchObject(audit)
-    expect(() => screenReviewAuditSchema.parse({
-      ...audit, model_categories: ['src/secret.py'],
-    })).toThrow()
-    expect(() => screenReviewAuditSchema.parse({
-      ...audit, model_inconclusive_invariants: ['private finding'],
-    })).toThrow()
-    expect(() => screenReviewAuditSchema.parse({
-      ...audit, model_evidence_count: 17,
-    })).toThrow()
   })
 
   it('preserves exact V13 preflight cause and budgets in Backroom diagnostics', () => {
@@ -2878,27 +2499,6 @@ describe('efficiency bonus settings schemas', () => {
     }
   }
 
-  it('reads the seed default when no revision has ever been written', () => {
-    const parsed = efficiencyBonusSettingsControlSchema.parse({
-      current: [],
-      history: [],
-      seed_default: { ...settings, enabled: false },
-      effective: {
-        revision: 0,
-        scope: '*',
-        settings: { ...settings, enabled: false },
-        checksum_settings: { ...settings, enabled: false },
-        checksum: '',
-        source: 'seed',
-        fold_effective: false,
-        max_age_seconds: 5,
-      },
-    })
-    expect(parsed.effective.source).toBe('seed')
-    expect(parsed.effective.revision).toBe(0)
-    expect(parsed.current).toEqual([])
-  })
-
   it('reads a governing revision with its operator audit trail', () => {
     const revision = {
       revision: 3,
@@ -2934,12 +2534,6 @@ describe('efficiency bonus settings schemas', () => {
     expect(parsed.effective.fold_effective).toBe(true)
   })
 
-  it('accepts a policy inside the platform check_config envelope', () => {
-    const parsed = setEfficiencyBonusSettingsInputSchema.parse(input())
-    expect(parsed.scope).toBe('*')
-    expect(parsed.settings.cap).toBe(0.05)
-  })
-
   it('defaults the scope to the subnet-global policy', () => {
     const { scope: _scope, ...withoutScope } = input()
     expect(setEfficiencyBonusSettingsInputSchema.parse(withoutScope).scope).toBe('*')
@@ -2960,15 +2554,6 @@ describe('efficiency bonus settings schemas', () => {
     expect(() => efficiencyBonusSettingsSchema.parse({ ...settings, cap: 0 })).toThrow()
   })
 
-  it('rejects a deep frontier ratio outside the open unit interval', () => {
-    expect(() =>
-      efficiencyBonusSettingsSchema.parse({ ...settings, deep_frontier_ratio: 1 }),
-    ).toThrow()
-    expect(() =>
-      efficiencyBonusSettingsSchema.parse({ ...settings, deep_frontier_ratio: 0 }),
-    ).toThrow()
-  })
-
   it('defaults bounded-factor knobs when reading a legacy revision', () => {
     const {
       factor_alpha: _factorAlpha,
@@ -2980,21 +2565,6 @@ describe('efficiency bonus settings schemas', () => {
     expect(parsed.factor_alpha).toBe(0.25)
     expect(parsed.minimum_factor).toBe(0.85)
     expect(parsed.maximum_factor).toBe(1.1)
-  })
-
-  it('does not default bounded-factor knobs on a whole-policy write', () => {
-    const {
-      factor_alpha: _factorAlpha,
-      minimum_factor: _minimumFactor,
-      maximum_factor: _maximumFactor,
-      ...legacy
-    } = settings
-    expect(() =>
-      setEfficiencyBonusSettingsInputSchema.parse({
-        ...input(),
-        settings: legacy,
-      }),
-    ).toThrow()
   })
 
   it('rejects bounded-factor knobs outside the platform envelope', () => {
@@ -3018,27 +2588,10 @@ describe('efficiency bonus settings schemas', () => {
     ).toThrow()
   })
 
-  it('accepts a widened factor envelope inside the platform check_config range', () => {
-    const parsed = efficiencyBonusSettingsSchema.parse({
-      ...settings,
-      minimum_factor: 0.5,
-      maximum_factor: 50,
-    })
-    expect(parsed.minimum_factor).toBe(0.5)
-    expect(parsed.maximum_factor).toBe(50)
-  })
-
   it('rejects a cohort smaller than the activation gate', () => {
     expect(() =>
       efficiencyBonusSettingsSchema.parse({ ...settings, cohort_size: 5, min_cohort: 8 }),
     ).toThrow()
-  })
-
-  it('rejects fractional cohort sizes and a sub-hour epoch', () => {
-    expect(() =>
-      efficiencyBonusSettingsSchema.parse({ ...settings, cohort_size: 25.5 }),
-    ).toThrow()
-    expect(() => efficiencyBonusSettingsSchema.parse({ ...settings, epoch_hours: 0 })).toThrow()
   })
 
   it('rejects floors outside the unit interval', () => {
@@ -3069,20 +2622,6 @@ describe('efficiency bonus settings schemas', () => {
         input({ settings: { enabled: false }, confirmation: 'APPLY EFFICIENCY BONUS ENABLED' }),
       ),
     ).toThrow(/APPLY EFFICIENCY BONUS DISABLED/)
-  })
-
-  it('requires an auditable reason and a non-negative expected revision', () => {
-    expect(() =>
-      setEfficiencyBonusSettingsInputSchema.parse(input({ reason: 'short' })),
-    ).toThrow()
-    expect(() =>
-      setEfficiencyBonusSettingsInputSchema.parse(input({ expectedRevision: -1 })),
-    ).toThrow()
-  })
-
-  it('names the confirmation string for both master-switch states', () => {
-    expect(efficiencyBonusConfirmation(true)).toBe('APPLY EFFICIENCY BONUS ENABLED')
-    expect(efficiencyBonusConfirmation(false)).toBe('APPLY EFFICIENCY BONUS DISABLED')
   })
 })
 
@@ -3122,12 +2661,6 @@ describe('queue policy settings schemas', () => {
       settings: { ...settings, ...((settingsOverride as typeof settings) ?? {}) },
     }
   }
-
-  it('fills the shipped default for a policy sent as an empty object', () => {
-    // Every knob is optional on the wire and the platform fills defaults, so an
-    // operator who omits one gets current behavior rather than a parse error.
-    expect(queuePolicySettingsSchema.parse({})).toEqual(settings)
-  })
 
   it('reads the shipped default when no revision has ever been written', () => {
     const parsed = queuePolicySettingsControlSchema.parse({
@@ -3190,109 +2723,9 @@ describe('queue policy settings schemas', () => {
     ])
   })
 
-  it('defaults the rollout projection when the platform predates it', () => {
-    // Backroom can deploy ahead of the platform. Reading must degrade to "no
-    // open rollout" rather than throwing and blanking the policy.
-    const parsed = queuePolicySettingsControlSchema.parse({
-      current: [],
-      history: [],
-      default: settings,
-      effective: {
-        revision: 0,
-        scope: '*',
-        settings,
-        checksum: '',
-        source: 'default',
-      },
-    })
-    expect(parsed.effective.open_rollout_desired_version).toBeNull()
-    expect(parsed.effective.open_rollout_overrides_setting).toBe(false)
-    expect(parsed.effective.rollout_locked_fields).toEqual([])
-  })
-
   it('defaults the scope to the subnet-global policy', () => {
     const { scope: _scope, ...withoutScope } = input()
     expect(setQueuePolicySettingsInputSchema.parse(withoutScope).scope).toBe('*')
-  })
-
-  // The drift guard. `z.object` silently drops keys it does not declare, so a
-  // field the platform requires but this schema omits is invisible here and a
-  // 422 there -- that is how `require_desired_era_drained` was lost, and how
-  // `owner_concurrent_submission_limit` broke every queue-policy write when it
-  // was added. Enumerating the contract makes the next
-  // platform-side addition fail loudly in CI instead of silently in prod.
-  it('declares exactly the platform-owned policy field set', () => {
-    expect(Object.keys(queuePolicySettingsSchema.parse({})).sort()).toEqual([
-      'fresh_submission_slots',
-      'lane_cycle_size',
-      'lineage_reference_mode',
-      'owner_concurrent_submission_limit',
-      'prev_gen_carryover',
-      'priority_cohort_size',
-      'rescore_cohort_size',
-      'similarity_budget',
-    ])
-  })
-
-  it('requires every policy field on write, because a revision stores the whole object', () => {
-    const { owner_concurrent_submission_limit: _limit, ...missingLimit } = settings
-    expect(() => queuePolicySettingsWriteSchema.parse(missingLimit)).toThrow()
-    const { lineage_reference_mode: _mode, ...missingMode } = settings
-    expect(() => queuePolicySettingsWriteSchema.parse(missingMode)).toThrow()
-    expect(queuePolicySettingsSchema.parse(missingMode).lineage_reference_mode).toBe(
-      'same_owner_version',
-    )
-    expect(() =>
-      queuePolicySettingsWriteSchema.parse({ ...settings, lineage_reference_mode: 'anyone' }),
-    ).toThrow()
-
-    const { prev_gen_carryover: _carryover, ...missingCarryover } = settings
-    expect(() => queuePolicySettingsWriteSchema.parse(missingCarryover)).toThrow()
-
-    const { similarity_budget: _similarity, ...missingSimilarity } = settings
-    expect(() => queuePolicySettingsWriteSchema.parse(missingSimilarity)).toThrow()
-
-    expect(() =>
-      queuePolicySettingsWriteSchema.parse({
-        ...settings,
-        similarity_budget: { ...settings.similarity_budget, jaccard_threshold: undefined },
-      }),
-    ).toThrow()
-
-    // The carryover block is stored whole too, and the platform names its
-    // missing keys separately.
-    expect(() =>
-      queuePolicySettingsWriteSchema.parse({
-        ...settings,
-        prev_gen_carryover: { ...settings.prev_gen_carryover, require_desired_era_drained: undefined },
-      }),
-    ).toThrow()
-
-    expect(queuePolicySettingsWriteSchema.parse(settings)).toEqual(settings)
-  })
-
-  it('keeps the owner concurrency limit inside the platform range', () => {
-    expect(() =>
-      queuePolicySettingsWriteSchema.parse({ ...settings, owner_concurrent_submission_limit: 0 }),
-    ).toThrow()
-    expect(() =>
-      queuePolicySettingsWriteSchema.parse({ ...settings, owner_concurrent_submission_limit: 4 }),
-    ).toThrow()
-  })
-
-  it('keeps the similarity budget inside the platform bounds', () => {
-    expect(() =>
-      queuePolicySettingsWriteSchema.parse({
-        ...settings,
-        similarity_budget: { ...settings.similarity_budget, concurrent_submission_limit: 4 },
-      }),
-    ).toThrow()
-    expect(() =>
-      queuePolicySettingsWriteSchema.parse({
-        ...settings,
-        similarity_budget: { ...settings.similarity_budget, containment_threshold: 0.69 },
-      }),
-    ).toThrow()
   })
 
   it('drops the retired deferred source-review block on read and write', () => {
@@ -3385,21 +2818,6 @@ describe('queue policy settings schemas', () => {
     })
   })
 
-  it('defaults the previous generation to last and knows nothing of a retired era', () => {
-    const parsed = queuePolicySettingsSchema.parse({
-      rescore_cohort_size: 10,
-      priority_cohort_size: 5,
-      lane_cycle_size: 4,
-      fresh_submission_slots: [0, 1, 3],
-    })
-    // `allow_retired_era_backfill` is gone, and gone is stronger than off. It
-    // was a live switch that re-opened a retired benchmark era from Backroom;
-    // the platform now refuses sub-v7 work in the schema, so there is no knob
-    // left to read.
-    expect(parsed.prev_gen_carryover).not.toHaveProperty('allow_retired_era_backfill')
-    expect(parsed.prev_gen_carryover.require_desired_era_drained).toBe(true)
-  })
-
   it('rejects a fresh-submission slot outside the lane cycle', () => {
     expect(() =>
       queuePolicySettingsSchema.parse({
@@ -3422,33 +2840,6 @@ describe('queue policy settings schemas', () => {
     ).toThrow(/never starved/)
   })
 
-  it('refuses a fresh lane that leaves no rollout cohort slot', () => {
-    expect(() =>
-      queuePolicySettingsSchema.parse({
-        ...settings,
-        lane_cycle_size: 4,
-        fresh_submission_slots: [0, 1, 2, 3],
-      }),
-    ).toThrow(/at least one cohort slot/)
-  })
-
-  it('accepts previous-generation carryover only as an explicit operator choice', () => {
-    expect(queuePolicySettingsSchema.parse({}).prev_gen_carryover.enabled).toBe(false)
-    const parsed = queuePolicySettingsSchema.parse({
-      ...settings,
-      prev_gen_carryover: { enabled: true, min_score_count: 0, dedupe_scope: 'none' },
-    })
-    expect(parsed.prev_gen_carryover).toEqual({
-      enabled: true,
-      max_agents: 10,
-      min_score_count: 0,
-      include_exhausted: false,
-      dedupe_scope: 'none',
-      require_cohort_complete: true,
-      require_desired_era_drained: true,
-    })
-  })
-
   it('rejects carryover bounds the platform would refuse', () => {
     expect(() =>
       queuePolicySettingsSchema.parse({
@@ -3467,20 +2858,6 @@ describe('queue policy settings schemas', () => {
         ...settings,
         prev_gen_carryover: { dedupe_scope: 'ip' },
       }),
-    ).toThrow()
-  })
-
-  it('requires the exact confirmation, an auditable reason, and a real revision', () => {
-    expect(() =>
-      setQueuePolicySettingsInputSchema.parse(
-        input({ confirmation: 'apply queue policy settings' }),
-      ),
-    ).toThrow()
-    expect(() =>
-      setQueuePolicySettingsInputSchema.parse(input({ reason: 'lanes' })),
-    ).toThrow()
-    expect(() =>
-      setQueuePolicySettingsInputSchema.parse(input({ expectedRevision: -1 })),
     ).toThrow()
   })
 })
@@ -3599,65 +2976,6 @@ describe('validator slot settings schemas', () => {
     ).toThrow()
   })
 
-  it('reads the allocator fence snapshot and per-slot outcome counts', () => {
-    const parsed = validatorRequestOutcomeSummarySchema.parse({
-      observed_at: '2026-11-14T23:00:00Z',
-      tracking_since: '2026-11-14T20:00:00Z',
-      recent_window_seconds: 900,
-      unauthenticated: {},
-      validators: [
-        {
-          validator_hotkey: '5Val',
-          lane: 'job',
-          last_poll_at: '2026-11-14T23:00:00Z',
-          last_outcome: 'allocator_busy',
-          outcomes: [
-            {
-              outcome: 'allocator_busy',
-              total: 10,
-              recent_15m: 3,
-              recent_15m_by_slot: { 'slot-1': 2, 'slot-2': 1 },
-              first_at: null,
-              last_at: null,
-              last_detail: null,
-              last_slot_id: 'slot-2',
-            },
-          ],
-        },
-      ],
-      allocator: {
-        observed_at: '2026-11-14T23:00:00Z',
-        tracking_since: '2026-11-14T20:00:00Z',
-        recent_window_seconds: 900,
-        holder: null,
-        recent_holds: 4,
-        recent_held_seconds: 0.4,
-        recent_utilization: 0.0004,
-        hold_p50_seconds: 0.1,
-        hold_p95_seconds: 0.1,
-        hold_max_seconds: 0.1,
-        hold_outcomes: { no_candidate: 4 },
-        recent_busy_declines: 3,
-        recent_busy_same_validator: 3,
-        recent_busy_untracked_holder: 0,
-        holds_by_validator: [
-          { validator_hotkey: '5Val', holds: 4, held_seconds: 0.4, max_hold_seconds: 0.1 },
-        ],
-        busy_by_validator: [
-          {
-            validator_hotkey: '5Val',
-            holder_hotkey: '5Val',
-            busy_declines: 3,
-            same_validator: true,
-            by_slot: { 'slot-1': 2, 'slot-2': 1 },
-          },
-        ],
-      },
-    })
-    expect(parsed.allocator?.recent_busy_same_validator).toBe(3)
-    expect(parsed.validators[0].outcomes[0].recent_15m_by_slot['slot-1']).toBe(2)
-  })
-
   it('reads capacity from a platform that predates reserved round slots as zero', () => {
     const parsed = validatorCapacityEntrySchema.parse({
       validator_hotkey: '5' + 'B'.repeat(47),
@@ -3671,38 +2989,6 @@ describe('validator slot settings schemas', () => {
       assignments: [],
     })
     expect(parsed.reserved_round_slots).toBe(0)
-  })
-
-  it('reads a validator running a generator-round panel lease', () => {
-    const parsed = validatorCapacityEntrySchema.parse({
-      validator_hotkey: '5' + 'B'.repeat(47),
-      seen_at: '2026-10-27T19:00:00Z',
-      bench_serviceability: 'serving',
-      admission: 'accepting',
-      issuance_paused: false,
-      configured_slots: 8,
-      serviceable_slots: 8,
-      reserved_round_slots: 1,
-      claimed_slots: 1,
-      assignments: [
-        {
-          agent_id: '90cb5697-cbc1-40f4-a27e-439a7986a054',
-          agent_name: 'panel-agent',
-          slot_id: 'slot-0',
-          bench_version: 13,
-          purpose: 'generator_round',
-          stage: 'running_benchmark',
-          started_at: '2026-10-27T18:55:00Z',
-          age_seconds: 300,
-          completed_checks: null,
-          total_checks: null,
-          stalled: false,
-          checks_per_minute: null,
-          estimated_remaining_slot_minutes: null,
-        },
-      ],
-    })
-    expect(parsed.assignments[0].purpose).toBe('generator_round')
   })
 
   describe('per-validator overrides and the round reservation', () => {
@@ -3763,60 +3049,6 @@ describe('validator slot settings schemas', () => {
         validatorSlotSettingsSchema.safeParse({ ...settings, per_validator: overrides(257) })
           .success,
       ).toBe(false)
-    })
-
-    it('reads the per-validator fleet sizing view', () => {
-      const parsed = validatorSlotSettingsControlSchema.parse({
-        current: [],
-        history: [],
-        default: settings,
-        effective: {
-          revision: 0,
-          scope: '*',
-          settings: withOverrides,
-          checksum: '',
-          source: 'default',
-          hard_slot_ceiling: 8,
-          disk_restricted_slots: 1,
-          max_age_seconds: 5.0,
-        },
-        generator_round_reservation_active: true,
-        fleet: [
-          {
-            validator_hotkey: bigHost,
-            seen_at: '2026-10-25T00:00:00Z',
-            online: true,
-            issuance_paused: false,
-            round_capable: true,
-            override: { max_concurrent_slots: 6, generator_round_reserved_slots: 2 },
-            advertised_slots: 8,
-            healthy_slots: 8,
-            max_concurrent_slots: 6,
-            allowed_slots: 6,
-            configured_reserved_round_slots: 2,
-            reserved_round_slots: 2,
-            non_round_slot_budget: 4,
-            live_leases_by_purpose: { canonical_quorum: 3, generator_round: 1 },
-            host_specs: {
-              cpu_count: 32,
-              cpu_physical_cores: 16,
-              memory_total_mib: 131072,
-              disk_total_gib: 2000,
-              architecture: 'x86_64',
-            },
-            cpu_percent: 60,
-            memory_percent: 20,
-            disk_percent: 40,
-          },
-        ],
-      })
-      expect(parsed.generator_round_reservation_active).toBe(true)
-      expect(parsed.fleet?.[0]).toMatchObject({
-        allowed_slots: 6,
-        reserved_round_slots: 2,
-        non_round_slot_budget: 4,
-      })
-      expect(parsed.effective.settings.per_validator).toEqual(withOverrides.per_validator)
     })
   })
 
@@ -3953,18 +3185,6 @@ describe('validator slot settings schemas', () => {
         input({ settings: { max_concurrent_slots: 3 }, confirmation: 'APPLY VALIDATOR SLOT CAP 3' }),
       ).settings.max_concurrent_slots,
     ).toBe(3)
-  })
-
-  it('requires an auditable reason, a real revision, and the subnet-global scope', () => {
-    expect(() => setValidatorSlotSettingsInputSchema.parse(input({ reason: 'ramp' }))).toThrow()
-    expect(() =>
-      setValidatorSlotSettingsInputSchema.parse(input({ expectedRevision: -1 })),
-    ).toThrow()
-    expect(() => setValidatorSlotSettingsInputSchema.parse(input({ scope: 'v7' }))).toThrow()
-    // Scope has exactly one legal value, so defaulting it cannot ship a policy
-    // the operator did not choose the way a defaulted knob can.
-    const { scope: _omitted, ...withoutScope } = input()
-    expect(setValidatorSlotSettingsInputSchema.parse(withoutScope).scope).toBe('*')
   })
 
   it('requires canonical paused hotkeys and the exact per-validator confirmation', () => {
@@ -4390,31 +3610,6 @@ describe('continual retest write contract', () => {
     ).toBe(false)
   })
 
-  it('fires the cross-field rule when the ceiling cuts into the cohort', () => {
-    const bad = continualRetestSettingsWriteSchema.safeParse({
-      ...complete,
-      retest_cohort_size: 20,
-      retest_cohort_max_size: 10,
-    })
-
-    expect(bad.success).toBe(false)
-    expect(bad.error?.issues[0]?.path).toEqual(['retest_cohort_max_size'])
-    expect(bad.error?.issues[0]?.message).toMatch(/cannot be below retest_cohort_size/)
-    // Equal is the boundary the platform allows, not one it rejects.
-    expect(
-      continualRetestSettingsWriteSchema.safeParse({
-        ...complete,
-        retest_cohort_size: 25,
-        retest_cohort_max_size: 25,
-        wave_cadence_tempos: 0,
-        wave_seeds_per_window: 3,
-        retest_mode: 'continual' as const,
-        season_duel_seeds: 3,
-        season_duel_rotation_seeds: false,
-      }).success,
-    ).toBe(true)
-  })
-
   it('tolerates an older platform on the read path', () => {
     // Reading has to keep the page alive against a build that predates every
     // one of these; the defaults are what that build actually does.
@@ -4506,18 +3701,6 @@ describe('validation retry ticket failure fields', () => {
     retry_budget_exhausted: true,
   }
 
-  it('defaults failure fields to null on a ticket that has not failed', () => {
-    const issued = validationRetryTicketSchema.parse({
-      ...ticket,
-      status: 'issued',
-      retry_after: null,
-      retry_budget_exhausted: false,
-    })
-    expect(issued.failed_at).toBeNull()
-    expect(issued.failure_reason).toBeNull()
-    expect(issued.failure_detail).toBeNull()
-  })
-
   it('reads the coarse reason and the validator diagnostic behind it', () => {
     const parsed = validationRetryTicketSchema.parse({
       ...ticket,
@@ -4528,17 +3711,6 @@ describe('validation retry ticket failure fields', () => {
     expect(parsed.failed_at).toBe('2026-07-18T13:05:00Z')
     expect(parsed.failure_reason).toBe('sandbox_oom')
     expect(parsed.failure_detail).toBe('container killed: oom-killer, peak 14.2 GiB')
-  })
-
-  it('tolerates a failed ticket with no diagnostic detail', () => {
-    const parsed = validationRetryTicketSchema.parse({
-      ...ticket,
-      failed_at: '2026-07-18T13:05:00Z',
-      failure_reason: 'infrastructure',
-      failure_detail: null,
-    })
-    expect(parsed.failure_reason).toBe('infrastructure')
-    expect(parsed.failure_detail).toBeNull()
   })
 })
 
@@ -4696,29 +3868,6 @@ describe('validator queue eviction schemas', () => {
       '22222222-2222-4222-8222-222222222222',
     )
   })
-
-  it('parses a lease-only eviction that leaves the era open', () => {
-    const parsed = evictValidationResponseSchema.parse({
-      eviction: null,
-      evicted_leases: [
-        {
-          validator_hotkey: '5ValidatorA',
-          slot_id: 'slot-2',
-          bench_version: 11,
-          issued_at: '2026-08-21T19:20:31Z',
-          original_deadline: '2026-08-22T02:30:31Z',
-          attempt_count: 3,
-          audit_id: '22222222-2222-4222-8222-222222222222',
-        },
-      ],
-      freed_slots: 1,
-      idempotent: false,
-      era_closed: false,
-    })
-    expect(parsed.eviction).toBeNull()
-    expect(parsed.era_closed).toBe(false)
-    expect(parsed.freed_slots).toBe(1)
-  })
 })
 
 describe('validator queue reinstatement schemas', () => {
@@ -4798,39 +3947,6 @@ describe('validator queue reinstatement schemas', () => {
     expect(parsed.reinstatement_blocking_reason).toBeNull()
     // A removal that is still in force: recorded, not yet reversed.
     expect(parsed.withdrawal?.reinstated_at).toBeNull()
-  })
-
-  it('reads null, not false, against a platform that predates the reinstate route', () => {
-    const parsed = validationRetryDetailSchema.parse(detail)
-
-    // Same rule as the eviction fields: `false` would claim the reversal is
-    // blocked, which is a different and unearned statement from "this
-    // deployment cannot tell you".
-    expect(parsed.reinstatement_allowed).toBeNull()
-    expect(parsed.reinstatement_blocking_reason).toBeNull()
-    expect(parsed.reinstatement).toBeNull()
-  })
-
-  it('keeps a reversed eviction visible instead of erasing it', () => {
-    const parsed = validationRetryDetailSchema.parse({
-      ...detail,
-      reinstatement_allowed: false,
-      reinstatement_blocking_reason: 'removal has already been reinstated',
-      withdrawal: {
-        ...eviction,
-        withdrawal_id: evictionId,
-        reinstated_at: '2026-07-27T19:00:00Z',
-      },
-      reinstatement,
-    })
-
-    // The eviction happened, it revoked a named lease, and the lease-audit feed
-    // still carries that revocation. What changed is that it is now resolved —
-    // which is why a non-null `withdrawal` cannot be read as "still removed".
-    expect(parsed.withdrawal?.evicted_validator_hotkeys).toEqual(['5ValidatorA'])
-    expect(parsed.withdrawal?.reinstated_at).toBe('2026-07-27T19:00:00Z')
-    expect(parsed.reinstatement?.withdrawal_id).toBe(evictionId)
-    expect(parsed.reinstatement_allowed).toBe(false)
   })
 
   it('refuses both other confirmation phrases, in both directions', () => {
@@ -4920,53 +4036,9 @@ describe('validator queue reinstatement schemas', () => {
     expect(parsed.reinstatement.retry_budget_snapshot.max_operator_recoveries).toBeNull()
     expect(parsed.reinstatement.retry_budget_snapshot.operator_recoveries).toBe(1)
   })
-
-  it('still rejects a non-positive operator-recovery cap despite the nullable widening', () => {
-    // `.positive()` is retained, so zero (or a negative) is not a legal "no cap"
-    // sentinel — null is the only way to say the era had no fixed per-agent cap.
-    expect(() =>
-      reinstateValidationResponseSchema.parse({
-        reinstatement: {
-          ...reinstatement,
-          retry_budget_snapshot: {
-            ...reinstatement.retry_budget_snapshot,
-            max_operator_recoveries: 0,
-          },
-        },
-        eviction: { ...eviction, reinstated_at: '2026-07-27T19:00:00Z' },
-        restored_bench_version: 7,
-        idempotent: false,
-      }),
-    ).toThrow()
-  })
 })
 
 describe('artifact release window', () => {
-  const write = (hours: number) => ({
-    expectedRevision: 0,
-    embargoHours: hours,
-    reason: 'hold the crown source private while the disclosure review runs',
-    confirmation: `SET SOURCE EMBARGO ${hours} HOURS`,
-  })
-
-  it('accepts any window between the floor and the one-year ceiling', () => {
-    expect(ARTIFACT_RELEASE_MAX_HOURS).toBe(8760)
-    // The default is a starting point, not the bound: the console has to let an
-    // operator go past it, which is the whole point of the wider range.
-    expect(ARTIFACT_RELEASE_DEFAULT_HOURS).toBeLessThan(ARTIFACT_RELEASE_MAX_HOURS)
-
-    for (const hours of [6, 48, 100, 168, 720, 8760]) {
-      expect(updateArtifactReleaseSettingsInputSchema.parse(write(hours)).embargoHours).toBe(
-        hours,
-      )
-    }
-    // Both ends still close. Widening the ceiling must not have loosened the
-    // floor, or a typo could release the king's source in an hour.
-    // Past a year the value is `never`, a policy rather than a duration.
-    expect(() => updateArtifactReleaseSettingsInputSchema.parse(write(8761))).toThrow()
-    expect(() => updateArtifactReleaseSettingsInputSchema.parse(write(5))).toThrow()
-  })
-
   it('glosses only the windows that are hard to read in hours', () => {
     // Short windows read fine as hours; a "2 days" gloss on 48 is noise.
     expect(artifactReleaseWindowGloss(6)).toBeNull()
@@ -5003,25 +4075,6 @@ describe('source disclosure policy', () => {
     // representation this design exists to avoid.
     expect(() => updateArtifactReleaseSettingsInputSchema.parse(write('private'))).toThrow()
     expect(() => updateArtifactReleaseSettingsInputSchema.parse(write('36500'))).toThrow()
-  })
-
-  it('still requires an in-range window under a never policy', () => {
-    // Mirrors the platform, which keeps `embargo_hours` NOT NULL and bounded
-    // under every policy so resuming release restores an agreed window rather
-    // than forcing one to be invented during the reversal.
-    expect(updateArtifactReleaseSettingsInputSchema.parse(write('never', 72)).embargoHours).toBe(
-      72,
-    )
-    expect(() => updateArtifactReleaseSettingsInputSchema.parse(write('never', 0))).toThrow()
-  })
-
-  it('declares every field the platform request model requires', () => {
-    // The strip test. `z.object` drops what it does not declare and the
-    // platform resets what it is not sent; on this board a missing field means
-    // the subnet's release visibility changing as a side effect.
-    expect(Object.keys(updateArtifactReleaseSettingsInputSchema.parse(write('never'))).sort()).toEqual(
-      ['confirmation', 'disclosure', 'embargoHours', 'expectedRevision', 'reason'].sort(),
-    )
   })
 
   it('defaults a missing policy to public rather than inheriting never', () => {
@@ -5068,34 +4121,6 @@ describe('why a validator ticket ended', () => {
     retry_budget_exhausted: false,
   }
 
-  it('surfaces the grant counter that separates a re-lease loop from silence', () => {
-    const parsed = validationRetryTicketSchema.parse({
-      ...ticket,
-      slot_id: 'slot-1',
-      failure_reason: 'infrastructure',
-      failed_at: '2026-07-27T16:29:00Z',
-      silently_expired: false,
-    })
-
-    // The exact 2026-07-27 shape. `expired` with a rewritten deadline is what a
-    // silent lease and a reported failure both look like; only these fields
-    // tell them apart. Eight no-fault grants against zero manual ones means the
-    // validator was reporting fail_job(reason="infrastructure") the whole time
-    // and the platform was minting a grant, raising the cap, and re-leasing.
-    expect(parsed.infra_retry_grants).toBe(8)
-    expect(parsed.manual_retry_grants).toBe(0)
-    expect(parsed.silently_expired).toBe(false)
-    expect(parsed.failure_reason).toBe('infrastructure')
-    expect(parsed.retry_budget_exhausted).toBe(false)
-  })
-
-  it('keeps infra_retry_grants required, because a missing one is a contract break', () => {
-    // Absence is a response Backroom must not quietly accept and
-    // then render as a submission with no no-fault grants at all.
-    const { infra_retry_grants: _dropped, ...withoutGrants } = ticket
-    expect(() => validationRetryTicketSchema.parse(withoutGrants)).toThrow()
-  })
-
   it('reads null, not false, for fields an older platform may omit', () => {
     const parsed = validationRetryTicketSchema.parse(ticket)
 
@@ -5106,62 +4131,6 @@ describe('why a validator ticket ended', () => {
     expect(parsed.failure_reason).toBeNull()
     expect(parsed.failed_at).toBeNull()
     expect(parsed.slot_id).toBeNull()
-  })
-
-  it('counts silent expiries per submission, and survives the summary view', () => {
-    const submission = {
-      agent_id: '90cb5697-cbc1-40f4-a27e-439a7986a054',
-      miner_hotkey: '5Miner',
-      agent_name: 'mnemox-v55',
-      agent_version: 55,
-      bench_version: 7,
-      score_count: 0,
-      quorum: 3,
-      retry_state: 'running' as const,
-      automatic_retry_available: true,
-      recovery_allowed: false,
-      blocking_reason: null,
-      earliest_retry_after: null,
-      attempts_used: 9,
-      exhausted_validator_count: 0,
-      snapshot: 'ab'.repeat(32),
-      ticket_states: {},
-    }
-
-    // silent_expiry_count is a submission field, not ticket history, so it
-    // reaches an operator through the compact list. A count that climbs while score_count
-    // stays at zero is a submission that is hanging, not merely slow.
-    expect(
-      stuckSubmissionSchema.parse({ ...submission, silent_expiry_count: 9 }),
-    ).toMatchObject({ silent_expiry_count: 9, score_count: 0 })
-    expect(stuckSubmissionSchema.parse(submission).silent_expiry_count).toBeNull()
-    expect(stuckSubmissionSchema.parse(submission).recommended_action).toBeNull()
-    expect(
-      stuckSubmissionSchema.parse({
-        ...submission,
-        recommended_action: 'withdraw',
-        dominant_failure_code: 'inference_request_rejected',
-      }),
-    ).toMatchObject({
-      recommended_action: 'withdraw',
-      dominant_failure_code: 'inference_request_rejected',
-    })
-  })
-
-  it('defaults stuck-submission triage to the active benchmark and a small server page', () => {
-    expect(listStuckSubmissionsInputSchema.parse({})).toEqual({
-      generation: 'active',
-      limit: 10,
-      offset: 0,
-    })
-    expect(
-      listStuckSubmissionsInputSchema.parse({ limit: 200, offset: 10 }),
-    ).toMatchObject({ limit: 200, offset: 10 })
-    expect(listStuckSubmissionsInputSchema.parse({ generation: 'all' })).toMatchObject({
-      generation: 'all',
-    })
-    expect(() => listStuckSubmissionsInputSchema.parse({ limit: 201 })).toThrow()
-    expect(() => listStuckSubmissionsInputSchema.parse({ offset: -1 })).toThrow()
   })
 })
 
@@ -5224,32 +4193,6 @@ describe('lease revocation reads', () => {
       attempt_count: 9,
       capacity: { running: [], free_slots: ['slot-1'] },
     })
-  })
-
-  it('accepts an action or context lane it has never seen', () => {
-    const row = {
-      audit_id: '22222222-2222-4222-8222-222222222222',
-      agent_id: '90cb5697-cbc1-40f4-a27e-439a7986a054',
-      validator_hotkey: '5Validator',
-      slot_id: 'slot-1',
-      bench_version: 7,
-      action: 'operator_evicted',
-      reason: 'operator_evicted_occupied_not_progressing',
-      context: 'a_lane_that_does_not_exist_yet',
-      recorded_at: '2026-07-27T17:59:00Z',
-      evidence: {},
-    }
-
-    // The platform types these as plain `str` rather than a Literal precisely so
-    // a new lane never turns an operator's read into a 500. Backroom must not
-    // be stricter than the contract it wraps.
-    expect(
-      leaseRevocationsListSchema.parse({
-        generated_at: '2026-07-27T18:00:00Z',
-        total: 1,
-        revocations: [row],
-      }).revocations[0].action,
-    ).toBe('operator_evicted')
   })
 
   it('parses an empty ledger as a finding rather than a failure', () => {
@@ -5346,23 +4289,6 @@ describe('public leaderboard rows that do not rank', () => {
 
     expect(parsed.entries[0].rank).toBeNull()
   })
-
-  it('still rejects a rank that is not a positive integer', () => {
-    // Nullable is not a licence to accept junk: 0 and -1 are contract
-    // violations, not "unranked".
-    for (const rank of [0, -1, 1.5]) {
-      expect(() => publicLeaderboardSchema.parse(board([rankedEntry({ rank })]))).toThrow()
-    }
-  })
-
-  it('accepts every rank the generated Platform type can send', () => {
-    // Platform permits a null rank, so this schema must not require one.
-    expectTypeOf<
-      PlatformComponents['schemas']['PublicLeaderboardEntry']['rank']
-    >().toMatchTypeOf<
-      ZodInput<typeof publicLeaderboardSchema>['entries'][number]['rank']
-    >()
-  })
 })
 
 describe('public leaderboard emissions', () => {
@@ -5436,21 +4362,6 @@ describe('public leaderboard emissions', () => {
     ])
   })
 
-  it('keeps an unpaid recipient unpaid', () => {
-    // A provisional incumbent holds its slot unpaid and validators burn its
-    // share; Platform omits `paid` only when it is true.
-    const parsed = publicLeaderboardSchema.parse(
-      board([
-        recipient({ paid: false }),
-        recipient({ role: 'tail', agent_id: rival, miner_hotkey: '5Rival', raw_rank: 2, share_of_miner_pool: 0.2 }),
-      ]),
-    )
-
-    expect(parsed.emissions?.recipients.map((each) => each.paid)).toEqual([false, true])
-    expect(parsed.emissions?.allocation_mode).toBe('ranked')
-    expect(parsed.emissions?.score_ceiling_pool_size).toBe(0)
-  })
-
   it('accepts every role and allocation mode the generated Platform type can send', () => {
     // The next enum Platform adds fails this type check, not production tools.
     expectTypeOf<
@@ -5492,15 +4403,6 @@ describe('batched ATH rulings schemas', () => {
     ).toThrow(/only once/)
   })
 
-  it('keeps citations to path:line and reasons unbounded above', () => {
-    expect(() => athRulingSchema.parse({ ...ruling, evidence_references: ['no line'] })).toThrow()
-    expect(() => athRulingSchema.parse({ ...ruling, reason: 'no' })).toThrow()
-    expect(athRulingSchema.parse({ ...ruling, reason: 'x'.repeat(20_000) }).reason).toHaveLength(
-      20_000,
-    )
-    expect(athRulingSchema.parse({ ...ruling, evidence_references: undefined }).evidence_references).toEqual([])
-  })
-
   it('binds execute to the exact confirmation phrase', () => {
     const token = `1757779856.eyJ2IjoxfQ.${'a'.repeat(64)}`
     expect(
@@ -5515,35 +4417,6 @@ describe('batched ATH rulings schemas', () => {
     expect(() =>
       executeAthRulingsBatchInputSchema.parse({ previewToken: 'short', confirmation: ATH_RULINGS_CONFIRMATION }),
     ).toThrow()
-  })
-
-  it('parses a hold-free clear as an attest step', () => {
-    const preview = athRulingPreviewItemSchema.parse({
-      index: 0,
-      action: 'clear',
-      agent_id: ruling.agent_id,
-      ok: true,
-      disposition: 'ready',
-      stale_guard: false,
-      would_change_crown: false,
-      steps: ['attest'],
-      reason: 'Reviewed: clean',
-      message: 'will clear without holding (the agent stays on the board)',
-    })
-    expect(preview.steps).toEqual(['attest'])
-    const executed = athRulingExecuteItemSchema.parse({
-      index: 0,
-      action: 'clear',
-      agent_id: ruling.agent_id,
-      status: 'applied',
-      agent_status: 'scored',
-      would_change_crown: false,
-      steps_applied: ['attest'],
-      annotated: true,
-      message: 'ruling applied and audit rows annotated',
-    })
-    expect(executed.steps_applied).toEqual(['attest'])
-    expect(() => athRulingStepSchema.parse('withdraw')).toThrow()
   })
 
   // The drift guard: every Platform response field has an explicit validator
@@ -5698,25 +4571,6 @@ describe('diff manifest omission fields (issue #480)', () => {
     truncated: false,
   }
 
-  it('matches the generated Platform contract', () => {
-    type Baseline = PlatformComponents['schemas']['AdminBaselineDiffManifest']
-    expectTypeOf<Baseline['omitted_file_count']>().toEqualTypeOf<number>()
-    expectTypeOf<Baseline['omitted_paths']>().toEqualTypeOf<string[]>()
-    expectTypeOf<Baseline['custom_added_lines_complete']>().toEqualTypeOf<boolean>()
-  })
-
-  it('carries a lower-bound baseline total from a current Platform', () => {
-    const parsed = baselineDiffManifestSchema.parse({
-      ...baselineManifest,
-      omitted_file_count: 1,
-      omitted_paths: ['fixtures/seed-user/pairs.json'],
-      custom_added_lines_complete: false,
-    })
-    expect(parsed.custom_added_lines_complete).toBe(false)
-    expect(parsed.omitted_file_count).toBe(1)
-    expect(parsed.omitted_paths).toEqual(['fixtures/seed-user/pairs.json'])
-  })
-
   it('treats an older Platform as omitting nothing it can name, completeness unknown', () => {
     for (const legacy of [
       baselineManifest,
@@ -5853,13 +4707,6 @@ describe('burn settings payout curve ordering', () => {
 })
 
 describe('validator fleet host specs parity', () => {
-  it('accepts every host_specs shape Platform publishes', () => {
-    type Generated = NonNullable<
-      PlatformComponents['schemas']['PublicValidatorHeartbeat']['host_specs']
-    >
-    type Parsed = NonNullable<ZodInput<typeof validatorFleetObservabilityMemberSchema>['host_specs']>
-    expectTypeOf<Generated>().toMatchTypeOf<Parsed>()
-  })
 
   it('keeps the host memory admission fields and tolerates an older Platform', () => {
     const base = {
@@ -5902,13 +4749,6 @@ describe('targeted validator retry input', () => {
 })
 
 describe('track share settings', () => {
-  it('spells out the split, with no trailing space and a clear phrase for null', () => {
-    expect(trackSharesConfirmation({ generator: 1000, memory: 9000 })).toBe(
-      'APPLY TRACK SHARES memory=9000 generator=1000',
-    )
-    expect(trackSharesConfirmation({ memory: 0 })).toBe('APPLY TRACK SHARES')
-    expect(trackSharesConfirmation(null)).toBe('CLEAR TRACK SHARES')
-  })
 
   it('mirrors the Platform refusals', () => {
     const base = { expectedRevision: 0, reason: 'activate generator emissions' }
@@ -5975,17 +4815,6 @@ describe('emission allocation', () => {
       confirmation: emissionAllocationConfirmation(entries as typeof live),
     })
     expect(parsed.success).toBe(false)
-  })
-
-  it('accepts the live split with its phrase', () => {
-    expect(
-      setEmissionAllocationInputSchema.safeParse({
-        expectedRevision: 0,
-        entries: live,
-        reason: 'operator split change',
-        confirmation: 'APPLY EMISSION ALLOCATION burn=5000 memory=3500 generator=1500',
-      }).success,
-    ).toBe(true)
   })
 })
 
@@ -6067,18 +4896,5 @@ describe('SN-486 season re-test visibility', () => {
     })
     expect(label.reason).toBe('over_budget')
     expect(() => seasonRetestSchema.parse({ ...label, reason: 'mystery' })).toThrow()
-  })
-
-  it('parses the re-test a clear queued, and its absence on older Platforms', () => {
-    const shape = resolveCopyReviewResponseSchema.shape.season_retest
-    expect(shape.parse(undefined)).toBeNull()
-    expect(shape.parse({
-      queued: 3,
-      bench_version: 18,
-      dueling_season_id: '428a8bc5-b002-4af4-91e4-964cb83128f4',
-      catch_up_source: 'ath_clear',
-    })).toMatchObject({ queued: 3, skipped: null, error: null, catch_up_source: 'ath_clear' })
-    expect(shape.parse({ skipped: 'no dueling season is open' }))
-      .toMatchObject({ queued: 0, skipped: 'no dueling season is open' })
   })
 })

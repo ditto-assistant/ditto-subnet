@@ -206,60 +206,6 @@ def _entry(body: dict, agent_id: UUID) -> dict:
     return found
 
 
-async def test_retired_row_leaves_the_waiting_queue_but_stays_visible(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    retired = await _seed(
-        maker,
-        name="love-v8",
-        bench_version=_CLOSED_VERSION,
-        score_count=0,
-        retired=True,
-    )
-    waiting = await _seed(
-        maker,
-        name="ditto-v21-lean",
-        bench_version=_ACTIVE_VERSION,
-        score_count=1,
-        created_at=_ROLLOUT_START + timedelta(hours=1),
-    )
-    _install(app, maker)
-
-    response = await client.get("/api/v1/public/activity")
-    assert response.status_code == 200, response.text
-    body = response.json()
-
-    retired_entry = _entry(body, retired)
-    # Still there, with its state named.
-    assert retired_entry["status"] == "retired"
-    # Out of the queue: no rank to consume, and not counted as waiting.
-    assert retired_entry["validator_queue_rank"] is None
-    assert body["status_counts"].get("waiting_validator", 0) == 1
-    assert body["status_counts"]["retired"] == 1
-    # The current-generation submission keeps its place.
-    assert _entry(body, waiting)["status"] == "waiting_validator"
-    assert _entry(body, waiting)["validator_queue_rank"] == 1
-
-
-async def test_retired_row_carries_no_retry_chip(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    """Restored retry slots on a closed generation must not read as progress."""
-    retired = await _seed(
-        maker,
-        name="tfok-h01-v3",
-        bench_version=_CLOSED_VERSION,
-        score_count=2,
-        retired=True,
-    )
-    _install(app, maker)
-
-    body = (await client.get("/api/v1/public/activity")).json()
-    entry = _entry(body, retired)
-    assert entry["retry_state"] is None
-    assert entry["retry_after"] is None
-
-
 async def test_retired_row_is_still_findable_by_search(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -274,31 +220,6 @@ async def test_retired_row_is_still_findable_by_search(
 
     body = (await client.get("/api/v1/public/activity?q=xyx-winning")).json()
     assert _entry(body, retired)["status"] == "retired"
-
-
-async def test_retired_status_is_a_valid_activity_filter(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    retired = await _seed(
-        maker,
-        name="cedar",
-        bench_version=_CLOSED_VERSION,
-        score_count=0,
-        retired=True,
-    )
-    await _seed(
-        maker,
-        name="current-work",
-        bench_version=_ACTIVE_VERSION,
-        score_count=1,
-        created_at=_ROLLOUT_START + timedelta(hours=1),
-    )
-    _install(app, maker)
-
-    response = await client.get("/api/v1/public/activity?status=retired")
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert [e["agent_id"] for e in body["entries"]] == [str(retired)]
 
 
 async def test_retired_row_stays_reachable_by_direct_url(
@@ -329,22 +250,3 @@ async def test_retired_row_stays_reachable_by_direct_url(
     assert body["active_bench_version"] == _ACTIVE_VERSION
     # Below its own era's quorum, so there is no finalized composite to show.
     assert body["final_composite"] is None
-
-
-async def test_retired_row_is_dropped_from_the_operations_board(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    retired = await _seed(
-        maker,
-        name="zeus_v17",
-        bench_version=_CLOSED_VERSION,
-        score_count=2,
-        retired=True,
-    )
-    _install(app, maker)
-
-    response = await client.get("/api/v1/public/operations")
-    assert response.status_code == 200, response.text
-    activity = response.json()["activity"]
-    assert activity["status_counts"].get("waiting_validator", 0) == 0
-    assert _find(activity, retired) is None

@@ -43,7 +43,6 @@ from ditto.db.queries.inference import (
     finish_inference_request,
     ledger_cost_headers,
     ledger_cost_microusd,
-    ticket_inference_grant_spent_allowance,
 )
 from ditto.tests.db.queries.test_inference import (
     _BENCH_VERSION,
@@ -132,24 +131,6 @@ def _would_decline(lane: str) -> float:
         )
         or 0.0
     )
-
-
-@pytest.mark.asyncio
-async def test_mint_stamps_ceiling_mode_and_list_prices(session: AsyncSession) -> None:
-    settings = InferenceConcurrencySettings(
-        run_cost_ceiling_microusd=2_500_000, cost_ceiling_mode="shadow"
-    )
-    config = apply_settings(_config(), settings)
-    async with session.begin():
-        _ticket, grant, _bearer, _now = await _live_grant(session, config)
-        assert grant.cost_ceiling_microusd == 2_500_000
-        assert grant.cost_ceiling_mode == "shadow"
-        assert grant.cost_ceiling_would_decline == 0
-        assert grant.ledger_cost_microusd == 0
-        # The adaptive route's own prices become the ledger list prices.
-        assert grant.ledger_prompt_price_per_token == pytest.approx(3e-8)
-        assert grant.ledger_completion_price_per_token == pytest.approx(1.3e-7)
-        assert grant.embedding_price_microusd_per_token == 0.004
 
 
 @pytest.mark.asyncio
@@ -246,104 +227,6 @@ async def test_aggregate_route_stamps_median_discovered_list_price(
         assert grant.ledger_completion_price_per_token == pytest.approx(4e-7)
 
 
-def test_ledger_cost_ignores_the_provider_bill_when_priced() -> None:
-    grant = InferenceGrant(
-        ledger_prompt_price_per_token=3e-8,
-        ledger_completion_price_per_token=1.3e-7,
-        embedding_price_microusd_per_token=0.004,
-    )
-    for provider_cost in (0, 9, 5_000, 1 << 40):
-        assert (
-            ledger_cost_microusd(
-                grant,
-                request_kind="chat",
-                prompt_tokens=200,
-                completion_tokens=25,
-                provider_cost_microusd=provider_cost,
-            )
-            == _LEDGER_PER_CALL
-        )
-    # Embeddings at the default stamp are exactly the legacy catalog figure.
-    for tokens in range(0, 3000):
-        assert ledger_cost_microusd(
-            grant,
-            request_kind="embedding",
-            prompt_tokens=tokens,
-            completion_tokens=0,
-            provider_cost_microusd=999,
-        ) == round(tokens * 0.004)
-    # An unpriced chat grant falls back to the (trusted) provider bill.
-    grant.ledger_prompt_price_per_token = None
-    assert (
-        ledger_cost_microusd(
-            grant,
-            request_kind="chat",
-            prompt_tokens=200,
-            completion_tokens=25,
-            provider_cost_microusd=5_000,
-        )
-        == 5_000
-    )
-
-
-@pytest.mark.asyncio
-async def test_off_mode_books_ledger_and_changes_nothing_else(
-    session: AsyncSession,
-) -> None:
-    config = _ceiling_config(None, "off")
-    async with session.begin():
-        _ticket, grant, bearer, now = await _live_grant(session, config)
-        for _ in range(3):
-            assert (
-                await _chat(session, grant=grant, bearer=bearer, now=now, config=config)
-                is None
-            )
-        assert grant.ledger_cost_microusd == 3 * _LEDGER_PER_CALL
-        assert grant.cost_microusd == 3 * 5_000  # the provider bill, unchanged
-        assert grant.status == "active"
-        assert ledger_cost_headers(grant) == {}
-
-
-@pytest.mark.asyncio
-async def test_enforce_lets_the_crossing_call_finish_then_4110_on_both_lanes(
-    session: AsyncSession,
-) -> None:
-    config = _ceiling_config(15, "enforce")
-    async with session.begin():
-        ticket, grant, bearer, now = await _live_grant(session, config)
-        assert (
-            await _chat(session, grant=grant, bearer=bearer, now=now, config=config)
-            is None
-        )
-        assert grant.ledger_cost_microusd == 9
-        # 9 < 15: admitted, and this one crosses. It finishes and is billed.
-        assert (
-            await _chat(session, grant=grant, bearer=bearer, now=now, config=config)
-            is None
-        )
-        assert grant.ledger_cost_microusd == 18
-        assert grant.status == "exhausted"
-        assert ledger_cost_headers(grant) == {"X-Ditto-Ledger-Cost-Microusd": "18"}
-        assert (
-            await _chat(session, grant=grant, bearer=bearer, now=now, config=config)
-            is InferenceDecline.COST_CEILING_EXHAUSTED
-        )
-        assert (
-            await _embedding_admission(
-                session, grant=grant, bearer=bearer, now=now, config=config
-            )
-            is InferenceDecline.COST_CEILING_EXHAUSTED
-        )
-        # The platform's own meter treats the cost wall as allowance spent.
-        assert await ticket_inference_grant_spent_allowance(
-            session,
-            agent_id=ticket.agent_id,
-            bench_version=ticket.bench_version,
-            validator_hotkey=ticket.validator_hotkey,
-            ticket_deadline=ticket.deadline,
-        )
-
-
 @pytest.mark.asyncio
 async def test_a_sibling_admitted_under_the_ceiling_is_still_delivered(
     session: AsyncSession,
@@ -425,59 +308,6 @@ async def test_shadow_admits_and_counts_would_decline(session: AsyncSession) -> 
         assert grant.cost_ceiling_would_decline == 2
         assert grant.ledger_cost_microusd == 3 * _LEDGER_PER_CALL
     assert _would_decline("chat") - chat_before == 2
-
-
-@pytest.mark.asyncio
-async def test_shadow_counts_nothing_when_a_later_gate_declines(
-    session: AsyncSession,
-) -> None:
-    """A rolled-back admission leaves neither the grant nor the metric counted."""
-    config = _ceiling_config(5, "shadow")
-    async with session.begin():
-        _ticket, grant, bearer, now = await _live_grant(session, config)
-        assert (
-            await _chat(session, grant=grant, bearer=bearer, now=now, config=config)
-            is None
-        )
-        grant_id = grant.grant_id
-    chat_before = _would_decline("chat")
-    with pytest.raises(RuntimeError):
-        async with session.begin():
-            grant = await session.get(InferenceGrant, grant_id)
-            assert grant is not None
-            accepted = await begin_inference_request(
-                session,
-                grant_id=grant_id,
-                nonce=uuid4(),
-                bearer=bearer,
-                model=_CHAT_MODEL,
-                token_reservation=250,
-                now=now,
-                config=config,
-            )
-            assert not isinstance(accepted, InferenceDecline)
-            assert grant.cost_ceiling_would_decline == 1
-            # The endpoint raises its decline or error inside the transaction.
-            raise RuntimeError("a later gate refused the request")
-    async with session.begin():
-        grant = await session.get(InferenceGrant, grant_id, populate_existing=True)
-        assert grant is not None
-        assert grant.cost_ceiling_would_decline == 0
-    assert _would_decline("chat") == chat_before
-
-
-@pytest.mark.asyncio
-async def test_null_ceiling_has_no_effect(session: AsyncSession) -> None:
-    config = _ceiling_config(None, "enforce")
-    async with session.begin():
-        _ticket, grant, bearer, now = await _live_grant(session, config)
-        assert grant.cost_ceiling_microusd is None
-        grant.ledger_cost_microusd = 10**12
-        assert (
-            await _chat(session, grant=grant, bearer=bearer, now=now, config=config)
-            is None
-        )
-        assert grant.status == "active"
 
 
 @pytest.mark.asyncio

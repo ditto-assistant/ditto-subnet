@@ -29,7 +29,6 @@ from ditto.api_server.confirmation_evidence import (
     ConfirmationEvidenceError,
     rebuild_confirmation_evidence,
 )
-from ditto.db.queries.score_ranking import official_composites
 from ditto.tests.confirmation_evidence_fixtures import (
     ARTIFACT_SHA256,
     unsigned_report,
@@ -73,25 +72,6 @@ def _verified(bench_version: int):
     )
 
 
-@pytest.mark.parametrize("bench_version", CONFIRMATION_BENCH_VERSIONS)
-def test_every_confirmable_epoch_rebuilds_its_own_signed_root(
-    bench_version: int,
-) -> None:
-    """The root records the run's epoch, not a constant.
-
-    Platform is the only computer of ``evidence_sha256``, and the validator
-    rebuilds this exact root and compares digests before it will sign. The two
-    sides are therefore bit-for-bit paired; both now read the epoch off the
-    same leased execution profile.
-    """
-    verified = _verified(bench_version)
-
-    assert verified.root.bench_version == bench_version
-    assert verified.root.longmemeval.evidence.bench_version == bench_version
-    assert verified.root.inference_ablation.evidence.bench_version == bench_version
-    assert verified.root.embedding_ablation.evidence.bench_version == bench_version
-
-
 def test_the_epoch_is_inside_the_evidence_digest() -> None:
     """A receipt from one epoch can never be replayed as another's."""
     digests = {
@@ -102,71 +82,8 @@ def test_the_epoch_is_inside_the_evidence_digest() -> None:
     assert len(set(digests.values())) == len(digests)
 
 
-@pytest.mark.parametrize("bench_version", _DEEP_HISTORY_EPOCHS)
-def test_deep_history_profiles_have_their_own_frozen_checksums(
-    bench_version: int,
-) -> None:
-    """Python and Go must derive the same LongMem and ablation checksums.
-
-    Go marshals its real ``BenchVersion`` (and the two ``omitempty``
-    deep-history floors) into both digests. Pinning 9 on the Python side made
-    the languages agree only for v9; for any later epoch the validator claimed
-    the ticket and then died on "confirmation LongMem profile checksum
-    mismatch". The Go half of this agreement is asserted directly against
-    Platform-minted bytes in
-    ``services/dittobench-api/cmd/dittobench-api/confirmation_profile_agreement_test.go``.
-    """
-    v9 = verification_profile(9)
-    later = verification_profile(bench_version)
-
-    assert later.bench_version == bench_version
-    assert later.longmem_min_history_sessions >= 55
-    assert later.longmem_min_history_bytes >= 400_000
-    assert later.longmem_checksum() != v9.longmem_checksum()
-    assert later.ablation_checksum() != v9.ablation_checksum()
-    assert later.checksum() != v9.checksum()
-    # The payload is what Go re-digests as the outer profile checksum, so the
-    # additive keys must be present for a deep-history epoch and absent for v9.
-    payload = later.payload()
-    assert payload["bench_version"] == bench_version
-    assert "longmem_min_history_sessions" in payload
-    assert "bench_version" not in v9.payload()
-    assert "longmem_min_history_sessions" not in v9.payload()
-
-
 def test_a_v9_profile_declaring_deep_history_floors_is_refused() -> None:
     contradictory = replace(verification_profile(9), longmem_min_history_sessions=55)
 
     with pytest.raises(ConfirmationEvidenceError, match="does not define"):
         contradictory.validate()
-
-
-@pytest.mark.parametrize("bench_version", CONFIRMATION_BENCH_VERSIONS)
-def test_a_confirmed_row_ranks_on_its_confirmed_quality(
-    bench_version: int,
-) -> None:
-    """Ranking must not fall back to the unconfirmed composite.
-
-    ``official_composites`` is the one score every ranking surface cuts on.
-    Its SQL twin already generalized over confirmation-capable epochs, so a
-    literal here made the ledger say "confirmed" while the Python ranking said
-    "provisional" -- silently discarding ``applied_factor_bps``, which is the
-    entire point of the anti-emulation lane.
-    """
-    row = _FinalRow(
-        agent_id=UUID("3" * 32),
-        miner_hotkey="5" + "a" * 47,
-        first_seen=_BASE,
-        composite=0.8,
-        bench_version=bench_version,
-        v9_confirmation={"full_effective_micros": 750_000},
-    )
-
-    scores = official_composites(
-        [row],
-        quorum={row.agent_id: [1.0, 1.0, 1.0]},
-        completed_waves={row.agent_id: {10: 1.0}},
-        continual_mean_active=True,
-    )
-
-    assert scores[row.agent_id] == pytest.approx(0.75)

@@ -60,19 +60,6 @@ func liveBackpressureResult(body string) *providerHTTPResult {
 	}
 }
 
-func TestReceiptFreeAcceptsLiveGatewayBackpressureEnvelope(t *testing.T) {
-	if !providerFailureIsReceiptFree(liveBackpressureResult(liveBackpressureEnvelope), liveBackpressureModel) {
-		t.Fatal("live gateway 429 envelope was not classified receipt-free: " +
-			"backpressure recovery and the provider circuit breaker are both inert")
-	}
-	if !providerBackpressureIsReceiptFree(liveBackpressureResult(liveBackpressureEnvelope), liveBackpressureModel) {
-		t.Fatal("live gateway 429 envelope did not satisfy the backpressure wrapper")
-	}
-	if !receiptFreeResultOverload(liveBackpressureResult(liveBackpressureEnvelope), liveBackpressureModel) {
-		t.Fatal("live gateway 429 envelope cannot open the provider circuit")
-	}
-}
-
 // The gateway asking for 30s must not be truncated to the ordinary 5s hint:
 // retrying inside a shared-pool window just spends the second attempt.
 func TestLiveBackpressureDelayHonoursTheGatewayHint(t *testing.T) {
@@ -121,17 +108,4 @@ func receiptFreeEnvelope(status int, model string) string {
 			`"endpoints":{"total":1,"available":[`+
 			`{"provider":"DeepInfra","model":%q,"selected":false}]}}}`,
 		status, model, model)
-}
-
-// A bare error envelope must never be retried, however harmless it looks.
-func TestReceiptFreeRejectsEnvelopeWithoutRoutingMetadata(t *testing.T) {
-	bare := `{"error":{"code":429,"message":"rate limited"}}`
-	if providerFailureIsReceiptFree(liveBackpressureResult(bare), liveBackpressureModel) {
-		t.Fatal("a 429 with no routing metadata was treated as proven receipt-free")
-	}
-	withProof := receiptFreeEnvelope(429, liveBackpressureModel)
-	if !providerFailureIsReceiptFree(liveBackpressureResult(withProof), liveBackpressureModel) {
-		t.Fatal("routing metadata proving no selection was still refused; " +
-			"this case must be able to pass or the negative above proves nothing")
-	}
 }

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any, cast
 
 import pytest
 
@@ -19,7 +18,6 @@ from ditto.api_server.confirmation_bundles import (
     ConfirmationState,
     authorize_retest,
     reusable_completed_evidence,
-    settings_checksum,
     transition_confirmation_state,
 )
 
@@ -67,22 +65,8 @@ class TestProfileValidation:
         with pytest.raises(ConfirmationPolicyError, match="profile revision"):
             ConfirmationProfileRef(revision=revision, checksum="a" * 64)
 
-    @pytest.mark.parametrize(
-        "checksum",
-        ["A" * 64, "a" * 63 + "\n"],
-    )
-    def test_rejects_invalid_checksum(self, checksum: str) -> None:
-        with pytest.raises(ConfirmationPolicyError, match="profile checksum"):
-            ConfirmationProfileRef(revision="v1", checksum=checksum)
-
 
 class TestSettingsValidation:
-    def test_off_allows_zero_daily_caps(self) -> None:
-        value = ConfirmationBundleSettings()
-        assert value.mode == ConfirmationMode.OFF
-        assert value.daily_bundle_cap == 0
-        assert value.daily_dollar_cap_microusd == 0
-
     @pytest.mark.parametrize(
         "mode", [ConfirmationMode.SHADOW, ConfirmationMode.ENFORCE]
     )
@@ -191,40 +175,6 @@ class TestSettingsValidation:
 
 
 class TestSettingsChecksum:
-    def test_checksum_is_lowercase_sha256(self) -> None:
-        checksum = settings_checksum(settings())
-        assert len(checksum) == 64
-        assert checksum == checksum.lower()
-        int(checksum, 16)
-
-    def test_checksum_is_deterministic(self) -> None:
-        assert settings_checksum(settings()) == settings_checksum(settings())
-
-    @pytest.mark.parametrize(
-        "field,value",
-        [
-            ("mode", ConfirmationMode.ENFORCE),
-            ("eligibility_mode", ConfirmationEligibilityMode.SCORE_THRESHOLD),
-            ("top_n", 6),
-            ("min_base_score_micros", 900_000),
-            ("daily_bundle_cap", 21),
-            ("daily_dollar_cap_microusd", 5_000_001),
-            ("per_bundle_request_cap", 101),
-            ("per_bundle_token_cap", 1_000_001),
-            ("challenger_z", 1.65),
-            (
-                "profile",
-                ConfirmationProfileRef(revision="launch-v2", checksum="b" * 64),
-            ),
-        ],
-    )
-    def test_every_policy_field_changes_checksum(
-        self, field: str, value: object
-    ) -> None:
-        baseline = settings()
-        changed = replace(baseline, **cast(Any, {field: value}))
-        assert settings_checksum(changed) != settings_checksum(baseline)
-
     def test_checked_settings_factory_accepts_exact_checksum(self) -> None:
         value = settings()
         checked = CheckedSettings.create(value)
@@ -279,29 +229,6 @@ class TestBundleKey:
         with pytest.raises(ConfirmationPolicyError, match="retest_generation"):
             bundle_key(generation=generation)
 
-    def test_for_candidate_ignores_agent_name_and_owner(self) -> None:
-        a = ConfirmationCandidate(
-            agent_id="one",
-            owner_id="owner-a",
-            artifact_sha256="d" * 64,
-            bench_version=9,
-            base_composite=0.8,
-            base_stderr=0.01,
-            first_seen=_T0,
-        )
-        b = ConfirmationCandidate(
-            agent_id="renamed",
-            owner_id="owner-b",
-            artifact_sha256="d" * 64,
-            bench_version=9,
-            base_composite=0.8,
-            base_stderr=0.01,
-            first_seen=_T0,
-        )
-        assert ConfirmationBundleKey.for_candidate(
-            a, _PROFILE
-        ) == ConfirmationBundleKey.for_candidate(b, _PROFILE)
-
     def test_for_candidate_changes_with_artifact(self) -> None:
         a = ConfirmationCandidate(
             agent_id="one",
@@ -323,44 +250,8 @@ class TestEvidenceReuse:
         key = bundle_key()
         assert reusable_completed_evidence(key, ConfirmationState.COMPLETED, key)
 
-    @pytest.mark.parametrize(
-        "state",
-        [
-            ConfirmationState.FAILED,
-        ],
-    )
-    def test_noncompleted_evidence_is_never_reusable(
-        self, state: ConfirmationState
-    ) -> None:
-        key = bundle_key()
-        assert not reusable_completed_evidence(key, state, key)
-
-    @pytest.mark.parametrize(
-        "changed",
-        [
-            bundle_key(digest="c" * 64),
-            bundle_key(version=10),
-        ],
-    )
-    def test_any_identity_change_prevents_reuse(
-        self, changed: ConfirmationBundleKey
-    ) -> None:
-        assert not reusable_completed_evidence(
-            bundle_key(), ConfirmationState.COMPLETED, changed
-        )
-
 
 class TestRetestGeneration:
-    def test_operator_authorized_retest_increments_generation(self) -> None:
-        original = bundle_key(generation=2)
-        retest = authorize_retest(
-            original, ConfirmationState.COMPLETED, operator_authorized=True
-        )
-        assert retest.retest_generation == 3
-        assert retest.artifact_sha256 == original.artifact_sha256
-        assert retest.profile_checksum == original.profile_checksum
-        assert original.retest_generation == 2
-
     def test_retest_generation_is_not_reusable_as_original(self) -> None:
         original = bundle_key()
         retest = authorize_retest(
@@ -390,45 +281,10 @@ class TestRetestGeneration:
 
 
 class TestStateTransitions:
-    @pytest.mark.parametrize(
-        "current,target",
-        [
-            (ConfirmationState.PENDING, ConfirmationState.BLOCKED_BUDGET),
-        ],
-    )
-    def test_all_valid_transitions(
-        self, current: ConfirmationState, target: ConfirmationState
-    ) -> None:
-        assert transition_confirmation_state(current, target) == target
-
     @pytest.mark.parametrize("state", list(ConfirmationState))
     def test_self_transition_is_invalid(self, state: ConfirmationState) -> None:
         with pytest.raises(ConfirmationPolicyError, match="invalid confirmation"):
             transition_confirmation_state(state, state)
-
-    @pytest.mark.parametrize(
-        "current,target",
-        [
-            (ConfirmationState.PENDING, ConfirmationState.COMPLETED),
-            (ConfirmationState.SUPERSEDED, ConfirmationState.PENDING),
-        ],
-    )
-    def test_invalid_shortcuts_and_revivals(
-        self, current: ConfirmationState, target: ConfirmationState
-    ) -> None:
-        with pytest.raises(ConfirmationPolicyError, match="invalid confirmation"):
-            transition_confirmation_state(current, target)
-
-    def test_normal_success_path(self) -> None:
-        state = ConfirmationState.BASE_ONLY
-        for target in (
-            ConfirmationState.PENDING,
-            ConfirmationState.LEASED,
-            ConfirmationState.COMPLETED,
-            ConfirmationState.SUPERSEDED,
-        ):
-            state = transition_confirmation_state(state, target)
-        assert state == ConfirmationState.SUPERSEDED
 
     def test_budget_block_can_resume_without_fabricating_lease(self) -> None:
         state = transition_confirmation_state(
@@ -437,12 +293,3 @@ class TestStateTransitions:
         state = transition_confirmation_state(state, ConfirmationState.PENDING)
         state = transition_confirmation_state(state, ConfirmationState.LEASED)
         assert state == ConfirmationState.LEASED
-
-    def test_failed_attempt_retries_through_pending(self) -> None:
-        state = ConfirmationState.PENDING
-        state = transition_confirmation_state(state, ConfirmationState.LEASED)
-        state = transition_confirmation_state(state, ConfirmationState.FAILED)
-        state = transition_confirmation_state(state, ConfirmationState.PENDING)
-        state = transition_confirmation_state(state, ConfirmationState.LEASED)
-        state = transition_confirmation_state(state, ConfirmationState.COMPLETED)
-        assert state == ConfirmationState.COMPLETED

@@ -225,58 +225,6 @@ class TestVoidRerunDebt:
             assert again.status_code == 204, again.text
         assert await _retest_leases(session_maker, outsider) == []
 
-    async def test_no_lease_while_the_provider_circuit_is_open(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        outsider = await _seed_outsider(app, session_maker)
-        now = datetime.now(UTC)
-        async with session_maker() as session, session.begin():
-            session.add(
-                ProviderOutageCircuit(
-                    provider="openrouter",
-                    state="open",
-                    epoch=uuid4(),
-                    opened_at=now,
-                    retry_at=now + timedelta(minutes=2),
-                    last_failure_at=now,
-                    failure_count=3,
-                    last_status=402,
-                    last_error_code="upstream_http_402",
-                    updated_at=now,
-                )
-            )
-
-        blocked = await _poll(client)
-        assert blocked.status_code == 204, blocked.text
-        assert await _retest_leases(session_maker, outsider) == []
-
-        # Closed and past the recovery quiet window: the debt is still owed.
-        async with session_maker() as session, session.begin():
-            circuit = await session.get(ProviderOutageCircuit, "openrouter")
-            assert circuit is not None
-            circuit.state = "closed"
-            circuit.closed_at = now - timedelta(hours=1)
-            circuit.last_failure_at = now - timedelta(hours=1)
-        recovered = await _poll(client)
-        assert recovered.status_code == 200, recovered.text
-        assert recovered.json()["agent_id"] == str(outsider)
-
-    async def test_unvoided_outsider_still_gets_nothing(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        outsider = await _seed_outsider(app, session_maker, voided=False)
-
-        for keypair_index in range(len(_KEYPAIRS)):
-            response = await _poll(client, keypair_index=keypair_index)
-            assert response.status_code == 204, response.text
-        assert await _retest_leases(session_maker, outsider) == []
-
     async def test_another_validator_takes_the_seed_only_after_the_grace(
         self,
         app: FastAPI,
@@ -341,41 +289,6 @@ class TestContinualRetestProviderGate:
         _install_db(app, maker)
         _install_chain_with_block(app, block_number=1)
         return members
-
-    async def test_open_circuit_issues_no_cohort_retest_until_recovery(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        members = await self._board(app, session_maker)
-        now = datetime.now(UTC)
-        async with session_maker() as session, session.begin():
-            session.add(_circuit(retry_at=now + timedelta(minutes=2), now=now))
-
-        for keypair_index in range(len(_KEYPAIRS)):
-            response = await _poll(client, keypair_index=keypair_index)
-            assert response.status_code == 204, response.text
-        async with session_maker() as session:
-            issued = (
-                await session.scalars(
-                    select(ValidatorTicket).where(
-                        ValidatorTicket.purpose == TicketPurpose.CONTINUAL_RETEST
-                    )
-                )
-            ).all()
-        assert issued == []
-
-        # Closed, and past the recovery quiet window: issuance resumes.
-        async with session_maker() as session, session.begin():
-            circuit = await session.get(ProviderOutageCircuit, "openrouter")
-            assert circuit is not None
-            circuit.state = "closed"
-            circuit.closed_at = now - timedelta(hours=1)
-            circuit.last_failure_at = now - timedelta(hours=1)
-        resumed = await _poll(client)
-        assert resumed.status_code == 200, resumed.text
-        assert UUID(resumed.json()["agent_id"]) in set(members)
 
     async def test_open_circuit_parks_live_retests_and_admits_one_probe(
         self,

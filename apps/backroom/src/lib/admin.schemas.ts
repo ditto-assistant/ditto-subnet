@@ -2007,6 +2007,95 @@ export const setCleanBoardSettingsInputSchema = z.object({
 
 export type CleanBoardSettingsControl = z.infer<typeof cleanBoardSettingsControlSchema>
 
+// ─── SN118 -> SN117 gamma route (EveryFrame video reserve) ──────────────────
+// Platform observes and records only: mode is off or dry_run, and a would_set
+// decision carries an unsigned signing request that a human signs offline.
+
+export const GAMMA_ROUTE_CONFIRMATION = 'APPLY GAMMA ROUTE SETTINGS'
+
+const gammaRouteSettingsBaseSchema = z.object({
+  mode: z.enum(['off', 'dry_run']),
+  target_netuid: z.number().int().min(1).max(65535),
+  service_hotkey: z.string().min(47).max(48),
+  balance_url: z.string().regex(/^https:\/\//),
+  reserve_hotkeys: z.array(z.string().min(47).max(48)).max(8),
+  low_watermark_usd: z.number().min(0).max(1_000_000),
+  high_watermark_usd: z.number().positive().max(1_000_000),
+  horizon_hours: z.number().positive().max(1440),
+  cap_bps: z.number().int().min(0).max(1000),
+  step_bps: z.number().int().min(1).max(1000),
+  min_change_blocks: z.number().int().min(360).max(216_000),
+  conversion_efficiency: z.number().positive().max(1),
+  interval_seconds: z.number().int().min(60).max(86_400),
+  emergency_stop: z.boolean(),
+})
+
+export const gammaRouteSettingsSchema = gammaRouteSettingsBaseSchema
+export const gammaRouteSettingsWriteSchema = gammaRouteSettingsBaseSchema
+  .partial()
+  .extend({ mode: z.enum(['off', 'dry_run']) })
+
+export const gammaRouteSettingsRevisionSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  parent_revision: z.number().int().nonnegative(),
+  settings: gammaRouteSettingsSchema,
+  reason: z.string(),
+  actor: z.string(),
+  created_at: z.string(),
+  checksum: z.string().regex(/^[0-9a-f]{64}$/),
+})
+
+export const gammaRouteDecisionSchema = z.object({
+  id: z.number().int().positive(),
+  created_at: z.string(),
+  settings_revision: z.number().int().nonnegative(),
+  mode: z.enum(['off', 'dry_run']),
+  action: z.enum(['hold', 'would_set', 'error']),
+  block_number: z.number().int().nullable(),
+  block_hash: z.string().nullable(),
+  spec_version: z.number().int().nullable(),
+  current_bps: z.number().int().nullable(),
+  target_bps: z.number().int().nullable(),
+  desired_bps: z.number().int().nullable(),
+  reasons: z.array(z.string()),
+  reserve_usd: z.number().nullable(),
+  chain_reserve_usd: z.number().nullable(),
+  everyframe_remaining_usd: z.number().nullable(),
+  everyframe_used_usd: z.number().nullable(),
+  spend_usd_per_hour: z.number().nullable(),
+  accrual_usd_per_hour_per_bps: z.number().nullable(),
+  forecast_usd: z.number().nullable(),
+  earliest_change_block: z.number().int().nullable(),
+  signing_request: z.record(z.string(), z.unknown()).nullable(),
+  evidence: z.record(z.string(), z.unknown()),
+  error: z.string().nullable(),
+})
+
+export const gammaRouteControlSchema = z.object({
+  current: z.array(gammaRouteSettingsRevisionSchema),
+  history: z.array(gammaRouteSettingsRevisionSchema),
+  default: gammaRouteSettingsSchema,
+  effective: gammaRouteSettingsSchema,
+  source: z.enum(['revision', 'default']),
+  apply_path: z.literal('none'),
+  loop: z.object({
+    running: z.boolean(),
+    state: z.string(),
+    last_run_at: z.string().nullable(),
+    last_error: z.string().nullable(),
+  }),
+  decisions: z.array(gammaRouteDecisionSchema),
+})
+
+export const setGammaRouteSettingsInputSchema = z.object({
+  expectedRevision: z.number().int().nonnegative(),
+  settings: gammaRouteSettingsWriteSchema,
+  reason: auditReasonSchema(8),
+  confirmation: z.literal(GAMMA_ROUTE_CONFIRMATION),
+})
+
+export type GammaRouteControl = z.infer<typeof gammaRouteControlSchema>
+
 export type BurnSettings = z.infer<typeof burnSettingsSchema>
 export type BurnSettingsWrite = z.infer<typeof burnSettingsWriteSchema>
 export type BurnSettingsControl = z.infer<typeof burnSettingsControlSchema>
@@ -3825,6 +3914,7 @@ export const DEFAULT_DECISION_LANE_SETTINGS = {
 export const seedLaneSettingsSchema = z
   .object({
     enabled: z.boolean(),
+    billing_mode: z.enum(['platform', 'miner_ditto_balance']).optional(),
     model: z
       .string()
       .regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/)
@@ -3891,6 +3981,7 @@ export const seedLaneSettingsSchema = z
 
 export const DEFAULT_SEED_LANE_SETTINGS = {
   enabled: true,
+  billing_mode: 'platform' as const,
   model: 'z-ai/glm-5.3-flash',
   prompt_microusd_per_mtok: 52_500,
   completion_microusd_per_mtok: 81_500,
@@ -5783,6 +5874,8 @@ export const validatorFleetObservabilityMemberSchema = z
     bench_serviceability: z
       .enum(['serving', 'scorer_unverified', 'software_obsolete'])
       .catch('serving'),
+    source_free_screened_images: z.boolean().optional(),
+    scorer_benchmarks_status: z.string().nullish().catch(null),
     system_metrics: z
       .object({
         disk_percent: z.number().int().min(0).max(100).nullish().catch(null),
@@ -5851,6 +5944,7 @@ export const validatorFleetObservabilityMemberSchema = z
               .array(z.number().int())
               .nullish()
               .catch(null),
+            source_free_screened_images: z.boolean().catch(false),
           })
           .nullish()
           .catch(null),
@@ -5858,41 +5952,50 @@ export const validatorFleetObservabilityMemberSchema = z
       .nullish()
       .catch(null),
   })
-  .transform((member) => ({
-    validator_hotkey: member.validator_hotkey,
-    software_version: member.software_version,
-    protocol_version: member.protocol_version > 0 ? member.protocol_version : null,
-    online: member.online,
-    health: member.health,
-    scorer_liveness: member.scorer_liveness,
-    health_reasons: member.health_reasons,
-    bench_serviceability: member.bench_serviceability,
-    admission: member.admission,
-    issuance_paused: member.issuance_paused,
-    configured_slots: member.configured_slots,
-    allowed_slots: member.allowed_slots,
-    memory_admitted_slots: member.memory_admitted_slots ?? null,
-    memory_required_mib: member.memory_required_mib ?? null,
-    memory_note: member.memory_note ?? null,
-    healthy_slot_count: member.healthy_slots.length,
-    active_benchmark_count: member.active_benchmarks.length,
-    confirmation_benchmark_count: member.confirmation_benchmarks.length,
-    active_benchmarks: member.active_benchmarks.slice(0, 8).flatMap((raw) => {
-      const parsed = validatorRunProgressSchema.safeParse(raw)
-      return parsed.success ? [parsed.data] : []
-    }),
-    orphaned_slot_count: member.orphaned_slots.length,
-    claimed_slots: member.claimed_slots,
-    disk_percent: member.system_metrics?.disk_percent ?? null,
-    cpu_percent: member.system_metrics?.cpu_percent ?? null,
-    memory_percent: member.system_metrics?.memory_percent ?? null,
-    host_specs: member.host_specs ?? null,
-    reported_at: member.reported_at,
-    seen_at: member.seen_at,
-    stack: member.stack,
-    scorer: member.capabilities?.scorer_benchmarks ?? null,
-    updater_status: member.updater_status ?? null,
-  }))
+  .transform((member) => {
+    const scorer = member.capabilities?.scorer_benchmarks ?? null
+    const scorerStatus = member.scorer_benchmarks_status ?? scorer?.status ?? null
+    const sourceFree =
+      member.source_free_screened_images ??
+      (scorer?.status === 'fresh_verified' && scorer?.source_free_screened_images === true)
+    return {
+      validator_hotkey: member.validator_hotkey,
+      software_version: member.software_version,
+      protocol_version: member.protocol_version > 0 ? member.protocol_version : null,
+      online: member.online,
+      health: member.health,
+      scorer_liveness: member.scorer_liveness,
+      health_reasons: member.health_reasons,
+      bench_serviceability: member.bench_serviceability,
+      source_free_screened_images: sourceFree,
+      scorer_benchmarks_status: scorerStatus,
+      admission: member.admission,
+      issuance_paused: member.issuance_paused,
+      configured_slots: member.configured_slots,
+      allowed_slots: member.allowed_slots,
+      memory_admitted_slots: member.memory_admitted_slots ?? null,
+      memory_required_mib: member.memory_required_mib ?? null,
+      memory_note: member.memory_note ?? null,
+      healthy_slot_count: member.healthy_slots.length,
+      active_benchmark_count: member.active_benchmarks.length,
+      confirmation_benchmark_count: member.confirmation_benchmarks.length,
+      active_benchmarks: member.active_benchmarks.slice(0, 8).flatMap((raw) => {
+        const parsed = validatorRunProgressSchema.safeParse(raw)
+        return parsed.success ? [parsed.data] : []
+      }),
+      orphaned_slot_count: member.orphaned_slots.length,
+      claimed_slots: member.claimed_slots,
+      disk_percent: member.system_metrics?.disk_percent ?? null,
+      cpu_percent: member.system_metrics?.cpu_percent ?? null,
+      memory_percent: member.system_metrics?.memory_percent ?? null,
+      host_specs: member.host_specs ?? null,
+      reported_at: member.reported_at,
+      seen_at: member.seen_at,
+      stack: member.stack,
+      scorer,
+      updater_status: member.updater_status ?? null,
+    }
+  })
 
 export const validatorFleetObservabilitySchema = z.object({
   generated_at: z.string(),
@@ -5901,6 +6004,7 @@ export const validatorFleetObservabilitySchema = z.object({
   stale_window_seconds: z.number().int().positive().nullish().default(null),
   reported_count: z.number().int().nonnegative().nullish().default(null),
   online_count: z.number().int().nonnegative().nullish().default(null),
+  require_source_free_screened_images: z.boolean().catch(false),
   validators: z.array(validatorFleetObservabilityMemberSchema).catch([]),
 })
 
@@ -8447,6 +8551,14 @@ export const activeContractCandidateSchema = z.object({
   blocked_reason: z.string().nullable(),
 })
 
+export const duelingSeasonGateSchema = z.object({
+  bench_version: z.number().int().positive(),
+  open: z.boolean(),
+  next_round_epoch: z.number().int().nonnegative().nullable().default(null),
+  next_opens_at: z.string().nullable().default(null),
+  scheduled: z.boolean().default(true),
+})
+
 export const benchmarkRolloutControlSchema = benchmarkRolloutStateSchema.extend({
   retry_diagnostics: z.array(z.object({
     agent_id: z.string().uuid(),
@@ -8462,6 +8574,9 @@ export const benchmarkRolloutControlSchema = benchmarkRolloutStateSchema.extend(
   contracts: z.array(benchmarkContractSchema),
   available_target_versions: z.array(z.number().int().positive()),
   active_contract_candidates: z.array(activeContractCandidateSchema),
+  // Dueling-season gate for the rollout's target bench version (v16+), or null
+  // on pre-dueling versions / platforms before this field shipped.
+  dueling_season: duelingSeasonGateSchema.nullable().optional().default(null),
   // Sections the platform bounded out of a slow read. Optional because a
   // platform deployed before the bounded read simply never sends it, and an
   // absent key means "nothing was omitted", not "unknown".
@@ -10992,6 +11107,7 @@ type GeneratedValidatorRequestOutcomeSummary =
 type GeneratedRelayLaneSaturation = PlatformComponents['schemas']['RelayLaneSaturation']
 type GeneratedValidatorCapacitySummary =
   PlatformComponents['schemas']['ValidatorCapacitySummary']
+type GeneratedValidatorRunHealth = PlatformComponents['schemas']['ValidatorRunHealth']
 
 const validatorCapacityAssignmentSchema = z.object({
   agent_id: z.string().uuid(),
@@ -11048,12 +11164,26 @@ const validatorCapacitySlotSchema = z.object({
       'validator_unhealthy',
       'bench_scorer_unverified',
       'bench_software_obsolete',
+      'source_free_required',
       'issuance_paused',
       'platform_slot_cap',
     ])
     .nullable()
     .default(null),
 } satisfies PlatformResponseShape<GeneratedValidatorCapacitySlot>)
+
+// Run time and dropped leases against peers on the same agents (#2921).
+// Telemetry only; reasons mirror Platform's ValidatorRunHealthReason.
+const validatorRunHealthSchema = z.object({
+  scored_runs: z.number().int().nonnegative(),
+  shared_agent_runs: z.number().int().nonnegative(),
+  median_run_seconds: z.number().nonnegative().nullable(),
+  median_peer_run_ratio: z.number().nonnegative().nullable(),
+  dropped_leases: z.number().int().nonnegative(),
+  drop_rate: z.number().min(0).max(1).nullable(),
+  seed_deadline_expiries: z.number().int().nonnegative(),
+  reasons: z.array(z.enum(['slow_runs', 'peer_scored_expiries', 'seed_deadline_expiries'])),
+} satisfies PlatformResponseShape<GeneratedValidatorRunHealth>)
 
 export const validatorCapacityEntrySchema = z.object({
   validator_hotkey: z.string(),
@@ -11077,6 +11207,8 @@ export const validatorCapacityEntrySchema = z.object({
   memory_note: z.string().nullable().default(null),
   unusable_slots: z.number().int().nonnegative().default(0),
   slots: z.array(validatorCapacitySlotSchema).default([]),
+  // Defaulted so a Backroom deployed ahead of Platform still reads capacity.
+  run_health: validatorRunHealthSchema.nullable().default(null),
 } satisfies PlatformResponseShape<GeneratedValidatorCapacityEntry>)
 
 const relayLaneSaturationSchema = z.object({
@@ -11105,6 +11237,8 @@ export const validatorCapacitySummarySchema = z.object({
   eligible_unleased_count: z.number().int().nonnegative(),
   oldest_eligible_unleased_age_seconds: z.number().int().nonnegative().nullable(),
   relay: z.array(relayLaneSaturationSchema),
+  run_health_window_hours: z.number().int().positive().default(48),
+  run_health_flagged_validator_count: z.number().int().nonnegative().default(0),
   validators: z.array(validatorCapacityEntrySchema),
   validators_truncated: z.boolean(),
 } satisfies PlatformResponseShape<GeneratedValidatorCapacitySummary>)

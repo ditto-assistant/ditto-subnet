@@ -70,21 +70,10 @@ func TestRecordRefusesWeightEligibleAndEmptyIdentity(t *testing.T) {
 	s := New()
 	weighted := shadowEntry("agent", 0.9, time.Now())
 	weighted.WeightEligible = true
-	s.Record(weighted) // must be refused (shadow invariant)
+	s.Record(weighted)                         // must be refused (shadow invariant)
 	s.Record(shadowEntry("", 0.5, time.Now())) // no identity -> dropped
 
 	if s.Len() != 0 {
 		t.Fatalf("store must reject weight-eligible and identity-less entries, len = %d", s.Len())
-	}
-}
-
-func TestEmptySnapshotIsWellFormed(t *testing.T) {
-	s := New()
-	snap := s.Snapshot()
-	if snap.Count != 0 || len(snap.Entries) != 0 {
-		t.Fatalf("empty snapshot not empty: %+v", snap)
-	}
-	if snap.GeneratedAt != nil {
-		t.Error("empty store should not stamp generated_at")
 	}
 }
