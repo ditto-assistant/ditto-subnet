@@ -768,6 +768,14 @@ class BountyPayoutPolicyRequest(WireModel):
                 "single_approver_max_credits and dual_approver_max_credits must "
                 "both be set or both be omitted"
             )
+        if (
+            self.single_approver_max_credits is not None
+            and self.dual_approver_max_credits is not None
+            and self.single_approver_max_credits > self.dual_approver_max_credits
+        ):
+            raise ValueError(
+                "single_approver_max_credits must not exceed dual_approver_max_credits"
+            )
         return self
 
 

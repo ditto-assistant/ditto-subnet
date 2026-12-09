@@ -402,7 +402,7 @@ class DittoCreditsBountyTransferExecutor:
                 )
             return _classify_grant_payload(payload, allow_implicit_confirmed=True)
         err = _extract_error(response)
-        if response.status_code in (400, 404, 422):
+        if response.status_code in (400, 422):
             return TransferOutcome(
                 "failed", error_detail=_truncate(f"HTTP {response.status_code}: {err}")
             )

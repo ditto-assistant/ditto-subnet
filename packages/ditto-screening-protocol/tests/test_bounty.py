@@ -462,3 +462,43 @@ def test_terms_accept_single_asset_pools():
     assert credits_terms.payout_asset == "ditto_credits"
     assert credits_terms.reward_pool_alpha_rao == 0
     assert credits_terms.reward_pool_credits == 0
+
+
+def test_payout_policy_request_credit_limit_ordering():
+    from ditto_screening_protocol.bounty import BountyPayoutPolicyRequest
+
+    base = {
+        "expected_revision": 1,
+        "single_approver_max_alpha_rao": 1000,
+        "dual_approver_max_alpha_rao": 5000,
+        "reason": "configure credit limits",
+        "confirmation": "confirm",
+    }
+    with pytest.raises(ValidationError):
+        BountyPayoutPolicyRequest.model_validate(
+            {
+                **base,
+                "single_approver_max_credits": 200,
+                "dual_approver_max_credits": 100,
+            }
+        )
+
+    equal = BountyPayoutPolicyRequest.model_validate(
+        {
+            **base,
+            "single_approver_max_credits": 100,
+            "dual_approver_max_credits": 100,
+        }
+    )
+    assert equal.single_approver_max_credits == 100
+    assert equal.dual_approver_max_credits == 100
+
+    ordered = BountyPayoutPolicyRequest.model_validate(
+        {
+            **base,
+            "single_approver_max_credits": 100,
+            "dual_approver_max_credits": 200,
+        }
+    )
+    assert ordered.single_approver_max_credits == 100
+    assert ordered.dual_approver_max_credits == 200

@@ -1383,3 +1383,54 @@ async def test_idempotency_key_unique_index_excludes_simulated_transfers(
                 )
                 await session.flush()
         await session.rollback()
+
+
+async def test_executor_post_bare_404_stays_uncertain():
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from ditto.api_server.bounty_credits import DittoCreditsBountyTransferExecutor
+    from ditto.api_server.config import DittoBountyCreditsConfig
+
+    obligation_stub = SimpleNamespace(
+        obligation_id=uuid4(),
+        claim_id=uuid4(),
+        bounty_id=uuid4(),
+        kind="award",
+        asset="ditto_credits",
+        amount_credits=50_000_000,
+        payee_coldkey=ALICE.coldkey.ss58_address,
+    )
+    config = DittoBountyCreditsConfig(
+        enabled=True,
+        grant_url="https://api.heyditto.ai/api/internal/bounty/credits",
+        api_token="test-token",
+    )
+
+    for status_code, expected_state in (
+        (404, "uncertain"),
+        (400, "failed"),
+        (422, "failed"),
+    ):
+
+        def _handler(
+            _request: httpx.Request, code: int = status_code
+        ) -> httpx.Response:
+            return httpx.Response(code, json={"error": f"status {code}"})
+
+        executor = DittoCreditsBountyTransferExecutor(
+            config,
+            transport=httpx.MockTransport(_handler),
+        )
+        try:
+            outcome = await executor.execute(
+                uuid4(),
+                obligation_stub,  # type: ignore[arg-type]
+                rehearsal=None,
+                payee_ditto_user_id="ditto-user-404",
+                idempotency_key=f"bounty-credit:test-{status_code}",
+            )
+            assert outcome.state == expected_state
+            assert f"HTTP {status_code}" in (outcome.error_detail or "")
+        finally:
+            await executor.aclose()
