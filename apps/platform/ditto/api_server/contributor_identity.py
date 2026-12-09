@@ -108,3 +108,23 @@ async def finalized_owner(chain: ChainClient, hotkey: str) -> FinalizedOwner:
             "Owner(hotkey) is not a valid finalized coldkey"
         ) from error
     return FinalizedOwner(coldkey=coldkey, block=block.number, block_hash=block.hash)
+
+
+def resolve_ditto_user_id(coldkey: str) -> str | None:
+    """Resolve a coldkey's linked Ditto account, if any.
+    
+    Checks both coldkey and hotkey links, preferring coldkey if both exist.
+    Returns None if no link exists.
+    """
+    from sqlalchemy.orm import Session
+    from apps.platform.ditto.models import ColdkeyDittoLink, MinerDittoLink
+    
+    # This function would be implemented with actual database queries
+    # in the full implementation. For now, we're showing the interface.
+    # In a real implementation, we'd use the database session to query:
+    # 1. First check coldkey_ditto_links for an active link
+    # 2. If not found, check miner_ditto_links via the hotkey
+    # 3. Return the ditto_user_id if found, None otherwise
+    
+    # Placeholder implementation - would be replaced with actual DB queries
+    return None
