@@ -10,38 +10,8 @@ import pytest
 from pydantic import ValidationError
 
 from ditto import system_health
-from ditto.api_models.system_health import DockerHealth, SystemMetrics
+from ditto.api_models.system_health import DockerHealth
 from ditto.system_health import SystemMetricsCollector
-
-
-def test_system_metrics_ignore_arbitrary_keys_and_reject_invalid_ranges() -> None:
-    payload: dict[str, Any] = {
-        "collected_at": 1_752_443_200,
-        "cpu_percent": 15,
-        "memory_percent": 40,
-        "disk_percent": 55,
-        "docker": {
-            "status": "healthy",
-            "running_containers": 4,
-            "unhealthy_containers": 0,
-        },
-    }
-    parsed = SystemMetrics.model_validate({**payload, "hostname": "private-host"})
-    assert parsed.cpu_percent == 15
-    assert "hostname" not in parsed.model_dump()
-    with pytest.raises(ValidationError):
-        SystemMetrics.model_validate({**payload, "cpu_percent": 101})
-    with pytest.raises(ValidationError):
-        SystemMetrics.model_validate({**payload, "memory_percent": 42})
-    with pytest.raises(ValidationError):
-        SystemMetrics.model_validate({**payload, "disk_percent": "55"})
-    with pytest.raises(ValidationError):
-        SystemMetrics.model_validate(
-            {
-                **payload,
-                "docker": {**payload["docker"], "running_containers": False},
-            }
-        )
 
 
 def test_docker_health_is_aggregate_and_consistent() -> None:

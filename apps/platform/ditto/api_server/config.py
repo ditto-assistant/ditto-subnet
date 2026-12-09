@@ -204,6 +204,7 @@ class InferenceProxyConfig:
     # Dedicated POST /seed lane grant stamps (SN-508). Overlaid from the
     # operator's ``seed_lane`` board (``apply_settings``).
     seed_model: str | None = None
+    seed_billing_mode: str = "platform"
     seed_prompt_microusd_per_mtok: int = 0
     seed_completion_microusd_per_mtok: int = 0
     seed_cost_ceiling_microusd: int = 0

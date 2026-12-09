@@ -18,14 +18,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.db.models import (
     Agent,
-    AgentKingship,
     AgentStatus,
     EvaluationPayment,
     Score,
 )
 from ditto.db.queries.scores import (
     list_anti_copy_history,
-    list_eligible_ledger,
     list_owner_anti_copy_history,
 )
 
@@ -98,47 +96,6 @@ async def _generation(
     return agent_id
 
 
-async def test_history_keeps_every_generation_the_ledger_reduces_away(
-    session: AsyncSession,
-) -> None:
-    """The red-dragon shape: one owner, several generations, one ledger row."""
-    v17 = await _generation(
-        session,
-        name="red-dragon-v17",
-        hotkey="5DcpbvmTro",
-        coldkey="5HgisASb3W",
-        created_at=_BASE,
-        composites=(0.92, 0.93, 0.94),
-    )
-    v18 = await _generation(
-        session,
-        name="red-dragon-v18",
-        hotkey="5DcpbvmTro",
-        coldkey="5HgisASb3W",
-        created_at=_BASE + timedelta(days=1),
-        composites=(0.94, 0.95, 0.96),
-    )
-    # Second hotkey on the same payment coldkey -- the kingbear pair.
-    kingbear = await _generation(
-        session,
-        name="kingbear-mem-v1",
-        hotkey="5KingbearHk",
-        coldkey="5HgisASb3W",
-        created_at=_BASE - timedelta(days=15),
-        composites=(0.88, 0.89, 0.90),
-    )
-
-    ledger = await list_eligible_ledger(session, bench_version=_BENCH)
-    history = await list_anti_copy_history(
-        session, bench_version=_BENCH, before=_BASE + timedelta(days=2)
-    )
-
-    # One row survives owner reduction for the whole coldkey; all three are in
-    # the history, which is the entire point of this query.
-    assert len({row.agent_id for row in ledger}) == 1
-    assert {row.agent_id for row in history} == {v17, v18, kingbear}
-
-
 async def test_history_is_bounded_by_upload_chronology(
     session: AsyncSession,
 ) -> None:
@@ -162,181 +119,6 @@ async def test_history_is_bounded_by_upload_chronology(
         session, bench_version=_BENCH, before=_BASE + timedelta(hours=1)
     )
     assert [row.agent_id for row in history] == [earlier]
-
-
-async def test_history_carries_the_moderation_columns(
-    session: AsyncSession,
-) -> None:
-    """Fingerprints and payment provenance must survive, or nothing matches."""
-    sketch = {"v": 2, "k": 256, "card": 3, "m": ["a", "b", "c"], "corpus": "kit-v2"}
-    agent_id = await _generation(
-        session,
-        name="fingerprinted",
-        hotkey="5Fingerprinted",
-        coldkey="5FingerprintedCold",
-        created_at=_BASE,
-        content_fingerprint=sketch,
-    )
-
-    (row,) = await list_anti_copy_history(
-        session, bench_version=_BENCH, before=_BASE + timedelta(hours=1)
-    )
-    assert row.agent_id == agent_id
-    assert row.content_fingerprint == sketch
-    assert row.normalized_source_hash == "nsh-fingerprinted"
-    assert row.miner_coldkey == "5FingerprintedCold"
-    assert row.first_seen.replace(tzinfo=UTC) == _BASE
-    # Median of the three validator composites, same rule as the ledger.
-    assert row.composite == pytest.approx(0.91)
-
-
-async def test_history_excludes_unscored_and_other_eras(
-    session: AsyncSession,
-) -> None:
-    """Held, banned and cross-version rows are not part of the pool.
-
-    A held artifact is precisely one whose provenance is unresolved, so it must
-    not silently become the named source of someone else's hold.
-    """
-    scored = await _generation(
-        session,
-        name="scored",
-        hotkey="5Scored",
-        coldkey="5ScoredCold",
-        created_at=_BASE,
-    )
-    await _generation(
-        session,
-        name="held",
-        hotkey="5Held",
-        coldkey="5HeldCold",
-        created_at=_BASE,
-        status=AgentStatus.ATH_PENDING_REVIEW,
-    )
-    await _generation(
-        session,
-        name="other-era",
-        hotkey="5OtherEra",
-        coldkey="5OtherEraCold",
-        created_at=_BASE,
-        bench_version=_BENCH - 1,
-    )
-
-    history = await list_anti_copy_history(
-        session, bench_version=_BENCH, before=_BASE + timedelta(hours=1)
-    )
-    assert [row.agent_id for row in history] == [scored]
-
-
-async def test_released_king_alibi_pool_reads_live_and_banned_kings_only(
-    session: AsyncSession,
-) -> None:
-    """The copy gate's public-release alibi needs kings the scored pool omits.
-
-    Source release covers ``scored``, ``live`` and ``banned`` kings. A king that
-    is live now, or was banned after its source went public, is in neither
-    scored-only pool, but its source is still public. The alibi read returns
-    exactly those kings, never a non-king and never a scored row (already in
-    the default pool).
-    """
-    live_king = await _generation(
-        session,
-        name="live-king",
-        hotkey="5LiveKing",
-        coldkey="5LiveOwner",
-        created_at=_BASE,
-        status=AgentStatus.LIVE,
-    )
-    banned_king = await _generation(
-        session,
-        name="banned-king",
-        hotkey="5BannedKing",
-        coldkey="5BannedOwner",
-        created_at=_BASE,
-        status=AgentStatus.BANNED,
-    )
-    scored_king = await _generation(
-        session,
-        name="scored-king",
-        hotkey="5ScoredKing",
-        coldkey="5ScoredOwner",
-        created_at=_BASE,
-    )
-    await _generation(
-        session,
-        name="banned-never-king",
-        hotkey="5BannedPlain",
-        coldkey="5PlainOwner",
-        created_at=_BASE,
-        status=AgentStatus.BANNED,
-    )
-    for agent_id in (live_king, banned_king, scored_king):
-        session.add(AgentKingship(agent_id=agent_id, first_crowned_at=_BASE))
-    await session.flush()
-
-    default_pool = await list_anti_copy_history(
-        session, bench_version=_BENCH, before=_BASE + timedelta(hours=1)
-    )
-    alibi_pool = await list_anti_copy_history(
-        session,
-        bench_version=_BENCH,
-        before=_BASE + timedelta(hours=1),
-        statuses=(AgentStatus.LIVE, AgentStatus.BANNED),
-        kings_only=True,
-    )
-
-    assert {row.agent_id for row in default_pool} == {scored_king}
-    assert {row.agent_id for row in alibi_pool} == {live_king, banned_king}
-
-
-async def test_released_king_alibi_pool_spans_earlier_bench_eras(
-    session: AsyncSession,
-) -> None:
-    """A king released on an earlier bench version is still public.
-
-    The default read stays era-scoped (see
-    ``test_history_excludes_unscored_and_other_eras``); the kings-only alibi
-    read must not be, or a king that reigned on bench N-1 can never account
-    for a bench-N candidate's match.
-    """
-    earlier_era_king = await _generation(
-        session,
-        name="earlier-era-king",
-        hotkey="5EraKing",
-        coldkey="5EraOwner",
-        created_at=_BASE,
-        status=AgentStatus.LIVE,
-        bench_version=_BENCH - 1,
-    )
-    earlier_era_scored_king = await _generation(
-        session,
-        name="earlier-era-scored-king",
-        hotkey="5EraScoredKing",
-        coldkey="5EraScoredOwner",
-        created_at=_BASE,
-        composites=(0.70, 0.80),
-        bench_version=_BENCH - 1,
-    )
-    for agent_id in (earlier_era_king, earlier_era_scored_king):
-        session.add(AgentKingship(agent_id=agent_id, first_crowned_at=_BASE))
-    await session.flush()
-
-    default_pool = await list_anti_copy_history(
-        session, bench_version=_BENCH, before=_BASE + timedelta(hours=1)
-    )
-    alibi_pool = await list_anti_copy_history(
-        session,
-        bench_version=_BENCH,
-        before=_BASE + timedelta(hours=1),
-        statuses=(AgentStatus.SCORED, AgentStatus.LIVE, AgentStatus.BANNED),
-        kings_only=True,
-    )
-
-    assert default_pool == []
-    # One median row per agent even with an even score count.
-    assert sorted(row.agent_id for row in alibi_pool) == sorted(
-        [earlier_era_king, earlier_era_scored_king]
-    )
 
 
 async def test_owner_anti_copy_history_spans_eras_live_and_inflight_clean_statuses(

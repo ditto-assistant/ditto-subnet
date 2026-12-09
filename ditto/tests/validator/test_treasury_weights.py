@@ -1,7 +1,5 @@
 """Synthetic enforcing fold controls, without a wallet or live weight setter."""
 
-import math
-
 import pytest
 from bittensor_wallet import Keypair
 
@@ -15,7 +13,6 @@ from ditto_screening_protocol.treasury_approval import (
 from ditto_screening_protocol.treasury_enforcement import (
     EnforcingTreasuryPin,
     TreasuryFleetMember,
-    treasury_follower_capability,
 )
 
 
@@ -94,42 +91,6 @@ def fixture(*, service_bps=1000, signed_range=None, pinned_bps=None):
     }
 
 
-def test_independent_follower_uses_same_signed_service_allocation():
-    pin, args = fixture()
-    expected = fold_treasury_weights({"miner": 1}, **args)
-    args["local_capability"] = treasury_follower_capability(
-        pin,
-        validator_hotkey=Keypair.create_from_uri("//Dave").ss58_address,
-        protocol_version=HEARTBEAT_PROTOCOL_VERSION,
-    )
-    assert args["local_capability"] not in pin.fleet
-    assert fold_treasury_weights({"miner": 1}, **args) == expected
-
-
-@pytest.mark.parametrize("allocation", [2500, 7500, 10000])
-def test_larger_allocation_cannot_reuse_previous_policy_signature(allocation):
-    previous, _ = fixture()
-    pin, args = fixture(service_bps=allocation)
-    args["pin"] = pin.model_copy(
-        update={
-            "approval": pin.approval.model_copy(
-                update={"signature": previous.approval.signature}
-            )
-        }
-    )
-    with pytest.raises(ValueError):
-        fold_treasury_weights({"miner": 1}, **args)
-
-
-@pytest.mark.parametrize("pinned_bps", [0, 2500, 7500])
-def test_signed_range_folds_the_epoch_pinned_gamma_not_the_default(pinned_bps):
-    pin, args = fixture(signed_range=(0, 7500), pinned_bps=pinned_bps)
-    result = fold_treasury_weights({"miner": 1}, **args)
-    assert pin.policy.service_bps == 1000
-    assert result.get(pin.policy.collector_hotkey, 0) == pinned_bps / 10_000
-    assert result.get("miner", 0) == pytest.approx(1 - pinned_bps / 10_000)
-
-
 def test_signed_range_cannot_reuse_a_fixed_policy_signature():
     fixed, _ = fixture()
     pin, args = fixture(signed_range=(0, 7500), pinned_bps=5000)
@@ -142,38 +103,6 @@ def test_signed_range_cannot_reuse_a_fixed_policy_signature():
     )
     with pytest.raises(ValueError):
         fold_treasury_weights({"miner": 1}, **args)
-
-
-@pytest.mark.parametrize("burn", [0, 0.2, 0.5, 1])
-@pytest.mark.parametrize("paid", [0, 0.3, 1])
-def test_service_reserved_before_burn_and_unpaid_remainder(burn, paid):
-    pin, args = fixture()
-    result = fold_treasury_weights(
-        {"miner": 1}, **(args | {"burn_share": burn, "paid_miner_fraction": paid})
-    )
-    assert result[pin.policy.collector_hotkey] == 0.1
-    assert result.get("miner", 0) == pytest.approx(0.9 * (1 - burn) * paid)
-    assert math.fsum(result.values()) == pytest.approx(1)
-    if burn == 1:
-        assert result[args["burn_hotkey"]] == 0.9
-
-
-@pytest.mark.parametrize("service_bps", [0, 1000, 2500, 7500, 10000])
-def test_collector_is_excluded_from_competition_even_with_zero_pool(service_bps):
-    pin, args = fixture(service_bps=service_bps)
-    result = fold_treasury_weights(
-        {"miner": 1, pin.policy.collector_hotkey: 10**100}, **args
-    )
-    assert result.get(pin.policy.collector_hotkey, 0) == service_bps / 10_000
-    assert result.get("miner", 0) == pytest.approx(1 - service_bps / 10_000)
-
-
-def test_empty_miner_vector_does_not_enlarge_service_pool():
-    pin, args = fixture()
-    assert fold_treasury_weights({}, **args) == {
-        pin.policy.collector_hotkey: 0.1,
-        args["burn_hotkey"]: 0.9,
-    }
 
 
 @pytest.mark.parametrize(

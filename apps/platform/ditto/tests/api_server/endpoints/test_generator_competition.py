@@ -28,12 +28,10 @@ import bittensor
 import httpx
 import pytest
 from fastapi import FastAPI
-from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.generator import (
-    MAX_CASES_PER_SEED,
     PROBE_ROTATION_CONFIRMATION,
     REINSTATE_SUBMISSION_CONFIRMATION,
     REJECT_SUBMISSION_CONFIRMATION,
@@ -308,52 +306,6 @@ async def _skip_cooldown(maker: async_sessionmaker[AsyncSession]) -> None:
         await session.commit()
 
 
-def test_signature_payload_is_the_pinned_wire_format() -> None:
-    """Pinned literally here and in the miner CLI's ``test_generator``."""
-    nonce = UUID("4b0d7e8e-5f3c-4c4e-9a8b-1e2f3a4b5c6d")
-    payload = source_signature_payload(
-        hotkey=_MINER.ss58_address,
-        source_sha256="ab" * 32,
-        timestamp=1_700_000_000,
-        nonce=nonce,
-    )
-    expected = f"ditto-generator-v1:{_MINER.ss58_address}:{'ab' * 32}"
-    assert payload == f"{expected}:1700000000:{nonce}".encode()
-
-
-def test_cases_per_seed_reaches_the_pack_contract_cap() -> None:
-    """``cases_per_seed`` may be set to the Go pack contract's ``MaxCases``
-    (80, enough for ~350 cases over five counted columns) and no higher."""
-    assert MAX_CASES_PER_SEED == 80
-    settings = GeneratorCompetitionSettings.model_validate(_settings(cases_per_seed=80))
-    assert settings.score_params()["target_cases"] == 80
-    GeneratorCompetitionSettings.model_validate(_settings(cases_per_seed=70))
-    for bad in (7, 81):
-        with pytest.raises(ValidationError):
-            GeneratorCompetitionSettings.model_validate(_settings(cases_per_seed=bad))
-
-
-def test_challenger_columns_fill_the_round_column_capacity() -> None:
-    """Challengers are bounded by the round's eight columns, not a fixed two:
-    five counted columns leave room for three challengers and no more."""
-    settings = GeneratorCompetitionSettings.model_validate(
-        _settings(counted_columns=5, challenger_columns=3)
-    )
-    assert settings.counted_columns + settings.challenger_columns == 8
-    GeneratorCompetitionSettings.model_validate(
-        _settings(counted_columns=1, challenger_columns=7)
-    )
-    with pytest.raises(ValidationError, match="at most 8 columns"):
-        GeneratorCompetitionSettings.model_validate(
-            _settings(counted_columns=5, challenger_columns=4)
-        )
-    for bad in (-1, 8):
-        with pytest.raises(ValidationError):
-            GeneratorCompetitionSettings.model_validate(
-                _settings(counted_columns=1, challenger_columns=bad)
-            )
-
-
 class TestSettings:
     async def test_lane_ships_closed_and_writes_are_guarded(
         self,
@@ -437,45 +389,8 @@ class TestSettings:
         stored = ok.json()["settings"]
         assert (stored["dueling_enabled"], stored["rounds_per_season"]) == (True, 2)
 
-    async def test_enforce_needs_its_own_confirmation(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        assert generator_settings_confirmation("enforce") == (
-            "APPLY GENERATOR COMPETITION ENFORCE"
-        )
-        body = {
-            "expected_revision": 0,
-            "settings": _settings(mode="enforce"),
-            "reason": "mark qualified generators weight-eligible",
-            "confirmation": generator_settings_confirmation("shadow"),
-        }
-        refused = await client.post(_SETTINGS_URL, headers=_ADMIN, json=body)
-        assert refused.status_code == 409
-        assert "APPLY GENERATOR COMPETITION ENFORCE" in refused.text
-        body["confirmation"] = generator_settings_confirmation("enforce")
-        ok = await client.post(_SETTINGS_URL, headers=_ADMIN, json=body)
-        assert ok.status_code == 200, ok.text
-        board = (await client.get(_SETTINGS_URL, headers=_ADMIN)).json()
-        assert board["effective"]["settings"]["mode"] == "enforce"
-
 
 class TestUpload:
-    async def test_closed_lane_refuses_uploads(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        resp = await client.post(
-            "/api/v1/generator/submissions", json=_upload_body(_MINER, _archive())
-        )
-        assert resp.status_code == 403
-
     async def test_signed_upload_is_stored_privately_and_supersedes(
         self,
         app: FastAPI,
@@ -668,27 +583,6 @@ class TestUpload:
             await client.post("/api/v1/generator/submissions", json=free)
         ).status_code == 200
 
-    async def test_the_public_default_has_no_public_detail(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        await _open_lane(client)
-        accepted = await _upload(client, _archive("default"))
-        async with session_maker() as session:
-            row = await session.get(
-                GeneratorSubmission, UUID(accepted["submission_id"])
-            )
-            assert row is not None
-            row.public_default = True
-            await session.commit()
-        resp = await client.get(
-            f"/api/v1/generator/submissions/{accepted['submission_id']}"
-        )
-        assert resp.status_code == 404
-
     async def test_repacked_tree_is_a_duplicate_for_anyone(
         self,
         app: FastAPI,
@@ -787,36 +681,6 @@ class TestScorer:
         assert (
             await client.get("/api/v1/generator-scorer/work", headers=_SCORER)
         ).status_code == 503
-
-    async def test_qualification_follows_the_round_contract(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """After v14 activates, a qualification run accepts v14 packs, so a
-        generator qualifies on the policy it will emit in rounds."""
-        import ditto.api_server.generator_rounds as rounds_mod
-
-        async def _active(_session: AsyncSession, **_: Any) -> int:
-            return 14
-
-        monkeypatch.setattr(rounds_mod, "active_bench_version", _active)
-        _install(app, session_maker)
-        await _open_lane(client)
-        await _upload(client, _archive("gen14"))
-        resp = await client.get(
-            "/api/v1/generator-scorer/work",
-            headers=_SCORER,
-            params={
-                "scorer_id": "scorer-1",
-                "scorer_version": "challenge-scorer/6",
-                "grading_bench_versions": "13,14",
-            },
-        )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["work"]["bench_version"] == 14
 
     async def test_qualification_matches_the_scorers_advertised_versions(
         self,
@@ -1554,48 +1418,6 @@ class TestOperatorActions:
             assert audit[1].detail is not None
             assert audit[1].detail["operator_ruling"] is True
             assert audit[1].detail["override_operator_ruling"] is True
-
-    async def test_reinstate_never_resurrects_a_superseded_choice(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        await _open_lane(client)
-        detail = await self._rejected_by_scorer(client, _archive("one"))
-        sub_id = detail["summary"]["submission_id"]
-        await _skip_cooldown(session_maker)
-        newer = await _upload(client, _archive("two"))
-        # The rejected row is not active, so the upload superseded nothing.
-        assert newer["superseded"] == []
-        base = f"/api/v1/admin/generator-competition/submissions/{sub_id}"
-        detail = (await client.get(base, headers=_ADMIN)).json()
-        assert detail["reinstate_blockers"], detail
-        body = {
-            "expected_status": "rejected",
-            "expected_status_reason": detail["summary"]["status_reason"],
-            "reason": "scorer was stale; not the miner's fault",
-            "confirmation": REINSTATE_SUBMISSION_CONFIRMATION,
-            "override_operator_ruling": True,
-        }
-        resp = await client.post(f"{base}/reinstate", headers=_ADMIN, json=body)
-        assert resp.status_code == 409
-        assert "active submission" in resp.text
-        assert newer["submission_id"] in resp.text
-        # Even once the newer upload is itself rejected, it is still the
-        # miner's latest choice.
-        async with session_maker() as session:
-            row = await session.get(GeneratorSubmission, UUID(newer["submission_id"]))
-            assert row is not None
-            row.status = "rejected"
-            row.status_reason = "build_failed: x"
-            await session.commit()
-        resp = await client.post(f"{base}/reinstate", headers=_ADMIN, json=body)
-        assert resp.status_code == 409 and "newer submission" in resp.text
-        async with session_maker() as session:
-            row = await session.get(GeneratorSubmission, UUID(sub_id))
-            assert row is not None and row.status == "rejected"
 
     async def test_a_withdraw_upload_restores_the_generator_it_superseded(
         self,

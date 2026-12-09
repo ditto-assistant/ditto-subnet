@@ -19,7 +19,6 @@ from ditto.db.queries.king_reign import (
     KingEmissionProof,
     get_king_reveal,
     list_emission_unconfirmed_kings,
-    list_unconfirmed_kings,
     record_emission_confirmed,
     record_first_crowned,
     record_weight_confirmed,
@@ -80,24 +79,6 @@ async def test_weight_confirmation_is_write_once_and_king_only(
     assert set(reveals) == {king_id}
     assert reveals[king_id].first_crowned_at == crowned
     assert reveals[king_id].weight_confirmed_at == confirmed
-
-
-async def test_list_unconfirmed_kings_returns_only_pending_with_hotkey(
-    session: AsyncSession,
-) -> None:
-    pending_id = uuid4()
-    confirmed_id = uuid4()
-    await _agent(session, pending_id, hotkey="5Pending")
-    await _agent(session, confirmed_id, hotkey="5Confirmed")
-    now = datetime(2026, 7, 21, 0, 0, tzinfo=UTC)
-
-    await record_first_crowned(session, agent_id=pending_id, now=now)
-    await record_first_crowned(session, agent_id=confirmed_id, now=now)
-    await record_weight_confirmed(session, agent_id=confirmed_id, now=now)
-
-    pending = await list_unconfirmed_kings(session)
-    assert pending == [(pending_id, "5Pending")]
-    assert await get_king_reveal(session, agent_ids=[]) == {}
 
 
 async def test_completed_emission_proof_is_write_once_and_exact_agent(

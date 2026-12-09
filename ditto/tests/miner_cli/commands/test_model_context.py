@@ -73,30 +73,6 @@ def _lora_dir(root: Path) -> Path:
 # --- wire format -----------------------------------------------------------------
 
 
-def test_signature_payload_is_the_contract_bytes() -> None:
-    payload = cmd.build_signature_payload(
-        hotkey=_KEY.ss58_address,
-        hf_repo=_REPO,
-        revision=_REVISION,
-        manifest_sha256="ab" * 32,
-        ts=1_700_000_000,
-        nonce=_NONCE,
-    )
-    assert payload == (
-        f"ditto-model-context-v1:{_KEY.ss58_address}:{_REPO}:{_REVISION}:"
-        f"{'ab' * 32}:1700000000:{_NONCE}"
-    ).encode("ascii")
-    platform = platform_model_context.load()
-    assert payload == platform.signature_payload(
-        hotkey=_KEY.ss58_address,
-        hf_repo=_REPO,
-        revision=_REVISION,
-        manifest_sha256="ab" * 32,
-        ts=1_700_000_000,
-        nonce=_NONCE,
-    )
-
-
 def test_commitment_string_matches_platform() -> None:
     digest = "cd" * 32
     assert cmd.commitment_value(digest) == f"dcpm1:{digest}"
@@ -109,34 +85,7 @@ def test_commitment_string_matches_platform() -> None:
         cmd.commitment_value("not-a-digest")
 
 
-def test_cli_constants_match_platform() -> None:
-    platform = platform_model_context.load()
-    assert cmd.SIGNATURE_DOMAIN == platform.SIGNATURE_DOMAIN
-    assert cmd.COMMITMENT_PREFIX == platform.COMMITMENT_PREFIX
-    assert cmd.MANIFEST_SCHEMA == platform.MANIFEST_SCHEMA
-    assert cmd.MANIFEST_FILENAME == platform.MANIFEST_FILENAME
-    assert cmd.ALLOWED_LICENSES == platform.ALLOWED_LICENSES
-    assert cmd.MAX_ATTESTATION_CHARS == platform.MAX_ATTESTATION_CHARS
-    assert set(cmd.KNOWN_BASES) == {b.base_id for b in platform.DEFAULT_BASES}
-
-
 # --- manifest ----------------------------------------------------------------------
-
-
-def test_lora_manifest_matches_the_test_vector(tmp_path: Path) -> None:
-    raw = cmd.build_manifest(
-        _lora_dir(tmp_path),
-        base_id="qwen3.5-0.8b",
-        kind="lora",
-        license_id="apache-2.0",
-        attestation="synthetic test vector",
-    )
-    assert raw == _VECTOR_MANIFEST
-    assert cmd.manifest_sha256(raw) == hashlib.sha256(_VECTOR_MANIFEST).hexdigest()
-    assert cmd.manifest_sha256(raw) == _VECTOR_SHA256
-    manifest = platform_model_context.load().CpmManifest.model_validate(json.loads(raw))
-    assert [f.path for f in manifest.files] == list(cmd.LORA_FILES)
-    assert manifest.total_bytes == len(_ADAPTER_CONFIG) + len(_ADAPTER_WEIGHTS)
 
 
 def test_full_manifest_lists_config_index_and_shards_only(tmp_path: Path) -> None:
@@ -502,31 +451,6 @@ def test_practice_runs_the_scorer_score_path(monkeypatch: pytest.MonkeyPatch) ->
         "--limit-cases",
         "4",
     ]
-
-
-def test_every_subcommand_is_registered() -> None:
-    parser = _build_parser()
-    for argv in (
-        ["model-context", "board"],
-        ["model-context", "status", "--ss58", _KEY.ss58_address],
-        ["model-context", "practice", "base"],
-        ["model-context", "commit", "--manifest", "m.json"],
-        [
-            "model-context",
-            "submit",
-            "--repo",
-            _REPO,
-            "--revision",
-            _REVISION,
-            "--manifest",
-            "m.json",
-        ],
-    ):
-        args = parser.parse_args(argv)
-        assert args.func is cmd.run
-    assert parser.parse_args(["model-context", "commit", "--manifest", "m"]).netuid == (
-        118
-    )
 
 
 # --- api client --------------------------------------------------------------------

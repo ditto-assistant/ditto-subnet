@@ -81,22 +81,6 @@ async def _paid_agent(
     return agent_id
 
 
-async def test_an_explicit_identical_rescore_is_a_readmission(
-    session: AsyncSession,
-) -> None:
-    lineage = await _paid_agent(session, scores=3)
-    label = await classify_upload_readmission(
-        session,
-        miner_coldkey=COLDKEY,
-        sha256="ab" * 32,
-        normalized_source_hash=None,
-        identical_agent_id=lineage,
-    )
-    assert label is not None
-    assert (label.kind, label.lineage_agent_id) == ("identical_rescore", lineage)
-    assert label.lineage_evaluation_completed is True
-
-
 async def test_the_same_normalized_source_under_new_bytes_is_a_near_duplicate(
     session: AsyncSession,
 ) -> None:

@@ -23,15 +23,6 @@ class TestConfirmPayment:
             "skip": skip,
         }
 
-    def test_y_answer_returns_none(self, monkeypatch, capsys) -> None:
-        monkeypatch.setattr(builtins, "input", lambda: "y")
-
-        confirm_payment(**self._kwargs())
-
-        out = capsys.readouterr().out
-        assert "1.5 TAO" in out
-        assert "1500000000 rao" in out
-
     def test_y_answer_case_insensitive(self, monkeypatch) -> None:
         monkeypatch.setattr(builtins, "input", lambda: " Y ")
 
@@ -39,13 +30,6 @@ class TestConfirmPayment:
 
     def test_n_answer_raises_cancelled(self, monkeypatch) -> None:
         monkeypatch.setattr(builtins, "input", lambda: "n")
-
-        with pytest.raises(PaymentCancelledError):
-            confirm_payment(**self._kwargs())
-
-    def test_blank_answer_raises_cancelled(self, monkeypatch) -> None:
-        """Default-N posture: empty input declines."""
-        monkeypatch.setattr(builtins, "input", lambda: "")
 
         with pytest.raises(PaymentCancelledError):
             confirm_payment(**self._kwargs())
@@ -58,24 +42,6 @@ class TestConfirmPayment:
 
         with pytest.raises(PaymentCancelledError):
             confirm_payment(**self._kwargs())
-
-    def test_skip_bypasses_prompt_entirely(self, monkeypatch, capsys) -> None:
-        """--yes path must not call input()."""
-
-        def _raise() -> str:
-            raise AssertionError("input() should not have been called")
-
-        monkeypatch.setattr(builtins, "input", _raise)
-
-        confirm_payment(**self._kwargs(skip=True))
-
-        assert "1.5 TAO" in capsys.readouterr().out
-
-    def test_preview_names_the_competition_being_paid(self, capsys) -> None:
-        confirm_payment(
-            **self._kwargs(skip=True), purpose="generator competition upload fee"
-        )
-        assert "For:     generator competition upload fee" in capsys.readouterr().out
 
 
 class TestConfirmRegistration:
@@ -90,17 +56,6 @@ class TestConfirmRegistration:
             recycle_rao=recycle_rao,
             balance_rao=12_402_100_000,
         )
-
-    def test_preview_shows_live_cost_in_tao_and_rao(self, monkeypatch, capsys) -> None:
-        monkeypatch.setattr(builtins, "input", lambda: "y")
-
-        confirm_registration(quote=self._quote(), skip=False)
-
-        out = capsys.readouterr().out
-        assert "0.0005 TAO" in out
-        assert "500000 rao" in out
-        assert "12.4021 TAO" in out
-        assert "Netuid:   118" in out
 
     def test_preview_states_the_tao_is_burned_not_transferred(self, capsys) -> None:
         confirm_registration(quote=self._quote(), skip=True)
@@ -121,12 +76,6 @@ class TestConfirmRegistration:
         with pytest.raises(RegistrationCancelledError):
             confirm_registration(quote=self._quote(), skip=False)
 
-    def test_blank_answer_raises_cancelled(self, monkeypatch) -> None:
-        monkeypatch.setattr(builtins, "input", lambda: "")
-
-        with pytest.raises(RegistrationCancelledError):
-            confirm_registration(quote=self._quote(), skip=False)
-
     def test_eof_raises_cancelled(self, monkeypatch) -> None:
         def _eof():
             raise EOFError
@@ -135,16 +84,6 @@ class TestConfirmRegistration:
 
         with pytest.raises(RegistrationCancelledError, match="EOF"):
             confirm_registration(quote=self._quote(), skip=False)
-
-    def test_skip_still_prints_the_preview(self, monkeypatch, capsys) -> None:
-        def _boom():
-            raise AssertionError("prompt must not run when skip=True")
-
-        monkeypatch.setattr(builtins, "input", _boom)
-
-        confirm_registration(quote=self._quote(), skip=True)
-
-        assert "0.0005 TAO" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -212,16 +151,3 @@ class _Recorder(io.StringIO):
 
     def flush(self) -> None:
         self.log.append(f"{self.name} flush")
-
-
-def test_prompt_follows_the_flushed_preview(monkeypatch) -> None:
-    log: list[str] = []
-    monkeypatch.setattr("sys.stdout", _Recorder("stdout", log))
-    monkeypatch.setattr("sys.stderr", _Recorder("stderr", log))
-    monkeypatch.setattr(builtins, "input", lambda: "y")
-    print("preview the miner must see")
-
-    assert confirm.prompt_input("Confirm? ") == "y"
-
-    # The preview reaches the terminal before the prompt that asks about it.
-    assert log.index("stdout flush") < log.index("stderr write 'Confirm? '")

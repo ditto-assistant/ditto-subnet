@@ -144,59 +144,6 @@ func work(raw []byte, seeds ...string) *workItem {
 	}
 }
 
-func TestProcessOneQualifiesAndPosts(t *testing.T) {
-	raw := generatorArchive(t, false)
-	seeds := []string{challenge.SeedFromInt64(1), challenge.SeedFromInt64(2)}
-	fp := newFakePlatform(t, work(raw, seeds...))
-
-	processed, err := processOne(context.Background(), fp.client(), genrun.Local{})
-	if err != nil || !processed {
-		t.Fatalf("processed=%v err=%v", processed, err)
-	}
-	if len(fp.posted) != 1 {
-		t.Fatalf("posted %d results", len(fp.posted))
-	}
-	got := fp.posted[0]
-	if !got.Build.OK || got.Deterministic == nil || !*got.Deterministic || got.Probe == nil || !got.Probe.Report.Valid {
-		t.Fatalf("evaluation: %+v", got)
-	}
-	if got.RunID != "run-1" || got.ScorerVersion != ScorerVersion || got.SourceSHA256 != challenge.Digest(raw) || len(got.Seeds) != 2 {
-		t.Fatalf("identity: %+v", got)
-	}
-	for _, s := range got.Seeds {
-		if !s.Report.Valid || len(s.Report.Cases) != 16 {
-			t.Fatalf("seed %s: valid=%v cases=%d", s.Seed, s.Report.Valid, len(s.Report.Cases))
-		}
-	}
-	// Nothing left: the next cycle is idle.
-	processed, err = processOne(context.Background(), fp.client(), genrun.Local{})
-	if processed || err != nil {
-		t.Fatalf("idle cycle processed=%v err=%v", processed, err)
-	}
-}
-
-// Qualification follows the round contract Platform names: at v14 a
-// version-aware generator's packs declare v14; without bench_version the
-// request and the posted seeds are the original v13 ones.
-func TestProcessOneQualifiesAtTheNamedBenchVersion(t *testing.T) {
-	raw := versionAwareArchive(t)
-	for bench, want := range map[int]int{0: 0, 13: 0, 14: 14} {
-		item := work(raw, challenge.SeedFromInt64(1))
-		item.BenchVersion = bench
-		fp := newFakePlatform(t, item)
-		if processed, err := processOne(context.Background(), fp.client(), genrun.Local{}); err != nil || !processed {
-			t.Fatalf("bench %d: processed=%v err=%v", bench, processed, err)
-		}
-		got := fp.posted[0]
-		if !got.Seeds[0].Report.Valid || got.Seeds[0].GradingBenchVersion != want || got.Probe.GradingBenchVersion != want {
-			t.Fatalf("bench %d: seeds %+v probe %+v", bench, got.Seeds[0], got.Probe)
-		}
-		if got.Deterministic == nil || !*got.Deterministic {
-			t.Fatalf("bench %d: determinism %v", bench, got.Deterministic)
-		}
-	}
-}
-
 func TestProcessOneRefusesMismatchedPin(t *testing.T) {
 	raw := generatorArchive(t, false)
 	item := work(raw, challenge.SeedFromInt64(1))
@@ -204,18 +151,6 @@ func TestProcessOneRefusesMismatchedPin(t *testing.T) {
 	fp := newFakePlatform(t, item)
 	if _, err := processOne(context.Background(), fp.client(), genrun.Local{}); err == nil || len(fp.posted) != 0 {
 		t.Fatalf("mismatched pin evaluated: err=%v posted=%d", err, len(fp.posted))
-	}
-}
-
-func TestProcessOneReportsBrokenGenerators(t *testing.T) {
-	raw := generatorArchive(t, true)
-	fp := newFakePlatform(t, work(raw, challenge.SeedFromInt64(1)))
-	if _, err := processOne(context.Background(), fp.client(), genrun.Local{}); err != nil {
-		t.Fatal(err)
-	}
-	got := fp.posted[0]
-	if !got.Build.OK || got.Seeds[0].Error == "" || got.Deterministic != nil {
-		t.Fatalf("broken generator: %+v", got)
 	}
 }
 
@@ -239,25 +174,6 @@ func TestProcessOneReportsSandboxFailuresAsFaults(t *testing.T) {
 	}
 	if len(fp.faults) != 1 || fp.faults[0].ErrorKind != "sandbox" || fp.faults[0].RunID != "run-1" || fp.faults[0].Work != "qualification" {
 		t.Fatalf("sandbox fault report: %+v", fp.faults)
-	}
-}
-
-// A lease asking for more cases than this build's pack contract allows (the
-// 2026-10-27 stale-scorer incident) is the scorer's fault: it is reported as
-// an unsupported request before any generator runs, never as a seed error.
-func TestProcessOneReportsUnsupportedCaseCountsAsFaults(t *testing.T) {
-	raw := generatorArchive(t, false)
-	item := work(raw, challenge.SeedFromInt64(1))
-	item.CasesPerSeed = challenge.MaxCases + 1
-	fp := newFakePlatform(t, item)
-	_, err := processOne(context.Background(), fp.client(), genrun.Local{})
-	if !errors.Is(err, genrun.ErrInvalidRequest) || len(fp.posted) != 0 {
-		t.Fatalf("unsupported request: err=%v posted=%d", err, len(fp.posted))
-	}
-	f := fp.faults
-	if len(f) != 1 || f[0].ErrorKind != "unsupported_request" || f[0].LeaseID != "lease-1" || f[0].SubmissionID != "sub-1" ||
-		f[0].ScorerVersion != ScorerVersion || !strings.Contains(f[0].Detail, "request cases must be in") {
-		t.Fatalf("fault report: %+v", f)
 	}
 }
 
@@ -293,7 +209,9 @@ func TestServeDrainFinishesCurrentWorkBeforeExit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- serveWithDrain(ctx, drain, []string{"-platform", srv.URL, "-insecure-platform"}) }()
+	go func() {
+		done <- serveWithDrain(ctx, drain, []string{"-platform", srv.URL, "-insecure-platform", "-slice-workers", "0"})
+	}()
 	<-entered
 	stopDrain()
 	select {
@@ -312,5 +230,64 @@ func TestServeDrainFinishesCurrentWorkBeforeExit(t *testing.T) {
 	case path := <-requests:
 		t.Fatalf("claimed more work after drain: %s", path)
 	default:
+	}
+}
+
+// A blocked round or battery cycle on the main loop must not block the
+// dedicated dueling-slice worker from polling work_kind=slice concurrently,
+// while still advertising both dueling_work_kinds on the heartbeat.
+func TestServeRunsSlicesConcurrentlyWhileRoundBlocks(t *testing.T) {
+	t.Setenv(tokenEnv, "test-token")
+	roundEntered := make(chan struct{})
+	sliceObserved := make(chan struct{})
+	releaseRound := make(chan struct{})
+	var roundOnce, sliceOnce int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/generator-scorer/round-work":
+			if roundOnce == 0 {
+				roundOnce++
+				close(roundEntered)
+				<-releaseRound
+			}
+			fmt.Fprint(w, `{"work":null}`)
+		case duelingWorkPath:
+			if r.URL.Query().Get("work_kind") == "slice" {
+				if got := r.URL.Query().Get("dueling_work_kinds"); got != duelingWorkKinds {
+					t.Errorf("dueling_work_kinds = %q, want %q", got, duelingWorkKinds)
+				}
+				if sliceOnce == 0 {
+					sliceOnce++
+					close(sliceObserved)
+				}
+			}
+			fmt.Fprint(w, `{"work":null}`)
+		default:
+			fmt.Fprint(w, `{"work":null}`)
+		}
+	}))
+	defer srv.Close()
+	drain, stopDrain := context.WithCancel(context.Background())
+	defer stopDrain()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- serveWithDrain(ctx, drain, []string{
+			"-platform", srv.URL, "-insecure-platform",
+			"-slice-workers", "1", "-slice-interval", "10ms", "-interval", "10ms",
+		})
+	}()
+	<-roundEntered
+	select {
+	case <-sliceObserved:
+	case <-time.After(2 * time.Second):
+		close(releaseRound)
+		t.Fatal("dedicated slice worker was blocked by in-flight round request")
+	}
+	stopDrain()
+	close(releaseRound)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

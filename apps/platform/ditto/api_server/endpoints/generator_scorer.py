@@ -39,7 +39,7 @@ import base64
 import logging
 import secrets
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -568,9 +568,18 @@ async def post_round_score(
 
 @router.get("/dueling-work", response_model=DuelingWorkResponse)
 async def lease_dueling(
-    request: Request, _scorer: ScorerDep, session: SessionDep, capability: CapabilityDep
+    request: Request,
+    _scorer: ScorerDep,
+    session: SessionDep,
+    capability: CapabilityDep,
+    work_kind: Annotated[Literal["slice", "battery"] | None, Query()] = None,
 ) -> DuelingWorkResponse:
-    """Lease a dueling slice preparation (first) or season battery, if any."""
+    """Lease a dueling slice preparation (first) or season battery, if any.
+
+    When ``work_kind`` is passed, only that kind is leased while the scorer's
+    full ``dueling_work_kinds`` capability is still recorded on the heartbeat,
+    letting dedicated slice workers run concurrently with long batteries.
+    """
     now = datetime.now(UTC)
     await _heartbeat(session, capability, poll="dueling", now=now)
     kinds = frozenset(
@@ -578,6 +587,8 @@ async def lease_dueling(
         for kind in (capability.dueling_work_kinds if capability else None) or ()
         if kind in DUELING_WORK_KINDS
     )
+    if work_kind is not None:
+        kinds = kinds & frozenset({work_kind})
     resolved = await load_settings(session)
     try:
         work = await lease_dueling_work(

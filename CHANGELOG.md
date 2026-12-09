@@ -2,6 +2,183 @@
 
 <!-- version list -->
 
+## v0.529.0 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Release generator sources on first-season embargo
+  ([#3729](https://github.com/ditto-assistant/ditto-subnet/pull/3729),
+  [`fad81aa`](https://github.com/ditto-assistant/ditto-subnet/commit/fad81aa5c59df86b9e1bb0c8d6e3cad89df7cb10))
+
+- **scorer**: Drop timed-out tool cases and identity placeholder at v20
+  ([#3695](https://github.com/ditto-assistant/ditto-subnet/pull/3695),
+  [`2abf770`](https://github.com/ditto-assistant/ditto-subnet/commit/2abf77004fc0f9cf4e3a5ba6643cbddd043346dd))
+
+- **starter-kit**: Match the validator's claim-span normaliser in local gate replay
+  ([#2837](https://github.com/ditto-assistant/ditto-subnet/pull/2837),
+  [`a5d0477`](https://github.com/ditto-assistant/ditto-subnet/commit/a5d04774ecd30847aa804d3c82e313946f40afa2))
+
+### Features
+
+- **platform,backroom**: Flag slow and lease-dropping validators
+  ([#3696](https://github.com/ditto-assistant/ditto-subnet/pull/3696),
+  [`b76fc4c`](https://github.com/ditto-assistant/ditto-subnet/commit/b76fc4ce0451081d4338a010e684d8faf9e6adc4))
+
+
+## v0.528.5 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Refresh expired-season scores when an agent finalizes across a 3-season gap
+  ([#3728](https://github.com/ditto-assistant/ditto-subnet/pull/3728),
+  [`861e7d8`](https://github.com/ditto-assistant/ditto-subnet/commit/861e7d8be738dec7bf2eb6b64e1991fe4f987ef2))
+
+
+## v0.528.4 (2026-12-08)
+
+### Performance Improvements
+
+- **dueling**: Pre-skip promoted pending rotation slices and make priority promotion atomic
+  ([#3727](https://github.com/ditto-assistant/ditto-subnet/pull/3727),
+  [`0487540`](https://github.com/ditto-assistant/ditto-subnet/commit/0487540d72585e2ad0ba272b65e08420da238135))
+
+
+## v0.528.3 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Prioritize live slice leases, eliminate rotation head-of-line blocking, and prewarm
+  rotation retests ([#3726](https://github.com/ditto-assistant/ditto-subnet/pull/3726),
+  [`74b30a2`](https://github.com/ditto-assistant/ditto-subnet/commit/74b30a2f8796da035f691b0de3e167c7baf7daaf))
+
+### Performance Improvements
+
+- **aws-fast-executor**: Enable vLLM Triton GatedDeltaNet kernel in CPM server
+  ([#3725](https://github.com/ditto-assistant/ditto-subnet/pull/3725),
+  [`227b79c`](https://github.com/ditto-assistant/ditto-subnet/commit/227b79c815b32d16fb52c2964e8a20dadb34e695))
+
+
+## v0.528.2 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Eliminate 26x pack-validation bottleneck, closed-season slice deadlock, and
+  empty-board rotation ([#3724](https://github.com/ditto-assistant/ditto-subnet/pull/3724),
+  [`e9ffbdc`](https://github.com/ditto-assistant/ditto-subnet/commit/e9ffbdc6943402588e5c0e0b7918e0091deb46e1))
+
+
+## v0.528.1 (2026-12-07)
+
+### Performance Improvements
+
+- **scoring**: Parallelize challenge-scorer and pre-warm dueling slices
+  ([#3720](https://github.com/ditto-assistant/ditto-subnet/pull/3720),
+  [`6729517`](https://github.com/ditto-assistant/ditto-subnet/commit/672951724613a596d74bbecd2d67fb7c611c0513))
+
+
+## v0.528.0 (2026-12-07)
+
+### Bug Fixes
+
+- **challenge**: Disable HTML escaping in dataset encoding and restore v13 contract vector tests
+  ([#3719](https://github.com/ditto-assistant/ditto-subnet/pull/3719),
+  [`145075b`](https://github.com/ditto-assistant/ditto-subnet/commit/145075bd3a72fa30b15f0b95f6ce6a5b30c76168))
+
+### Chores
+
+- **tests**: Prune redundant and dead tests across subnet suites
+  ([#3718](https://github.com/ditto-assistant/ditto-subnet/pull/3718),
+  [`7be875d`](https://github.com/ditto-assistant/ditto-subnet/commit/7be875d5b1389ceb7bd43d216b1b91959a776d5c))
+
+### Features
+
+- **aws-fast-executor**: Upgrade CPM span packer to v2-r16-warm
+  ([#3717](https://github.com/ditto-assistant/ditto-subnet/pull/3717),
+  [`b7a94ba`](https://github.com/ditto-assistant/ditto-subnet/commit/b7a94baa0294b6a68756791214fa1d595dba26a5))
+
+
+## v0.527.0 (2026-12-05)
+
+### Bug Fixes
+
+- **screener**: Retry transient Platform faults on post-claim artifact, lineage, revision, and
+  receipt calls ([#3707](https://github.com/ditto-assistant/ditto-subnet/pull/3707),
+  [`7228644`](https://github.com/ditto-assistant/ditto-subnet/commit/7228644116915775beb4829bed4d8cfc5fe9cbf5))
+
+### Features
+
+- **infra**: Serve DocPointer v2 (4B) and Tools Head v2 (0.6B) on aws-fast-executor
+  ([#3706](https://github.com/ditto-assistant/ditto-subnet/pull/3706),
+  [`7b84ab1`](https://github.com/ditto-assistant/ditto-subnet/commit/7b84ab1e78788b8649f25c2856770e5b07280f6e))
+
+
+## v0.526.2 (2026-12-05)
+
+### Bug Fixes
+
+- **platform**: Prefer ready dueling slices in active and fresh queue dispatch
+  ([#3704](https://github.com/ditto-assistant/ditto-subnet/pull/3704),
+  [`30de652`](https://github.com/ditto-assistant/ditto-subnet/commit/30de65230c139a79f8c195f4bff016ff8f52b373))
+
+### Documentation
+
+- Add SN118 product-harvest Wave 3 addendum (2026-12-05)
+  ([#3705](https://github.com/ditto-assistant/ditto-subnet/pull/3705),
+  [`895cc31`](https://github.com/ditto-assistant/ditto-subnet/commit/895cc31b5402963842c1398b8cdb7b455ef22132))
+
+
+## v0.526.1 (2026-12-05)
+
+### Bug Fixes
+
+- **platform**: Coalesce efficiency watermark checks, fix multi-era transcript 500, and prefer ready
+  dueling slices ([#3703](https://github.com/ditto-assistant/ditto-subnet/pull/3703),
+  [`5a6c7e7`](https://github.com/ditto-assistant/ditto-subnet/commit/5a6c7e7f0e4172de23cf09aa1eb97d310be6a7e7))
+
+
+## v0.526.0 (2026-12-05)
+
+### Documentation
+
+- **research**: Add SN118 local-model product bridge contract [DITTO-3569]
+  ([#3701](https://github.com/ditto-assistant/ditto-subnet/pull/3701),
+  [`8dbfd79`](https://github.com/ditto-assistant/ditto-subnet/commit/8dbfd799c773007d9eefeee55cec53ee56b52985))
+
+### Features
+
+- **inference**: Add miner-billed POST /seed via linked Ditto credits (SN-508)
+  ([#3702](https://github.com/ditto-assistant/ditto-subnet/pull/3702),
+  [`51f13e7`](https://github.com/ditto-assistant/ditto-subnet/commit/51f13e78c522d503faa74f243164f3e3a58a569d))
+
+
+## v0.525.3 (2026-12-05)
+
+### Bug Fixes
+
+- **platform**: Preview validator queue against open rollout desired version instead of active
+  version ([#3700](https://github.com/ditto-assistant/ditto-subnet/pull/3700),
+  [`7c964aa`](https://github.com/ditto-assistant/ditto-subnet/commit/7c964aadec45aac59d88c5b3817cf5c6b21486e2))
+
+
+## v0.525.2 (2026-12-05)
+
+### Bug Fixes
+
+- **backroom,platform**: Preserve dueling_season in rollout control schema and prioritize public
+  default generator qualification
+  ([#3699](https://github.com/ditto-assistant/ditto-subnet/pull/3699),
+  [`d65911e`](https://github.com/ditto-assistant/ditto-subnet/commit/d65911e1a94a3543a36989fc518b1ef566f7420a))
+
+
+## v0.525.1 (2026-12-05)
+
+### Bug Fixes
+
+- **platform,backroom**: Fail fast on dueling leases before dataset generation and accept v14
+  verification receipts ([#3698](https://github.com/ditto-assistant/ditto-subnet/pull/3698),
+  [`510456c`](https://github.com/ditto-assistant/ditto-subnet/commit/510456c9eb8cc5cb8730024a084ab85f2e596e5a))
+
+
 ## v0.525.0 (2026-12-04)
 
 ### Bug Fixes

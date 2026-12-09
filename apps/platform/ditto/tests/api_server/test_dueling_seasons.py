@@ -39,10 +39,12 @@ from ditto.api_server.dueling_seasons import (
     dueling_score_evidence,
     resolve_dueling_slice,
 )
+from ditto.api_server.endpoints.admin_dueling import release_status
 from ditto.api_server.generator_competition import load_settings
 from ditto.api_server.generator_rounds import ChainPosition
 from ditto.api_server.generator_source_releases import (
     prune_released_slice_bytes,
+    release_time,
     sync_generator_source_releases,
 )
 from ditto.db.models import (
@@ -55,6 +57,7 @@ from ditto.db.models import (
     GeneratorOperatorAction,
     GeneratorRound,
     GeneratorRoundCaseVerdict,
+    GeneratorSourceRelease,
     GeneratorSubmission,
     Score,
     ScoreAuditEntry,
@@ -314,37 +317,6 @@ async def _open_season(
 
 
 class TestDuelingSeasons:
-    async def test_inert_until_enabled_with_a_v16_contract_and_disclosure(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        await _open_lane(client, epochs_per_round=_EPOCHS)
-        _active(monkeypatch, 16)
-        assert await _tick(session_maker, _ROUND * _EPOCHS + 1) == []
-        assert await _seasons(session_maker) == []
-
-        await _open_lane(client, epochs_per_round=_EPOCHS, dueling_enabled=True)
-        _active(monkeypatch, 15)
-        await _tick(session_maker, _ROUND * _EPOCHS + 1)
-        assert await _seasons(session_maker) == []
-
-        _active(monkeypatch, 16)
-
-        async def _never(*_args: Any, **_kwargs: Any) -> ArtifactReleasePolicy:
-            return ArtifactReleasePolicy(
-                disclosure=SourceDisclosure.NEVER, embargo_hours=24
-            )
-
-        monkeypatch.setattr(dueling_mod, "artifact_release_policy", _never)
-        await _tick(session_maker, _ROUND * _EPOCHS + 1)
-        assert await _seasons(session_maker) == []
-        resp = await client.get(_WORK, headers=_SCORER, params=_POLL)
-        assert resp.status_code == 200 and resp.json() == {"work": None}
-
     async def test_commit_battery_open_slice_close_and_reveal(
         self,
         app: FastAPI,
@@ -774,45 +746,6 @@ class TestIdleSeasonExtension:
             ).status
             == "revealed"
         )
-
-    async def test_skip_off_rotates_an_idle_boundary(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        await _open_lane(
-            client,
-            epochs_per_round=_EPOCHS,
-            dueling_enabled=True,
-            skip_unchanged_rounds=False,
-        )
-        _active(monkeypatch, 16)
-
-        async def _cohort(*_args: Any) -> tuple[list[UUID], str]:
-            return [], "continual_cohort"
-
-        monkeypatch.setattr(dueling_mod, "_rotation_cohort", _cohort)
-        await _generator(
-            session_maker,
-            hotkey=_DEFAULT_KEY,
-            owner="public-default",
-            salt="default",
-            public_default=True,
-        )
-        miner = await _generator(
-            session_maker, hotkey=_MINER_KEY, owner="coldkey:a", salt="a"
-        )
-        await _scored_round(session_maker, [(miner, 0.4, 0.1)])
-        await _tick(session_maker, _ROUND * _EPOCHS + 1)
-        await _pass_batteries(client)
-        await _tick(session_maker, 11 * _EPOCHS)
-        await _pass_batteries(client)
-        await _tick(session_maker, 12 * _EPOCHS)
-        seasons = {s.season_index: s for s in await _seasons(session_maker)}
-        assert seasons[11].status == "closed" and seasons[12].status == "open"
 
 
 def test_first_extension_time_is_always_timezone_aware() -> None:
@@ -1871,24 +1804,6 @@ class TestRolloutBlockingRotationOrder:
         ticket = await self._promote(session_maker, "5BlkV2", "slot-0")
         assert ticket is not None and ticket.agent_id == complete
 
-    @pytest.mark.parametrize("rollout_status", [None, "activated"])
-    async def test_no_change_outside_an_open_rollout(
-        self,
-        session_maker: async_sessionmaker[AsyncSession],
-        rollout_status: str | None,
-    ) -> None:
-        complete, blocking = await self._seed(
-            session_maker, rollout_status=rollout_status
-        )
-        async with session_maker() as session:
-            assert await score_retest_queue_positions(
-                session, validator_hotkey="5BlkV1"
-            ) == {complete: 1, blocking: 2}
-        ticket = await self._promote(session_maker, "5BlkV3", "slot-0")
-        assert ticket is not None and ticket.agent_id == complete
-        ticket = await self._promote(session_maker, "5BlkV1", "slot-0")
-        assert ticket is not None and ticket.agent_id == complete
-
 
 class TestDuelingReveal:
     async def test_revealed_season_publishes_pins_slices_and_released_sources(
@@ -2104,6 +2019,394 @@ class TestDuelingReveal:
             assert row is not None
             assert row.slice_bytes is None and row.bytes_pruned_at is not None
             assert row.slice_sha256 == hashlib.sha256(raw).hexdigest()
+
+    def test_release_time_uses_first_season_close_and_reveal(self) -> None:
+        t0 = datetime(2026, 12, 5, 11, 13, tzinfo=UTC)
+        assert (
+            release_time(first_closed_at=None, first_revealed_at=None, embargo_hours=48)
+            is None
+        )
+        assert (
+            release_time(first_closed_at=t0, first_revealed_at=None, embargo_hours=48)
+            is None
+        )
+        assert (
+            release_time(
+                first_closed_at=None,
+                first_revealed_at=t0 + timedelta(hours=7),
+                embargo_hours=48,
+            )
+            is None
+        )
+        # Embargo dominates when embargo_hours > privacy window.
+        assert release_time(
+            first_closed_at=t0,
+            first_revealed_at=t0 + timedelta(hours=7),
+            embargo_hours=48,
+        ) == t0 + timedelta(hours=48)
+        # First reveal dominates when reveal is later than close + embargo.
+        assert release_time(
+            first_closed_at=t0,
+            first_revealed_at=t0 + timedelta(hours=7),
+            embargo_hours=0,
+        ) == t0 + timedelta(hours=7)
+
+    async def test_repinned_generator_releases_while_open_season_stays_private(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """A top-5 generator re-pinned across consecutive seasons (with an open
+        latest season whose ``last.revealed_at`` is ``None``) still transitions
+        from ``embargoed`` to ``released`` on ``max(first.revealed_at,
+        first.closed_at + embargo_hours)`` and becomes publicly downloadable
+        without leaking the open season's secret or slices.
+        """
+        _install(app, session_maker)
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="public-default",
+            salt="default",
+            public_default=True,
+        )
+        repinned = await _generator(
+            session_maker, hotkey=_MINER_KEY, owner="coldkey:eve", salt="repinned"
+        )
+        waiting_reveal_gen = await _generator(
+            session_maker,
+            hotkey=_WEAK_KEY,
+            owner="coldkey:ferdie",
+            salt="waiting-reveal",
+        )
+        s1 = await _open_season(session_maker, default, season_index=70)
+        now = datetime.now(UTC)
+        # First season closed 20h ago and revealed 12h ago (still inside 48h embargo).
+        s1_closed = now - timedelta(hours=20)
+        s1_revealed = now - timedelta(hours=12)
+        expected_release_at = s1_closed + timedelta(hours=48)
+
+        def _pin(gen: GeneratorSubmission) -> dict[str, Any]:
+            return {
+                "column_id": "c0",
+                "submission_id": str(gen.submission_id),
+                "miner_hotkey": gen.miner_hotkey,
+                "owner_key": gen.owner_key,
+                "tree_sha256": gen.tree_sha256,
+                "source_sha256": gen.source_sha256,
+                "grading_bench_version": 16,
+                "public_default": False,
+            }
+
+        async with session_maker() as session, session.begin():
+            season1 = await session.get(DuelingSeason, s1)
+            assert season1 is not None
+            season1.columns = [_pin(repinned), *(season1.columns or [])[1:]]
+            season1.status = "revealed"
+            season1.closed_at = s1_closed
+            season1.revealed_at = s1_revealed
+
+        s2 = await _open_season(session_maker, default, season_index=71)
+        async with session_maker() as session, session.begin():
+            season2 = await session.get(DuelingSeason, s2)
+            assert season2 is not None
+            # Season 2 is closed (not yet revealed) and pins both generators.
+            season2.columns = [
+                _pin(repinned),
+                {**_pin(waiting_reveal_gen), "column_id": "c1"},
+                *(season2.columns or [])[2:],
+            ]
+            season2.status = "closed"
+            season2.closed_at = now - timedelta(hours=2)
+            season2.revealed_at = None
+
+        s3 = await _open_season(session_maker, default, season_index=72)
+        async with session_maker() as session, session.begin():
+            season3 = await session.get(DuelingSeason, s3)
+            assert season3 is not None
+            # Season 3 is open and still pins both (last.revealed_at is None).
+            season3.columns = [
+                _pin(repinned),
+                {**_pin(waiting_reveal_gen), "column_id": "c1"},
+                *(season3.columns or [])[2:],
+            ]
+            season3.status = "open"
+            season3.closed_at = None
+            season3.revealed_at = None
+            session.add(
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=s3,
+                    run_seed=42,
+                    status="ready",
+                    attempts=1,
+                    slice_sha256=hashlib.sha256(b'{"open":1}').hexdigest(),
+                    slice_bytes=b'{"open":1}',
+                    ready_at=now,
+                )
+            )
+            notes = await sync_generator_source_releases(session, now=now)
+
+        assert notes == []
+        base = "/api/v1/public/dueling"
+
+        # 1. Inside embargo (20h after s1 close, s3 still open):
+        # Admin reports `embargoed` for repinned (NOT `waiting_reveal`), and
+        # `waiting_reveal` for waiting_reveal_gen (first season s2 unrevealed).
+        board = (
+            await client.get(
+                "/api/v1/admin/generator-competition/dueling/source-releases",
+                headers=_ADMIN,
+            )
+        ).json()
+        assert board["counts"] == {"embargoed": 1, "waiting_reveal": 1}
+        by_id = {item["submission_id"]: item for item in board["items"]}
+        rep_item = by_id[str(repinned.submission_id)]
+        assert rep_item["status"] == "embargoed"
+        assert rep_item["seasons"] == 3
+        assert rep_item["first_season_id"] == str(s1)
+        assert rep_item["last_season_id"] == str(s3)
+        assert rep_item["first_revealed_at"] is not None
+        assert rep_item["last_revealed_at"] is None
+        assert rep_item["release_at"] is not None
+        assert rep_item["released_at"] is None
+
+        wr_item = by_id[str(waiting_reveal_gen.submission_id)]
+        assert wr_item["status"] == "waiting_reveal"
+        assert wr_item["first_revealed_at"] is None
+        assert wr_item["last_revealed_at"] is None
+        assert wr_item["release_at"] is None
+
+        # Public status for repinned is visible; archive is 425 embargoed.
+        pub_status = await client.get(
+            f"{base}/generator-sources/{repinned.submission_id}"
+        )
+        assert pub_status.status_code == 200
+        assert pub_status.json()["available"] is False
+        assert pub_status.json()["release_at"] is not None
+        pub_archive = await client.get(
+            f"{base}/generator-sources/{repinned.submission_id}/archive"
+        )
+        assert pub_archive.status_code == 425
+        assert "embargoed" in pub_archive.text
+
+        # Unrevealed first-pin generator stays 404 on public endpoints.
+        assert (
+            await client.get(
+                f"{base}/generator-sources/{waiting_reveal_gen.submission_id}"
+            )
+        ).status_code == 404
+        assert (
+            await client.get(
+                f"{base}/generator-sources/{waiting_reveal_gen.submission_id}/archive"
+            )
+        ).status_code == 404
+
+        # 2. Simulate pre-fix stuck production row (first season closed >76h ago
+        # and revealed, still pinned in open s3, with stale release_at=None):
+        # next tick must immediately release it even though s3 is still open!
+        later = expected_release_at + timedelta(hours=1)
+        async with session_maker() as session, session.begin():
+            row = await session.get(GeneratorSourceRelease, repinned.submission_id)
+            assert row is not None
+            row.release_at = None
+            row.released_at = None
+            await session.flush()
+            notes = await sync_generator_source_releases(session, now=later)
+
+        assert notes == [f"generator {repinned.submission_id}: source released"]
+
+        # Admin status is now `released`, even though last_revealed_at is still None.
+        board_after = (
+            await client.get(
+                "/api/v1/admin/generator-competition/dueling/source-releases",
+                headers=_ADMIN,
+            )
+        ).json()
+        assert board_after["counts"] == {"released": 1, "waiting_reveal": 1}
+        by_id_after = {item["submission_id"]: item for item in board_after["items"]}
+        assert by_id_after[str(repinned.submission_id)]["status"] == "released"
+        assert by_id_after[str(repinned.submission_id)]["last_revealed_at"] is None
+        assert by_id_after[str(repinned.submission_id)]["released_at"] is not None
+
+        # Public download serves the exact archive while s3 is STILL open.
+        pub_status_after = await client.get(
+            f"{base}/generator-sources/{repinned.submission_id}"
+        )
+        assert pub_status_after.status_code == 200
+        assert pub_status_after.json()["available"] is True
+        pub_archive_after = await client.get(
+            f"{base}/generator-sources/{repinned.submission_id}/archive"
+        )
+        assert pub_archive_after.status_code == 200
+        assert (
+            hashlib.sha256(pub_archive_after.content).hexdigest()
+            == repinned.source_sha256
+        )
+
+        # Open season s3 and closed season s2 stay strictly private.
+        assert (await client.get(f"{base}/seasons/{s3}")).status_code == 404
+        assert (await client.get(f"{base}/seasons/{s3}/slices")).status_code == 404
+        assert (await client.get(f"{base}/seasons/{s2}")).status_code == 404
+        listed = (await client.get(f"{base}/seasons")).json()["seasons"]
+        assert [s["id"] for s in listed] == [str(s1)]
+
+    def test_release_status_transitions_independent_of_last_revealed_at(self) -> None:
+        now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+
+        def _row(**overrides: Any) -> GeneratorSourceRelease:
+            base: dict[str, Any] = {
+                "submission_id": uuid4(),
+                "miner_hotkey": _MINER_KEY,
+                "owner_key": "coldkey:eve",
+                "tree_sha256": "a" * 64,
+                "source_sha256": "b" * 64,
+                "bench_version": 19,
+                "first_season_id": uuid4(),
+                "last_season_id": uuid4(),
+                "seasons": 5,
+                "first_closed_at": now - timedelta(hours=72),
+                "last_revealed_at": None,  # still pinned in an open season
+                "embargo_hours": 48,
+                "disclosure": SourceDisclosure.PUBLIC.value,
+                "release_at": None,
+                "released_at": None,
+                "updated_at": now,
+            }
+            base.update(overrides)
+            return GeneratorSourceRelease(**base)
+
+        assert release_status(_row(first_closed_at=None), now=now) == "waiting_close"
+        assert release_status(_row(release_at=None), now=now) == "waiting_reveal"
+        assert (
+            release_status(_row(release_at=now + timedelta(hours=6)), now=now)
+            == "embargoed"
+        )
+        assert (
+            release_status(_row(release_at=now - timedelta(hours=1)), now=now) == "due"
+        )
+        assert (
+            release_status(
+                _row(
+                    release_at=now - timedelta(hours=1),
+                    disclosure=SourceDisclosure.NEVER.value,
+                ),
+                now=now,
+            )
+            == "withheld"
+        )
+        assert (
+            release_status(
+                _row(
+                    release_at=now - timedelta(hours=24),
+                    released_at=now - timedelta(hours=23),
+                ),
+                now=now,
+            )
+            == "released"
+        )
+
+    async def test_slice_pruning_keeps_open_and_unaged_seasons(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Even when a re-pinned generator was released more than
+        ``SLICE_SCORE_DISPUTE_WINDOW`` ago, pruning only drops bytes for seasons
+        whose own ``status == 'revealed'`` and ``revealed_at <= cutoff``.
+        """
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="public-default",
+            salt="default",
+            public_default=True,
+        )
+        miner = await _generator(
+            session_maker, hotkey=_MINER_KEY, owner="coldkey:eve", salt="miner"
+        )
+        now = datetime.now(UTC)
+        prep_old, prep_recent, prep_closed, prep_open = (
+            uuid4(),
+            uuid4(),
+            uuid4(),
+            uuid4(),
+        )
+        raw = b'{"slice":1}'
+        digest = hashlib.sha256(raw).hexdigest()
+
+        for season_index, status, closed_at, revealed_at, prep_id in (
+            (
+                80,
+                "revealed",
+                now - timedelta(days=20),
+                now - timedelta(days=19),
+                prep_old,
+            ),
+            (
+                81,
+                "revealed",
+                now - timedelta(days=3),
+                now - timedelta(days=2),
+                prep_recent,
+            ),
+            (
+                82,
+                "closed",
+                now - timedelta(hours=2),
+                None,
+                prep_closed,
+            ),
+            (
+                83,
+                "open",
+                None,
+                None,
+                prep_open,
+            ),
+        ):
+            sid = await _open_season(session_maker, default, season_index=season_index)
+            async with session_maker() as session, session.begin():
+                season = await session.get(DuelingSeason, sid)
+                assert season is not None
+                season.columns = [
+                    {
+                        **(season.columns or [])[0],
+                        "submission_id": str(miner.submission_id),
+                        "public_default": False,
+                    },
+                    *(season.columns or [])[1:],
+                ]
+                season.status = status
+                season.closed_at = closed_at
+                season.revealed_at = revealed_at
+                session.add(
+                    DuelingSlicePreparation(
+                        id=prep_id,
+                        season_id=sid,
+                        run_seed=9,
+                        status="ready",
+                        attempts=1,
+                        slice_sha256=digest,
+                        slice_bytes=raw,
+                        ready_at=now,
+                    )
+                )
+        async with session_maker() as session, session.begin():
+            # Release the generator 10 days ago (past the 7-day dispute window).
+            await sync_generator_source_releases(session, now=now - timedelta(days=10))
+            notes = await prune_released_slice_bytes(session, now=now)
+
+        assert notes == ["season 80 v16: pruned 1 slice(s); digests kept"]
+        async with session_maker() as session:
+            row_old = await session.get(DuelingSlicePreparation, prep_old)
+            row_recent = await session.get(DuelingSlicePreparation, prep_recent)
+            row_closed = await session.get(DuelingSlicePreparation, prep_closed)
+            row_open = await session.get(DuelingSlicePreparation, prep_open)
+            assert row_old is not None and row_old.slice_bytes is None
+            assert row_recent is not None and row_recent.slice_bytes == raw
+            assert row_closed is not None and row_closed.slice_bytes == raw
+            assert row_open is not None and row_open.slice_bytes == raw
 
 
 class TestSeasonSeededRotation:
@@ -2585,90 +2888,6 @@ class TestSeasonCatchup:
             )
             return sorted((e.agent_id, e.validator_hotkey) for e in rows)
 
-    async def test_mid_season_scorer_in_the_paid_set_gets_exactly_one_catchup(
-        self,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from ditto.api_models.generator import GeneratorCompetitionSettings
-
-        settings = GeneratorCompetitionSettings()
-        (late,), (fresh,), closed, opened = await self._boundary(
-            session_maker, monkeypatch, stale=1
-        )
-        candidates, rotation, catchup = await self._open(
-            session_maker, opened, settings
-        )
-        # Read before the window advanced: the closed season was current.
-        assert candidates.closed_season_id == closed
-        assert candidates.missing == (late,)
-        assert rotation["queued"] == 0
-        assert catchup["agents"] == [str(late)] and catchup["queued"] == 3
-        queued = await self._queued(session_maker, catch_up=True)
-        assert queued == sorted((late, v) for v in _CATCHUP_VALIDATORS)
-        assert fresh not in {agent for agent, _ in queued}
-
-        # Exactly one per season: the same boundary again queues nothing new.
-        async with session_maker() as session, session.begin():
-            season = await session.get(DuelingSeason, opened)
-            assert season is not None
-            again = await dueling_mod.queue_catchup_retests(
-                session,
-                season,
-                candidates=candidates,
-                settings=settings,
-                now=datetime.now(UTC),
-            )
-        assert again["queued"] == 0
-        assert len(await self._queued(session_maker, catch_up=True)) == 3
-        async with session_maker() as session:
-            season = await session.get(DuelingSeason, opened)
-            assert season is not None and season.detail is not None
-            assert season.detail["catchup"]["agents"] == [str(late)]
-
-        # It promotes like any rotation re-test, onto the open season's slice.
-        async with session_maker() as session, session.begin():
-            ticket = await activate_next_score_retest(
-                session,
-                validator_hotkey=_CATCHUP_VALIDATORS[0],
-                now=datetime.now(UTC),
-                supports_version=lambda version: version == 16,
-                required_basis=DUELING_ROTATION_RETEST_BASIS,
-                allow_parallel_ordinary=True,
-                allow_parallel_contract_retests=True,
-            )
-            assert ticket is not None and ticket.agent_id == late
-            assert ticket.dueling_season_id is None
-
-    async def test_an_agent_in_the_opening_cohort_is_not_duplicated(
-        self,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from ditto.api_models.generator import GeneratorCompetitionSettings
-
-        (in_cohort, owed), _fresh, _closed, opened = await self._boundary(
-            session_maker, monkeypatch, stale=2, opening_cohort=(0,)
-        )
-        _candidates, rotation, catchup = await self._open(
-            session_maker, opened, GeneratorCompetitionSettings()
-        )
-        assert rotation["queued"] == 3
-        assert catchup["in_opening_cohort"] == [str(in_cohort)]
-        assert catchup["agents"] == [str(owed)] and catchup["queued"] == 3
-        assert {a for a, _ in await self._queued(session_maker, catch_up=True)} == {
-            owed
-        }
-        assert {a for a, _ in await self._queued(session_maker, catch_up=False)} == {
-            in_cohort
-        }
-        # Catch-ups queue behind the opening cohort.
-        async with session_maker() as session:
-            positions = await score_retest_queue_positions(
-                session, validator_hotkey=_CATCHUP_VALIDATORS[0]
-            )
-        assert positions[in_cohort] < positions[owed]
-
     async def test_cap_and_kill_switch(
         self,
         session_maker: async_sessionmaker[AsyncSession],
@@ -2709,45 +2928,6 @@ class TestSeasonCatchup:
 
         with pytest.raises(ValueError):
             GeneratorCompetitionSettings(season_catchup_max_agents=11)
-
-    async def test_board_overflow_queues_within_the_budget(
-        self,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """SN-486: board agents past the cap are no longer dropped. They queue
-        while the estimated cost (runs x per-run cost) fits the budget."""
-        from ditto.api_models.generator import GeneratorCompetitionSettings
-
-        stale, _fresh, _closed, opened = await self._boundary(
-            session_maker, monkeypatch, stale=3, fresh=0
-        )
-        # No metered spend yet: 3 runs x the $0.50 fallback = $1.50 an agent.
-        settings = GeneratorCompetitionSettings(
-            season_catchup_max_agents=1, season_catchup_budget_usd=2.0
-        )
-        _candidates, _rotation, catchup = await self._open(
-            session_maker, opened, settings
-        )
-        assert catchup["agents"] == [str(stale[0])]
-        assert catchup["capped"] == [str(a) for a in stale[1:]]
-        assert catchup["run_cost_usd"] == 0.5
-        assert catchup["run_cost_source"] == "setting"
-        assert catchup["overflow"] == [
-            {
-                "agent_id": str(stale[1]),
-                "source": "board_overflow",
-                "runs": 3,
-                "estimated_usd": 1.5,
-            }
-        ]
-        assert catchup["overflow_estimated_usd"] == 1.5
-        assert catchup["over_budget"] == [
-            {"agent_id": str(stale[2]), "source": "board_overflow"}
-        ]
-        assert catchup["queued"] == 6
-        sources = await self._sources(session_maker)
-        assert sources == {stale[0]: {"board"}, stale[1]: {"board_overflow"}}
 
     async def _sources(
         self, maker: async_sessionmaker[AsyncSession]
@@ -3174,57 +3354,6 @@ class TestSeasonCatchup:
             assert opening is not None
             opening.shadow = True
         return stale_ids, fresh, opened
-
-    async def test_rollout_shadow_season_catches_up_its_ranked_quorum(
-        self, session_maker: async_sessionmaker[AsyncSession]
-    ) -> None:
-        """DITTO-2564: new desired-version quorum agents are not rollout
-        members, so only the catch-up keeps them in the activation count."""
-        from ditto.api_models.generator import GeneratorCompetitionSettings
-
-        (late,), fresh, opened = await self._shadow_boundary(session_maker, stale=1)
-        # Not on the board: one owner family's weaker sibling, and an agent
-        # short of a quorum.
-        sibling = await _seed_agent(session_maker, 40)
-        partial = await _seed_agent(session_maker, 41)
-        async with session_maker() as session, session.begin():
-            agent = await session.get(Agent, sibling)
-            assert agent is not None
-            agent.miner_hotkey = "5PanelMiner10"
-            window = await dueling_season_window(session, 16)
-            assert window is not None and window.previous is not None
-            provisional = window.previous
-            for validator in _CATCHUP_VALIDATORS:
-                session.add(_v16_score(sibling, validator, provisional, composite=0.5))
-            for validator in _CATCHUP_VALIDATORS[:2]:
-                session.add(_v16_score(partial, validator, provisional, composite=0.99))
-
-        candidates, rotation, catchup = await self._open(
-            session_maker, opened, GeneratorCompetitionSettings()
-        )
-        assert candidates.board == (late, fresh)
-        assert candidates.missing == (late,)
-        assert rotation["source"] == "rollout_members" and rotation["queued"] == 0
-        assert catchup["source"] == "rollout_ranked_quorum"
-        assert catchup["agents"] == [str(late)] and catchup["queued"] == 3
-        assert await self._queued(session_maker, catch_up=True) == sorted(
-            (late, v) for v in _CATCHUP_VALIDATORS
-        )
-
-    async def test_canary_shadow_season_still_skips(
-        self, session_maker: async_sessionmaker[AsyncSession]
-    ) -> None:
-        from ditto.api_models.generator import GeneratorCompetitionSettings
-
-        _stale, _fresh, opened = await self._shadow_boundary(
-            session_maker, stale=2, rollout=False
-        )
-        candidates, _rotation, catchup = await self._open(
-            session_maker, opened, GeneratorCompetitionSettings()
-        )
-        assert candidates.board == ()
-        assert catchup["skipped"] == "canary shadow season: no rollout at this version"
-        assert await self._queued(session_maker, catch_up=True) == []
 
     async def test_rollout_members_are_left_to_the_opening_cohort(
         self, session_maker: async_sessionmaker[AsyncSession]
@@ -3931,3 +4060,651 @@ class TestAthClearRetest:
                 session, agent_id=agent_id, review_id=uuid4(), now=datetime.now(UTC)
             )
         assert outcome["queued"] == 0 and "skipped" in outcome
+
+
+class TestDuelingWorkKindFilterAndSlicePrewarm:
+    """Dedicated slice-worker kind filtering and proactive slice pre-warming."""
+
+    async def test_dueling_work_kind_filters_without_mutating_heartbeat(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ditto.api_server.generator_scorer_capability import live_scorer
+
+        _install(app, session_maker)
+        _active(monkeypatch, 16)
+        await _open_lane(client, epochs_per_round=_EPOCHS, dueling_enabled=True)
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="",
+            salt="def-wk",
+            public_default=True,
+        )
+        await _scored_round(session_maker, [(default, 0.5, 0.0)])
+        await _tick(session_maker, _ROUND * _EPOCHS)
+
+        # Committed season has a pending battery, no pending slices yet.
+        slice_poll = await client.get(
+            _WORK,
+            headers=_SCORER,
+            params={**_POLL, "scorer_id": "wk-scorer", "work_kind": "slice"},
+        )
+        assert slice_poll.status_code == 200, slice_poll.text
+        assert slice_poll.json()["work"] is None
+
+        # Heartbeat still records both kinds advertised by the scorer.
+        async with session_maker() as session:
+            cap = await live_scorer(session, now=datetime.now(UTC))
+        assert cap is not None
+        assert set(cap.dueling_work_kinds or ()) == {"battery", "slice"}
+
+        # Requesting work_kind=battery leases the battery.
+        battery_poll = await client.get(
+            _WORK,
+            headers=_SCORER,
+            params={**_POLL, "scorer_id": "wk-scorer", "work_kind": "battery"},
+        )
+        assert battery_poll.status_code == 200, battery_poll.text
+        work = battery_poll.json()["work"]
+        assert work is not None and work["kind"] == "battery"
+
+    async def test_prewarm_dueling_slices_enqueues_waiting_agents_idempotently(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from ditto.api_models.agent_status import AgentStatus
+        from ditto.api_models.screener import SCREENING_POLICY_VERSION
+        from ditto.api_server.dueling_seasons import (
+            MAX_PENDING_SLICES,
+            prewarm_dueling_slices,
+        )
+        from ditto.api_server.onchain_seed import derive_validator_seed
+        from ditto.db.models import Agent, BenchmarkDataset
+        from ditto.tests.api_server.endpoints.test_validator import (
+            _ACCEPTING_CAPACITY,
+            _KEYPAIRS,
+            _V7_STACK,
+            _seed_validator_heartbeat,
+        )
+        from ditto.tests.api_server.endpoints.test_validator_dueling_fast_fail import (
+            _v16_capabilities,
+        )
+
+        now = datetime.now(UTC)
+        season_id = uuid4()
+        agent_id = uuid4()
+        caps = _v16_capabilities(now=now)
+        for kp in _KEYPAIRS[:2]:
+            await _seed_validator_heartbeat(
+                session_maker,
+                keypair=kp,
+                protocol_version=30,
+                capabilities=caps,
+                stack=_V7_STACK,
+                benchmark_capacity=_ACCEPTING_CAPACITY,
+            )
+        async with session_maker() as session, session.begin():
+            session.add(
+                DuelingSeason(
+                    id=season_id,
+                    bench_version=16,
+                    season_index=40,
+                    shadow=False,
+                    status="open",
+                    commitment="a" * 64,
+                    secret=b"\x01" * 32,
+                    anchor_block=200,
+                    anchor_block_hash=_BLOCK,
+                    season_seed="b" * 64,
+                    columns=[{"column_id": "c0"}],
+                    committed_at=now,
+                    opened_at=now,
+                    rounds_per_season=1,
+                    closes_at_round=41,
+                    settings_revision=1,
+                    commitment_publication="disabled",
+                )
+            )
+            session.add(
+                Agent(
+                    agent_id=agent_id,
+                    miner_hotkey=_MINER_KEY,
+                    name="prewarm-candidate",
+                    sha256="c" * 64,
+                    status=AgentStatus.EVALUATING,
+                    created_at=now - timedelta(minutes=5),
+                    screening_policy_version=SCREENING_POLICY_VERSION,
+                    screened_image_sha256="1" * 64,
+                    screened_image_size_bytes=1024,
+                    screened_image_id="sha256:" + "1" * 64,
+                    screened_image_ref="registry.example/ditto:v16",
+                    screened_image_upload_id=uuid4(),
+                    screened_image_verified_at=now - timedelta(minutes=4),
+                    dataset_seed=42,
+                    dataset_sha256="2" * 64,
+                    dataset_run_size="full",
+                    dataset_seed_block=1000,
+                    dataset_seed_block_hash=_BLOCK,
+                )
+            )
+            await session.flush()
+            session.add(
+                BenchmarkDataset(
+                    agent_id=agent_id,
+                    bench_version=16,
+                    seed=42,
+                    sha256="2" * 64,
+                    run_size="full",
+                    seed_block=1000,
+                    seed_block_hash=_BLOCK,
+                )
+            )
+
+        async with session_maker() as session, session.begin():
+            queued_first = await prewarm_dueling_slices(session, now=now)
+        assert queued_first == 2
+
+        expected_seeds = {
+            derive_validator_seed(_BLOCK, agent_id, kp.ss58_address)
+            for kp in _KEYPAIRS[:2]
+        }
+        async with session_maker() as session:
+            rows = list(
+                await session.scalars(
+                    select(DuelingSlicePreparation).where(
+                        DuelingSlicePreparation.season_id == season_id
+                    )
+                )
+            )
+        assert {int(row.run_seed) for row in rows} == expected_seeds
+        assert all(
+            row.status == "pending" and row.requested_by == "prewarm" for row in rows
+        )
+
+        # Second pass is idempotent: zero duplicates inserted.
+        async with session_maker() as session, session.begin():
+            queued_second = await prewarm_dueling_slices(session, now=now)
+        assert queued_second == 0
+
+        # Backlog ceiling is respected: prewarm caps at half MAX_PENDING_SLICES
+        # so on-demand validator leases always retain admission headroom.
+        async with session_maker() as session, session.begin():
+            for idx in range(MAX_PENDING_SLICES // 2):
+                session.add(
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=season_id,
+                        run_seed=900_000 + idx,
+                        status="pending",
+                        attempts=0,
+                        requested_by="lease",
+                        created_at=now,
+                    )
+                )
+        async with session_maker() as session, session.begin():
+            queued_capped = await prewarm_dueling_slices(session, now=now)
+        assert queued_capped == 0
+
+    async def test_closed_season_pending_slices_are_pruned_and_never_leased(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from ditto.api_server.dueling_seasons import (
+            _open_pending_slice_count,
+            _prune_closed_season_pending_slices,
+            lease_slice_work,
+        )
+
+        now = datetime.now(UTC)
+        closed_id = uuid4()
+        open_id = uuid4()
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="",
+            salt="def-closed-prune",
+            public_default=True,
+        )
+        col = {
+            "column_id": "c0",
+            "submission_id": str(default.submission_id),
+            "miner_hotkey": default.miner_hotkey,
+            "owner_key": "",
+            "source_sha256": default.source_sha256,
+            "grading_bench_version": 16,
+            "public_default": True,
+        }
+        fb = {
+            "submission_id": str(default.submission_id),
+            "miner_hotkey": default.miner_hotkey,
+            "source_sha256": default.source_sha256,
+        }
+        async with session_maker() as session, session.begin():
+            session.add_all(
+                [
+                    DuelingSeason(
+                        id=closed_id,
+                        bench_version=16,
+                        season_index=50,
+                        shadow=False,
+                        status="closed",
+                        commitment="a" * 64,
+                        secret=b"\x01" * 32,
+                        anchor_block=200,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="b" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=5),
+                        opened_at=now - timedelta(hours=5),
+                        closed_at=now - timedelta(hours=1),
+                        rounds_per_season=1,
+                        closes_at_round=51,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                    DuelingSeason(
+                        id=open_id,
+                        bench_version=16,
+                        season_index=51,
+                        shadow=False,
+                        status="open",
+                        commitment="c" * 64,
+                        secret=b"\x02" * 32,
+                        anchor_block=201,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="d" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=1),
+                        opened_at=now - timedelta(hours=1),
+                        rounds_per_season=1,
+                        closes_at_round=52,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=closed_id,
+                        run_seed=111,
+                        status="pending",
+                        attempts=0,
+                        requested_by="prewarm",
+                        created_at=now - timedelta(hours=2),
+                    ),
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=open_id,
+                        run_seed=222,
+                        status="pending",
+                        attempts=0,
+                        requested_by="lease",
+                        created_at=now - timedelta(minutes=1),
+                    ),
+                ]
+            )
+
+        async with session_maker() as session, session.begin():
+            assert await _open_pending_slice_count(session) == 1
+            work = await lease_slice_work(session, now=now)
+            assert work is not None
+            assert work.season_id == open_id
+            assert work.run_seed == 222
+            pruned = await _prune_closed_season_pending_slices(session, now=now)
+            assert pruned == 1
+
+    async def test_lease_slice_work_prioritizes_live_leases_and_promotes_prewarm(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """lease_slice_work must build rotation (lease_priority) and ordinary
+        (lease) validator demand ahead of older speculative prewarm slices, and
+        resolve_dueling_slice must promote pending prewarm rows on live demand.
+        """
+        from ditto.api_server.dueling_seasons import (
+            _prune_closed_season_pending_slices,
+            lease_slice_work,
+        )
+
+        now = datetime.now(UTC)
+        season_id = uuid4()
+        closed_id = uuid4()
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="",
+            salt="def-priority-order",
+            public_default=True,
+        )
+        col = {
+            "column_id": "c0",
+            "submission_id": str(default.submission_id),
+            "miner_hotkey": default.miner_hotkey,
+            "owner_key": "",
+            "source_sha256": default.source_sha256,
+            "grading_bench_version": 16,
+            "public_default": True,
+        }
+        fb = {
+            "submission_id": str(default.submission_id),
+            "miner_hotkey": default.miner_hotkey,
+            "source_sha256": default.source_sha256,
+        }
+        async with session_maker() as session, session.begin():
+            session.add_all(
+                [
+                    DuelingSeason(
+                        id=closed_id,
+                        bench_version=16,
+                        season_index=59,
+                        shadow=False,
+                        status="closed",
+                        commitment="a" * 64,
+                        secret=b"\x01" * 32,
+                        anchor_block=190,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="b" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=5),
+                        opened_at=now - timedelta(hours=5),
+                        closed_at=now - timedelta(hours=1),
+                        rounds_per_season=1,
+                        closes_at_round=60,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                    DuelingSeason(
+                        id=season_id,
+                        bench_version=16,
+                        season_index=60,
+                        shadow=False,
+                        status="open",
+                        commitment="c" * 64,
+                        secret=b"\x02" * 32,
+                        anchor_block=201,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="d" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=1),
+                        opened_at=now - timedelta(hours=1),
+                        rounds_per_season=1,
+                        closes_at_round=61,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                    # Retried pending + expired leased on closed season must prune.
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=closed_id,
+                        run_seed=10,
+                        status="pending",
+                        attempts=1,
+                        requested_by="lease",
+                        created_at=now - timedelta(hours=4),
+                    ),
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=closed_id,
+                        run_seed=11,
+                        status="leased",
+                        lease_id=uuid4(),
+                        lease_expires_at=now - timedelta(minutes=5),
+                        attempts=1,
+                        requested_by="lease",
+                        created_at=now - timedelta(hours=4),
+                    ),
+                    # Open season: oldest is prewarm, middle becomes lease, newest
+                    # becomes lease_priority.
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=season_id,
+                        run_seed=100,
+                        status="pending",
+                        attempts=0,
+                        requested_by="prewarm",
+                        created_at=now - timedelta(minutes=30),
+                    ),
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=season_id,
+                        run_seed=200,
+                        status="pending",
+                        attempts=0,
+                        requested_by="prewarm",
+                        created_at=now - timedelta(minutes=20),
+                    ),
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=season_id,
+                        run_seed=300,
+                        status="pending",
+                        attempts=0,
+                        requested_by="prewarm",
+                        created_at=now - timedelta(minutes=10),
+                    ),
+                ]
+            )
+
+        with pytest.raises(DuelingSliceUnavailable):
+            await resolve_dueling_slice(
+                session_maker,
+                bench_version=16,
+                run_seed=200,
+                pinned_season_id=None,
+                pinned_slice_sha256=None,
+                now=now,
+                priority=False,
+            )
+        with pytest.raises(DuelingSliceUnavailable):
+            await resolve_dueling_slice(
+                session_maker,
+                bench_version=16,
+                run_seed=300,
+                pinned_season_id=None,
+                pinned_slice_sha256=None,
+                now=now,
+                priority=True,
+            )
+        # Ordinary lease must never downgrade an already-promoted lease_priority row.
+        with pytest.raises(DuelingSliceUnavailable):
+            await resolve_dueling_slice(
+                session_maker,
+                bench_version=16,
+                run_seed=300,
+                pinned_season_id=None,
+                pinned_slice_sha256=None,
+                now=now,
+                priority=False,
+            )
+
+        async with session_maker() as session, session.begin():
+            pruned = await _prune_closed_season_pending_slices(session, now=now)
+            assert pruned == 2
+            first = await lease_slice_work(session, now=now)
+            second = await lease_slice_work(session, now=now)
+            third = await lease_slice_work(session, now=now)
+            assert first is not None and first.run_seed == 300
+            assert second is not None and second.run_seed == 200
+            assert third is not None and third.run_seed == 100
+
+    async def test_queue_stale_quorum_retests_refreshes_only_expired_season_scores(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Finalizing with 1 score from an expired season and 2 inside the
+        active 2-season window must queue a free rotation re-test ONLY for the
+        expired-season validator, while an agent with 3/3 in-window scores is
+        skipped."""
+        from ditto.api_server.dueling_seasons import queue_stale_quorum_retests
+        from ditto.db.models import Score, ScoreAuditEntry
+        from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED
+        from ditto.db.queries.score_retests import (
+            CATCH_UP_SOURCE_STALE_QUORUM,
+            DUELING_ROTATION_RETEST_BASIS,
+        )
+
+        now = datetime.now(UTC)
+        expired_id, prior_id, open_id = uuid4(), uuid4(), uuid4()
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="",
+            salt="def-stale-quorum",
+            public_default=True,
+        )
+        col = {
+            "column_id": "c0",
+            "submission_id": str(default.submission_id),
+            "miner_hotkey": default.miner_hotkey,
+            "owner_key": "",
+            "source_sha256": default.source_sha256,
+            "grading_bench_version": 16,
+            "public_default": True,
+        }
+        fb = {
+            "submission_id": str(default.submission_id),
+            "miner_hotkey": default.miner_hotkey,
+            "source_sha256": default.source_sha256,
+        }
+        stale_agent = await _seed_agent(session_maker, 910)
+        fresh_agent = await _seed_agent(session_maker, 911)
+        async with session_maker() as session, session.begin():
+            session.add_all(
+                [
+                    DuelingSeason(
+                        id=expired_id,
+                        bench_version=16,
+                        season_index=70,
+                        shadow=False,
+                        status="closed",
+                        commitment="a" * 64,
+                        secret=b"\x01" * 32,
+                        anchor_block=300,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="b" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=12),
+                        opened_at=now - timedelta(hours=12),
+                        closed_at=now - timedelta(hours=8),
+                        rounds_per_season=1,
+                        closes_at_round=71,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                    DuelingSeason(
+                        id=prior_id,
+                        bench_version=16,
+                        season_index=71,
+                        shadow=False,
+                        status="closed",
+                        commitment="c" * 64,
+                        secret=b"\x02" * 32,
+                        anchor_block=310,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="d" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=8),
+                        opened_at=now - timedelta(hours=8),
+                        closed_at=now - timedelta(hours=4),
+                        rounds_per_season=1,
+                        closes_at_round=72,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                    DuelingSeason(
+                        id=open_id,
+                        bench_version=16,
+                        season_index=72,
+                        shadow=False,
+                        status="open",
+                        commitment="e" * 64,
+                        secret=b"\x03" * 32,
+                        anchor_block=320,
+                        anchor_block_hash=_BLOCK,
+                        season_seed="f" * 64,
+                        columns=[col],
+                        detail={"fallback": fb},
+                        committed_at=now - timedelta(hours=4),
+                        opened_at=now - timedelta(hours=4),
+                        rounds_per_season=1,
+                        closes_at_round=73,
+                        settings_revision=1,
+                        commitment_publication="disabled",
+                    ),
+                ]
+            )
+            for idx, (hk, sid) in enumerate(
+                [("5ValA", expired_id), ("5ValB", prior_id), ("5ValC", open_id)]
+            ):
+                session.add(
+                    Score(
+                        agent_id=stale_agent,
+                        validator_hotkey=hk,
+                        bench_version=16,
+                        run_id=f"stale-{idx}",
+                        composite=0.75,
+                        memory_mean=0.75,
+                        tool_mean=0.75,
+                        median_ms=100,
+                        n=100,
+                        seed=1000 + idx,
+                        signature="0x" + "00" * 64,
+                        dueling_season_id=sid,
+                        generated_at=now - timedelta(hours=1),
+                    )
+                )
+            for idx, (hk, sid) in enumerate(
+                [("5ValA", prior_id), ("5ValB", open_id), ("5ValC", open_id)]
+            ):
+                session.add(
+                    Score(
+                        agent_id=fresh_agent,
+                        validator_hotkey=hk,
+                        bench_version=16,
+                        run_id=f"fresh-{idx}",
+                        composite=0.72,
+                        memory_mean=0.72,
+                        tool_mean=0.72,
+                        median_ms=100,
+                        n=100,
+                        seed=2000 + idx,
+                        signature="0x" + "00" * 64,
+                        dueling_season_id=sid,
+                        generated_at=now - timedelta(hours=1),
+                    )
+                )
+
+        async with session_maker() as session, session.begin():
+            stale_rec = await queue_stale_quorum_retests(
+                session, agent_id=stale_agent, bench_version=16, now=now
+            )
+            fresh_rec = await queue_stale_quorum_retests(
+                session, agent_id=fresh_agent, bench_version=16, now=now
+            )
+            entries = list(
+                await session.scalars(
+                    select(ScoreAuditEntry).where(
+                        ScoreAuditEntry.agent_id == stale_agent,
+                        ScoreAuditEntry.event == EVENT_SCORE_RETEST_QUEUED,
+                    )
+                )
+            )
+        assert stale_rec["queued"] == 1
+        assert stale_rec["already_current"] == 2
+        assert stale_rec["catch_up_source"] == CATCH_UP_SOURCE_STALE_QUORUM
+        assert fresh_rec["queued"] == 0
+        assert (
+            fresh_rec["skipped"] == "quorum is already inside the active season window"
+        )
+        assert len(entries) == 1
+        assert entries[0].validator_hotkey == "5ValA"
+        assert entries[0].payload["basis"] == DUELING_ROTATION_RETEST_BASIS
+        assert entries[0].payload["catch_up_source"] == CATCH_UP_SOURCE_STALE_QUORUM

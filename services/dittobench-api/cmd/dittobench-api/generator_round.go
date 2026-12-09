@@ -175,6 +175,7 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 
 	_, columns, err := challenge.DecodeRoundDataset(req.PrivateDatasetBytes, req.ExpectedDatasetSHA256)
 	if err != nil {
+		log.Printf("generator round %s dataset decode failed: %v", runID, err)
 		s.store.Fail(runID, "generator round dataset integrity verification failed")
 		return
 	}

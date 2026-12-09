@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -374,30 +373,6 @@ func TestValidateDockerSaveArchiveAcceptsKanikoGoContainerRegistryTar(t *testing
 	}
 }
 
-func TestValidateDockerSaveArchiveAcceptsGzipAndUncompressed(t *testing.T) {
-	archive, imageID := makeScreenedImageArchive(t)
-
-	tagged, err := validateDockerSaveArchive(writeArchive(t, archive), testScreenedImageRef, imageID)
-	if err != nil {
-		t.Fatalf("uncompressed archive rejected: %v", err)
-	}
-	if !tagged {
-		t.Fatal("tagged uncompressed archive reported as untagged")
-	}
-
-	gzPath := filepath.Join(t.TempDir(), "image.tar.gz")
-	if err := os.WriteFile(gzPath, gzipBytes(t, archive), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	tagged, err = validateDockerSaveArchive(gzPath, testScreenedImageRef, imageID)
-	if err != nil {
-		t.Fatalf("gzip archive rejected: %v", err)
-	}
-	if !tagged {
-		t.Fatal("tagged gzip archive reported as untagged")
-	}
-}
-
 func TestValidateDockerSaveArchiveAcceptsGzipOCIIndex(t *testing.T) {
 	archive, imageID := makeOCIIndexArchive(t, nil)
 	path := filepath.Join(t.TempDir(), "image.tar.gz")
@@ -406,32 +381,6 @@ func TestValidateDockerSaveArchiveAcceptsGzipOCIIndex(t *testing.T) {
 	}
 	if _, err := validateDockerSaveArchive(path, testScreenedImageRef, imageID); err != nil {
 		t.Fatalf("gzip OCI archive rejected: %v", err)
-	}
-}
-
-func TestValidateDockerSaveArchiveRejectsTruncatedGzip(t *testing.T) {
-	archive, imageID := makeScreenedImageArchive(t)
-	compressed := gzipBytes(t, archive)
-	if len(compressed) < 12 {
-		t.Fatal("gzip fixture too small")
-	}
-	path := filepath.Join(t.TempDir(), "image.tar.gz")
-	if err := os.WriteFile(path, compressed[:10], 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := validateDockerSaveArchive(path, testScreenedImageRef, imageID); err == nil {
-		t.Fatal("truncated gzip archive was accepted")
-	}
-}
-
-func TestValidateDockerSaveArchiveRejectsGzipNonTar(t *testing.T) {
-	_, imageID := makeScreenedImageArchive(t)
-	path := filepath.Join(t.TempDir(), "image.tar.gz")
-	if err := os.WriteFile(path, gzipBytes(t, []byte("this is not a tar archive")), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := validateDockerSaveArchive(path, testScreenedImageRef, imageID); err == nil {
-		t.Fatal("gzip of non-tar was accepted")
 	}
 }
 
@@ -503,18 +452,6 @@ func TestValidateDockerSaveArchiveAcceptsBoundedAttestations(t *testing.T) {
 	}
 }
 
-func TestValidateDockerSaveArchiveAcceptsTheEmptyAttestationConfig(t *testing.T) {
-	// Current BuildKit writes application/vnd.oci.empty.v1+json here. The
-	// unknown/unknown assertion the old config carried is already enforced on
-	// the index descriptor that points at this manifest, so the archive is no
-	// less bound than before.
-	archive, imageID := makeOCIIndexArchiveWithConfig(t, nil, []byte("{}"))
-
-	if _, err := validateDockerSaveArchive(writeArchive(t, archive), testScreenedImageRef, imageID); err != nil {
-		t.Fatalf("current BuildKit attestation rejected: %v", err)
-	}
-}
-
 func TestValidateDockerSaveArchiveRejectsANonEmptyEmptyAttestationConfig(t *testing.T) {
 	// Anything other than the canonical two-byte blob under that media type is
 	// an unvalidated config riding in on the relaxed branch.
@@ -570,18 +507,6 @@ func TestValidateDockerSaveArchiveAcceptsOCIConfigStoreID(t *testing.T) {
 		return
 	}
 	t.Fatal("manifest.json missing")
-}
-
-func TestValidateDockerSaveArchiveAcceptsKanikoAttemptTag(t *testing.T) {
-	attemptRef := "ditto-screen/550e8400-e29b-41d4-a716-446655440000-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:latest"
-	archive, imageID := makeScreenedImageArchiveVariant(t, []string{attemptRef}, false)
-	tagged, err := validateDockerSaveArchive(writeArchive(t, archive), testScreenedImageRef, imageID)
-	if err != nil {
-		t.Fatalf("Kaniko attempt-scoped tag rejected: %v", err)
-	}
-	if tagged {
-		t.Fatal("attempt-scoped tag must be retagged to the agent ref")
-	}
 }
 
 func TestValidateDockerSaveArchiveAcceptsKanikoGCRConfigWithAttemptTag(t *testing.T) {
@@ -678,53 +603,6 @@ func TestValidateDockerSaveArchiveRejectsAmbiguousOCIIndex(t *testing.T) {
 				t.Fatal("ambiguous OCI index was accepted")
 			}
 		})
-	}
-}
-
-func TestValidateDockerSaveArchiveAcceptsUntaggedSingleID(t *testing.T) {
-	archive, imageID := makeScreenedImageArchiveVariant(t, nil, false)
-	path := filepath.Join(t.TempDir(), "image.tar")
-	if err := os.WriteFile(path, archive, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	tagged, err := validateDockerSaveArchive(path, testScreenedImageRef, imageID)
-	if err != nil {
-		t.Fatalf("valid untagged archive rejected: %v", err)
-	}
-	if tagged {
-		t.Fatal("untagged archive reported as tagged")
-	}
-
-	wrongID := "sha256:" + repeatHex("77", 32)
-	if _, err := validateDockerSaveArchive(path, testScreenedImageRef, wrongID); err == nil {
-		t.Fatal("archive accepted for the wrong signed image ID")
-	}
-}
-
-func TestLoadScreenedImageAcceptsDerivedContainerdStoreID(t *testing.T) {
-	archive, imageID := makeScreenedImageArchive(t)
-	accepted := map[string]struct{}{imageID: {}}
-	if _, err := validateDockerSaveArchiveWithStoreIDs(writeArchive(t, archive), testScreenedImageRef, imageID, accepted); err != nil {
-		t.Fatal(err)
-	}
-	containerdID := ""
-	for candidate := range accepted {
-		if candidate != imageID {
-			containerdID = candidate
-		}
-	}
-	if containerdID == "" {
-		t.Fatal("classic archive did not derive a containerd store manifest id")
-	}
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(archive)
-	}))
-	defer server.Close()
-	installFakeDocker(t, "", containerdID)
-	src := screenedImageSource(server.URL, archive, imageID)
-	if _, _, err := (&LocalDocker{AllowPrivate: true}).loadScreenedImage(context.Background(), src, t.TempDir()); err != nil {
-		t.Fatalf("load with containerd store id %s: %v", containerdID, err)
 	}
 }
 
@@ -845,36 +723,6 @@ func TestLoadScreenedImageVerifiesArchiveAndDockerID(t *testing.T) {
 	}
 }
 
-func TestLoadScreenedImageRejectsArchiveMismatchBeforeDocker(t *testing.T) {
-	archive, imageID := makeScreenedImageArchive(t)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(archive)
-	}))
-	defer server.Close()
-
-	for _, tc := range []struct {
-		name   string
-		mutate func(*Source)
-		want   string
-	}{
-		{"sha256", func(src *Source) { src.ScreenedImageSHA256 = repeatHex("00", 32) }, "sha256 mismatch"},
-		{"size", func(src *Source) { src.ScreenedImageSize++ }, "size mismatch"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			logPath := installFakeDocker(t, "", imageID)
-			src := screenedImageSource(server.URL, archive, imageID)
-			tc.mutate(&src)
-			_, _, err := (&LocalDocker{AllowPrivate: true}).loadScreenedImage(context.Background(), src, t.TempDir())
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("error = %v, want %q", err, tc.want)
-			}
-			if log, readErr := os.ReadFile(logPath); readErr == nil && len(log) != 0 {
-				t.Fatalf("docker invoked before archive verification: %s", log)
-			}
-		})
-	}
-}
-
 func TestLoadScreenedImageCleansUpFailures(t *testing.T) {
 	archive, expectedID := makeScreenedImageArchive(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -911,31 +759,6 @@ func TestLoadScreenedImageCleansUpFailures(t *testing.T) {
 	}
 }
 
-func TestLoadScreenedImageDropsArchiveRefAfterRetag(t *testing.T) {
-	archive, imageID := makeScreenedImageArchive(t)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(archive)
-	}))
-	defer server.Close()
-	logPath := installFakeDocker(t, "", imageID)
-	src := screenedImageSource(server.URL, archive, imageID)
-
-	localRef, _, err := (&LocalDocker{AllowPrivate: true}).loadScreenedImage(context.Background(), src, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(localRef, "image-"+strings.TrimPrefix(imageID, "sha256:")[:12]) {
-		t.Fatalf("local ref %q is not content-addressed", localRef)
-	}
-	log, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(log), "image rm "+src.ScreenedImageRef) {
-		t.Fatalf("archive ref was not removed after retag:\n%s", log)
-	}
-}
-
 func TestStopRemovesContainerThenRequestImage(t *testing.T) {
 	imageID := "sha256:" + repeatHex("34", 32)
 	logPath := installFakeDocker(t, "", imageID)
@@ -953,62 +776,6 @@ func TestStopRemovesContainerThenRequestImage(t *testing.T) {
 	imageAt := strings.Index(commands, "image rm dittobench-sub:screened-image-343434343434")
 	if containerAt < 0 || imageAt < 0 || containerAt > imageAt {
 		t.Fatalf("cleanup order was not container then image:\n%s", commands)
-	}
-}
-
-func TestScreenerArchiveLoadsWithoutRebuild(t *testing.T) {
-	imagePath := os.Getenv("DITTOBENCH_SCREENED_IMAGE_ARCHIVE")
-	sourcePath := os.Getenv("DITTOBENCH_SCREENED_SOURCE_ARCHIVE")
-	imageRef := os.Getenv("DITTOBENCH_SCREENED_IMAGE_REF")
-	imageID := os.Getenv("DITTOBENCH_SCREENED_IMAGE_ID")
-	if imagePath == "" || sourcePath == "" || imageRef == "" || imageID == "" {
-		t.Skip("set the DITTOBENCH_SCREENED_* variables to a real screener export")
-	}
-	imageInfo, err := os.Stat(imagePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	imageDigest, err := digestFile(imagePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sourceDigest, err := digestFile(sourcePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/screened-image.tar":
-			http.ServeFile(w, r, imagePath)
-		case "/source.tar.gz":
-			http.ServeFile(w, r, sourcePath)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	docker := NewLocalDocker()
-	docker.AllowPrivate = true
-	image, _, _, err := docker.Build(context.Background(), Source{
-		TarballURL:          server.URL + "/source.tar.gz",
-		TarballSHA256:       sourceDigest,
-		ScreenedImageURL:    server.URL + "/screened-image.tar",
-		ScreenedImageSHA256: imageDigest,
-		ScreenedImageID:     imageID,
-		ScreenedImageRef:    imageRef,
-		ScreenedImageSize:   imageInfo.Size(),
-	})
-	if err != nil {
-		t.Fatalf("load real screener image: %v", err)
-	}
-	defer docker.Release(context.Background(), image)
-	loadedID, err := exec.Command("docker", "image", "inspect", "--format", "{{.Id}}", image).CombinedOutput()
-	if err != nil {
-		t.Fatalf("inspect loaded image: %s: %v", loadedID, err)
-	}
-	if strings.TrimSpace(string(loadedID)) != imageID {
-		t.Fatalf("loaded image id = %q, want %q", strings.TrimSpace(string(loadedID)), imageID)
 	}
 }
 

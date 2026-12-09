@@ -66,7 +66,7 @@ AGENT_ATTRIBUTABLE_FAILURE_DETAILS = frozenset(
 # The same kill on a second validator is the harness's own crash.
 HARNESS_KILLED_137_DETAIL = "harness_killed_137"
 HARNESS_KILLED_137_AGENT_REPEATS = 2
-_ADMISSION_DETAIL_PREFIX = "inference_request_rejected:"
+ADMISSION_DETAIL_PREFIX = "inference_request_rejected:"
 _AGENT_ADMISSION_DETAIL_CODES = frozenset(
     {
         "request_too_large",
@@ -81,7 +81,7 @@ _AGENT_ADMISSION_DETAIL_CODES = frozenset(
 # accepts, for SQL filters that cannot call it.
 AGENT_ATTRIBUTABLE_FAILURE_DETAIL_VALUES = frozenset(
     AGENT_ATTRIBUTABLE_FAILURE_DETAILS
-    | {_ADMISSION_DETAIL_PREFIX + code for code in _AGENT_ADMISSION_DETAIL_CODES}
+    | {ADMISSION_DETAIL_PREFIX + code for code in _AGENT_ADMISSION_DETAIL_CODES}
 )
 
 
@@ -89,11 +89,9 @@ def is_agent_attributable_failure_detail(detail: str | None) -> bool:
     """True for a spent allowance or a classified pre-reservation refusal."""
     if detail in AGENT_ATTRIBUTABLE_FAILURE_DETAILS:
         return True
-    if not isinstance(detail, str) or not detail.startswith(_ADMISSION_DETAIL_PREFIX):
+    if not isinstance(detail, str) or not detail.startswith(ADMISSION_DETAIL_PREFIX):
         return False
-    return (
-        detail.removeprefix(_ADMISSION_DETAIL_PREFIX) in _AGENT_ADMISSION_DETAIL_CODES
-    )
+    return detail.removeprefix(ADMISSION_DETAIL_PREFIX) in _AGENT_ADMISSION_DETAIL_CODES
 
 
 AGENT_ATTRIBUTABLE_WITHDRAW_REASON = (

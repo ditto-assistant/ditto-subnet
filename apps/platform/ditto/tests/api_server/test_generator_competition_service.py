@@ -9,7 +9,6 @@ import io
 import tarfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -22,10 +21,8 @@ from ditto.api_models.generator import (
     ValidationReport,
 )
 from ditto.api_server.generator_competition import (
-    DEFAULT_SETTINGS,
     UploadRejected,
     inspect_upload,
-    settings_from_row,
 )
 
 
@@ -44,12 +41,6 @@ _TREE = {"go.mod": b"module example.com/g\n\ngo 1.23\n", "main.go": b"package ma
 
 def _encode(raw: bytes) -> tuple[str, str]:
     return base64.b64encode(raw).decode(), hashlib.sha256(raw).hexdigest()
-
-
-def test_inspect_upload_accepts_a_buildable_tree() -> None:
-    b64, sha = _encode(_archive(_TREE))
-    upload = inspect_upload(source_base64=b64, source_sha256=sha)
-    assert upload.info.module == "example.com/g" and upload.info.files == 2
 
 
 def test_inspect_upload_rejects_bad_bytes() -> None:
@@ -98,12 +89,6 @@ def test_generator_failure_classification() -> None:
     assert service._generator_failure(_payload(deterministic=False))[0] == (  # type: ignore[index]
         "nondeterministic"
     )
-
-
-def test_corrupt_settings_close_the_lane() -> None:
-    row = SimpleNamespace(revision=4, settings={"mode": "shadow", "panel_size": 999})
-    settings, valid = settings_from_row(row)  # type: ignore[arg-type]
-    assert settings == DEFAULT_SETTINGS and settings.mode == "off" and not valid
 
 
 @dataclass

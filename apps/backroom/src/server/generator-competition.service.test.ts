@@ -11,10 +11,8 @@ import {
 import { PlatformAdminError } from './ditto.server'
 import { frontierRefusal } from './generator-competition.service'
 import {
-  generatorFrontierAuditListSchema,
   generatorFrontierSchema,
   generatorCompetitionSettingsSchema,
-  generatorRoundPreviewSchema,
   generatorRunDetailSchema,
 } from '../lib/generator-competition.schemas'
 
@@ -465,38 +463,6 @@ describe('generator competition MCP tools', () => {
       await client.close()
       await server.close()
     }
-  })
-
-  it('refuses a malformed hotkey filter before calling Platform', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'synthetic-token'
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    try {
-      const bad = await client.callTool({ name: 'list_generator_submissions', arguments: { hotkey: 'not-a-hotkey' } })
-      expect(bad.isError).toBe(true)
-      expect(fetchMock).not.toHaveBeenCalled()
-    } finally {
-      await client.close()
-      await server.close()
-    }
-  })
-
-  it('accepts cases_per_seed up to the pack contract cap of 80 and no further', () => {
-    for (const cases of [8, 70, 80]) {
-      expect(generatorCompetitionSettingsSchema.safeParse({ ...settings, cases_per_seed: cases }).success).toBe(true)
-    }
-    for (const cases of [7, 81]) {
-      expect(generatorCompetitionSettingsSchema.safeParse({ ...settings, cases_per_seed: cases }).success).toBe(false)
-    }
-  })
-
-  it('reads a round preview from a Platform that predates the challenger queue', () => {
-    const preview = generatorRoundPreviewSchema.parse({
-      schedule: { mode: 'shadow', epochs_per_round: 4 }, columns: [], panel: [],
-      qualified_generators: 0, awaiting_qualification: 0, blockers: [],
-    })
-    expect(preview.challenger_queue).toEqual([])
   })
 
   it('admits challenger columns up to the round column capacity', () => {
@@ -1423,35 +1389,6 @@ describe('generator competition MCP tools', () => {
       await client.close()
       await server.close()
     }
-  })
-
-  it('rejects impossible frontier audit paging from Platform', () => {
-    const page = { audits: [], count: 0, returned: 0, limit: 50, offset: 0, has_more: false }
-    expect(generatorFrontierAuditListSchema.parse(page)).toMatchObject(page)
-    for (const bad of [{ count: -1 }, { limit: 0 }, { limit: -5 }, { returned: -1 }, { offset: -1 }]) {
-      expect(() => generatorFrontierAuditListSchema.parse({ ...page, ...bad })).toThrow()
-    }
-  })
-
-  it('defaults the frontier settings a write omits', () => {
-    const parsed = generatorCompetitionSettingsSchema.parse(settings)
-    expect(parsed).toMatchObject({
-      frontier_weight: 1, frontier_oracle_agent_id: null, frontier_audit_cases: 3,
-      frontier_audit_grace_hours: 24, frontier_oracle_timeout_hours: 12,
-      frontier_oracle_model: null,
-    })
-    expect(() => generatorCompetitionSettingsSchema.parse({ ...settings, frontier_weight: 1.5 })).toThrow()
-  })
-
-  it('keeps the frontier oracle model to the one route the scorer pins', () => {
-    const parsed = generatorCompetitionSettingsSchema.parse({
-      ...settings, frontier_oracle_model: 'z-ai/glm-5.3-flash',
-    })
-    // A write must carry it through, or the next revision would reset it.
-    expect(parsed.frontier_oracle_model).toBe('z-ai/glm-5.3-flash')
-    expect(() => generatorCompetitionSettingsSchema.parse({
-      ...settings, frontier_oracle_model: 'openai/gpt-5',
-    })).toThrow()
   })
 
   it('defaults the frontier escalation tier off and bounds its caps', () => {

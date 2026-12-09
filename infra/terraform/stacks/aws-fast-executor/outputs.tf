@@ -21,8 +21,8 @@ output "fast_executor_cpm_model" {
 }
 
 output "fast_executor_docpointer_models" {
-  description = "The \"model\" values for POST <base_url>/embeddings that reach the doc pointer server: [base encoder, query encoder] (backend DocPointerBaseModel, DocPointerQueryModel). Empty when disabled."
-  value       = var.enable_fast_executor ? [var.docpointer_base_served_name, var.docpointer_query_served_name] : []
+  description = "The \"model\" values for POST <base_url>/embeddings that reach the doc pointer server (v1 base/query, plus DocPointer v2 and Tools Head v2 when enable_docpointer_v2 is true). Empty when disabled."
+  value       = var.enable_fast_executor ? local.executor_config.docpointer_models : []
 }
 
 output "fast_executor_api_key_secret_name" {

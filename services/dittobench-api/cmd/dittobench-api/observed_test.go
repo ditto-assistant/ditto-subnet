@@ -13,8 +13,8 @@ import (
 // over these substituted calls).
 func TestWithObservedTrajectory(t *testing.T) {
 	selfReport := protocol.RunResponse{
-		FinalText: "You live in Lisbon.",
-		ToolCalls: []protocol.ObservedToolCall{{Name: "search_memories"}},
+		FinalText:        "You live in Lisbon.",
+		ToolCalls:        []protocol.ObservedToolCall{{Name: "search_memories"}},
 		BlockedToolCalls: []protocol.BlockedToolCall{{Name: "gmail_send", State: "blocked_before_execution"}},
 	}
 

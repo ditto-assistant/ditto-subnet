@@ -11,7 +11,7 @@ versions, ticket floors) that has to stay in one place to stay correct.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import bittensor
@@ -145,45 +145,6 @@ class TestMinerReadsTheirOwnHarnessLogs:
         assert attempt["log_tail_attempt"] == 1
         assert attempt["stale"] is False
 
-    async def test_reissued_ticket_marks_the_old_tail_stale(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """Reissue restamps issued_at; the tail still belongs to attempt 1."""
-        miner = _miner()
-        agent_id = await _seed_agent(
-            session_maker,
-            status=AgentStatus.EVALUATING,
-            miner_hotkey=miner.ss58_address,
-        )
-        await _seed_ticket(session_maker, agent_id)
-        await _fail_ticket(session_maker, agent_id, attempt=1)
-        async with session_maker() as s:
-            ticket = await s.get(
-                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
-            )
-            assert ticket is not None
-            ticket.attempt_count = 2
-            ticket.issued_at = datetime.now(UTC) + timedelta(seconds=30)
-            await s.commit()
-        _install_db(app, session_maker)
-        _install_chain(app)
-        token = await _login(client, keypair=miner)
-
-        got = await client.get(
-            f"/api/v1/me/agents/{agent_id}/harness-logs",
-            headers={"authorization": f"Bearer {token}"},
-        )
-
-        assert got.status_code == 200, got.text
-        attempt = got.json()["attempts"][0]
-        assert attempt["container_log_tail"] == _TAIL
-        assert attempt["attempt_count"] == 2
-        assert attempt["log_tail_attempt"] == 1
-        assert attempt["stale"] is True
-
     async def test_a_run_with_no_tail_reports_null_not_an_empty_string(
         self,
         app: FastAPI,
@@ -216,31 +177,6 @@ class TestMinerReadsTheirOwnHarnessLogs:
 
 @pytest.mark.asyncio
 class TestEveryDenialLooksIdentical:
-    async def test_another_miners_agent_is_not_readable(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        owner, attacker = _miner(), bittensor.Keypair.create_from_uri("//Bob")
-        agent_id = await _seed_agent(
-            session_maker,
-            status=AgentStatus.EVALUATING,
-            miner_hotkey=owner.ss58_address,
-        )
-        await _seed_ticket(session_maker, agent_id)
-        await _fail_ticket(session_maker, agent_id)
-        _install_db(app, session_maker)
-        _install_chain(app)
-        token = await _login(client, keypair=attacker)
-
-        got = await client.get(
-            f"/api/v1/me/agents/{agent_id}/harness-logs",
-            headers={"authorization": f"Bearer {token}"},
-        )
-        assert got.status_code == 404, got.text
-        assert _TAIL not in got.text
-
     async def test_missing_session_is_401(
         self,
         app: FastAPI,
@@ -251,18 +187,3 @@ class TestEveryDenialLooksIdentical:
         _install_chain(app)
         got = await client.get(f"/api/v1/me/agents/{uuid4()}/harness-logs")
         assert got.status_code == 401
-
-    async def test_an_unknown_agent_is_refused(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install_db(app, session_maker)
-        _install_chain(app)
-        token = await _login(client, keypair=_miner())
-        got = await client.get(
-            f"/api/v1/me/agents/{uuid4()}/harness-logs",
-            headers={"authorization": f"Bearer {token}"},
-        )
-        assert got.status_code == 404

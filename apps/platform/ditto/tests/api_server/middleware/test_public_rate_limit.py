@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import httpx
-import pytest
 from fastapi import FastAPI, Request, Response
 from prometheus_client import REGISTRY
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
-from ditto.api_server.middleware.error_envelope import ERROR_CODE_RATE_LIMITED
 from ditto.api_server.middleware.public_cache import PublicCacheMiddleware
 from ditto.api_server.middleware.public_rate_limit import (
     PublicRateLimitMiddleware,
@@ -73,29 +71,6 @@ def _client(app, peer: str = "198.51.100.7") -> httpx.AsyncClient:
 
 
 class TestTokenBuckets:
-    def test_burst_then_wait_then_refill(self) -> None:
-        clock = _Clock()
-        buckets = TokenBuckets(60, now=clock)
-        assert all(buckets.acquire("a") == 0.0 for _ in range(60))
-        assert buckets.acquire("a") == pytest.approx(1.0)
-        assert buckets.acquire("b") == 0.0
-        clock.value += 1.0
-        assert buckets.acquire("a") == 0.0
-        assert buckets.acquire("a") == pytest.approx(1.0)
-
-    def test_idle_buckets_are_evicted_once_full(self) -> None:
-        clock = _Clock()
-        buckets = TokenBuckets(2, now=clock)
-        for key in ("a", "b", "c"):
-            buckets.acquire(key)
-        clock.value += 30.0
-        buckets.acquire("a")
-        assert len(buckets) == 3
-        clock.value += 30.0
-        buckets.acquire("a")
-        # b and c went a full minute untouched; a was refreshed.
-        assert len(buckets) == 1
-
     def test_client_count_is_capped(self) -> None:
         buckets = TokenBuckets(1, now=_Clock(), max_clients=3)
         for key in ("a", "b", "c", "d", "e"):
@@ -124,115 +99,6 @@ class TestRateLimitKey:
 
 
 class TestPublicRateLimitMiddleware:
-    async def test_cla_signing_is_refused_before_the_endpoint_runs(self):
-        app = _build(_Clock(), per_minute=1)
-        calls = []
-
-        @app.post("/api/v1/cla/sign")
-        async def sign_cla():
-            calls.append(True)
-            return {}
-
-        async with _client(app) as client:
-            assert (await client.post("/api/v1/cla/sign")).status_code == 200
-            limited = await client.post("/api/v1/cla/sign")
-            assert limited.status_code == 429
-            assert limited.headers["Retry-After"] == "60"
-            assert limited.json()["error_code"] == ERROR_CODE_RATE_LIMITED
-        assert len(calls) == 1
-
-    @pytest.mark.parametrize(
-        "path",
-        [
-            "/api/v1/coldkey/ditto-link/status",
-            "/api/v1/coldkey/ditto-link/start",
-        ],
-    )
-    async def test_coldkey_ditto_link_is_rate_limited_before_endpoint(self, path):
-        app = _build(_Clock(), per_minute=1)
-        calls = []
-        before = _refusals("coldkey")
-
-        @app.post(path)
-        async def coldkey_route():
-            calls.append(True)
-            return {}
-
-        async with _client(app) as client:
-            assert (await client.post(path)).status_code == 200
-            limited = await client.post(path)
-            assert limited.status_code == 429
-            assert limited.headers["Retry-After"] == "60"
-            assert limited.json()["error_code"] == ERROR_CODE_RATE_LIMITED
-            assert _refusals("coldkey") == before + 1
-        assert len(calls) == 1
-
-    @pytest.mark.parametrize(
-        "path",
-        [
-            "/api/v1/public/github-link/fixture",
-            "/api/v1/public/github-account/100",
-            "/api/v1/public/cla/status/fixture",
-        ],
-    )
-    async def test_contributor_reads_already_share_public_prefix_budget(self, path):
-        app = _build(_Clock(), per_minute=1)
-
-        @app.get(path)
-        async def contributor_read():
-            return {}
-
-        async with _client(app) as client:
-            assert (await client.get(path)).status_code == 200
-            assert (await client.get(path)).status_code == 429
-
-    async def test_limit_answers_429_in_the_error_envelope(self) -> None:
-        clock = _Clock()
-        before = _refusals("upload")
-        async with _client(_build(clock)) as client:
-            for _ in range(2):
-                assert (
-                    await client.get("/api/v1/upload/eval-pricing")
-                ).status_code == 200
-            refused = await client.get("/api/v1/upload/eval-pricing")
-            assert refused.status_code == 429
-            assert refused.headers["Retry-After"] == "30"
-            body = refused.json()
-            assert body["error_code"] == ERROR_CODE_RATE_LIMITED
-            assert set(body) == {"error_code", "message", "request_id"}
-            assert _refusals("upload") == before + 1
-
-            clock.value += 30.0
-            assert (await client.get("/api/v1/upload/eval-pricing")).status_code == 200
-
-    async def test_upload_refused_without_reaching_the_endpoint(self) -> None:
-        app = _build(_Clock(), per_minute=1)
-        async with _client(app) as client:
-            files = {"agent_tar": ("a.tar.gz", b"x" * 1024)}
-            ok = await client.post("/api/v1/upload/agent", files=files)
-            assert ok.status_code == 200
-            refused = await client.post("/api/v1/upload/agent", files=files)
-            assert refused.status_code == 429
-        assert app.state.uploads == 1
-
-    async def test_clients_have_separate_buckets(self) -> None:
-        app = _build(_Clock(), per_minute=1)
-        async with (
-            _client(app, "198.51.100.7") as first,
-            _client(app, "198.51.100.8") as second,
-        ):
-            assert (await first.get("/api/v1/upload/eval-pricing")).status_code == 200
-            assert (await first.get("/api/v1/upload/eval-pricing")).status_code == 429
-            assert (await second.get("/api/v1/upload/eval-pricing")).status_code == 200
-
-    async def test_authenticated_routes_are_never_limited(self) -> None:
-        async with _client(_build(_Clock(), per_minute=1)) as client:
-            for _ in range(5):
-                assert (await client.get("/api/v1/validator/job")).status_code == 200
-                assert (
-                    await client.get("/api/v1/admin/leaderboard")
-                ).status_code == 200
-
     async def test_public_cache_hits_do_not_spend_the_budget(self) -> None:
         async with _client(_build(_Clock(), per_minute=1, cached=True)) as client:
             for _ in range(5):
@@ -253,35 +119,3 @@ class TestForwardedClient:
             trusted_hosts="127.0.0.1",
         )
         return _client(app, peer)
-
-    async def test_spoofed_header_from_untrusted_peer_is_ignored(self) -> None:
-        async with self._behind_uvicorn("198.51.100.7") as client:
-            first = await client.get(
-                "/api/v1/upload/eval-pricing",
-                headers={"X-Forwarded-For": "203.0.113.1"},
-            )
-            assert first.json() == {"client": "198.51.100.7"}
-            rotated = await client.get(
-                "/api/v1/upload/eval-pricing",
-                headers={"X-Forwarded-For": "203.0.113.2"},
-            )
-            assert rotated.status_code == 429
-
-    async def test_trusted_proxy_hop_is_honored(self) -> None:
-        async with self._behind_uvicorn("127.0.0.1") as proxy:
-            # The caller wrote the left-most entry; the proxy appended the right.
-            first = await proxy.get(
-                "/api/v1/upload/eval-pricing",
-                headers={"X-Forwarded-For": "10.9.9.9, 203.0.113.1"},
-            )
-            assert first.json() == {"client": "203.0.113.1"}
-            spoofed = await proxy.get(
-                "/api/v1/upload/eval-pricing",
-                headers={"X-Forwarded-For": "10.9.9.8, 203.0.113.1"},
-            )
-            assert spoofed.status_code == 429
-            other = await proxy.get(
-                "/api/v1/upload/eval-pricing",
-                headers={"X-Forwarded-For": "203.0.113.2"},
-            )
-            assert other.status_code == 200

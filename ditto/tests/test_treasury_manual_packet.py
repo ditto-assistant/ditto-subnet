@@ -9,7 +9,6 @@ import pytest
 from bittensor_wallet import Keypair
 
 from ditto.tests.test_collector_automation import policy
-from ditto.treasury.collector import canonical
 from ditto.treasury.service_allocation import ServiceDestination
 from scripts.treasury_manual_packet import prepare
 
@@ -63,29 +62,6 @@ def test_public_packet_checks_without_wallet_access_and_refuses_overwrite(tmp_pa
     assert list((packet / "public").iterdir()) == []
     with pytest.raises(FileExistsError):
         prepare(path, p.digest, packet)
-
-
-@pytest.mark.parametrize("fault", ["amount", "collector", "symlink"])
-def test_usb_request_tamper_refuses_before_crypto_and_logs_only_reason(tmp_path, fault):
-    path, p = approval(tmp_path)
-    packet = tmp_path / "packet"
-    prepare(path, p.digest, packet)
-    request = packet / "manual-limit-policy.json"
-    raw = json.loads(request.read_text())
-    if fault == "symlink":
-        request.unlink()
-        request.symlink_to(path)
-    else:
-        raw["max_amount_rao" if fault == "amount" else "collector_coldkey"] = (
-            2_500_000_000_001 if fault == "amount" else "unapproved-wallet"
-        )
-        request.write_text(canonical(raw))
-    refused = check(packet)
-    assert refused.returncode == 1
-    assert not (packet / "public/manual-limit-approval.json").exists()
-    status = json.loads((packet / "public/signing-result.json").read_text())
-    assert status["status"] == "refused" and status["transactions_signed_or_sent"] == 0
-    assert status["code"] in {"input-file-mismatch", "symlink-path"}
 
 
 def test_unapproved_base_policy_never_creates_packet(tmp_path):

@@ -7332,6 +7332,10 @@ export interface paths {
         /**
          * Lease Dueling
          * @description Lease a dueling slice preparation (first) or season battery, if any.
+         *
+         *     When ``work_kind`` is passed, only that kind is leased while the scorer's
+         *     full ``dueling_work_kinds`` capability is still recorded on the heartbeat,
+         *     letting dedicated slice workers run concurrently with long batteries.
          */
         get: operations["lease_dueling_api_v1_generator_scorer_dueling_work_get"];
         put?: never;
@@ -8026,6 +8030,30 @@ export interface paths {
         /** My Reviews */
         get: operations["my_reviews_api_v1_me_reviews_get"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/seed-billing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get My Seed Billing
+         * @description Return this miner's POST /seed billing posture, caps, and recent run costs.
+         */
+        get: operations["get_my_seed_billing_api_v1_me_seed_billing_get"];
+        /**
+         * Update My Seed Billing
+         * @description Update per-run and optional rolling 24h POST /seed caps for the Ditto link.
+         */
+        put: operations["update_my_seed_billing_api_v1_me_seed_billing_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -30703,6 +30731,8 @@ export interface components {
             embargo_hours: number;
             /** First Closed At */
             first_closed_at: string | null;
+            /** First Revealed At */
+            first_revealed_at?: string | null;
             /**
              * First Season Id
              * Format: uuid
@@ -34645,6 +34675,148 @@ export interface components {
              * @enum {string}
              */
             outcome: "cleared" | "rejected" | "held_for_operator_review";
+        };
+        /**
+         * MinerSeedBillingResponse
+         * @description Current miner POST /seed billing state, spend controls, and cost history.
+         */
+        MinerSeedBillingResponse: {
+            /**
+             * Balance Paused
+             * @default false
+             */
+            balance_paused: boolean;
+            /**
+             * Billing Mode
+             * @enum {string}
+             */
+            billing_mode: "platform" | "miner_ditto_balance";
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
+            /** Daily Cap Microusd */
+            daily_cap_microusd?: number | null;
+            /** Ditto Email */
+            ditto_email?: string | null;
+            /** Ditto User Id */
+            ditto_user_id?: string | null;
+            /** Ineligible Reason */
+            ineligible_reason?: ("seed_lane_disabled" | "unlinked" | "spend_consent_missing" | "per_run_cap_zero" | "daily_cap_reached") | null;
+            /** Last Balance Exhausted At */
+            last_balance_exhausted_at?: string | null;
+            /** Link Source */
+            link_source?: ("coldkey" | "hotkey") | null;
+            /** Linked */
+            linked: boolean;
+            /**
+             * Ongoing Spend Notice
+             * @default Active agents incur POST /seed inference runs not only during initial 3-validator quorum scoring, but also on continual retests and generator/dueling panel rounds. Set a per-run cap (or $0 to pause paid seeding) and an optional rolling 24h daily cap to bound ongoing spend.
+             */
+            ongoing_spend_notice: string;
+            /**
+             * Paid Seeding Eligible
+             * @default false
+             */
+            paid_seeding_eligible: boolean;
+            /** Per Run Cap Microusd */
+            per_run_cap_microusd: number;
+            /** Platform Default Per Run Cap Microusd */
+            platform_default_per_run_cap_microusd: number;
+            /** Platform Max Per Run Cap Microusd */
+            platform_max_per_run_cap_microusd: number;
+            /** Recent Runs */
+            recent_runs?: components["schemas"]["MinerSeedBillingRunView"][];
+            /**
+             * Runs 24H
+             * @default 0
+             */
+            runs_24h: number;
+            /**
+             * Runs 30D
+             * @default 0
+             */
+            runs_30d: number;
+            /** Seed Lane Enabled */
+            seed_lane_enabled: boolean;
+            /** Seed Model */
+            seed_model?: string | null;
+            /**
+             * Spent 24H Microusd
+             * @default 0
+             */
+            spent_24h_microusd: number;
+            /**
+             * Spent 30D Microusd
+             * @default 0
+             */
+            spent_30d_microusd: number;
+        };
+        /**
+         * MinerSeedBillingRunView
+         * @description One scoring run's POST /seed inference spend summary.
+         */
+        MinerSeedBillingRunView: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Agent Name */
+            agent_name?: string | null;
+            /** Balance Exhausted */
+            balance_exhausted: boolean;
+            /** Balance Exhausted At */
+            balance_exhausted_at?: string | null;
+            /** Bench Version */
+            bench_version: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Grant Id
+             * Format: uuid
+             */
+            grant_id: string;
+            /** Run Kind */
+            run_kind: string;
+            /**
+             * Seed Billing Mode
+             * @enum {string}
+             */
+            seed_billing_mode: "platform" | "miner_ditto_balance";
+            /** Seed Completion Tokens */
+            seed_completion_tokens: number;
+            /** Seed Cost Ceiling Microusd */
+            seed_cost_ceiling_microusd: number;
+            /** Seed Cost Microusd */
+            seed_cost_microusd: number;
+            /** Seed Model */
+            seed_model: string;
+            /** Seed Prompt Tokens */
+            seed_prompt_tokens: number;
+            /** Seed Requests */
+            seed_requests: number;
+        };
+        /**
+         * MinerSeedBillingUpdateRequest
+         * @description Atomic partial or full update of POST /seed caps.
+         *
+         *     Omitted fields keep their stored value on the server so concurrent CLI/UI
+         *     updates to different caps cannot clobber each other. Passing
+         *     ``daily_cap_microusd=None`` explicitly clears the daily cap.
+         */
+        MinerSeedBillingUpdateRequest: {
+            /** Daily Cap Microusd */
+            daily_cap_microusd?: number | null;
+            /**
+             * Per Run Cap Microusd
+             * @default 0
+             */
+            per_run_cap_microusd: number;
         };
         /** MinerSessionView */
         MinerSessionView: {
@@ -47705,11 +47877,8 @@ export interface components {
             evidence_sha256: string;
             /** Image Sha256 */
             image_sha256?: string | null;
-            /**
-             * Policy Version
-             * @constant
-             */
-            policy_version: 13;
+            /** Policy Version */
+            policy_version: number;
         };
         /**
          * SeedLaneSettings
@@ -47720,6 +47889,12 @@ export interface components {
          *     RPM, and the ``enabled`` kill-switch are live admission rails at the relay.
          */
         SeedLaneSettings: {
+            /**
+             * Billing Mode
+             * @default platform
+             * @enum {string}
+             */
+            billing_mode: "platform" | "miner_ditto_balance";
             /**
              * Completion Microusd Per Mtok
              * @default 81500
@@ -52474,6 +52649,8 @@ export interface components {
              * @default 0
              */
             reserved_round_slots: number;
+            /** @description Run time and dropped leases against peers on the same agents over the summary's `run_health_window_hours`. Null when the validator has no counted lease in the window. */
+            run_health?: components["schemas"]["ValidatorRunHealth"] | null;
             /**
              * Seen At
              * Format: date-time
@@ -52567,6 +52744,18 @@ export interface components {
             online_window_seconds: number;
             /** Relay */
             relay: components["schemas"]["RelayLaneSaturation"][];
+            /**
+             * Run Health Flagged Validator Count
+             * @description Live validators whose `run_health.reasons` is not empty, counted over every live validator, not only the listed rows.
+             * @default 0
+             */
+            run_health_flagged_validator_count: number;
+            /**
+             * Run Health Window Hours
+             * @description The window every validator's `run_health` covers.
+             * @default 48
+             */
+            run_health_window_hours: number;
             /**
              * Sandbox Memory Limit Mib
              * @description The live per-harness memory cap `memory_admitted_slots` uses.
@@ -52800,6 +52989,53 @@ export interface components {
             outcomes: components["schemas"]["RequestOutcomeCount"][];
             /** Validator Hotkey */
             validator_hotkey: string;
+        };
+        /**
+         * ValidatorRunHealth
+         * @description One validator's run time and dropped leases against its peers (#2921).
+         *
+         *     Telemetry only: no reason here changes dispatch, slots or scoring. A host
+         *     can heartbeat healthy and serving while running every benchmark twice as
+         *     slowly as its peers; this is the platform's own record of its leases.
+         */
+        ValidatorRunHealth: {
+            /**
+             * Drop Rate
+             * @description `dropped_leases / (scored_runs + dropped_leases)`; null when both are zero.
+             */
+            drop_rate: number | null;
+            /**
+             * Dropped Leases
+             * @description Canonical leases left expired inside the window on an agent another validator scored, excluding causes the host does not own (a provider outage park, a saturated relay lane, the agent's own OOM or allowance). A ticket keeps only its latest lease, so this understates, never inflates.
+             */
+            dropped_leases: number;
+            /**
+             * Median Peer Run Ratio
+             * @description Median over shared runs of this validator's run divided by the other validators' median run on the same agent. Null below five shared runs, so one slow submission never reads as a slow host.
+             */
+            median_peer_run_ratio: number | null;
+            /**
+             * Median Run Seconds
+             * @description Median seconds from ticket issue to score write. Null without a scored run.
+             */
+            median_run_seconds: number | null;
+            /** Reasons */
+            reasons: ("slow_runs" | "peer_scored_expiries" | "seed_deadline_expiries")[];
+            /**
+             * Scored Runs
+             * @description Canonical-quorum runs this validator scored on the active benchmark inside the window.
+             */
+            scored_runs: number;
+            /**
+             * Seed Deadline Expiries
+             * @description Of `dropped_leases`, those the scorer stopped at its `/seed` deadline in `starting_harness` (`seed_deadline_exceeded`). Validators older than that code report the same stall as `scoring_error`, counted only in `dropped_leases`.
+             */
+            seed_deadline_expiries: number;
+            /**
+             * Shared Agent Runs
+             * @description Of those, runs on an agent at least one other validator also scored: the sample `median_peer_run_ratio` is taken over.
+             */
+            shared_agent_runs: number;
         };
         /**
          * ValidatorSlotAllocation
@@ -68376,6 +68612,7 @@ export interface operations {
     lease_dueling_api_v1_generator_scorer_dueling_work_get: {
         parameters: {
             query?: {
+                work_kind?: ("slice" | "battery") | null;
                 scorer_id?: string | null;
                 scorer_version?: string | null;
                 min_cases?: number | null;
@@ -69786,6 +70023,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MinerMeReviewsResponse"];
+                };
+            };
+        };
+    };
+    get_my_seed_billing_api_v1_me_seed_billing_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerSeedBillingResponse"];
+                };
+            };
+        };
+    };
+    update_my_seed_billing_api_v1_me_seed_billing_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MinerSeedBillingUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MinerSeedBillingResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

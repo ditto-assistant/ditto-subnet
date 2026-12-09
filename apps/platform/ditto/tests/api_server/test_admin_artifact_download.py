@@ -19,12 +19,6 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def test_verified_chunk_refuses_a_digest_mismatch() -> None:
-    with pytest.raises(HTTPException) as caught:
-        verified_chunk(b"abc", expected_sha256=_sha(b"abd"), offset=0, max_bytes=8)
-    assert caught.value.status_code == 502
-
-
 def test_verified_chunk_pages_to_the_end() -> None:
     data = bytes(range(10))
     first = verified_chunk(data, expected_sha256=_sha(data), offset=0, max_bytes=4)

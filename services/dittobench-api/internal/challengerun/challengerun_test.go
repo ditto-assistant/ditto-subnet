@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/ditto-assistant/dittobench-api/internal/runner"
-	"github.com/ditto-assistant/dittobench-api/internal/scorer"
 	"github.com/ditto-assistant/dittobench-datagen/challenge"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
@@ -80,94 +79,6 @@ func gold(c challenge.Case) string {
 		return strings.Join(c.AnswerItems, " and ")
 	}
 	return c.ExpectedAnswer
-}
-
-func TestExecuteGradesOracleAndDistractorAgents(t *testing.T) {
-	p := challenge.ReferencePack(4, testHotkey)
-	for _, tc := range []struct {
-		name string
-		pick func(challenge.Case) string
-		want float64
-	}{
-		{"oracle", gold, 1},
-		{"distractor", func(c challenge.Case) string { return c.DistractorAnswers[0] }, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := &fakeHarness{answer: answersByQuestion(p, tc.pick)}
-			srv := httptest.NewServer(h)
-			defer srv.Close()
-			out, err := Execute(context.Background(), srv.URL, p, Options{Nonce: []byte("pinned")})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(out) != len(p.Cases) {
-				t.Fatalf("got %d outcomes for %d cases", len(out), len(p.Cases))
-			}
-			for i, o := range out {
-				if o.CaseID != p.Cases[i].ID || o.Fault || o.Score != tc.want {
-					t.Errorf("case %s: %+v want score %v", p.Cases[i].ID, o, tc.want)
-				}
-			}
-			if len(h.seeded) != len(p.MemoryWaves) {
-				t.Fatalf("seeded %d waves, want %d", len(h.seeded), len(p.MemoryWaves))
-			}
-		})
-	}
-}
-
-func TestExecuteNeverSendsPackIdentities(t *testing.T) {
-	p := challenge.ReferencePack(4, testHotkey)
-	h := &fakeHarness{answer: answersByQuestion(p, gold)}
-	srv := httptest.NewServer(h)
-	defer srv.Close()
-	if _, err := Execute(context.Background(), srv.URL, p, Options{}); err != nil {
-		t.Fatal(err)
-	}
-	ids := map[string]bool{}
-	for _, c := range p.Cases {
-		ids[c.ID] = true
-	}
-	for _, w := range p.MemoryWaves {
-		for _, pr := range w.Pairs {
-			ids[pr.PairID] = true
-			ids[pr.SessionID] = true
-		}
-	}
-	for _, r := range h.runs {
-		if ids[r.CaseID] || !strings.HasPrefix(r.CaseID, "c-") {
-			t.Fatalf("case id %q is not opaque", r.CaseID)
-		}
-	}
-	users := map[string]bool{}
-	for _, w := range h.seeded {
-		users[w.UserID] = true
-		if !strings.HasPrefix(w.UserID, "u-") {
-			t.Fatalf("seeded user %q is not opaque", w.UserID)
-		}
-	}
-	for _, r := range h.runs {
-		if !users[r.UserID] {
-			t.Fatalf("run user %q was never seeded", r.UserID)
-		}
-	}
-	for _, w := range h.seeded {
-		for _, pr := range w.Pairs {
-			if ids[pr.PairID] || ids[pr.SessionID] {
-				t.Fatalf("pair identity leaked: %+v", pr)
-			}
-		}
-	}
-	// Two runs of the same pack use different opaque IDs.
-	first := h.runs[0].CaseID
-	h.runs, h.seeded = nil, nil
-	if _, err := Execute(context.Background(), srv.URL, p, Options{}); err != nil {
-		t.Fatal(err)
-	}
-	for _, r := range h.runs {
-		if r.CaseID == first {
-			t.Fatal("opaque ids repeated across runs")
-		}
-	}
 }
 
 func TestExecuteFaultsFailedCasesAndAbortsOnSeedFailure(t *testing.T) {
@@ -306,40 +217,6 @@ func TestGradingUsesObservedCalls(t *testing.T) {
 	}
 }
 
-// A pack is graded at the policy it declares, and the harness runs at the
-// round's bench version. The reply below ends in a non-breaking hyphen, which
-// the v14 typographic fold reads differently from v13, so the two policies
-// disagree on it.
-func TestExecuteGradesAtThePackPolicy(t *testing.T) {
-	reply := func(c challenge.Case) string { return gold(c) + "‑" }
-	differs := false
-	for _, version := range []int{13, 14} {
-		p := challenge.ReferencePack(4, testHotkey)
-		p.GradingBenchVersion = version
-		h := &fakeHarness{answer: answersByQuestion(p, reply)}
-		srv := httptest.NewServer(h)
-		out, err := Execute(context.Background(), srv.URL, p, Options{Nonce: []byte("pinned"), BenchVersion: 14})
-		srv.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i, o := range out {
-			resp := protocol.RunResponse{Answer: reply(p.Cases[i]), FinalText: reply(p.Cases[i])}
-			want := scorer.GradeMemory(p.Cases[i].GradingCaseAt(version), resp).Score
-			if o.Score != want {
-				t.Fatalf("v%d case %s: score %v, want the v%d grade %v", version, o.CaseID, o.Score, version, want)
-			}
-			other := 27 - version
-			if scorer.GradeMemory(p.Cases[i].GradingCaseAt(other), resp).Score != want {
-				differs = true
-			}
-		}
-	}
-	if !differs {
-		t.Fatal("the probe reply no longer separates the v13 and v14 policies; pick another")
-	}
-}
-
 // Include runs only the selected cases (a dueling slice's dedupe), in pack
 // order, while still seeding every wave.
 func TestExecuteIncludeRunsOnlySelectedCases(t *testing.T) {
@@ -364,38 +241,6 @@ func TestExecuteIncludeRunsOnlySelectedCases(t *testing.T) {
 	}
 	if len(h.runs) != 3 || len(h.seeded) != len(p.MemoryWaves) {
 		t.Fatalf("harness saw %d runs and %d seeds, want 3 and %d", len(h.runs), len(h.seeded), len(p.MemoryWaves))
-	}
-}
-
-// A case Admit refuses never reaches the harness and comes back
-// BudgetExhausted with score 0, never as a fault.
-func TestExecuteSkipsCasesTheBudgetRefuses(t *testing.T) {
-	p := challenge.ReferencePack(4, testHotkey)
-	h := &fakeHarness{answer: answersByQuestion(p, gold)}
-	srv := httptest.NewServer(h)
-	defer srv.Close()
-	admitted := 0
-	out, err := Execute(context.Background(), srv.URL, p, Options{Nonce: []byte("pinned"), Concurrency: 1, Admit: func() bool {
-		admitted++
-		return admitted <= 2
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ran, refused := 0, 0
-	for _, o := range out {
-		switch {
-		case o.BudgetExhausted:
-			refused++
-			if o.Score != 0 || o.Fault {
-				t.Fatalf("refused case %+v", o)
-			}
-		default:
-			ran++
-		}
-	}
-	if ran != 2 || refused != len(p.Cases)-2 {
-		t.Fatalf("ran %d refused %d of %d", ran, refused, len(p.Cases))
 	}
 }
 

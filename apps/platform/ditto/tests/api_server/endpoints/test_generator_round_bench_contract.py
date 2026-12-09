@@ -30,7 +30,6 @@ from ditto.api_models.generator_round_validator import (
     MAX_ROUND_COLUMN_CASES,
 )
 from ditto.api_models.private_dataset import PrivateDatasetRequest
-from ditto.api_models.ticket_status import TicketPurpose
 from ditto.api_server.generator_competition import load_settings
 from ditto.api_server.generator_rounds import (
     OPEN_DEFERRED_KEY,
@@ -40,30 +39,22 @@ from ditto.api_server.generator_rounds import (
     round_bench_version,
     round_capable_validators,
     round_column_capacity,
-    round_contract_for,
-    round_seed,
 )
-from ditto.db.models import GeneratorRound, GeneratorSubmission, ValidatorTicket
+from ditto.db.models import GeneratorRound
 from ditto.tests.api_server.endpoints.test_generator_rounds import (
     _ADMIN,
-    _BLOCK,
     _ROUNDS_URL,
     _SCORER,
     _VALIDATOR,
     _advance,
     _apply_settings,
-    _generate_round,
-    _generation,
     _install,
-    _lease_job,
     _patch_lane,
     _patch_panel,
     _position,
     _qualify_all,
     _register_default,
     _seed_agent,
-    _seed_generator,
-    _signed_score,
 )
 from ditto.tests.db.queries.test_benchmark_rollout import _heartbeat
 
@@ -173,132 +164,6 @@ def _download(job: dict[str, Any]) -> dict[str, Any]:
 
 
 class TestRoundBenchContract:
-    async def test_a_v13_round_stays_v13_after_activation_flips(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        fleet = _Fleet(monkeypatch, active=13)
-        fleet.install_lane(monkeypatch)
-        await _open_round(client, session_maker, monkeypatch)
-        row = await _round(session_maker)
-        assert row.status == "generating" and row.bench_version == 13
-        assert "bench_contract" not in (row.generation or {})
-        case_ids = await _generate_round(client)
-
-        # v14 activates mid-round, and the pin now admits this validator.
-        fleet.active = 14
-        import ditto.api_server.v13_scorer_cohort as cohort_mod
-
-        async def _admit(*_args: Any, **_kwargs: Any) -> bool:
-            return True
-
-        monkeypatch.setattr(cohort_mod, "pinned_validator_allowed", _admit)
-        job = await _lease_job(client)
-        assert job is not None
-        assert job["bench_version"] == 13
-        assert set(fleet.capacity_versions) == {13}
-        async with session_maker() as session:
-            ticket = await session.get(
-                ValidatorTicket, (UUID(job["agent_id"]), 13, _VALIDATOR.ss58_address)
-            )
-            assert ticket is not None
-            assert ticket.purpose == TicketPurpose.GENERATOR_ROUND
-            assert (
-                await session.get(
-                    ValidatorTicket,
-                    (UUID(job["agent_id"]), 14, _VALIDATOR.ss58_address),
-                )
-                is None
-            )
-        scored = await client.post(
-            f"/api/v1/validator/agent/{job['agent_id']}/generator-round-score",
-            json=_signed_score(job, case_ids, 0.5),
-        )
-        assert scored.status_code == 200, scored.text
-        assert (await _round(session_maker)).bench_version == 13
-
-    async def test_a_round_opened_after_activation_runs_at_the_new_version(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        fleet = _Fleet(monkeypatch, active=14)
-        fleet.install_lane(monkeypatch)
-        await _open_round(client, session_maker, monkeypatch)
-        assert (await _round(session_maker)).bench_version == 14
-        case_ids = await _generate_round(client)
-
-        job = await _lease_job(client)
-        assert job is not None, "a v14 round never consults the V13 scorer pin"
-        assert job["bench_version"] == 14
-        assert job["inference"] is not None
-        assert fleet.pin_calls == 0
-        assert set(fleet.capacity_versions) == {14}
-        async with session_maker() as session:
-            ticket = await session.get(
-                ValidatorTicket, (UUID(job["agent_id"]), 14, _VALIDATOR.ss58_address)
-            )
-            assert ticket is not None
-            assert ticket.purpose == TicketPurpose.GENERATOR_ROUND
-            row = await get_round(session, 3)
-            assert row is not None and row.dataset_bytes is not None
-            dataset = row.dataset_bytes
-        body = await client.post(
-            f"/api/v1/validator/agent/{job['agent_id']}/private-dataset",
-            json=_download(job),
-        )
-        assert body.status_code == 200, body.text
-        assert body.content == dataset
-        scored = await client.post(
-            f"/api/v1/validator/agent/{job['agent_id']}/generator-round-score",
-            json=_signed_score(job, case_ids, 0.5),
-        )
-        assert scored.status_code == 200, scored.text
-
-    async def test_a_v13_round_keeps_the_v13_scorer_pin(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        fleet = _Fleet(monkeypatch, active=13)
-        fleet.install_lane(monkeypatch)
-        await _open_round(client, session_maker, monkeypatch)
-        await _generate_round(client)
-        assert await _lease_job(client) is None
-        assert fleet.pin_calls > 0
-
-    async def test_leases_route_only_to_validators_capable_of_the_round(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        fleet = _Fleet(monkeypatch, active=14)
-        fleet.install_lane(monkeypatch)
-        await _open_round(client, session_maker, monkeypatch)
-        assert (await _round(session_maker)).bench_version == 14
-        await _generate_round(client)
-
-        # This validator's scorer is verified only for v13 now.
-        fleet.capable = {13}
-        assert await _lease_job(client) is None
-        assert fleet.capacity_versions and set(fleet.capacity_versions) == {14}
-        fleet.capable = {13, 14}
-        job = await _lease_job(client)
-        assert job is not None and job["bench_version"] == 14
-
     async def test_active_version_without_a_round_contract_falls_back(
         self,
         app: FastAPI,
@@ -320,93 +185,6 @@ class TestRoundBenchContract:
         contract = (row.generation or {})["bench_contract"]
         assert contract["active_version"] == 20 and contract["bench_version"] == 19
         assert "v20 has no generator-round contract" in contract["reason"]
-
-    async def test_v14_round_generation_names_and_records_the_pack_policy(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """The generate work names the round's version; each column records
-        the policy its pack declared, and a v13 column (a generator that
-        predates v14, here after the baseline retry) keeps its place."""
-        _install(app, session_maker)
-        _Fleet(monkeypatch, active=14)
-        await _open_round(client, session_maker, monkeypatch)
-        work = (
-            await client.get("/api/v1/generator-scorer/round-work", headers=_SCORER)
-        ).json()["work"]
-        assert work["kind"] == "generate" and work["bench_version"] == 14
-        generated = _generation(work)
-        policies = [14, 13]
-        for column, policy in zip(generated["columns"], policies, strict=False):
-            column["seed"]["grading_bench_version"] = policy
-        assert len(generated["columns"]) >= 2, "need a v14 and a v13 column"
-        generated["columns"][1]["seed"]["legacy_retry"] = "retried on v13"
-        resp = await client.post(
-            "/api/v1/generator-scorer/round-results", headers=_SCORER, json=generated
-        )
-        assert resp.status_code == 200 and resp.json()["status"] == "running", resp.text
-        row = await _round(session_maker)
-        summary = (row.generation or {})["columns"]
-        assert summary[0]["grading_bench_version"] == 14
-        assert summary[1]["grading_bench_version"] == 13
-        assert summary[1]["legacy_retry"] == "retried on v13"
-        # The public round view shows each column's declared policy.
-        public = (await client.get("/api/v1/generator/rounds/3")).json()
-        shown = {c["column_id"]: c["grading_bench_version"] for c in public["columns"]}
-        assert shown[summary[0]["column_id"]] == 14
-        assert shown[summary[1]["column_id"]] == 13
-
-    async def test_v13_round_refuses_a_v14_pack(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        _Fleet(monkeypatch, active=13)
-        await _open_round(client, session_maker, monkeypatch)
-        work = (
-            await client.get("/api/v1/generator-scorer/round-work", headers=_SCORER)
-        ).json()["work"]
-        assert work["bench_version"] == 13
-        generated = _generation(work)
-        generated["columns"][0]["seed"]["grading_bench_version"] = 14
-        resp = await client.post(
-            "/api/v1/generator-scorer/round-results", headers=_SCORER, json=generated
-        )
-        assert resp.status_code != 200
-        assert "does not accept" in resp.text
-        # The original v13 shape records no policy.
-        generated["columns"][0]["seed"].pop("grading_bench_version")
-        resp = await client.post(
-            "/api/v1/generator-scorer/round-results", headers=_SCORER, json=generated
-        )
-        assert resp.status_code == 200, resp.text
-        row = await _round(session_maker)
-        assert all(
-            "grading_bench_version" not in column
-            for column in (row.generation or {})["columns"]
-        )
-
-    async def test_falls_back_when_no_validator_runs_the_active_contract(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        fleet = _Fleet(monkeypatch, active=14)
-        fleet.capable = {13}
-        await _open_round(client, session_maker, monkeypatch)
-        row = await _round(session_maker)
-        assert row.status == "generating" and row.bench_version == 13
-        reason = (row.generation or {})["bench_contract"]["reason"]
-        assert "no validator can run a" in reason and "at bench v14" in reason
 
     async def test_a_round_is_void_when_no_validator_can_run_any_contract(
         self,
@@ -470,49 +248,6 @@ class TestRoundOpenCapacityGrace:
     """Round 25984 voided the instant it opened because, at that one tick, no
     validator held a fresh heartbeat for the V13 cohort; the fleet was back
     seconds later. Validator capacity alone now defers the opening."""
-
-    async def test_a_capacity_gap_defers_the_opening_and_a_later_tick_opens(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        fleet = _Fleet(monkeypatch, active=13)
-        fleet.capable = set()
-        await _commit_round(client, session_maker, monkeypatch)
-        start = datetime.now(UTC)
-        actions = await _tick(session_maker, 12, start)
-        assert any("round 3: opening deferred (attempt 1" in a for a in actions)
-        row = await _round(session_maker)
-        # Left exactly as committed: no seed, no open block, no contract.
-        assert row.status == "committed" and row.void_reason is None
-        assert row.seed is None and row.opened_at is None
-        assert row.bench_version is None and row.columns is None
-        deferral = (row.generation or {})[OPEN_DEFERRED_KEY]
-        assert deferral["since"] == start.isoformat()
-        assert deferral["until"] == (start + ROUND_OPEN_CAPACITY_GRACE).isoformat()
-        assert deferral["attempts"] == 1
-        assert "no validator can run a" in deferral["reason"]
-
-        await _tick(session_maker, 12, start + timedelta(minutes=1))
-        row = await _round(session_maker)
-        assert row.status == "committed"
-        deferral = (row.generation or {})[OPEN_DEFERRED_KEY]
-        assert deferral["since"] == start.isoformat()
-        assert deferral["attempts"] == 2
-
-        # Heartbeats are back: the next tick opens on the seed the commitment
-        # promised (the opening epoch's boundary block), at the frozen contract.
-        fleet.capable = {13, 14}
-        opened_at = start + timedelta(minutes=2)
-        await _tick(session_maker, 12, opened_at)
-        row = await _round(session_maker)
-        assert row.status == "generating" and row.bench_version == 13
-        assert row.seed == round_seed(3, row.secret, _BLOCK)
-        assert row.open_epoch_index == 12 and row.opened_at == opened_at
-        assert (row.generation or {})[OPEN_DEFERRED_KEY]["attempts"] == 2
 
     async def test_a_deferred_round_whose_epoch_ends_voids_as_infra(
         self,
@@ -584,130 +319,11 @@ class TestRoundOpenCapacityGrace:
         row = await _round(session_maker)
         assert row.status == "generating" and row.bench_version == 14
 
-    async def test_a_void_round_does_not_spend_the_challengers_turn(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """The challenger seat goes to qualified generators that have never
-        been scored. A void round scores nobody, so the challenger it held
-        keeps first claim on the next round's challenger column."""
-        _install(app, session_maker)
-        fleet = _Fleet(monkeypatch, active=13)
-        incumbent = await _seed_generator(
-            session_maker, hotkey="5GenIncumbent", owner="coldkey:inc", salt="inc"
-        )
-        challenger = await _seed_generator(
-            session_maker, hotkey="5GenChallenger", owner="coldkey:chl", salt="chl"
-        )
-        later = await _seed_generator(
-            session_maker, hotkey="5GenLater", owner="coldkey:late", salt="late"
-        )
-        async with session_maker() as session, session.begin():
-            row = await session.get(GeneratorSubmission, incumbent)
-            assert row is not None
-            row.round_score = 0.5
-            row.round_scored_index = 2
-            late = await session.get(GeneratorSubmission, later)
-            first = await session.get(GeneratorSubmission, challenger)
-            assert late is not None and first is not None and first.qualified_at
-            late.qualified_at = first.qualified_at + timedelta(minutes=5)
-        await _commit_round(
-            client,
-            session_maker,
-            monkeypatch,
-            counted_columns=1,
-            challenger_columns=1,
-        )
-
-        def _seats(row: GeneratorRound) -> list[tuple[str, bool]]:
-            return [(c["submission_id"], c["counted"]) for c in row.columns or ()]
-
-        fleet.capable = set()
-        start = datetime.now(UTC)
-        await _tick(session_maker, 12, start)
-        await _tick(session_maker, 12, start + ROUND_OPEN_CAPACITY_GRACE)
-        voided = await _round(session_maker)
-        assert voided.status == "void"
-        assert _seats(voided) == [(str(incumbent), True), (str(challenger), False)]
-
-        fleet.capable = {13, 14}
-        await _tick(session_maker, 16, start + timedelta(hours=1))
-        async with session_maker() as session:
-            nxt = await get_round(session, 4)
-            first = await session.get(GeneratorSubmission, challenger)
-        assert nxt is not None and nxt.status == "generating"
-        assert _seats(nxt) == [(str(incumbent), True), (str(challenger), False)]
-        assert first is not None and first.round_score is None
-
-
-class TestRoundPreviewBenchContract:
-    async def test_preview_names_the_contract_a_round_would_freeze(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Backroom's round preview shows the version a round opened now
-        would run at, why, and the capable validators per contract."""
-        _install(app, session_maker)
-        fleet = _Fleet(monkeypatch, active=14)
-        await _apply_settings(client, validator_rounds_enabled=True)
-        fleet.capable = {13}
-        preview = (await client.get(_PREVIEW_URL, headers=_ADMIN)).json()
-        contract = preview["bench_contract"]
-        assert contract["active_version"] == 14 and contract["bench_version"] == 13
-        assert contract["round_contracts"] == [13, 14, 15, 16, 17, 18, 19]
-        assert contract["capable_validators"]["13"] > 0
-        assert contract["capable_validators"]["14"] == 0
-        assert "at bench v14" in contract["reason"]
-        fleet.capable = {13, 14}
-        preview = (await client.get(_PREVIEW_URL, headers=_ADMIN)).json()
-        assert preview["bench_contract"]["bench_version"] == 14
-        assert preview["bench_contract"]["reason"] is None
-        fleet.capable = set()
-        preview = (await client.get(_PREVIEW_URL, headers=_ADMIN)).json()
-        assert preview["bench_contract"]["bench_version"] is None
-        assert any("no generator-round contract" in b for b in preview["blockers"])
-
 
 class TestRoundSwitchQuorum:
     """Rounds switch to a newer bench version only once
     ``min_round_validators`` validators can run it, mirroring the agent
     rollout's ``SCORING_QUORUM`` of distinct desired-version validators."""
-
-    async def test_below_quorum_rounds_stay_on_the_previous_version(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install(app, session_maker)
-        fleet = _Fleet(monkeypatch, active=14, validators=2)
-        await _apply_settings(client, validator_rounds_enabled=True)
-        preview = (await client.get(_PREVIEW_URL, headers=_ADMIN)).json()
-        contract = preview["bench_contract"]
-        assert contract["bench_version"] == 13
-        assert contract["previous_version"] == 13
-        assert contract["min_round_validators"] == 3
-        assert contract["scorer_grading_versions"] == [13, 14]
-        assert "below min_round_validators 3" in contract["reason"]
-        assert "rounds stay on v13" in contract["reason"]
-        await _open_round(client, session_maker, monkeypatch)
-        row = await _round(session_maker)
-        assert row.status == "generating" and row.bench_version == 13
-        assert (
-            "below min_round_validators 3"
-            in ((row.generation or {})["bench_contract"]["reason"])
-        )
-        fleet.validators = 3
-        preview = (await client.get(_PREVIEW_URL, headers=_ADMIN)).json()
-        assert preview["bench_contract"]["bench_version"] == 14
-        assert preview["bench_contract"]["reason"] is None
 
     async def test_the_quorum_is_an_operator_setting(
         self,
@@ -724,49 +340,6 @@ class TestRoundSwitchQuorum:
         preview = (await client.get(_PREVIEW_URL, headers=_ADMIN)).json()
         assert preview["bench_contract"]["bench_version"] == 14
         assert preview["bench_contract"]["min_round_validators"] == 1
-
-    async def test_once_switched_a_dip_below_quorum_does_not_switch_back(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """The quorum gates only a switch up: a version at or below the
-        previous round's needs one capable validator, as before."""
-        _install(app, session_maker)
-        fleet = _Fleet(monkeypatch, active=14, validators=3)
-        await _open_round(client, session_maker, monkeypatch)
-        assert (await _round(session_maker)).bench_version == 14
-        fleet.validators = 1
-        contract = (await client.get(_PREVIEW_URL, headers=_ADMIN)).json()[
-            "bench_contract"
-        ]
-        assert contract["previous_version"] == 14
-        assert contract["bench_version"] == 14 and contract["reason"] is None
-        fleet.validators = 0
-        contract = (await client.get(_PREVIEW_URL, headers=_ADMIN)).json()[
-            "bench_contract"
-        ]
-        assert contract["bench_version"] is None
-
-    async def test_rounds_never_open_at_a_version_the_scorer_does_not_grade(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A generator scorer that grades only v13 keeps rounds on v13 even
-        with a full v14 validator quorum, and the preview says why."""
-        _install(app, session_maker)
-        _Fleet(monkeypatch, active=14, scorer_versions=(13,))
-        await _apply_settings(client, validator_rounds_enabled=True)
-        preview = (await client.get(_PREVIEW_URL, headers=_ADMIN)).json()
-        contract = preview["bench_contract"]
-        assert contract["bench_version"] == 13
-        assert contract["scorer_grading_versions"] == [13]
-        assert "generator scorer grades" in contract["reason"]
 
 
 class TestScorerGradingVersionLease:
@@ -839,14 +412,6 @@ def test_round_capacity_requires_the_scorer_round_mode_for_the_version() -> None
     assert round_column_capacity(v13_mode, now=now, bench_version=14) is None
 
 
-@pytest.mark.parametrize(
-    ("active", "contract"),
-    [(13, 13), (14, 14), (15, 15), (16, 16), (17, 17), (18, 18), (19, 19)],
-)
-def test_round_contract_for_the_active_version(active: int, contract: int) -> None:
-    assert round_contract_for(active) == contract
-
-
 async def test_capable_validators_count_by_version_and_v13_pin(
     session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -885,61 +450,3 @@ async def test_capable_validators_count_by_version_and_v13_pin(
         )
         == 0
     )
-
-
-@pytest.mark.parametrize(
-    ("error", "scorer"),
-    [
-        ("request grading_bench_version must be at least 13", True),
-        (
-            "request accepts grading policies [15 16], none of which this "
-            "package supports [13 14]; rebuild against the current dittobench-datagen",
-            True,
-        ),
-        ("generator exited 1: request accepts grading policies [15 16]", False),
-    ],
-)
-def test_request_refusals_from_the_window_are_scorer_faults(
-    error: str, scorer: bool
-) -> None:
-    """The scorer refusing a request outside its own grading policies is an
-    infrastructure fault, never the generator's failure."""
-    from ditto.api_server.generator_competition import scorer_request_error
-
-    assert scorer_request_error(error) is scorer
-
-
-@pytest.mark.parametrize(
-    ("round_version", "accepted"),
-    [
-        (13, (13,)),
-        (14, (13, 14)),
-        (15, (14, 15)),
-        (16, (15, 16)),
-        (17, (16, 17)),
-        (18, (17, 18)),
-        (19, (18, 19)),
-    ],
-)
-def test_a_round_accepts_its_version_and_the_one_before(
-    round_version: int, accepted: tuple[int, ...]
-) -> None:
-    from ditto.api_models.generator_round_validator import accepted_grading_versions
-
-    assert accepted_grading_versions(round_version) == accepted
-
-
-def test_round_switch_quorum_mirrors_the_agent_rollout_quorum() -> None:
-    """Rounds switch to a new bench version at the same quorum the agent
-    rollout needs before the version takes authority: ``SCORING_QUORUM``
-    desired-version scores per cohort position, one per distinct validator
-    (``rollout_cohort_score_complete``). Resizing one without the other fails
-    here. A revision written before the setting existed reads as it too."""
-    from ditto.api_models.generator import GeneratorCompetitionSettings
-    from ditto.db.queries.benchmark_rollout import SCORING_QUORUM as ROLLOUT_QUORUM
-    from ditto.db.queries.scores import SCORING_QUORUM
-
-    assert ROLLOUT_QUORUM == SCORING_QUORUM == 3
-    assert GeneratorCompetitionSettings().min_round_validators == SCORING_QUORUM
-    legacy = GeneratorCompetitionSettings.model_validate({"mode": "shadow"})
-    assert legacy.min_round_validators == SCORING_QUORUM

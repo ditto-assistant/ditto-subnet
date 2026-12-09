@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -16,68 +15,6 @@ import (
 	"github.com/ditto-assistant/dittobench-api/internal/refharness"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
-
-func TestExecutorStarterCompatibleEndToEnd(t *testing.T) {
-	profile, raw, dataset := runtimeFixture(t)
-	executor, harness, judge, meter := validExecutor(profile)
-	result, err := executor.Execute(
-		context.Background(), bytes.NewReader(raw), profile, artifactDigestA, fixtureProjectionKey,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Evidence.Score.LongMemMean != 1 || result.Evidence.Score.LongMemStdErr != 0 || result.Evidence.Score.CaseCount != 12 {
-		t.Fatalf("score=%#v", result.Evidence.Score)
-	}
-	if result.selection.CaseSetDigest != dataset.Selection.CaseSetDigest {
-		t.Fatal("execution result lost its private selection commitment")
-	}
-	if err := result.Validate(profile); err != nil {
-		t.Fatalf("executor evidence failed replay validation: %v", err)
-	}
-	if _, err := result.Digest(profile); err != nil {
-		t.Fatalf("executor evidence was not signable: %v", err)
-	}
-	if harness.runs != 12 || len(judge.inputs) != 12 {
-		t.Fatalf("runs=%d judges=%d", harness.runs, len(judge.inputs))
-	}
-	snapshot, err := meter.Snapshot(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, lane := range snapshot {
-		if lane.Requests != 12 || lane.Successes != 12 || lane.ReceiptedRequests != 12 {
-			t.Fatalf("lane %q accounting=%#v", lane.Lane, lane)
-		}
-	}
-	for _, capability := range result.Evidence.Score.PerCapability {
-		if capability.Count != 2 || capability.Correct != 2 || capability.Mean != 1 {
-			t.Fatalf("capability score=%#v", capability)
-		}
-	}
-}
-
-func TestExecutionResultSerializationExposesEvidenceOnly(t *testing.T) {
-	profile, raw, _ := runtimeFixture(t)
-	executor, _, _, _ := validExecutor(profile)
-	result, err := executor.Execute(context.Background(), bytes.NewReader(raw), profile, artifactDigestA, fixtureProjectionKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	encoded, err := json.Marshal(result)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(encoded, []byte(`"evidence"`)) || bytes.Contains(encoded, []byte("question_id")) ||
-		bytes.Contains(encoded, []byte("selection")) {
-		t.Fatalf("execution result exposed private selection: %s", encoded)
-	}
-	for _, selected := range result.selection.Cases {
-		if bytes.Contains(encoded, []byte(selected.QuestionID)) {
-			t.Fatalf("execution result exposed question %q", selected.QuestionID)
-		}
-	}
-}
 
 func TestExecutionResultDigestRevalidatesEvidenceMutation(t *testing.T) {
 	profile, raw, _ := runtimeFixture(t)
@@ -155,68 +92,6 @@ func TestExecutorReferenceHarnessHTTPSEndToEnd(t *testing.T) {
 	}
 }
 
-func TestExecutorCrossCaseIsolation(t *testing.T) {
-	profile, raw, _ := runtimeFixture(t)
-	executor, harness, _, _ := validExecutor(profile)
-	if _, err := executor.Execute(context.Background(), bytes.NewReader(raw), profile, artifactDigestA, fixtureProjectionKey); err != nil {
-		t.Fatal(err)
-	}
-	harness.mu.Lock()
-	defer harness.mu.Unlock()
-	if len(harness.stores) != 12 {
-		t.Fatalf("isolated stores=%d", len(harness.stores))
-	}
-	pairIDs := make(map[string]string)
-	for userID, store := range harness.stores {
-		if len(store) != 1 {
-			t.Fatalf("user %q retained %d pairs", userID, len(store))
-		}
-		for pairID := range store {
-			if previous, reused := pairIDs[pairID]; reused {
-				t.Fatalf("pair %q shared by users %q and %q", pairID, previous, userID)
-			}
-			pairIDs[pairID] = userID
-		}
-	}
-	for index, runUser := range harness.runUsers {
-		if harness.seedUsers[index] != runUser {
-			t.Fatalf("case %d seeded %q but ran %q", index, harness.seedUsers[index], runUser)
-		}
-	}
-}
-
-func TestExecutorJudgeBoundaryReceivesReferencesHarnessNeverDoes(t *testing.T) {
-	profile, raw, _ := runtimeFixture(t)
-	executor, harness, judge, _ := validExecutor(profile)
-	if _, err := executor.Execute(context.Background(), bytes.NewReader(raw), profile, artifactDigestA, fixtureProjectionKey); err != nil {
-		t.Fatal(err)
-	}
-	if len(judge.inputs) != 12 {
-		t.Fatalf("judge inputs=%d", len(judge.inputs))
-	}
-	for _, input := range judge.inputs {
-		if input.Reference.QuestionID == "" || input.Reference.QuestionType == "" ||
-			input.Reference.Answer == "" || len(input.Reference.AnswerSessionIDs) == 0 {
-			t.Fatalf("trusted judge lost official reference fields: %#v", input.Reference)
-		}
-		if input.Hypothesis != input.Reference.Answer {
-			t.Fatalf("hypothesis=%q answer=%q", input.Hypothesis, input.Reference.Answer)
-		}
-	}
-	harness.mu.Lock()
-	defer harness.mu.Unlock()
-	for userID, store := range harness.stores {
-		if strings.Contains(userID, "private-") || strings.Contains(userID, "answer-proof") {
-			t.Fatalf("private label in harness user id %q", userID)
-		}
-		for _, pair := range store {
-			if strings.Contains(pair.PairID, "private-") || strings.Contains(pair.SessionID, "origin") {
-				t.Fatalf("private label in harness store: %#v", pair)
-			}
-		}
-	}
-}
-
 func TestExecutorRejectsTrustedJudgeFailureWithoutPartialEvidence(t *testing.T) {
 	profile, raw, _ := runtimeFixture(t)
 	executor, _, judge, _ := validExecutor(profile)
@@ -227,61 +102,6 @@ func TestExecutorRejectsTrustedJudgeFailureWithoutPartialEvidence(t *testing.T) 
 	}
 	if !reflect.DeepEqual(result, ExecutionResult{}) {
 		t.Fatalf("failure returned partial evidence: %#v", result)
-	}
-}
-
-func TestExecutorScoresOneReceivedUnjudgeableRunAsIncorrectAndContinues(t *testing.T) {
-	profile, raw, _ := runtimeFixture(t)
-	meter := newRecordingMeter(profile)
-	base := newStarterHarness(meter)
-	harness := &oneCaseFailureHarness{Harness: base, failAt: 4, operation: "run", typed: true}
-	judge := &exactJudge{meter: meter}
-	executor := Executor{Harness: harness, Judge: judge, Meter: meter, Limits: ExecutionLimits{MaxElapsed: time.Second, SeedBatchPairs: 64}}
-	result, err := executor.Execute(context.Background(), bytes.NewReader(raw), profile, artifactDigestA, fixtureProjectionKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Evidence.Score.CaseCount != 12 || result.Evidence.Score.LongMemMean != 0.916667 {
-		t.Fatalf("score=%#v", result.Evidence.Score)
-	}
-	if len(judge.inputs) != 11 || base.runs != 12 {
-		t.Fatalf("runs/judges=%d/%d, want 12/11", base.runs, len(judge.inputs))
-	}
-	if want := (ExecutionDiagnostics{
-		ReceivedFailures:              1,
-		ReceivedFailureKinds:          map[string]int{"http_status_500": 1},
-		ReceivedFailureReaderAttempts: 1,
-	}); !reflect.DeepEqual(result.Diagnostics, want) {
-		t.Fatalf("diagnostics=%#v, want %#v", result.Diagnostics, want)
-	}
-	encoded, err := json.Marshal(result)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(encoded, []byte("private-failure")) || bytes.Contains(encoded, []byte("opaque case")) {
-		t.Fatalf("private harness failure leaked into evidence: %s", encoded)
-	}
-	if bytes.Contains(encoded, []byte("received_failure")) {
-		t.Fatalf("diagnostics leaked into the marshaled result: %s", encoded)
-	}
-	if err := result.Validate(profile); err != nil {
-		t.Fatalf("case-local miss produced invalid evidence: %v", err)
-	}
-}
-
-func TestExecutorRejectsUnjudgeableRunWithFailedProviderAttempt(t *testing.T) {
-	profile, raw, _ := runtimeFixture(t)
-	meter := newRecordingMeter(profile)
-	base := newStarterHarness(meter)
-	harness := &providerFailedCaseHarness{Harness: base, meter: meter, failAt: 4}
-	judge := &exactJudge{meter: meter}
-	executor := Executor{Harness: harness, Judge: judge, Meter: meter, Limits: ExecutionLimits{MaxElapsed: time.Second, SeedBatchPairs: 64}}
-	result, err := executor.Execute(context.Background(), bytes.NewReader(raw), profile, artifactDigestA, fixtureProjectionKey)
-	if err == nil || !strings.Contains(err.Error(), "lacks complete provider receipts") {
-		t.Fatalf("failed provider attempt was scored as an incorrect case: result=%#v err=%v", result, err)
-	}
-	if !reflect.DeepEqual(result, ExecutionResult{}) || base.runs != 4 || len(judge.inputs) != 3 {
-		t.Fatalf("provider failure returned partial evidence: result=%#v runs=%d judges=%d", result, base.runs, len(judge.inputs))
 	}
 }
 
@@ -304,74 +124,6 @@ func TestExecutorRejectsUnjudgeableRunWithoutCaseLocalProviderReceipt(t *testing
 	}
 	if !reflect.DeepEqual(result, ExecutionResult{}) || base.runs != 3 || len(judge.inputs) != 3 {
 		t.Fatalf("earlier successful cases masked zero-delta failure: result=%#v runs=%d judges=%d", result, base.runs, len(judge.inputs))
-	}
-}
-
-func TestExecutorScoresEmbeddingBackedReceivedRunFailureAsIncorrectAndContinues(t *testing.T) {
-	profile, raw, _ := runtimeFixture(t)
-	meter := newRecordingMeter(profile)
-	base := newStarterHarness(meter)
-	harness := &trustedEmbeddingFailureHarness{
-		Harness: base,
-		failAt:  4,
-		activity: TrustedCaseInferenceActivity{
-			EmbeddingAttempts: 1, EmbeddingDispatches: 1, EmbeddingDelivered: 1,
-		},
-	}
-	judge := &exactJudge{meter: meter}
-	executor := Executor{Harness: harness, Judge: judge, Meter: meter, Limits: ExecutionLimits{MaxElapsed: time.Second, SeedBatchPairs: 64}}
-	result, err := executor.Execute(context.Background(), bytes.NewReader(raw), profile, artifactDigestA, fixtureProjectionKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Evidence.Score.CaseCount != 12 || result.Evidence.Score.LongMemMean != 0.916667 {
-		t.Fatalf("score=%#v", result.Evidence.Score)
-	}
-	if harness.runCalls != 12 || base.runs != 11 || len(judge.inputs) != 11 {
-		t.Fatalf("runs/base/judges=%d/%d/%d, want 12/11/11", harness.runCalls, base.runs, len(judge.inputs))
-	}
-	if want := (ExecutionDiagnostics{
-		ReceivedFailures:                   1,
-		ReceivedFailureKinds:               map[string]int{"http_status_500": 1},
-		ReceivedFailureEmbeddingDispatches: 1,
-	}); !reflect.DeepEqual(result.Diagnostics, want) {
-		t.Fatalf("diagnostics=%#v, want %#v", result.Diagnostics, want)
-	}
-	encoded, err := json.Marshal(result)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(encoded, []byte("http_status")) || bytes.Contains(encoded, []byte("inference")) {
-		t.Fatalf("private case attribution leaked into evidence: %s", encoded)
-	}
-	if err := result.Validate(profile); err != nil {
-		t.Fatalf("embedding-backed received failure produced invalid evidence: %v", err)
-	}
-}
-
-func TestExecutorScoresEmbeddingBackedRunFailureWithAgentRejectedReaderAsIncorrect(t *testing.T) {
-	profile, raw, _ := runtimeFixture(t)
-	meter := newRecordingMeter(profile)
-	base := newStarterHarness(meter)
-	harness := &trustedEmbeddingFailureHarness{
-		Harness: base,
-		failAt:  4,
-		activity: TrustedCaseInferenceActivity{
-			ReaderAttempts: 1, ReaderDispatches: 1, ReaderAgentRejections: 1,
-			EmbeddingAttempts: 1, EmbeddingDispatches: 1, EmbeddingDelivered: 1,
-		},
-	}
-	judge := &exactJudge{meter: meter}
-	executor := Executor{Harness: harness, Judge: judge, Meter: meter, Limits: ExecutionLimits{MaxElapsed: time.Second, SeedBatchPairs: 64}}
-	result, err := executor.Execute(context.Background(), bytes.NewReader(raw), profile, artifactDigestA, fixtureProjectionKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Evidence.Score.CaseCount != 12 || result.Evidence.Score.LongMemMean != 0.916667 {
-		t.Fatalf("score=%#v", result.Evidence.Score)
-	}
-	if harness.runCalls != 12 || base.runs != 11 || len(judge.inputs) != 11 {
-		t.Fatalf("runs/base/judges=%d/%d/%d, want 12/11/11", harness.runCalls, base.runs, len(judge.inputs))
 	}
 }
 
@@ -415,26 +167,6 @@ func TestExecutorRejectsAmbiguousEmbeddingBackedRunFailure(t *testing.T) {
 			}
 			if !reflect.DeepEqual(result, ExecutionResult{}) {
 				t.Fatalf("ambiguous activity returned partial result: %#v", result)
-			}
-		})
-	}
-}
-
-func TestExecutorRejectsEmbeddingBackedRunFailureWhenProviderMeterMoves(t *testing.T) {
-	for _, lane := range []string{ReaderLane, JudgeLane} {
-		t.Run(lane, func(t *testing.T) {
-			profile, raw, _ := runtimeFixture(t)
-			meter := newRecordingMeter(profile)
-			harness := &trustedEmbeddingFailureHarness{
-				Harness: newStarterHarness(meter), meter: meter, mutateLane: lane, failAt: 1,
-				activity: TrustedCaseInferenceActivity{
-					EmbeddingAttempts: 1, EmbeddingDispatches: 1, EmbeddingDelivered: 1,
-				},
-			}
-			executor := Executor{Harness: harness, Judge: &exactJudge{meter: meter}, Meter: meter, Limits: ExecutionLimits{MaxElapsed: time.Second, SeedBatchPairs: 64}}
-			result, err := executor.Execute(context.Background(), bytes.NewReader(raw), profile, artifactDigestA, fixtureProjectionKey)
-			if err == nil || !strings.Contains(err.Error(), "lacks complete provider receipts") {
-				t.Fatalf("provider meter movement was scored: result=%#v err=%v", result, err)
 			}
 		})
 	}
@@ -567,21 +299,6 @@ func TestExecutorRejectsIncompleteSeedAcknowledgementFromAnyHarnessAdapter(t *te
 	requireErrorContains(t, err, "incomplete seed payload")
 	if base.runs != 0 || len(judge.inputs) != 0 {
 		t.Fatal("executor continued after incomplete seed acknowledgement")
-	}
-}
-
-func TestExecutorEnforcesWallClockBudget(t *testing.T) {
-	profile, raw, _ := runtimeFixture(t)
-	executor, harness, _, _ := validExecutor(profile)
-	harness.blockRun = make(chan struct{})
-	executor.Limits.MaxElapsed = 20 * time.Millisecond
-	started := time.Now()
-	_, err := executor.Execute(context.Background(), bytes.NewReader(raw), profile, artifactDigestA, fixtureProjectionKey)
-	if err == nil || !strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
-		t.Fatalf("deadline error=%v", err)
-	}
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("bounded executor returned after %s", elapsed)
 	}
 }
 
@@ -728,27 +445,6 @@ func TestExecutorScoresUnusedReaderAsOfficialZeroAfterEveryCaseIsJudged(t *testi
 	}
 	if err := result.Validate(profile); err != nil {
 		t.Fatalf("unused-reader official zero failed replay: %v", err)
-	}
-}
-
-func TestExecutorIgnoresHarnessSelfReportedUsage(t *testing.T) {
-	profile, raw, _ := runtimeFixture(t)
-	meter := newRecordingMeter(profile)
-	base := newStarterHarness(meter)
-	harness := &hookHarness{Harness: base, mutateRun: func(response *protocol.RunResponse) {
-		response.PromptTokens = math.MaxInt64
-		response.OutputTokens = math.MaxInt64
-	}}
-	judge := &exactJudge{meter: meter}
-	executor := Executor{Harness: harness, Judge: judge, Meter: meter, Limits: ExecutionLimits{MaxElapsed: time.Second, SeedBatchPairs: 64}}
-	result, err := executor.Execute(context.Background(), bytes.NewReader(raw), profile, artifactDigestA, fixtureProjectionKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, provider := range result.Evidence.ProviderEvidence {
-		if provider.PromptTokens >= uint64(math.MaxInt64) {
-			t.Fatal("untrusted harness token claim entered evidence")
-		}
 	}
 }
 

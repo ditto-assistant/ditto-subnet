@@ -281,10 +281,17 @@ async def _source(
     sub = await session.scalar(stmt)
     release = await session.get(GeneratorSourceRelease, submission_id)
     if sub is None or (
-        not sub.public_default and (release is None or release.last_revealed_at is None)
+        not sub.public_default
+        and (
+            release is None
+            or (release.release_at is None and release.released_at is None)
+        )
     ):
-        # Only a generator pinned by a revealed season (or the public default)
-        # has a public source status; an unrevealed pin stays private.
+        # Only a generator whose first pinning season has revealed (or the
+        # public default) has a public source status; an unrevealed first pin
+        # stays private, while a re-pinned generator whose first season already
+        # revealed remains readable and downloadable once released even while
+        # pinned in a later open season.
         raise HTTPException(status_code=404, detail="no dueling source release")
     return sub, release
 

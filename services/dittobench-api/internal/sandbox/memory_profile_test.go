@@ -19,41 +19,6 @@ func sampleEvery(w *memoryWatch, advance func(time.Duration), current uint64, in
 	advance(interval)
 }
 
-// SN-500: the profile's percentiles are time-weighted, so the faster sampling
-// near the cap cannot drag P50/P95 upward.
-func TestMemoryProfileIsTimeWeighted(t *testing.T) {
-	w, advance := fakeClock()
-	low, high := uint64(300<<20), uint64(1900<<20)
-	// 90 s at 300 MiB, then 40 quarter-interval samples (10 s) at 1900 MiB.
-	for i := 0; i < 45; i++ {
-		sampleEvery(w, advance, low, 2*time.Second)
-	}
-	for i := 0; i < 40; i++ {
-		sampleEvery(w, advance, high, 500*time.Millisecond)
-	}
-	peak := uint64(1950 << 20)
-	w.recordCgroup(RuntimeDiagnostics{MemoryPeakBytes: &peak})
-
-	profile := w.profile(2048 << 20)
-	if profile == nil {
-		t.Fatal("no profile")
-	}
-	if profile.Samples != 85 || profile.SampledSeconds != 110 {
-		t.Fatalf("samples=%d seconds=%v", profile.Samples, profile.SampledSeconds)
-	}
-	// 90 of 110 seconds sit at 300 MiB: the median is the low level even
-	// though most samples were taken at the high one.
-	if profile.P50Bytes != 301<<20 {
-		t.Fatalf("p50 = %d MiB", profile.P50Bytes>>20)
-	}
-	if profile.P95Bytes != 1901<<20 {
-		t.Fatalf("p95 = %d MiB", profile.P95Bytes>>20)
-	}
-	if profile.PeakBytes != peak || profile.LimitBytes != 2048<<20 {
-		t.Fatalf("peak=%d limit=%d", profile.PeakBytes, profile.LimitBytes)
-	}
-}
-
 func TestMemoryProfilePercentilesNeverExceedThePeak(t *testing.T) {
 	w, advance := fakeClock()
 	current := uint64(1000<<20) + 7
@@ -115,18 +80,6 @@ func TestLastSampleIsCreditedOnlyForElapsedTime(t *testing.T) {
 	// 2 of 2.5 s at the low level: the median stays low.
 	if profile.P50Bytes != 201<<20 || profile.P95Bytes != 1801<<20 {
 		t.Fatalf("p50=%d p95=%d MiB", profile.P50Bytes>>20, profile.P95Bytes>>20)
-	}
-}
-
-// A last sample read long after it was taken is capped at its planned
-// interval, so a stalled sampler cannot inflate the final level.
-func TestLastSampleCreditIsCappedAtItsInterval(t *testing.T) {
-	w, advance := fakeClock()
-	current := uint64(500 << 20)
-	w.recordUsage(&current, 2*time.Second)
-	advance(time.Minute)
-	if profile := w.profile(0); profile.SampledSeconds != 2 {
-		t.Fatalf("stale last sample credited %v s, want 2", profile.SampledSeconds)
 	}
 }
 

@@ -344,7 +344,12 @@ async def lock_next_runnable_submission(
 ) -> GeneratorSubmission | None:
     """The unqualified active submission whose qualification is most overdue:
     unleased past ``next_run_at``, or leased with an expired lease. Row-locked
-    and skipped by concurrent callers."""
+    and skipped by concurrent callers.
+
+    The public default generator is prioritized ahead of miner submissions so
+    an operator default upgrade qualifies immediately and does not wait behind
+    slow miner runs while a dueling season is waiting on it.
+    """
     return await session.scalar(
         select(GeneratorSubmission)
         .where(
@@ -359,7 +364,11 @@ async def lock_next_runnable_submission(
                 GeneratorSubmission.lease_expires_at <= now,
             ),
         )
-        .order_by(GeneratorSubmission.next_run_at, GeneratorSubmission.submitted_at)
+        .order_by(
+            GeneratorSubmission.public_default.desc(),
+            GeneratorSubmission.next_run_at,
+            GeneratorSubmission.submitted_at,
+        )
         .limit(1)
         .with_for_update(skip_locked=True)
     )

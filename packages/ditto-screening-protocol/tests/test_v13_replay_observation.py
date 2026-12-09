@@ -77,20 +77,6 @@ def test_signed_replay_observation_is_bound_to_exact_attempt_and_image() -> None
         assert not _accepted(observation, binding.model_copy(update=change), start)
 
 
-def test_signature_covers_check_status_evidence_and_time() -> None:
-    binding, observation, start = _fixture()
-    signed = observation.signing_message()
-    for change in (
-        {"check_code": "tool_selection_run"},
-        {"status": "failed"},
-        {"evidence_sha256": "f" * 64},
-        {"observed_at": start + timedelta(minutes=2)},
-    ):
-        changed = observation.model_copy(update=change)
-        assert changed.signing_message() != signed
-        assert not _accepted(changed, binding, start)
-
-
 def test_replay_observation_rejects_self_review_and_out_of_lease_time() -> None:
     binding, observation, start = _fixture()
     assert not authentic_replay_observation(

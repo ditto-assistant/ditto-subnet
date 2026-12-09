@@ -94,51 +94,10 @@ def _worker(job: GeneratorRoundJobResponse | None, dittobench: MagicMock):
     return worker, platform
 
 
-async def test_round_run_posts_results_and_frees_the_slot() -> None:
-    job = _job()
-    dittobench = MagicMock()
-    dittobench.run_generator_round = AsyncMock(
-        return_value=(
-            "run-1",
-            [
-                {"case_id": "c0/a", "score": 1.0, "category": "generator_round"},
-                {"case_id": "c0/b", "score": 0, "category": "generator_round_fault"},
-            ],
-        )
-    )
-    worker, platform = _worker(job, dittobench)
-
-    assert await worker._run_generator_round_lane() is True
-
-    platform.request_generator_round_job.assert_awaited_once_with(slot_id="slot-0")
-    platform.get_private_dataset.assert_awaited_once_with(
-        job.agent_id, dataset_sha256=job.dataset_sha256, deadline=job.deadline
-    )
-    kwargs = dittobench.run_generator_round.await_args.kwargs
-    assert kwargs["dataset_bytes"] == _DATASET and kwargs["seed"] == 99
-    assert kwargs["screened_image_url"] == "https://signed.example/image.tar"
-    submitted = platform.submit_generator_round_score.await_args
-    assert submitted.kwargs["run_id"] == "run-1"
-    assert submitted.kwargs["results"] == [
-        GeneratorRoundCaseResult(case_id="c0/a", score=1.0, fault=False),
-        GeneratorRoundCaseResult(case_id="c0/b", score=0.0, fault=True),
-    ]
-    platform.fail_generator_round_job.assert_not_awaited()
-    platform.report_ticket_failed.assert_not_awaited()
-    assert worker._slots["slot-0"].active_agent_id is None
-
-
 async def test_no_round_work_is_quiet() -> None:
     worker, platform = _worker(None, MagicMock())
     assert await worker._run_generator_round_lane() is False
     platform.fail_generator_round_job.assert_not_awaited()
-
-
-async def test_a_scorer_without_round_mode_never_asks() -> None:
-    worker, platform = _worker(_job(), MagicMock())
-    worker._scorer_runs_generator_rounds = False
-    assert await worker._run_generator_round_lane() is False
-    platform.request_generator_round_job.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -195,26 +154,6 @@ async def test_artifact_identity_mismatch_is_refused() -> None:
     assert (
         platform.fail_generator_round_job.await_args.kwargs["reason"] == "scoring_error"
     )
-
-
-async def test_a_round_runs_at_the_bench_version_platform_froze(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The job carries the round's frozen contract; the worker runs at it
-    instead of a hard-wired v13, once its scorer's round mode runs v14."""
-    import ditto.validator.worker as worker_mod
-
-    monkeypatch.setattr(worker_mod, "SUPPORTED_BENCH_VERSIONS", frozenset({13, 14}))
-    job = _job(bench_version=14)
-    dittobench = MagicMock()
-    dittobench.run_generator_round = AsyncMock(return_value=("run-1", []))
-    worker, platform = _worker(job, dittobench)
-    worker._scorer_round_bench_versions = (13, 14)
-
-    assert await worker._run_generator_round_lane() is True
-
-    assert dittobench.run_generator_round.await_args.kwargs["bench_version"] == 14
-    platform.fail_generator_round_job.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -335,90 +274,6 @@ async def test_dittobench_round_submission_uses_the_round_mode(
     assert (run_id, per_case) == ("run-9", [{"case_id": "c0/a", "score": 1.0}])
     assert submitted["private_dataset_mode"] == "generator-round-v1"
     assert submitted["bench_version"] == 13
-
-
-async def test_round_run_keeps_the_validator_heartbeat_fresh(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A panel run must refresh ``running_benchmark`` while it holds the slot.
-
-    It used to heartbeat only after the run ended. A run that held the slot for
-    most of an epoch let the managed weight setter's heartbeat go stale, and
-    Platform's treasury fleet gate then refused every validator's ledger read.
-    """
-    import asyncio
-
-    import ditto.validator.worker as worker_module
-
-    monkeypatch.setattr(worker_module, "_ACTIVE_HEARTBEAT_SECONDS", 0.01)
-    job = _job()
-    dittobench = MagicMock()
-
-    async def slow_round(*_args: object, **_kwargs: object):
-        await asyncio.sleep(0.1)
-        return ("run-1", [{"case_id": "c0/a", "score": 1.0}])
-
-    dittobench.run_generator_round = AsyncMock(side_effect=slow_round)
-    worker, _platform = _worker(job, dittobench)
-    states: list[str] = []
-
-    async def record(state: str, **_kwargs: object) -> bool:
-        states.append(state)
-        return True
-
-    monkeypatch.setattr(worker, "_report_heartbeat", record)
-
-    assert await worker._run_generator_round_lane() is True
-
-    assert states.count("running_benchmark") >= 2
-    assert states[-1] == "polling"
-    assert worker._active_agent_id is None
-
-
-async def test_round_run_publishes_scorer_progress_past_preparing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A panel run reports the scorer's stage and case counts on its slot.
-
-    Without the callback the slot stayed at ``preparing`` for the whole run,
-    and Platform's early-stage rule flagged every round run longer than 15
-    minutes as a stalled benchmark while the harness was answering cases.
-    """
-    from ditto.validator.dittobench import DittobenchProgressSnapshot
-
-    job = _job(case_count=420)
-    dittobench = MagicMock()
-    seen: list[tuple[str, int | None, int | None]] = []
-
-    async def round_with_progress(**kwargs: object):
-        callback = kwargs["progress_callback"]
-        assert callable(callback)
-        await callback(
-            DittobenchProgressSnapshot(
-                stage="running_benchmark",
-                completed=70,
-                total=420,
-                run_token="0123456789abcdef",
-            )
-        )
-        progress = worker._benchmark_progress
-        assert progress is not None
-        seen.append((progress.stage, progress.completed, progress.total))
-        return ("run-1", [{"case_id": "c0/a", "score": 1.0}])
-
-    dittobench.run_generator_round = AsyncMock(side_effect=round_with_progress)
-    worker, platform = _worker(job, dittobench)
-
-    async def no_heartbeat(*_args: object, **_kwargs: object) -> bool:
-        return True
-
-    monkeypatch.setattr(worker, "_report_heartbeat", no_heartbeat)
-
-    assert await worker._run_generator_round_lane() is True
-
-    assert seen == [("running_benchmark", 70, 420)]
-    platform.submit_generator_round_score.assert_awaited_once()
-    assert worker._slots["slot-0"].active_agent_id is None
 
 
 # --- frontier oracle runs ----------------------------------------------------

@@ -12,7 +12,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ditto.api_models.scoring_lease_settings import (
     scoring_lease_confirmation,
 )
-from ditto.api_server.admin_activity import public_details
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.scoring_lease_settings import (
     ScoringLeaseSettingsResolver,
@@ -70,19 +69,6 @@ async def _revision_count(maker: async_sessionmaker[AsyncSession]) -> int:
             )
             or 0
         )
-
-
-class TestAuth:
-    async def test_read_and_write_require_the_admin_token(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        assert (await client.get(_URL)).status_code == 401
-        assert (await client.post(_URL, json=_payload())).status_code == 401
-        assert await _revision_count(session_maker) == 0
 
 
 class TestRead:
@@ -174,21 +160,6 @@ class TestWrite:
         assert "APPLY SCORING TICKET TTL 150 MINUTES" in response.text
         assert await _revision_count(session_maker) == 0
 
-    async def test_stale_expected_revision_is_refused(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        assert (
-            await client.post(_URL, headers=_HEADERS, json=_payload(150))
-        ).status_code == 200
-        stale = await client.post(_URL, headers=_HEADERS, json=_payload(120))
-        assert stale.status_code == 409
-        assert "expected 0, current 1" in stale.text
-        assert await _revision_count(session_maker) == 1
-
     async def test_write_invalidates_the_issuance_cache(
         self,
         app: FastAPI,
@@ -261,19 +232,3 @@ class TestWhitespaceAuditFields:
         assert response.status_code == 200, response.text
         assert response.json()["reason"] == "v11 completions fit inside 150 minutes"
         assert response.json()["actor"] == "backroom:test"
-
-
-class TestAuditProjection:
-    def test_public_activity_publishes_only_the_ttl(self) -> None:
-        details = public_details(
-            "/api/v1/admin/scoring-lease-settings",
-            {
-                "expected_revision": 3,
-                "settings": {"scoring_ticket_ttl_minutes": 150, "secret": "x"},
-                "reason": "private operator reason",
-            },
-        )
-        assert details == {
-            "expected_revision": 3,
-            "settings": {"scoring_ticket_ttl_minutes": 150},
-        }

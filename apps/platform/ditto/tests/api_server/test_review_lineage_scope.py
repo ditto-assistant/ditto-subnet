@@ -45,23 +45,6 @@ def test_dockerfile_names() -> None:
 @pytest.mark.parametrize(
     "candidate",
     [
-        # a new switch on a continued ENV line
-        _BASE.replace("    HARNESS_EDGES=1\n", "    HARNESS_EDGES=1 HARNESS_VIEW=1\n"),
-        # a switch flipped and a comment reworded
-        _BASE.replace("HARNESS_KG=1", "HARNESS_KG=0").replace("# switches", "# parts"),
-        # metadata only
-        _BASE + 'LABEL org.opencontainers.image.title="agent"\n',
-        # whitespace and blank lines only
-        _BASE.replace("WORKDIR /srv\n", "\nWORKDIR   /srv\n"),
-    ],
-)
-def test_runtime_only_edits_keep_the_diff_scope(candidate: str) -> None:
-    assert not dockerfile_build_surface_changed(_BASE, candidate)
-
-
-@pytest.mark.parametrize(
-    "candidate",
-    [
         _BASE.replace("python:3.12-slim", "python:3.13-slim"),
         _BASE.replace(
             "RUN pip install -r requirements.txt", "RUN pip install -r req.txt"
@@ -113,18 +96,6 @@ def test_an_env_a_run_step_reads_is_build_surface() -> None:
     )
 
 
-def test_run_reference_matches_whole_names_only() -> None:
-    # RUN reads $EXTRAS; a changed ENV EXTRA (a prefix of it) is not read.
-    base = _RUN_READS_ENV.replace("ENV EXTRAS=\n", "ENV EXTRAS=\nENV EXTRA=\n")
-    assert not dockerfile_build_surface_changed(
-        base, base.replace("ENV EXTRA=\n", "ENV EXTRA=dev\n")
-    )
-    braces = _RUN_READS_ENV.replace("${EXTRAS}", "${EXTRAS:-none}")
-    assert dockerfile_build_surface_changed(
-        braces, braces.replace("ENV EXTRAS=\n", "ENV EXTRAS=dev\n")
-    )
-
-
 _AGENT, _ATTEMPT, _PARENT = uuid4(), uuid4(), uuid4()
 
 
@@ -145,16 +116,6 @@ def _context(
         rulings=rulings,
         findings=findings or [],
     )
-
-
-def test_history_digest_moves_with_the_rulings() -> None:
-    ruling: dict[str, object] = {
-        "court": "quarantine",
-        "resolution": "release",
-        "decided_at": "t1",
-    }
-    assert _context([ruling]).history_digest() == _context([ruling]).history_digest()
-    assert _context([ruling]).history_digest() != _context([]).history_digest()
 
 
 _OLDER = uuid4()

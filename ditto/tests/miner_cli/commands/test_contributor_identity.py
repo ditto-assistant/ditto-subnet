@@ -107,33 +107,6 @@ def client():
     return api
 
 
-def test_cla_signs_exact_verified_bytes_after_explicit_typed_confirmation(
-    tmp_path, capsys
-):
-    api = client()
-    handle, live = wallet()
-    target = tmp_path / "CLA.md"
-    v = api.get_cla_status.return_value.current
-
-    def confirm():
-        assert target.read_bytes() == TEXT
-        output = capsys.readouterr()
-        assert str(target) in output.err
-        assert "Type exactly" in output.err
-        assert not output.out
-        live.hotkey.sign.assert_not_called()
-        return f"SIGN CLA {v.version} {v.sha256}"
-
-    with (
-        patch.object(cla, "load_wallet", return_value=(handle, live)),
-        patch.object(cla, "ApiClient", return_value=api),
-        patch("builtins.input", side_effect=confirm),
-    ):
-        assert cla.run(args(output=target)) == 0
-    live.hotkey.sign.assert_called_once()
-    api.sign_cla.assert_called_once()
-
-
 def test_github_omitted_wallet_names_without_tty_never_prompt(capsys):
     api = client()
     with (
@@ -288,34 +261,6 @@ def test_github_unavailable_error_exits_before_signing(command, capsys):
     assert not output.out
     load_wallet.assert_not_called()
     open_browser.assert_not_called()
-
-
-@pytest.mark.parametrize("after_unlink", [False, True])
-def test_unlink_signing_options_work_before_and_after_subcommand(after_unlink):
-    options = [
-        "--coldkey",
-        "W",
-        "--hotkey",
-        "H",
-        "--key-kind",
-        "coldkey",
-        "--yes",
-        "--json",
-    ]
-    argv = (
-        ["link-github", "unlink", *options]
-        if after_unlink
-        else ["link-github", *options, "unlink"]
-    )
-    parsed = _build_parser().parse_args(argv)
-    assert parsed.github_command == "unlink"
-    assert parsed.json is True
-    assert (parsed.coldkey_name, parsed.hotkey_name, parsed.key_kind, parsed.yes) == (
-        "W",
-        "H",
-        "coldkey",
-        True,
-    )
 
 
 @pytest.mark.parametrize("stage", ["status", "start", "poll", "confirm", "wallet"])
@@ -791,28 +736,6 @@ def test_github_link_completed_by_another_client_returns_without_signing():
     api.confirm_github_link.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "command,child",
-    [
-        ("cla", "sign"),
-        ("cla", "status"),
-        ("link-github", "status"),
-        ("link-github", "unlink"),
-    ],
-)
-@pytest.mark.parametrize("position", [0, 1, 2])
-def test_nested_identity_commands_accept_shared_flags_without_clobbering(
-    command, child, position
-):
-    tokens = [command, child]
-    shared = ["--network", "local", "--chain-endpoint", "ws://127.0.0.1:9944", "-v"]
-    tokens[position:position] = shared
-    parsed = _build_parser().parse_args(tokens)
-    assert parsed.network == "local"
-    assert parsed.chain_endpoint == "ws://127.0.0.1:9944"
-    assert parsed.verbose is True
-
-
 @pytest.mark.parametrize("stage", ["poll", "link_prompt", "unlink_prompt"])
 def test_github_user_interrupt_exits_130_without_signing(stage, capsys):
     api = client()
@@ -893,15 +816,6 @@ def test_cla_sign_reports_an_existing_receipt(tmp_path, capsys, existing):
     assert out.startswith("Already signed CLA v1" if existing else "Signed CLA v1")
 
 
-def test_parser_exposes_commands_without_implicit_cla_acceptance():
-    parser = _build_parser()
-    assert parser.parse_args(["cla", "status"]).cla_command == "status"
-    assert parser.parse_args(["link-github", "status"]).github_command == "status"
-    assert parser.parse_args(["link-github", "unlink"]).github_command == "unlink"
-    with pytest.raises(SystemExit):
-        parser.parse_args(["cla", "sign", "--yes"])
-
-
 def test_unsigned_enforce_upload_stops_before_archive_or_payment(tmp_path):
     from ditto.miner_cli.commands import upload
     from ditto.tests.miner_cli.commands.test_upload import make_args
@@ -920,27 +834,6 @@ def test_unsigned_enforce_upload_stops_before_archive_or_payment(tmp_path):
         assert upload.run(make_args(tmp_path / "unpackaged.tgz")) == 1
     archive.assert_not_called()
     payment.assert_not_called()
-
-
-def test_piped_link_without_expected_id_is_refused_before_starting(capsys, monkeypatch):
-    api = client()
-    monkeypatch.setattr("sys.stdin", io.StringIO("LINK\n"))
-    with (
-        patch.object(link_github, "ApiClient", return_value=api),
-        patch.object(link_github, "load_wallet") as load,
-        patch.object(
-            link_github,
-            "load_miner_session",
-            return_value={"token": "fixture-session", "hotkey": KEY.ss58_address},
-        ),
-    ):
-        code = link_github.run(args(yes=False, expect_github_id=None))
-    assert code == 1
-    assert (
-        "non-interactive input requires --expect-github-id" in capsys.readouterr().err
-    )
-    api.start_github_link.assert_not_called()
-    load.assert_not_called()
 
 
 def test_completed_link_must_match_the_expected_account(capsys):

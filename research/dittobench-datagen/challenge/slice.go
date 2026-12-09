@@ -182,7 +182,7 @@ func EncodeSliceDataset(ds SliceDataset) ([]byte, string, error) {
 		col.PackSHA256 = sum
 	}
 	ds.Columns = cols
-	raw, err := json.Marshal(ds)
+	raw, err := marshalDatasetNoEscapeHTML(ds)
 	if err != nil {
 		return fail(err)
 	}

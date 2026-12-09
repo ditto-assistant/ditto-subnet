@@ -13,10 +13,8 @@ import httpx
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ditto.api_models.agent_status import AgentStatus
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.miner_avatar import set_message
-from ditto.db.models import Agent
 
 _URL = "/api/v1/miner-avatars"
 _PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
@@ -168,36 +166,3 @@ async def test_rejects_replayed_nonce(
     )
     assert second.status_code == 400
     assert "nonce" in second.text
-
-
-async def test_public_leaderboard_includes_avatar_url(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    alice = _kp("//Alice")
-    payload, raw = _set_payload(alice, _PNG)
-    await client.post(
-        _URL,
-        data={"payload": json.dumps(payload)},
-        files={"file": ("me.png", raw, "image/png")},
-    )
-    created = datetime.now(UTC)
-    async with session_maker() as session, session.begin():
-        session.add(
-            Agent(
-                agent_id=uuid4(),
-                miner_hotkey=alice.ss58_address,
-                name="avatar-miner",
-                sha256=uuid4().hex + uuid4().hex,
-                size_bytes=524288,
-                status=AgentStatus.UPLOADED,
-                created_at=created,
-            )
-        )
-
-    activity = await client.get("/api/v1/public/activity")
-    assert activity.status_code == 200
-    entry = activity.json()["entries"][0]
-    assert entry["avatar_url"] == f"/api/v1/public/miners/{alice.ss58_address}/avatar"

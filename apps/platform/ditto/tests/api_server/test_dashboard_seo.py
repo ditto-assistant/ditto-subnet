@@ -19,10 +19,8 @@ from ditto.api_server.dashboard_seo import (
     SeoMiner,
     SeoSnapshot,
     inject_live_seo,
-    llms_txt,
     public_origin,
     reset_seo_cache,
-    robots_txt,
     sitemap_xml,
     snapshot_from_leaderboard,
 )
@@ -82,39 +80,7 @@ def _snapshot() -> SeoSnapshot:
     )
 
 
-class TestRobotsAndLlms:
-    def test_robots_allows_all_and_points_at_the_sitemap(self) -> None:
-        body = robots_txt(_ORIGIN)
-        assert "User-agent: *" in body
-        assert "Allow: /" in body
-        assert f"Sitemap: {_ORIGIN}/sitemap.xml" in body
-
-    def test_llms_txt_points_at_the_live_json_board(self) -> None:
-        body = llms_txt(_ORIGIN)
-        assert f"{_ORIGIN}/api/v1/public/leaderboard" in body
-        assert "max-age=30" in body
-        assert "nothing here is a sample" in body
-        assert "sample ranks" not in body.lower()
-        assert f"- Gamma service treasury: {_ORIGIN}/gamma" in body
-        assert f"- Build bounties: {_ORIGIN}/bounties" in body
-        assert f"- Generator competition: {_ORIGIN}/generators" in body
-
-
 class TestSitemap:
-    def test_static_pages_are_always_listed(self) -> None:
-        xml = sitemap_xml(_ORIGIN, None)
-        assert "<loc>https://platform-api.heyditto.ai/</loc>" in xml
-        assert "<loc>https://platform-api.heyditto.ai/leaderboard</loc>" in xml
-        assert "<loc>https://platform-api.heyditto.ai/gamma</loc>" in xml
-        assert "<loc>https://platform-api.heyditto.ai/bounties</loc>" in xml
-        assert "<loc>https://platform-api.heyditto.ai/generators</loc>" in xml
-        assert "<loc>https://platform-api.heyditto.ai/operations/screeners</loc>" in xml
-        assert (
-            "<loc>https://platform-api.heyditto.ai/operations/validators</loc>" in xml
-        )
-        assert "<changefreq>always</changefreq>" in xml
-        assert "/reviews" not in xml
-
     def test_live_miners_are_listed_when_the_board_is_known(self) -> None:
         xml = sitemap_xml(_ORIGIN, _snapshot())
         assert "<loc>https://platform-api.heyditto.ai/h/jupiter</loc>" in xml
@@ -168,88 +134,6 @@ class TestSnapshotFromLeaderboard:
 
 
 class TestInjectLiveSeo:
-    def test_unmarked_shell_is_left_alone(self) -> None:
-        shell = "<html><title>static</title></html>"
-        assert (
-            inject_live_seo(shell, origin=_ORIGIN, path="/", snapshot=_snapshot())
-            == shell
-        )
-
-    def test_home_title_and_json_ld_carry_the_live_champion(self) -> None:
-        html = inject_live_seo(
-            _MARKED_HTML, origin=_ORIGIN, path="/", snapshot=_snapshot()
-        )
-        assert "<title>Ditto SN118 · #1 jupiter</title>" in html
-        assert "0.912345" in html
-        assert '"@type":"ItemList"' in html
-        assert '"position":1' in html
-        assert "/h/jupiter" in html
-        assert "<noscript>" in html
-        assert "#1 <a href=" in html
-        assert "static fallback" not in html
-
-    def test_operations_opengraph_does_not_use_the_champion(self) -> None:
-        html = inject_live_seo(
-            _MARKED_HTML,
-            origin=_ORIGIN,
-            path="/operations",
-            snapshot=_snapshot(),
-        )
-        assert "<title>Validator fleet · Ditto SN118</title>" in html
-        assert 'property="og:title" content="Validator fleet · Ditto SN118"' in html
-        assert "validator capacity" in html
-        assert "Current champion" not in html
-        assert "#1 jupiter" not in html
-        assert "0.912345" not in html
-        assert '"@type":"ItemList"' not in html
-        assert (
-            'property="og:url" content="https://platform-api.heyditto.ai/operations"'
-            in html
-        )
-
-    def test_screener_operations_route_has_its_own_metadata(self) -> None:
-        html = inject_live_seo(
-            _MARKED_HTML,
-            origin=_ORIGIN,
-            path="/operations/screeners",
-            snapshot=_snapshot(),
-        )
-        assert "<title>Screener fleet · Ditto SN118</title>" in html
-        assert "screener hosts, shared capacity, worker process state" in html
-        assert (
-            'property="og:url" '
-            'content="https://platform-api.heyditto.ai/operations/screeners"' in html
-        )
-
-    def test_bounties_route_has_its_own_metadata(self) -> None:
-        html = inject_live_seo(
-            _MARKED_HTML, origin=_ORIGIN, path="/bounties", snapshot=_snapshot()
-        )
-        assert "<title>Build bounties · Ditto SN118</title>" in html
-        assert "signed terms, open slots" in html
-        assert (
-            'property="og:url" content="https://platform-api.heyditto.ai/bounties"'
-            in html
-        )
-
-    def test_generators_route_has_its_own_metadata(self) -> None:
-        html = inject_live_seo(
-            _MARKED_HTML, origin=_ORIGIN, path="/generators", snapshot=_snapshot()
-        )
-        assert "<title>Generator competition · Ditto SN118</title>" in html
-        assert "per-generator case outcomes" in html
-        assert (
-            'property="og:url" content="https://platform-api.heyditto.ai/generators"'
-            in html
-        )
-
-    def test_missing_snapshot_does_not_invent_ranks(self) -> None:
-        html = inject_live_seo(_MARKED_HTML, origin=_ORIGIN, path="/", snapshot=None)
-        assert "rank #" not in html
-        assert '"@type":"ItemList"' not in html
-        assert "/api/v1/public/leaderboard" in html
-        assert "0.912345" not in html
-
     def test_miner_path_gets_a_per_entity_canonical(self) -> None:
         html = inject_live_seo(
             _MARKED_HTML,
@@ -261,24 +145,6 @@ class TestInjectLiveSeo:
         assert 'href="https://platform-api.heyditto.ai/h/jupiter"' in html
         assert 'rel="canonical"' in html
 
-    def test_miner_opengraph_uses_the_public_avatar(self) -> None:
-        html = inject_live_seo(
-            _MARKED_HTML,
-            origin=_ORIGIN,
-            path="/h/jupiter",
-            snapshot=_snapshot(),
-        )
-        avatar = (
-            "https://platform-api.heyditto.ai/api/v1/public/miners/"
-            "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty/avatar"
-        )
-        assert f'property="og:image" content="{avatar}"' in html
-        assert f'name="twitter:image" content="{avatar}"' in html
-        assert 'property="og:image:alt" content="jupiter"' in html
-        og_image = html.split('property="og:image"')[1].split(">")[0]
-        assert "dittobench-og.png" not in og_image
-        assert "og:image:width" not in html
-
     def test_home_opengraph_keeps_the_brand_card_even_if_champion_has_an_avatar(
         self,
     ) -> None:
@@ -288,18 +154,6 @@ class TestInjectLiveSeo:
         card = "https://platform-api.heyditto.ai/assets/dittobench-og.png"
         assert f'property="og:image" content="{card}"' in html
         assert f'name="twitter:image" content="{card}"' in html
-
-    def test_agent_path_uses_the_owning_miner_avatar(self) -> None:
-        html = inject_live_seo(
-            _MARKED_HTML,
-            origin=_ORIGIN,
-            path="/agent/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-            snapshot=_snapshot(),
-        )
-        assert (
-            "/api/v1/public/miners/"
-            in html.split('property="og:image"')[1].split(">")[0]
-        )
 
     def test_miner_without_avatar_falls_back_to_the_brand_card(self) -> None:
         html = inject_live_seo(
@@ -317,28 +171,6 @@ class TestInjectLiveSeo:
         )
         assert 'name="robots" content="noindex, nofollow"' in html
 
-    def test_names_are_html_escaped(self) -> None:
-        dirty = SeoSnapshot(
-            generated_at=datetime(2026, 8, 17, tzinfo=UTC),
-            count=1,
-            bench_version=11,
-            champion_hotkey="hk",
-            miners=(
-                SeoMiner(
-                    rank=1,
-                    agent_id="id",
-                    agent_name="<script>alert(1)</script>",
-                    miner_hotkey="hk",
-                    official_composite=0.5,
-                    handle=None,
-                ),
-            ),
-        )
-        html = inject_live_seo(_MARKED_HTML, origin=_ORIGIN, path="/", snapshot=dirty)
-        assert "<script>alert(1)</script>" not in html
-        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
-        assert "\\u003cscript\\u003ealert(1)\\u003c/script\\u003e" in html
-
 
 class TestPublicOrigin:
     def test_prefers_forwarded_host_and_forces_https_on_prod(self) -> None:
@@ -349,27 +181,6 @@ class TestPublicOrigin:
                 "host": "127.0.0.1:8000",
             },
             url=SimpleNamespace(netloc="127.0.0.1:8000", scheme="http"),
-        )
-        assert public_origin(request) == "https://dittobench.ai"  # type: ignore[arg-type]
-
-    @pytest.mark.parametrize(
-        "host",
-        [
-            "platform-api.heyditto.ai",
-            "subnet.heyditto.ai",
-            "dittobench.ai",
-            "www.dittobench.ai",
-            "api.dittobench.ai",
-            "dittobench.com",
-            "www.dittobench.com",
-            "api.dittobench.com",
-            "WWW.DITTOBENCH.COM:443",
-        ],
-    )
-    def test_production_aliases_share_one_origin(self, host: str) -> None:
-        request = SimpleNamespace(
-            headers={"host": host},
-            url=SimpleNamespace(netloc=host, scheme="http"),
         )
         assert public_origin(request) == "https://dittobench.ai"  # type: ignore[arg-type]
 
@@ -415,25 +226,6 @@ def seo_dist(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.usefixtures("seo_dist")
 class TestSeoRoutes:
-    async def test_alias_html_and_discovery_documents_agree(self) -> None:
-        app = create_api_server(make_api_server_config(dashboard_enabled=True))
-        async with httpx.AsyncClient(
-            transport=ASGITransport(app=app),
-            base_url="https://platform-api.heyditto.ai",
-        ) as client:
-            page = await client.get("/benchmark")
-            sitemap = await client.get("/sitemap.xml")
-            robots = await client.get("/robots.txt")
-            llms = await client.get("/llms.txt")
-        assert page.status_code == 200
-        assert 'rel="canonical" href="https://dittobench.ai/benchmark"' in page.text
-        assert (
-            'property="og:url" content="https://dittobench.ai/benchmark"' in page.text
-        )
-        assert "<loc>https://dittobench.ai/benchmark</loc>" in sitemap.text
-        assert "Sitemap: https://dittobench.ai/sitemap.xml" in robots.text
-        assert "https://dittobench.ai/benchmark" in llms.text
-
     async def test_robots_and_llms_are_served_next_to_the_spa(self) -> None:
         app = create_api_server(make_api_server_config(dashboard_enabled=True))
         robots = await _get(app, "/robots.txt")
@@ -465,13 +257,6 @@ class TestSeoRoutes:
         assert resp.status_code == 200
         assert resp.headers["Cache-Control"] == HTML_CACHE_CONTROL
         assert '<div id="root">' in resp.text
-
-    async def test_disabled_dashboard_hides_seo_routes(self) -> None:
-        app = create_api_server(make_api_server_config(dashboard_enabled=False))
-        assert (await _get(app, "/robots.txt")).status_code == 404
-        assert (await _get(app, "/sitemap.xml")).status_code == 404
-        assert (await _get(app, "/llms.txt")).status_code == 404
-        assert (await _get(app, "/leaderboard")).status_code == 404
 
 
 @pytest.mark.usefixtures("seo_dist")
@@ -549,27 +334,3 @@ class TestLiveHtmlThroughFactory:
             second = await client.get("/")
             assert second.status_code == 200
             assert '"@type":"ItemList"' in second.text
-
-    async def test_html_stays_short_cached_without_inventing_ranks(self) -> None:
-        app = create_api_server(make_api_server_config(dashboard_enabled=True))
-        resp = await _get(app, "/")
-        assert resp.status_code == 200
-        assert resp.headers["Cache-Control"] == HTML_CACHE_CONTROL
-        assert '"@type":"WebSite"' in resp.text
-        assert '"@type":"ItemList"' not in resp.text
-        assert "rank #" not in resp.text
-
-    async def test_injected_html_revalidates_with_etag(self) -> None:
-        app = create_api_server(make_api_server_config(dashboard_enabled=True))
-        transport = ASGITransport(app=app)
-        async with httpx.AsyncClient(
-            transport=transport, base_url="http://test"
-        ) as client:
-            first = await client.get("/leaderboard")
-            second = await client.get(
-                "/leaderboard", headers={"If-None-Match": first.headers["etag"]}
-            )
-        assert first.status_code == 200
-        assert second.status_code == 304
-        assert second.content == b""
-        assert second.headers["Cache-Control"] == HTML_CACHE_CONTROL

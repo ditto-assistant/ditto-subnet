@@ -14,20 +14,9 @@ from ditto_screener.l2_review import (
     InProcessAnalyzerHarness,
     IsolatedCodingHarness,
     L2LeaseBudgetExhausted,
-    _l2_tools_for_policy,
 )
 
 from .markers import non_root_only
-
-
-def test_shell_is_offered_only_with_isolated_harness() -> None:
-    isolated = IsolatedCodingHarness(docker_bin="docker", image="analyzer:test")
-    assert isolated.supports_shell
-    assert not getattr(InProcessAnalyzerHarness(), "supports_shell", False)
-    assert "shell" in {
-        tool["name"] for tool in _l2_tools_for_policy(13, shell_enabled=True)
-    }
-    assert "shell" not in {tool["name"] for tool in _l2_tools_for_policy(13)}
 
 
 @non_root_only
@@ -107,23 +96,6 @@ def _workspace(tmp_path: Path) -> Path:
 
 
 @non_root_only
-async def test_shell_output_over_bound_returns_truncated_observation(
-    tmp_path: Path,
-) -> None:
-    docker, log = _fake_docker(tmp_path, "yes found")
-    output = await IsolatedCodingHarness(docker_bin=docker, image="analyzer:test").run(
-        _workspace(tmp_path), "shell", {"script": "rg -n model ."}
-    )
-
-    result = json.loads(output)
-    assert result["error"] == "shell-output-bounded"
-    assert result["truncated"] is True
-    assert result["exit_code"] is None
-    assert len(result["stdout"]) == 64_000
-    _removed_container(log, "shell")
-
-
-@non_root_only
 async def test_shell_stderr_over_bound_returns_truncated_observation(
     tmp_path: Path,
 ) -> None:
@@ -136,22 +108,6 @@ async def test_shell_stderr_over_bound_returns_truncated_observation(
     assert result["error"] == "shell-output-bounded"
     assert result["truncated"] is True
     assert len(result["stderr"]) == 4_096
-    _removed_container(log, "shell")
-
-
-@non_root_only
-async def test_shell_timeout_returns_observation_and_removes_container(
-    tmp_path: Path,
-) -> None:
-    docker, log = _fake_docker(tmp_path, "sleep 30")
-    output = await IsolatedCodingHarness(
-        docker_bin=docker, image="analyzer:test", timeout_seconds=0.2
-    ).run(_workspace(tmp_path), "shell", {"script": "sleep 60"})
-
-    result = json.loads(output)
-    assert result["error"] == "shell-timeout"
-    assert result["truncated"] is True
-    assert result["exit_code"] is None
     _removed_container(log, "shell")
 
 

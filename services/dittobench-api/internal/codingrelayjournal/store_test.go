@@ -432,7 +432,7 @@ func TestStoreSurvivesRestartAndReplaysExactMinerResponse(t *testing.T) {
 		InferenceGrantSHA256: fixture.binding.InferenceGrantSHA256, Deadline: fixture.binding.Deadline,
 		RequestBudget: fixture.binding.RequestBudget, PromptTokenBudget: fixture.binding.PromptTokenBudget,
 		CompletionTokenBudget: fixture.binding.CompletionTokenBudget,
-		CostBudgetUSDMicros: fixture.binding.CostBudgetUSDMicros,
+		CostBudgetUSDMicros:   fixture.binding.CostBudgetUSDMicros,
 	})
 	if err != nil || evidence.UsageStatus != codingcontract.ModelUsageComplete {
 		t.Fatalf("evidence=%#v err=%v", evidence, err)
@@ -620,7 +620,7 @@ func TestStorePersistsRetryFailureAndNotInvokedStates(t *testing.T) {
 			InferenceGrantSHA256: fixture.binding.InferenceGrantSHA256, Deadline: fixture.binding.Deadline,
 			RequestBudget: fixture.binding.RequestBudget, PromptTokenBudget: fixture.binding.PromptTokenBudget,
 			CompletionTokenBudget: fixture.binding.CompletionTokenBudget,
-			CostBudgetUSDMicros: fixture.binding.CostBudgetUSDMicros,
+			CostBudgetUSDMicros:   fixture.binding.CostBudgetUSDMicros,
 		})
 		if err != nil || evidence.UsageStatus != codingcontract.ModelUsageNotInvoked {
 			t.Fatalf("not-invoked evidence=%#v err=%v", evidence, err)

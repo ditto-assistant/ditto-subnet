@@ -3095,6 +3095,20 @@ class GeneratorRoundLoop:
             logger.exception("generator pre-screen tick failed")
             return [f"prescreen tick failed: {type(exc).__name__}: {exc}"[:300]]
 
+    async def _prewarm_dueling_slices(self, now: datetime) -> list[str]:
+        """Pre-warm pending dueling slices for open seasons; never raises."""
+        from ditto.api_server.dueling_seasons import prewarm_dueling_slices
+
+        try:
+            async with self._session_maker() as session, session.begin():
+                queued = await prewarm_dueling_slices(session, now=now)
+            if queued:
+                return [f"dueling slices: pre-warmed {queued} pending slice(s)"]
+            return []
+        except Exception as exc:  # noqa: BLE001 - never block round progress
+            logger.exception("dueling slice pre-warm tick failed")
+            return [f"dueling slice prewarm failed: {type(exc).__name__}: {exc}"[:300]]
+
     async def tick(self, *, now: datetime | None = None) -> RoundActions:
         from ditto.api_server.generator_competition import load_settings
 
@@ -3140,6 +3154,11 @@ class GeneratorRoundLoop:
                 )
             # advance_rounds already logged its own actions.
             actions.actions.extend(advanced.actions)
+            # Pre-warm dueling slices for open seasons in an independent
+            # transaction so validators do not stall on 503s after a season
+            # opens or newly screened agents enter EVALUATING.
+            for note in await self._prewarm_dueling_slices(now):
+                actions.note(note)
             # Pre-screens run after the rounds, in their own transaction, so a
             # round opened this tick blocks a batch and a pre-screen failure
             # never rolls back round progress.

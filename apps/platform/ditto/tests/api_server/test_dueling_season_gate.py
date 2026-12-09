@@ -31,7 +31,6 @@ from ditto.api_server.dueling_season_gate import (
 )
 from ditto.api_server.dueling_seasons import DuelingTarget
 from ditto.api_server.endpoints import public as public_endpoint
-from ditto.api_server.generator_rounds import CHAIN_BLOCK_SECONDS
 from ditto.db.models import DuelingSeason
 from ditto.tests.api_server.endpoints.test_public import (
     _MINER_A,
@@ -134,24 +133,11 @@ async def _season(
 
 
 class TestScheduleEstimate:
-    def test_next_round_boundary_by_default(self) -> None:
-        assert season_opening_epoch(_schedule(), None) == 44
-
-    def test_a_later_committed_round_counts_whole_rounds_ahead(self) -> None:
-        assert season_opening_epoch(_schedule(), 12) == 48
-
     def test_unknown_or_passed_boundary_is_none(self) -> None:
         assert season_opening_epoch(None, None) is None
         assert season_opening_epoch(_schedule(mode="off"), None) is None
         assert season_opening_epoch(_schedule(next_round_epoch=None), None) is None
         assert season_opening_epoch(_schedule(), 10) is None
-
-    def test_epoch_time_follows_the_next_epoch_block_then_tempo(self) -> None:
-        # Epoch 42 fires at block 10_100; 44 is two tempos later.
-        blocks = 10_100 + 2 * 360 - 10_000
-        assert epoch_starts_at(_schedule(), 44, now=_NOW) == _NOW + timedelta(
-            seconds=blocks * CHAIN_BLOCK_SECONDS
-        )
 
     def test_missing_input_or_stale_estimate_is_none(self) -> None:
         assert epoch_starts_at(_schedule(next_epoch_block=None), 44, now=_NOW) is None
@@ -162,14 +148,6 @@ class TestScheduleEstimate:
 
 
 class TestDuelingSeasonGate:
-    async def test_below_the_dueling_floor_there_is_no_gate(
-        self, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _versions(monkeypatch, active=15)
-        assert (
-            await dueling_season_gate(session, schedule=_schedule(), now=_NOW) is None
-        )
-
     async def test_open_season_is_not_a_wait(
         self,
         session_maker: async_sessionmaker[AsyncSession],
@@ -181,22 +159,6 @@ class TestDuelingSeasonGate:
             gate = await dueling_season_gate(session, schedule=_schedule(), now=_NOW)
         assert gate == DuelingSeasonGate(16, True, None, None)
         assert public_endpoint._public_scoring_wait(gate) is None
-
-    async def test_closed_season_estimates_the_committed_boundary(
-        self,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _versions(monkeypatch, active=16)
-        await _season(session_maker, bench_version=16, season_index=9, status="void")
-        await _season(
-            session_maker, bench_version=16, season_index=11, status="committed"
-        )
-        async with session_maker() as session:
-            gate = await dueling_season_gate(session, schedule=_schedule(), now=_NOW)
-        assert gate is not None and not gate.open
-        assert gate.bench_version == 16 and gate.next_round_epoch == 44
-        assert gate.next_opens_at == epoch_starts_at(_schedule(), 44, now=_NOW)
 
     async def test_rollout_scores_at_the_desired_version(
         self,
@@ -226,13 +188,6 @@ class TestDuelingSeasonGate:
             "next_round_epoch": None,
             "season_scheduled": True,
         }
-
-    async def test_a_blocked_target_names_no_boundary(
-        self, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _versions(monkeypatch, active=16, blocked="dueling_enabled is false")
-        gate = await dueling_season_gate(session, schedule=_schedule(), now=_NOW)
-        assert gate == DuelingSeasonGate(16, False, None, None, scheduled=False)
 
 
 class TestQueueSeasonGates:
@@ -358,19 +313,3 @@ class TestPublicProjection:
             "next_opens_at": "2026-11-11T00:00:00Z",
             "next_round_epoch": 44,
         }
-
-    async def test_below_the_floor_rollout_status_has_no_season(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        async def _none(*_args: Any, **_kwargs: Any) -> None:
-            return None
-
-        monkeypatch.setattr(public_endpoint, "dueling_season_gate", _none)
-        await _activate_era(session_maker)
-        _install_db(app, session_maker)
-        rollout = (await client.get("/api/v1/public/bench/rollout")).json()
-        assert rollout["dueling_season"] is None

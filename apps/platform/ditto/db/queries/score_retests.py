@@ -8,7 +8,7 @@ lock still serializes queue promotion and preserves deterministic FIFO order.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid5
@@ -519,6 +519,7 @@ async def activate_next_score_retest(
     allow_parallel_ordinary: bool = False,
     allow_parallel_contract_retests: bool = False,
     ttl: timedelta = REPLACEMENT_TICKET_TTL,
+    skip_agent_ids: Collection[UUID] = (),
 ) -> ValidatorTicket | None:
     """Resume the active re-test or promote the oldest runnable queued item.
 
@@ -713,7 +714,10 @@ async def activate_next_score_retest(
     # Per open-rollout version: may this validator lease a blocking member's
     # missing quorum score right now? Read once, only if a re-score asks.
     blocking_lease_here: dict[int, bool] = {}
+    skip_set = frozenset(skip_agent_ids)
     for entry in queued:
+        if entry.agent_id in skip_set:
+            continue
         bench_version = int(entry.payload.get("bench_version", -1))
         # The floor comes first, and it is a different KIND of check from the
         # one below it. ``supports_version`` asks what this validator says it
@@ -882,12 +886,17 @@ within the catch-up budget; at most once per agent and bench version."""
 CATCH_UP_SOURCE_ATH_CLEAR = "ath_clear"
 """An ATH hold was cleared while the agent's scores sat outside the open
 season: the hold kept it off the board, so the platform re-scores it."""
+CATCH_UP_SOURCE_STALE_QUORUM = "stale_quorum"
+"""An agent finalized evaluating->scored with 1-2 scores from already-expired
+dueling seasons, leaving it below quorum in the active season window; the
+platform refreshes only the expired-season score(s) into the open season."""
 CATCH_UP_SOURCES = frozenset(
     {
         CATCH_UP_SOURCE_BOARD,
         CATCH_UP_SOURCE_BOARD_OVERFLOW,
         CATCH_UP_SOURCE_OFF_BOARD,
         CATCH_UP_SOURCE_ATH_CLEAR,
+        CATCH_UP_SOURCE_STALE_QUORUM,
     }
 )
 _CATCH_UP_ACTOR_REASON = {
@@ -906,6 +915,11 @@ _CATCH_UP_ACTOR_REASON = {
     CATCH_UP_SOURCE_ATH_CLEAR: (
         "platform:ath-clear-retest",
         "ATH hold cleared: re-score on the open season so the hold cannot expire it",
+    ),
+    CATCH_UP_SOURCE_STALE_QUORUM: (
+        "platform:stale-quorum-retest",
+        "finalized across an expired dueling season: refresh expired score(s) "
+        "into the open season",
     ),
 }
 
@@ -926,6 +940,7 @@ async def queue_dueling_rotation_retests(
     first_rank: int = 0,
     catch_up_source: str | None = None,
     extra_payload: dict[str, Any] | None = None,
+    keep_season_ids: Collection[UUID] | None = None,
 ) -> dict[str, int]:
     """Queue one rotation re-test per accepted score of every cohort member.
 
@@ -955,6 +970,9 @@ async def queue_dueling_rotation_retests(
         )
     )
     counts = {"queued": 0, "already_current": 0, "busy": 0, "replaced": 0}
+    keep_seasons = (
+        {season_id} if keep_season_ids is None else (set(keep_season_ids) | {season_id})
+    )
     for rank, agent_id in enumerate(dict.fromkeys(cohort), start=first_rank):
         rows = list(
             (
@@ -971,7 +989,7 @@ async def queue_dueling_rotation_retests(
             ).all()
         )
         for validator_hotkey, run_id, scored_season in sorted(rows):
-            if scored_season == season_id:
+            if scored_season in keep_seasons:
                 counts["already_current"] += 1
                 continue
             request_id = rotation_request_id(season_id, agent_id, validator_hotkey)

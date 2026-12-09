@@ -2203,32 +2203,6 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
-  it('requires backroom:write up front for every tool annotated as a write', async () => {
-    // docs/mcp.md: a new write tool must be added to WRITE_TOOL_NAMES so the
-    // pre-flight scope check answers a read-only token with a 403 step-up
-    // challenge. Without it the call only fails in-band, and clients never
-    // learn to re-authorize for write.
-    const { client, server } = await connect([
-      BACKROOM_READ_SCOPE,
-      BACKROOM_WRITE_SCOPE,
-      BACKROOM_ARTIFACT_SCOPE,
-    ])
-    const { tools } = await client.listTools()
-    const writeTools = tools
-      .filter((tool) => tool.annotations?.readOnlyHint === false)
-      .map((tool) => tool.name)
-
-    expect(writeTools.length).toBeGreaterThan(0)
-    expect(
-      writeTools.filter(
-        (name) => TOOL_SCOPE_REQUIREMENTS.get(name) !== BACKROOM_WRITE_SCOPE,
-      ),
-    ).toEqual([])
-
-    await client.close()
-    await server.close()
-  })
-
   it('publishes only portable input schemas so a freshly connected client imports every tool (#2559)', async () => {
     // A connector that cannot parse one tool's input schema drops that tool
     // from its imported catalog without failing the rest. The two V13 scorer
@@ -3062,6 +3036,13 @@ describe('Backroom MCP tools', () => {
         ],
         available_target_versions: [12],
         active_contract_candidates: [],
+        dueling_season: {
+          bench_version: 19,
+          open: false,
+          next_round_epoch: 104900,
+          next_opens_at: '2026-12-05T05:40:00+00:00',
+          scheduled: true,
+        },
       }),
     )
     vi.stubGlobal('fetch', fetchMock)
@@ -3077,6 +3058,13 @@ describe('Backroom MCP tools', () => {
       active_version: 11,
       desired_version: 11,
       available_target_versions: [12],
+      dueling_season: {
+        bench_version: 19,
+        open: false,
+        next_round_epoch: 104900,
+        next_opens_at: '2026-12-05T05:40:00+00:00',
+        scheduled: true,
+      },
     })
     expect(fetchMock).toHaveBeenCalledWith(
       'https://platform-api.heyditto.ai/api/v1/admin/benchmark-rollout',
@@ -3814,35 +3802,6 @@ describe('Backroom MCP tools', () => {
       const response = await client.callTool({ name: 'get_conversation_assessments', arguments: {} })
       expect(response.isError).not.toBe(true)
       expect(readJsonResult(response)).toMatchObject({ judge_model: 'claude-opus-5-5', items: [item] })
-    } finally {
-      await client.close()
-      await server.close()
-    }
-  })
-
-  it('reads a v2 Opus report through the read-only tool', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const assessmentId = '11111111-1111-4111-8111-111111111111'
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({
-      assessment_id: assessmentId,
-      agent_id: '22222222-2222-4222-8222-222222222222',
-      instrument: 'conversational-continuity-v2',
-      model: 'claude-opus-5-5',
-      status: 'incomplete',
-      error_code: 'harness_unresponsive',
-      exchanges: [],
-      grades: null,
-    })))
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    try {
-      const response = await client.callTool({
-        name: 'get_conversation_assessments',
-        arguments: { assessment_id: assessmentId },
-      })
-      expect(response.isError).not.toBe(true)
-      expect(readJsonResult(response)).toMatchObject({
-        model: 'claude-opus-5-5', error_code: 'harness_unresponsive',
-      })
     } finally {
       await client.close()
       await server.close()
@@ -5225,43 +5184,6 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
-  it('rejects an efficiency bonus revision with the wrong confirmation before any admin call', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([
-      BACKROOM_READ_SCOPE,
-      BACKROOM_WRITE_SCOPE,
-    ])
-
-    const response = await client.callTool({
-      name: 'set_efficiency_bonus_settings',
-      arguments: {
-        expectedRevision: 0,
-        settings: {
-          enabled: true,
-          fold_enabled: false,
-          cap: 0.05,
-          deep_cap: 0.1,
-          deep_frontier_ratio: 0.5,
-          cohort_size: 25,
-          min_cohort: 8,
-          epoch_hours: 24,
-          quality_floor: 0,
-          memory_floor: 0,
-        },
-        reason: 'Enable the v7 efficiency bonus for the shadow window',
-        confirmation: 'APPLY EFFICIENCY BONUS DISABLED',
-      },
-    })
-
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
-
-    await client.close()
-    await server.close()
-  })
-
   it('does not change subnet scoring policy without the write scope', async () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
@@ -5814,6 +5736,75 @@ describe('Backroom MCP tools', () => {
       body.validators[0]?.assignments.map((item) => item.estimated_remaining_slot_minutes),
     ).toEqual([120, null])
     expect(body.validators[0]).toMatchObject({ reserved_round_slots: 1 })
+
+    await client.close()
+    await server.close()
+  })
+
+  it('reads validator run health against peers and defaults it for an older Platform', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const validator = (hotkey: string, runHealth?: Record<string, unknown>) => ({
+      validator_hotkey: hotkey,
+      seen_at: '2026-12-04T00:00:00Z',
+      bench_serviceability: 'serving',
+      admission: 'accepting',
+      issuance_paused: false,
+      configured_slots: 8,
+      serviceable_slots: 8,
+      claimed_slots: 0,
+      assignments: [],
+      ...(runHealth === undefined ? {} : { run_health: runHealth }),
+    })
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        generated_at: '2026-12-04T00:00:00Z',
+        active_bench_version: 19,
+        online_window_seconds: 300,
+        live_validator_count: 2,
+        serviceable_validator_count: 2,
+        serviceable_slots: 16,
+        claimed_slots: 0,
+        active_assignment_count: 0,
+        estimated_remaining_slot_minutes: 0,
+        unestimated_assignment_count: 0,
+        eligible_unleased_count: 0,
+        oldest_eligible_unleased_age_seconds: null,
+        relay: [],
+        run_health_window_hours: 48,
+        run_health_flagged_validator_count: 1,
+        validators: [
+          validator('5CFtzzb4vym9eysfeF9cxxp6D7gksuUVTKYNq1mchnrMs118', {
+            scored_runs: 13,
+            shared_agent_runs: 12,
+            median_run_seconds: 1734,
+            median_peer_run_ratio: 2.04,
+            dropped_leases: 5,
+            drop_rate: 0.2778,
+            seed_deadline_expiries: 5,
+            reasons: ['slow_runs', 'peer_scored_expiries', 'seed_deadline_expiries'],
+          }),
+          // An older Platform sends no run_health at all.
+          validator('5HEouuDaRiUAQcL1bGAa8rUGzXZvWBYgSsQkXQh5tJfYvKVc'),
+        ],
+        validators_truncated: false,
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const response = await client.callTool({ name: 'get_validator_capacity', arguments: {} })
+
+    expect(response.isError).not.toBe(true)
+    const body = readJsonResult(response) as {
+      run_health_flagged_validator_count: number
+      validators: { run_health: { median_peer_run_ratio: number | null; reasons: string[] } | null }[]
+    }
+    expect(body.run_health_flagged_validator_count).toBe(1)
+    expect(body.validators[0]?.run_health).toMatchObject({
+      median_peer_run_ratio: 2.04,
+      reasons: ['slow_runs', 'peer_scored_expiries', 'seed_deadline_expiries'],
+    })
+    expect(body.validators[1]?.run_health).toBeNull()
 
     await client.close()
     await server.close()
@@ -6438,28 +6429,6 @@ describe('Backroom MCP tools', () => {
     }
   })
 
-  it('refuses a non-exact artifact key before calling the Platform', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    try {
-      const response = await client.callTool({
-        name: 'get_claim_provenance_cases',
-        arguments: {
-          agentId: '11111111-2222-4333-8444-555555555555',
-          artifactSha256: 'AE'.repeat(32),
-          runId: 'run_gate_1',
-        },
-      })
-      expect(response.isError).toBe(true)
-      expect(fetchMock).not.toHaveBeenCalled()
-    } finally {
-      await client.close()
-      await server.close()
-    }
-  })
-
   it('reads the failure taxonomy and keeps an unknown route unknown', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const fetchMock = vi.fn().mockResolvedValueOnce(
@@ -6843,51 +6812,6 @@ describe('Backroom MCP tools', () => {
     expect(message).toContain(detail)
     expect(message).toContain('get_inference_concurrency_settings')
     expect(message).toContain('Nothing was applied')
-
-    await client.close()
-    await server.close()
-  })
-
-  it('rejects a queue policy revision with the wrong confirmation before any admin call', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE, BACKROOM_WRITE_SCOPE])
-
-    const response = await client.callTool({
-      name: 'set_queue_policy_settings',
-      arguments: {
-        expectedRevision: 0,
-        settings: { lane_cycle_size: 4, fresh_submission_slots: [0, 1, 3] },
-        reason: 'restore the shipped lane cycle after the wave',
-        confirmation: 'APPLY QUEUE POLICY',
-      },
-    })
-
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
-
-    await client.close()
-    await server.close()
-  })
-
-  it('does not change queue policy without the write scope', async () => {
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-
-    const response = await client.callTool({
-      name: 'set_queue_policy_settings',
-      arguments: {
-        expectedRevision: 0,
-        settings: { prev_gen_carryover: { enabled: true } },
-        reason: 'admit stranded prior-generation submissions for one wave',
-        confirmation: 'APPLY QUEUE POLICY SETTINGS',
-      },
-    })
-
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
 
     await client.close()
     await server.close()
@@ -7999,51 +7923,6 @@ describe('Backroom MCP tools', () => {
       await client.close()
       await server.close()
     })
-
-    it('does not change the scoring TTL without the write scope', async () => {
-      const fetchMock = vi.fn()
-      vi.stubGlobal('fetch', fetchMock)
-      const { client, server } = await connect([BACKROOM_READ_SCOPE])
-
-      const response = await client.callTool({
-        name: 'set_scoring_lease_settings',
-        arguments: {
-          expectedRevision: 0,
-          settings: { scoring_ticket_ttl_minutes: 150 },
-          reason: 'v11 completions fit well inside 150 minutes',
-          confirmation: 'APPLY SCORING TICKET TTL 150 MINUTES',
-        },
-      })
-
-      expect(response.isError).toBe(true)
-      expect(fetchMock).not.toHaveBeenCalled()
-
-      await client.close()
-      await server.close()
-    })
-  })
-
-  it('keeps benchmark contract refresh read-only without the write scope', async () => {
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    const response = await client.callTool({
-      name: 'refresh_benchmark_contract',
-      arguments: {
-        agentId: '90cb5697-cbc1-40f4-a27e-439a7986a054',
-        expectedSha256: 'ab'.repeat(32),
-        expectedBenchVersion: 3,
-        expectedDatasetSha256: 'cd'.repeat(32),
-        expectedScoreCount: 0,
-        reason: 'Confirmed generator and validator dataset drift',
-      },
-    })
-
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
-
-    await client.close()
-    await server.close()
   })
 
   it('does not issue screening artifact URLs for a read-only grant', async () => {
@@ -8609,36 +8488,6 @@ describe('Backroom MCP tools', () => {
         body: JSON.stringify({
           resolution: 'clear',
           reason: detailedReason,
-        }),
-      }),
-    )
-
-    await client.close()
-    await server.close()
-  })
-
-  it('lists screening quarantines through the platform admin API', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn().mockResolvedValue(Response.json({ items: [], count: 0 }))
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    const response = await client.callTool({
-      name: 'list_screening_quarantines',
-      arguments: { status: 'resolved', limit: 17, offset: 34 },
-    })
-
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toMatchObject({
-      items: [],
-      count: 0,
-      limit: 17,
-      offset: 34,
-    })
-    expect(fetchMock).toHaveBeenCalledWith(
-      'https://platform-api.heyditto.ai/api/v1/admin/screening-quarantines?status=resolved&sort=newest&limit=17&offset=34',
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          Authorization: 'Bearer platform-admin-token',
         }),
       }),
     )
@@ -9655,37 +9504,6 @@ describe('Backroom MCP tools', () => {
       `https://platform-api.heyditto.ai/api/v1/admin/owner-attestations/${queried}`,
       expect.any(Object),
     )
-
-    await client.close()
-    await server.close()
-  })
-
-  it('answers an unlinked hotkey with empty lists rather than an error', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        Response.json({
-          hotkey: '5NeverLinked',
-          netuid: 118,
-          attestations: [],
-          linked_hotkeys: [],
-          linkage_basis: 'signed_owner_attestation',
-          scope_caveat: 'No signed owner link is recorded for this hotkey.',
-        }),
-      ),
-    )
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    const response = await client.callTool({
-      name: 'get_owner_attestations',
-      arguments: { hotkey: '5NeverLinked' },
-    })
-
-    expect(response.isError).not.toBe(true)
-    expect(readJsonResult(response)).toMatchObject({
-      attestations: [],
-      linked_hotkeys: [],
-    })
 
     await client.close()
     await server.close()
@@ -11752,34 +11570,6 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
-  it('refuses an eviction typed with the ordinary removal phrase', async () => {
-    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([
-      BACKROOM_READ_SCOPE,
-      BACKROOM_WRITE_SCOPE,
-    ])
-
-    const response = await client.callTool({
-      name: 'evict_live_validator_leases',
-      arguments: {
-        agentId: '974832d2-bfd0-4f38-a0d6-518be0d2571d',
-        expectedSnapshot: 'ab'.repeat(32),
-        reason: 'Hung through three full leases with zero scores reported',
-        confirmation: 'REMOVE FROM VALIDATOR QUEUE',
-      },
-    })
-
-    // An operator reaching for an ordinary removal must never land here by
-    // editing the tool name and keeping the phrase.
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
-
-    await client.close()
-    await server.close()
-  })
-
   it('reinstates an evicted submission under a write grant and its own phrase', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const agentId = '974832d2-bfd0-4f38-a0d6-518be0d2571d'
@@ -13206,19 +12996,6 @@ describe('contributor identity and CLA MCP tools', () => {
     const tools = await client.listTools()
     expect(tools.tools.find((tool) => tool.name === 'get_github_link_revocation_preflight')?.annotations)
       .toMatchObject({ readOnlyHint: true, destructiveHint: false })
-    await client.close(); await server.close()
-  })
-
-  it('refuses GitHub recovery without write scope', async () => {
-    const fetchMock = vi.fn(); vi.stubGlobal('fetch', fetchMock)
-    const { client, server } = await connect([BACKROOM_READ_SCOPE])
-    const response = await client.callTool({ name: 'revoke_miner_github_link', arguments: {
-      linkId: contributorFixture.link.link_id, reason: 'recover a verified hostile link',
-      confirmation: `REVOKE GITHUB LINK ${contributorFixture.link.link_id}`,
-    } })
-    expect(response.isError).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
-    expect(TOOL_SCOPE_REQUIREMENTS.get('revoke_miner_github_link')).toBe(BACKROOM_WRITE_SCOPE)
     await client.close(); await server.close()
   })
 

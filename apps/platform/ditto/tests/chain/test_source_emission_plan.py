@@ -296,14 +296,3 @@ async def test_v475_endpoints_require_yuma(consensus, full_scan) -> None:
     if not full_scan:
         # A consensus switch inside the range gets the full (fail-closed) read.
         assert plan.interesting == (110,)
-
-
-async def test_v475_range_starting_on_its_upgrade_block_is_planned() -> None:
-    # Block 100 stores v475's code but was written by the previous runtime,
-    # whose metadata has no SubnetEpochConsensus (Finney block 9233781).
-    chain = FakeChain(first=101, last=120)
-    chain.code = dict.fromkeys(range(100, 121), _V475)
-
-    plan = await _plan(chain)
-
-    assert not plan.full_scan

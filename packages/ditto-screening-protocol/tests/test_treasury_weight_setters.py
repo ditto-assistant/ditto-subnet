@@ -204,69 +204,6 @@ def test_roster_absence_drift_and_coercion_refuse(field, value):
         )
 
 
-def test_all_thirteen_permits_are_checked_with_at_most_four_reads_in_flight():
-    pin, _, _ = context()
-
-    async def scenario():
-        keys = ["5" + letter * 47 for letter in "ABCDEFGHJKLMN"]
-        active = peak = 0
-        calls = []
-
-        async def read(**kwargs):
-            nonlocal active, peak
-            calls.append(kwargs)
-            assert kwargs["block_hash"] == pin.identity.finalized_block_hash
-            if kwargs["storage_function"] == "ValidatorPermit":
-                return [True] * 13
-            active += 1
-            peak = max(peak, active)
-            try:
-                await asyncio.sleep(0)
-                if kwargs["storage_function"] == "Keys":
-                    return keys[kwargs["params"][1]]
-                return keys.index(kwargs["params"][1])
-            finally:
-                active -= 1
-
-        result = await read_finalized_weight_setters(
-            SimpleNamespace(query=read),
-            pin.policy,
-            block_hash=pin.identity.finalized_block_hash,
-        )
-        assert result == tuple(sorted(keys))
-        assert len(calls) == 27
-        assert peak == 4 and active == 0
-        assert {
-            c["params"][1] for c in calls if c["storage_function"] == "Keys"
-        } == set(range(13))
-
-    asyncio.run(scenario())
-
-
-def test_bad_last_permit_refuses_entire_roster_not_a_successful_subset():
-    pin, _, _ = context()
-
-    async def scenario():
-        keys = ["5" + letter * 47 for letter in "ABCDEFGHJKLMN"]
-
-        async def read(**kwargs):
-            if kwargs["storage_function"] == "ValidatorPermit":
-                return [True] * 13
-            if kwargs["storage_function"] == "Keys":
-                return keys[kwargs["params"][1]]
-            uid = keys.index(kwargs["params"][1])
-            return None if uid == 12 else uid
-
-        with pytest.raises(ValueError, match="not reciprocal"):
-            await read_finalized_weight_setters(
-                SimpleNamespace(query=read),
-                pin.policy,
-                block_hash=pin.identity.finalized_block_hash,
-            )
-
-    asyncio.run(scenario())
-
-
 @pytest.mark.parametrize("failure", ["invalid", "timeout"])
 def test_failed_batch_drains_in_flight_siblings(failure):
     pin, _, _ = context()

@@ -35,6 +35,10 @@ variables {
   enable_fast_executor_secrets = false
   enable_fast_executor         = false
   executor_hostname            = "executor.test.heyditto.ai"
+  enable_executor              = true
+  enable_docpointer_v2         = false
+  docpointer_gpu_memory_gib    = 2.5
+  docpointer_host_memory_gib   = 2.5
 }
 
 run "merging_creates_nothing" {
@@ -157,7 +161,7 @@ run "enabled_executor_shape" {
     error_message = "DITTO_EXECUTOR_MODEL stays the served name the backend already uses."
   }
   assert {
-    condition     = output.fast_executor_tools_head_model == "ditto/qwen35-tools-head-t08" && output.fast_executor_cpm_model == "ditto/qwen35-cpm-span-recall-r48-m4-t6"
+    condition     = output.fast_executor_tools_head_model == "ditto/qwen35-tools-head-t08" && output.fast_executor_cpm_model == "ditto/qwen35-cpm-span-v2-r16-warm"
     error_message = "The embeddings and CPM model ids are published."
   }
   assert {
@@ -172,15 +176,15 @@ run "enabled_executor_shape" {
     condition = (
       local.executor_config.models.executor.revision == "v3" &&
       local.executor_config.models.tools_head.revision == "t08-merged" &&
-      local.executor_config.models.cpm.revision == "recall-r48-m4-t6" &&
-      local.executor_config.models.cpm.sha256["span_head.safetensors"] == "66b2d6655daab1313f23121d74acab24d19a676002cbc03bfb8a5965a1d090b1" &&
+      local.executor_config.models.cpm.revision == "v2-r16-warm" &&
+      local.executor_config.models.cpm.sha256["span_head.safetensors"] == "2a472fd876af360437ad6319a2b6fb0620624b61938eed2923c448496f2658d7" &&
       local.executor_config.models.cpm_base.revision == "2fc06364715b967f1860aea9cf38778875588b17" &&
       local.executor_config.models.docpointer_base.revision == "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3" &&
       local.executor_config.models.docpointer_base.sha256["model.safetensors"] == "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd" &&
       local.executor_config.models.docpointer_query.revision == "q1-merged" &&
       local.executor_config.models.docpointer_query.sha256["model.safetensors"] == "45222fbf2236acfb9e86c02886882a94a05b512a8f1bcd6337f236b156eca0b3"
     )
-    error_message = "The boot pulls executor v3, tools head t08-merged, CPM recall-r48-m4-t6 on its pinned base, and both doc pointer encoders, files pinned."
+    error_message = "The boot pulls executor v3, tools head t08-merged, CPM v2-r16-warm on its pinned base, and both doc pointer encoders, files pinned."
   }
   assert {
     condition     = alltrue([for m in values(local.executor_config.models) : length(m.sha256) > 0 && contains(["hippius", "huggingface"], m.source)])
@@ -208,7 +212,7 @@ run "user_data_serves_the_contract" {
       "--kv-cache-memory-bytes '4294967296'", "--kv-cache-memory-bytes '536870912'",
       "--served-model-name 'ditto/qwen35-tools-head-t08'", "--runner pooling --convert embed",
       "--pooler-config '{\"pooling_type\": \"LAST\", \"use_activation\": true}'",
-      "--model-name 'ditto/qwen35-cpm-span-recall-r48-m4-t6'", "--gpu-memory-gib '4'",
+      "--model-name 'ditto/qwen35-cpm-span-v2-r16-warm'", "--gpu-memory-gib '4'",
       "--model 'ditto/qwen3-emb-0.6b=/models/base'", "--model 'ditto/qwen3-emb-docpointer-q1=/models/query'",
       "--gpu-memory-gib '2.5'", "--memory '2560m' --memory-swap '2560m'",
       "export VLLM_API_KEY=\"$(cat /run/secrets/executor-api-key)\"",
@@ -422,7 +426,7 @@ run "pins_the_cpm_rule_beside_the_revision" {
   }
 
   assert {
-    condition     = local.executor_config.models.cpm.rule_sha256 == "6d73aafe67ea39b88cc4966433597fd219e6e98d2dc96342dd0afe0b93b9a322"
+    condition     = local.executor_config.models.cpm.rule_sha256 == "dde3f495ff4ec8ba34be309cc99da1c22542f7148a7fd0e95d6ed3904afa66e2"
     error_message = "The boot config carries the reviewed rule pin; prepare.py checks cpm_server.py against it."
   }
 }
@@ -433,4 +437,54 @@ run "rejects_an_unhashed_cpm_rule_pin" {
     cpm_rule_sha256 = "recall-r48-m4-t6"
   }
   expect_failures = [var.cpm_rule_sha256]
+}
+
+run "docpointer_v2_prod_shape" {
+  command = plan
+  variables {
+    enable_fast_executor_secrets = true
+    enable_fast_executor         = true
+    enable_executor              = false
+    enable_docpointer_v2         = true
+    docpointer_gpu_memory_gib    = 12.5
+    docpointer_host_memory_gib   = 4
+  }
+
+  assert {
+    condition = jsonencode(output.fast_executor_docpointer_models) == jsonencode([
+      "ditto/qwen3-emb-0.6b",
+      "ditto/qwen3-emb-docpointer-q1",
+      "ditto/qwen3-emb-docpointer-v2",
+      "ditto/qwen3-emb-toolshead-v2",
+    ])
+    error_message = "DocPointer v2 publishes and routes all four embedding models."
+  }
+  assert {
+    condition = (
+      !contains(keys(local.executor_config.models), "executor") &&
+      local.executor_config.models.docpointer_v2.revision == "v2-4b-merged" &&
+      local.executor_config.models.docpointer_v2.sha256["model.safetensors.index.json"] == "dc1f9b1f04f580c196828b455251ec7f8f5d6521a90c9efeb03377ebc9945cee" &&
+      local.executor_config.models.tools_head_v2.revision == "v2-0.6b-merged" &&
+      local.executor_config.models.tools_head_v2.sha256["model.safetensors"] == "e7ff538e5e57f705320473aa908ab6355a2dec09c8708f9caad83ce6ec4cb777"
+    )
+    error_message = "DocPointer v2 and Tools Head v2 are pinned file-by-file, and the disabled executor is omitted."
+  }
+  assert {
+    condition = (
+      strcontains(local.user_data, "--model 'ditto/qwen3-emb-docpointer-v2=/models/v2'") &&
+      strcontains(local.user_data, "--model 'ditto/qwen3-emb-toolshead-v2=/models/toolshead_v2'") &&
+      strcontains(local.user_data, "--gpu-memory-gib '12.5'") &&
+      strcontains(local.user_data, "--memory '4096m' --memory-swap '4096m'")
+    )
+    error_message = "DocPointer v2 mounts and serves both v2 encoders with the expanded GPU and host caps."
+  }
+}
+
+run "rejects_docpointer_v2_with_executor" {
+  command = plan
+  variables {
+    enable_executor      = true
+    enable_docpointer_v2 = true
+  }
+  expect_failures = [var.enable_docpointer_v2]
 }

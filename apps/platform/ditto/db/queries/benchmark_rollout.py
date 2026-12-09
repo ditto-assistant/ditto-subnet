@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import exists, func, select, true
+from sqlalchemy import case, exists, func, select, true
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.benchmark_contract import (
@@ -40,6 +40,7 @@ from ditto.db.models import (
 from ditto.db.queries.dueling_season_window import (
     DuelingSeasonWindow,
     dueling_season_window,
+    dueling_slice_states_for_agents,
     season_scope_predicate,
 )
 from ditto_screening_protocol.dueling import is_dueling_bench_version
@@ -2161,6 +2162,31 @@ async def issue_rollout_topup_ticket(
     )
 
 
+async def _rollout_dueling_slice_states(
+    session: AsyncSession,
+    *,
+    rollout: BenchmarkRollout,
+    validator_hotkey: str,
+) -> tuple[set[UUID], set[UUID]]:
+    """Return ``(ready_agent_ids, pending_agent_ids)`` for this validator's
+    open season."""
+    if not is_dueling_bench_version(rollout.desired_version):
+        return set(), set()
+    member_ids = list(
+        await session.scalars(
+            select(BenchmarkRolloutMember.agent_id).where(
+                BenchmarkRolloutMember.rollout_id == rollout.rollout_id
+            )
+        )
+    )
+    return await dueling_slice_states_for_agents(
+        session,
+        bench_version=rollout.desired_version,
+        validator_hotkey=validator_hotkey,
+        agent_ids=member_ids,
+    )
+
+
 async def _issue_rollout_member_ticket(
     session: AsyncSession,
     *,
@@ -2244,12 +2270,24 @@ async def _issue_rollout_member_ticket(
         score_season_scope=await _desired_season_scope(session, rollout),
     )
 
+    ready_agent_ids, pending_agent_ids = await _rollout_dueling_slice_states(
+        session,
+        rollout=rollout,
+        validator_hotkey=validator_hotkey,
+    )
+
     def ordered_candidate(statement: Select) -> Select:
-        return (
-            statement.order_by(
-                occupancy.asc(),
-                BenchmarkRolloutMember.position,
+        order_clauses: list[Any] = []
+        if ready_agent_ids:
+            order_clauses.append(
+                case(
+                    (BenchmarkRolloutMember.agent_id.in_(ready_agent_ids), 0),
+                    else_=1,
+                )
             )
+        order_clauses.extend((occupancy.asc(), BenchmarkRolloutMember.position))
+        return (
+            statement.order_by(*order_clauses)
             .limit(1)
             .with_for_update(skip_locked=True)
         )
@@ -2284,6 +2322,26 @@ async def _issue_rollout_member_ticket(
                     )
                 )
             )
+        elif (
+            ready_agent_ids
+            and member.agent_id not in ready_agent_ids
+            and member.agent_id in pending_agent_ids
+        ):
+            # This validator's top priority candidate is already queued for
+            # dueling-slice preparation (returning it would only 503 without
+            # reserving new work). If a tail member already has a ready slice
+            # for this validator, dispatch that productive work now instead of
+            # idling behind the slice build queue.
+            ready_tail = await session.scalar(
+                ordered_candidate(
+                    member_statement.where(
+                        BenchmarkRolloutMember.position > priority_target,
+                        BenchmarkRolloutMember.agent_id.in_(ready_agent_ids),
+                    )
+                )
+            )
+            if ready_tail is not None:
+                member = ready_tail
     if member is None:
         return None
     # Re-check under the agent row lock every other issuer takes, so a

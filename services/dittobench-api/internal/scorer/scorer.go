@@ -1245,7 +1245,7 @@ func scoreCaseStrict(c protocol.ToolCase, resp protocol.RunResponse, ok bool, sc
 
 	if !ok {
 		cs.ToolScore = 0
-		cs.Notes = append(cs.Notes, "no response from harness (error or timeout)")
+		cs.Notes = append(cs.Notes, UndeliveredNote)
 		return cs
 	}
 

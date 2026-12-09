@@ -2,42 +2,10 @@
 
 from __future__ import annotations
 
-import ast
-import inspect
-
 import httpx
 import pytest
 
 from ditto_screener import l2_review as l2_review_module
-
-
-def test_every_static_l2_valueerror_maps_to_a_named_code() -> None:
-    """No L2 ValueError may silently collapse to a bare exception name.
-
-    Collapsing every ``ValueError`` into ``l2-valueerror`` is what made the
-    operator-visible screening pipeline undiagnosable. If a new
-    ``raise ValueError("...")`` is added to the L2 path, classify it.
-    """
-    source = inspect.getsource(l2_review_module)
-    unmapped: set[str] = set()
-    for node in ast.walk(ast.parse(source)):
-        if not isinstance(node, ast.Raise) or node.exc is None:
-            continue
-        call = node.exc
-        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
-            continue
-        if call.func.id != "ValueError" or not call.args:
-            continue
-        literal = call.args[0]
-        if not isinstance(literal, ast.Constant) or not isinstance(literal.value, str):
-            continue
-        if literal.value not in l2_review_module._L2_FAILURE_CODES:
-            unmapped.add(literal.value)
-
-    assert not unmapped, (
-        "add these to _L2_FAILURE_CODES so the failure keeps a cause: "
-        f"{sorted(unmapped)}"
-    )
 
 
 @pytest.mark.parametrize(

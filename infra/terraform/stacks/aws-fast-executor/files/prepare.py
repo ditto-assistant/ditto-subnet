@@ -103,6 +103,13 @@ HF_ALLOW_PATTERNS = ["*.json", "*.safetensors", "merges.txt", "*.jinja"]
 # Qwen3-Embedding checkpoints served by docpointer_server.py: the files it
 # loads, every one of which must be pinned.
 QWEN3_EMBEDDING_ARCHITECTURES = frozenset({"Qwen3ForCausalLM", "Qwen3Model"})
+EMBEDDING_BASE_FILES = (
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "merges.txt",
+)
 EMBEDDING_FILES = (
     "config.json",
     "model.safetensors",
@@ -242,7 +249,9 @@ def check_checkpoint(model_dir: Path) -> None:
         raise PrepareError("pulled revision has no .safetensors weights")
 
 
-def check_embedding_checkpoint(model_dir: Path) -> None:
+def check_embedding_checkpoint(
+    model_dir: Path, pinned: dict[str, str] | None = None
+) -> None:
     """Refuse a doc pointer pull that is not a Qwen3 (embedding) checkpoint."""
     try:
         config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
@@ -255,6 +264,33 @@ def check_embedding_checkpoint(model_dir: Path) -> None:
         or config.get("model_type") != "qwen3"
     ):
         raise PrepareError("pulled revision is not a Qwen3 embedding checkpoint")
+    index_path = model_dir / "model.safetensors.index.json"
+    has_single = (model_dir / "model.safetensors").is_file()
+    if has_single and index_path.is_file():
+        raise PrepareError(
+            "pulled revision mixes model.safetensors with model.safetensors.index.json"
+        )
+    if not has_single and index_path.is_file():
+        try:
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+            weight_map = index.get("weight_map") if isinstance(index, dict) else None
+            shards = (
+                set(weight_map.values())
+                if isinstance(weight_map, dict) and weight_map
+                else set()
+            )
+        except (OSError, ValueError):
+            raise PrepareError(
+                "pulled revision has an unreadable model.safetensors.index.json"
+            ) from None
+        if not shards or not all(isinstance(s, str) for s in shards):
+            raise PrepareError(
+                "pulled revision has an invalid model.safetensors.index.json"
+            )
+        if pinned is not None and not shards <= set(pinned):
+            raise PrepareError(
+                "doc pointer revision shards are not all pinned by sha256"
+            )
 
 
 def check_span_adapter(model_dir: Path, base_revision: str) -> None:
@@ -534,12 +570,18 @@ def check_for(spec: dict, config: dict) -> Callable[[Path], None]:
     if kind == "qwen35_pinned":
         return lambda path: (check_checkpoint(path), check_hashes(path, pinned))
     if kind == "qwen3_embedding":
-        if not set(EMBEDDING_FILES) <= set(pinned):
+        has_single = "model.safetensors" in pinned
+        has_sharded = "model.safetensors.index.json" in pinned and any(
+            name.endswith(".safetensors") for name in pinned
+        )
+        if not (
+            set(EMBEDDING_BASE_FILES) <= set(pinned) and (has_single or has_sharded)
+        ):
             raise PrepareError(
                 "doc pointer revision files are not all pinned by sha256"
             )
         return lambda path: (
-            check_embedding_checkpoint(path),
+            check_embedding_checkpoint(path, pinned),
             check_hashes(path, pinned),
         )
     raise PrepareError("model has an unknown kind")

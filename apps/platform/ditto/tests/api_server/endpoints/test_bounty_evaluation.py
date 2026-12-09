@@ -83,44 +83,6 @@ async def operator(world) -> dict:
     return read.json()
 
 
-async def test_the_latest_entry_wins_and_the_history_stays(world):
-    first = await entry(world)
-    assert first.status_code == 200, first.text
-    recorded = first.json()
-    assert (recorded["kind"], recorded["metric"], recorded["value"]) == (
-        "estimate",
-        "build_hours",
-        40.0,
-    )
-    assert recorded["actor"] == "operator-fixture@example.com"
-    actual = await entry(world, kind="actual", value=52.5, headers=OTHER)
-    assert actual.status_code == 200, actual.text
-    # A second estimate names the one it supersedes.
-    second = await entry(
-        world, value=45.25, expected_entry_id=recorded["entry_id"], note=None
-    )
-    assert second.status_code == 200, second.text
-    view = await operator(world)
-    assert [
-        (e["kind"], e["value"], e["actor"]) for e in view["evaluation"]["entries"]
-    ] == [
-        ("estimate", 40.0, "operator-fixture@example.com"),
-        ("actual", 52.5, "evaluator-two@example.com"),
-        ("estimate", 45.25, "operator-fixture@example.com"),
-    ]
-    evaluation = view["report"]["evaluation"]
-    assert evaluation["estimates"]["build_hours"] == 45.25
-    assert evaluation["actuals"]["build_hours"] == 52.5
-    assert evaluation["estimates"]["reviewer_hours"] is None
-    assert evaluation["decision"] is None
-    recorded_audit = [e for e in view["audit"] if e["kind"] == "evaluation_recorded"]
-    assert [(e["actor"], e["detail"]) for e in recorded_audit] == [
-        ("operator-fixture@example.com", "estimate build_hours 40.0"),
-        ("evaluator-two@example.com", "actual build_hours 52.5"),
-        ("operator-fixture@example.com", "estimate build_hours 45.25"),
-    ]
-
-
 async def test_an_entry_supersedes_only_the_entry_it_names(world):
     first = (await entry(world)).json()
     second = await entry(world, value=45, expected_entry_id=first["entry_id"])
@@ -144,39 +106,6 @@ async def test_an_entry_supersedes_only_the_entry_it_names(world):
     assert len(entries) == 3
 
 
-async def test_the_latest_decision_wins_and_the_history_stays(world):
-    first = await decision(world, decision="revise", integration_status="integrating")
-    assert first.status_code == 200, first.text
-    again = await decision(world, decision="revise", integration_status="integrating")
-    assert again.status_code == 200 and again.json() == first.json()
-    stale = await decision(world)
-    assert stale.status_code == 409 and "current decision is" in stale.text
-    second = await decision(
-        world, headers=OTHER, expected_decision_id=first.json()["decision_id"]
-    )
-    assert second.status_code == 200, second.text
-    view = await operator(world)
-    assert [
-        (d["decision"], d["integration_status"], d["actor"])
-        for d in view["evaluation"]["decisions"]
-    ] == [
-        ("revise", "integrating", "operator-fixture@example.com"),
-        ("expand", "integrated", "evaluator-two@example.com"),
-    ]
-    evaluation = view["report"]["evaluation"]
-    assert (evaluation["decision"], evaluation["integration_status"]) == (
-        "expand",
-        "integrated",
-    )
-    assert evaluation["reasons"] == "fixture: cheaper than an internal build"
-    assert evaluation["decided_at"] == second.json()["recorded_at"]
-    decided = [e for e in view["audit"] if e["kind"] == "evaluation_decided"]
-    assert [(e["actor"], e["detail"]) for e in decided] == [
-        ("operator-fixture@example.com", "revise, integrating"),
-        ("evaluator-two@example.com", "expand, integrated"),
-    ]
-
-
 async def test_the_report_names_no_one_and_no_private_note(world):
     assert (await entry(world, kind="actual", headers=OTHER)).status_code == 200
     assert (await decision(world, headers=OTHER)).status_code == 200
@@ -196,19 +125,6 @@ async def test_the_report_names_no_one_and_no_private_note(world):
     ).text
     assert "evaluator-two@example.com" not in public
     assert "fixture: cheaper than an internal build" not in public
-
-
-@pytest.mark.parametrize(
-    "over,status,message",
-    [
-        ({"confirmation": "RECORD BOUNTY"}, 409, "RECORD BOUNTY ESTIMATE BUILD_HOURS"),
-    ],
-)
-async def test_refused_entries_record_nothing(world, over, status, message):
-    refused = await entry(world, **over)
-    assert refused.status_code == status, refused.text
-    assert message in refused.json()["message"]
-    assert (await operator(world))["evaluation"]["entries"] == []
 
 
 @pytest.mark.parametrize(

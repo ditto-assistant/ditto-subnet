@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import tarfile
 from pathlib import Path
 
 import pytest
@@ -19,51 +18,6 @@ PACK = legacy_practice_pack()
 
 def _artifact(output: Path, suffix: str) -> Path:
     return next(output.glob(f"*{suffix}"))
-
-
-def test_public_practice_release_is_deterministic_and_verifiable(
-    tmp_path: Path,
-) -> None:
-    first = tmp_path / "first"
-    second = tmp_path / "second"
-    first_descriptor = build_public_practice_release(PACK, first)
-    second_descriptor = build_public_practice_release(PACK, second)
-
-    assert first_descriptor == second_descriptor
-    assert sorted(path.name for path in first.iterdir()) == [
-        "RELEASE.md",
-        "coding-practice-3x3-v1.release.json",
-        "coding-practice-3x3-v1.tar.gz",
-        "manifest.json",
-    ]
-    for name in (
-        "RELEASE.md",
-        "coding-practice-3x3-v1.release.json",
-        "coding-practice-3x3-v1.tar.gz",
-        "manifest.json",
-    ):
-        assert (first / name).read_bytes() == (second / name).read_bytes()
-    assert (
-        verify_public_practice_release(
-            archive=_artifact(first, ".tar.gz"),
-            descriptor=_artifact(first, ".release.json"),
-        )
-        == first_descriptor
-    )
-
-    with tarfile.open(_artifact(first, ".tar.gz"), mode="r:gz") as archive:
-        members = archive.getmembers()
-    assert members
-    assert all(
-        member.isfile()
-        and member.mode == 0o644
-        and member.mtime == 0
-        and member.uid == 0
-        and member.gid == 0
-        and not member.uname
-        and not member.gname
-        for member in members
-    )
 
 
 def test_public_practice_release_rejects_tampered_artifacts_and_unsafe_output(

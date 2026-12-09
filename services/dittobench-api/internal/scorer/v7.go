@@ -171,6 +171,13 @@ func memoryOverCallFactorWith(perCase []protocol.CaseScore, maxPenalty float64, 
 		if cs.Kind != protocol.KindMemory || !cs.Observed || memoryWriteCategory(cs.Category, benchVersion) {
 			continue
 		}
+		// From the v20 scoring floor a case zeroed for an invalid v9 identity
+		// is outside the gate (#2961). The projection replaced its calls with
+		// a placeholder, so it carries no evidence of a non-memory action and
+		// none of a clean recall: the case's own zero is the whole penalty.
+		if benchVersion >= V20ScoringFloor && invalidIdentityOnly(cs.Called) {
+			continue
+		}
 		observed++
 		for _, name := range cs.Called {
 			if !memoryTools[name] && !declarativeMemoryWrite(cs.Category, name, benchVersion) {

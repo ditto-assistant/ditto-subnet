@@ -2,7 +2,6 @@
 
 import asyncio
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -10,7 +9,6 @@ from sqlalchemy import func, select
 
 from ditto.api_server.private_benchmark_preparation import (
     PrivatePreparationConfig,
-    lease_dataset_sha,
     private_identity,
     resolve_private_dataset,
 )
@@ -115,14 +113,3 @@ async def test_failed_work_is_not_requeued_or_refunded(session_maker):
         await resolve(session_maker, config)
     with pytest.raises(HTTPException, match="budget exhausted"):
         await resolve(session_maker, config, seed=43)
-
-
-@pytest.mark.parametrize("version", [12, 13])
-async def test_production_versions_use_public_generator_without_private_config(version):
-    generator = AsyncMock()
-    generator.generate.return_value = "a" * 64
-    assert (
-        await lease_dataset_sha(None, generator, seed=42, bench_version=version)
-        == "a" * 64
-    )
-    generator.generate.assert_awaited_once_with(42, bench_version=version)

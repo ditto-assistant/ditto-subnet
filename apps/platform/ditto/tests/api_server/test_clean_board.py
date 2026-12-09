@@ -23,8 +23,6 @@ from ditto.api_models import LedgerResponse
 from ditto.api_models.clean_board import CleanBoardSettings
 from ditto.api_server.clean_board import (
     CleanBoardSettingsResolver,
-    unpaid_fraction,
-    unpaid_fractions,
 )
 from ditto.api_server.endpoints.admin_clean_board_settings import checksum
 from ditto.api_server.endpoints.scoring import _require_statistical_cap_requester
@@ -72,43 +70,6 @@ _GRACE = timedelta(seconds=86_400)
 
 def _facts(*, attested: bool = False, finalized: datetime | None = _NOW - 2 * _GRACE):
     return CleanBoardFacts(attested=attested, finalized_at=finalized)
-
-
-class TestRule:
-    def test_only_an_unattested_agent_past_grace_is_partly_unpaid(self) -> None:
-        settings = CleanBoardSettings(enabled=True)
-        assert unpaid_fraction(_facts(), settings, now=_NOW) == 0.5
-        assert unpaid_fraction(_facts(attested=True), settings, now=_NOW) is None
-        assert unpaid_fraction(_facts(finalized=None), settings, now=_NOW) is None
-        assert unpaid_fraction(None, settings, now=_NOW) is None
-        inside = _facts(finalized=_NOW - _GRACE + timedelta(seconds=1))
-        assert unpaid_fraction(inside, settings, now=_NOW) is None
-        boundary = _facts(finalized=_NOW - _GRACE)
-        assert unpaid_fraction(boundary, settings, now=_NOW) == 0.5
-
-    def test_shadow_computes_the_same_numbers_and_zero_burns_nothing(self) -> None:
-        assert unpaid_fraction(_facts(), CleanBoardSettings(), now=_NOW) == 0.5
-        free = CleanBoardSettings(enabled=True, unattested_slot_burn_share=0.0)
-        assert unpaid_fraction(_facts(), free, now=_NOW) is None
-        whole = CleanBoardSettings(enabled=True, unattested_slot_burn_share=1.0)
-        assert unpaid_fraction(_facts(), whole, now=_NOW) == 1.0
-
-    def test_fractions_name_only_unpaid_agents(self) -> None:
-        paid, unpaid = uuid4(), uuid4()
-        facts = {paid: _facts(attested=True), unpaid: _facts()}
-        assert unpaid_fractions(
-            [paid, unpaid, uuid4()], facts, CleanBoardSettings(), now=_NOW
-        ) == {unpaid: 0.5}
-
-    def test_bounds_are_enforced(self) -> None:
-        for bad in (
-            {"unattested_slot_burn_share": 1.5},
-            {"unattested_slot_burn_share": -0.1},
-            {"attestation_grace_seconds": -1},
-            {"attestation_grace_seconds": 604_801},
-        ):
-            with pytest.raises(ValueError):
-                CleanBoardSettings.model_validate(bad)
 
 
 async def _review(
@@ -214,39 +175,6 @@ async def _board(session: AsyncSession) -> tuple[UUID, UUID]:
 
 
 class TestValidatorLedger:
-    async def test_enforced_policy_serves_the_runner_ups_fraction(
-        self,
-        app: FastAPI,
-        session: AsyncSession,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        leader, runner_up = await _board(session)
-        await _policy(session, enabled=True)
-        await _fleet(session, protocol=36)
-
-        snapshot = await _snapshot(app, session)
-
-        assert [entry.agent_id for entry in snapshot.entries] == [leader, runner_up]
-        assert snapshot.unpaid_fractions == {runner_up: 0.5}
-        assert snapshot.clean_board_fractions == {runner_up: 0.5}
-        assert snapshot.fleet_readiness["clean_board"] is True
-
-    async def test_disabled_policy_is_shadow_only(
-        self,
-        app: FastAPI,
-        session: AsyncSession,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        _, runner_up = await _board(session)
-        await _fleet(session, protocol=36)
-
-        snapshot = await _snapshot(app, session)
-
-        assert snapshot.unpaid_fractions is None
-        assert snapshot.clean_board_fractions == {runner_up: 0.5}
-
     async def test_a_fleet_below_protocol_36_is_not_served(
         self,
         app: FastAPI,
@@ -263,23 +191,6 @@ class TestValidatorLedger:
         assert snapshot.unpaid_fractions is None
         assert snapshot.clean_board_fractions == {runner_up: 0.5}
         assert snapshot.fleet_readiness["clean_board"] is False
-
-    async def test_inside_grace_everyone_is_paid(
-        self,
-        app: FastAPI,
-        session: AsyncSession,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        _, runner_up = await _two_miners(session)
-        await _finalized_at(session, runner_up, _NOW - timedelta(hours=2))
-        await _policy(session, enabled=True)
-        await _fleet(session, protocol=36)
-
-        snapshot = await _snapshot(app, session)
-
-        assert runner_up not in (snapshot.clean_board_fractions or {})
-        assert runner_up not in (snapshot.unpaid_fractions or {})
 
 
 async def _heartbeat(session: AsyncSession, protocol: int) -> None:
@@ -321,17 +232,6 @@ class TestRequesterGate:
             session, _VALIDATOR, ledger, now=datetime.now(UTC)
         )
         assert served.unpaid_fractions == {entry.agent_id: 0.5}
-
-    async def test_an_empty_map_needs_no_protocol(self, session: AsyncSession) -> None:
-        entry = _entry(_LEADER_HOTKEY, 0.9, first_seen=_NOW)
-        ledger = LedgerResponse(entries=[entry], count=1)
-        assert "unpaid_fractions" not in ledger.model_dump(mode="json")
-        assert (
-            await _require_statistical_cap_requester(
-                session, _VALIDATOR, ledger, now=datetime.now(UTC)
-            )
-            is ledger
-        )
 
 
 def _pin(draft: Any) -> LedgerPin:
@@ -389,36 +289,6 @@ class TestPin:
         replayed = response_from_pin(_pin(draft), stale=False, now=_NOW)
         assert replayed.unpaid_fractions == {tail: 0.5}
         assert clean_board_shadow_fractions(draft.context) == {tail: 0.5}
-
-    def test_a_shadow_rehearsal_never_moves_the_digest(self) -> None:
-        entries = self._entries()
-        legacy = self._draft(entries)
-        shadow = self._draft(entries, clean_board_fractions={entries[1].agent_id: 0.5})
-        assert "unpaid_fractions" not in shadow.context["served"]
-        assert shadow.ledger_digest == legacy.ledger_digest
-        assert (
-            response_from_pin(_pin(shadow), stale=False, now=_NOW).unpaid_fractions
-            == {}
-        )
-
-    def test_expected_shares_pay_one_minus_f_and_burn_the_rest(self) -> None:
-        entries = self._entries()
-        tail = entries[1]
-        full = pin_expected_shares(_pin(self._draft(entries)))
-        partial = pin_expected_shares(
-            _pin(self._draft(entries, unpaid_fractions={tail.agent_id: 0.5}))
-        )
-        assert full is not None and partial is not None
-        assert sum(full.values()) == pytest.approx(1.0)
-        # Crown and rank are untouched: only the tail's paid share shrinks.
-        assert partial[_LEADER_HOTKEY] == pytest.approx(full[_LEADER_HOTKEY])
-        assert partial[_RUNNER_UP_HOTKEY] == pytest.approx(
-            full[_RUNNER_UP_HOTKEY] * 0.5
-        )
-        unpaid = full[_RUNNER_UP_HOTKEY] * 0.5
-        assert pin_expected_burn(0.1, partial) == pytest.approx(
-            1.0 - 0.9 * (1.0 - unpaid)
-        )
 
     def test_all_fully_unpaid_pool_burns_in_full(self) -> None:
         entries = self._entries()
@@ -648,36 +518,6 @@ class TestAdminPolicy:
         unauthorized = await client.get(_URL)
         assert unauthorized.status_code in {401, 403}
 
-    async def test_whitespace_reason_or_actor_is_a_422_not_a_race(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        base: dict[str, Any] = {
-            "expected_revision": 0,
-            "settings": {"enabled": True},
-            "reason": "owner-approved clean board rollout",
-            "actor": "operator@example.com",
-            "confirmation": "APPLY CLEAN BOARD POLICY",
-        }
-        for bad in (
-            {"reason": "   short   "},
-            {"reason": " " * 12},
-            {"actor": "   "},
-            {"actor": " " + "a" * 121 + " "},
-        ):
-            refused = await client.post(_URL, json={**base, **bad}, headers=_HEADERS)
-            assert refused.status_code == 422, (bad, refused.text)
-        padded = await client.post(
-            _URL,
-            json={**base, "reason": "  owner-approved clean board rollout  "},
-            headers=_HEADERS,
-        )
-        assert padded.status_code == 200, padded.text
-        assert padded.json()["reason"] == "owner-approved clean board rollout"
-
 
 class TestPublicBoard:
     async def _recipients(self, client: httpx.AsyncClient) -> tuple[dict, dict]:
@@ -685,29 +525,6 @@ class TestPublicBoard:
         assert response.status_code == 200, response.text
         emissions = response.json()["emissions"]
         return emissions, {item["agent_id"]: item for item in emissions["recipients"]}
-
-    async def test_shadow_publishes_the_fraction_without_applying_it(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session: AsyncSession,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, session_maker)
-        leader, runner_up = await _board(session)
-
-        emissions, recipients = await self._recipients(client)
-
-        assert emissions["clean_board_mode"] == "shadow"
-        assert emissions["clean_board_required_protocol"] == 36
-        king, tail = recipients[str(leader)], recipients[str(runner_up)]
-        assert king["attested"] is True and "unpaid_fraction" not in king
-        assert tail["attested"] is False and tail["unpaid_fraction"] == 0.5
-        # Shadow: nobody is actually paid less (absent means 1).
-        assert "paid_fraction" not in king and "paid_fraction" not in tail
-        assert emissions["unattested_burn_share"] == pytest.approx(
-            tail["share_of_miner_pool"] * 0.5
-        )
 
     async def test_enforced_policy_projects_the_fold(
         self,

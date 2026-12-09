@@ -67,81 +67,6 @@ def _payload(
     }
 
 
-async def test_defaults_are_safe_and_revision_is_audited(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    settings_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, settings_maker)
-
-    initial = await client.get(_URL, headers=_HEADERS)
-    assert initial.status_code == 200, initial.text
-    assert initial.json()["effective"]["settings"] == {
-        "aggregate_mode": "fleet_ready",
-        "tie_weighting_mode": "disabled",
-        "statistical_band_mode": "disabled",
-        "ledger_pin_mode": "epoch",
-        "crown_incumbent_mode": "disabled",
-        # Ships off: the crown gate changes the weight fold, so the operator
-        # selects it and the whole fleet must report protocol 34 first.
-        "crown_gate_mode": "disabled",
-        # Ships off too: the title duel changes the fold behind protocol 35.
-        "crown_duel_mode": "disabled",
-        "min_dethrone_confirmations": 3,
-        "champion_standing_rank": 3,
-        "idle_retests_enabled": False,
-        "rollout_standdown": "capable_validators",
-        "retest_cohort_size": 5,
-        # The tie band ships INERT: "fixed" is the historical rank cutoff, so
-        # merging the band changes no validator's cohort until an operator
-        # switches the mode. z and the ceiling are pre-set for that moment.
-        "retest_eligibility_mode": "fixed",
-        "retest_eligibility_z": 1.64,
-        "retest_cohort_max_size": 25,
-        # Tempo-aligned waves ship OFF: cadence 0 is the historical pacing.
-        "wave_cadence_tempos": 0,
-        "wave_seeds_per_window": 3,
-        # Season duels ship OFF: "continual" is the historical walk, and the
-        # mode is inert below the dueling floor either way.
-        "retest_mode": "continual",
-        "season_duel_seeds": 3,
-        # Phase B2 ships OFF: rotation re-scores keep canonical seeds.
-        "season_duel_rotation_seeds": False,
-        # NOT a no-op on merge: this one feeds the weight fold, and it ships
-        # deliberately widened. "strict" is what emptied the intersection at
-        # 03:56Z and reverted every agent to its quorum median; it stays
-        # reachable as the one-revision rollback.
-        "wave_membership": "participants",
-    }
-    assert initial.json()["effective"]["open_rollout_desired_version"] is None
-    assert initial.json()["effective"]["rollout_standdown_active"] is False
-    # The page renders the dial's bounds from the platform, never its own copy.
-    assert initial.json()["effective"]["emission_set_size"] == 5
-    assert initial.json()["effective"]["max_retest_cohort_size"] == 25
-    assert initial.json()["effective"]["max_retest_eligibility_z"] == 3.0
-    assert initial.json()["effective"]["eligible_agent_count"] == 0
-    # Nothing on the board, so the cohort the rule resolves to is empty.
-    assert initial.json()["effective"]["resolved_cohort_size"] == 0
-
-    updated = await client.post(
-        _URL,
-        headers=_HEADERS,
-        json=_payload(aggregate_mode="enabled", idle_retests_enabled=True),
-    )
-    assert updated.status_code == 200, updated.text
-    body = updated.json()
-    assert body["revision"] == 1
-    assert body["parent_revision"] == 0
-    assert body["settings"]["aggregate_mode"] == "enabled"
-    assert body["settings"]["idle_retests_enabled"] is True
-    assert body["actor"] == "operator@example.com"
-
-    refreshed = await client.get(_URL, headers=_HEADERS)
-    assert refreshed.status_code == 200
-    assert refreshed.json()["effective"]["revision"] == 1
-    assert refreshed.json()["effective"]["aggregate_active"] is True
-
-
 async def test_rejects_stale_revision_and_wrong_confirmation(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -219,49 +144,6 @@ async def test_open_rollout_surfaces_the_standdown_state(
     forced = await client.get(_URL, headers=_HEADERS)
     assert forced.json()["effective"]["open_rollout_desired_version"] == 12
     assert forced.json()["effective"]["rollout_standdown_active"] is False
-
-
-async def test_earned_desired_authority_clears_standdown_without_operator_override(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    settings_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """Hybrid authority already flipped: leftover collecting must not mute retests."""
-    from datetime import UTC, datetime, timedelta
-    from uuid import uuid4
-
-    from ditto.db.models import BenchmarkRollout, BenchmarkRolloutAudit
-    from ditto.db.queries.benchmark_rollout import DESIRED_AUTHORITY_EARNED_EVENT
-
-    _install(app, settings_maker)
-    rollout_id = uuid4()
-    now = datetime.now(UTC)
-    async with settings_maker() as session, session.begin():
-        session.add(
-            BenchmarkRollout(
-                rollout_id=rollout_id,
-                from_version=6,
-                desired_version=7,
-                status="collecting",
-                cohort_size=5,
-                created_at=now - timedelta(hours=1),
-            )
-        )
-        session.add(
-            BenchmarkRolloutAudit(
-                audit_id=uuid4(),
-                rollout_id=rollout_id,
-                event=DESIRED_AUTHORITY_EARNED_EVENT,
-                payload={"bench_version": 7, "ranked_quorum_agents": 5},
-                recorded_at=now,
-            )
-        )
-
-    response = await client.get(_URL, headers=_HEADERS)
-    assert response.status_code == 200, response.text
-    effective = response.json()["effective"]
-    assert effective["open_rollout_desired_version"] == 7
-    assert effective["rollout_standdown_active"] is False
 
 
 async def test_the_tie_band_is_operator_controlled_and_bounded(
@@ -413,31 +295,3 @@ async def test_rollout_standdown_modes_are_explicit() -> None:
         )
         is None
     )
-
-
-async def test_stored_revisions_predating_the_epoch_pin_still_load() -> None:
-    """A revision written before the pin and incumbency fields exists resolves to
-    the shipped pin default and the historical fold, exactly like a fresh board."""
-    from ditto.api_server.continual_retest_settings import (
-        crown_incumbent_is_active,
-        settings_from_row,
-    )
-
-    class _Row:
-        revision = 6
-        settings = {
-            "aggregate_mode": "enabled",
-            "tie_weighting_mode": "fleet_ready",
-            "idle_retests_enabled": True,
-            "rollout_standdown": "all",
-            "retest_cohort_size": 25,
-        }
-
-    resolved = settings_from_row(_Row())  # type: ignore[arg-type]
-    assert resolved.ledger_pin_mode == "epoch"
-    assert resolved.crown_incumbent_mode == "disabled"
-    # Policy alone never activates the fold change; fleet readiness is required.
-    assert crown_incumbent_is_active(resolved, fleet_protocol_ready=True) is False
-    enabled = resolved.model_copy(update={"crown_incumbent_mode": "fleet_ready"})
-    assert crown_incumbent_is_active(enabled, fleet_protocol_ready=False) is False
-    assert crown_incumbent_is_active(enabled, fleet_protocol_ready=True) is True

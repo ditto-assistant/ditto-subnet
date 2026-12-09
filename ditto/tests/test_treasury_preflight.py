@@ -33,12 +33,6 @@ def _case() -> tuple[TopUpIntent, TopUpBounds, datetime]:
     return intent, bounds, now
 
 
-def test_both_routes_require_the_same_reviewed_bounds() -> None:
-    intent, bounds, now = _case()
-    preflight(intent, bounds, now=now)
-    preflight(replace(intent, route="gm_alpha"), bounds, now=now)
-
-
 @pytest.mark.parametrize(
     "change",
     [

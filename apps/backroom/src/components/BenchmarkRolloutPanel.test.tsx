@@ -65,6 +65,7 @@ const ready: BenchmarkRolloutControl = {
   contracts,
   available_target_versions: [6],
   active_contract_candidates: [],
+  dueling_season: null,
   degraded_sections: [],
 }
 

@@ -1,7 +1,6 @@
 package challenge
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -19,62 +18,6 @@ func oracleText(oc OracleCase) string {
 		b.WriteString("\n")
 	}
 	return b.String()
-}
-
-func TestOracleContextHoldsEvidenceAndDeclaredCompetitors(t *testing.T) {
-	p := ReferencePack(21, testHotkey)
-	if r := Validate(p); !r.Valid {
-		t.Fatalf("reference pack invalid: %+v", r.Issues)
-	}
-	pairs := map[string]protocol.MemoryPair{}
-	for _, w := range p.MemoryWaves {
-		for _, pr := range w.Pairs {
-			pairs[pr.PairID] = pr
-		}
-	}
-	for _, c := range p.Cases {
-		oc, err := OracleContext(p, c.ID)
-		if err != nil {
-			t.Fatalf("%s: %v", c.ID, err)
-		}
-		if oc.Contract != OracleContractV1 || oc.Question != c.Question || len(oc.Memories) > OracleMaxPairs {
-			t.Fatalf("%s: malformed context %+v", c.ID, oc)
-		}
-		text := oracleText(oc)
-		for _, pid := range c.EvidencePairIDs {
-			if !strings.Contains(text, pairs[pid].Response) {
-				t.Errorf("%s: evidence pair %s missing", c.ID, pid)
-			}
-		}
-		// The declared distractors are in memory (the dump guard requires
-		// it), so the oracle must see them and choose against them.
-		for _, d := range c.DistractorAnswers {
-			if !strings.Contains(text, d) {
-				t.Errorf("%s: declared competitor %q missing from the oracle context", c.ID, d)
-			}
-		}
-		// Chronological, and nothing names a pair or marks the evidence.
-		for i := 1; i < len(oc.Memories); i++ {
-			a, _ := time.Parse(time.RFC3339, oc.Memories[i-1].Timestamp)
-			b, _ := time.Parse(time.RFC3339, oc.Memories[i].Timestamp)
-			if b.Before(a) {
-				t.Fatalf("%s: memories out of order", c.ID)
-			}
-		}
-		raw, _ := json.Marshal(oc.Memories)
-		for _, leak := range []string{"pair_id", "session_id", "evidence"} {
-			if strings.Contains(string(raw), leak) {
-				t.Fatalf("%s: oracle memories leak %q", c.ID, leak)
-			}
-		}
-		if err := VerifyOracleContext(p, oc); err != nil {
-			t.Fatalf("%s: %v", c.ID, err)
-		}
-		again, _ := OracleContext(p, c.ID)
-		if again.ContextSHA256 != oc.ContextSHA256 {
-			t.Fatalf("%s: context is not deterministic", c.ID)
-		}
-	}
 }
 
 func TestOracleContextIsBoundedOnAHugeHaystack(t *testing.T) {

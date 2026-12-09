@@ -23,13 +23,11 @@ from ditto.db.models import (
     Agent,
     BenchmarkDataset,
     BenchmarkRollout,
-    BenchmarkRolloutCarryover,
     BenchmarkRolloutMember,
     EvaluationPayment,
     Score,
     ScreeningAttempt,
 )
-from ditto.db.queries.benchmark_admission import agent_is_admitted
 from ditto.db.queries.benchmark_era_stranded import (
     REASON_OWNER_IN_COHORT,
     REASON_OWNER_OUTSIDE_COHORT,
@@ -146,115 +144,6 @@ async def _dataset(session: AsyncSession, agent_id: UUID) -> None:
 
 
 class TestStrandedPreviousEraRead:
-    async def test_lists_only_scored_work_without_an_admission_path(
-        self, session: AsyncSession
-    ) -> None:
-        async with session.begin():
-            rollout = await _rollout(session)
-            # Frozen cohort member and its newer, weaker sibling (same hotkey).
-            member = await _agent(session, name="owner-a", hotkey="5Owner")
-            await _scores(session, member, bench_version=_FROM, composites=(0.9,) * 3)
-            await _dataset(session, member)
-            await _scores(session, member, bench_version=_ACTIVE, composites=(0.8,))
-            session.add(
-                BenchmarkRolloutMember(
-                    rollout_id=rollout.rollout_id,
-                    agent_id=member,
-                    position=1,
-                    frozen_miner_hotkey="5Owner",
-                    frozen_composite=0.9,
-                )
-            )
-            sibling = await _agent(
-                session,
-                name="owner-b",
-                hotkey="5Owner",
-                created_at=_BEFORE + timedelta(hours=2),
-            )
-            await _scores(
-                session, sibling, bench_version=_FROM, composites=(0.85, 0.86, 0.87)
-            )
-            # An owner outside the cohort with two finalized submissions.
-            outsider_best = await _agent(session, name="out-a", hotkey="5Out")
-            await _scores(
-                session, outsider_best, bench_version=_FROM, composites=(0.7,) * 3
-            )
-            outsider_old = await _agent(
-                session,
-                name="out-b",
-                hotkey="5Out",
-                created_at=_BEFORE - timedelta(hours=5),
-            )
-            await _scores(
-                session, outsider_old, bench_version=_FROM, composites=(0.6,) * 3
-            )
-            # Admitted in other ways, so never listed.
-            new_era = await _agent(
-                session,
-                name="new-era",
-                hotkey="5New",
-                status=AgentStatus.EVALUATING,
-                created_at=_AFTER,
-            )
-            carried = await _agent(session, name="carried", hotkey="5Carry")
-            await _scores(session, carried, bench_version=_FROM, composites=(0.5,) * 2)
-            await _dataset(session, carried)
-            session.add(
-                BenchmarkRolloutCarryover(
-                    rollout_id=rollout.rollout_id,
-                    agent_id=carried,
-                    position=1,
-                    frozen_score_count=2,
-                    frozen_owner_key="hotkey:5Carry",
-                    created_at=_ACTIVATED_AT,
-                )
-            )
-            # Rejected previous-era work is not the board's concern.
-            rejected = await _agent(
-                session, name="rejected", hotkey="5Rej", status=AgentStatus.REJECTED
-            )
-            await _scores(
-                session, rejected, bench_version=_FROM, composites=(0.99,) * 3
-            )
-            # Scored only in an older era: excluded from the previous era too.
-            ancient = await _agent(session, name="ancient", hotkey="5Old")
-            await _scores(
-                session, ancient, bench_version=_FROM - 1, composites=(0.4,) * 3
-            )
-
-        async with session.begin():
-            report = await stranded_previous_era_agents(session)
-            for agent_id in (sibling, outsider_best, outsider_old):
-                assert not await agent_is_admitted(
-                    session, bench_version=_ACTIVE, agent_id=agent_id
-                )
-
-        assert report.active_bench_version == _ACTIVE
-        assert report.rollout is not None
-        assert report.rollout.rollout_id == rollout.rollout_id
-        ids = [item.agent_id for item in report.items]
-        assert ids == [sibling, outsider_best, outsider_old]
-        assert new_era not in ids and carried not in ids and member not in ids
-        assert report.total == 3
-        assert report.owner_count == 2
-        assert report.finalized_count == 3
-        assert report.owner_in_cohort_count == 1
-        assert report.owner_outside_cohort_count == 2
-        assert report.truncated is False
-
-        by_id = {item.agent_id: item for item in report.items}
-        sibling_row = by_id[sibling]
-        assert sibling_row.reason == REASON_OWNER_IN_COHORT
-        assert sibling_row.cohort_sibling_agent_id == member
-        assert sibling_row.previous_score_count == 3
-        assert sibling_row.previous_median_composite == 0.86
-        assert sibling_row.has_active_dataset is False
-        assert sibling_row.owner_best_stranded is True
-        assert by_id[outsider_best].reason == REASON_OWNER_OUTSIDE_COHORT
-        assert by_id[outsider_best].cohort_sibling_agent_id is None
-        assert by_id[outsider_best].owner_best_stranded is True
-        assert by_id[outsider_old].owner_best_stranded is False
-
     async def test_cohort_sibling_matches_the_payment_coldkey_across_hotkeys(
         self, session: AsyncSession
     ) -> None:

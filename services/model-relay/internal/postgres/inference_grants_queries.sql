@@ -203,6 +203,23 @@ SET seed_active_requests = sqlc.arg(seed_active_requests)::integer,
 WHERE grant_id = sqlc.arg(grant_id)::uuid
 RETURNING *;
 
+-- name: MarkGrantSeedBalanceExhausted :one
+-- Records that Ditto Router returned HTTP 402 for this miner-billed grant's
+-- POST /seed lane so subsequent seed calls short-circuit locally with HTTP 402
+-- without hitting Ditto Router or exhausting the grant for live QA.
+UPDATE inference_grants
+SET seed_balance_exhausted_at = COALESCE(seed_balance_exhausted_at, sqlc.arg(now)::timestamptz),
+    updated_at = sqlc.arg(now)::timestamptz
+WHERE grant_id = sqlc.arg(grant_id)::uuid
+RETURNING *;
+
+-- name: SumMinerBilledSeedSpendSince :one
+-- Rolling 24h miner-billed POST /seed spend across all grants for a Ditto user.
+SELECT COALESCE(SUM(seed_cost_microusd), 0)::bigint AS spent_microusd
+FROM inference_grants
+WHERE seed_billing_ditto_user_id = sqlc.arg(ditto_user_id)::text
+  AND created_at >= sqlc.arg(since)::timestamptz;
+
 -- name: IncrementGrantCostCeilingWouldDecline :exec
 -- Shadow-mode cost ceiling (#3271): one more admission that enforce mode
 -- would have declined with 4110. Runs inside the (committing) admission

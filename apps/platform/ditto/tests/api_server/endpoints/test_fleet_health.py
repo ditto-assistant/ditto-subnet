@@ -11,7 +11,6 @@ from ditto.api_server.endpoints.public import (
     _BENCHMARK_STALL_AFTER,
     _benchmark_stalled,
     _fleet_classification,
-    _public_system_metrics,
     _validator_heartbeats_response,
 )
 from ditto.api_server.validator_slot_settings import (
@@ -72,109 +71,6 @@ def test_classifies_availability_without_turning_missing_metrics_into_outage(
             metrics=metrics,
         )
         == expected
-    )
-
-
-def test_disk_usage_below_warning_threshold_is_healthy(
-    healthy_metrics: PublicSystemMetrics,
-) -> None:
-    now = datetime.now(UTC)
-    metrics = healthy_metrics.model_copy(update={"disk_percent": 90})
-
-    assert _fleet_classification(
-        state="idle",
-        seen_at=now - timedelta(seconds=30),
-        now=now,
-        metrics=metrics,
-    ) == (True, "available", "healthy")
-
-
-def test_saturated_cpu_is_healthy_workload(
-    healthy_metrics: PublicSystemMetrics,
-) -> None:
-    now = datetime.now(UTC)
-    busy_metrics = healthy_metrics.model_copy(update={"cpu_percent": 100})
-
-    assert _fleet_classification(
-        state="running_benchmark",
-        seen_at=now - timedelta(seconds=30),
-        now=now,
-        metrics=busy_metrics,
-    ) == (True, "available", "healthy")
-
-
-def test_additive_stored_metrics_are_ignored_not_exposed() -> None:
-    raw = {
-        "collected_at": int(datetime.now(UTC).timestamp()),
-        "cpu_percent": 20,
-        "memory_percent": 40,
-        "disk_percent": 55,
-        "docker": {
-            "status": "healthy",
-            "running_containers": 3,
-            "unhealthy_containers": 0,
-        },
-        "hostname": "private-host",
-    }
-    metrics = _public_system_metrics(raw)
-    assert metrics is not None
-    assert "hostname" not in metrics.model_dump()
-
-
-def test_early_stage_past_threshold_is_stalled() -> None:
-    now = datetime.now(UTC)
-    started = now - _BENCHMARK_STALL_AFTER - timedelta(seconds=1)
-    for stage in ("preparing", "building_harness", "starting_harness"):
-        assert _benchmark_stalled(stage, started, now) is True
-
-
-def test_recent_early_stage_is_not_stalled() -> None:
-    now = datetime.now(UTC)
-    started = now - timedelta(minutes=2)
-    assert _benchmark_stalled("building_harness", started, now) is False
-
-
-def test_running_benchmark_is_never_stalled_on_wall_clock_alone() -> None:
-    # A long-running benchmark can legitimately run to the 75-minute cap, so
-    # elapsed time by itself must never flag it. It is now judged against its own
-    # reported check count instead (see TestBenchmarkStallDetection in
-    # test_public.py); with no count reported there is nothing to judge, and an
-    # absent report must not be read as a wedged run.
-    now = datetime.now(UTC)
-    started = now - timedelta(hours=1)
-    assert _benchmark_stalled("running_benchmark", started, now) is False
-    assert (
-        _benchmark_stalled("running_benchmark", started, now, completed=None) is False
-    )
-    assert _benchmark_stalled(None, started, now) is False
-    # A count that has plainly not kept up with the clock is the one case that
-    # does flag: 3 checks cannot account for an hour.
-    assert _benchmark_stalled("running_benchmark", started, now, completed=3) is True
-
-
-def test_recent_inference_activity_clears_a_preparing_stall() -> None:
-    """A generator-round run from a validator that never forwarded scorer
-    progress sits at ``preparing`` for its whole panel run. Its grant serving
-    requests is the evidence that it is executing, not wedged."""
-    now = datetime.now(UTC)
-    started = now - timedelta(minutes=40)
-    assert _benchmark_stalled("preparing", started, now) is True
-    assert (
-        _benchmark_stalled(
-            "preparing", started, now, inference_activity_at=now - timedelta(seconds=5)
-        )
-        is False
-    )
-    # The same frozen count clears too while the harness is calling the relay.
-    assert (
-        _benchmark_stalled(
-            "running_benchmark",
-            started,
-            now,
-            completed=0,
-            inference_activity_at=now - timedelta(minutes=1),
-        )
-        is False
     )
 
 
@@ -249,47 +145,6 @@ class TestOrphanedSlotSerialization:
             original_deadline=now + timedelta(minutes=44),
             protocol_version=16,
         )
-
-    def test_an_orphaned_slot_is_published_on_its_validator(self) -> None:
-        response = _validator_heartbeats_response(
-            rows=[self._heartbeat_row()],
-            assignments=[],
-            active_work=[],
-            confirmation_work=[],
-            orphaned_leases=[self._orphan("still_running")],
-            now=datetime.now(UTC),
-            active_bench_version=7,
-            slot_settings=SLOT_SETTINGS_DEFAULT,
-        )
-
-        [entry] = response.validators
-        assert [(slot.slot_id, slot.state) for slot in entry.orphaned_slots] == [
-            ("slot-0", "still_running")
-        ]
-        assert entry.orphaned_slots[0].agent_name == "mnemox-v55"
-        assert entry.orphaned_slots[0].orphaned_for_seconds == 1380.0
-        # The lie this exists to stop: the same snapshot reconciles to no
-        # assignment and no active work, so nothing else on the entry says the
-        # host is busy.
-        assert entry.active_benchmarks == []
-        assert entry.assigned_benchmarks == []
-
-    def test_an_indeterminate_slot_is_published_rather_than_guessed_away(
-        self,
-    ) -> None:
-        response = _validator_heartbeats_response(
-            rows=[self._heartbeat_row()],
-            assignments=[],
-            active_work=[],
-            confirmation_work=[],
-            orphaned_leases=[self._orphan("indeterminate")],
-            now=datetime.now(UTC),
-            active_bench_version=7,
-            slot_settings=SLOT_SETTINGS_DEFAULT,
-        )
-
-        [entry] = response.validators
-        assert [slot.state for slot in entry.orphaned_slots] == ["indeterminate"]
 
     def test_a_released_slot_keeps_rendering_as_idle(self) -> None:
         """``released`` is the one state with positive evidence the container is

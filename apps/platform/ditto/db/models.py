@@ -8570,6 +8570,16 @@ class InferenceGrant(Base):
     seed_active_requests: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
+    seed_billing_mode: Mapped[str] = mapped_column(
+        Text, nullable=False, default="platform", server_default=text("'platform'")
+    )
+    """Who pays for POST /seed inference: ``platform`` or ``miner_ditto_balance``."""
+    seed_billing_ditto_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """Verified Ditto user id billed for this grant's POST /seed lane."""
+    seed_balance_exhausted_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    """Stamped on Ditto Router HTTP 402 so further seed calls short-circuit."""
     inference_mode: Mapped[str] = mapped_column(
         Text, nullable=False, default="chat", server_default=text("'chat'")
     )
@@ -8723,6 +8733,20 @@ class InferenceGrant(Base):
             "(seed_cost_ceiling_microusd > 0 AND seed_request_budget > 0 "
             "AND seed_token_budget > 0))",
             name="inference_grants_seed_accounting",
+        ),
+        CheckConstraint(
+            "seed_billing_mode IN ('platform', 'miner_ditto_balance') "
+            "AND (seed_billing_mode != 'miner_ditto_balance' "
+            "OR seed_model IS NULL "
+            "OR (seed_billing_ditto_user_id IS NOT NULL "
+            "AND length(seed_billing_ditto_user_id) BETWEEN 1 AND 128))",
+            name="inference_grants_seed_billing",
+        ),
+        Index(
+            "ix_inference_grants_seed_billing_user_created",
+            "seed_billing_ditto_user_id",
+            text("created_at DESC"),
+            postgresql_where=text("seed_billing_ditto_user_id IS NOT NULL"),
         ),
         CheckConstraint(
             "inference_mode IN ('chat', 'no_chat') "
@@ -11549,6 +11573,44 @@ class ColdkeyDittoLinkNonce(Base):
             name="coldkey_ditto_link_nonces_action_check",
         ),
         Index("coldkey_ditto_link_nonces_used_at_idx", "used_at"),
+    )
+
+
+class MinerSeedBillingSettings(Base):
+    """Miner-chosen spend caps for miner-billed POST /seed inference (SN-508).
+
+    Keyed by ``ditto_user_id`` so one Ditto account governs caps consistently
+    across every hotkey and coldkey linked to it.
+    """
+
+    __tablename__ = "miner_seed_billing_settings"
+
+    ditto_user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    per_run_cap_microusd: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=500_000, server_default=text("500000")
+    )
+    """Max POST /seed spend per scoring run in micro-USD (0 pauses paid seeding)."""
+    daily_cap_microusd: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    """Optional rolling 24h cap across all hotkeys, retests, and dueling rounds."""
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_by_hotkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "length(ditto_user_id) BETWEEN 1 AND 128",
+            name="miner_seed_billing_settings_user_id_len",
+        ),
+        CheckConstraint(
+            "per_run_cap_microusd >= 0 AND per_run_cap_microusd <= 10000000",
+            name="miner_seed_billing_settings_per_run_cap",
+        ),
+        CheckConstraint(
+            "daily_cap_microusd IS NULL OR "
+            "(daily_cap_microusd >= 0 AND daily_cap_microusd <= 1000000000)",
+            name="miner_seed_billing_settings_daily_cap",
+        ),
     )
 
 
@@ -15663,13 +15725,13 @@ class GeneratorSourceRelease(Base):
     (``dueling-bench.md`` section 2, "Delayed reproducibility"). One row per
     pinned submission, recomputed on every season tick:
 
-    ``release_at = max(revealed_at of the last season that pinned it,
+    ``release_at = max(revealed_at of the first season that pinned it,
     closed_at of the first season that pinned it + embargo_hours)``
 
-    Null while either input is unknown (a pinning season still open or not
-    yet revealed). ``released_at`` is set once, the first tick at or after
-    ``release_at`` while the source release policy discloses; a released row
-    never un-releases. The public default generator is already public and
+    Null while either input is unknown (the first pinning season is still open
+    or not yet revealed). ``released_at`` is set once, the first tick at or
+    after ``release_at`` while the source release policy discloses; a released
+    row never un-releases. The public default generator is already public and
     never gets a row.
     """
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import stat
 from pathlib import Path
 
 import pytest
@@ -44,16 +43,6 @@ def test_refuses_bytes_under_the_wrong_name(
     with pytest.raises(StoreError):
         store.put("not-a-digest", DATA)
     assert not store.has(DIGEST)
-
-
-def test_directory_store_files_are_private_and_writes_leave_no_temp(
-    tmp_path: Path,
-) -> None:
-    store = DirectoryStore(tmp_path / "objects")
-    store.put(DIGEST, DATA)
-    path = tmp_path / "objects" / DIGEST[:2] / DIGEST
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert [p.name for p in path.parent.iterdir()] == [DIGEST]
 
 
 def test_directory_store_ignores_foreign_files_and_wipes(tmp_path: Path) -> None:

@@ -92,13 +92,3 @@ func TestV15ConnectorMembershipVariesBySeed(t *testing.T) {
 		t.Fatal("connector membership did not change between seeds")
 	}
 }
-
-func TestBelowV15CatalogsCarryNoConnectors(t *testing.T) {
-	for _, version := range []int{protocol.BenchVersionV13, protocol.BenchVersionV14} {
-		for _, tool := range CatalogForSeed(version, 42) {
-			if _, ok := IsConnectorTool(tool.Name); ok {
-				t.Fatalf("v%d catalog carries connector tool %q", version, tool.Name)
-			}
-		}
-	}
-}

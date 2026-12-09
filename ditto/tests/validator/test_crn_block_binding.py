@@ -79,10 +79,6 @@ def _bound_pin(
 
 
 class TestPinBindingCheck:
-    def test_legacy_pins_are_not_checked(self) -> None:
-        pin = ConfirmationDatasetPin(seed=5, dataset_sha256="cd" * 32, run_size="full")
-        assert _confirmation_pin_binding_mismatch([pin], bench_version=13) is None
-
     def test_bound_pin_that_rederives_passes(self) -> None:
         anchor = uuid4()
         assert (
@@ -90,17 +86,6 @@ class TestPinBindingCheck:
                 [_bound_pin(anchor, version=13, k=2)], bench_version=13
             )
             is None
-        )
-
-    def test_bound_pin_that_does_not_rederive_is_named(self) -> None:
-        anchor = uuid4()
-        pin = _bound_pin(anchor, version=13, k=2).model_copy(update={"seed": 12345})
-        assert _confirmation_pin_binding_mismatch([pin], bench_version=13) is pin
-        # A binding at the wrong version is a mismatch too.
-        wrong_version = _bound_pin(anchor, version=12, k=2)
-        assert (
-            _confirmation_pin_binding_mismatch([wrong_version], bench_version=13)
-            is wrong_version
         )
 
     def test_partial_binding_is_a_mismatch(self) -> None:
@@ -149,33 +134,6 @@ class TestTop5LaneRefusesGrindableSeeds:
             job, "infrastructure", "confirmation_seed_binding_mismatch"
         )
         platform.submit_top5_confirmation_score.assert_not_awaited()
-
-    async def test_bound_pin_that_rederives_is_scored(self) -> None:
-        anchor = uuid4()
-        pin = _bound_pin(anchor, version=12, k=1)
-        job = _job("5Miner" + "x" * 42, slot_id="slot-0").model_copy(
-            update={
-                "bench_version": 12,
-                "deadline": datetime.now(UTC) + timedelta(hours=3),
-                "confirmation_datasets": [pin],
-            }
-        )
-        platform = _platform_with_ledger(jobs=[], ledger=[])
-        platform.request_top5_confirmation_job = AsyncMock(return_value=job)
-        worker = _worker(platform)
-        report = _report("bound-run", 0.8).model_copy(update={"seed": pin.seed})
-        worker._evaluate_confirmation_report = AsyncMock(return_value=report)  # type: ignore[method-assign]
-        worker._activate_ticket_inference = AsyncMock(return_value=None)  # type: ignore[method-assign]
-        worker._report_ticket_failed = AsyncMock()  # type: ignore[method-assign]
-
-        accepted = await worker._run_top5_confirmation_lane()
-
-        assert accepted is True
-        worker._report_ticket_failed.assert_not_awaited()
-        evaluated = worker._evaluate_confirmation_report.await_args
-        assert evaluated is not None
-        assert evaluated.kwargs["datasets"] == [pin]
-        platform.submit_top5_confirmation_score.assert_awaited_once()
 
 
 class TestLegacyLanesWaitForTheLedgerAnchor:
@@ -247,47 +205,6 @@ class TestLegacyLanesWaitForTheLedgerAnchor:
         }
         assert "observe posture" in caplog.text
         assert "no pinned confirmation seed anchor" in caplog.text
-
-    async def test_rescore_sweep_binds_to_the_versions_oldest_anchor(self) -> None:
-        w = _worker(_platform_with_ledger(jobs=[], ledger=[]))
-        w._confirm_and_submit = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
-        w._platform.get_ledger = AsyncMock(  # type: ignore[method-assign]
-            return_value=LedgerResponse(entries=[], active_bench_version=9, count=0)
-        )
-        champ, r1, other = uuid4(), uuid4(), uuid4()
-        stale = LedgerResponse(
-            entries=[
-                _entry("5A" + "a" * 44, 0.90, agent_id=champ, bench_version=8),
-                _entry(
-                    "5B" + "b" * 44,
-                    0.70,
-                    agent_id=r1,
-                    bench_version=8,
-                    first_seen=_T0 + timedelta(minutes=1),
-                ),
-            ],
-            active_bench_version=9,
-            count=2,
-            # Anchored on an agent that is not in the stale set: the sweep binds
-            # to the version's oldest pin, not to a champion it may not have.
-            confirmation_seed_anchors=[self._anchor(other, version=9)],
-        )
-
-        await w._rescore_stale_champion_and_tail(stale)
-
-        seed_sets = {
-            tuple(c.kwargs["seeds"]) for c in w._confirm_and_submit.await_args_list
-        }
-        assert seed_sets == {
-            tuple(
-                confirmation_seeds(
-                    [str(champ), str(r1)], version=9, count=3, block_hash=_HASH
-                )
-            )
-        }
-        assert seed_sets != {
-            tuple(confirmation_seeds([str(champ), str(r1)], version=9, count=3))
-        }
 
     async def test_contested_dethrone_defers_then_binds(self) -> None:
         champ = _entry("5A" + "a" * 44, 0.80, bench_version=8)

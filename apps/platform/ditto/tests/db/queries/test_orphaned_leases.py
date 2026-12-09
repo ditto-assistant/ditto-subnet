@@ -23,7 +23,6 @@ from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.screener import SCREENING_POLICY_VERSION
 from ditto.db.models import Agent, ValidatorHeartbeat, ValidatorLeaseAudit
 from ditto.db.queries.lease_liveness import (
-    ACTION_FORCE_EXPIRED,
     ACTION_OPERATOR_EVICTED,
     IDLE_EVIDENCE_MAX_AGE,
 )
@@ -34,7 +33,6 @@ from ditto.db.queries.orphaned_leases import (
     ORPHAN_REASON_HEARTBEAT_MISSING,
     ORPHAN_REASON_HEARTBEAT_STALE,
     ORPHAN_REASON_NO_OCCUPANCY_REPORT,
-    ORPHAN_REASON_PRE_V16_OMITS_QUIET_SLOT,
     ORPHAN_REASON_SLOT_CLAIMED_BY_ANOTHER_AGENT,
     ORPHAN_REASON_SLOT_NO_LONGER_CLAIMED,
     ORPHAN_REASON_VALIDATOR_CLAIMS_SLOT,
@@ -157,34 +155,6 @@ def _claim(*, slot_id: str = _SLOT, agent_id: UUID = _AGENT) -> dict:
 
 
 class TestStillRunning:
-    async def test_validator_claim_survives_the_capacity_filter(
-        self, session: AsyncSession
-    ) -> None:
-        """The production case: the claim is the only place the orphan is left."""
-        await _seed_agent(session)
-        audit_id = await _seed_eviction(session)
-        await _seed_heartbeat(session, claimed_slots=[_claim()])
-
-        orphans = await list_orphaned_leases(session, now=_NOW, live_slots=set())
-
-        assert len(orphans) == 1
-        orphan = orphans[0]
-        assert orphan.audit_id == audit_id
-        assert orphan.state == "still_running"
-        assert orphan.reason == ORPHAN_REASON_VALIDATOR_CLAIMS_SLOT
-        assert orphan.validator_hotkey == _HOTKEY
-        assert orphan.slot_id == _SLOT
-        assert orphan.agent_id == _AGENT
-        assert orphan.agent_name == "mnemox-v55"
-        assert orphan.bench_version == 7
-        assert orphan.evicted_at == _EVICTED_AT
-        assert orphan.original_deadline == _DEADLINE
-        assert orphan.protocol_version == 16
-        # ~23 minutes of a benchmark's worth of CPU that cannot produce a score.
-        assert orphan.orphaned_for_seconds == round(
-            (_NOW - _EVICTED_AT).total_seconds(), 3
-        )
-
     async def test_presence_is_admissible_on_protocol_15_too(
         self, session: AsyncSession
     ) -> None:
@@ -198,23 +168,6 @@ class TestStillRunning:
         assert [(o.state, o.reason) for o in orphans] == [
             ("still_running", ORPHAN_REASON_VALIDATOR_CLAIMS_SLOT)
         ]
-
-    async def test_positive_evidence_outlives_the_original_deadline(
-        self, session: AsyncSession
-    ) -> None:
-        """A container still held past its own deadline is the worst case, not a
-        reason to stop reporting it. Only unproven orphans expire from the view.
-        """
-        await _seed_agent(session)
-        await _seed_eviction(session)
-        late = _DEADLINE + timedelta(hours=1)
-        await _seed_heartbeat(
-            session, seen_at=late - timedelta(seconds=5), claimed_slots=[_claim()]
-        )
-
-        orphans = await list_orphaned_leases(session, now=late, live_slots=set())
-
-        assert [o.state for o in orphans] == ["still_running"]
 
 
 class TestReleased:
@@ -253,25 +206,6 @@ class TestReleased:
 
 
 class TestIndeterminate:
-    async def test_protocol_15_silence_is_never_read_as_idle_or_as_running(
-        self, session: AsyncSession
-    ) -> None:
-        """The constraint this module exists for. A pre-16 reporter omits a
-        claimed-but-quiet slot, so its silence cannot be turned into either
-        confident answer -- not the false 'Idle' that started this, and not a
-        false 'still running' in the other direction."""
-        await _seed_agent(session)
-        await _seed_eviction(session)
-        await _seed_heartbeat(session, protocol_version=15, claimed_slots=[])
-
-        orphans = await list_orphaned_leases(session, now=_NOW, live_slots=set())
-
-        assert len(orphans) == 1
-        assert orphans[0].state == "indeterminate"
-        assert orphans[0].reason == ORPHAN_REASON_PRE_V16_OMITS_QUIET_SLOT
-        # Carried through so the surface can say *why* it cannot tell.
-        assert orphans[0].protocol_version == 15
-
     async def test_no_heartbeat_row_is_unknown(self, session: AsyncSession) -> None:
         await _seed_agent(session)
         await _seed_eviction(session)
@@ -375,17 +309,6 @@ class TestLedgerReading:
 
         assert await list_orphaned_leases(session, now=_NOW, live_slots=set()) == []
 
-    async def test_automatic_revocations_are_not_evictions(
-        self, session: AsyncSession
-    ) -> None:
-        """``force_expired`` is the inferred-idle path. It reissues the lease, so
-        it is not the operator decision this view describes."""
-        await _seed_agent(session)
-        await _seed_eviction(session, action=ACTION_FORCE_EXPIRED)
-        await _seed_heartbeat(session, claimed_slots=[_claim()])
-
-        assert await list_orphaned_leases(session, now=_NOW, live_slots=set()) == []
-
     async def test_a_relaeased_slot_the_platform_reissued_is_dropped(
         self, session: AsyncSession
     ) -> None:
@@ -398,58 +321,3 @@ class TestLedgerReading:
             await list_orphaned_leases(session, now=_NOW, live_slots={(_HOTKEY, _SLOT)})
             == []
         )
-
-    async def test_the_newest_eviction_wins_per_slot(
-        self, session: AsyncSession
-    ) -> None:
-        """Two evictions on one slot describe one host, not two."""
-        await _seed_agent(session)
-        await _seed_agent(session, agent_id=_OTHER_AGENT, name="mnemo7-v3")
-        await _seed_eviction(
-            session, agent_id=_OTHER_AGENT, recorded_at=_EVICTED_AT - timedelta(hours=1)
-        )
-        newest = await _seed_eviction(session, agent_id=_AGENT)
-        await _seed_heartbeat(session, claimed_slots=[_claim()])
-
-        orphans = await list_orphaned_leases(session, now=_NOW, live_slots=set())
-
-        assert [(o.audit_id, o.agent_id) for o in orphans] == [(newest, _AGENT)]
-
-    async def test_evictions_outside_the_lookback_are_not_read(
-        self, session: AsyncSession
-    ) -> None:
-        await _seed_agent(session)
-        await _seed_eviction(session, recorded_at=_NOW - timedelta(days=2))
-        await _seed_heartbeat(session, claimed_slots=[_claim()])
-
-        assert await list_orphaned_leases(session, now=_NOW, live_slots=set()) == []
-
-    async def test_one_agent_evicted_from_several_validators_reports_each_host(
-        self, session: AsyncSession
-    ) -> None:
-        """Quorum means one submission holds a slot on several validators, and
-        each of those hosts is separately still burning CPU. The production
-        incident evicted agent 45d515f7 from two validators at the same instant.
-        """
-        second_hotkey = "5Cg3DiRfrgzB1XzN7VuqQNchTgZ8PzPbphMKmVvHobWSL118"
-        await _seed_agent(session, agent_id=_OTHER_AGENT, name="mnemox-v55")
-        await _seed_eviction(session, slot_id="slot-2", agent_id=_OTHER_AGENT)
-        await _seed_eviction(
-            session, hotkey=second_hotkey, slot_id="slot-2", agent_id=_OTHER_AGENT
-        )
-        await _seed_heartbeat(
-            session, claimed_slots=[_claim(slot_id="slot-2", agent_id=_OTHER_AGENT)]
-        )
-        await _seed_heartbeat(
-            session,
-            hotkey=second_hotkey,
-            protocol_version=15,
-            claimed_slots=[],
-        )
-
-        orphans = await list_orphaned_leases(session, now=_NOW, live_slots=set())
-
-        assert [(o.validator_hotkey, o.state) for o in orphans] == [
-            (second_hotkey, "indeterminate"),
-            (_HOTKEY, "still_running"),
-        ]

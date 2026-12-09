@@ -7024,6 +7024,13 @@ async def queue_preview_for_rows(
     so a fix landed for one of them cannot miss the other -- which is exactly
     how the operations board kept ranking a stranded previous-generation
     backlog at the head of the queue after ``/activity`` had been corrected.
+
+    While a forward benchmark rollout is collecting ahead of ``bench_version``
+    (``open_rollout.desired_version > bench_version``), validators lease
+    desired-version submissions first and those submissions only hold a
+    ``desired_version`` dataset. Preview against the open rollout's target
+    version so fresh desired-era submissions are not falsely badged
+    ``not_leasable`` ("Not queued") behind pre-rollout source-backfill rows.
     """
     waiting = (
         waiting_agent_ids
@@ -7032,19 +7039,40 @@ async def queue_preview_for_rows(
     )
     if not waiting:
         return {}
+    collecting_rollout = await open_rollout(session)
+    if (
+        collecting_rollout is not None
+        and collecting_rollout.desired_version > bench_version
+    ):
+        preview_version = collecting_rollout.desired_version
+        preview_rollout: BenchmarkRollout | None = collecting_rollout
+        (
+            preview_continuation_floor,
+            preview_provisional_floor,
+        ) = await get_score_priority_floors(
+            session,
+            bench_version=preview_version,
+            now=now,
+            active_version=bench_version,
+        )
+    else:
+        preview_version = bench_version
+        preview_rollout = rollout
+        preview_continuation_floor = score_continuation_floor
+        preview_provisional_floor = provisional_contender_floor
     return await preview_queue_order(
         session,
-        bench_version=bench_version,
+        bench_version=preview_version,
         now=now,
         agent_ids=waiting,
-        score_continuation_floor=score_continuation_floor,
-        provisional_contender_floor=provisional_contender_floor,
-        rollout=rollout,
+        score_continuation_floor=preview_continuation_floor,
+        provisional_contender_floor=preview_provisional_floor,
+        rollout=preview_rollout,
         previous_generation_agent_ids=await prev_generation_agent_ids(
             session,
-            bench_version=bench_version,
+            bench_version=preview_version,
             agent_ids=waiting,
-            rollout=rollout,
+            rollout=preview_rollout,
         ),
     )
 

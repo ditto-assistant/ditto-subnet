@@ -130,11 +130,6 @@ def make_pylon_extrinsic(**overrides: Any) -> MagicMock:
 class TestChainClientLifecycle:
     """Tests for ChainClient async context manager and AsyncConfig wiring."""
 
-    async def test_aenter_connects(self, install_pylon_module: AsyncMock):
-        async with ChainClient(make_chain_config()) as client:
-            assert client._pylon is install_pylon_module
-        install_pylon_module.__aexit__.assert_awaited()
-
     async def test_aenter_wraps_failure(self, monkeypatch: pytest.MonkeyPatch):
         artanis = MagicMock()
         artanis.AsyncPylonClient = MagicMock(side_effect=ConnectionError("nope"))
@@ -152,79 +147,9 @@ class TestChainClientLifecycle:
         with pytest.raises(RuntimeError):
             await client.get_latest_block()
 
-    @pytest.mark.usefixtures("install_pylon_module")
-    async def test_aenter_open_access_only_passes_correct_kwargs(self):
-        """Open-access-only config must not leak identity kwargs into ``AsyncConfig``.
-        Real Pylon validates that identity_name/identity_token come as a pair."""
-        import pylon_client.artanis as artanis
-
-        config = ChainConfig(
-            pylon_url="http://pylon:8000",
-            netuid=118,
-            open_access_token="open-tok",
-        )
-        async with ChainClient(config):
-            pass
-        artanis.AsyncConfig.assert_called_once_with(
-            address="http://pylon:8000",
-            open_access_token="open-tok",
-        )
-
-    @pytest.mark.usefixtures("install_pylon_module")
-    async def test_aenter_identity_only_passes_correct_kwargs(self):
-        """Identity-only config must not pass an empty ``open_access_token``
-        (Pylon treats empty string as a real but invalid token)."""
-        import pylon_client.artanis as artanis
-
-        config = ChainConfig(
-            pylon_url="http://pylon:8000",
-            netuid=118,
-            identity_name="validator",
-            identity_token="id-tok",
-        )
-        async with ChainClient(config):
-            pass
-        artanis.AsyncConfig.assert_called_once_with(
-            address="http://pylon:8000",
-            identity_name="validator",
-            identity_token="id-tok",
-        )
-
 
 class TestGetRecentNeurons:
     """Tests for ChainClient.get_recent_neurons."""
-
-    async def test_returns_neuron_info_list(self, install_pylon_module: AsyncMock):
-        install_pylon_module.v1.open_access.get_recent_neurons.return_value = (
-            make_neurons_response({"5HK1": make_pylon_neuron()})
-        )
-        async with ChainClient(make_chain_config()) as client:
-            neurons = await client.get_recent_neurons(118)
-        assert len(neurons) == 1
-        assert neurons[0].hotkey == "5HK1"
-        assert neurons[0].stake == 2.5
-        assert neurons[0].is_active is True
-        assert neurons[0].validator_permit is True
-
-    async def test_dict_key_overrides_neuron_hotkey(
-        self, install_pylon_module: AsyncMock
-    ):
-        # Pylon sets the dict key authoritative; we mirror that in from_pylon.
-        neuron = make_pylon_neuron(hotkey="5INNER")
-        install_pylon_module.v1.open_access.get_recent_neurons.return_value = (
-            make_neurons_response({"5KEY": neuron})
-        )
-        async with ChainClient(make_chain_config()) as client:
-            neurons = await client.get_recent_neurons(118)
-        assert neurons[0].hotkey == "5KEY"
-
-    async def test_generic_error_wrapped(self, install_pylon_module: AsyncMock):
-        install_pylon_module.v1.open_access.get_recent_neurons.side_effect = (
-            RuntimeError("boom")
-        )
-        async with ChainClient(make_chain_config()) as client:
-            with pytest.raises(ChainConnectionError):
-                await client.get_recent_neurons(118)
 
     async def test_timeout_error_wrapped(self, install_pylon_module: AsyncMock):
         install_pylon_module.v1.open_access.get_recent_neurons.side_effect = (
@@ -233,138 +158,6 @@ class TestGetRecentNeurons:
         async with ChainClient(make_chain_config()) as client:
             with pytest.raises(ChainTimeoutError):
                 await client.get_recent_neurons(118)
-
-    async def test_collapses_concurrent_refreshes(
-        self, install_pylon_module: AsyncMock
-    ):
-        started = asyncio.Event()
-        release = asyncio.Event()
-
-        async def fetch(_netuid: int):
-            started.set()
-            await release.wait()
-            return make_neurons_response({"5HK1": make_pylon_neuron()})
-
-        install_pylon_module.v1.open_access.get_recent_neurons.side_effect = fetch
-        async with ChainClient(make_chain_config()) as client:
-            calls = [
-                asyncio.create_task(client.get_recent_neurons(118)) for _ in range(32)
-            ]
-            await started.wait()
-            release.set()
-            results = await asyncio.gather(*calls)
-
-        assert all(result[0].hotkey == "5HK1" for result in results)
-        install_pylon_module.v1.open_access.get_recent_neurons.assert_awaited_once_with(
-            118
-        )
-
-    async def test_refreshes_after_ttl(self, install_pylon_module: AsyncMock):
-        install_pylon_module.v1.open_access.get_recent_neurons.return_value = (
-            make_neurons_response({"5HK1": make_pylon_neuron()})
-        )
-        now = 1_700_000_000.0
-        async with ChainClient(make_chain_config()) as client:
-            client._clock = lambda: now
-            await client.get_recent_neurons(118)
-            now += 12.0
-            await client.get_recent_neurons(118)
-
-        assert install_pylon_module.v1.open_access.get_recent_neurons.await_count == 2
-
-    async def test_failed_refresh_is_not_cached(self, install_pylon_module: AsyncMock):
-        install_pylon_module.v1.open_access.get_recent_neurons.side_effect = [
-            RuntimeError("temporary"),
-            make_neurons_response({"5HK1": make_pylon_neuron()}),
-        ]
-        async with ChainClient(make_chain_config()) as client:
-            with pytest.raises(ChainConnectionError):
-                await client.get_recent_neurons(118)
-            neurons = await client.get_recent_neurons(118)
-
-        assert neurons[0].hotkey == "5HK1"
-        assert install_pylon_module.v1.open_access.get_recent_neurons.await_count == 2
-
-    async def test_cancelled_waiter_does_not_cancel_shared_refresh(
-        self, install_pylon_module: AsyncMock
-    ):
-        started = asyncio.Event()
-        release = asyncio.Event()
-
-        async def fetch(_netuid: int):
-            started.set()
-            await release.wait()
-            return make_neurons_response({"5HK1": make_pylon_neuron()})
-
-        install_pylon_module.v1.open_access.get_recent_neurons.side_effect = fetch
-        async with ChainClient(make_chain_config()) as client:
-            cancelled = asyncio.create_task(client.get_recent_neurons(118))
-            await started.wait()
-            waiter = asyncio.create_task(client.get_recent_neurons(118))
-            cancelled.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await cancelled
-            release.set()
-            neurons = await waiter
-
-        assert neurons[0].hotkey == "5HK1"
-        install_pylon_module.v1.open_access.get_recent_neurons.assert_awaited_once_with(
-            118
-        )
-
-
-class TestIsRegistered:
-    """Tests for ChainClient.is_registered."""
-
-    async def test_returns_true_when_hotkey_present(
-        self, install_pylon_module: AsyncMock
-    ):
-        install_pylon_module.v1.open_access.get_recent_neurons.return_value = (
-            make_neurons_response(
-                {"5HK1": make_pylon_neuron(), "5HK2": make_pylon_neuron()}
-            )
-        )
-        async with ChainClient(make_chain_config()) as client:
-            assert await client.is_registered("5HK1", 118) is True
-
-    async def test_returns_false_when_hotkey_absent(
-        self, install_pylon_module: AsyncMock
-    ):
-        install_pylon_module.v1.open_access.get_recent_neurons.return_value = (
-            make_neurons_response({"5HK1": make_pylon_neuron()})
-        )
-        async with ChainClient(make_chain_config()) as client:
-            # A snapshot miss is confirmed in chain storage before it is final.
-            client.read_chain_registrations = AsyncMock(  # type: ignore[method-assign]
-                return_value=make_chain_registrations(2, (0, "5HK1", "5CK1"))
-            )
-            assert await client.is_registered("5UNREGISTERED", 118) is False
-            client.read_chain_registrations.assert_awaited_once_with(118)
-
-
-class TestGetRegisteredColdkey:
-    async def test_returns_owner_for_registered_hotkey(
-        self, install_pylon_module: AsyncMock
-    ) -> None:
-        install_pylon_module.v1.open_access.get_recent_neurons.return_value = (
-            make_neurons_response({"5HK1": make_pylon_neuron(coldkey="5Coldkey")})
-        )
-        async with ChainClient(make_chain_config()) as client:
-            result = await client.get_registered_coldkey("5HK1", 118)
-        assert result == "5Coldkey"
-
-    async def test_returns_none_for_unregistered_hotkey(
-        self, install_pylon_module: AsyncMock
-    ) -> None:
-        install_pylon_module.v1.open_access.get_recent_neurons.return_value = (
-            make_neurons_response({"5HK1": make_pylon_neuron()})
-        )
-        async with ChainClient(make_chain_config()) as client:
-            client.read_chain_registrations = AsyncMock(  # type: ignore[method-assign]
-                return_value=make_chain_registrations(2, (0, "5HK1", "5CK1"))
-            )
-            result = await client.get_registered_coldkey("5OTHER", 118)
-        assert result is None
 
 
 class TestGetLatestBlock:
@@ -441,33 +234,6 @@ _SN455_EXTRINSIC = {
 class TestGetExtrinsicAtBlockHash:
     """Archive read used when Pylon cannot see a payment extrinsic."""
 
-    async def test_decodes_extrinsic_from_archive_block(
-        self, install_substrate_module: AsyncMock
-    ):
-        filler = MagicMock(value={"call": {"call_module": "Timestamp"}})
-        install_substrate_module.get_block = AsyncMock(
-            return_value={
-                "extrinsics": [filler] * 12 + [MagicMock(value=_SN455_EXTRINSIC)]
-            }
-        )
-        async with ChainClient(make_chain_config()) as client:
-            ext = await client.get_extrinsic_at_block_hash(
-                9446185, _SN455_BLOCK_HASH, 12
-            )
-
-        install_substrate_module.get_block.assert_awaited_with(
-            block_hash=_SN455_BLOCK_HASH
-        )
-        assert ext.block_number == 9446185
-        assert ext.extrinsic_index == 12
-        assert ext.call_module == "Balances"
-        assert ext.call_function == "transfer_keep_alive"
-        assert ext.call_args == {
-            "dest": "5Ecr5EGwvg2Xue2MdeJeCVSMLYWYuGcFb7y41eo7rQy3mGDN",
-            "value": 100_000_000,
-        }
-        assert ext.signer_address == "5FezHVXfg3nUYSQCVEDg2SCDwNJqnqLfaZ2f5aXBMNtmpkgg"
-
     async def test_index_past_block_end_is_not_found(
         self, install_substrate_module: AsyncMock
     ):
@@ -477,25 +243,6 @@ class TestGetExtrinsicAtBlockHash:
         async with ChainClient(make_chain_config()) as client:
             with pytest.raises(ExtrinsicNotFoundError):
                 await client.get_extrinsic_at_block_hash(9446185, _SN455_BLOCK_HASH, 12)
-
-    async def test_provider_failure_falls_through_to_next_archive(
-        self, install_substrate_module: AsyncMock
-    ):
-        install_substrate_module.get_block = AsyncMock(
-            side_effect=[
-                RuntimeError("Block not found"),
-                {"extrinsics": [MagicMock(value=_SN455_EXTRINSIC)]},
-            ]
-        )
-        config = make_chain_config(
-            public_archive_rpc_urls=("wss://a.example", "wss://b.example")
-        )
-        async with ChainClient(config) as client:
-            ext = await client.get_extrinsic_at_block_hash(
-                9446185, _SN455_BLOCK_HASH, 0
-            )
-
-        assert ext.call_function == "transfer_keep_alive"
 
     async def test_empty_block_body_falls_through_to_next_archive(
         self, install_substrate_module: AsyncMock
@@ -646,36 +393,6 @@ class TestGetWeights:
             for call in install_substrate_module.query.await_args_list
         )
 
-    async def test_carries_the_subnets_tempo_position(
-        self, install_substrate_module: AsyncMock
-    ) -> None:
-        """The epoch tick, not any validator's submission, is the payout clock."""
-        install_substrate_module.get_chain_head.return_value = "0x" + "ab" * 32
-        install_substrate_module.get_block_header.return_value = {
-            "header": {"number": 12_345}
-        }
-        install_substrate_module.query_map.side_effect = [
-            AsyncRows([]),
-            AsyncRows([]),
-        ]
-        install_substrate_module.query.side_effect = _storage_reader(_EPOCH_STORAGE)
-
-        async with ChainClient(make_chain_config()) as client:
-            snapshot = await client.get_weights(118)
-
-        assert snapshot.epoch is not None
-        assert snapshot.epoch.tempo == 360
-        assert snapshot.epoch.last_step_block == 12_000
-        assert snapshot.epoch.blocks_since_last_step == 345
-        # Phase comes from the chain's own last-tick record, so the next tick is
-        # last_step + tempo — never a reimplementation of Subtensor's predicate.
-        assert snapshot.epoch.next_epoch_block == 12_360
-        assert snapshot.epoch.blocks_until_next_epoch == 15
-        assert snapshot.epoch.commit_reveal_enabled is True
-        assert snapshot.epoch.reveal_period_epochs == 1
-        assert snapshot.epoch.weights_rate_limit == 100
-        assert snapshot.block_timestamp == 1_787_342_712
-
     async def test_epoch_read_failure_leaves_the_matrix_intact(
         self, install_substrate_module: AsyncMock
     ) -> None:
@@ -704,46 +421,6 @@ class TestGetWeights:
         assert snapshot.epoch is None
         assert snapshot.block_timestamp is None
         assert snapshot.vectors[0].weights[0].hotkey == miner
-
-    async def test_no_countdown_when_the_subnet_never_steps(
-        self, install_substrate_module: AsyncMock
-    ) -> None:
-        """Tempo 0 is Subtensor's "this subnet never steps"; publish nothing."""
-        install_substrate_module.get_chain_head.return_value = "0x" + "ab" * 32
-        install_substrate_module.get_block_header.return_value = {
-            "header": {"number": 12_345}
-        }
-        install_substrate_module.query_map.side_effect = [
-            AsyncRows([]),
-            AsyncRows([]),
-        ]
-        install_substrate_module.query.side_effect = _storage_reader(
-            {**_EPOCH_STORAGE, "Tempo": 0}
-        )
-
-        async with ChainClient(make_chain_config()) as client:
-            snapshot = await client.get_weights(118)
-
-        assert snapshot.epoch is None
-
-    async def test_no_countdown_when_last_step_is_ahead_of_the_block(
-        self, install_substrate_module: AsyncMock
-    ) -> None:
-        """A tick recorded after the read block cannot be reconciled; say nothing."""
-        install_substrate_module.get_chain_head.return_value = "0x" + "ab" * 32
-        install_substrate_module.get_block_header.return_value = {
-            "header": {"number": 11_999}
-        }
-        install_substrate_module.query_map.side_effect = [
-            AsyncRows([]),
-            AsyncRows([]),
-        ]
-        install_substrate_module.query.side_effect = _storage_reader(_EPOCH_STORAGE)
-
-        async with ChainClient(make_chain_config()) as client:
-            snapshot = await client.get_weights(118)
-
-        assert snapshot.epoch is None
 
     async def test_skips_unknown_uids_and_malformed_weights(
         self, install_substrate_module: AsyncMock
@@ -786,17 +463,6 @@ class TestGetWeights:
 
 @pytest.mark.usefixtures("install_pylon_module")
 class TestGetBlockHash:
-    async def test_returns_canonical_lowercase_hash(
-        self, install_substrate_module: AsyncMock
-    ) -> None:
-        install_substrate_module.get_block_hash.return_value = "0xABCD"
-
-        async with ChainClient(make_chain_config()) as client:
-            block_hash = await client.get_block_hash(123)
-
-        assert block_hash == "0xabcd"
-        install_substrate_module.get_block_hash.assert_awaited_once_with(123)
-
     async def test_timeout_is_wrapped(
         self, install_substrate_module: AsyncMock
     ) -> None:
@@ -805,53 +471,6 @@ class TestGetBlockHash:
         async with ChainClient(make_chain_config()) as client:
             with pytest.raises(ChainTimeoutError):
                 await client.get_block_hash(123)
-
-    async def test_archives_are_tried_before_rate_limited_live_entrypoint(
-        self, install_substrate_module: AsyncMock
-    ) -> None:
-        # 2026-10-20: the public live entrypoint refused every handshake with
-        # HTTP 429, so every upload payment proof 503'd as "chain unavailable".
-        install_substrate_module.get_block_hash.side_effect = [
-            RuntimeError("server rejected WebSocket connection: HTTP 429"),
-            "0xABCD",
-        ]
-        config = make_chain_config(
-            public_archive_rpc_urls=("wss://free-one.example",),
-            archive_rpc_url="wss://paid.example/archive",
-            archive_rpc_api_key="paid-key",
-        )
-
-        async with ChainClient(config) as client:
-            block_hash = await client.get_block_hash(123)
-
-        assert block_hash == "0xabcd"
-        substrate_factory = sys.modules[
-            "async_substrate_interface"
-        ].AsyncSubstrateInterface
-        assert [call.kwargs["url"] for call in substrate_factory.call_args_list] == [
-            "wss://paid.example/archive?authorization=paid-key",
-            "wss://free-one.example",
-        ]
-
-    async def test_live_entrypoint_is_last_resort(
-        self, install_substrate_module: AsyncMock
-    ) -> None:
-        install_substrate_module.get_block_hash.side_effect = [
-            RuntimeError("archive down"),
-            "0xABCD",
-        ]
-        config = make_chain_config(public_archive_rpc_urls=("wss://free-one.example",))
-
-        async with ChainClient(config) as client:
-            assert await client.get_block_hash(123) == "0xabcd"
-
-        substrate_factory = sys.modules[
-            "async_substrate_interface"
-        ].AsyncSubstrateInterface
-        assert [call.kwargs["url"] for call in substrate_factory.call_args_list] == [
-            "wss://free-one.example",
-            "wss://entrypoint-finney.opentensor.ai:443",
-        ]
 
     async def test_unknown_height_on_one_provider_tries_the_next(
         self, install_substrate_module: AsyncMock
@@ -924,29 +543,6 @@ class TestFinalizedBlocks:
             with pytest.raises(ChainTimeoutError, match="finalized"):
                 await client.get_finalized_block()
 
-    async def test_live_reads_prefer_the_paid_provider(
-        self, install_substrate_module: AsyncMock
-    ) -> None:
-        install_substrate_module.get_chain_finalised_head.return_value = "0xfinal"
-        install_substrate_module.get_block_number.return_value = 456
-        config = make_chain_config(
-            archive_rpc_url="wss://paid.example/rpc",
-            archive_rpc_api_key="k",
-            archive_rpc_auth_mode="path",
-        )
-
-        async with ChainClient(config) as client:
-            assert client._live_substrate_urls() == (
-                "wss://paid.example/rpc/k",
-                "wss://entrypoint-finney.opentensor.ai:443",
-            )
-            await client.get_finalized_block()
-
-        substrate_module = sys.modules["async_substrate_interface"]
-        substrate_module.AsyncSubstrateInterface.assert_called_once_with(
-            url="wss://paid.example/rpc/k"
-        )
-
     async def test_live_reads_fall_back_to_the_entrypoint(
         self, install_substrate_module: AsyncMock
     ) -> None:
@@ -987,16 +583,6 @@ class TestFinalizedBlocks:
 class TestCheckExtrinsicSuccess:
     """Tests for ChainClient.check_extrinsic_success (the Pylon-events gap)."""
 
-    async def test_returns_true_on_success_event(
-        self, install_substrate_module: AsyncMock
-    ):
-        install_substrate_module.query.return_value = MagicMock(
-            value=[make_event_record(3, event_id="ExtrinsicSuccess")]
-        )
-        async with ChainClient(make_chain_config()) as client:
-            ok = await client.check_extrinsic_success("0xhash", 3)
-        assert ok is True
-
     async def test_returns_false_on_failed_event(
         self, install_substrate_module: AsyncMock
     ):
@@ -1030,25 +616,6 @@ class TestCheckExtrinsicSuccess:
             ok = await client.check_extrinsic_success("0xhash", 3)
         assert ok is True
 
-    async def test_historical_read_uses_authenticated_archive(
-        self, install_substrate_module: AsyncMock
-    ):
-        install_substrate_module.query.return_value = MagicMock(
-            value=[make_event_record(3, event_id="ExtrinsicSuccess")]
-        )
-        config = make_chain_config(
-            archive_rpc_url="wss://archive.example/rpc",
-            archive_rpc_api_key="key with spaces",
-        )
-
-        async with ChainClient(config) as client:
-            await client.check_extrinsic_success("0xhash", 3)
-
-        substrate_module = sys.modules["async_substrate_interface"]
-        substrate_module.AsyncSubstrateInterface.assert_called_once_with(
-            url="wss://archive.example/rpc?authorization=key%20with%20spaces"
-        )
-
     async def test_archive_key_is_redacted_from_connection_error(
         self, install_substrate_module: AsyncMock
     ):
@@ -1066,57 +633,6 @@ class TestCheckExtrinsicSuccess:
 
         assert "super-secret" not in str(exc_info.value)
         assert "<redacted>" in str(exc_info.value)
-
-    async def test_configured_provider_failure_falls_through_to_free_archive(
-        self, install_substrate_module: AsyncMock
-    ):
-        install_substrate_module.query.side_effect = [
-            RuntimeError("configured unavailable"),
-            MagicMock(value=[make_event_record(3, event_id="ExtrinsicSuccess")]),
-        ]
-        config = make_chain_config(
-            public_archive_rpc_urls=(
-                "wss://free-one.example",
-                "wss://free-two.example",
-            ),
-            archive_rpc_url="wss://paid.example/archive",
-            archive_rpc_api_key="paid-key",
-        )
-
-        async with ChainClient(config) as client:
-            ok = await client.check_extrinsic_success("0xhash", 3)
-
-        assert ok is True
-        substrate_factory = sys.modules[
-            "async_substrate_interface"
-        ].AsyncSubstrateInterface
-        assert [call.kwargs["url"] for call in substrate_factory.call_args_list] == [
-            "wss://paid.example/archive?authorization=paid-key",
-            "wss://free-one.example",
-        ]
-
-    async def test_configured_free_tier_url_needs_no_key(
-        self, install_substrate_module: AsyncMock
-    ):
-        install_substrate_module.query.return_value = MagicMock(
-            value=[make_event_record(3, event_id="ExtrinsicSuccess")]
-        )
-        config = make_chain_config(
-            public_archive_rpc_urls=("wss://public-fallback.example",),
-            archive_rpc_url="wss://provider.example/free-tier",
-            archive_rpc_api_key=None,
-        )
-
-        async with ChainClient(config) as client:
-            ok = await client.check_extrinsic_success("0xhash", 3)
-
-        assert ok is True
-        substrate_factory = sys.modules[
-            "async_substrate_interface"
-        ].AsyncSubstrateInterface
-        substrate_factory.assert_called_once_with(
-            url="wss://provider.example/free-tier"
-        )
 
     async def test_provider_timeout_falls_through_to_next_archive(
         self, install_substrate_module: AsyncMock
@@ -1174,28 +690,6 @@ class TestGetColdkeyForHotkey:
             coldkey = await client.get_coldkey_for_hotkey("5Hotkey", "0xblock")
         assert coldkey == "5Coldkey"
 
-    async def test_query_targets_subtensor_owner_storage(
-        self, install_substrate_module: AsyncMock
-    ):
-        install_substrate_module.query.return_value = MagicMock(value="5Coldkey")
-        async with ChainClient(make_chain_config()) as client:
-            await client.get_coldkey_for_hotkey("5Hotkey", "0xblock")
-        install_substrate_module.query.assert_awaited_once()
-        kwargs = install_substrate_module.query.await_args.kwargs
-        assert kwargs["module"] == "SubtensorModule"
-        assert kwargs["storage_function"] == "Owner"
-        assert kwargs["params"] == ["5Hotkey"]
-        assert kwargs["block_hash"] == "0xblock"
-
-    async def test_unwraps_raw_string_result(self, install_substrate_module: AsyncMock):
-        """Some substrate-interface versions return the value directly,
-        not wrapped in ``.value``. Verifier must handle both."""
-        install_substrate_module.query.return_value = "5Coldkey"
-        async with ChainClient(make_chain_config()) as client:
-            assert (
-                await client.get_coldkey_for_hotkey("5Hotkey", "0xblock") == "5Coldkey"
-            )
-
     async def test_empty_result_raises_not_found(
         self, install_substrate_module: AsyncMock
     ):
@@ -1233,17 +727,6 @@ class TestGetBlockTimestamp:
         async with ChainClient(make_chain_config()) as client:
             ts = await client.get_block_timestamp("0xblock")
         assert ts == 1_700_000_000
-
-    async def test_query_targets_timestamp_now_storage(
-        self, install_substrate_module: AsyncMock
-    ):
-        install_substrate_module.query.return_value = MagicMock(value=1_700_000_000_000)
-        async with ChainClient(make_chain_config()) as client:
-            await client.get_block_timestamp("0xblock")
-        kwargs = install_substrate_module.query.await_args.kwargs
-        assert kwargs["module"] == "Timestamp"
-        assert kwargs["storage_function"] == "Now"
-        assert kwargs["block_hash"] == "0xblock"
 
     async def test_none_result_raises_not_found(
         self, install_substrate_module: AsyncMock

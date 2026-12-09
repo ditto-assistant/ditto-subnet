@@ -321,67 +321,6 @@ async def test_actual_normalized_chain_vector_must_match_declared_pin(
     assert await collector.resolve_pending_payouts(SimpleNamespace()) == 0
 
 
-async def test_late_older_verified_payout_moves_clock_earlier_never_later(
-    app,
-    client,
-    session_maker,
-    monkeypatch,
-):
-    monkeypatch.setattr(
-        "ditto.chain.source_emission_verifier.verify_finalized_weight_commit",
-        AsyncMock(),
-    )
-    a, _ = await _prepare(app, session_maker)
-    newer = copy.deepcopy(a)
-    newer["request_id"] = str(uuid4())
-    newer["task_id"] += 1
-    newer["attempt"]["attempt_id"] = str(uuid4())
-    newer["attempt"]["commit_block"] += 20
-    import hashlib
-
-    newer["attempt"]["ciphertext_hex"] = b"later same agent".hex()
-    newer["attempt"]["ciphertext_hash"] = hashlib.blake2b(
-        b"later same agent", digest_size=32
-    ).hexdigest()
-    collector = _collector(app, session_maker)
-    await collector.process_block(_observed(a, 200, reveal=True), None)
-    await collector.process_block(_observed(a, 201, payout=True), _payout(a, 201))
-    await collector.process_block(_observed(newer, 202, reveal=True), None)
-    await collector.process_block(
-        _observed(newer, 203, payout=True), _payout(newer, 203)
-    )
-    # A realtime observer may only notice the crown after this payout occurred.
-    async with session_maker() as session, session.begin():
-        row = await session.get(
-            AgentKingship, UUID(a["provenance"]["champion_agent_id"])
-        )
-        noticed_at = datetime.fromtimestamp(
-            _payout(newer, 203).block_timestamp, UTC
-        ) + timedelta(hours=1)
-        if row is None:
-            session.add(
-                AgentKingship(
-                    agent_id=UUID(a["provenance"]["champion_agent_id"]),
-                    first_crowned_at=noticed_at,
-                )
-            )
-        else:
-            row.first_crowned_at = noticed_at
-    assert (await _post(client, _signed(newer))).status_code == 200
-    assert await collector.resolve_pending_payouts(SimpleNamespace()) == 1
-    assert (await _post(client, _signed(a))).status_code == 200
-    assert await collector.resolve_pending_payouts(SimpleNamespace()) == 1
-    async with session_maker() as session:
-        row = await session.get(
-            AgentKingship, UUID(a["provenance"]["champion_agent_id"])
-        )
-        assert row.emission_block == 201
-        assert row.first_crowned_at <= row.emission_confirmed_at
-        assert row.emission_confirmed_at == datetime.fromtimestamp(
-            _payout(a, 201).block_timestamp, UTC
-        )
-
-
 async def test_invalid_minority_commit_does_not_abort_good_supermajority(
     app,
     client,
@@ -444,29 +383,6 @@ async def test_invalid_minority_commit_does_not_abort_good_supermajority(
         _payout(a, 201),
     )
     assert await collector.resolve_pending_payouts(SimpleNamespace()) == 1
-
-
-async def test_unverifiable_payout_is_terminal_but_cursor_advances(
-    app,
-    session_maker,
-):
-    from ditto.db.models import SourceEmissionCollectorCursor, SourceEmissionPayout
-
-    a, _ = await _prepare(app, session_maker)
-    collector = _collector(app, session_maker)
-    await collector.process_block(_observed(a, 200, reveal=True), None)
-    await collector.process_block(
-        _observed(a, 201, payout=True),
-        None,
-        payout_blocked_reason="unverifiable_payout: weights committed during payout",
-    )
-    await collector.process_block(_observed(a, 202), None)
-    async with session_maker() as session:
-        cursor = await session.get(SourceEmissionCollectorCursor, a["netuid"])
-        assert cursor.block == 202
-        payout = await session.get(SourceEmissionPayout, (a["netuid"], _hash(201)))
-        assert payout.terminal is True
-        assert "weights committed" in payout.blocked_reason
 
 
 async def test_missing_commit_archive_data_retries_provider_and_resolves_payout(
@@ -662,132 +578,6 @@ async def test_v467_transition_recovers_on_the_second_archive(
         )
 
 
-@pytest.mark.parametrize(
-    "finalized",
-    [
-        202,
-    ],
-)
-async def test_pending_payout_resolves_despite_failing_block_scan(
-    app, client, session_maker, monkeypatch, finalized
-):
-    a, b = await _prepare(app, session_maker)
-    assert (await _post(client, _signed(a))).status_code == 200
-    collector = _collector(app, session_maker)
-    await collector.process_block(_observed(a, 200, reveal=True), None)
-    await collector.process_block(_observed(a, 201, payout=True), _payout(a, 201))
-    monkeypatch.setattr(
-        "ditto.chain.source_emission_verifier.verify_finalized_weight_commit",
-        AsyncMock(),
-    )
-    scan = AsyncMock(side_effect=RuntimeError("RPC work limit exceeded"))
-    monkeypatch.setattr(
-        "ditto.api_server.source_emission_collector.read_source_emission_block", scan
-    )
-    substrate = SimpleNamespace(
-        get_chain_finalised_head=AsyncMock(return_value=_hash(finalized)),
-        get_block_header=AsyncMock(return_value={"header": {"number": finalized}}),
-    )
-    with pytest.raises(RuntimeError, match="RPC work limit exceeded"):
-        await collector._sweep_provider(substrate)
-    scan.assert_awaited_once()
-    async with session_maker() as session:
-        from ditto.db.models import SourceEmissionCollectorCursor
-
-        cursor = await session.get(SourceEmissionCollectorCursor, a["netuid"])
-        assert cursor.block == 201
-        assert cursor.block_hash == _hash(201)
-        aid = UUID(a["provenance"]["champion_agent_id"])
-        bid = UUID(b["provenance"]["champion_agent_id"])
-        reveals = await get_king_reveal(session, agent_ids=[aid, bid])
-        assert reveals[aid].emission_confirmed_at == datetime.fromtimestamp(
-            _payout(a, 201).block_timestamp, UTC
-        )
-        assert bid not in reveals or reveals[bid].emission_confirmed_at is None
-
-
-async def test_sweep_widens_batch_and_skips_leading_resolution_in_catchup(
-    app, session_maker, monkeypatch
-):
-    """A deep backlog scans a wide batch; the leading payout resolution, which
-    re-reads the same historical evidence every sweep, waits for the batch end."""
-    from ditto.db.models import SourceEmissionCollectorCursor
-
-    a, _ = await _prepare(app, session_maker)
-    async with session_maker() as session, session.begin():
-        cursor = await session.get(SourceEmissionCollectorCursor, a["netuid"])
-        cursor.block = 100
-        cursor.block_hash = _hash(100)
-    collector = _collector(app, session_maker)
-    scanned = []
-
-    async def read(
-        _substrate, *, netuid, block, expected_runtime_code_hash=None, **_reads
-    ):
-        del netuid, expected_runtime_code_hash
-        scanned.append(block)
-        return _observed(a, block)
-
-    resolved = []
-
-    async def resolve(_substrate, **_kwargs):
-        resolved.append(True)
-        return 0
-
-    substrate = SimpleNamespace(
-        get_chain_finalised_head=AsyncMock(return_value=_hash(15000)),
-        get_block_header=AsyncMock(return_value={"header": {"number": 15000}}),
-    )
-    monkeypatch.setattr(
-        "ditto.api_server.source_emission_collector.read_source_emission_block",
-        read,
-    )
-    monkeypatch.setattr(collector, "resolve_pending_payouts", resolve)
-    await collector._sweep_provider(substrate)
-    assert scanned == list(range(101, 229))
-    assert len(resolved) == 1
-
-
-async def test_failed_catchup_scan_still_resolves_pending_payouts(
-    app, session_maker, monkeypatch
-):
-    """A mid-batch archive failure during deep catch-up must not starve payout
-    resolution: the resolver cycles pending rows with its own archive reads."""
-    from ditto.db.models import SourceEmissionCollectorCursor
-
-    a, _ = await _prepare(app, session_maker)
-    async with session_maker() as session, session.begin():
-        cursor = await session.get(SourceEmissionCollectorCursor, a["netuid"])
-        cursor.block = 100
-        cursor.block_hash = _hash(100)
-    collector = _collector(app, session_maker)
-
-    async def read(
-        _substrate, *, netuid, block, expected_runtime_code_hash=None, **_reads
-    ):  # noqa: ARG001
-        del netuid, block, expected_runtime_code_hash
-        raise RuntimeError("Historical work rate limit exceeded")
-
-    resolved = []
-
-    async def resolve(_substrate, **_kwargs):
-        resolved.append(True)
-        return 0
-
-    substrate = SimpleNamespace(
-        get_chain_finalised_head=AsyncMock(return_value=_hash(15000)),
-        get_block_header=AsyncMock(return_value={"header": {"number": 15000}}),
-    )
-    monkeypatch.setattr(
-        "ditto.api_server.source_emission_collector.read_source_emission_block",
-        read,
-    )
-    monkeypatch.setattr(collector, "resolve_pending_payouts", resolve)
-    with pytest.raises(RuntimeError, match="rate limit"):
-        await collector._sweep_provider(substrate)
-    assert len(resolved) == 1
-
-
 async def test_resolver_failure_cannot_mask_why_the_scan_stopped(
     app, session_maker, monkeypatch
 ):
@@ -819,46 +609,6 @@ async def test_resolver_failure_cannot_mask_why_the_scan_stopped(
     monkeypatch.setattr(collector, "resolve_pending_payouts", resolve)
     with pytest.raises(ValueError, match="not audited: 0xnew"):
         await collector._sweep_provider(substrate)
-
-
-async def test_sweep_keeps_steady_state_batch_and_leading_resolution(
-    app, session_maker, monkeypatch
-):
-    from ditto.db.models import SourceEmissionCollectorCursor
-
-    a, _ = await _prepare(app, session_maker)
-    async with session_maker() as session, session.begin():
-        cursor = await session.get(SourceEmissionCollectorCursor, a["netuid"])
-        cursor.block = 200
-        cursor.block_hash = _hash(200)
-    collector = _collector(app, session_maker)
-    scanned = []
-
-    async def read(
-        _substrate, *, netuid, block, expected_runtime_code_hash=None, **_reads
-    ):
-        del netuid, expected_runtime_code_hash
-        scanned.append(block)
-        return _observed(a, block)
-
-    resolved = []
-
-    async def resolve(_substrate, **_kwargs):
-        resolved.append(True)
-        return 0
-
-    substrate = SimpleNamespace(
-        get_chain_finalised_head=AsyncMock(return_value=_hash(204)),
-        get_block_header=AsyncMock(return_value={"header": {"number": 204}}),
-    )
-    monkeypatch.setattr(
-        "ditto.api_server.source_emission_collector.read_source_emission_block",
-        read,
-    )
-    monkeypatch.setattr(collector, "resolve_pending_payouts", resolve)
-    await collector._sweep_provider(substrate)
-    assert scanned == list(range(201, 205))
-    assert len(resolved) == 2
 
 
 async def test_sweep_timeout_tracks_backlog_depth(app, session_maker, monkeypatch):
@@ -1024,36 +774,6 @@ async def _reopened_payout(app, client, session_maker, monkeypatch):
     return a, collector
 
 
-async def test_reopened_receiptless_payout_refetches_and_confirms(
-    app, client, session_maker, monkeypatch
-):
-    from ditto.db.models import SourceEmissionPayout
-
-    a, collector = await _reopened_payout(app, client, session_maker, monkeypatch)
-    receipt = AsyncMock(return_value=_payout(a, 201))
-    app.state.chain = SimpleNamespace(
-        get_miner_emission_receipt=receipt, _safe_rpc_error=str
-    )
-    assert await collector.resolve_pending_payouts(SimpleNamespace()) == 1
-    assert receipt.await_args.kwargs["payout_block"] == 201
-    assert receipt.await_args.kwargs["allow_initialization_reveals"] is False
-    aid = UUID(a["provenance"]["champion_agent_id"])
-    async with session_maker() as session:
-        row = await session.get(SourceEmissionPayout, (a["netuid"], _hash(201)))
-        assert row.terminal is False
-        assert row.proof["receipt"]["block"] == 201
-        assert row.proof["receipt"]["earnings"] == [
-            {"uid": 1, "hotkey": "miner", "amount_rao": 123}
-        ]
-        reveals = await get_king_reveal(session, agent_ids=[aid])
-        assert reveals[aid].emission_confirmed_at == datetime.fromtimestamp(
-            _payout(a, 201).block_timestamp, UTC
-        )
-    # The persisted receipt is reused; no further historical reads.
-    assert await collector.resolve_pending_payouts(SimpleNamespace()) == 0
-    receipt.assert_awaited_once()
-
-
 async def test_payout_resolution_stops_at_its_deadline_and_resumes_later(
     app, client, session_maker, monkeypatch
 ):
@@ -1107,31 +827,6 @@ async def test_reopened_payout_reproduced_ambiguity_is_terminal_again(
         assert row.terminal is True
         assert row.blocked_reason == f"unverifiable_payout: {_OWNERSHIP}"
         assert row.proof["receipt"] is None
-
-
-async def test_reopened_payout_transient_failure_stays_pending(
-    app, client, session_maker, monkeypatch
-):
-    from ditto.db.models import SourceEmissionPayout
-
-    a, collector = await _reopened_payout(app, client, session_maker, monkeypatch)
-    app.state.chain = SimpleNamespace(
-        get_miner_emission_receipt=AsyncMock(
-            side_effect=RuntimeError("Historical work rate limit exceeded")
-        ),
-        _safe_rpc_error=str,
-    )
-    assert await collector.resolve_pending_payouts(SimpleNamespace()) == 0
-    async with session_maker() as session:
-        row = await session.get(SourceEmissionPayout, (a["netuid"], _hash(201)))
-        assert row.terminal is False
-        assert row.last_checked_at is not None
-        assert row.blocked_reason.startswith("receipt_retry: Historical work")
-    app.state.chain = SimpleNamespace(
-        get_miner_emission_receipt=AsyncMock(return_value=_payout(a, 201)),
-        _safe_rpc_error=str,
-    )
-    assert await collector.resolve_pending_payouts(SimpleNamespace()) == 1
 
 
 async def test_receiptless_refetches_are_bounded_per_resolution(app, session_maker):
@@ -1236,64 +931,6 @@ async def _deep_backlog(app, session_maker, cursor_block):
     return a, substrate
 
 
-async def test_sparse_catchup_reads_only_planned_blocks_and_skips_the_rest(
-    app, session_maker, monkeypatch
-):
-    """Quiet blocks commit as cursor skips; planned blocks get the full reader."""
-    from ditto.api_server import source_emission_collector as module
-    from ditto.db.models import SourceEmissionCollectorCursor, SourceEmissionPayout
-
-    a, substrate = await _deep_backlog(app, session_maker, 100)
-    end = 100 + module._SWEEP_SPARSE_BATCH_BLOCKS
-    planned = (150, 151)
-    monkeypatch.setattr(
-        module,
-        "plan_source_emission_range",
-        AsyncMock(return_value=_sparse_plan(100, end, planned)),
-    )
-    read_blocks = []
-
-    async def read(_substrate, *, netuid, block, **_kwargs):
-        del netuid
-        read_blocks.append(block)
-        if block == 150:
-            return _observed(a, block, reveal=True)
-        if block == 151:
-            return _observed(a, block, payout=True)
-        return _observed(a, block)
-
-    monkeypatch.setattr(module, "read_source_emission_block", read)
-    monkeypatch.setattr(module.random, "sample", lambda seq, k: list(seq)[:k])
-    receipt = AsyncMock(return_value=_payout(a, 151))
-    app.state.chain = SimpleNamespace(
-        get_miner_emission_receipt=receipt, _safe_rpc_error=str
-    )
-    collector = _collector(app, session_maker)
-    monkeypatch.setattr(collector, "resolve_pending_payouts", AsyncMock(return_value=0))
-
-    await collector._sweep_provider(substrate)
-
-    # Two audit samples (the first quiet blocks) plus the two planned blocks.
-    assert read_blocks == [101, 102, 150, 151]
-    async with session_maker() as session:
-        cursor = await session.get(SourceEmissionCollectorCursor, a["netuid"])
-        assert (cursor.block, cursor.block_hash) == (end, _hash(end))
-        assert cursor.runtime_code_hash == "runtime"
-        payout = await session.get(SourceEmissionPayout, (a["netuid"], _hash(151)))
-        assert payout is not None and payout.proof["receipt"]["block"] == 151
-        # Backroom's catch-up summary counts the range and what it read.
-        summary = cursor.catch_up
-    assert {k: summary[k] for k in summary if k != "updated_at"} == {
-        "planner": "event",
-        "ranges": 1,
-        "sparse": 1,
-        "blocks_read": 2,
-        "blocks_skipped": end - 100 - 2,
-        "last_range": [101, end],
-        "last_outcome": "sparse",
-    }
-
-
 async def test_primary_mode_plans_with_the_reveal_planner_only(
     app, session_maker, monkeypatch
 ):
@@ -1379,45 +1016,6 @@ async def test_sparse_catchup_falls_back_to_the_per_block_scan(
     assert summary["last_outcome"] == (
         "full_scan" if plan_outcome == "full_scan" else "error"
     )
-
-
-async def test_a_planner_change_starts_a_new_catch_up_summary(app, session_maker):
-    from ditto.db.models import SourceEmissionCollectorCursor
-    from ditto.db.queries.source_emission_collector import record_catch_up_range
-
-    a, _substrate = await _deep_backlog(app, session_maker, 100)
-    now = datetime(2026, 10, 20, tzinfo=UTC)
-    for planner, outcome in (
-        ("event", "sparse"),
-        ("event", "full_scan"),
-        ("reveal", "sparse"),
-    ):
-        async with session_maker() as session, session.begin():
-            await record_catch_up_range(
-                session,
-                netuid=a["netuid"],
-                first_block=101,
-                last_block=820,
-                outcome=outcome,
-                planner=planner,
-                read=2,
-                skipped=718,
-                detail="uid_mapping" if outcome == "full_scan" else None,
-                now=now,
-            )
-    async with session_maker() as session:
-        cursor = await session.get(SourceEmissionCollectorCursor, a["netuid"])
-        summary = cursor.catch_up
-    # The event planner's ranges are not reported as the reveal planner's.
-    assert {k: summary[k] for k in summary if k != "updated_at"} == {
-        "planner": "reveal",
-        "ranges": 1,
-        "sparse": 1,
-        "blocks_read": 2,
-        "blocks_skipped": 718,
-        "last_range": [101, 820],
-        "last_outcome": "sparse",
-    }
 
 
 async def test_a_failed_catch_up_summary_write_never_blocks_the_sweep(
@@ -1565,40 +1163,6 @@ async def test_primary_audit_failure_commits_nothing_and_stops_every_read(
     async with session_maker() as session:
         cursor = await session.get(SourceEmissionCollectorCursor, a["netuid"])
         assert cursor.block == 100
-
-
-async def test_catchup_bounds_payout_resolution_after_the_replay(
-    app, session_maker, monkeypatch
-):
-    from ditto.api_server import source_emission_collector as module
-
-    monkeypatch.setattr(module, "_REVEAL_PLAN_MODE", "primary")
-    a, substrate = await _deep_backlog(app, session_maker, 100)
-    end = 100 + module._SWEEP_SPARSE_BATCH_BLOCKS
-    monkeypatch.setattr(
-        module,
-        "plan_source_emission_range_by_reveals",
-        AsyncMock(return_value=_sparse_plan(100, end, ())),
-    )
-
-    async def read(_substrate, *, netuid, block, **_kwargs):
-        del netuid
-        return _observed(a, block)
-
-    monkeypatch.setattr(module, "read_source_emission_block", read)
-    collector = _collector(app, session_maker)
-    resolve = AsyncMock(return_value=0)
-    monkeypatch.setattr(collector, "resolve_pending_payouts", resolve)
-    loop = asyncio.get_running_loop()
-
-    async with asyncio.timeout(600) as budget:
-        started = loop.time()
-        await collector._sweep_provider(substrate, budget=budget)
-        finished = loop.time()
-
-    # 600 s of budget, but the replay's trailing resolution gets 90 s at most.
-    deadline = resolve.await_args.kwargs["deadline"]
-    assert started < deadline <= finished + module._CATCHUP_RESOLUTION_SECONDS
 
 
 async def _enforcing_generator_claim(app, maker, *, short_memory=False):

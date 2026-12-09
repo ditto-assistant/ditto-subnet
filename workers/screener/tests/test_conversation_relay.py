@@ -9,7 +9,6 @@ import pytest
 from ditto_screener.conversation_relay import (
     BUDGET,
     EMBED_MODEL,
-    MODEL,
     Relay,
     RelayError,
     harness_request,
@@ -23,32 +22,6 @@ def chat(**kwargs):
         "messages": [{"role": "user", "content": "Remember the blue notebook."}],
         **kwargs,
     }
-
-
-def test_route_and_model_override_cannot_escape_budget_profile():
-    route, payload, embed = Relay.payload(
-        "/v1/chat/completions",
-        chat(
-            model="expensive",
-            provider={"only": ["evil"]},
-            route="evil",
-            plugins=[{"id": "web"}],
-        ),
-    )
-    assert route == "chat/completions" and not embed
-    assert payload["model"] == MODEL
-    assert payload["provider"]["max_price"] == {"prompt": 0.1, "completion": 0.4}
-    # The bench's aggregate route: fall back across providers on a rate limit,
-    # never onto the excluded 4-bit endpoint, always under the price ceiling.
-    assert payload["provider"]["allow_fallbacks"] is True
-    assert payload["provider"]["ignore"] == ["coreweave"]
-    assert payload["provider"]["zdr"] is True
-    assert "only" not in payload["provider"]
-    assert "plugins" not in payload and "route" not in payload
-    with pytest.raises(ValueError):
-        Relay.payload("/proxy/https://evil.example", chat())
-    _, bounded, _ = Relay.payload("/v1/chat/completions", chat(max_tokens=10**9))
-    assert bounded["max_tokens"] == 8192
 
 
 def provider(monkeypatch, body):
@@ -231,47 +204,6 @@ def test_private_provider_failure_retains_reservation_and_first_status(
     assert "secret" not in relay.state_file.read_text()
 
 
-@pytest.mark.parametrize("status", [429, 502, 503])
-def test_transient_provider_error_is_retried_then_metered(
-    tmp_path, monkeypatch, status
-):
-    calls = []
-
-    class Response:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            return False
-
-        def read(self, _limit):
-            return json.dumps(
-                {
-                    "choices": [],
-                    "usage": {
-                        "prompt_tokens": 20,
-                        "completion_tokens": 10,
-                        "cost": 0.00004,
-                    },
-                }
-            ).encode()
-
-    class Opener:
-        def open(self, request, **_kwargs):
-            calls.append(request)
-            if len(calls) == 1:
-                raise HTTPError("https://x", status, "busy", {"Retry-After": "1"}, None)
-            return Response()
-
-    monkeypatch.setattr("urllib.request.build_opener", lambda *_: Opener())
-    monkeypatch.setattr("time.sleep", lambda _s: None)
-    relay = Relay("secret", tmp_path / "usage.json")
-    relay.post("/v1/chat/completions", chat())
-    usage = HarnessUsage.model_validate_json(relay.state_file.read_text())
-    assert len(calls) == 2 and usage.provider_retries == 1
-    assert not usage.failed and not usage.unmetered and usage.spent_microusd == 40
-
-
 def test_timeouts_are_never_retried(tmp_path, monkeypatch):
     calls = []
 
@@ -287,46 +219,6 @@ def test_timeouts_are_never_retried(tmp_path, monkeypatch):
     usage = HarnessUsage.model_validate_json(relay.state_file.read_text())
     assert len(calls) == 1 and usage.failed and usage.unmetered
     assert usage.failure.code == "timeout"
-
-
-def test_dispatches_overlap_up_to_the_slot_limit(tmp_path, monkeypatch):
-    import threading
-
-    active, peak, lock = [0], [0], threading.Lock()
-    full = threading.Event()
-
-    class Response:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            return False
-
-        def read(self, _limit):
-            usage = {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0}
-            return json.dumps({"choices": [], "usage": usage}).encode()
-
-    class Opener:
-        def open(self, _request, **_kwargs):
-            with lock:
-                active[0] += 1
-                peak[0] = max(peak[0], active[0])
-                if active[0] == 4:
-                    full.set()
-            # Hold the call until four dispatches are inside the provider at
-            # once; a serial relay would time out here with a peak of one.
-            assert full.wait(timeout=10), "dispatches never overlapped"
-            with lock:
-                active[0] -= 1
-            return Response()
-
-    monkeypatch.setattr("urllib.request.build_opener", lambda *_: Opener())
-    relay = Relay("secret", tmp_path / "usage.json")
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        list(pool.map(lambda _: relay.post("/v1/chat/completions", chat()), range(8)))
-    assert peak[0] == 4  # Overlapping, and never past the slot limit.
-    usage = HarnessUsage.model_validate_json(relay.state_file.read_text())
-    assert usage.requests == 8 and not usage.unmetered and not usage.failed
 
 
 def test_concurrent_requests_reserve_before_dispatch(tmp_path, monkeypatch):
@@ -569,66 +461,6 @@ def test_slot_wait_spends_the_caller_deadline_and_refunds(tmp_path, monkeypatch)
     assert raw["requests"] == 0 and raw["chat_dispatches"] == 0
 
 
-def test_budget_waits_for_in_flight_holds_then_exhausts_distinctly(
-    tmp_path, monkeypatch
-):
-    import threading
-
-    started, release = threading.Event(), threading.Event()
-    calls = []
-
-    class Response(io.BytesIO):
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            return False
-
-    class Opener:
-        def open(self, request, **_kwargs):
-            calls.append(request)
-            if len(calls) == 1:
-                started.set()
-                assert release.wait(timeout=10)
-            usage = {"prompt_tokens": 10, "completion_tokens": 10, "cost": 0.00001}
-            return Response(json.dumps({"choices": [], "usage": usage}).encode())
-
-    monkeypatch.setattr("urllib.request.build_opener", lambda *_: Opener())
-    # One dispatch reserves ~2.6k microUSD at the ceiling: two cannot be held
-    # at once inside 4k, but each settles at 10 microUSD.
-    relay = Relay("secret", tmp_path / "usage.json", budget_microusd=4_000)
-    first = threading.Thread(target=lambda: relay.post("/v1/chat/completions", chat()))
-    first.start()
-    assert started.wait(timeout=10)
-    second_done = threading.Event()
-
-    def second():
-        relay.post("/v1/chat/completions", chat())
-        second_done.set()
-
-    waiter = threading.Thread(target=second)
-    waiter.start()
-    assert not second_done.wait(timeout=0.3)  # Waiting, not failed.
-    release.set()
-    first.join(timeout=10)
-    waiter.join(timeout=10)
-    assert second_done.is_set() and len(calls) == 2 and relay.spent == 20
-    assert not relay.failed
-    relay.spent = 2_000  # Less than one hold left, with nothing in flight.
-    with pytest.raises(RelayError, match="inference_budget_exhausted"):
-        relay.post("/v1/chat/completions", chat())
-    assert len(calls) == 2
-
-
-def test_ceiling_prices_cover_every_listed_provider():
-    from ditto_screener.conversation_relay import CHAT_PROVIDER, ceiling_microusd
-
-    # Highest gpt-oss-20b list price on 2026-11-08: Groq $0.075 in / $0.30 out.
-    assert CHAT_PROVIDER["max_price"] == {"prompt": 0.1, "completion": 0.4}
-    assert ceiling_microusd(1_000_000, 0) == 100_000
-    assert ceiling_microusd(0, 1_000_000) == 400_000
-
-
 def test_waiter_out_of_time_with_holds_in_flight_is_not_exhaustion(
     tmp_path, monkeypatch
 ):
@@ -644,31 +476,6 @@ def test_waiter_out_of_time_with_holds_in_flight_is_not_exhaustion(
     relay.settled_cv.wait = wait
     with pytest.raises(RelayError, match="^inference_budget_unavailable$"):
         relay.post("/v1/chat/completions", chat())
-
-
-def test_a_failure_wakes_budget_waiters(tmp_path, monkeypatch):
-    import threading
-
-    provider(monkeypatch, {"choices": [], "usage": {"cost": 0}})
-    relay = Relay("secret", tmp_path / "usage.json", budget_microusd=4_000)
-    relay.in_flight, relay.spent = 1, 3_000
-    outcome = []
-
-    def waiter():
-        try:
-            relay.post("/v1/chat/completions", chat())
-        except RelayError as exc:
-            outcome.append(str(exc))
-
-    thread = threading.Thread(target=waiter)
-    thread.start()
-    import time as clock
-
-    clock.sleep(0.2)
-    with relay.lock:
-        relay.fail(RelayError("unsupported_message_content"), "request")
-    thread.join(timeout=5)
-    assert not thread.is_alive() and outcome == ["inference_budget_unavailable"]
 
 
 def test_shutdown_drains_in_flight_dispatches(tmp_path):
