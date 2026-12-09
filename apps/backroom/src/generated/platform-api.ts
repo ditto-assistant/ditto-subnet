@@ -37711,6 +37711,17 @@ export interface components {
             /** Finalized At */
             finalized_at?: string | null;
             /**
+             * Pipeline Paused
+             * @description True while the subnet-wide pipeline that confirms winner emissions has paused (its chain cursor has not advanced for an hour), for a crowned submission still awaiting that confirmation. The release clock cannot start until the pipeline resumes; nothing is wrong with this submission. False otherwise, including on a Platform that predates the field.
+             * @default false
+             */
+            pipeline_paused: boolean;
+            /**
+             * Pipeline Paused Since
+             * @description When the paused pipeline last advanced. Set only with pipeline_paused.
+             */
+            pipeline_paused_since?: string | null;
+            /**
              * Score Quorum
              * @default 3
              */
