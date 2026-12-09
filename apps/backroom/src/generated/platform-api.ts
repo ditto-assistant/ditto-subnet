@@ -1872,6 +1872,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/ditto-account-links": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Admin Ditto Account Links
+         * @description Inspect live ``DITTO_LINK_*`` posture, aggregate counts, and active links.
+         *
+         *     Optional exact filters narrow returned active ``miner_ditto_links`` and
+         *     ``coldkey_ditto_links`` rows. Secrets, challenge tokens, and email addresses
+         *     are never returned.
+         */
+        get: operations["get_admin_ditto_account_links_api_v1_admin_ditto_account_links_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/edge-lane-settings": {
         parameters: {
             query?: never;
@@ -12937,6 +12961,38 @@ export interface components {
             /** History */
             history: components["schemas"]["CleanBoardSettingsRevision"][];
         };
+        /**
+         * AdminColdkeyDittoLinkRow
+         * @description One active coldkey ↔ Ditto account link row (no email PII).
+         */
+        AdminColdkeyDittoLinkRow: {
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
+            /** Ditto User Id */
+            ditto_user_id: string;
+            /** Granted Scopes */
+            granted_scopes?: string[];
+            /**
+             * Linked At
+             * Format: date-time
+             */
+            linked_at: string;
+            /**
+             * Linked Via
+             * @enum {string}
+             */
+            linked_via: "dashboard" | "cli";
+            /** Miner Coldkey */
+            miner_coldkey: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
         /** AdminConfirmationBundleListResponse */
         AdminConfirmationBundleListResponse: {
             /** Active Bench Version */
@@ -13944,6 +14000,69 @@ export interface components {
             } | null;
             /** Triggers */
             triggers: ("top_five" | "composite_anomaly" | "tool_anomaly" | "memory_anomaly")[];
+        };
+        /**
+         * AdminDittoLinkConfigStatus
+         * @description Live ``DITTO_LINK_*`` activation and configuration posture.
+         *
+         *     Never exposes ``DITTO_LINK_CLIENT_ID``, ``DITTO_LINK_CLIENT_SECRET``,
+         *     or ``DITTO_CALLBACK_CHALLENGE_TOKEN`` values.
+         */
+        AdminDittoLinkConfigStatus: {
+            /** Allow Spend Scope */
+            allow_spend_scope: boolean;
+            /** Callback Challenge Configured */
+            callback_challenge_configured: boolean;
+            /** Client Id Configured */
+            client_id_configured: boolean;
+            /** Client Secret Configured */
+            client_secret_configured: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Issuer */
+            issuer: string;
+            /** Redirect Url */
+            redirect_url: string;
+            /** Return Url */
+            return_url: string;
+        };
+        /**
+         * AdminDittoLinkCounts
+         * @description Aggregate active link and in-flight attempt counts.
+         */
+        AdminDittoLinkCounts: {
+            /** Coldkey Links Active */
+            coldkey_links_active: number;
+            /** Credits Spend Enabled Count */
+            credits_spend_enabled_count: number;
+            /** Miner Hotkey Links Active */
+            miner_hotkey_links_active: number;
+            /** Pending Attempts */
+            pending_attempts: number;
+        };
+        /**
+         * AdminDittoLinksResponse
+         * @description Read-only Backroom view of Ditto account linking state and active rows.
+         */
+        AdminDittoLinksResponse: {
+            /** Coldkey Ditto Links */
+            coldkey_ditto_links?: components["schemas"]["AdminColdkeyDittoLinkRow"][];
+            /**
+             * Coldkey Ditto Links Truncated
+             * @default false
+             */
+            coldkey_ditto_links_truncated: boolean;
+            config: components["schemas"]["AdminDittoLinkConfigStatus"];
+            counts: components["schemas"]["AdminDittoLinkCounts"];
+            /** Limit */
+            limit: number;
+            /** Miner Ditto Links */
+            miner_ditto_links?: components["schemas"]["AdminMinerDittoLinkRow"][];
+            /**
+             * Miner Ditto Links Truncated
+             * @default false
+             */
+            miner_ditto_links_truncated: boolean;
         };
         /**
          * AdminDuelingCommitmentRepublishRequest
@@ -15290,6 +15409,40 @@ export interface components {
             rescreened_count: number;
             /** Total Submissions */
             total_submissions: number;
+        };
+        /**
+         * AdminMinerDittoLinkRow
+         * @description One active hotkey ↔ Ditto account link row (no email PII).
+         */
+        AdminMinerDittoLinkRow: {
+            /** Bound Coldkey */
+            bound_coldkey?: string | null;
+            /**
+             * Credits Spend Enabled
+             * @default false
+             */
+            credits_spend_enabled: boolean;
+            /** Ditto User Id */
+            ditto_user_id: string;
+            /** Granted Scopes */
+            granted_scopes?: string[];
+            /**
+             * Linked At
+             * Format: date-time
+             */
+            linked_at: string;
+            /**
+             * Linked Via
+             * @enum {string}
+             */
+            linked_via: "dashboard" | "cli";
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
         };
         /**
          * AdminMinerFeeSummary
@@ -58164,6 +58317,42 @@ export interface operations {
             };
         };
     };
+    get_admin_ditto_account_links_api_v1_admin_ditto_account_links_get: {
+        parameters: {
+            query?: {
+                hotkey?: string | null;
+                coldkey?: string | null;
+                ditto_user_id?: string | null;
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminDittoLinksResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_settings_api_v1_admin_edge_lane_settings_get: {
         parameters: {
             query?: never;
@@ -68036,9 +68225,7 @@ export interface operations {
     coldkey_link_attempt_api_v1_coldkey_ditto_link_attempts__attempt_id__get: {
         parameters: {
             query?: never;
-            header?: {
-                Authorization?: string | null;
-            };
+            header?: never;
             path: {
                 attempt_id: string;
             };
@@ -68054,6 +68241,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["MinerDittoLinkAttemptResponse"];
                 };
+            };
+            /** @description Missing or malformed Bearer poll_token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

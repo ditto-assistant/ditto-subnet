@@ -188,6 +188,7 @@ export const TOOL_SCOPE_REQUIREMENTS = new Map<string, string>([
   ['get_artifact_fetch_audit', BACKROOM_READ_SCOPE],
   ['get_validator_artifact_fetch_summary', BACKROOM_READ_SCOPE],
   ['get_first_seen_proof', BACKROOM_READ_SCOPE],
+  ['get_ditto_account_links', BACKROOM_READ_SCOPE],
   ...[...WRITE_TOOL_NAMES].map((name) => [name, BACKROOM_WRITE_SCOPE] as const),
   ['get_screening_artifact', BACKROOM_ARTIFACT_SCOPE],
   // A closed round's dataset is every column's generated cases: private

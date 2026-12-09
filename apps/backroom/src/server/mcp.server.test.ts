@@ -888,6 +888,7 @@ describe('Backroom MCP tools', () => {
         'get_artifact_fetch_audit',
         'get_validator_artifact_fetch_summary',
         'get_first_seen_proof',
+        'get_ditto_account_links',
         'get_miner_github_link',
         'get_github_contributor_status',
         'get_github_link_revocation_preflight',
@@ -1264,7 +1265,9 @@ describe('Backroom MCP tools', () => {
     // The SN117 gamma-route pair (get_gamma_route, set_gamma_route_settings;
     // one-line summaries, detail in tool help) adds ~2,650 bytes, mostly the
     // bounded settings write schema: measured 267,969 bytes; keep about 0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(268_500)
+    // The Ditto account-link read (get_ditto_account_links; one-line summary,
+    // detail in tool help) adds 785 bytes: measured 268,754 bytes; keep ~0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(269_300)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener

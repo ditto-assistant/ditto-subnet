@@ -11,6 +11,7 @@ import {
   fetchValidatorArtifactFetchSummary,
 } from './artifact-fetch-audit.service'
 import { fetchFirstSeenProof } from './first-seen-proof.service'
+import { fetchDittoAccountLinks } from './ditto-account-links.service'
 import { fetchUploadPaymentProof } from './upload-payment-proof.service'
 import { uploadPaymentProofInputSchema } from '../lib/upload-payment-proof.schemas'
 import { fetchInfraVoids, fetchProviderOutages, voidInfraScores } from './infra-voids.service'
@@ -1089,6 +1090,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
     'Fleet-wide validator served_source/screened-image fetch counts over a bounded window (default 30d, max 90d). See help.',
   get_first_seen_proof:
     'Signed first-seen leaf, RFC-6962 Merkle path and signed checkpoint for an artifactId, sourceSha256 or treeSha256; hashes only, verifiable offline.',
+  get_ditto_account_links:
+    'Read DITTO_LINK_* config posture, active hotkey/coldkey link counts, and filtered active links; no secrets.',
   set_burn_settings:
     'Set burn/payout curve; an allocation owns burn once set. MOVES TAO. See tool help.',
   get_gamma_route:
@@ -2930,6 +2933,19 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     },
     annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchFirstSeenProof(input)))
+
+  registerTool('get_ditto_account_links', {
+    title: 'Get Ditto account link posture and active links',
+    description:
+      'Read live DITTO_LINK_* config flags (never secrets or challenge tokens), aggregate active hotkey/coldkey link counts and live pending attempts, and optional exact-filtered active miner_ditto_links / coldkey_ditto_links rows (by hotkey, coldkey, or dittoUserId; limit 1-100, default 25). Requires backroom:read and changes nothing.',
+    inputSchema: {
+      hotkey: z.string().trim().min(1).max(128).optional(),
+      coldkey: z.string().trim().min(1).max(128).optional(),
+      dittoUserId: z.string().trim().min(1).max(128).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    },
+    annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchDittoAccountLinks(input)))
 
   registerTool(
     'set_source_release_policy',
