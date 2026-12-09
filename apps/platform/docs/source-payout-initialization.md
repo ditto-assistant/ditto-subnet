@@ -25,8 +25,9 @@ The same-block binding is admissible only with its explicit initialization
 marker and matching reveal/payout block hash. Database bindings are first read
 after the upserts to avoid stale ORM identity-map values when consecutive
 submissions use equal vectors. Signed commitment inclusion, immutable ledger
-UUID/SHA, actual miner earnings and greater-than-two-thirds effective stake
-remain necessary; the reveal sequence alone never authorizes disclosure.
+UUID/SHA, actual maximal miner earnings, strictly >1/2 cryptographically
+attributed stake, and strictly >2/3 combined on-chain effective stake remain
+necessary; the reveal sequence alone never authorizes disclosure.
 
 ## Evidence
 

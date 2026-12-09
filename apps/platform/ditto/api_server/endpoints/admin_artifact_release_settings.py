@@ -7,7 +7,8 @@ from typing import Annotated, Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import func, select
+from sqlalchemy import case, cast, column, func, literal, select, true
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -115,6 +116,56 @@ def _cursor_stalled(cursor: Any, now: datetime) -> bool | None:
     return age > SOURCE_EMISSION_CURSOR_STALL_SECONDS
 
 
+def _pending_receipt_count_statement(netuid: int) -> Any:
+    """Count weight receipts not referenced by any resolved payout proof.
+
+    Flattens ``proof->'validators'[*]->>'receipt_digest'`` once per resolved
+    payout and anti-joins ``validator_weight_receipts`` instead of running a
+    correlated JSONB containment (``@>``) scan per receipt row, which degrades
+    to O(receipts * resolutions) and times out once thousands of receipts
+    accumulate.
+    """
+    validators_json = case(
+        (
+            func.jsonb_typeof(
+                SourceEmissionPayoutResolution.proof.op("->")("validators")
+            )
+            == "array",
+            SourceEmissionPayoutResolution.proof.op("->")("validators"),
+        ),
+        else_=cast(literal("[]"), JSONB),
+    )
+    resolved_element = (
+        func.jsonb_array_elements(validators_json)
+        .table_valued(column("value", JSONB))
+        .lateral("resolved_validator")
+    )
+    resolved_digests = (
+        select(resolved_element.c.value.op("->>")("receipt_digest").label("digest"))
+        .select_from(SourceEmissionPayoutResolution)
+        .join(resolved_element, true())
+        .where(
+            SourceEmissionPayoutResolution.netuid == netuid,
+            func.jsonb_typeof(resolved_element.c.value.op("->")("receipt_digest"))
+            == "string",
+        )
+        .distinct()
+        .cte("resolved_receipt_digests")
+    )
+    return (
+        select(func.count())
+        .select_from(ValidatorWeightReceipt)
+        .outerjoin(
+            resolved_digests,
+            resolved_digests.c.digest == ValidatorWeightReceipt.receipt_digest,
+        )
+        .where(
+            ValidatorWeightReceipt.netuid == netuid,
+            resolved_digests.c.digest.is_(None),
+        )
+    )
+
+
 @router.get("", response_model=AdminArtifactReleaseSettingsResponse)
 async def get_settings(
     request: Request,
@@ -188,28 +239,7 @@ async def get_settings(
         )
     )
     # Claims not represented in any resolved payout remain pending evidence.
-    receipts = await session.scalar(
-        select(func.count())
-        .select_from(ValidatorWeightReceipt)
-        .where(
-            ValidatorWeightReceipt.netuid == netuid,
-            ~select(SourceEmissionPayoutResolution.netuid)
-            .where(
-                SourceEmissionPayoutResolution.netuid == netuid,
-                SourceEmissionPayoutResolution.proof.op("@>")(
-                    func.jsonb_build_object(
-                        "validators",
-                        func.jsonb_build_array(
-                            func.jsonb_build_object(
-                                "receipt_digest", ValidatorWeightReceipt.receipt_digest
-                            )
-                        ),
-                    )
-                ),
-            )
-            .exists(),
-        )
-    )
+    receipts = await session.scalar(_pending_receipt_count_statement(netuid))
     diagnostic_rows = list(
         await session.scalars(
             select(ValidatorReceiptDiagnostic)
