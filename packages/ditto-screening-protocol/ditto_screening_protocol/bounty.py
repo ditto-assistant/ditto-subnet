@@ -14,7 +14,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, AwareDatetime, Field
+from pydantic import AfterValidator, AwareDatetime, Field, model_validator
 
 from ditto_screening_protocol.contributor_identity import (
     Address,
@@ -52,9 +52,16 @@ IssueRef = Annotated[
 ]
 # 1 alpha = 10^9 rao. Amounts are exact integers, never floats, and at most
 # 2^53 - 1 (over nine million alpha) so every JSON client, the dashboard and
-# Backroom included, reads them exactly.
+# Backroom included, reads them exactly. Ditto credits use the same exact
+# integer unit convention as Platform's airdrop lane (base unit: credit).
 MAX_ALPHA_RAO = 2**53 - 1
+MAX_CREDITS = MAX_ALPHA_RAO
 AlphaRao = Annotated[int, Field(strict=True, ge=0, le=MAX_ALPHA_RAO)]
+Credits = Annotated[int, Field(strict=True, ge=0, le=MAX_CREDITS)]
+BountyPayoutAsset = Literal["alpha", "ditto_credits"]
+BOUNTY_PAYOUT_ASSETS: tuple[BountyPayoutAsset, ...] = ("alpha", "ditto_credits")
+BountyDittoLinkSource = Literal["coldkey", "hotkey"]
+PAYOUT_HOLD_DITTO_UNLINKED = "payee_ditto_account_unlinked"
 FundingMode = Literal["rehearsal", "live"]
 BountySlotStatus = Literal[
     "open",
@@ -185,6 +192,7 @@ GitSha = Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
 BlockHash = Annotated[str, Field(pattern=r"^0x[0-9a-f]{64}$")]
 
 SPEC_DOMAIN = "ditto-bounty-spec:v1"
+SPEC_DOMAIN_V2 = "ditto-bounty-spec:v2"
 # The digest covers exactly these terms, in this domain version. A new field
 # needs a new domain version, never a silent change to this tuple.
 SPEC_V1_FIELDS = (
@@ -204,6 +212,14 @@ SPEC_V1_FIELDS = (
     "fee_escrow_coldkey",
     "fee_escrow_hotkey",
 )
+# v2 adds asset-aware award payouts (alpha or ditto_credits). Existing v1
+# alpha terms keep SPEC_DOMAIN and SPEC_V1_FIELDS unchanged so every published
+# v1 spec_digest remains bit-for-bit identical.
+SPEC_V2_FIELDS = (
+    *SPEC_V1_FIELDS,
+    "payout_asset",
+    "reward_pool_credits",
+)
 LongText = Annotated[str, Field(min_length=1, max_length=20000)]
 
 
@@ -217,7 +233,9 @@ class BountyTerms(WireModel):
     dependencies: Annotated[list[IssueRef], Field(max_length=20)] = []
     reviewer_login: GithubLogin
     entry_fee_alpha_rao: AlphaRao
-    reward_pool_alpha_rao: AlphaRao
+    reward_pool_alpha_rao: AlphaRao = 0
+    payout_asset: BountyPayoutAsset = "alpha"
+    reward_pool_credits: Credits | None = None
     attempts_per_round: Annotated[int, Field(strict=True, ge=1, le=10)] = 3
     delivery_days: Annotated[int, Field(strict=True, ge=1, le=60)] = 5
     review_days: Annotated[int, Field(strict=True, ge=1, le=60)] = 7
@@ -227,17 +245,37 @@ class BountyTerms(WireModel):
     fee_escrow_hotkey: Address
 
 
+def bounty_spec_domain(
+    terms: BountyTerms, *, spec_version: Literal[1, 2] | None = None
+) -> str:
+    """Return the canonical spec domain for ``terms`` (v1 for alpha, v2 for credits)."""
+    if spec_version == 1:
+        return SPEC_DOMAIN
+    if spec_version == 2:
+        return SPEC_DOMAIN_V2
+    if terms.payout_asset != "alpha" or terms.reward_pool_credits is not None:
+        return SPEC_DOMAIN_V2
+    return SPEC_DOMAIN
+
+
 def bounty_spec_digest(
-    *, repo: str, issue: int, revision: int, terms: BountyTerms
+    *,
+    repo: str,
+    issue: int,
+    revision: int,
+    terms: BountyTerms,
+    spec_version: Literal[1, 2] | None = None,
 ) -> str:
     """SHA-256 of the canonical JSON of one revision's public terms."""
     values = terms.model_dump(mode="json")
+    domain = bounty_spec_domain(terms, spec_version=spec_version)
+    fields = SPEC_V2_FIELDS if domain == SPEC_DOMAIN_V2 else SPEC_V1_FIELDS
     document = {
-        "domain": SPEC_DOMAIN,
+        "domain": domain,
         "repo": repo,
         "issue": issue,
         "revision": revision,
-        "terms": {name: values[name] for name in SPEC_V1_FIELDS},
+        "terms": {name: values[name] for name in fields},
     }
     payload = json.dumps(
         document, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -396,7 +434,16 @@ def bounty_appeal_decision_confirmation(*, appeal_id: UUID, upheld: bool) -> str
     return f"{'UPHOLD' if upheld else 'DENY'} BOUNTY APPEAL {appeal_id}"
 
 
-def bounty_award_confirmation(*, claim_id: UUID, amount_alpha_rao: int) -> str:
+def bounty_award_confirmation(
+    *,
+    claim_id: UUID,
+    amount_alpha_rao: int | None = None,
+    amount_credits: int | None = None,
+) -> str:
+    if (amount_alpha_rao is None) == (amount_credits is None):
+        raise ValueError("provide exactly one of amount_alpha_rao or amount_credits")
+    if amount_credits is not None:
+        return f"AWARD BOUNTY CLAIM {claim_id} {amount_credits} DITTO CREDITS"
     return f"AWARD BOUNTY CLAIM {claim_id} {amount_alpha_rao} ALPHA RAO"
 
 
@@ -405,8 +452,20 @@ def bounty_payout_policy_confirmation(*, revision: int) -> str:
 
 
 def bounty_approval_confirmation(
-    *, obligation_id: UUID, round_number: int, amount_alpha_rao: int, payee: str
+    *,
+    obligation_id: UUID,
+    round_number: int,
+    payee: str,
+    amount_alpha_rao: int | None = None,
+    amount_credits: int | None = None,
 ) -> str:
+    if (amount_alpha_rao is None) == (amount_credits is None):
+        raise ValueError("provide exactly one of amount_alpha_rao or amount_credits")
+    if amount_credits is not None:
+        return (
+            f"APPROVE BOUNTY OBLIGATION {obligation_id} ROUND {round_number} "
+            f"{amount_credits} DITTO CREDITS TO {payee}"
+        )
     return (
         f"APPROVE BOUNTY OBLIGATION {obligation_id} ROUND {round_number} "
         f"{amount_alpha_rao} ALPHA RAO TO {payee}"
@@ -442,6 +501,14 @@ def bounty_evaluation_decision_confirmation(
 
 
 SIMULATED_TRANSFER_DOMAIN = "ditto-bounty-simulated-transfer:v1"
+SIMULATED_CREDIT_TRANSFER_DOMAIN = "ditto-bounty-simulated-credit-transfer:v1"
+
+
+def bounty_credit_idempotency_key(obligation_id: UUID, round_number: int) -> str:
+    """Deterministic idempotency key for one Ditto credits payout attempt."""
+    if round_number < 1:
+        raise ValueError("round_number must be positive")
+    return f"bounty-credit:{obligation_id}:r{round_number}"
 
 
 def simulated_transfer_block_hash(transfer_id: UUID) -> str:
@@ -450,6 +517,14 @@ def simulated_transfer_block_hash(transfer_id: UUID) -> str:
         f"{SIMULATED_TRANSFER_DOMAIN}:{transfer_id}".encode()
     ).hexdigest()
     return f"0x{digest}"
+
+
+def simulated_credit_receipt(transfer_id: UUID) -> str:
+    """The rehearsal receipt of one simulated Ditto credits transfer; no credits move."""
+    digest = hashlib.sha256(
+        f"{SIMULATED_CREDIT_TRANSFER_DOMAIN}:{transfer_id}".encode()
+    ).hexdigest()
+    return f"rehearsal:credits:{digest[:32]}"
 
 
 def simulated_fee_block_hash(claim_id: UUID, signature: str) -> str:
@@ -640,11 +715,24 @@ class BountyAppealView(WireModel):
 
 
 class BountyAwardRequest(WireModel):
-    amount_alpha_rao: Annotated[int, Field(strict=True, ge=1, le=MAX_ALPHA_RAO)]
+    amount_alpha_rao: (
+        Annotated[int, Field(strict=True, ge=1, le=MAX_ALPHA_RAO)] | None
+    ) = None
+    amount_credits: Annotated[int, Field(strict=True, ge=1, le=MAX_CREDITS)] | None = (
+        None
+    )
     # Public credit, including derived ideas.
     attribution: Annotated[str, Field(min_length=1, max_length=2000)]
     reason: Annotated[str, Field(min_length=8)]
     confirmation: Annotated[str, Field(min_length=1, max_length=400)]
+
+    @model_validator(mode="after")
+    def _exactly_one_amount(self) -> BountyAwardRequest:
+        if (self.amount_alpha_rao is None) == (self.amount_credits is None):
+            raise ValueError(
+                "provide exactly one of amount_alpha_rao or amount_credits"
+            )
+        return self
 
 
 class BountyPayoutPolicyRequest(WireModel):
@@ -652,14 +740,31 @@ class BountyPayoutPolicyRequest(WireModel):
     # One approver up to this amount; two distinct approvers up to the next.
     single_approver_max_alpha_rao: AlphaRao
     dual_approver_max_alpha_rao: AlphaRao
+    # Optional Ditto credits thresholds; omitted/null blocks credit approvals
+    # fail-closed until explicitly authorized.
+    single_approver_max_credits: Credits | None = None
+    dual_approver_max_credits: Credits | None = None
     reason: Annotated[str, Field(min_length=8)]
     confirmation: Annotated[str, Field(min_length=1, max_length=400)]
+
+    @model_validator(mode="after")
+    def _paired_credit_limits(self) -> BountyPayoutPolicyRequest:
+        if (self.single_approver_max_credits is None) != (
+            self.dual_approver_max_credits is None
+        ):
+            raise ValueError(
+                "single_approver_max_credits and dual_approver_max_credits must "
+                "both be set or both be omitted"
+            )
+        return self
 
 
 class BountyPayoutPolicyView(WireModel):
     revision: int
     single_approver_max_alpha_rao: int
     dual_approver_max_alpha_rao: int
+    single_approver_max_credits: int | None = None
+    dual_approver_max_credits: int | None = None
     actor: str
     reason: str
     created_at: datetime
@@ -670,9 +775,20 @@ class BountyApprovalRequest(WireModel):
 
     round: Annotated[int, Field(strict=True, ge=1, le=1000)]
     payee_coldkey: Address
-    amount_alpha_rao: AlphaRao
+    amount_alpha_rao: AlphaRao | None = None
+    amount_credits: Annotated[int, Field(strict=True, ge=1, le=MAX_CREDITS)] | None = (
+        None
+    )
     policy_revision: Annotated[int, Field(strict=True, ge=1, le=2147483647)]
     confirmation: Annotated[str, Field(min_length=1, max_length=400)]
+
+    @model_validator(mode="after")
+    def _exactly_one_amount(self) -> BountyApprovalRequest:
+        if (self.amount_alpha_rao is None) == (self.amount_credits is None):
+            raise ValueError(
+                "provide exactly one of amount_alpha_rao or amount_credits"
+            )
+        return self
 
 
 class BountyDispatchRequest(WireModel):
@@ -728,8 +844,14 @@ class BountyEvaluationDecisionRequest(WireModel):
 class BountyTransferView(WireModel):
     transfer_id: UUID
     round: int
+    asset: BountyPayoutAsset = "alpha"
     state: BountyTransferState
     receipt: BountyFeeReceipt | None
+    external_receipt: str | None = None
+    idempotency_key: str | None = None
+    # Admin/Backroom-only: verified Ditto user id credited; omitted on public views.
+    payee_ditto_user_id: str | None = None
+    error_detail: str | None = None
     simulated: bool
     dispatched_at: datetime
     settled_at: datetime | None
@@ -739,8 +861,15 @@ class BountyObligationView(WireModel):
     obligation_id: UUID
     kind: BountyObligationKind
     reason: BountyObligationReason
+    asset: BountyPayoutAsset = "alpha"
     payee_coldkey: str
     amount_alpha_rao: int
+    amount_credits: int | None = None
+    # Admin/Backroom-only: resolved Ditto user id & link source when linked.
+    payee_ditto_user_id: str | None = None
+    ditto_link_source: BountyDittoLinkSource | None = None
+    # Operator- and miner-visible hold reason (e.g. payee_ditto_account_unlinked).
+    payout_hold_reason: str | None = None
     state: BountyObligationState
     # The approval round in force and its approvals; retained fees need none.
     round: int
@@ -856,6 +985,8 @@ class BountySummary(WireModel):
     spec_digest: Digest
     entry_fee_alpha_rao: int
     reward_pool_alpha_rao: int
+    payout_asset: BountyPayoutAsset = "alpha"
+    reward_pool_credits: int | None = None
     delivery_days: int
     review_days: int
     reviewer_login: str
@@ -867,6 +998,7 @@ class BountySummary(WireModel):
     # Awards recorded against the reward pool. Each stays within the pool of
     # the revision its claim signed, which a later revision never changes.
     awarded_alpha_rao: int
+    awarded_credits: int = 0
     published_at: datetime
     updated_at: datetime
 
@@ -994,9 +1126,12 @@ class BountyReportReceipt(WireModel):
 
     obligation_id: UUID
     kind: BountyObligationKind
+    asset: BountyPayoutAsset = "alpha"
     amount_alpha_rao: int
+    amount_credits: int | None = None
     round: int
-    receipt: BountyFeeReceipt
+    receipt: BountyFeeReceipt | None = None
+    external_receipt: str | None = None
     simulated: bool
     settled_at: datetime | None
 
@@ -1025,6 +1160,7 @@ class BountyReportClaim(WireModel):
     outcome: str
     fee: BountyReportFee
     award_alpha_rao: int
+    award_credits: int = 0
     award_state: BountyObligationState | None
     attribution: str | None
     submissions: int
@@ -1088,8 +1224,12 @@ class BountyReport(WireModel):
     payments_returned: BountyReportAmount
     payments_return_owed: BountyReportAmount
     reward_pool_alpha_rao: int
+    payout_asset: BountyPayoutAsset = "alpha"
+    reward_pool_credits: int | None = None
     awarded: BountyReportAmount
     awards_paid: BountyReportAmount
+    awarded_credits: int = 0
+    awards_paid_credits: int = 0
     transfers: dict[BountyTransferState, int]
     decisions: dict[BountyReviewDecision, int]
     median_review_seconds: int | None

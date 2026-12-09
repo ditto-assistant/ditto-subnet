@@ -3,6 +3,8 @@
 // to those models by Platform's test_bounty_board_fixtures.py.
 
 export type FundingMode = "rehearsal" | "live";
+export type BountyPayoutAsset = "alpha" | "ditto_credits";
+export type BountyDittoLinkSource = "coldkey" | "hotkey";
 
 export type BountySlotStatus =
   | "open"
@@ -88,6 +90,8 @@ export interface BountyTerms {
   reviewer_login: string;
   entry_fee_alpha_rao: number;
   reward_pool_alpha_rao: number;
+  payout_asset?: BountyPayoutAsset;
+  reward_pool_credits?: number | null;
   attempts_per_round: number;
   delivery_days: number;
   review_days: number;
@@ -115,6 +119,8 @@ export interface BountySummary {
   spec_digest: string;
   entry_fee_alpha_rao: number;
   reward_pool_alpha_rao: number;
+  payout_asset?: BountyPayoutAsset;
+  reward_pool_credits?: number | null;
   delivery_days: number;
   review_days: number;
   reviewer_login: string;
@@ -124,6 +130,7 @@ export interface BountySummary {
   slots: BountySlotCounts;
   reviews_overdue: number;
   awarded_alpha_rao: number;
+  awarded_credits?: number;
   published_at: string;
   updated_at: string;
 }
@@ -218,8 +225,13 @@ export interface BountyAppealView {
 export interface BountyTransferView {
   transfer_id: string;
   round: number;
+  asset?: BountyPayoutAsset;
   state: BountyTransferState;
   receipt: BountyFeeReceipt | null;
+  external_receipt?: string | null;
+  idempotency_key?: string | null;
+  payee_ditto_user_id?: string | null;
+  error_detail?: string | null;
   simulated: boolean;
   dispatched_at: string;
   settled_at: string | null;
@@ -229,8 +241,13 @@ export interface BountyObligationView {
   obligation_id: string;
   kind: BountyObligationKind;
   reason: BountyObligationReason;
+  asset?: BountyPayoutAsset;
   payee_coldkey: string;
   amount_alpha_rao: number;
+  amount_credits?: number | null;
+  payee_ditto_user_id?: string | null;
+  ditto_link_source?: BountyDittoLinkSource | null;
+  payout_hold_reason?: string | null;
   state: BountyObligationState;
   round: number;
   approvals: number;

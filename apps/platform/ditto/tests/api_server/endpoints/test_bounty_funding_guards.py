@@ -12,9 +12,15 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+from fastapi import HTTPException
 from fastapi.routing import APIRoute
 
 from ditto.api_server import create_api_server
+from ditto.api_server.bounty_credits import (
+    DittoBountyCreditsConfig,
+    DittoCreditsBountyTransferExecutor,
+)
 from ditto.api_server.bounty_live import (
     HybridBountyFeeVerifier,
     HybridBountyTransferExecutor,
@@ -36,6 +42,28 @@ def test_live_bounty_funding_wires_hybrid_chain_and_manual_adapters():
     assert executor.for_mode(simulated=True).simulated is True
     live = executor.for_mode(simulated=False)
     assert (live.name, live.simulated) == ("manual_chain", False)
+    with pytest.raises(HTTPException) as exc_info:
+        executor.for_mode(simulated=False, asset="ditto_credits")
+    assert exc_info.value.status_code == 503
+
+
+def test_live_bounty_credits_wires_credits_executor_when_enabled():
+    app = create_api_server(
+        make_api_server_config(
+            bounty_live_funding_enabled=True,
+            bounty_credits=DittoBountyCreditsConfig(
+                enabled=True,
+                grant_url="https://api.heyditto.ai/v1/credits/grants",
+                api_token="secret-credits-token",
+            ),
+        )
+    )
+    executor = app.state.bounty_transfer_executor
+    assert type(executor) is HybridBountyTransferExecutor
+    live_credits = executor.for_mode(simulated=False, asset="ditto_credits")
+    assert type(live_credits) is DittoCreditsBountyTransferExecutor
+    assert (live_credits.name, live_credits.simulated) == ("ditto_credits", False)
+    assert live_credits.configured is True
 
 
 def _scopes(node: ast.AST, name: str, scope: str = "<module>") -> list[str]:

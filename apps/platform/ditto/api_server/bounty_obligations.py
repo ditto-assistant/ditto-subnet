@@ -25,11 +25,17 @@ from typing import TYPE_CHECKING
 from sqlalchemy import func, select
 
 from ditto.api_models.bounty import (
+    PAYOUT_HOLD_DITTO_UNLINKED,
     BountyFeeReceipt,
     BountyObligationView,
     BountyTransferView,
 )
+from ditto.api_server.bounty_credits import (
+    ResolvedBountyDittoAccount,
+    resolve_bounty_ditto_accounts_batch,
+)
 from ditto.db.models import (
+    BountyClaim,
     BountyObligation,
     BountyObligationApproval,
     BountyPayoutPolicy,
@@ -51,19 +57,37 @@ async def current_policy(session: AsyncSession) -> BountyPayoutPolicy | None:
     )
 
 
-def required_approvals(amount: int, policy: BountyPayoutPolicy | None) -> int | None:
+def required_approvals(
+    amount: int,
+    policy: BountyPayoutPolicy | None,
+    *,
+    asset: str = "alpha",
+) -> int | None:
     """Distinct approvers an amount needs; ``None`` when nobody may approve it."""
     if policy is None:
         return None
+    if asset == "ditto_credits":
+        single = policy.single_approver_max_credits
+        dual = policy.dual_approver_max_credits
+        if single is None or dual is None:
+            return None
+    else:
+        single = policy.single_approver_max_alpha_rao
+        dual = policy.dual_approver_max_alpha_rao
     # The schema keeps single <= dual; bounding it here too means no policy
     # can ever let one operator approve more than the dual cap.
-    if amount <= min(
-        policy.single_approver_max_alpha_rao, policy.dual_approver_max_alpha_rao
-    ):
+    if amount <= min(single, dual):
         return 1
-    if amount <= policy.dual_approver_max_alpha_rao:
+    if amount <= dual:
         return 2
     return None
+
+
+def _obligation_amount(obligation: BountyObligation) -> int:
+    if obligation.asset == "ditto_credits":
+        assert obligation.amount_credits is not None
+        return int(obligation.amount_credits)
+    return int(obligation.amount_alpha_rao)
 
 
 @dataclass(frozen=True)
@@ -166,7 +190,11 @@ def _derive(
             latest.state,
             latest.round,
             revisions.get(revision, 0) if revision is not None else 0,
-            required_approvals(obligation.amount_alpha_rao, policies.get(revision))
+            required_approvals(
+                _obligation_amount(obligation),
+                policies.get(revision),
+                asset=obligation.asset,
+            )
             if revision is not None
             else None,
             transfers,
@@ -180,7 +208,9 @@ def _derive(
         if policy is not None
         else 0
     )
-    required = required_approvals(obligation.amount_alpha_rao, policy)
+    required = required_approvals(
+        _obligation_amount(obligation), policy, asset=obligation.asset
+    )
     if policy is not None and required is None:
         state = "over_policy_limit"
     elif required is not None and approvals >= required:
@@ -200,10 +230,13 @@ def _derive(
     )
 
 
-def transfer_view(transfer: BountyTransfer) -> BountyTransferView:
+def transfer_view(
+    transfer: BountyTransfer, *, include_private: bool = False
+) -> BountyTransferView:
     return BountyTransferView(
         transfer_id=transfer.transfer_id,
         round=transfer.round,
+        asset=transfer.asset,  # type: ignore[arg-type]
         state=transfer.state,  # type: ignore[arg-type]
         receipt=(
             BountyFeeReceipt(
@@ -217,6 +250,10 @@ def transfer_view(transfer: BountyTransfer) -> BountyTransferView:
             and transfer.extrinsic_index is not None
             else None
         ),
+        external_receipt=transfer.external_receipt,
+        idempotency_key=transfer.idempotency_key if include_private else None,
+        payee_ditto_user_id=(transfer.payee_ditto_user_id if include_private else None),
+        error_detail=transfer.error_detail if include_private else None,
         simulated=transfer.simulated,
         dispatched_at=transfer.dispatched_at,
         settled_at=transfer.settled_at,
@@ -229,16 +266,52 @@ async def obligation_view(
     policy: BountyPayoutPolicy | None,
     *,
     state: ObligationState | None = None,
+    include_private: bool = False,
+    ditto_account: ResolvedBountyDittoAccount | None = None,
+    ditto_account_resolved: bool = False,
 ) -> BountyObligationView:
-    """The public view; pass a ``state`` already derived to skip deriving it."""
+    """Build an obligation view; pass precomputed state/account to skip extra reads."""
     if state is None:
         state = await obligation_state(session, obligation, policy)
+    resolved_account = ditto_account
+    if (
+        obligation.asset == "ditto_credits"
+        and not ditto_account_resolved
+        and state.state not in ("confirmed", "retained")
+    ):
+        claim = await session.get(BountyClaim, obligation.claim_id)
+        if claim is not None:
+            resolved_map = await resolve_bounty_ditto_accounts_batch(
+                session, pairs=[(obligation.payee_coldkey, claim.hotkey)]
+            )
+            resolved_account = resolved_map.get(
+                (obligation.payee_coldkey, claim.hotkey)
+            )
+    payout_hold_reason: str | None = None
+    payee_ditto_user_id: str | None = None
+    ditto_link_source = None
+    if obligation.asset == "ditto_credits":
+        if state.state in ("dispatched", "uncertain", "confirmed"):
+            latest = state.transfers[-1] if state.transfers else None
+            if include_private and latest is not None:
+                payee_ditto_user_id = latest.payee_ditto_user_id
+        elif state.state != "retained":
+            if resolved_account is None:
+                payout_hold_reason = PAYOUT_HOLD_DITTO_UNLINKED
+            elif include_private:
+                payee_ditto_user_id = resolved_account.ditto_user_id
+                ditto_link_source = resolved_account.source
     return BountyObligationView(
         obligation_id=obligation.obligation_id,
         kind=obligation.kind,  # type: ignore[arg-type]
         reason=obligation.reason,  # type: ignore[arg-type]
+        asset=obligation.asset,  # type: ignore[arg-type]
         payee_coldkey=obligation.payee_coldkey,
         amount_alpha_rao=obligation.amount_alpha_rao,
+        amount_credits=obligation.amount_credits,
+        payee_ditto_user_id=payee_ditto_user_id,
+        ditto_link_source=ditto_link_source,
+        payout_hold_reason=payout_hold_reason,
         state=state.state,  # type: ignore[arg-type]
         round=state.round,
         approvals=state.approvals,
@@ -246,5 +319,8 @@ async def obligation_view(
         attribution=obligation.attribution,
         simulated=obligation.simulated,
         created_at=obligation.created_at,
-        transfers=[transfer_view(transfer) for transfer in state.transfers],
+        transfers=[
+            transfer_view(transfer, include_private=include_private)
+            for transfer in state.transfers
+        ],
     )

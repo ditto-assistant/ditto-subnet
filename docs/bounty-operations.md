@@ -81,6 +81,36 @@ capped pilot still needs before activation.
 5. **Facts.** `record_bounty_fact` records a merge, deployment or adoption.
    None of them gates payment.
 
+## Ditto credits payouts (`ditto-bounty-spec:v2`)
+
+A revision can pay awards in **Ditto credits** instead of SN118 alpha by setting
+`payout_asset: "ditto_credits"`, `reward_pool_credits > 0`, and
+`reward_pool_alpha_rao: 0` (entry fees remain SN118 alpha). Such revisions sign
+under `ditto-bounty-spec:v2`, while v1 `alpha` revisions remain bit-for-bit
+unchanged under `ditto-bounty-spec:v1`.
+
+- **Payout policy.** Set paired `single_approver_max_credits` and
+  `dual_approver_max_credits` on `set_bounty_payout_policy`. When omitted,
+  `ditto_credits` obligations read `over_policy_limit` (fail-closed).
+- **Verified Ditto account resolution & clean hold.** Dispatching a
+  `ditto_credits` award resolves the payee's `ditto_user_id` fail-closed:
+  1. Prefer an active `ColdkeyDittoLink` for `payee_coldkey`.
+  2. Otherwise fall back to an active `MinerDittoLink` for the claim's hotkey
+     **only** when finalized chain state confirms `Owner(hotkey) == payee_coldkey`.
+  3. If neither exists, reads surface `payout_hold_reason: "payee_ditto_account_unlinked"`
+     and `dispatch_bounty_obligation` refuses with `409` without creating a
+     transfer or failing the obligation. Once the contributor links their
+     coldkey or hotkey to Ditto, dispatch the same approved round cleanly.
+- **Live configuration.** Live `ditto_credits` bounties require
+  `DITTO_BOUNTY_LIVE_FUNDING_ENABLED=true`, `DITTO_BOUNTY_CREDITS_ENABLED=true`,
+  `DITTO_BOUNTY_CREDITS_GRANT_URL`, and `DITTO_BOUNTY_CREDITS_API_TOKEN`
+  (missing URL/token fails closed with `503` before recording a transfer).
+  `DittoCreditsBountyTransferExecutor` sends deterministic per-round
+  `Idempotency-Key` (`bounty-credit:{obligation_id}:r{round}`), stores
+  `external_receipt`, and reconciles `uncertain` transfers via
+  `reconcile_bounty_transfer` (status lookup by idempotency key, or verified
+  abandonment with `manual_outcome` by a different operator).
+
 ## Record the evaluation
 
 Each bounty of a pilot is evaluated against building the same work

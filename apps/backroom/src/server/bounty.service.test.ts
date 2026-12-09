@@ -774,3 +774,124 @@ describe('bounty reads', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 })
+
+describe('ditto_credits bounty payouts', () => {
+  it('awards, approves, and dispatches ditto_credits obligations with exact read-back', async () => {
+    const creditAward = obligation({
+      asset: 'ditto_credits',
+      amount_alpha_rao: 0,
+      amount_credits: 500_000,
+      payee_ditto_user_id: 'ditto-user-42',
+      ditto_link_source: 'coldkey',
+      payout_hold_reason: null,
+    })
+
+    // 1. Policy with credits thresholds.
+    const policyMock = vi.fn().mockResolvedValueOnce(Response.json({
+      revision: 2,
+      single_approver_max_alpha_rao: 5_000,
+      dual_approver_max_alpha_rao: 50_000,
+      single_approver_max_credits: 1_000_000,
+      dual_approver_max_credits: 5_000_000,
+      actor: ACTOR,
+      reason,
+    }))
+    vi.stubGlobal('fetch', policyMock)
+    await expect(setBountyPayoutPolicy(ACTOR, {
+      expectedRevision: 1,
+      singleApproverMaxAlphaRao: 5_000,
+      dualApproverMaxAlphaRao: 50_000,
+      singleApproverMaxCredits: 1_000_000,
+      dualApproverMaxCredits: 5_000_000,
+      reason,
+      confirmation: 'SET BOUNTY PAYOUT POLICY 2',
+    })).resolves.toMatchObject({ single_approver_max_credits: 1_000_000, dual_approver_max_credits: 5_000_000 })
+    expect(sent(policyMock).body).toMatchObject({
+      single_approver_max_credits: 1_000_000,
+      dual_approver_max_credits: 5_000_000,
+    })
+
+    // 2. Award read-back after outage matches amount_credits.
+    const awardMock = vi.fn()
+      .mockResolvedValueOnce(outage())
+      .mockResolvedValueOnce(Response.json(claim({ obligations: [creditAward] })))
+      .mockResolvedValueOnce(Response.json(operator({
+        audit: [audit('award_recorded', { obligation_id: OBLIGATION, detail: '500000 ditto credits' })],
+      })))
+    vi.stubGlobal('fetch', awardMock)
+    await expect(awardBountyClaim(ACTOR, {
+      claimId: CLAIM,
+      amountCredits: 500_000,
+      attribution: 'Fixture credit',
+      reason,
+      confirmation: `AWARD BOUNTY CLAIM ${CLAIM} 500000 DITTO CREDITS`,
+    })).resolves.toMatchObject({ claim_id: CLAIM })
+    expect(sent(awardMock).body).toMatchObject({ amount_credits: 500_000 })
+    expect(sent(awardMock).body.amount_alpha_rao).toBeUndefined()
+
+    // 3. Approve read-back after outage matches 'ditto credits' audit detail.
+    const approveMock = vi.fn()
+      .mockResolvedValueOnce(outage())
+      .mockResolvedValueOnce(Response.json(operator({
+        claims: [claim({ obligations: [creditAward] })],
+        audit: [audit('obligation_approved', {
+          obligation_id: OBLIGATION,
+          detail: `round 1 500000 ditto credits to ${PAYEE} under policy 2`,
+        })],
+      })))
+    vi.stubGlobal('fetch', approveMock)
+    await expect(approveBountyObligation(ACTOR, {
+      bountyId: BOUNTY,
+      obligationId: OBLIGATION,
+      round: 1,
+      payeeColdkey: PAYEE,
+      amountCredits: 500_000,
+      policyRevision: 2,
+      confirmation: `APPROVE BOUNTY OBLIGATION ${OBLIGATION} ROUND 1 500000 DITTO CREDITS TO ${PAYEE}`,
+    })).resolves.toMatchObject({ obligation_id: OBLIGATION, asset: 'ditto_credits', amount_credits: 500_000 })
+    expect(sent(approveMock).body).toMatchObject({ amount_credits: 500_000 })
+    expect(sent(approveMock).body.amount_alpha_rao).toBeUndefined()
+
+    // 4. Live ditto_credits dispatch read-back accepts synchronous 'confirmed' state.
+    const confirmedTransfer = {
+      ...transfer('confirmed', 1),
+      asset: 'ditto_credits',
+      external_receipt: 'grant-rec-99',
+      idempotency_key: `bounty-credit:${OBLIGATION}:r1`,
+      payee_ditto_user_id: 'ditto-user-42',
+    }
+    const dispatchMock = vi.fn()
+      .mockResolvedValueOnce(outage())
+      .mockResolvedValueOnce(Response.json(claim({ obligations: [{ ...creditAward, state: 'confirmed', transfers: [confirmedTransfer] }] })))
+      .mockResolvedValueOnce(Response.json(operator({
+        audit: [audit('transfer_dispatched', { obligation_id: OBLIGATION, detail: 'round 1 via ditto_credits: confirmed' })],
+      })))
+    vi.stubGlobal('fetch', dispatchMock)
+    await expect(dispatchBountyObligation(ACTOR, {
+      claimId: CLAIM,
+      obligationId: OBLIGATION,
+      round: 1,
+      confirmation: `DISPATCH BOUNTY OBLIGATION ${OBLIGATION} ROUND 1`,
+    })).resolves.toMatchObject({ state: 'confirmed', asset: 'ditto_credits' })
+  })
+
+  it('rejects ambiguous or missing amount inputs for awards and approvals', async () => {
+    await expect(awardBountyClaim(ACTOR, {
+      claimId: CLAIM,
+      amountAlphaRao: 100,
+      amountCredits: 100,
+      attribution: 'Fixture credit',
+      reason,
+      confirmation: 'x',
+    })).rejects.toThrow('provide exactly one of amountAlphaRao or amountCredits')
+
+    await expect(approveBountyObligation(ACTOR, {
+      bountyId: BOUNTY,
+      obligationId: OBLIGATION,
+      round: 1,
+      payeeColdkey: PAYEE,
+      policyRevision: 1,
+      confirmation: 'x',
+    })).rejects.toThrow('provide exactly one of amountAlphaRao or amountCredits')
+  })
+})

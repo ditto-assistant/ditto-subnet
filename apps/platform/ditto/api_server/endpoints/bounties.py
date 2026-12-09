@@ -111,6 +111,11 @@ async def bounty_detail(
     return view
 
 
+def _bounty_credits_enabled(config: object) -> bool:
+    credits_cfg = getattr(config, "bounty_credits", None)
+    return bool(getattr(credits_cfg, "enabled", False))
+
+
 @admin_router.post(
     "/preview",
     response_model=BountyPublishPreview,
@@ -124,7 +129,12 @@ async def preview(
 ) -> BountyPublishPreview:
     """The digest, confirmation phrase and refusals for a revision; writes nothing."""
     live = bool(getattr(request.app.state.config, "bounty_live_funding_enabled", False))
-    return await bounty.preview_revision(session, body, live_funding_enabled=live)
+    return await bounty.preview_revision(
+        session,
+        body,
+        live_funding_enabled=live,
+        bounty_credits_enabled=_bounty_credits_enabled(request.app.state.config),
+    )
 
 
 @admin_router.post(
@@ -143,7 +153,11 @@ async def publish(
 ) -> BountyRevisionView:
     live = bool(getattr(request.app.state.config, "bounty_live_funding_enabled", False))
     return await bounty.publish_revision(
-        session, body, actor=actor, live_funding_enabled=live
+        session,
+        body,
+        actor=actor,
+        live_funding_enabled=live,
+        bounty_credits_enabled=_bounty_credits_enabled(request.app.state.config),
     )
 
 
@@ -187,6 +201,7 @@ async def hold(body: BountyClaimRequest, request: Request) -> BountyClaimView:
         live_funding_enabled=bool(
             getattr(state.config, "bounty_live_funding_enabled", False)
         ),
+        bounty_credits_enabled=_bounty_credits_enabled(state.config),
     )
 
 

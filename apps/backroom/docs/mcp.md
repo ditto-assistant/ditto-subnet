@@ -1457,11 +1457,11 @@ rehearsal funding only: fees and transfers are simulated, and no funds move.
 | `reassign_bounty_reviewer` | a new reviewer; overdue reviews get one more window |
 | `control_bounty_slot` | cancel (refunds a paid fee) or reopen (retains a final one; a rejected or expired slot after its 3-day appeal window) |
 | `decide_bounty_appeal` | uphold (fresh delivery window) or deny; never by its reviewer |
-| `award_bounty_claim` | an award on accepted work, within the pool its claim signed |
-| `set_bounty_payout_policy` | a new revision of the approval thresholds |
-| `approve_bounty_obligation` | one approval binding payee, amount and policy revision |
-| `dispatch_bounty_obligation` | one dispatch of an approved round |
-| `reconcile_bounty_transfer` | the settled outcome of a dispatched or uncertain transfer |
+| `award_bounty_claim` | an award on accepted work (`amountAlphaRao` or `amountCredits`), within the pool its claim signed |
+| `set_bounty_payout_policy` | a new revision of the approval thresholds (alpha rao + optional Ditto credits limits) |
+| `approve_bounty_obligation` | one approval binding payee, amount (`amountAlphaRao` or `amountCredits`), and policy revision |
+| `dispatch_bounty_obligation` | one dispatch of an approved round (holds cleanly on `payee_ditto_account_unlinked` for `ditto_credits`) |
+| `reconcile_bounty_transfer` | the settled outcome of a dispatched or uncertain transfer (chain receipt, Ditto credit lookup, or different-operator abandon) |
 | `record_bounty_fact` | a public merge, deployment or adoption fact |
 | `record_bounty_evaluation` | an estimate or actual of one evaluation metric, superseding the entry `expectedEntryId` names |
 | `decide_bounty_evaluation` | expand, revise or stop the pilot, with integration status and reasons, superseding `expectedDecisionId` |

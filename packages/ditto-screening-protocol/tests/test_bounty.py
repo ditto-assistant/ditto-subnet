@@ -9,6 +9,12 @@ from pydantic import ValidationError
 
 from ditto_screening_protocol.bounty import (
     MAX_ALPHA_RAO,
+    MAX_CREDITS,
+    SPEC_DOMAIN,
+    SPEC_DOMAIN_V2,
+    BountyApprovalRequest,
+    BountyAwardRequest,
+    BountyPayoutPolicyRequest,
     BountyTerms,
     bounty_abandon_transfer_confirmation,
     bounty_appeal_decision_confirmation,
@@ -16,6 +22,7 @@ from ditto_screening_protocol.bounty import (
     bounty_approval_confirmation,
     bounty_award_confirmation,
     bounty_claim_message,
+    bounty_credit_idempotency_key,
     bounty_dispatch_confirmation,
     bounty_fact_confirmation,
     bounty_pause_confirmation,
@@ -27,9 +34,11 @@ from ditto_screening_protocol.bounty import (
     bounty_review_confirmation,
     bounty_slot_confirmation,
     bounty_spec_digest,
+    bounty_spec_domain,
     bounty_submit_message,
     bounty_team_digest,
     bounty_withdraw_message,
+    simulated_credit_receipt,
     simulated_fee_block_hash,
     simulated_transfer_block_hash,
 )
@@ -297,3 +306,118 @@ def test_settlement_confirmations_and_simulated_transfers():
     assert simulated_transfer_block_hash(CLAIM) != simulated_fee_block_hash(
         CLAIM, "ab" * 64
     )
+
+
+def test_spec_v2_ditto_credits_digest_and_v1_backwards_compatibility():
+    v1_terms = BountyTerms.model_validate(TERMS)
+    assert v1_terms.payout_asset == "alpha"
+    assert v1_terms.reward_pool_credits is None
+    assert bounty_spec_domain(v1_terms) == SPEC_DOMAIN
+
+    credits_terms = BountyTerms.model_validate(
+        {
+            **TERMS,
+            "payout_asset": "ditto_credits",
+            "reward_pool_alpha_rao": 0,
+            "reward_pool_credits": 500_000_000,
+            "future_unknown_field": "ignored",
+        }
+    )
+    assert bounty_spec_domain(credits_terms) == SPEC_DOMAIN_V2
+    d_credits = bounty_spec_digest(
+        repo="ditto-assistant/ditto-subnet",
+        issue=3672,
+        revision=1,
+        terms=credits_terms,
+    )
+    d_credits_more = bounty_spec_digest(
+        repo="ditto-assistant/ditto-subnet",
+        issue=3672,
+        revision=1,
+        terms=BountyTerms.model_validate(
+            {
+                **TERMS,
+                "payout_asset": "ditto_credits",
+                "reward_pool_alpha_rao": 0,
+                "reward_pool_credits": 600_000_000,
+            }
+        ),
+    )
+    assert d_credits != d_credits_more
+    # Explicit v2 digest on alpha terms differs from v1 domain digest.
+    d_alpha_v1 = bounty_spec_digest(
+        repo="ditto-assistant/ditto-subnet",
+        issue=3672,
+        revision=1,
+        terms=v1_terms,
+    )
+    d_alpha_v2 = bounty_spec_digest(
+        repo="ditto-assistant/ditto-subnet",
+        issue=3672,
+        revision=1,
+        terms=v1_terms,
+        spec_version=2,
+    )
+    assert d_alpha_v1 != d_alpha_v2
+    assert d_alpha_v2 != d_credits
+
+
+def test_ditto_credits_confirmations_and_request_validation():
+    assert bounty_award_confirmation(claim_id=CLAIM, amount_credits=500) == (
+        f"AWARD BOUNTY CLAIM {CLAIM} 500 DITTO CREDITS"
+    )
+    assert (
+        bounty_approval_confirmation(
+            obligation_id=CLAIM, round_number=1, amount_credits=500, payee=COLDKEY
+        )
+        == f"APPROVE BOUNTY OBLIGATION {CLAIM} ROUND 1 500 DITTO CREDITS TO {COLDKEY}"
+    )
+    assert bounty_credit_idempotency_key(CLAIM, 1) == f"bounty-credit:{CLAIM}:r1"
+    assert bounty_credit_idempotency_key(CLAIM, 1) != bounty_credit_idempotency_key(
+        CLAIM, 2
+    )
+    assert simulated_credit_receipt(CLAIM).startswith("rehearsal:credits:")
+
+    # Exactly one amount must be provided for awards and approvals.
+    with pytest.raises(ValidationError):
+        BountyAwardRequest.model_validate(
+            {
+                "attribution": "Credit",
+                "reason": "valid reason here",
+                "confirmation": "x",
+            }
+        )
+    with pytest.raises(ValidationError):
+        BountyAwardRequest.model_validate(
+            {
+                "amount_alpha_rao": 10,
+                "amount_credits": 10,
+                "attribution": "Credit",
+                "reason": "valid reason here",
+                "confirmation": "x",
+            }
+        )
+    with pytest.raises(ValidationError):
+        BountyApprovalRequest.model_validate(
+            {
+                "round": 1,
+                "payee_coldkey": COLDKEY,
+                "amount_alpha_rao": 10,
+                "amount_credits": 10,
+                "policy_revision": 1,
+                "confirmation": "x",
+            }
+        )
+    with pytest.raises(ValidationError):
+        BountyPayoutPolicyRequest.model_validate(
+            {
+                "expected_revision": 0,
+                "single_approver_max_alpha_rao": 10,
+                "dual_approver_max_alpha_rao": 20,
+                "single_approver_max_credits": 100,
+                "reason": "missing dual credits cap",
+                "confirmation": "SET BOUNTY PAYOUT POLICY 1",
+            }
+        )
+    with pytest.raises(ValidationError):
+        BountyTerms.model_validate({**TERMS, "reward_pool_credits": MAX_CREDITS + 1})

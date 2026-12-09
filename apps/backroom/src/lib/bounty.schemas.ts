@@ -9,6 +9,8 @@ const digest = z.string().regex(/^[0-9a-f]{64}$/)
 const address = z.string().regex(/^[1-9A-HJ-NP-Za-km-z]{47,48}$/)
 const repo = z.string().regex(/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9._-]{1,100}$/)
 const alphaRao = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
+const credits = alphaRao
+const payoutAsset = z.enum(['alpha', 'ditto_credits'])
 const reason = z.string().min(8)
 const confirmation = z.string().min(1).max(400)
 
@@ -20,7 +22,9 @@ export const bountyTermsSchema = z.object({
   dependencies: z.array(z.string()).max(20).default([]),
   reviewer_login: z.string().min(1).max(39),
   entry_fee_alpha_rao: alphaRao,
-  reward_pool_alpha_rao: alphaRao,
+  reward_pool_alpha_rao: alphaRao.default(0),
+  payout_asset: payoutAsset.default('alpha'),
+  reward_pool_credits: credits.nullable().optional(),
   attempts_per_round: z.number().int().min(1).max(10).default(3),
   delivery_days: z.number().int().min(1).max(60).default(5),
   review_days: z.number().int().min(1).max(60).default(7),
@@ -89,11 +93,15 @@ export const bountyAppealDecisionInputSchema = z.object({
 })
 export const bountyAwardInputSchema = z.object({
   claimId: uuid,
-  amountAlphaRao: alphaRao.min(1),
+  amountAlphaRao: alphaRao.min(1).optional(),
+  amountCredits: credits.min(1).optional(),
   attribution: z.string().min(1).max(2000),
   reason,
   confirmation,
-})
+}).refine(
+  (value) => (value.amountAlphaRao !== undefined) !== (value.amountCredits !== undefined),
+  { message: 'provide exactly one of amountAlphaRao or amountCredits' },
+)
 export const bountyPayoutPolicyReadInputSchema = z.object({
   revision: z.number().int().min(1).max(2_147_483_647).optional(),
 })
@@ -101,18 +109,27 @@ export const bountyPayoutPolicyInputSchema = z.object({
   expectedRevision: z.number().int().min(0),
   singleApproverMaxAlphaRao: alphaRao,
   dualApproverMaxAlphaRao: alphaRao,
+  singleApproverMaxCredits: credits.nullable().optional(),
+  dualApproverMaxCredits: credits.nullable().optional(),
   reason,
   confirmation,
-})
+}).refine(
+  (value) => (value.singleApproverMaxCredits == null) === (value.dualApproverMaxCredits == null),
+  { message: 'singleApproverMaxCredits and dualApproverMaxCredits must both be set or both be omitted' },
+)
 export const bountyApprovalInputSchema = z.object({
   bountyId: uuid,
   obligationId: uuid,
   round: z.number().int().min(1).max(1000),
   payeeColdkey: address,
-  amountAlphaRao: alphaRao.min(1),
+  amountAlphaRao: alphaRao.min(1).optional(),
+  amountCredits: credits.min(1).optional(),
   policyRevision: z.number().int().min(1),
   confirmation,
-})
+}).refine(
+  (value) => (value.amountAlphaRao !== undefined) !== (value.amountCredits !== undefined),
+  { message: 'provide exactly one of amountAlphaRao or amountCredits' },
+)
 const blockHash = z.string().regex(/^0x[0-9a-f]{64}$/)
 export const bountyChainReceiptSchema = z.object({
   block_hash: blockHash,
@@ -169,12 +186,26 @@ export const bountyEvaluationDecisionInputSchema = z.object({
 })
 
 // Responses.
-const transferSchema = z.object({ transfer_id: uuid, round: z.number().int(), state: z.string() }).passthrough()
+const transferSchema = z.object({
+  transfer_id: uuid,
+  round: z.number().int(),
+  asset: payoutAsset.default('alpha'),
+  state: z.string(),
+  external_receipt: z.string().nullable().optional(),
+  idempotency_key: z.string().nullable().optional(),
+  payee_ditto_user_id: z.string().nullable().optional(),
+  error_detail: z.string().nullable().optional(),
+}).passthrough()
 export const bountyObligationSchema = z.object({
   obligation_id: uuid,
   kind: z.enum(['fee_refund', 'fee_retained', 'award']),
+  asset: payoutAsset.default('alpha'),
   payee_coldkey: z.string(),
   amount_alpha_rao: alphaRao,
+  amount_credits: credits.nullable().optional(),
+  payee_ditto_user_id: z.string().nullable().optional(),
+  ditto_link_source: z.enum(['coldkey', 'hotkey']).nullable().optional(),
+  payout_hold_reason: z.string().nullable().optional(),
   state: z.string(),
   round: z.number().int(),
   attribution: z.string().nullable(),
@@ -266,6 +297,8 @@ export const bountyPayoutPolicySchema = z.object({
   revision: z.number().int(),
   single_approver_max_alpha_rao: alphaRao,
   dual_approver_max_alpha_rao: alphaRao,
+  single_approver_max_credits: credits.nullable().optional(),
+  dual_approver_max_credits: credits.nullable().optional(),
   actor: z.string(),
   reason: z.string(),
 }).passthrough()
@@ -297,15 +330,33 @@ export const bountyCatalogInputs = {
     bountyId: catalogId, appealId: catalogId, upheld: z.boolean(), reason: z.string(),
     restoreDays: z.number().int().optional(), confirmation: z.string(),
   }),
-  award: z.object({ claimId: catalogId, amountAlphaRao: z.number().int().min(1), attribution: z.string(), reason: z.string(), confirmation: z.string() }),
+  award: z.object({
+    claimId: catalogId,
+    amountAlphaRao: z.number().int().min(1).optional(),
+    amountCredits: z.number().int().min(1).optional(),
+    attribution: z.string(),
+    reason: z.string(),
+    confirmation: z.string(),
+  }),
   policyRead: z.object({ revision: z.number().int().optional() }),
   policy: z.object({
-    expectedRevision: z.number().int(), singleApproverMaxAlphaRao: z.number().int(), dualApproverMaxAlphaRao: z.number().int(),
-    reason: z.string(), confirmation: z.string(),
+    expectedRevision: z.number().int(),
+    singleApproverMaxAlphaRao: z.number().int(),
+    dualApproverMaxAlphaRao: z.number().int(),
+    singleApproverMaxCredits: z.number().int().nullable().optional(),
+    dualApproverMaxCredits: z.number().int().nullable().optional(),
+    reason: z.string(),
+    confirmation: z.string(),
   }),
   approve: z.object({
-    bountyId: catalogId, obligationId: catalogId, round: z.number().int(), payeeColdkey: z.string(),
-    amountAlphaRao: z.number().int().min(1), policyRevision: z.number().int(), confirmation: z.string(),
+    bountyId: catalogId,
+    obligationId: catalogId,
+    round: z.number().int(),
+    payeeColdkey: z.string(),
+    amountAlphaRao: z.number().int().min(1).optional(),
+    amountCredits: z.number().int().min(1).optional(),
+    policyRevision: z.number().int(),
+    confirmation: z.string(),
   }),
   dispatch: z.object({
     claimId: catalogId, obligationId: catalogId, round: z.number().int(),
