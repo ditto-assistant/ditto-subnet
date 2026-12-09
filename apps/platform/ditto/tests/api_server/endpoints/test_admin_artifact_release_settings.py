@@ -321,3 +321,111 @@ async def test_release_gate_flags_a_cursor_that_stopped_moving(
     silent = await gate()
     assert silent["collector_blocked_reason"] is None
     assert silent["collector_stalled"] is True
+
+
+async def test_pending_receipt_count_avoids_correlated_jsonb_scan(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Flattened anti-join matches containment semantics without O(R*P) @> scans."""
+    from uuid import uuid4
+
+    from sqlalchemy import text
+
+    from ditto.api_server.endpoints.admin_artifact_release_settings import (
+        _pending_receipt_count_statement,
+    )
+    from ditto.db.models import SourceEmissionPayoutResolution, ValidatorWeightReceipt
+
+    _install(app, session_maker)
+    netuid = app.state.config.chain.netuid
+    other_netuid = netuid + 1
+    now = datetime.now(UTC)
+
+    def _receipt(digest: str, *, subnet: int = netuid) -> ValidatorWeightReceipt:
+        return ValidatorWeightReceipt(
+            validator_hotkey=f"hotkey-{digest}",
+            request_id=uuid4(),
+            attempt_id=uuid4(),
+            netuid=subnet,
+            receipt_digest=digest,
+            ciphertext_hash=f"cipher-{digest}",
+            receipt={},
+            first_seen_at=now,
+            signed_at=1,
+            signature="ab" * 64,
+        )
+
+    def _resolution(
+        block_hash: str, proof: dict[str, Any], *, subnet: int = netuid
+    ) -> SourceEmissionPayoutResolution:
+        return SourceEmissionPayoutResolution(
+            netuid=subnet,
+            block_hash=block_hash,
+            agent_id=uuid4(),
+            artifact_sha256="aa" * 32,
+            proof=proof,
+            created_at=now,
+        )
+
+    async with session_maker() as session, session.begin():
+        session.add_all(
+            [
+                _receipt("resolved-once"),
+                _receipt("resolved-twice"),
+                _receipt("pending-plain"),
+                _receipt("pending-other-netuid-only"),
+                _receipt("pending-nonstring-match"),
+                _receipt("other-netuid-receipt", subnet=other_netuid),
+                _resolution(
+                    "0x01",
+                    {
+                        "validators": [
+                            {"receipt_digest": "resolved-once"},
+                            {"receipt_digest": "resolved-twice"},
+                            {"other": "missing-key"},
+                            {"receipt_digest": None},
+                            {"receipt_digest": 123},
+                            "scalar-element",
+                        ]
+                    },
+                ),
+                _resolution(
+                    "0x02",
+                    {"validators": [{"receipt_digest": "resolved-twice"}]},
+                ),
+                # Malformed/empty proofs must not error or hide pending receipts.
+                _resolution("0x03", {}),
+                _resolution("0x04", {"validators": None}),
+                _resolution("0x05", {"validators": "not-an-array"}),
+                # A resolution on another netuid must not clear our receipt.
+                _resolution(
+                    "0x06",
+                    {"validators": [{"receipt_digest": "pending-other-netuid-only"}]},
+                    subnet=other_netuid,
+                ),
+            ]
+        )
+
+    response = await client.get(
+        "/api/v1/admin/artifact-release-settings", headers=_HEADERS
+    )
+    assert response.status_code == 200
+    assert response.json()["release_gate"]["pending_receipt_count"] == 3
+
+    async with session_maker() as session:
+        stmt = _pending_receipt_count_statement(netuid)
+        compiled = stmt.compile(
+            dialect=session.bind.dialect, compile_kwargs={"literal_binds": True}
+        )
+        plan_rows = (
+            (await session.execute(text(f"EXPLAIN (ANALYZE, FORMAT TEXT) {compiled}")))
+            .scalars()
+            .all()
+        )
+        plan = "\n".join(plan_rows)
+    assert "@>" not in plan
+    assert "SubPlan" not in plan
+    assert "Anti Join" in plan
+    assert "jsonb_array_elements" in plan
