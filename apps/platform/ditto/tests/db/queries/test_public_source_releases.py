@@ -364,6 +364,47 @@ class TestPipelinePaused:
         )
         assert unread[awaiting].pipeline_paused is False
 
+    async def test_cursor_is_read_only_when_a_row_can_pause(
+        self, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ditto.api_server.endpoints import public
+        from ditto.db.queries.source_emission_collector import (
+            SOURCE_EMISSION_CURSOR_STALL_SECONDS,
+        )
+
+        statuses = await self._three(session)
+        awaiting, earned, uncrowned = statuses
+        await self._cursor(
+            session,
+            age=timedelta(seconds=SOURCE_EMISSION_CURSOR_STALL_SECONDS + 60),
+        )
+        reads: list[int] = []
+        real = public.source_release_pipeline_paused_since
+
+        async def counted(*args, **kwargs):
+            reads.append(1)
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(public, "source_release_pipeline_paused_since", counted)
+        # Nothing awaiting winner emissions: earned and never-crowned rows.
+        await self._snapshot(
+            session, {earned: statuses[earned], uncrowned: statuses[uncrowned]}
+        )
+        # A withholding policy: every row is withheld, none can pause.
+        withheld = await public._artifact_release_snapshot(
+            session,
+            statuses=statuses,
+            now=self._NOW,
+            policy=_NEVER,
+            netuid=self._NETUID,
+        )
+        assert reads == []
+        assert withheld[awaiting].pipeline_paused is False
+
+        releases = await self._snapshot(session, statuses)
+        assert reads == [1]
+        assert releases[awaiting].pipeline_paused is True
+
     async def test_admin_and_public_share_the_stall_predicate(self) -> None:
         from ditto.db.queries.source_emission_collector import (
             SOURCE_EMISSION_CURSOR_STALL_SECONDS,

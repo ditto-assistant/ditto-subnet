@@ -1308,8 +1308,8 @@ async def _artifact_release_snapshot(
     Takes ``agent_id -> status`` rather than ORM rows so hot public endpoints
     can keep their narrow column selects instead of hydrating full ``Agent``
     entities (which carry embeddings and fingerprint sketches). With
-    ``netuid`` it also reads, once, whether the emission collector has stalled
-    (``pipeline_paused``).
+    ``netuid`` it also reads, at most once, whether the emission collector has
+    stalled (``pipeline_paused``).
     """
     score_quorums = await list_first_score_quorums(
         session,
@@ -1319,23 +1319,38 @@ async def _artifact_release_snapshot(
     king_reveals = await get_king_reveal(session, agent_ids=list(statuses))
     # One policy read for the whole batch: the setting is subnet-wide, so there
     # is nothing per-agent to look up and no per-agent column to join.
-    policy = policy or await artifact_release_policy(session)
-    paused_since = (
-        await source_release_pipeline_paused_since(session, netuid=netuid, now=now)
-        if netuid is not None and statuses
-        else None
-    )
-    return {
-        agent_id: _public_artifact_release(
-            status=status,
+    effective_policy = policy or await artifact_release_policy(session)
+
+    def project(
+        agent_id: UUID, paused_since: datetime | None = None
+    ) -> PublicArtifactRelease:
+        return _public_artifact_release(
+            status=statuses[agent_id],
             score_quorum=score_quorums.get(agent_id),
-            policy=policy,
+            policy=effective_policy,
             king_reveal=king_reveals.get(agent_id),
             now=now,
             pipeline_paused_since=paused_since,
         )
-        for agent_id, status in statuses.items()
-    }
+
+    releases = {agent_id: project(agent_id) for agent_id in statuses}
+    # Only a crowned row still awaiting winner emissions can read as paused, so
+    # the cursor is read only when one is in the batch. Under a `never` policy
+    # every row is withheld and none qualifies, which keeps hot public reads
+    # at their usual statement count.
+    awaiting = [
+        agent_id
+        for agent_id, release in releases.items()
+        if release.status == "embargoed" and release.emission_confirmed_at is None
+    ]
+    if netuid is not None and awaiting:
+        paused_since = await source_release_pipeline_paused_since(
+            session, netuid=netuid, now=now
+        )
+        if paused_since is not None:
+            for agent_id in awaiting:
+                releases[agent_id] = project(agent_id, paused_since)
+    return releases
 
 
 def _public_system_metrics(raw: dict | None) -> PublicSystemMetrics | None:
