@@ -160,6 +160,10 @@ def upgrade() -> None:
     )
     op.add_column(
         "bounty_transfers",
+        sa.Column("ditto_link_source", sa.Text(), nullable=True),
+    )
+    op.add_column(
+        "bounty_transfers",
         sa.Column("idempotency_key", sa.Text(), nullable=True),
     )
     op.add_column(
@@ -181,6 +185,7 @@ def upgrade() -> None:
         " AND (block_hash IS NULL) = (extrinsic_index IS NULL)"
         " AND (block_hash IS NULL) = (block_number IS NULL)"
         " AND payee_ditto_user_id IS NULL"
+        " AND ditto_link_source IS NULL"
         " AND idempotency_key IS NULL"
         " AND external_receipt IS NULL)"
         " OR (asset = 'ditto_credits'"
@@ -189,6 +194,7 @@ def upgrade() -> None:
         " AND extrinsic_index IS NULL"
         " AND payee_ditto_user_id IS NOT NULL"
         " AND length(payee_ditto_user_id) BETWEEN 1 AND 128"
+        " AND ditto_link_source IN ('coldkey','hotkey')"
         " AND idempotency_key IS NOT NULL"
         " AND length(idempotency_key) BETWEEN 8 AND 128"
         " AND (state = 'confirmed') = (external_receipt IS NOT NULL)))",
@@ -205,7 +211,7 @@ def upgrade() -> None:
         "bounty_transfers",
         ["idempotency_key"],
         unique=True,
-        postgresql_where=sa.text("idempotency_key IS NOT NULL"),
+        postgresql_where=sa.text("idempotency_key IS NOT NULL AND simulated = false"),
     )
     op.execute("""
         CREATE OR REPLACE FUNCTION bounty_transfer_outcome_only()
@@ -253,6 +259,7 @@ def downgrade() -> None:
         " OR amount_credits IS NOT NULL",
         "SELECT 1 FROM bounty_transfers WHERE asset <> 'alpha'"
         " OR payee_ditto_user_id IS NOT NULL"
+        " OR ditto_link_source IS NOT NULL"
         " OR idempotency_key IS NOT NULL"
         " OR external_receipt IS NOT NULL"
         " OR error_detail IS NOT NULL",
@@ -308,6 +315,7 @@ def downgrade() -> None:
         "error_detail",
         "external_receipt",
         "idempotency_key",
+        "ditto_link_source",
         "payee_ditto_user_id",
         "asset",
     ):

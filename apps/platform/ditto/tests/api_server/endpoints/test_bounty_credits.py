@@ -22,6 +22,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
+from urllib.parse import unquote
 
 import httpx
 import pytest
@@ -39,7 +40,9 @@ from ditto.api_server import create_api_server
 from ditto.api_server.bounty_credits import (
     DittoBountyCreditsConfig,
     DittoCreditsBountyTransferExecutor,
+    _classify_grant_payload,
     resolve_bounty_ditto_account,
+    resolve_bounty_ditto_accounts_batch,
 )
 from ditto.api_server.bounty_live import (
     FinneyBountyFeeVerifier,
@@ -238,16 +241,69 @@ async def test_config_parsing_and_validation_for_bounty_credits(monkeypatch):
     assert cfg.configured is True
     check_bounty_credits_config(cfg)
 
-    with pytest.raises(ApiServerConfigError):
+    # Loopback HTTP URLs are allowed for local testing.
+    for local_url in (
+        "http://localhost:8080/grants",
+        "http://127.0.0.1:8080/grants",
+        "http://[::1]:8080/grants",
+    ):
         check_bounty_credits_config(
-            DittoBountyCreditsConfig(
-                enabled=True, grant_url="http://example.com/grants"
-            )
+            DittoBountyCreditsConfig(enabled=True, grant_url=local_url)
         )
+
+    # Non-loopback HTTP (including spoofed localhost-prefix hosts) and malformed
+    # URLs must fail closed.
+    for bad_url in (
+        "http://example.com/grants",
+        "http://localhost.evil.com/grants",
+        "http://127.0.0.1.evil.com/grants",
+        "https://",
+        "ftp://api.heyditto.ai/grants",
+    ):
+        with pytest.raises(ApiServerConfigError):
+            check_bounty_credits_config(
+                DittoBountyCreditsConfig(enabled=True, grant_url=bad_url)
+            )
     with pytest.raises(ApiServerConfigError):
         check_bounty_credits_config(
             DittoBountyCreditsConfig(enabled=True, timeout_seconds=0)
         )
+
+
+async def test_classify_grant_payload_never_implicitly_confirms_error_payloads():
+    # Missing status + receipt + error/message/detail MUST fail closed to uncertain.
+    for key in ("message", "error", "detail"):
+        outcome = _classify_grant_payload(
+            {"id": "abc123", key: "grant rejected"},
+            allow_implicit_confirmed=True,
+        )
+        assert outcome.state == "uncertain"
+        assert outcome.external_receipt is None
+        assert outcome.error_detail == "grant rejected"
+
+    # Explicit error field with confirmed status also fails closed to uncertain.
+    contradictory = _classify_grant_payload(
+        {"status": "confirmed", "receipt_id": "abc123", "error": "grant rejected"},
+        allow_implicit_confirmed=True,
+    )
+    assert contradictory.state == "uncertain"
+    assert contradictory.external_receipt is None
+
+    # Explicit confirmed status with benign informational message still confirms.
+    explicit_ok = _classify_grant_payload(
+        {"status": "confirmed", "receipt_id": "abc123", "message": "granted"},
+        allow_implicit_confirmed=True,
+    )
+    assert explicit_ok.state == "confirmed"
+    assert explicit_ok.external_receipt == "abc123"
+
+    # Implicit confirmation with receipt and no error still works.
+    implicit_ok = _classify_grant_payload(
+        {"receipt_id": "abc123"},
+        allow_implicit_confirmed=True,
+    )
+    assert implicit_ok.state == "confirmed"
+    assert implicit_ok.external_receipt == "abc123"
 
 
 async def test_resolve_bounty_ditto_account_coldkey_priority_and_hotkey_fallback(
@@ -349,22 +405,68 @@ async def test_resolve_bounty_ditto_account_coldkey_priority_and_hotkey_fallback
             "hotkey",
         )
 
+        # 6. Coldkey-swap fail-closed guard (#3732): if MinerDittoLink recorded a
+        #    different miner_coldkey than payee_coldkey, BOTH canonical and batch
+        #    resolution reject the stale hotkey link even when finalized owner matches.
+        await upsert_link(
+            session,
+            hotkey=hotkey,
+            ditto_user_id="user-previous-owner",
+            ditto_email=None,
+            miner_coldkey=other_coldkey,
+            linked_via="cli",
+            session_id=None,
+            now=now,
+        )
+        assert (
+            await resolve_bounty_ditto_account(
+                session,
+                payee_coldkey=coldkey,
+                claim_hotkey=hotkey,
+                finalized_owner_coldkey=coldkey,
+            )
+            is None
+        )
+        assert (
+            await resolve_bounty_ditto_accounts_batch(
+                session, pairs=[(coldkey, hotkey)]
+            )
+            == {}
+        )
+
 
 async def test_rehearsal_ditto_credits_hold_when_unlinked_then_dispatch_after_link(
     app, client, session_maker
 ):
     world = World(app, client, session_maker)
-    # Preview validates asset-specific pool constraints.
+    # Conflicting asset pools are rejected at the wire model boundary (422).
+    conflicting = await client.post(
+        f"{ADMIN}/preview",
+        headers=_HEADERS,
+        json={
+            "repo": "ditto-assistant/ditto-subnet",
+            "issue": 2942,
+            "expected_revision": 0,
+            "terms": {
+                **TERMS,
+                "payout_asset": "ditto_credits",
+                "reward_pool_alpha_rao": 100,
+                "reward_pool_credits": 500,
+            },
+        },
+    )
+    assert conflicting.status_code == 422
+
+    # Preview validates positive pool constraints on single-asset ditto_credits terms.
     bad_preview = await preview_bounty(
         client,
         terms={
             "payout_asset": "ditto_credits",
-            "reward_pool_alpha_rao": 100,
+            "reward_pool_alpha_rao": 0,
             "reward_pool_credits": 0,
         },
     )
     assert any("positive Ditto credits" in r for r in bad_preview["refusals"])
-    assert any("reward_pool_alpha_rao must be 0" in r for r in bad_preview["refusals"])
 
     # Live ditto_credits refused when DITTO_BOUNTY_CREDITS_ENABLED is false.
     live_refused = await preview_bounty(
@@ -515,18 +617,37 @@ async def test_rehearsal_ditto_credits_hold_when_unlinked_then_dispatch_after_li
     assert sent.status_code == 200, sent.text
     settled = sent.json()
     assert settled["state"] == "confirmed"
+    assert settled["payee_ditto_user_id"] == "ditto-alice-123"
+    assert settled["ditto_link_source"] == "coldkey"
     t = settled["transfers"][0]
     assert t["asset"] == "ditto_credits"
     assert t["payee_ditto_user_id"] == "ditto-alice-123"
+    assert t["ditto_link_source"] == "coldkey"
     assert t["idempotency_key"] == bounty_credit_idempotency_key(
         prize["obligation_id"], 1
     )
     assert t["external_receipt"].startswith("rehearsal:credits:")
     assert t["receipt"] is None
 
+    # Revoking the coldkey link AFTER settlement must NOT lose the persisted
+    # link source on private admin reads, while public reads still omit private data.
+    async with session_maker() as session, session.begin():
+        await revoke_coldkey_link(
+            session, coldkey=ALICE.coldkey.ss58_address, now=datetime.now(UTC)
+        )
+    pub_confirmed = obligation(await claim_of(world, claim), "award")
+    assert pub_confirmed["payee_ditto_user_id"] is None
+    assert pub_confirmed["ditto_link_source"] is None
+    assert pub_confirmed["transfers"][0]["payee_ditto_user_id"] is None
+    assert pub_confirmed["transfers"][0]["ditto_link_source"] is None
+
     # Operator report checks all pass!
     bounty_id = world.detail["summary"]["bounty_id"]
     op_view = (await client.get(f"{ADMIN}/{bounty_id}", headers=_HEADERS)).json()
+    op_prize = obligation(op_view["claims"][0], "award")
+    assert op_prize["payee_ditto_user_id"] == "ditto-alice-123"
+    assert op_prize["ditto_link_source"] == "coldkey"
+    assert op_prize["transfers"][0]["ditto_link_source"] == "coldkey"
     report = op_view["report"]
     assert [(c["name"], c["ok"]) for c in report["checks"] if not c["ok"]] == []
     assert report["payout_asset"] == "ditto_credits"
@@ -574,8 +695,18 @@ async def test_live_ditto_credits_executor_dispatch_reconcile_abandon_and_unconf
                         "receipt_id": "grant-reconciled-r1",
                     },
                 )
-            if action == "not_found":
+            if action == "bare_not_found":
                 return httpx.Response(404, json={"error": "not found"})
+            if action == "attested_not_found":
+                key = unquote(str(request.url).rsplit("/", 1)[-1])
+                return httpx.Response(
+                    404,
+                    json={
+                        "status": "not_found",
+                        "idempotency_key": key,
+                        "permanent_record": True,
+                    },
+                )
             if action == "outage":
                 return httpx.Response(503, json={"error": "temporarily unavailable"})
             return httpx.Response(200, json={"status": "pending"})
@@ -732,11 +863,19 @@ async def test_live_ditto_credits_executor_dispatch_reconcile_abandon_and_unconf
         assert timed_out.status_code == 200, timed_out.text
         unc = timed_out.json()
         assert unc["state"] == "uncertain"
+        assert unc["payee_ditto_user_id"] == "ditto-alice-hk-verified"
+        assert unc["ditto_link_source"] == "hotkey"
         t1 = unc["transfers"][0]
         expected_key_r1 = bounty_credit_idempotency_key(prize["obligation_id"], 1)
         assert t1["idempotency_key"] == expected_key_r1
         assert t1["payee_ditto_user_id"] == "ditto-alice-hk-verified"
+        assert t1["ditto_link_source"] == "hotkey"
         assert "ReadTimeout" in (t1["error_detail"] or "")
+        # Public read of uncertain obligation never leaks private fields.
+        pub_unc = obligation(await claim_of(world, accepted_claim), "award")
+        assert pub_unc["payee_ditto_user_id"] is None
+        assert pub_unc["ditto_link_source"] is None
+        assert pub_unc["transfers"][0]["ditto_link_source"] is None
         # Verify Authorization header & Idempotency-Key were sent on POST.
         post_method, post_url, post_headers, post_body = recorded_requests[-1]
         assert post_method == "POST" and post_url == CREDITS_GRANT_URL
@@ -778,8 +917,40 @@ async def test_live_ditto_credits_executor_dispatch_reconcile_abandon_and_unconf
         )
         assert outage_abandon.status_code == 503
 
-        # 6. Abandon after Ditto confirms 404 (not sent) -> failed, opens round 2!
-        mode["get"] = "not_found"
+        # 6a. Bare 404 (no permanent_record attestation) MUST REFUSE abandonment (409)
+        #     so an expired idempotency record or missing route can never double-pay!
+        mode["get"] = "bare_not_found"
+        bare_abandon = await client.post(
+            f"{ADMIN}/transfers/{t1['transfer_id']}/reconcile",
+            headers=SECOND_OPERATOR,
+            json={
+                "manual_outcome": "failed",
+                "reason": "bare 404 without permanent_record must be refused",
+                "confirmation": bounty_abandon_transfer_confirmation(
+                    transfer_id=t1["transfer_id"]
+                ),
+            },
+        )
+        assert bare_abandon.status_code == 409
+        assert "bare HTTP 404" in bare_abandon.json()["message"]
+        # Normal reconcile on bare 404 keeps the transfer uncertain.
+        bare_reconcile = await client.post(
+            f"{ADMIN}/transfers/{t1['transfer_id']}/reconcile",
+            headers=_HEADERS,
+            json={
+                "confirmation": bounty_reconcile_confirmation(
+                    transfer_id=t1["transfer_id"]
+                ),
+            },
+        )
+        assert bare_reconcile.status_code == 200
+        assert bare_reconcile.json()["state"] == "uncertain"
+        assert "bare 404" in (
+            bare_reconcile.json()["transfers"][0]["error_detail"] or ""
+        )
+
+        # 6b. Abandon after Ditto attests permanent 404 -> failed, opens round 2!
+        mode["get"] = "attested_not_found"
         # Same operator who dispatched cannot abandon (403).
         self_abandon = await client.post(
             f"{ADMIN}/transfers/{t1['transfer_id']}/reconcile",
@@ -799,7 +970,7 @@ async def test_live_ditto_credits_executor_dispatch_reconcile_abandon_and_unconf
             headers=SECOND_OPERATOR,
             json={
                 "manual_outcome": "failed",
-                "reason": "confirmed 404 at Ditto credit API after timeout",
+                "reason": "confirmed permanent 404 at Ditto credit API after timeout",
                 "confirmation": bounty_abandon_transfer_confirmation(
                     transfer_id=t1["transfer_id"]
                 ),
@@ -1004,3 +1175,211 @@ async def test_migration_downgrade_refuses_recorded_ditto_credits_data(
             text=True,
         )
         assert restored.returncode == 0, restored.stderr
+
+
+async def test_obligation_view_skips_live_transfer_lookups_and_keeps_link_source(
+    app, client, session_maker, monkeypatch
+):
+    from uuid import UUID, uuid4
+
+    from ditto.api_server import bounty_claims, bounty_obligations
+    from ditto.api_server.bounty_obligations import (
+        current_policy,
+        obligation_view,
+    )
+    from ditto.db.models import BountyClaim, BountyObligation, BountyTransfer
+
+    world = World(app, client, session_maker)
+    await world.start(
+        ALICE,
+        BOB,
+        payout_asset="ditto_credits",
+        reward_pool_alpha_rao=0,
+        reward_pool_credits=CREDITS_POOL,
+    )
+    assert (await _policy_with_credits(world)).status_code == 200
+    claim = await accepted(world, ALICE)
+    prize = obligation((await _award_credits(world, claim, 50_000_000)).json(), "award")
+    obligation_id = UUID(prize["obligation_id"])
+    claim_id = UUID(claim["claim_id"])
+
+    # Insert transfers in dispatched, uncertain, and confirmed states and verify:
+    # 1) obligation_view does NOT invoke resolve_bounty_ditto_accounts_batch.
+    # 2) Private view returns persisted payee_ditto_user_id + ditto_link_source.
+    # 3) Public view omits both private fields.
+    # 4) claim_views passes ditto_account_resolved=False for skipped states.
+    for round_no, state_name, source_name in (
+        (1, "dispatched", "hotkey"),
+        (2, "uncertain", "coldkey"),
+        (3, "confirmed", "hotkey"),
+    ):
+        async with session_maker() as session, session.begin():
+            # Clean any previous transfer row by updating/re-creating fresh obligation
+            # in a savepoint so we test each live state cleanly without violating
+            # the append-only trigger.
+            owed_row = await session.get(BountyObligation, obligation_id)
+            assert owed_row is not None
+            claim_row = await session.get(BountyClaim, claim_id)
+            assert claim_row is not None
+            now = datetime.now(UTC)
+            transfer = BountyTransfer(
+                transfer_id=uuid4(),
+                obligation_id=obligation_id,
+                round=round_no,
+                asset="ditto_credits",
+                executor="simulated",
+                simulated=True,
+                state=state_name,
+                payee_ditto_user_id=f"ditto-user-{state_name}",
+                ditto_link_source=source_name,
+                idempotency_key=f"bounty-credit:{obligation_id}:r{round_no}",
+                external_receipt=(
+                    f"rehearsal:credits:{round_no}"
+                    if state_name == "confirmed"
+                    else None
+                ),
+                actor="op@ditto.ai",
+                dispatched_at=now,
+                settled_at=now if state_name == "confirmed" else None,
+            )
+            session.add(transfer)
+            await session.flush()
+
+            lookup_calls: list[object] = []
+
+            async def _spy_batch(_session, *, pairs, calls=lookup_calls):
+                calls.append(pairs)
+                return {}
+
+            monkeypatch.setattr(
+                bounty_obligations, "resolve_bounty_ditto_accounts_batch", _spy_batch
+            )
+            monkeypatch.setattr(
+                bounty_claims, "resolve_bounty_ditto_accounts_batch", _spy_batch
+            )
+
+            pol = await current_policy(session)
+            priv = await obligation_view(session, owed_row, pol, include_private=True)
+            pub = await obligation_view(session, owed_row, pol, include_private=False)
+            assert lookup_calls == []
+            assert priv.state == state_name
+            assert priv.payee_ditto_user_id == f"ditto-user-{state_name}"
+            assert priv.ditto_link_source == source_name
+            assert priv.transfers[-1].ditto_link_source == source_name
+            assert pub.payee_ditto_user_id is None
+            assert pub.ditto_link_source is None
+            assert pub.transfers[-1].payee_ditto_user_id is None
+            assert pub.transfers[-1].ditto_link_source is None
+
+            # Verify claim_views passes ditto_account_resolved=False for skipped states.
+            resolved_flags: list[bool] = []
+            real_obligation_view = bounty_claims.obligation_view
+
+            async def _capture_view(
+                *args,
+                flags=resolved_flags,
+                real_fn=real_obligation_view,
+                **kwargs,
+            ):
+                if args[1].asset == "ditto_credits":
+                    flags.append(bool(kwargs.get("ditto_account_resolved")))
+                return await real_fn(*args, **kwargs)
+
+            monkeypatch.setattr(bounty_claims, "obligation_view", _capture_view)
+            views = await bounty_claims.claim_views(
+                session, [claim_row], now=now, include_private=True
+            )
+            assert resolved_flags == [False]
+            assert views[0].obligations[-1].ditto_link_source == source_name
+            monkeypatch.setattr(bounty_claims, "obligation_view", real_obligation_view)
+            await session.rollback()
+
+
+async def test_idempotency_key_unique_index_excludes_simulated_transfers(
+    app, client, session_maker
+):
+    from uuid import UUID, uuid4
+
+    from sqlalchemy.exc import IntegrityError
+
+    from ditto.db.models import BountyTransfer
+
+    world = World(app, client, session_maker)
+    await world.start(
+        ALICE,
+        BOB,
+        payout_asset="ditto_credits",
+        reward_pool_alpha_rao=0,
+        reward_pool_credits=CREDITS_POOL,
+    )
+    assert (await _policy_with_credits(world)).status_code == 200
+    claim_a = await accepted(world, ALICE)
+    claim_b = await accepted(world, BOB)
+    prize_a = obligation(
+        (await _award_credits(world, claim_a, 50_000_000)).json(), "award"
+    )
+    prize_b = obligation(
+        (await _award_credits(world, claim_b, 50_000_000)).json(), "award"
+    )
+    shared_key = f"bounty-credit:shared-test-key-{uuid4().hex[:8]}"
+    now = datetime.now(UTC)
+
+    # A simulated transfer must NOT block a live transfer from using the same key.
+    async with session_maker() as session, session.begin():
+        session.add(
+            BountyTransfer(
+                transfer_id=uuid4(),
+                obligation_id=UUID(prize_a["obligation_id"]),
+                round=1,
+                asset="ditto_credits",
+                executor="simulated",
+                simulated=True,
+                state="failed",
+                payee_ditto_user_id="ditto-sim-user",
+                ditto_link_source="coldkey",
+                idempotency_key=shared_key,
+                actor="op@ditto.ai",
+                dispatched_at=now,
+                settled_at=now,
+            )
+        )
+        session.add(
+            BountyTransfer(
+                transfer_id=uuid4(),
+                obligation_id=UUID(prize_b["obligation_id"]),
+                round=1,
+                asset="ditto_credits",
+                executor="ditto_credits",
+                simulated=False,
+                state="failed",
+                payee_ditto_user_id="ditto-live-user",
+                ditto_link_source="coldkey",
+                idempotency_key=shared_key,
+                actor="op@ditto.ai",
+                dispatched_at=now,
+                settled_at=now,
+            )
+        )
+        await session.flush()
+
+        # A second LIVE transfer with the same idempotency_key MUST fail uniqueness.
+        with pytest.raises(IntegrityError):
+            async with session.begin_nested():
+                session.add(
+                    BountyTransfer(
+                        transfer_id=uuid4(),
+                        obligation_id=UUID(prize_a["obligation_id"]),
+                        round=2,
+                        asset="ditto_credits",
+                        executor="ditto_credits",
+                        simulated=False,
+                        state="dispatched",
+                        payee_ditto_user_id="ditto-live-user-2",
+                        ditto_link_source="coldkey",
+                        idempotency_key=shared_key,
+                        actor="op@ditto.ai",
+                        dispatched_at=now,
+                    )
+                )
+                await session.flush()
+        await session.rollback()

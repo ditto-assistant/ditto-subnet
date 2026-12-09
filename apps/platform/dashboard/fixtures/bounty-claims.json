@@ -1,12 +1,12 @@
 {
-  "e7b0d2b5-d6a8-4d6f-abb8-2e6bde76f25c": {
-    "claim_id": "e7b0d2b5-d6a8-4d6f-abb8-2e6bde76f25c",
-    "bounty_id": "05aa98bd-8234-4fbe-8c4e-eabaeb0a8429",
+  "58b3ac4e-22a3-4706-8d75-d74c9bb1bb50": {
+    "claim_id": "58b3ac4e-22a3-4706-8d75-d74c9bb1bb50",
+    "bounty_id": "5e88cc8c-2c2e-44e9-aaad-0daad983ab0c",
     "repo": "ditto-assistant/ditto-subnet",
     "issue": 2942,
     "revision": 1,
     "spec_digest": "2eabb0e1e1567f84667810cb6f9693975dd180198c52dde62d6b9c966bed10be",
-    "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
+    "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
     "round": 1,
     "position": 1,
     "state": "claimed",
@@ -18,14 +18,14 @@
     "fee_alpha_rao": 2000000000,
     "fee_escrow_coldkey": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
     "fee_escrow_hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-    "held_at": "2026-12-09T17:05:08.246915Z",
-    "hold_expires_at": "2026-12-09T17:35:08.246915Z",
-    "claimed_at": "2026-12-09T17:05:08.268795Z",
+    "held_at": "2026-12-09T18:07:27.085695Z",
+    "hold_expires_at": "2026-12-09T18:37:27.085695Z",
+    "claimed_at": "2026-12-09T18:07:27.109324Z",
     "deadline_at": null,
     "simulated_receipt": null,
     "receipts": [
       {
-        "block_hash": "0x71db193307bf68d5607b8912ef99cf16945cdad540f533418ef2ed9d4030fa46",
+        "block_hash": "0x1121d527ddef7f84cd31e9b9a0f9642639c5736e8e0ec00ba78c68e95b8c9250",
         "block_number": 0,
         "extrinsic_index": 0
       }
@@ -35,7 +35,7 @@
     "appeals": [],
     "obligations": [
       {
-        "obligation_id": "def5a9d9-7828-478b-a767-36f96d519979",
+        "obligation_id": "4428780b-c309-451d-8ce8-47deb056024b",
         "kind": "fee_retained",
         "reason": "withdrawn",
         "asset": "alpha",
@@ -51,20 +51,20 @@
         "approvals_required": 0,
         "attribution": null,
         "simulated": true,
-        "created_at": "2026-12-09T17:05:08.292279Z",
+        "created_at": "2026-12-09T18:07:27.132919Z",
         "transfers": []
       }
     ],
     "facts": []
   },
-  "d36ed0af-2490-4617-be10-e61a07089ac3": {
-    "claim_id": "d36ed0af-2490-4617-be10-e61a07089ac3",
-    "bounty_id": "05aa98bd-8234-4fbe-8c4e-eabaeb0a8429",
+  "2969f604-1681-49ae-abb9-8120de3c969c": {
+    "claim_id": "2969f604-1681-49ae-abb9-8120de3c969c",
+    "bounty_id": "5e88cc8c-2c2e-44e9-aaad-0daad983ab0c",
     "repo": "ditto-assistant/ditto-subnet",
     "issue": 2942,
     "revision": 1,
     "spec_digest": "2eabb0e1e1567f84667810cb6f9693975dd180198c52dde62d6b9c966bed10be",
-    "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
+    "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
     "round": 1,
     "position": 1,
     "state": "claimed",
@@ -76,51 +76,51 @@
     "fee_alpha_rao": 2000000000,
     "fee_escrow_coldkey": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
     "fee_escrow_hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-    "held_at": "2026-12-09T17:05:08.313038Z",
-    "hold_expires_at": "2026-12-09T17:35:08.313038Z",
-    "claimed_at": "2026-12-09T17:05:08.325303Z",
+    "held_at": "2026-12-09T18:07:27.154462Z",
+    "hold_expires_at": "2026-12-09T18:37:27.154462Z",
+    "claimed_at": "2026-12-09T18:07:27.166925Z",
     "deadline_at": null,
     "simulated_receipt": null,
     "receipts": [
       {
-        "block_hash": "0x20539c628cc171bfad8ec0f48d56798eb8851f10d51e0523eb80198f6223023b",
+        "block_hash": "0x8c4af956f8f3787f864cd84c32915a1b02343ba84879895835f9628d8f127218",
         "block_number": 0,
         "extrinsic_index": 0
       }
     ],
     "refunds": [
       {
-        "obligation_id": "509cf777-225a-46ef-ab3e-a62a41525633",
+        "obligation_id": "713ba3b6-65fa-40f4-a2d5-8954d7714117",
         "reason": "accepted",
         "payee_coldkey": "5FWfU64fUQG6iZGcxDEHfBSagweCcaFVbi3wgNBFkmFoZcNg",
         "amount_alpha_rao": 2000000000,
         "receipt": {
-          "block_hash": "0x20539c628cc171bfad8ec0f48d56798eb8851f10d51e0523eb80198f6223023b",
+          "block_hash": "0x8c4af956f8f3787f864cd84c32915a1b02343ba84879895835f9628d8f127218",
           "block_number": 0,
           "extrinsic_index": 0
         },
         "simulated": true,
-        "created_at": "2026-12-09T17:05:08.345284Z"
+        "created_at": "2026-12-09T18:07:27.186549Z"
       }
     ],
     "submissions": [
       {
-        "submission_id": "9126a771-bbb5-45db-8a3e-46f24ad224eb",
+        "submission_id": "b7696385-0552-4bc5-bb78-d81b9ed5acc3",
         "pr_number": 7,
         "head_sha": "abababababababababababababababababababab",
-        "submitted_at": "2026-12-09T17:05:08.333574Z",
-        "review_due_at": "2026-12-16T17:05:08.333574Z",
+        "submitted_at": "2026-12-09T18:07:27.174845Z",
+        "review_due_at": "2026-12-16T18:07:27.174845Z",
         "decision": "accept",
         "decision_reason": "fixture accept decision",
         "attribution": "Credit to alice-dev",
         "rework_deadline_at": null,
-        "decided_at": "2026-12-09T17:05:08.345284Z"
+        "decided_at": "2026-12-09T18:07:27.186549Z"
       }
     ],
     "appeals": [],
     "obligations": [
       {
-        "obligation_id": "509cf777-225a-46ef-ab3e-a62a41525633",
+        "obligation_id": "713ba3b6-65fa-40f4-a2d5-8954d7714117",
         "kind": "fee_refund",
         "reason": "accepted",
         "asset": "alpha",
@@ -136,30 +136,31 @@
         "approvals_required": 1,
         "attribution": null,
         "simulated": true,
-        "created_at": "2026-12-09T17:05:08.345284Z",
+        "created_at": "2026-12-09T18:07:27.186549Z",
         "transfers": [
           {
-            "transfer_id": "8af5a391-0a2f-4396-8ac0-7dc2725a708f",
+            "transfer_id": "a36ef12b-feeb-4ba3-a721-e081e2a282be",
             "round": 1,
             "asset": "alpha",
             "state": "confirmed",
             "receipt": {
-              "block_hash": "0x32ab09fdc7487ab7ff8196bc868161b699056a9681467d0edbbd7e6375cd7ffe",
+              "block_hash": "0xe61a7a2c7bb459238d762b35f874c1dac7259e8cd7891b95aaacc1413d5c098f",
               "block_number": 0,
               "extrinsic_index": 0
             },
             "external_receipt": null,
             "idempotency_key": null,
             "payee_ditto_user_id": null,
+            "ditto_link_source": null,
             "error_detail": null,
             "simulated": true,
-            "dispatched_at": "2026-12-09T17:05:08.488943Z",
-            "settled_at": "2026-12-09T17:05:08.493391Z"
+            "dispatched_at": "2026-12-09T18:07:27.341057Z",
+            "settled_at": "2026-12-09T18:07:27.346065Z"
           }
         ]
       },
       {
-        "obligation_id": "ee2d99cc-90c7-4953-8ca6-76777073542f",
+        "obligation_id": "8bf18d72-4f1b-4efd-a209-9102f9f894d6",
         "kind": "award",
         "reason": "accepted_work",
         "asset": "alpha",
@@ -175,7 +176,7 @@
         "approvals_required": 2,
         "attribution": "Alice built the board",
         "simulated": true,
-        "created_at": "2026-12-09T17:05:08.465663Z",
+        "created_at": "2026-12-09T18:07:27.315463Z",
         "transfers": []
       }
     ],
@@ -183,18 +184,18 @@
       {
         "kind": "merged",
         "reference": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
-        "recorded_at": "2026-12-09T17:05:08.510713Z"
+        "recorded_at": "2026-12-09T18:07:27.365190Z"
       }
     ]
   },
-  "dc8636a3-ed0d-4475-8056-6540c56e4096": {
-    "claim_id": "dc8636a3-ed0d-4475-8056-6540c56e4096",
-    "bounty_id": "05aa98bd-8234-4fbe-8c4e-eabaeb0a8429",
+  "1ef267e3-2ead-443d-a077-19c68d663c5c": {
+    "claim_id": "1ef267e3-2ead-443d-a077-19c68d663c5c",
+    "bounty_id": "5e88cc8c-2c2e-44e9-aaad-0daad983ab0c",
     "repo": "ditto-assistant/ditto-subnet",
     "issue": 2942,
     "revision": 1,
     "spec_digest": "2eabb0e1e1567f84667810cb6f9693975dd180198c52dde62d6b9c966bed10be",
-    "slot_id": "956d191f-e47e-48bd-9810-991f53dfd35c",
+    "slot_id": "63dae870-fe62-4e3d-bc66-381dbd3d87bb",
     "round": 1,
     "position": 2,
     "state": "claimed",
@@ -206,14 +207,14 @@
     "fee_alpha_rao": 2000000000,
     "fee_escrow_coldkey": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
     "fee_escrow_hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-    "held_at": "2026-12-09T17:05:08.367832Z",
-    "hold_expires_at": "2026-12-09T17:35:08.367832Z",
-    "claimed_at": "2026-12-09T17:05:08.384684Z",
+    "held_at": "2026-12-09T18:07:27.209214Z",
+    "hold_expires_at": "2026-12-09T18:37:27.209214Z",
+    "claimed_at": "2026-12-09T18:07:27.227782Z",
     "deadline_at": null,
     "simulated_receipt": null,
     "receipts": [
       {
-        "block_hash": "0xb542a58ece2cddb6e74849f14d49c937320c6cf986cd92e0d2a65b06c4b169fa",
+        "block_hash": "0xe514204cf1f5a7685682fd30092096bd9e66e3094569945f1c083fd50053a4c7",
         "block_number": 0,
         "extrinsic_index": 0
       }
@@ -221,24 +222,24 @@
     "refunds": [],
     "submissions": [
       {
-        "submission_id": "54199421-ef2e-48ec-b9f1-168911909d9b",
+        "submission_id": "332ef6fd-4306-4c5b-a1a1-e7b0356c2c24",
         "pr_number": 7,
         "head_sha": "abababababababababababababababababababab",
-        "submitted_at": "2026-12-09T17:05:08.393987Z",
-        "review_due_at": "2026-12-16T17:05:08.393987Z",
+        "submitted_at": "2026-12-09T18:07:27.238039Z",
+        "review_due_at": "2026-12-16T18:07:27.238039Z",
         "decision": "reject",
         "decision_reason": "fixture reject decision",
         "attribution": null,
         "rework_deadline_at": null,
-        "decided_at": "2026-12-09T17:05:08.405209Z"
+        "decided_at": "2026-12-09T18:07:27.250000Z"
       }
     ],
     "appeals": [
       {
-        "appeal_id": "8cb05699-4069-4fd6-84f8-2f11769d5c72",
+        "appeal_id": "c8d58c5c-feea-487a-a4d4-62345b3571c0",
         "subject_event_id": 16,
         "reason_digest": "85688c275cc010aa531f19cc3fd25b2e966208b152e5a0264a7b6caa7351be97",
-        "filed_at": "2026-12-09T17:05:08.424005Z",
+        "filed_at": "2026-12-09T18:07:27.270795Z",
         "upheld": null,
         "decided_at": null
       }
@@ -246,14 +247,14 @@
     "obligations": [],
     "facts": []
   },
-  "b949cf86-def4-405e-b2bc-a7a22dd38f03": {
-    "claim_id": "b949cf86-def4-405e-b2bc-a7a22dd38f03",
-    "bounty_id": "05aa98bd-8234-4fbe-8c4e-eabaeb0a8429",
+  "342ec619-9d2e-409d-ad40-98b4ca098513": {
+    "claim_id": "342ec619-9d2e-409d-ad40-98b4ca098513",
+    "bounty_id": "5e88cc8c-2c2e-44e9-aaad-0daad983ab0c",
     "repo": "ditto-assistant/ditto-subnet",
     "issue": 2942,
     "revision": 1,
     "spec_digest": "2eabb0e1e1567f84667810cb6f9693975dd180198c52dde62d6b9c966bed10be",
-    "slot_id": "16275fb9-df8f-4341-99cf-2c7ae64e5d48",
+    "slot_id": "decd29af-d89a-402c-b1b4-3e2b9b44ca61",
     "round": 1,
     "position": 3,
     "state": "claimed",
@@ -265,14 +266,14 @@
     "fee_alpha_rao": 2000000000,
     "fee_escrow_coldkey": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
     "fee_escrow_hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
-    "held_at": "2026-12-09T17:05:08.439366Z",
-    "hold_expires_at": "2026-12-09T17:35:08.439366Z",
-    "claimed_at": "2026-12-09T17:05:08.450712Z",
-    "deadline_at": "2026-12-14T17:05:08.450712Z",
+    "held_at": "2026-12-09T18:07:27.286877Z",
+    "hold_expires_at": "2026-12-09T18:37:27.286877Z",
+    "claimed_at": "2026-12-09T18:07:27.299647Z",
+    "deadline_at": "2026-12-14T18:07:27.299647Z",
     "simulated_receipt": null,
     "receipts": [
       {
-        "block_hash": "0x053150afff8026e786de8ccbfaff84134023c0747a7fd7709b6686e0c0ef2bd5",
+        "block_hash": "0x54e40805fc7a402fdce1a64b383c17eef2ec25cd5880bf787e4e4c55ec0ca88b",
         "block_number": 0,
         "extrinsic_index": 0
       }

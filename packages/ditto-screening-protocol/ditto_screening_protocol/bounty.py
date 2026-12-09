@@ -244,6 +244,18 @@ class BountyTerms(WireModel):
     fee_escrow_coldkey: Address
     fee_escrow_hotkey: Address
 
+    @model_validator(mode="after")
+    def _single_asset_pool(self) -> BountyTerms:
+        if self.payout_asset == "alpha" and self.reward_pool_credits is not None:
+            raise ValueError("reward_pool_credits must be omitted for alpha payouts")
+        if self.payout_asset == "ditto_credits" and (
+            self.reward_pool_alpha_rao != 0 or self.reward_pool_credits is None
+        ):
+            raise ValueError(
+                "ditto_credits payouts require a credits pool and no alpha pool"
+            )
+        return self
+
 
 def bounty_spec_domain(
     terms: BountyTerms, *, spec_version: Literal[1, 2] | None = None
@@ -849,8 +861,9 @@ class BountyTransferView(WireModel):
     receipt: BountyFeeReceipt | None
     external_receipt: str | None = None
     idempotency_key: str | None = None
-    # Admin/Backroom-only: verified Ditto user id credited; omitted on public views.
+    # Admin/Backroom-only: verified Ditto user id & link source credited; omitted on public views.
     payee_ditto_user_id: str | None = None
+    ditto_link_source: BountyDittoLinkSource | None = None
     error_detail: str | None = None
     simulated: bool
     dispatched_at: datetime

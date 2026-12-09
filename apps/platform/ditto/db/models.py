@@ -14376,6 +14376,7 @@ class BountyTransfer(Base):
     block_number: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     extrinsic_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     payee_ditto_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ditto_link_source: Mapped[str | None] = mapped_column(Text, nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     external_receipt: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -14405,6 +14406,7 @@ class BountyTransfer(Base):
             " AND (block_hash IS NULL) = (extrinsic_index IS NULL)"
             " AND (block_hash IS NULL) = (block_number IS NULL)"
             " AND payee_ditto_user_id IS NULL"
+            " AND ditto_link_source IS NULL"
             " AND idempotency_key IS NULL"
             " AND external_receipt IS NULL)"
             " OR (asset = 'ditto_credits'"
@@ -14413,6 +14415,7 @@ class BountyTransfer(Base):
             " AND extrinsic_index IS NULL"
             " AND payee_ditto_user_id IS NOT NULL"
             " AND length(payee_ditto_user_id) BETWEEN 1 AND 128"
+            " AND ditto_link_source IN ('coldkey','hotkey')"
             " AND idempotency_key IS NOT NULL"
             " AND length(idempotency_key) BETWEEN 8 AND 128"
             " AND (state = 'confirmed') = (external_receipt IS NOT NULL)))",
@@ -14449,7 +14452,7 @@ class BountyTransfer(Base):
             "bounty_transfers_idempotency_key_idx",
             "idempotency_key",
             unique=True,
-            postgresql_where=text("idempotency_key IS NOT NULL"),
+            postgresql_where=text("idempotency_key IS NOT NULL AND simulated = false"),
         ),
     )
 

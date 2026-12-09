@@ -194,6 +194,7 @@ const transferSchema = z.object({
   external_receipt: z.string().nullable().optional(),
   idempotency_key: z.string().nullable().optional(),
   payee_ditto_user_id: z.string().nullable().optional(),
+  ditto_link_source: z.enum(['coldkey', 'hotkey']).nullable().optional(),
   error_detail: z.string().nullable().optional(),
 }).passthrough()
 export const bountyObligationSchema = z.object({

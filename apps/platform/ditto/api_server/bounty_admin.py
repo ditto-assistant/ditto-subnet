@@ -43,6 +43,7 @@ from ditto.api_server.bounty_claims import claim_views
 from ditto.api_server.bounty_credits import resolve_bounty_ditto_accounts_batch
 from ditto.api_server.bounty_evaluation import evaluation_view
 from ditto.api_server.bounty_obligations import (
+    DITTO_ACCOUNT_LOOKUP_SKIP_STATES,
     current_policy,
     obligation_states,
     obligation_view,
@@ -570,7 +571,8 @@ async def settlement_queue(
         (obligation.payee_coldkey, hotkey)
         for obligation, _owner, hotkey in rows
         if obligation.asset == "ditto_credits"
-        and states[obligation.obligation_id].state not in ("confirmed", "retained")
+        and states[obligation.obligation_id].state
+        not in DITTO_ACCOUNT_LOOKUP_SKIP_STATES
     ]
     ditto_accounts = await resolve_bounty_ditto_accounts_batch(
         session, pairs=credit_pairs
@@ -613,7 +615,10 @@ async def settlement_queue(
                     ditto_account=ditto_accounts.get(
                         (obligation.payee_coldkey, hotkey)
                     ),
-                    ditto_account_resolved=True,
+                    ditto_account_resolved=(
+                        obligation.asset != "ditto_credits"
+                        or current.state not in DITTO_ACCOUNT_LOOKUP_SKIP_STATES
+                    ),
                 ),
                 approvers=approvers,
             )

@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 LIVE_TRANSFER_STATES = ("dispatched", "uncertain", "confirmed")
+DITTO_ACCOUNT_LOOKUP_SKIP_STATES = frozenset((*LIVE_TRANSFER_STATES, "retained"))
 SETTLED_FAILURES = ("failed", "expired")
 
 
@@ -253,6 +254,7 @@ def transfer_view(
         external_receipt=transfer.external_receipt,
         idempotency_key=transfer.idempotency_key if include_private else None,
         payee_ditto_user_id=(transfer.payee_ditto_user_id if include_private else None),
+        ditto_link_source=(transfer.ditto_link_source if include_private else None),  # type: ignore[arg-type]
         error_detail=transfer.error_detail if include_private else None,
         simulated=transfer.simulated,
         dispatched_at=transfer.dispatched_at,
@@ -277,7 +279,7 @@ async def obligation_view(
     if (
         obligation.asset == "ditto_credits"
         and not ditto_account_resolved
-        and state.state not in ("confirmed", "retained")
+        and state.state not in DITTO_ACCOUNT_LOOKUP_SKIP_STATES
     ):
         claim = await session.get(BountyClaim, obligation.claim_id)
         if claim is not None:
@@ -295,6 +297,7 @@ async def obligation_view(
             latest = state.transfers[-1] if state.transfers else None
             if include_private and latest is not None:
                 payee_ditto_user_id = latest.payee_ditto_user_id
+                ditto_link_source = latest.ditto_link_source
         elif state.state != "retained":
             if resolved_account is None:
                 payout_hold_reason = PAYOUT_HOLD_DITTO_UNLINKED
@@ -310,7 +313,7 @@ async def obligation_view(
         amount_alpha_rao=obligation.amount_alpha_rao,
         amount_credits=obligation.amount_credits,
         payee_ditto_user_id=payee_ditto_user_id,
-        ditto_link_source=ditto_link_source,
+        ditto_link_source=ditto_link_source,  # type: ignore[arg-type]
         payout_hold_reason=payout_hold_reason,
         state=state.state,  # type: ignore[arg-type]
         round=state.round,

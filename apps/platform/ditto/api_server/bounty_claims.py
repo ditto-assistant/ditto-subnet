@@ -64,6 +64,7 @@ from ditto.api_server.bounty_identity import (
     require_verified_bounty_contributor,
 )
 from ditto.api_server.bounty_obligations import (
+    DITTO_ACCOUNT_LOOKUP_SKIP_STATES,
     ObligationState,
     current_policy,
     obligation_states,
@@ -747,7 +748,7 @@ async def claim_views(
         (owed.payee_coldkey, claims_by_id[owed.claim_id].hotkey)
         for owed in owed_by_all
         if owed.asset == "ditto_credits"
-        and states[owed.obligation_id].state not in ("confirmed", "retained")
+        and states[owed.obligation_id].state not in DITTO_ACCOUNT_LOOKUP_SKIP_STATES
     ]
     ditto_accounts = await resolve_bounty_ditto_accounts_batch(
         session, pairs=credit_pairs
@@ -969,7 +970,11 @@ async def _claim_view(
                 ditto_account=ditto_accounts.get(
                     (obligation.payee_coldkey, claim.hotkey)
                 ),
-                ditto_account_resolved=True,
+                ditto_account_resolved=(
+                    obligation.asset != "ditto_credits"
+                    or states[obligation.obligation_id].state
+                    not in DITTO_ACCOUNT_LOOKUP_SKIP_STATES
+                ),
             )
             for obligation in obligations
         ],

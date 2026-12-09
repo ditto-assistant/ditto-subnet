@@ -33,8 +33,8 @@ from ditto.api_models.bounty import (
 )
 from ditto.db.models import ColdkeyDittoLink, MinerDittoLink
 from ditto.db.queries.miner_ditto_links import (
-    get_active_coldkey_link,
-    get_active_link,
+    is_hotkey_link_coldkey_mismatch,
+    resolve_ditto_account_for_coldkey,
 )
 
 if TYPE_CHECKING:
@@ -97,24 +97,31 @@ async def resolve_bounty_ditto_account(
 ) -> ResolvedBountyDittoAccount | None:
     """Resolve the verified Ditto account for a ``ditto_credits`` payout.
 
-    Prefers an active ``ColdkeyDittoLink`` for ``payee_coldkey``. Falls back to
-    an active ``MinerDittoLink`` for ``claim_hotkey`` ONLY when finalized chain
-    state confirms ``Owner(claim_hotkey) == payee_coldkey``. Never trusts an
-    unverified hotkey claim or a stale ``miner_ditto_links.miner_coldkey``.
+    Delegates to the canonical coldkey/hotkey resolver in
+    ``ditto.db.queries.miner_ditto_links``:
+    1. Prefers an active ``ColdkeyDittoLink`` for ``payee_coldkey``.
+    2. Falls back to an active ``MinerDittoLink`` for ``claim_hotkey`` ONLY when
+       finalized chain state confirms ``Owner(claim_hotkey) == payee_coldkey``
+       AND the hotkey link's recorded ``miner_coldkey`` does not conflict with
+       ``payee_coldkey`` (fail-closed coldkey-swap guard).
     """
-    ck_link = await get_active_coldkey_link(session, coldkey=payee_coldkey)
-    if ck_link is not None:
-        return ResolvedBountyDittoAccount(
-            ditto_user_id=ck_link.ditto_user_id, source="coldkey"
-        )
-    if finalized_owner_coldkey is None or finalized_owner_coldkey != payee_coldkey:
+    verified_hotkeys = (
+        (claim_hotkey,)
+        if finalized_owner_coldkey is not None
+        and finalized_owner_coldkey == payee_coldkey
+        else ()
+    )
+    resolved = await resolve_ditto_account_for_coldkey(
+        session,
+        payee_coldkey,
+        verified_hotkeys=verified_hotkeys,
+    )
+    if resolved is None:
         return None
-    hk_link = await get_active_link(session, hotkey=claim_hotkey)
-    if hk_link is not None:
-        return ResolvedBountyDittoAccount(
-            ditto_user_id=hk_link.ditto_user_id, source="hotkey"
-        )
-    return None
+    return ResolvedBountyDittoAccount(
+        ditto_user_id=resolved.ditto_user_id,
+        source=resolved.source,
+    )
 
 
 async def resolve_bounty_ditto_accounts_batch(
@@ -126,8 +133,9 @@ async def resolve_bounty_ditto_accounts_batch(
 
     ``pairs`` is a list of ``(payee_coldkey, claim_hotkey)`` tuples. Read views
     use this to surface operator- and miner-visible readiness / hold status
-    without per-row queries or chain RPCs; dispatch always re-verifies finalized
-    chain ownership via :func:`resolve_bounty_ditto_account`.
+    without per-row queries or chain RPCs, applying the same fail-closed
+    coldkey-swap guard as canonical resolution; dispatch always re-verifies
+    finalized chain ownership via :func:`resolve_bounty_ditto_account`.
     """
     if not pairs:
         return {}
@@ -144,10 +152,10 @@ async def resolve_bounty_ditto_accounts_batch(
     unresolved_hotkeys = sorted(
         {hotkey for coldkey, hotkey in pairs if coldkey not in coldkey_links}
     )
-    hotkey_links: dict[str, str] = {}
+    hotkey_links: dict[str, MinerDittoLink] = {}
     if unresolved_hotkeys:
         hotkey_links = {
-            row.miner_hotkey: row.ditto_user_id
+            row.miner_hotkey: row
             for row in await session.scalars(
                 select(MinerDittoLink).where(
                     MinerDittoLink.miner_hotkey.in_(unresolved_hotkeys),
@@ -161,10 +169,14 @@ async def resolve_bounty_ditto_accounts_batch(
             resolved[(coldkey, hotkey)] = ResolvedBountyDittoAccount(
                 ditto_user_id=coldkey_links[coldkey], source="coldkey"
             )
-        elif hotkey in hotkey_links:
-            resolved[(coldkey, hotkey)] = ResolvedBountyDittoAccount(
-                ditto_user_id=hotkey_links[hotkey], source="hotkey"
-            )
+        else:
+            hk_link = hotkey_links.get(hotkey)
+            if hk_link is not None and not is_hotkey_link_coldkey_mismatch(
+                hk_link, coldkey
+            ):
+                resolved[(coldkey, hotkey)] = ResolvedBountyDittoAccount(
+                    ditto_user_id=hk_link.ditto_user_id, source="hotkey"
+                )
     return resolved
 
 
@@ -214,6 +226,10 @@ def _classify_grant_payload(
         if isinstance(val, str) and val.strip():
             err = _truncate(val)
             break
+    raw_error = payload.get("error")
+    has_explicit_error = (isinstance(raw_error, str) and bool(raw_error.strip())) or (
+        raw_error is not None and not isinstance(raw_error, str) and bool(raw_error)
+    )
 
     if status in _PENDING_STATUSES:
         return TransferOutcome(
@@ -225,7 +241,14 @@ def _classify_grant_payload(
         )
     if status == "expired":
         return TransferOutcome("expired", error_detail=err or "credit grant expired")
-    if status in _CONFIRMED_STATUSES or (status is None and allow_implicit_confirmed):
+    if has_explicit_error:
+        return TransferOutcome(
+            "uncertain",
+            error_detail=err or "credit grant response contained an error field",
+        )
+    if status in _CONFIRMED_STATUSES or (
+        status is None and allow_implicit_confirmed and err is None
+    ):
         if receipt is not None:
             return TransferOutcome("confirmed", external_receipt=receipt)
         return TransferOutcome(
@@ -234,7 +257,27 @@ def _classify_grant_payload(
         )
     return TransferOutcome(
         "uncertain",
-        error_detail=f"unrecognized credit grant status: {status!r}",
+        error_detail=err or f"unrecognized credit grant status: {status!r}",
+    )
+
+
+def _is_permanent_not_found_attestation(
+    payload: object, *, expected_idempotency_key: str
+) -> bool:
+    """True only when a 404 body explicitly attests permanent non-existence.
+
+    Abandoning on a bare HTTP 404 is unsafe if a route is missing, a proxy
+    returns 404, or a backend expires idempotency records: retrying in round
+    n+1 under a fresh key could double-pay a previously confirmed grant.
+    """
+    if not isinstance(payload, dict):
+        return False
+    raw_status = payload.get("status")
+    status = raw_status.strip().lower() if isinstance(raw_status, str) else None
+    return (
+        status == "not_found"
+        and payload.get("idempotency_key") == expected_idempotency_key
+        and payload.get("permanent_record") is True
     )
 
 
@@ -423,16 +466,42 @@ class DittoCreditsBountyTransferExecutor:
             )
 
         if response.status_code == 404:
+            try:
+                not_found_payload: object = response.json()
+            except ValueError:
+                not_found_payload = None
+            permanently_absent = _is_permanent_not_found_attestation(
+                not_found_payload, expected_idempotency_key=idempotency_key
+            )
             if manual_outcome is not None:
+                if not permanently_absent:
+                    raise HTTPException(
+                        409,
+                        "cannot abandon transfer on bare HTTP 404: credit grant "
+                        "API must explicitly attest permanent non-existence "
+                        "(status='not_found', matching idempotency_key, "
+                        "permanent_record=true) before abandonment",
+                    )
                 return TransferOutcome(
                     manual_outcome,
-                    error_detail="abandoned after credit grant API confirmed 404",
+                    error_detail=(
+                        "abandoned after credit grant API attested permanent "
+                        "non-existence (404)"
+                    ),
+                )
+            if permanently_absent:
+                return TransferOutcome(
+                    "uncertain",
+                    error_detail=(
+                        "credit grant permanently not found (404 attested); "
+                        "verify and abandon with manual_outcome if confirmed not sent"
+                    ),
                 )
             return TransferOutcome(
                 "uncertain",
                 error_detail=(
-                    "credit grant not found (404); verify and abandon with "
-                    "manual_outcome if confirmed not sent"
+                    "credit grant lookup returned bare 404 without permanent_record "
+                    "attestation; transfer stays uncertain and cannot be abandoned"
                 ),
             )
 

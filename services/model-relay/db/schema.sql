@@ -2380,12 +2380,13 @@ CREATE TABLE public.bounty_transfers (
     abandon_scan_through_block bigint,
     asset text DEFAULT 'alpha'::text NOT NULL,
     payee_ditto_user_id text,
+    ditto_link_source text,
     idempotency_key text,
     external_receipt text,
     error_detail text,
     CONSTRAINT ck_bounty_transfers_bounty_transfers_abandon_scan_block_55bc CHECK (((abandon_scan_through_block IS NULL) OR (abandon_scan_through_block > 0))),
     CONSTRAINT ck_bounty_transfers_bounty_transfers_dispatched_block_positive CHECK (((dispatched_block_number IS NULL) OR (dispatched_block_number > 0))),
-    CONSTRAINT ck_bounty_transfers_transfer CHECK (((state = ANY (ARRAY['dispatched'::text, 'confirmed'::text, 'failed'::text, 'expired'::text, 'uncertain'::text])) AND (round > 0) AND (asset = ANY (ARRAY['alpha'::text, 'ditto_credits'::text])) AND ((state = ANY (ARRAY['dispatched'::text, 'uncertain'::text])) = (settled_at IS NULL)) AND (((asset = 'alpha'::text) AND ((state = 'confirmed'::text) = (block_hash IS NOT NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((block_hash IS NULL) = (block_number IS NULL)) AND (payee_ditto_user_id IS NULL) AND (idempotency_key IS NULL) AND (external_receipt IS NULL)) OR ((asset = 'ditto_credits'::text) AND (block_hash IS NULL) AND (block_number IS NULL) AND (extrinsic_index IS NULL) AND (payee_ditto_user_id IS NOT NULL) AND ((length(payee_ditto_user_id) >= 1) AND (length(payee_ditto_user_id) <= 128)) AND (idempotency_key IS NOT NULL) AND ((length(idempotency_key) >= 8) AND (length(idempotency_key) <= 128)) AND ((state = 'confirmed'::text) = (external_receipt IS NOT NULL))))))
+    CONSTRAINT ck_bounty_transfers_transfer CHECK (((state = ANY (ARRAY['dispatched'::text, 'confirmed'::text, 'failed'::text, 'expired'::text, 'uncertain'::text])) AND (round > 0) AND (asset = ANY (ARRAY['alpha'::text, 'ditto_credits'::text])) AND ((state = ANY (ARRAY['dispatched'::text, 'uncertain'::text])) = (settled_at IS NULL)) AND (((asset = 'alpha'::text) AND ((state = 'confirmed'::text) = (block_hash IS NOT NULL)) AND ((block_hash IS NULL) = (extrinsic_index IS NULL)) AND ((block_hash IS NULL) = (block_number IS NULL)) AND (payee_ditto_user_id IS NULL) AND (ditto_link_source IS NULL) AND (idempotency_key IS NULL) AND (external_receipt IS NULL)) OR ((asset = 'ditto_credits'::text) AND (block_hash IS NULL) AND (block_number IS NULL) AND (extrinsic_index IS NULL) AND (payee_ditto_user_id IS NOT NULL) AND ((length(payee_ditto_user_id) >= 1) AND (length(payee_ditto_user_id) <= 128)) AND (ditto_link_source = ANY (ARRAY['coldkey'::text, 'hotkey'::text])) AND (idempotency_key IS NOT NULL) AND ((length(idempotency_key) >= 8) AND (length(idempotency_key) <= 128)) AND ((state = 'confirmed'::text) = (external_receipt IS NOT NULL))))))
 );
 
 
@@ -13582,7 +13583,7 @@ CREATE INDEX bounty_transfer_reconciliations_transfer_idx ON public.bounty_trans
 -- Name: bounty_transfers_idempotency_key_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX bounty_transfers_idempotency_key_idx ON public.bounty_transfers USING btree (idempotency_key) WHERE (idempotency_key IS NOT NULL);
+CREATE UNIQUE INDEX bounty_transfers_idempotency_key_idx ON public.bounty_transfers USING btree (idempotency_key) WHERE ((idempotency_key IS NOT NULL) AND (simulated = false));
 
 
 --

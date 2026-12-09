@@ -1201,13 +1201,21 @@ def parse_bounty_credits_config_from_env() -> DittoBountyCreditsConfig:
 
 
 def check_bounty_credits_config(config: DittoBountyCreditsConfig) -> None:
-    if config.grant_url is not None and (
-        not config.grant_url.startswith("https://")
-        and not config.grant_url.startswith("http://localhost")
-    ):
-        raise ApiServerConfigError(
-            "DITTO_BOUNTY_CREDITS_GRANT_URL must be an https URL"
-        )
+    if config.grant_url is not None:
+        try:
+            parsed = urlparse(config.grant_url)
+            local_http = parsed.scheme == "http" and parsed.hostname in {
+                "localhost",
+                "127.0.0.1",
+                "::1",
+            }
+            allowed = bool(parsed.hostname) and (parsed.scheme == "https" or local_http)
+        except ValueError:
+            allowed = False
+        if not allowed:
+            raise ApiServerConfigError(
+                "DITTO_BOUNTY_CREDITS_GRANT_URL must be an https URL"
+            )
     if not 1 <= config.timeout_seconds <= 60:
         raise ApiServerConfigError(
             "DITTO_BOUNTY_CREDITS_TIMEOUT_SECONDS must be between 1 and 60"

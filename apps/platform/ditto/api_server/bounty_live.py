@@ -501,3 +501,10 @@ class HybridBountyTransferExecutor:
                 )
             return self._live_credits
         return self._live
+
+    async def aclose(self) -> None:
+        """Close any sub-executor that owns an async client (e.g. credits HTTP pool)."""
+        for delegate in (self._simulated, self._live, self._live_credits):
+            closer = getattr(delegate, "aclose", None)
+            if callable(closer):
+                await closer()

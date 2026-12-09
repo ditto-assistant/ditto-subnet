@@ -1080,6 +1080,7 @@ async def dispatch_obligation(
         maker, chain, executor, obligation_id, body
     )
     payee_ditto_user_id: str | None = None
+    ditto_link_source: str | None = None
     idempotency_key: str | None = None
     async with maker() as session, session.begin():
         obligation, claim = await _locked_obligation(session, obligation_id)
@@ -1126,6 +1127,7 @@ async def dispatch_obligation(
                     "account; link coldkey or claim hotkey to Ditto and retry dispatch",
                 )
             payee_ditto_user_id = resolved.ditto_user_id
+            ditto_link_source = resolved.source
             idempotency_key = bounty_credit_idempotency_key(obligation_id, body.round)
         transfer = BountyTransfer(
             transfer_id=uuid4(),
@@ -1136,6 +1138,7 @@ async def dispatch_obligation(
             simulated=active_executor.simulated,
             state="dispatched",
             payee_ditto_user_id=payee_ditto_user_id,
+            ditto_link_source=ditto_link_source,
             idempotency_key=idempotency_key,
             dispatched_block_number=dispatched_block_number,
             actor=actor,

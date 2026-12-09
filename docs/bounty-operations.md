@@ -101,15 +101,82 @@ unchanged under `ditto-bounty-spec:v1`.
      and `dispatch_bounty_obligation` refuses with `409` without creating a
      transfer or failing the obligation. Once the contributor links their
      coldkey or hotkey to Ditto, dispatch the same approved round cleanly.
-- **Live configuration.** Live `ditto_credits` bounties require
-  `DITTO_BOUNTY_LIVE_FUNDING_ENABLED=true`, `DITTO_BOUNTY_CREDITS_ENABLED=true`,
-  `DITTO_BOUNTY_CREDITS_GRANT_URL`, and `DITTO_BOUNTY_CREDITS_API_TOKEN`
-  (missing URL/token fails closed with `503` before recording a transfer).
-  `DittoCreditsBountyTransferExecutor` sends deterministic per-round
-  `Idempotency-Key` (`bounty-credit:{obligation_id}:r{round}`), stores
-  `external_receipt`, and reconciles `uncertain` transfers via
-  `reconcile_bounty_transfer` (status lookup by idempotency key, or verified
-  abandonment with `manual_outcome` by a different operator).
+- **Live configuration (land-inactive by default).** Live `ditto_credits`
+  bounties ship **inactive** (`DITTO_BOUNTY_CREDITS_ENABLED=false`) and MUST
+  stay off in production until the matching Ditto backend service-token credits
+  grant endpoint and permanent idempotency-key store ship (see
+  [Ditto credits backend contract](#ditto-credits-backend-contract-prerequisite)
+  below). Rehearsal `ditto_credits` bounties work immediately with
+  `SimulatedTransferExecutor` and make no external calls. Enabling live payouts
+  requires `DITTO_BOUNTY_LIVE_FUNDING_ENABLED=true`,
+  `DITTO_BOUNTY_CREDITS_ENABLED=true`, `DITTO_BOUNTY_CREDITS_GRANT_URL` (HTTPS;
+  plaintext HTTP is restricted strictly to loopback hosts `localhost`,
+  `127.0.0.1`, and `::1`), and `DITTO_BOUNTY_CREDITS_API_TOKEN` (missing URL or
+  token fails closed with `503` before recording a transfer).
+
+### Ditto credits backend contract (prerequisite)
+
+No production Ditto backend route currently implements this service-token
+contract (the existing `POST /api/v5/admin/airdrop/credits/execute` route uses
+Firebase staff-admin auth and a two-step digest/confirmation flow). Keep
+`DITTO_BOUNTY_CREDITS_ENABLED=false` in production until a backend service
+implements **all** of the following invariants:
+
+1. **Auth & transport.** HTTPS endpoint (`DITTO_BOUNTY_CREDITS_GRANT_URL`)
+   authenticating Platform with a dedicated scoped Bearer service token
+   (`Authorization: Bearer <DITTO_BOUNTY_CREDITS_API_TOKEN>`).
+2. **Idempotent grant endpoint (`POST {DITTO_BOUNTY_CREDITS_GRANT_URL}`).**
+   - Headers: `Authorization: Bearer <token>`,
+     `Idempotency-Key: bounty-credit:{obligation_id}:r{round}`,
+     `Content-Type: application/json`, `Accept: application/json`.
+   - Request body:
+     ```json
+     {
+       "idempotency_key": "bounty-credit:<obligation_id>:r<round>",
+       "user_id": "<ditto_user_id>",
+       "amount_credits": 50000000,
+       "unit": "credit",
+       "source": "sn118_bounty",
+       "reference": {
+         "bounty_id": "<uuid>",
+         "claim_id": "<uuid>",
+         "obligation_id": "<uuid>",
+         "transfer_id": "<uuid>",
+         "payee_coldkey": "<ss58>"
+       }
+     }
+     ```
+   - Response (`200`/`201`): JSON object carrying `status`
+     (`confirmed` | `settled` | `completed` | `granted` | `pending` |
+     `processing` | `uncertain` | `failed` | `rejected` | `expired`) and a
+     non-empty receipt string (`receipt_id`, `grant_id`, `transaction_id`, or
+     `id`, 1–256 chars) whenever confirmed. Any non-empty `error` field, or a
+     missing `status` paired with an error/message/detail field, fails closed to
+     `uncertain`. `400`/`404`/`422` map to terminal `failed`; `5xx`, timeouts,
+     and non-JSON `2xx` responses stay `uncertain` for reconciliation.
+3. **Status lookup endpoint (`GET {DITTO_BOUNTY_CREDITS_GRANT_URL}/{idempotency_key}`).**
+   - Header: `Authorization: Bearer <token>`, `Accept: application/json`.
+   - `200`: same status/receipt JSON object as `POST`.
+   - `404` permanent non-existence attestation (required for abandonment):
+     ```json
+     {
+       "status": "not_found",
+       "idempotency_key": "bounty-credit:<obligation_id>:r<round>",
+       "permanent_record": true
+     }
+     ```
+4. **Permanent idempotency invariant (double-payout prevention).**
+   - The backend MUST reserve `idempotency_key` in the **same database
+     transaction** as the credit ledger write.
+   - Idempotency records MUST **never expire** (no TTL / eviction).
+   - `GET {grant_url}/{key}` MUST emit `404` with `status="not_found"`, the
+     exact `idempotency_key`, and `permanent_record: true` **only** when the
+     backend permanently guarantees that `idempotency_key` was never committed
+     and will never be committed later.
+   - Platform refuses to abandon a transfer on any bare `404` (missing route,
+     proxy 404, or a backend without `permanent_record: true`), returning `409`
+     and keeping the transfer `uncertain` so a second operator can never open
+     round `n+1` over an expired idempotency record.
 
 ## Record the evaluation
 

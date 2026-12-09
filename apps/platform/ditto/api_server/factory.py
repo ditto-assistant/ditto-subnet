@@ -675,6 +675,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             # Built with the app (tests swap it); its pooled public lookup
             # client closes with the process.
             stack.push_async_callback(app.state.github_link.aclose)
+            bounty_executor = getattr(app.state, "bounty_transfer_executor", None)
+            bounty_executor_aclose = getattr(bounty_executor, "aclose", None)
+            if callable(bounty_executor_aclose):
+                stack.push_async_callback(bounty_executor_aclose)
             if run_background_tasks:
                 await validator_names.start(app.state.session_maker)
             elif _process_role() == PLATFORM_ROLE:

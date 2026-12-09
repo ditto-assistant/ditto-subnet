@@ -22374,6 +22374,8 @@ export interface components {
              * Format: date-time
              */
             dispatched_at: string;
+            /** Ditto Link Source */
+            ditto_link_source?: ("coldkey" | "hotkey") | null;
             /** Error Detail */
             error_detail?: string | null;
             /** External Receipt */

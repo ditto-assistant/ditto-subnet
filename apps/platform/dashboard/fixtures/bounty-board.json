@@ -1,7 +1,7 @@
 {
   "items": [
     {
-      "bounty_id": "905c5a46-a986-4950-b3ea-9c0b7b7c9379",
+      "bounty_id": "4108bbfa-7bee-4864-a422-4629933c2692",
       "repo": "ditto-assistant/ditto-subnet",
       "issue": 2943,
       "title": "Fixture: document the contributor flow",
@@ -28,11 +28,11 @@
       "reviews_overdue": 0,
       "awarded_alpha_rao": 0,
       "awarded_credits": 0,
-      "published_at": "2026-12-09T17:05:08.524824Z",
-      "updated_at": "2026-12-09T17:05:08.524824Z"
+      "published_at": "2026-12-09T18:07:27.380282Z",
+      "updated_at": "2026-12-09T18:07:27.380282Z"
     },
     {
-      "bounty_id": "05aa98bd-8234-4fbe-8c4e-eabaeb0a8429",
+      "bounty_id": "5e88cc8c-2c2e-44e9-aaad-0daad983ab0c",
       "repo": "ditto-assistant/ditto-subnet",
       "issue": 2942,
       "title": "Fixture: build the public bounty board",
@@ -59,8 +59,8 @@
       "reviews_overdue": 0,
       "awarded_alpha_rao": 40000000000,
       "awarded_credits": 0,
-      "published_at": "2026-12-09T17:05:08.212428Z",
-      "updated_at": "2026-12-09T17:05:08.212428Z"
+      "published_at": "2026-12-09T18:07:27.049778Z",
+      "updated_at": "2026-12-09T18:07:27.049778Z"
     }
   ],
   "total": 2,

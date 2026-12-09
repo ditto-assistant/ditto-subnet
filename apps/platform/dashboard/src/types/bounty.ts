@@ -231,6 +231,7 @@ export interface BountyTransferView {
   external_receipt?: string | null;
   idempotency_key?: string | null;
   payee_ditto_user_id?: string | null;
+  ditto_link_source?: BountyDittoLinkSource | null;
   error_detail?: string | null;
   simulated: boolean;
   dispatched_at: string;

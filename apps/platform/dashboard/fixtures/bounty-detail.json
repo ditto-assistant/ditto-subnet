@@ -1,6 +1,6 @@
 {
   "summary": {
-    "bounty_id": "05aa98bd-8234-4fbe-8c4e-eabaeb0a8429",
+    "bounty_id": "5e88cc8c-2c2e-44e9-aaad-0daad983ab0c",
     "repo": "ditto-assistant/ditto-subnet",
     "issue": 2942,
     "title": "Fixture: build the public bounty board",
@@ -27,8 +27,8 @@
     "reviews_overdue": 0,
     "awarded_alpha_rao": 40000000000,
     "awarded_credits": 0,
-    "published_at": "2026-12-09T17:05:08.212428Z",
-    "updated_at": "2026-12-09T17:05:08.212428Z"
+    "published_at": "2026-12-09T18:07:27.049778Z",
+    "updated_at": "2026-12-09T18:07:27.049778Z"
   },
   "revisions": [
     {
@@ -55,29 +55,29 @@
         "fee_escrow_coldkey": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
         "fee_escrow_hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
       },
-      "published_at": "2026-12-09T17:05:08.212428Z"
+      "published_at": "2026-12-09T18:07:27.049778Z"
     }
   ],
   "rounds": [
     {
       "round": 1,
       "opened_revision": 1,
-      "opened_at": "2026-12-09T17:05:08.212428Z"
+      "opened_at": "2026-12-09T18:07:27.049778Z"
     }
   ],
   "slots": [
     {
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
       "round": 1,
       "position": 1,
       "status": "accepted",
-      "status_changed_at": "2026-12-09T17:05:08.345284Z",
+      "status_changed_at": "2026-12-09T18:07:27.186549Z",
       "hold_expires_at": null,
       "deadline_at": null,
       "review_due_at": null,
       "review_overdue": false,
       "claimant": {
-        "claim_id": "d36ed0af-2490-4617-be10-e61a07089ac3",
+        "claim_id": "2969f604-1681-49ae-abb9-8120de3c969c",
         "hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
         "payee_coldkey": "5FWfU64fUQG6iZGcxDEHfBSagweCcaFVbi3wgNBFkmFoZcNg",
         "github_login": "alice-dev",
@@ -85,17 +85,17 @@
       }
     },
     {
-      "slot_id": "956d191f-e47e-48bd-9810-991f53dfd35c",
+      "slot_id": "63dae870-fe62-4e3d-bc66-381dbd3d87bb",
       "round": 1,
       "position": 2,
       "status": "rejected",
-      "status_changed_at": "2026-12-09T17:05:08.405209Z",
+      "status_changed_at": "2026-12-09T18:07:27.250000Z",
       "hold_expires_at": null,
       "deadline_at": null,
       "review_due_at": null,
       "review_overdue": false,
       "claimant": {
-        "claim_id": "dc8636a3-ed0d-4475-8056-6540c56e4096",
+        "claim_id": "1ef267e3-2ead-443d-a077-19c68d663c5c",
         "hotkey": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
         "payee_coldkey": "5DRUZLgg59jWvH6nV1UCAUuYagfNyB9kpxzGykiA12TXr4nc",
         "github_login": "bob-dev",
@@ -103,17 +103,17 @@
       }
     },
     {
-      "slot_id": "16275fb9-df8f-4341-99cf-2c7ae64e5d48",
+      "slot_id": "decd29af-d89a-402c-b1b4-3e2b9b44ca61",
       "round": 1,
       "position": 3,
       "status": "claimed",
-      "status_changed_at": "2026-12-09T17:05:08.450712Z",
+      "status_changed_at": "2026-12-09T18:07:27.299647Z",
       "hold_expires_at": null,
-      "deadline_at": "2026-12-14T17:05:08.450712Z",
+      "deadline_at": "2026-12-14T18:07:27.299647Z",
       "review_due_at": null,
       "review_overdue": false,
       "claimant": {
-        "claim_id": "b949cf86-def4-405e-b2bc-a7a22dd38f03",
+        "claim_id": "342ec619-9d2e-409d-ad40-98b4ca098513",
         "hotkey": "5E4p1GhM2Ktk1MBtkhUSm2NwwTbVR95krSWDHLahLtRn7JrD",
         "payee_coldkey": "5EALFU5zdK5Y8w32gxLrBnkaUnh7Dy8yu55jAwJnLTQpNmvh",
         "github_login": "carol-dev",
@@ -129,7 +129,7 @@
       "round": null,
       "slot_id": null,
       "claim_id": null,
-      "recorded_at": "2026-12-09T17:05:08.212428Z"
+      "recorded_at": "2026-12-09T18:07:27.049778Z"
     },
     {
       "event_id": 2,
@@ -138,214 +138,214 @@
       "round": 1,
       "slot_id": null,
       "claim_id": null,
-      "recorded_at": "2026-12-09T17:05:08.212428Z"
+      "recorded_at": "2026-12-09T18:07:27.049778Z"
     },
     {
       "event_id": 3,
       "kind": "slot_held",
       "revision": 1,
       "round": 1,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "e7b0d2b5-d6a8-4d6f-abb8-2e6bde76f25c",
-      "recorded_at": "2026-12-09T17:05:08.246915Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "58b3ac4e-22a3-4706-8d75-d74c9bb1bb50",
+      "recorded_at": "2026-12-09T18:07:27.085695Z"
     },
     {
       "event_id": 4,
       "kind": "slot_claimed",
       "revision": 1,
       "round": 1,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "e7b0d2b5-d6a8-4d6f-abb8-2e6bde76f25c",
-      "recorded_at": "2026-12-09T17:05:08.268795Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "58b3ac4e-22a3-4706-8d75-d74c9bb1bb50",
+      "recorded_at": "2026-12-09T18:07:27.109324Z"
     },
     {
       "event_id": 5,
       "kind": "withdrawn",
       "revision": 1,
       "round": 1,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "e7b0d2b5-d6a8-4d6f-abb8-2e6bde76f25c",
-      "recorded_at": "2026-12-09T17:05:08.279865Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "58b3ac4e-22a3-4706-8d75-d74c9bb1bb50",
+      "recorded_at": "2026-12-09T18:07:27.120647Z"
     },
     {
       "event_id": 6,
       "kind": "fee_retained",
       "revision": 1,
       "round": 1,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "e7b0d2b5-d6a8-4d6f-abb8-2e6bde76f25c",
-      "recorded_at": "2026-12-09T17:05:08.292279Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "58b3ac4e-22a3-4706-8d75-d74c9bb1bb50",
+      "recorded_at": "2026-12-09T18:07:27.132919Z"
     },
     {
       "event_id": 7,
       "kind": "slot_reopened",
       "revision": 1,
       "round": 1,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "e7b0d2b5-d6a8-4d6f-abb8-2e6bde76f25c",
-      "recorded_at": "2026-12-09T17:05:08.292279Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "58b3ac4e-22a3-4706-8d75-d74c9bb1bb50",
+      "recorded_at": "2026-12-09T18:07:27.132919Z"
     },
     {
       "event_id": 8,
       "kind": "slot_held",
       "revision": 1,
       "round": 1,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "d36ed0af-2490-4617-be10-e61a07089ac3",
-      "recorded_at": "2026-12-09T17:05:08.313038Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "2969f604-1681-49ae-abb9-8120de3c969c",
+      "recorded_at": "2026-12-09T18:07:27.154462Z"
     },
     {
       "event_id": 9,
       "kind": "slot_claimed",
       "revision": 1,
       "round": 1,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "d36ed0af-2490-4617-be10-e61a07089ac3",
-      "recorded_at": "2026-12-09T17:05:08.325303Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "2969f604-1681-49ae-abb9-8120de3c969c",
+      "recorded_at": "2026-12-09T18:07:27.166925Z"
     },
     {
       "event_id": 10,
       "kind": "submitted",
       "revision": 1,
       "round": 1,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "d36ed0af-2490-4617-be10-e61a07089ac3",
-      "recorded_at": "2026-12-09T17:05:08.333574Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "2969f604-1681-49ae-abb9-8120de3c969c",
+      "recorded_at": "2026-12-09T18:07:27.174845Z"
     },
     {
       "event_id": 11,
       "kind": "fee_refund_owed",
       "revision": 1,
       "round": 1,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "d36ed0af-2490-4617-be10-e61a07089ac3",
-      "recorded_at": "2026-12-09T17:05:08.345284Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "2969f604-1681-49ae-abb9-8120de3c969c",
+      "recorded_at": "2026-12-09T18:07:27.186549Z"
     },
     {
       "event_id": 12,
       "kind": "accepted",
       "revision": 1,
       "round": 1,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "d36ed0af-2490-4617-be10-e61a07089ac3",
-      "recorded_at": "2026-12-09T17:05:08.345284Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "2969f604-1681-49ae-abb9-8120de3c969c",
+      "recorded_at": "2026-12-09T18:07:27.186549Z"
     },
     {
       "event_id": 13,
       "kind": "slot_held",
       "revision": 1,
       "round": 1,
-      "slot_id": "956d191f-e47e-48bd-9810-991f53dfd35c",
-      "claim_id": "dc8636a3-ed0d-4475-8056-6540c56e4096",
-      "recorded_at": "2026-12-09T17:05:08.367832Z"
+      "slot_id": "63dae870-fe62-4e3d-bc66-381dbd3d87bb",
+      "claim_id": "1ef267e3-2ead-443d-a077-19c68d663c5c",
+      "recorded_at": "2026-12-09T18:07:27.209214Z"
     },
     {
       "event_id": 14,
       "kind": "slot_claimed",
       "revision": 1,
       "round": 1,
-      "slot_id": "956d191f-e47e-48bd-9810-991f53dfd35c",
-      "claim_id": "dc8636a3-ed0d-4475-8056-6540c56e4096",
-      "recorded_at": "2026-12-09T17:05:08.384684Z"
+      "slot_id": "63dae870-fe62-4e3d-bc66-381dbd3d87bb",
+      "claim_id": "1ef267e3-2ead-443d-a077-19c68d663c5c",
+      "recorded_at": "2026-12-09T18:07:27.227782Z"
     },
     {
       "event_id": 15,
       "kind": "submitted",
       "revision": 1,
       "round": 1,
-      "slot_id": "956d191f-e47e-48bd-9810-991f53dfd35c",
-      "claim_id": "dc8636a3-ed0d-4475-8056-6540c56e4096",
-      "recorded_at": "2026-12-09T17:05:08.393987Z"
+      "slot_id": "63dae870-fe62-4e3d-bc66-381dbd3d87bb",
+      "claim_id": "1ef267e3-2ead-443d-a077-19c68d663c5c",
+      "recorded_at": "2026-12-09T18:07:27.238039Z"
     },
     {
       "event_id": 16,
       "kind": "rejected",
       "revision": 1,
       "round": 1,
-      "slot_id": "956d191f-e47e-48bd-9810-991f53dfd35c",
-      "claim_id": "dc8636a3-ed0d-4475-8056-6540c56e4096",
-      "recorded_at": "2026-12-09T17:05:08.405209Z"
+      "slot_id": "63dae870-fe62-4e3d-bc66-381dbd3d87bb",
+      "claim_id": "1ef267e3-2ead-443d-a077-19c68d663c5c",
+      "recorded_at": "2026-12-09T18:07:27.250000Z"
     },
     {
       "event_id": 17,
       "kind": "appeal_filed",
       "revision": 1,
       "round": 1,
-      "slot_id": "956d191f-e47e-48bd-9810-991f53dfd35c",
-      "claim_id": "dc8636a3-ed0d-4475-8056-6540c56e4096",
-      "recorded_at": "2026-12-09T17:05:08.424005Z"
+      "slot_id": "63dae870-fe62-4e3d-bc66-381dbd3d87bb",
+      "claim_id": "1ef267e3-2ead-443d-a077-19c68d663c5c",
+      "recorded_at": "2026-12-09T18:07:27.270795Z"
     },
     {
       "event_id": 18,
       "kind": "slot_held",
       "revision": 1,
       "round": 1,
-      "slot_id": "16275fb9-df8f-4341-99cf-2c7ae64e5d48",
-      "claim_id": "b949cf86-def4-405e-b2bc-a7a22dd38f03",
-      "recorded_at": "2026-12-09T17:05:08.439366Z"
+      "slot_id": "decd29af-d89a-402c-b1b4-3e2b9b44ca61",
+      "claim_id": "342ec619-9d2e-409d-ad40-98b4ca098513",
+      "recorded_at": "2026-12-09T18:07:27.286877Z"
     },
     {
       "event_id": 19,
       "kind": "slot_claimed",
       "revision": 1,
       "round": 1,
-      "slot_id": "16275fb9-df8f-4341-99cf-2c7ae64e5d48",
-      "claim_id": "b949cf86-def4-405e-b2bc-a7a22dd38f03",
-      "recorded_at": "2026-12-09T17:05:08.450712Z"
+      "slot_id": "decd29af-d89a-402c-b1b4-3e2b9b44ca61",
+      "claim_id": "342ec619-9d2e-409d-ad40-98b4ca098513",
+      "recorded_at": "2026-12-09T18:07:27.299647Z"
     },
     {
       "event_id": 20,
       "kind": "award_recorded",
       "revision": 1,
       "round": 1,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "d36ed0af-2490-4617-be10-e61a07089ac3",
-      "recorded_at": "2026-12-09T17:05:08.465663Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "2969f604-1681-49ae-abb9-8120de3c969c",
+      "recorded_at": "2026-12-09T18:07:27.315463Z"
     },
     {
       "event_id": 21,
       "kind": "obligation_approved",
       "revision": 1,
       "round": null,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "d36ed0af-2490-4617-be10-e61a07089ac3",
-      "recorded_at": "2026-12-09T17:05:08.478042Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "2969f604-1681-49ae-abb9-8120de3c969c",
+      "recorded_at": "2026-12-09T18:07:27.328958Z"
     },
     {
       "event_id": 22,
       "kind": "transfer_dispatched",
       "revision": 1,
       "round": null,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "d36ed0af-2490-4617-be10-e61a07089ac3",
-      "recorded_at": "2026-12-09T17:05:08.488943Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "2969f604-1681-49ae-abb9-8120de3c969c",
+      "recorded_at": "2026-12-09T18:07:27.341057Z"
     },
     {
       "event_id": 23,
       "kind": "transfer_confirmed",
       "revision": 1,
       "round": null,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "d36ed0af-2490-4617-be10-e61a07089ac3",
-      "recorded_at": "2026-12-09T17:05:08.493391Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "2969f604-1681-49ae-abb9-8120de3c969c",
+      "recorded_at": "2026-12-09T18:07:27.346065Z"
     },
     {
       "event_id": 24,
       "kind": "obligation_approved",
       "revision": 1,
       "round": null,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "d36ed0af-2490-4617-be10-e61a07089ac3",
-      "recorded_at": "2026-12-09T17:05:08.501669Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "2969f604-1681-49ae-abb9-8120de3c969c",
+      "recorded_at": "2026-12-09T18:07:27.354962Z"
     },
     {
       "event_id": 25,
       "kind": "fact_recorded",
       "revision": 1,
       "round": 1,
-      "slot_id": "6f022649-b16c-448c-ba9e-ec07afe4cb6b",
-      "claim_id": "d36ed0af-2490-4617-be10-e61a07089ac3",
-      "recorded_at": "2026-12-09T17:05:08.510713Z"
+      "slot_id": "7c9ea322-0ee2-46eb-b3f7-fbfb4a52b895",
+      "claim_id": "2969f604-1681-49ae-abb9-8120de3c969c",
+      "recorded_at": "2026-12-09T18:07:27.365190Z"
     }
   ]
 }

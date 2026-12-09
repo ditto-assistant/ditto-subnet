@@ -421,3 +421,44 @@ def test_ditto_credits_confirmations_and_request_validation():
         )
     with pytest.raises(ValidationError):
         BountyTerms.model_validate({**TERMS, "reward_pool_credits": MAX_CREDITS + 1})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"payout_asset": "alpha", "reward_pool_credits": 0},
+        {"payout_asset": "alpha", "reward_pool_credits": 100},
+        {
+            "payout_asset": "ditto_credits",
+            "reward_pool_alpha_rao": 100,
+            "reward_pool_credits": 500,
+        },
+        {
+            "payout_asset": "ditto_credits",
+            "reward_pool_alpha_rao": 0,
+            "reward_pool_credits": None,
+        },
+        {"payout_asset": "ditto_credits", "reward_pool_alpha_rao": 0},
+    ],
+)
+def test_terms_reject_conflicting_payout_asset_pools(change):
+    with pytest.raises(ValidationError):
+        BountyTerms.model_validate({**TERMS, **change})
+
+
+def test_terms_accept_single_asset_pools():
+    alpha_terms = BountyTerms.model_validate(TERMS)
+    assert alpha_terms.payout_asset == "alpha"
+    assert alpha_terms.reward_pool_credits is None
+
+    credits_terms = BountyTerms.model_validate(
+        {
+            **TERMS,
+            "payout_asset": "ditto_credits",
+            "reward_pool_alpha_rao": 0,
+            "reward_pool_credits": 0,
+        }
+    )
+    assert credits_terms.payout_asset == "ditto_credits"
+    assert credits_terms.reward_pool_alpha_rao == 0
+    assert credits_terms.reward_pool_credits == 0
