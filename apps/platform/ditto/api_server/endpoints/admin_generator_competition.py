@@ -22,10 +22,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from ditto.api_models.admin_artifact_download import AdminArchiveChunk
 from ditto.api_models.benchmark_contract import benchmark_contract
 from ditto.api_models.generator import (
+    CLEAR_COPY_HOLD_CONFIRMATION,
     PROBE_ROTATION_CONFIRMATION,
     REINSTATE_SUBMISSION_CONFIRMATION,
     REJECT_SUBMISSION_CONFIRMATION,
@@ -43,12 +45,18 @@ from ditto.api_models.generator import (
     AdminGeneratorSubmissionActionRequest,
     AdminGeneratorSubmissionDetail,
     AdminGeneratorSubmissionListResponse,
+    AdminGeneratorUnreleasedCopyCoverage,
+    AdminGeneratorUnreleasedCopyIndex,
+    AdminGeneratorUnreleasedCopySignal,
+    AdminGeneratorUnreleasedCopySignalList,
+    AdminGeneratorUnreleasedCopySummary,
     EffectiveGeneratorSettings,
     GeneratorCaseVerdictView,
     GeneratorProbeEpochView,
     GeneratorPromotionCandidate,
     GeneratorScorerHeartbeatView,
     GeneratorSettingsRevision,
+    GeneratorUnreleasedCopyEvaluation,
     generator_settings_confirmation,
 )
 from ditto.api_server.admin_artifact_download import (
@@ -80,6 +88,7 @@ from ditto.api_server.generator_scorer_capability import (
     live_scorer,
     refusal,
 )
+from ditto.api_server.generator_unreleased_copy import SIGNAL_VERSION
 from ditto.api_server.source_inspect import (
     MAX_READ_LINES,
     MAX_SEARCH_CONTEXT,
@@ -90,11 +99,13 @@ from ditto.api_server.source_inspect import (
 )
 from ditto.db.models import GeneratorCompetitionSettingsRevision as RevisionRow
 from ditto.db.models import (
+    GeneratorDistinctiveItems,
     GeneratorOperatorAction,
     GeneratorProbeEpoch,
     GeneratorRound,
     GeneratorRoundCaseVerdict,
     GeneratorSubmission,
+    GeneratorUnreleasedCopySignal,
 )
 from ditto.db.queries.artifact_fetch_audit import (
     ENDPOINT_ADMIN_GENERATOR_SOURCE_ARCHIVE,
@@ -107,6 +118,7 @@ from ditto.db.queries.generator import (
     abandon_run,
     case_status_counts,
     clear_lease,
+    current_probe_epoch,
     get_run,
     get_submission,
     insert_generator_settings_revision,
@@ -122,6 +134,12 @@ from ditto.db.queries.generator import (
     rotate_probe_epoch,
     submission_counts_by_status,
     supersede_active,
+)
+from ditto.db.queries.generator_unreleased_copy import (
+    generator_index_coverage,
+    generator_signal_payload,
+    list_generator_signals,
+    score_generator_signal,
 )
 from ditto.generator_archive import ArchiveRejected, inspect_archive
 
@@ -425,6 +443,10 @@ async def admin_submission_detail(
         ],
         operator_ruling=ruling,
         reinstate_blockers=blockers,
+        copy_hold_reason=row.copy_hold_reason,
+        copy_hold_matched_submission_id=row.copy_hold_matched_submission_id,
+        copy_hold_cleared_at=row.copy_hold_cleared_at,
+        copy_hold_cleared_by=row.copy_hold_cleared_by,
     )
 
 
@@ -880,6 +902,246 @@ async def reject_submission(
     )
     await session.commit()
     return await admin_submission_detail(submission_id, _admin, session)
+
+
+@router.post(
+    "/submissions/{submission_id}/clear-copy-hold",
+    response_model=AdminGeneratorSubmissionDetail,
+)
+async def clear_submission_copy_hold(
+    submission_id: UUID,
+    payload: AdminGeneratorSubmissionActionRequest,
+    _admin: AdminDep,
+    session: SessionDep,
+) -> AdminGeneratorSubmissionDetail:
+    """Clear an active unreleased-copy hold on one generator submission.
+
+    Audited with ``CLEAR GENERATOR COPY HOLD``. If the submission's latest
+    qualification run passed in the current probe epoch, it becomes qualified
+    immediately; otherwise it is queued for a fresh qualification run.
+    """
+    if payload.confirmation != CLEAR_COPY_HOLD_CONFIRMATION:
+        raise HTTPException(
+            status_code=409,
+            detail=f"confirmation must be exactly {CLEAR_COPY_HOLD_CONFIRMATION}",
+        )
+    row, reason, actor = await _locked_submission(session, submission_id, payload)
+    if row.status != "active" or row.copy_held_at is None:
+        raise HTTPException(
+            status_code=409,
+            detail="submission does not have an active copy hold",
+        )
+    now = datetime.now(UTC)
+    previous_reason = row.copy_hold_reason
+    matched_id = row.copy_hold_matched_submission_id
+    row.copy_held_at = None
+    row.copy_hold_reason = None
+    row.copy_hold_cleared_at = now
+    row.copy_hold_cleared_by = actor
+    row.status_reason = None
+    row.updated_at = now
+    runs = await list_runs(session, submission_id, limit=5)
+    latest = next((r for r in runs if r.status != "abandoned"), None)
+    probe = await current_probe_epoch(session, create=False)
+    if (
+        latest is not None
+        and latest.status == "qualified"
+        and probe is not None
+        and latest.probe_epoch == probe.epoch
+    ):
+        row.qualified_at = now
+    else:
+        row.qualified_at = None
+        row.next_run_at = now
+    record_operator_action(
+        session,
+        action="clear_copy_hold",
+        subject=str(row.submission_id),
+        actor=actor,
+        reason=reason,
+        detail={
+            "previous_copy_hold_reason": previous_reason,
+            "matched_submission_id": str(matched_id) if matched_id else None,
+            "qualified_immediately": row.qualified_at is not None,
+        },
+    )
+    await session.commit()
+    return await admin_submission_detail(submission_id, _admin, session)
+
+
+@router.get(
+    "/unreleased-copy/signals",
+    response_model=AdminGeneratorUnreleasedCopySignalList,
+)
+async def list_generator_unreleased_copy_signals(
+    _admin: AdminDep,
+    session: SessionDep,
+    flagged_only: Annotated[bool, Query()] = True,
+    min_score: Annotated[float, Query(ge=0.0)] = 0.0,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> AdminGeneratorUnreleasedCopySignalList:
+    """Page recorded generator unreleased-copy signals, highest score first.
+
+    Names no source text or file lines; read
+    ``GET /unreleased-copy/submissions/{submission_id}`` for path:line evidence.
+    """
+    settings = (await load_settings(session)).settings
+    total, rows = await list_generator_signals(
+        session,
+        signal_version=SIGNAL_VERSION,
+        flagged_only=flagged_only,
+        min_score=min_score,
+        limit=limit,
+        offset=offset,
+    )
+    matched_ids = {
+        sig.top_matched_submission_id
+        for sig, _ in rows
+        if sig.top_matched_submission_id is not None
+    }
+    matched_subs = (
+        {
+            s.submission_id: s
+            for s in (
+                await session.scalars(
+                    select(GeneratorSubmission)
+                    .options(defer(GeneratorSubmission.source_bytes))
+                    .where(GeneratorSubmission.submission_id.in_(matched_ids))
+                )
+            ).all()
+        }
+        if matched_ids
+        else {}
+    )
+    items: list[AdminGeneratorUnreleasedCopySummary] = []
+    for sig, sub in rows:
+        top = (
+            matched_subs.get(sig.top_matched_submission_id)
+            if sig.top_matched_submission_id
+            else None
+        )
+        enforcement = (sig.evidence or {}).get("enforcement") or {}
+        items.append(
+            AdminGeneratorUnreleasedCopySummary(
+                submission_id=sub.submission_id,
+                miner_hotkey=sub.miner_hotkey,
+                owner_key=sub.owner_key,
+                name=sub.name,
+                status=sub.status,
+                copy_held=(sub.status == "active" and sub.copy_held_at is not None),
+                submitted_at=sub.submitted_at,
+                mode=sig.mode,
+                flagged=sig.flagged,
+                top_score=sig.top_score,
+                top_matched_submission_id=sig.top_matched_submission_id,
+                top_matched_hotkey=top.miner_hotkey if top is not None else None,
+                top_matched_name=top.name if top is not None else None,
+                computed_at=sig.computed_at,
+                enforcement_outcome=enforcement.get("outcome"),
+                excluded=(sig.evidence or {}).get("excluded"),
+                candidate_item_count=sig.candidate_item_count,
+                compared_submission_count=sig.compared_submission_count,
+            )
+        )
+    coverage = await generator_index_coverage(session, signal_version=SIGNAL_VERSION)
+    return AdminGeneratorUnreleasedCopySignalList(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+        coverage=AdminGeneratorUnreleasedCopyCoverage.model_validate(coverage),
+        effective_mode=settings.unreleased_copy_mode,
+        effective_threshold=settings.unreleased_copy_threshold,
+    )
+
+
+@router.get(
+    "/unreleased-copy/submissions/{submission_id}",
+    response_model=AdminGeneratorUnreleasedCopySignal,
+)
+async def get_generator_unreleased_copy_signal(
+    submission_id: UUID,
+    _admin: AdminDep,
+    session: SessionDep,
+    live: Annotated[bool, Query()] = False,
+) -> AdminGeneratorUnreleasedCopySignal:
+    """One generator submission's unreleased-copy signal and path:line evidence.
+
+    ``live=true`` recomputes read-only against the current index without writing
+    a signal or placing a hold.
+    """
+    sub = await get_submission(session, submission_id)
+    if sub is None:
+        raise HTTPException(status_code=404, detail="unknown submission")
+    settings = (await load_settings(session)).settings
+    index = await session.get(GeneratorDistinctiveItems, submission_id)
+    recorded = await session.get(
+        GeneratorUnreleasedCopySignal, (submission_id, SIGNAL_VERSION)
+    )
+    copy_held = sub.status == "active" and sub.copy_held_at is not None
+    sub_id = sub.submission_id
+    miner_hotkey = sub.miner_hotkey
+    owner_key = sub.owner_key
+    name = sub.name
+    status = sub.status
+    copy_held_at = sub.copy_held_at if copy_held else None
+    copy_hold_cleared_at = sub.copy_hold_cleared_at
+    submitted_at = sub.submitted_at
+    index_view = (
+        AdminGeneratorUnreleasedCopyIndex(
+            items_version=index.items_version,
+            item_count=index.item_count,
+            error=index.error,
+            indexed_at=index.indexed_at,
+        )
+        if index is not None
+        else None
+    )
+    recorded_mode = recorded.mode if recorded is not None else None
+    recorded_at = recorded.computed_at if recorded is not None else None
+    recorded_eval = (
+        GeneratorUnreleasedCopyEvaluation.model_validate(recorded.evidence)
+        if recorded is not None
+        else None
+    )
+    live_eval: GeneratorUnreleasedCopyEvaluation | None = None
+    live_reason: str | None = None
+    if live:
+        scored = await score_generator_signal(
+            session,
+            sub,
+            threshold=settings.unreleased_copy_threshold,
+            ensure_indexed=False,
+        )
+        if scored is None:
+            live_reason = (
+                "submission archive is not indexed yet or could not be indexed"
+            )
+        else:
+            sig, evidence_status = scored
+            live_eval = GeneratorUnreleasedCopyEvaluation.model_validate(
+                generator_signal_payload(sig, evidence_status=evidence_status)
+            )
+    return AdminGeneratorUnreleasedCopySignal(
+        submission_id=sub_id,
+        miner_hotkey=miner_hotkey,
+        owner_key=owner_key,
+        name=name,
+        status=status,
+        copy_held=copy_held,
+        copy_held_at=copy_held_at,
+        copy_hold_cleared_at=copy_hold_cleared_at,
+        submitted_at=submitted_at,
+        index=index_view,
+        mode=recorded_mode,
+        computed_at=recorded_at,
+        recorded=recorded_eval,
+        live=live_eval,
+        live_unavailable_reason=live_reason,
+        effective_mode=settings.unreleased_copy_mode,
+        effective_threshold=settings.unreleased_copy_threshold,
+    )
 
 
 @router.post(

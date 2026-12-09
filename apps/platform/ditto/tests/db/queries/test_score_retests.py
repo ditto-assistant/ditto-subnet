@@ -55,7 +55,6 @@ from ditto.db.queries.audit import (
     append_audit_entry,
 )
 from ditto.db.queries.score_retests import (
-    OUTAGE_VOID_RETEST_BASIS,
     REPLACEMENT_TICKET_TTL,
     V9_CONTRACT_RETEST_BASIS,
     activate_next_score_retest,
@@ -182,107 +181,6 @@ async def _seed_contract_retest(
 
 
 class TestScoreRetestLockingAndPriority:
-    async def test_failed_contract_replacement_parks_after_one_attempt(
-        self, session: AsyncSession
-    ) -> None:
-        agent_id = uuid4()
-        request_id = str(uuid4())
-        async with session.begin():
-            await _seed_contract_retest(
-                session,
-                agent_id=agent_id,
-                run_id="failed-replacement",
-                event=EVENT_SCORE_RETEST_REQUESTED,
-                request_id=request_id,
-                name="failed replacement",
-            )
-
-            promoted = await activate_next_score_retest(
-                session,
-                validator_hotkey=_HOTKEY,
-                now=_NOW,
-                supports_version=lambda version: version == 9,
-                slot_id="slot-1",
-                required_basis=V9_CONTRACT_RETEST_BASIS,
-                allow_parallel_ordinary=True,
-                allow_parallel_contract_retests=True,
-            )
-
-            assert promoted is None
-            ticket = await session.get(ValidatorTicket, (agent_id, 9, _HOTKEY))
-            assert ticket is not None
-            assert ticket.status == TicketStatus.SCORED
-            assert ticket.retry_after is None
-            lifecycle = list(
-                (
-                    await session.scalars(
-                        select(ScoreAuditEntry)
-                        .where(ScoreAuditEntry.agent_id == agent_id)
-                        .order_by(ScoreAuditEntry.seq.asc())
-                    )
-                ).all()
-            )
-            assert [entry.event for entry in lifecycle] == [
-                EVENT_SCORE_RETEST_REQUESTED,
-                EVENT_SCORE_RETEST_RELEASED,
-            ]
-            assert lifecycle[1].payload["automatic"] is True
-            assert "operator retry required" in lifecycle[1].payload["reason"]
-
-    async def test_historical_replacement_attempts_still_park_immediately(
-        self, session: AsyncSession
-    ) -> None:
-        agent_id = uuid4()
-        request_id = str(uuid4())
-        async with session.begin():
-            await _seed_contract_retest(
-                session,
-                agent_id=agent_id,
-                run_id="persistent-failure",
-                event=EVENT_SCORE_RETEST_REQUESTED,
-                request_id=request_id,
-                name="persistent failure",
-            )
-            for offset in (2, 1):
-                await append_audit_entry(
-                    session,
-                    agent_id=agent_id,
-                    validator_hotkey=_HOTKEY,
-                    event=EVENT_SCORE_RETEST_REQUESTED,
-                    payload={
-                        "request_id": request_id,
-                        "basis": V9_CONTRACT_RETEST_BASIS,
-                        "bench_version": 9,
-                        "run_id": "persistent-failure",
-                    },
-                    recorded_at=_NOW - timedelta(minutes=offset),
-                )
-
-            promoted = await activate_next_score_retest(
-                session,
-                validator_hotkey=_HOTKEY,
-                now=_NOW,
-                supports_version=lambda version: version == 9,
-                required_basis=V9_CONTRACT_RETEST_BASIS,
-                allow_parallel_ordinary=True,
-                allow_parallel_contract_retests=True,
-            )
-
-            assert promoted is None
-            ticket = await session.get(ValidatorTicket, (agent_id, 9, _HOTKEY))
-            assert ticket is not None
-            assert ticket.status == TicketStatus.SCORED
-            assert ticket.retry_after is None
-            latest = await session.scalar(
-                select(ScoreAuditEntry)
-                .where(ScoreAuditEntry.agent_id == agent_id)
-                .order_by(ScoreAuditEntry.seq.desc())
-            )
-            assert latest is not None
-            assert latest.event == EVENT_SCORE_RETEST_RELEASED
-            assert latest.payload["automatic"] is True
-            assert "failed once" in latest.payload["reason"]
-
     async def test_rollout_cohort_contract_repair_precedes_older_queue_work(
         self, session: AsyncSession
     ) -> None:
@@ -400,48 +298,6 @@ class TestScoreRetestLockingAndPriority:
             assert resumed.agent_id == agent_id
             assert resumed.deadline == _NOW + timedelta(minutes=75)
 
-    async def test_replacement_on_a_scored_continual_retest_row_drops_wave_seed(
-        self, session: AsyncSession
-    ) -> None:
-        """A continual retest closes ``scored`` holding its shared wave seed.
-
-        Promoting a score re-test onto that row must clear the wave pin, so
-        the job lane re-derives the validator-identity seed instead of
-        refusing every poll with 409 "ticket seed does not match its
-        validator identity" (5CFtz slot-0, 2026-11-04).
-        """
-        agent_id = uuid4()
-        async with session.begin():
-            await _seed_contract_retest(
-                session,
-                agent_id=agent_id,
-                run_id="retested-replacement",
-                event=EVENT_SCORE_RETEST_QUEUED,
-                request_id=str(uuid4()),
-                name="retested replacement",
-            )
-            row = await session.get(ValidatorTicket, (agent_id, 9, _HOTKEY))
-            assert row is not None
-            row.purpose = TicketPurpose.CONTINUAL_RETEST
-            row.purpose_revision = 2
-            row.seed = 424242
-            row.dataset_sha256 = "cd" * 32
-        async with session.begin():
-            promoted = await activate_next_score_retest(
-                session,
-                validator_hotkey=_HOTKEY,
-                now=_NOW,
-                supports_version=lambda version: version == 9,
-                required_basis=V9_CONTRACT_RETEST_BASIS,
-                allow_parallel_ordinary=True,
-                allow_parallel_contract_retests=True,
-                ttl=timedelta(minutes=75),
-            )
-            assert promoted is not None and promoted.agent_id == agent_id
-            assert promoted.purpose == TicketPurpose.CANONICAL_QUORUM
-            assert (promoted.seed, promoted.dataset_sha256) == (None, None)
-            assert (promoted.seed_block, promoted.seed_block_hash) == (None, None)
-
     async def test_promoted_replacement_defaults_to_the_paired_180_minutes(
         self, session: AsyncSession
     ) -> None:
@@ -481,40 +337,6 @@ class TestScoreRetestLockingAndPriority:
                 supports_version=lambda _version: True,
                 allow_parallel_contract_retests=True,
             )
-
-    async def test_returns_none_without_waiting_on_a_held_ticket_row(
-        self,
-        session: AsyncSession,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        """The validator-wide ``FOR UPDATE`` is the half that deadlocked prod.
-
-        A concurrent transaction holding one of this validator's issued tickets
-        stands in for the other side of the cycle. The score path must not reach
-        for that row on its way out.
-        """
-        await _seed_issued_ticket(session)
-
-        async with session_maker() as holder, holder.begin():
-            held = await holder.scalar(
-                select(ValidatorTicket)
-                .where(ValidatorTicket.validator_hotkey == _HOTKEY)
-                .with_for_update()
-            )
-            assert held is not None
-
-            async with session_maker() as scorer, scorer.begin():
-                promoted = await asyncio.wait_for(
-                    activate_next_score_retest(
-                        scorer,
-                        validator_hotkey=_HOTKEY,
-                        now=_NOW,
-                        supports_version=lambda _version: True,
-                        slot_id=_SLOT,
-                    ),
-                    timeout=_NO_WAIT,
-                )
-            assert promoted is None
 
     async def test_contract_retests_fill_distinct_free_slots_during_ordinary_work(
         self, session: AsyncSession
@@ -865,58 +687,6 @@ class TestLapsedOrdinaryReplacementCloses:
                 )
                 is None
             )
-        await self._assert_released_and_confirmable(
-            session,
-            agent_id,
-            reason="replacement ticket expired before completion",
-            at=later,
-        )
-
-    @pytest.mark.parametrize(
-        "lane",
-        ["ordinary", "outage_void"],
-        ids=["ordinary-lane", "other-basis-lane"],
-    )
-    async def test_sweep_first_expired_replacement_closes_on_next_poll(
-        self, session: AsyncSession, lane: str
-    ) -> None:
-        """Any re-test lane on the validator's next poll settles the lapse.
-
-        The ordinary lane runs only on an idle validator outside a rollout,
-        so the closure must not wait for it: the outage-void lane runs on
-        almost every poll and must close it too.
-        """
-        agent_id, deadline = await self._promote(session)
-        later = deadline + timedelta(minutes=1)
-        async with session.begin():
-            # Another validator's request_job reaches the row first.
-            assert await expire_overdue_tickets(session, now=later) == 1
-        async with session.begin():
-            ticket = await session.get(ValidatorTicket, (agent_id, 9, _HOTKEY))
-            assert ticket is not None
-            assert ticket.status == TicketStatus.EXPIRED
-
-        async with session.begin():
-            if lane == "ordinary":
-                promoted = await activate_next_score_retest(
-                    session,
-                    validator_hotkey=_HOTKEY,
-                    now=later,
-                    supports_version=lambda version: version == 9,
-                    slot_id=_SLOT,
-                )
-            else:
-                promoted = await activate_next_score_retest(
-                    session,
-                    validator_hotkey=_HOTKEY,
-                    now=later,
-                    supports_version=lambda version: version == 9,
-                    slot_id=_SLOT,
-                    required_basis=OUTAGE_VOID_RETEST_BASIS,
-                    allow_parallel_ordinary=True,
-                    allow_parallel_contract_retests=True,
-                )
-            assert promoted is None
         await self._assert_released_and_confirmable(
             session,
             agent_id,

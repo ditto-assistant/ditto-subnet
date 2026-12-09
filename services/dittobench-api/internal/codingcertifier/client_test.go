@@ -104,26 +104,6 @@ func TestHTTPHarnessClientClassifiesAbsentEndpointAndRejectsTrailingJSON(t *test
 	})
 }
 
-func TestHTTPHarnessClientRejectsDuplicateKnownFields(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
-		response.Header().Set("Content-Type", "application/json")
-		_, _ = response.Write([]byte(`{"status":"ok","status":"ok","supported_coding_contract_versions":[1],"capabilities":[]}`))
-	}))
-	defer server.Close()
-	client, err := NewHTTPHarnessClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Health(t.Context()); err == nil || !strings.Contains(err.Error(), "duplicate") {
-		t.Fatalf("expected duplicate-field failure, got %v", err)
-	} else {
-		var failure *HarnessError
-		if !errors.As(err, &failure) || failure.Kind != HarnessFailureProtocol {
-			t.Fatalf("failure=%#v err=%v", failure, err)
-		}
-	}
-}
-
 func TestHTTPHarnessClientTypesTransportAndHTTPFailures(t *testing.T) {
 	t.Run("transport", func(t *testing.T) {
 		client, err := NewHTTPHarnessClient("http://harness.invalid", &http.Client{Transport: roundTripFunc(

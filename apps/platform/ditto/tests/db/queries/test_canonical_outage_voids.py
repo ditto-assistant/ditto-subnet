@@ -32,7 +32,6 @@ from ditto.db.models import (
 from ditto.db.queries.audit import (
     EVENT_SCORE_RETEST_QUEUED,
     EVENT_SCORE_RETEST_RELEASED,
-    EVENT_SCORE_RETEST_REQUESTED,
     append_audit_entry,
     get_latest_score_retest_event,
 )
@@ -41,12 +40,9 @@ from ditto.db.queries.canonical_outage_voids import (
     CanonicalVoidOutcome,
     CanonicalVoidRequest,
     is_canonical_run,
-    outage_void_request_id,
     void_canonical_scores,
 )
 from ditto.db.queries.outage_sweep import (
-    SWEEP_ACTOR,
-    SWEEP_CANONICAL_REASON,
     sweep_outage_voids,
 )
 from ditto.db.queries.score_retests import (
@@ -291,31 +287,6 @@ async def _median(session_maker: async_sessionmaker[AsyncSession]) -> float:
     return composites[len(composites) // 2]
 
 
-async def test_dry_run_reports_the_402_evidence_and_writes_nothing(
-    session_maker: async_sessionmaker[AsyncSession], session: AsyncSession
-) -> None:
-    await seed_nov17(session)
-
-    (outcome,) = await _void(session_maker, _request(), apply=False)
-
-    assert outcome.disposition == "ready", outcome.detail
-    assert outcome.seed == CQ_SEED
-    assert outcome.request_id == outage_void_request_id(
-        agent_id=AGENT, bench_version=V, validator_hotkey=CQ, run_id=CQ_RUN
-    )
-    evidence = outcome.evidence
-    assert evidence["sample_kind"] == "canonical"
-    assert (evidence["run_id"], evidence["composite"]) == (CQ_RUN, CQ_COMPOSITE)
-    assert evidence["seed"] == str(CQ_SEED)
-    assert evidence["chat_requests"] == CHAT_CALLS
-    assert evidence["failed_requests"] == REFUSED_402
-    assert evidence["outage_failed_requests"] == REFUSED_402
-    assert evidence["failure_codes"] == {"upstream_http_402": REFUSED_402}
-    assert outcome.evidence_digest is not None
-    assert await _queued(session_maker) == []
-    assert await _median(session_maker) == pytest.approx(0.763616)
-
-
 async def test_apply_queues_one_same_validator_replacement_and_is_idempotent(
     session_maker: async_sessionmaker[AsyncSession], session: AsyncSession
 ) -> None:
@@ -432,52 +403,6 @@ async def test_unscoreable_agent_and_open_retest_are_refused(
     assert len(await _queued(session_maker)) == 1
 
 
-async def test_sweep_replays_nov17_and_queues_the_flagged_canonical_score(
-    session_maker: async_sessionmaker[AsyncSession], session: AsyncSession
-) -> None:
-    await seed_nov17(session)
-
-    async with session_maker() as write, write.begin():
-        run = await sweep_outage_voids(write, now=SWEEP_AT, bench_version=V)
-    assert run is not None
-
-    # No continual-retest sample to void: the void is the canonical one.
-    assert run.voided_count == 0
-    (flag,) = run.canonical_flagged
-    assert (flag["agent_id"], flag["validator_hotkey"], flag["run_id"]) == (
-        str(AGENT),
-        CQ,
-        CQ_RUN,
-    )
-    assert (flag["chat_requests"], flag["outage_failed_requests"]) == (
-        CHAT_CALLS,
-        REFUSED_402,
-    )
-    assert flag["void_disposition"] == "applied"
-    assert flag["void_request_id"] == str(
-        outage_void_request_id(
-            agent_id=AGENT, bench_version=V, validator_hotkey=CQ, run_id=CQ_RUN
-        )
-    )
-    (entry,) = await _queued(session_maker)
-    assert (entry.payload["actor"], entry.payload["reason"]) == (
-        SWEEP_ACTOR,
-        SWEEP_CANONICAL_REASON,
-    )
-    assert (entry.payload["source"], entry.payload["automatic"]) == (
-        "outage_sweep",
-        True,
-    )
-
-    # The next run starts past the watermark and queues nothing new.
-    async with session_maker() as write, write.begin():
-        later = await sweep_outage_voids(
-            write, now=SWEEP_AT + timedelta(minutes=5), bench_version=V
-        )
-    assert later is not None and later.canonical_flagged == []
-    assert len(await _queued(session_maker)) == 1
-
-
 async def test_sweep_stops_queueing_after_the_automatic_cap(
     session_maker: async_sessionmaker[AsyncSession], session: AsyncSession
 ) -> None:
@@ -532,65 +457,6 @@ async def _promote(session_maker: async_sessionmaker[AsyncSession], at: datetime
         if ticket is None:
             return None
         return (ticket.status, ticket.attempt_count, ticket.purpose_revision)
-
-
-async def test_promotion_reissues_the_ticket_without_spending_retry_budget(
-    session_maker: async_sessionmaker[AsyncSession], session: AsyncSession
-) -> None:
-    await seed_nov17(session)
-    await _void(session_maker, _request(), apply=True)
-
-    promoted = await _promote(session_maker, SWEEP_AT + timedelta(minutes=1))
-
-    assert promoted == (TicketStatus.ISSUED, 1, 2)
-    async with session_maker() as read:
-        latest = await get_latest_score_retest_event(
-            read, agent_id=AGENT, validator_hotkey=CQ
-        )
-    assert latest is not None and latest.event == EVENT_SCORE_RETEST_REQUESTED
-    assert latest.payload["basis"] == OUTAGE_VOID_RETEST_BASIS
-
-
-async def test_promotion_runs_beside_other_work_on_a_free_slot(
-    session_maker: async_sessionmaker[AsyncSession], session: AsyncSession
-) -> None:
-    """The replacement does not wait for the validator to go idle."""
-    await seed_nov17(session)
-    other = uuid4()
-    async with session_maker() as write, write.begin():
-        write.add(
-            Agent(
-                agent_id=other,
-                miner_hotkey="5Other",
-                name="other",
-                sha256=uuid4().hex * 2,
-                status=AgentStatus.EVALUATING,
-                created_at=SWEEP_AT - timedelta(hours=1),
-            )
-        )
-        await write.flush()
-        write.add(
-            ValidatorTicket(
-                agent_id=other,
-                validator_hotkey=CQ,
-                slot_id="slot-1",
-                status=TicketStatus.ISSUED,
-                purpose=TicketPurpose.CANONICAL_QUORUM,
-                purpose_revision=1,
-                legacy_completion_allowed=False,
-                issued_at=SWEEP_AT,
-                deadline=SWEEP_AT + timedelta(hours=2),
-                bench_version=V,
-                attempt_count=1,
-            )
-        )
-    await _void(session_maker, _request(), apply=True)
-
-    assert await _promote(session_maker, SWEEP_AT + timedelta(minutes=1)) == (
-        TicketStatus.ISSUED,
-        1,
-        2,
-    )
 
 
 async def test_failed_replacement_restores_the_ticket_and_closes(

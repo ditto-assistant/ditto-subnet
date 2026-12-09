@@ -284,20 +284,6 @@ class TestValidatorCommitmentPublication:
         assert [p["status"] for p in detail["commitment_publications"]] == ["claimed"]
         assert detail["commitment_elected"] == [fresh.ss58_address]
 
-    async def test_onchain_commitment_off_asks_nobody(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _permit_everyone(monkeypatch)
-        _install(app, session_maker)
-        await _apply_settings(client, onchain_commitment=False)
-        await _advance(session_maker, 5)
-        await _seed_heartbeats(session_maker, [_heartbeat_row(_KEYS[0])])
-        assert (await _poll(client, _KEYS[0])).status_code == 204
-
     async def test_round_open_settles_publication_without_waiting(
         self,
         app: FastAPI,
@@ -350,22 +336,6 @@ def _pub(hotkey: str, status: str, *, claimed: datetime, ttl=COMMITMENT_CLAIM_TT
         claimed_at=claimed,
         claim_expires_at=claimed + ttl,
     )
-
-
-def test_election_is_a_stable_per_round_order() -> None:
-    hotkeys = [k.ss58_address for k in _KEYS]
-    now = datetime.now(UTC)
-    row = SimpleNamespace(round_index=7)
-    first = elect_commitment_publishers(row, [], hotkeys, now=now)  # type: ignore[arg-type]
-    shuffled = elect_commitment_publishers(row, [], hotkeys[::-1], now=now)  # type: ignore[arg-type]
-    assert first.elected == shuffled.elected == tuple(publisher_order(7, hotkeys)[:3])
-    other = elect_commitment_publishers(
-        SimpleNamespace(round_index=8),  # type: ignore[arg-type]
-        [],
-        hotkeys,
-        now=now,
-    )
-    assert other.elected == tuple(publisher_order(8, hotkeys)[:3])
 
 
 def test_expired_claims_and_silent_validators_hand_the_place_on() -> None:

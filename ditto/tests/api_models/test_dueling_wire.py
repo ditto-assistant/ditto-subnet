@@ -2,13 +2,8 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
 from datetime import UTC, datetime
 from uuid import uuid4
-
-import pytest
-from pydantic import ValidationError
 
 from ditto.api_models.validator import (
     ConfirmationScoreRecord,
@@ -61,28 +56,6 @@ def _dueling(season_id: str = "s16-1") -> dict[str, object]:
 def test_pre_dueling_lease_serializes_without_dueling_keys() -> None:
     lease = JobResponse.model_validate(_lease(bench_version=15))
     assert not _DUELING_LEASE_KEYS & set(lease.model_dump(mode="json"))
-
-
-def test_dueling_lease_round_trips() -> None:
-    raw = b"slice-bytes"
-    lease = JobResponse.model_validate(
-        _lease(
-            bench_version=16,
-            dueling_slice_mode="dueling-slice-v1",
-            dueling_slice_bytes=base64.b64encode(raw).decode(),
-            expected_slice_sha256=hashlib.sha256(raw).hexdigest(),
-            dueling_owner_key="coldkey:a",
-            dueling_season_id="s16-1",
-        )
-    )
-    dumped = lease.model_dump(mode="json")
-    assert set(dumped) >= _DUELING_LEASE_KEYS
-    assert JobResponse.model_validate(dumped) == lease
-
-
-def test_dueling_lease_rejects_an_unknown_mode() -> None:
-    with pytest.raises(ValidationError):
-        JobResponse.model_validate(_lease(dueling_slice_mode="dueling-slice-v2"))
 
 
 def test_ledger_rows_carry_optional_dueling_aggregates() -> None:

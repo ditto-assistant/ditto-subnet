@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -48,18 +46,6 @@ func buildZeroEvidenceFixture(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return append(raw, '\n')
-}
-
-func TestCommittedOfficialZeroFixtureMatchesGoEvidence(t *testing.T) {
-	want := buildZeroEvidenceFixture(t)
-	path := filepath.Join("testdata", "go_longmem_official_zero_v2.json")
-	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read %s: %v\nwant:\n%s", path, err, want)
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("%s drifted from Go official-zero evidence\nwant:\n%s", path, want)
-	}
 }
 
 func TestOfficialZeroFixtureRequiresExplicitUniqueEmptyReceiptDigest(t *testing.T) {

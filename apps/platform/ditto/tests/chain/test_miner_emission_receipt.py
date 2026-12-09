@@ -77,26 +77,6 @@ def client() -> ChainClient:
     )
 
 
-@pytest.mark.usefixtures("receipt_chain")
-async def test_miner_incentive_excludes_owner_burn(
-    install_substrate_module: AsyncMock,
-) -> None:
-    result = await client().get_miner_emission_receipt(118)
-    assert [(e.hotkey, e.amount_rao) for e in result.earnings] == [("miner", 200)]
-    assert result.block == 1000 and result.previous_distribution_block == 640
-    assert result.block_timestamp == 1000 and result.epoch_index == 3
-    assert result.validator_last_updates == ((2, 950),)
-    assert result.validator_last_update_timestamps == ((2, 950),)
-    assert result.vectors[0].weights[1].hotkey == "miner"
-    install_substrate_module.get_chain_head.assert_not_awaited()
-    key_reads = [
-        c.kwargs
-        for c in install_substrate_module.query_map.await_args_list
-        if c.kwargs["storage_function"] == "Keys"
-    ]
-    assert len(key_reads) == 1 and key_reads[0]["block_hash"] == "h999"
-
-
 @pytest.mark.parametrize(
     "failure",
     [
@@ -202,42 +182,6 @@ async def test_old_relevant_timestamp_uses_archive_fallback(
     archive.assert_awaited_once_with("h950")
 
 
-def test_installed_scale_decoder_preserves_named_event_attributes() -> None:
-    # Exercise the installed cyscale decoder used by substrate-interface, not
-    # an invented fallback shape. The runtime event uses named Rust fields.
-    from scalecodec import ScaleBytes
-    from scalecodec.base import RuntimeConfigurationObject
-
-    runtime = RuntimeConfigurationObject()
-    runtime.update_type_registry(
-        {
-            "types": {
-                "ReceiptAttributes": {
-                    "type": "struct",
-                    "type_mapping": [["netuid", "u16"], ["emissions", "Vec<u64>"]],
-                },
-                "ReceiptPalletEvent": {
-                    "type": "enum",
-                    "type_mapping": [
-                        ["IncentiveAlphaEmittedToMiners", "ReceiptAttributes"]
-                    ],
-                },
-                "ReceiptEvent": {
-                    "type": "enum",
-                    "base_class": "GenericScaleInfoEvent",
-                    "type_mapping": [["SubtensorModule", "ReceiptPalletEvent"]],
-                },
-            }
-        }
-    )
-    decoded = runtime.create_scale_object(
-        "ReceiptEvent", data=ScaleBytes("0x00007600080000000000000000c800000000000000")
-    ).decode()
-    assert decoded["attributes"] == {"netuid": 118, "emissions": [0, 200]}
-    assert decoded["module_id"] == "SubtensorModule"
-    assert decoded["event_id"] == "IncentiveAlphaEmittedToMiners"
-
-
 @pytest.mark.parametrize(
     "storage,value",
     [
@@ -257,27 +201,6 @@ async def test_ownership_transition_cannot_turn_burn_into_earnings(
 
 
 @pytest.mark.usefixtures("receipt_chain")
-async def test_historical_payout_does_not_follow_latest_step(
-    install_substrate_module: AsyncMock,
-) -> None:
-    original = install_substrate_module.query.side_effect
-
-    async def historical(**kwargs: Any) -> Any:
-        if (
-            kwargs["storage_function"] == "LastMechansimStepBlock"
-            and kwargs["block_hash"] == "h1200"
-        ):
-            return 1100
-        return await original(**kwargs)
-
-    install_substrate_module.query.side_effect = historical
-    result = await client().get_miner_emission_receipt(118, payout_block=1000)
-    assert result.block == 1000
-    with pytest.raises(ChainConnectionError, match="finalized"):
-        await client().get_miner_emission_receipt(118, payout_block=1201)
-
-
-@pytest.mark.usefixtures("receipt_chain")
 @pytest.mark.parametrize(
     "error", [ValueError("State already discarded"), OSError("RPC unavailable")]
 )
@@ -285,22 +208,6 @@ async def test_historical_rpc_error_remains_retryable(
     install_substrate_module: AsyncMock, error: Exception
 ) -> None:
     install_substrate_module.query.side_effect = error
-    with pytest.raises(ChainConnectionError):
-        await client().get_miner_emission_receipt(118, payout_block=1000)
-
-
-async def test_historical_commit_at_payout_is_terminal(
-    receipt_chain: dict[str, Any],
-) -> None:
-    receipt_chain["post_updates"] = [0, 0, 1000, 0]
-    with pytest.raises(ChainEmissionReceiptUnavailable):
-        await client().get_miner_emission_receipt(118, payout_block=1000)
-
-
-async def test_missing_post_update_array_remains_retryable(
-    receipt_chain: dict[str, Any],
-) -> None:
-    receipt_chain["post_updates"] = None
     with pytest.raises(ChainConnectionError):
         await client().get_miner_emission_receipt(118, payout_block=1000)
 

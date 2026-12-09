@@ -30,6 +30,7 @@ from ditto.api_server.benchmark_rollout import (
 from ditto.api_server.config import InferenceProxyConfig
 from ditto.api_server.datapipeline import DataPipelineError, DatasetGenerator
 from ditto.api_server.dependencies import get_dataset_generator, get_session
+from ditto.api_server.dueling_season_gate import dueling_season_gate, round_schedule
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.generator_competition import load_settings
 from ditto.api_server.inference_concurrency_settings import settings_from_row
@@ -508,6 +509,14 @@ async def get_rollout_control(
             capability_counts = await capable_validator_counts(
                 session, versions=[contract.version for contract in contracts]
             )
+            season_gate = await dueling_season_gate(
+                session,
+                schedule=(
+                    round_schedule(request.app.state) if request is not None else None
+                ),
+                now=datetime.now(UTC),
+                active_version=int(state["active_version"]),
+            )
     except TimeoutError as exc:
         await session.invalidate()
         raise HTTPException(
@@ -618,6 +627,21 @@ async def get_rollout_control(
         ],
         "available_target_versions": targets,
         "active_contract_candidates": candidates,
+        "dueling_season": (
+            {
+                "bench_version": season_gate.bench_version,
+                "open": season_gate.open,
+                "next_round_epoch": season_gate.next_round_epoch,
+                "next_opens_at": (
+                    season_gate.next_opens_at.isoformat()
+                    if season_gate.next_opens_at is not None
+                    else None
+                ),
+                "scheduled": season_gate.scheduled,
+            }
+            if season_gate is not None
+            else None
+        ),
         "payout_receipt_coverage": payout_coverage,
         "degraded_sections": degraded,
     }

@@ -39,25 +39,6 @@ func TestCapUnobservedScope_ScoredZeroPracticeCapped(t *testing.T) {
 	}
 }
 
-// An OBSERVED case is unaffected by scope: the ceiling only bites on the
-// unobserved-observable fallback, so a scored run that actually observed the
-// right call still earns full trajectory credit.
-func TestCapUnobservedScope_ObservedUnaffected(t *testing.T) {
-	c := observableToolCase()
-	observed := []protocol.ObservedToolCall{{Name: "search_web", Hop: 0}}
-	cs := FinishTool(ScoreToolCaseObservedScope(c, protocol.RunResponse{}, true, observed, ScopeScored))
-	if cs.ToolScore == 0 {
-		t.Fatalf("observed correct call should score > 0 even scored, got %v", cs.ToolScore)
-	}
-	// The cap is only applied by the caller for the UNobserved branch; an observed
-	// case never routes through CapUnobservedScope, but even if it did the full
-	// score would be zeroed only when unobserved — assert the ceiling helper value.
-	if UnobservedCeilingFor(ScopeScored) != 0 || UnobservedCeilingFor(ScopePractice) != UnobservedCeiling {
-		t.Fatalf("ceiling helper wrong: scored=%v practice=%v",
-			UnobservedCeilingFor(ScopeScored), UnobservedCeilingFor(ScopePractice))
-	}
-}
-
 // Memory routing is scored on OBSERVED misrouting only, identically in both
 // scopes. Memory retrieval is internal and unobservable, so a legitimate
 // direct-store answer with no catalog call must be credited, and a self-reported

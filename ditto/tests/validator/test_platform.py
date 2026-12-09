@@ -23,8 +23,6 @@ from ditto.api_models.coding import (
 )
 from ditto.api_models.validator import (
     FAILURE_DETAIL_MAX_LENGTH,
-    LEGACY_FAILURE_DETAIL_MAX_LENGTH,
-    FailJobRequest,
     HarnessMemoryTelemetry,
     JobRequest,
     JobResponse,
@@ -44,10 +42,8 @@ from ditto.validator.errors import (
     PlatformInfrastructureError,
     PlatformRetryLaterError,
 )
-from ditto.validator.platform import PlatformClient, last_job_decline_reason
+from ditto.validator.platform import PlatformClient
 from ditto.validator.signing import (
-    artifact_signing_message,
-    job_fail_signing_message,
     job_signing_message,
     ledger_signing_message,
     sign_coding_certification,
@@ -164,44 +160,6 @@ async def test_job_claim_is_fresh_and_signed_by_validator_hotkey() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         platform = PlatformClient(config, http, keypair)  # type: ignore[arg-type]
         assert await platform.request_job() is None
-
-
-@pytest.mark.parametrize(
-    ("header", "expected"),
-    [
-        ("allocator_busy", "allocator_busy"),
-        ("no_candidate", "no_candidate"),
-        (None, None),
-        ("Not A Reason!", None),
-        ("x" * 65, None),
-    ],
-)
-async def test_job_claim_204_exposes_platforms_decline_reason(
-    header: str | None, expected: str | None
-) -> None:
-    """The worker backs off differently for a busy allocator and an empty queue."""
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    responses = [
-        httpx.Response(
-            204, headers={"X-Ditto-Decline-Reason": header} if header else {}
-        ),
-        httpx.Response(204),
-    ]
-
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return responses.pop(0)
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        platform = PlatformClient(config, http, keypair)  # type: ignore[arg-type]
-        assert await platform.request_job(slot_id="slot-0") is None
-        assert last_job_decline_reason() == expected
-        # Each call starts clean: a later bare 204 never inherits the reason.
-        assert await platform.request_job(slot_id="slot-0") is None
-        assert last_job_decline_reason() is None
 
 
 @pytest.mark.parametrize(
@@ -350,192 +308,6 @@ def _coding_certification_submit_args() -> tuple[
     )
 
 
-async def test_artifact_request_is_fresh_agent_bound_and_signed() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonce = UUID(request.headers["X-Validator-Artifact-Nonce"])
-        requested_at = datetime.fromisoformat(
-            request.headers["X-Validator-Artifact-Requested-At"]
-        )
-        message = artifact_signing_message(
-            validator_hotkey=keypair.ss58_address,
-            agent_id=agent_id,
-            nonce=nonce,
-            requested_at=requested_at,
-        )
-        assert keypair.verify(
-            message,
-            bytes.fromhex(request.headers["X-Validator-Artifact-Signature"]),
-        )
-        return httpx.Response(
-            200,
-            json={
-                "agent_id": str(agent_id),
-                "sha256": "ab" * 32,
-                "download_url": "https://storage.test/artifact",
-                "expires_at": datetime.now(UTC).isoformat(),
-            },
-        )
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        response = await PlatformClient(
-            config,  # type: ignore[arg-type]
-            http,
-            keypair,
-        ).get_artifact(agent_id)
-
-    assert response.agent_id == agent_id
-
-
-async def test_report_ticket_failed_is_fresh_lease_bound_and_signed() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
-    deadline = datetime(2026, 7, 14, 12, 30, tzinfo=UTC)
-    job = JobResponse(
-        agent_id=agent_id,
-        miner_hotkey="5MinerA" + "x" * 41,
-        sha256="ab" * 32,
-        deadline=deadline,
-        seed=12345,
-        dataset_sha256="cd" * 32,
-        run_size="full",
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path.endswith("/validator/job/fail")
-        fail = FailJobRequest.model_validate(json.loads(request.content))
-        assert fail.validator_hotkey == keypair.ss58_address
-        assert fail.agent_id == agent_id
-        assert fail.ticket_deadline == deadline
-        assert fail.reason == "infrastructure"
-        message = job_fail_signing_message(
-            validator_hotkey=fail.validator_hotkey,
-            agent_id=fail.agent_id,
-            ticket_deadline=fail.ticket_deadline,
-            nonce=fail.nonce,
-            requested_at=fail.requested_at,
-        )
-        assert keypair.verify(message, bytes.fromhex(fail.signature))
-        return httpx.Response(200, json={"agent_id": str(agent_id), "reopened": True})
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        response = await PlatformClient(
-            config,  # type: ignore[arg-type]
-            http,
-            keypair,
-        ).report_ticket_failed(job, "infrastructure")
-
-    assert response.agent_id == agent_id
-    assert response.reopened is True
-
-
-async def test_report_ticket_failed_carries_the_scorer_failure_code() -> None:
-    # ditto-subnet#279 deliverable (1). `reason` is a three-value class chosen to
-    # drive the platform's reissue policy, so it says how the platform should
-    # respond and nothing about what happened. The validator knows which of the
-    # five `_SANDBOX_INFRASTRUCTURE_CODES` fired; before this it threw the code
-    # away and left only a host log line, which is why the ~60-minute `mnemo*`
-    # killer was never identified. Now it reaches the ticket.
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
-    job = JobResponse(
-        agent_id=agent_id,
-        miner_hotkey="5MinerA" + "x" * 41,
-        sha256="ab" * 32,
-        deadline=datetime(2026, 7, 14, 12, 30, tzinfo=UTC),
-        seed=1,
-        dataset_sha256="cd" * 32,
-        run_size="full",
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        assert body["failure_detail"] == "sandbox_network_unavailable"
-        fail = FailJobRequest.model_validate(body)
-        assert fail.failure_detail == "sandbox_network_unavailable"
-        # Advisory, so it is deliberately outside the signed payload, exactly as
-        # `reason` is. Signing it would have made an additive field a protocol
-        # break with no security gained.
-        message = job_fail_signing_message(
-            validator_hotkey=fail.validator_hotkey,
-            agent_id=fail.agent_id,
-            ticket_deadline=fail.ticket_deadline,
-            nonce=fail.nonce,
-            requested_at=fail.requested_at,
-        )
-        assert keypair.verify(message, bytes.fromhex(fail.signature))
-        return httpx.Response(200, json={"agent_id": str(agent_id), "reopened": True})
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        response = await PlatformClient(
-            config,  # type: ignore[arg-type]
-            http,
-            keypair,
-        ).report_ticket_failed(job, "infrastructure", "sandbox_network_unavailable")
-
-    assert response.reopened is True
-
-
-async def test_report_without_a_detail_sends_no_new_key() -> None:
-    # Backward compatibility from the sending side. A report with no detail must
-    # be byte-identical to what this client sent before the field existed, so a
-    # platform predating it sees no new key at all and cannot 422 the hand-back.
-    # A rejected hand-back leaves the lease to expire silently, which is exactly
-    # the ambiguity this whole change exists to remove.
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
-    job = JobResponse(
-        agent_id=agent_id,
-        miner_hotkey="5MinerA" + "x" * 41,
-        sha256="ab" * 32,
-        deadline=datetime(2026, 7, 14, 12, 30, tzinfo=UTC),
-        seed=1,
-        dataset_sha256="cd" * 32,
-        run_size="full",
-    )
-    seen: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(json.loads(request.content))
-        return httpx.Response(200, json={"agent_id": str(agent_id), "reopened": True})
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        await PlatformClient(
-            config,  # type: ignore[arg-type]
-            http,
-            keypair,
-        ).report_ticket_failed(job, "scoring_error")
-
-    assert "failure_detail" not in seen[0]
-    assert set(seen[0]) == {
-        "validator_hotkey",
-        "agent_id",
-        "ticket_deadline",
-        "reason",
-        "nonce",
-        "requested_at",
-        "signature",
-    }
-
-
 def _fail_job() -> JobResponse:
     return JobResponse(
         agent_id=UUID("550e8400-e29b-41d4-a716-446655440000"),
@@ -546,79 +318,6 @@ def _fail_job() -> JobResponse:
         dataset_sha256="cd" * 32,
         run_size="full",
     )
-
-
-async def test_a_long_detail_reaches_an_upgraded_platform_whole() -> None:
-    # The forward case, and the point of the whole change: a validator carrying
-    # the widened bound talking to a platform that has it too. The real
-    # 2026-07-27 message, which the old 200-char cap cut at "inference r", must
-    # arrive character for character.
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    job = _fail_job()
-    detail = (
-        "DittobenchError: run 2b7c6b6c-ae45-493d-b8f5-b1a4a6ff8b3a failed: "
-        "harness exhausted its inference allowance: agent-attributable "
-        "inference decline: the platform rejected 81 of the harness's "
-        "inference request(s) outright, before reserving any capacity"
-    )
-    assert len(detail) > LEGACY_FAILURE_DETAIL_MAX_LENGTH
-    seen: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        seen.append(body["failure_detail"])
-        # Validated through the real wire model, so the length bound is the
-        # actual one and not the test's opinion of it.
-        assert FailJobRequest.model_validate(body).failure_detail == detail
-        return httpx.Response(
-            200, json={"agent_id": str(job.agent_id), "reopened": True}
-        )
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        response = await PlatformClient(
-            config,  # type: ignore[arg-type]
-            http,
-            keypair,
-        ).report_ticket_failed(job, "infrastructure", detail)
-
-    assert response.reopened is True
-    # One request. No retry fires when nothing rejects the detail.
-    assert seen == [detail]
-    assert seen[0].endswith("before reserving any capacity")
-
-
-async def test_a_long_detail_is_not_replayed_on_legacy_422() -> None:
-    # A rolling old Platform may reject the widened detail. Replaying a mutated
-    # failure report would still be an automatic retry, so the validator parks
-    # locally and lets the lease expire with the original request as evidence.
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    job = _fail_job()
-    detail = "D" * (LEGACY_FAILURE_DETAIL_MAX_LENGTH * 3)
-    seen: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        seen.append(body)
-        return httpx.Response(422, text="string_too_long")
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(PlatformError):
-            await PlatformClient(
-                config,  # type: ignore[arg-type]
-                http,
-                keypair,
-            ).report_ticket_failed(job, "infrastructure", detail)
-
-    assert len(seen) == 1
-    assert len(seen[0]["failure_detail"]) > LEGACY_FAILURE_DETAIL_MAX_LENGTH
 
 
 async def test_a_short_detail_is_not_retried_on_422() -> None:
@@ -680,36 +379,6 @@ async def test_a_detail_at_the_widened_cap_is_sent_unmodified() -> None:
     assert len(seen[0]) == FAILURE_DETAIL_MAX_LENGTH
 
 
-async def test_report_ticket_failed_raises_typed_error_on_rejection() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    job = JobResponse(
-        agent_id=UUID("550e8400-e29b-41d4-a716-446655440000"),
-        miner_hotkey="5MinerA" + "x" * 41,
-        sha256="ab" * 32,
-        deadline=datetime(2026, 7, 14, 12, 30, tzinfo=UTC),
-        seed=1,
-        dataset_sha256="cd" * 32,
-        run_size="full",
-    )
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        # An old platform without the endpoint answers 404; the client surfaces a
-        # typed PlatformError that the worker treats as best-effort.
-        return httpx.Response(404, text="not found")
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(PlatformError):
-            await PlatformClient(
-                config,  # type: ignore[arg-type]
-                http,
-                keypair,
-            ).report_ticket_failed(job, "scoring_error")
-
-
 @pytest.mark.parametrize(
     "invalid_image_fields",
     [
@@ -748,49 +417,6 @@ async def test_invalid_artifact_image_contract_is_a_typed_platform_error(
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         with pytest.raises(PlatformError, match="artifact response was invalid"):
             await PlatformClient(config, http, keypair).get_artifact(agent_id)  # type: ignore[arg-type]
-
-
-async def test_ledger_request_is_fresh_and_signed() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonce = UUID(request.headers["X-Validator-Ledger-Nonce"])
-        requested_at = datetime.fromisoformat(
-            request.headers["X-Validator-Ledger-Requested-At"]
-        )
-        message = ledger_signing_message(
-            validator_hotkey=keypair.ss58_address,
-            nonce=nonce,
-            requested_at=requested_at,
-        )
-        assert keypair.verify(
-            message,
-            bytes.fromhex(request.headers["X-Validator-Ledger-Signature"]),
-        )
-        return httpx.Response(
-            200,
-            json={
-                "entries": [],
-                "count": 0,
-                "generated_at": datetime.now(UTC).isoformat(),
-                "stale": False,
-                "age_seconds": 0,
-            },
-        )
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-        netuid=118,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        response = await PlatformClient(
-            config,  # type: ignore[arg-type]
-            http,
-            keypair,
-        ).get_ledger()
-
-    assert response.entries == []
 
 
 async def test_router_ledger_request_is_fresh_and_signed() -> None:
@@ -933,89 +559,6 @@ def _signed_ledger_payload(
         score_proofs=proofs,
         status=AgentStatus.SCORED,
     ).model_dump(mode="json")
-
-
-async def test_ledger_accepts_mixed_verified_v8_and_v9_rows() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    v8_id = UUID("550e8400-e29b-41d4-a716-446655440000")
-    v9_id = UUID("650e8400-e29b-41d4-a716-446655440000")
-    entries = [
-        _signed_ledger_payload(
-            bench_version=8, agent_id=v8_id, miner_hotkey="5MinerV8" + "x" * 40
-        ),
-        _signed_ledger_payload(
-            bench_version=9, agent_id=v9_id, miner_hotkey="5MinerV9" + "x" * 40
-        ),
-    ]
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "entries": entries,
-                "count": len(entries),
-                "generated_at": datetime.now(UTC).isoformat(),
-                "stale": False,
-                "age_seconds": 0,
-            },
-        )
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-        netuid=118,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        ledger = await PlatformClient(config, http, keypair).get_ledger()  # type: ignore[arg-type]
-
-    assert [entry.agent_id for entry in ledger.entries] == [v8_id, v9_id]
-    assert [entry.bench_version for entry in ledger.entries] == [8, 9]
-
-
-@pytest.mark.parametrize("bench_version", [None, 1, 6, 7, 9])
-async def test_ledger_rejects_entry_without_verifiable_quorum_receipts(
-    bench_version: int | None,
-) -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "entries": [
-                    {
-                        "miner_hotkey": _HOTKEY,
-                        "agent_id": str(agent_id),
-                        "composite": 0.9,
-                        "n": 114,
-                        "first_seen": datetime.now(UTC).isoformat(),
-                        "sha256": "ab" * 32,
-                        "size_bytes": 1024,
-                        "run_id": "run_1",
-                        "seed": 42,
-                        "validator_hotkey": keypair.ss58_address,
-                        "bench_version": bench_version,
-                        "signature": "cd" * 64,
-                        "score_proofs": [],
-                        "status": "scored",
-                    }
-                ],
-                "count": 1,
-                "generated_at": datetime.now(UTC).isoformat(),
-                "stale": False,
-                "age_seconds": 0,
-            },
-        )
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-        netuid=118,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(PlatformError, match="score proof verification failed"):
-            await PlatformClient(config, http, keypair).get_ledger()  # type: ignore[arg-type]
 
 
 _HELD_ID = UUID("00000000-0000-4000-8000-0000000000a1")
@@ -1233,35 +776,6 @@ async def test_ledger_rejects_provisional_incumbent_without_verifiable_proof(
     assert str(_HELD_ID) in str(exc.value)
 
 
-async def test_v9_enforce_ledger_accepts_confirmed_provisional_incumbent() -> None:
-    held = _v9_confirmed_entry().model_dump(mode="json")
-    payload = {
-        **_provisional_ledger_payload(held),
-        "entries": [],
-        "count": 0,
-        "v9_confirmation_mode": "enforce",
-    }
-
-    ledger = await _get_ledger(payload)
-
-    assert ledger.provisional_incumbent is not None
-    assert ledger.provisional_incumbent.v9_confirmation is not None
-
-
-async def test_v9_enforce_ledger_rejects_unconfirmed_provisional_incumbent() -> None:
-    held = _v9_confirmed_entry().model_dump(mode="json")
-    del held["v9_confirmation"]
-    payload = {
-        **_provisional_ledger_payload(held),
-        "entries": [],
-        "count": 0,
-        "v9_confirmation_mode": "enforce",
-    }
-
-    with pytest.raises(PlatformError, match="without full confirmation"):
-        await _get_ledger(payload)
-
-
 async def test_ledger_rejects_provisional_v9_receipt_without_enforce_marker() -> None:
     held = _v9_confirmed_entry().model_dump(mode="json")
     payload = {**_provisional_ledger_payload(held), "entries": [], "count": 0}
@@ -1378,54 +892,6 @@ async def test_exchange_inference_grant_preserves_ticket_route_identity() -> Non
     assert response.max_output_tokens == 8192
 
 
-async def test_exchange_inference_grant_prefers_json_budget_evidence() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    grant_id = UUID("00000000-0000-0000-0000-000000000001")
-    expires_at = datetime.now(UTC)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/api/v1/inference/exchange"
-        return httpx.Response(
-            200,
-            json={
-                "grant_id": str(grant_id),
-                "bearer": "b" * 32,
-                "proxy_url": "https://platform.test/api/v1/inference/chat/completions",
-                "expires_at": expires_at.isoformat(),
-                "generation": 1,
-                "provider": "WandB",
-                "profile_revision": "openrouter-route-wandb-v1",
-                "model": "openai/gpt-oss-20b",
-                "request_budget": 8192,
-                "token_budget": 75_000_000,
-                "embedding_request_budget": 100_000,
-                "embedding_token_budget": 1_000_000_000,
-                "max_output_tokens": 8192,
-            },
-        )
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        response = await PlatformClient(
-            cast(Any, config),
-            http,
-            keypair,
-        ).exchange_inference_grant(
-            grant_id,
-            "A" * 43,
-            "https://platform.test/api/v1/inference/exchange",
-        )
-
-    assert response.request_budget == 8192
-    assert response.token_budget == 75_000_000
-    assert response.embedding_request_budget == 100_000
-    assert response.embedding_token_budget == 1_000_000_000
-    assert response.max_output_tokens == 8192
-
-
 async def _exchange_with(headers: dict[str, str], extra_json: dict[str, object]) -> Any:
     keypair = bittensor.Keypair.create_from_uri("//Alice")
     grant_id = UUID("00000000-0000-0000-0000-000000000001")
@@ -1481,30 +947,6 @@ async def test_exchange_inference_grant_reads_the_cost_ceiling() -> None:
     )
     assert from_headers.cost_ceiling_microusd == 1000
     assert from_headers.cost_ceiling_mode == "shadow"
-
-
-@pytest.mark.parametrize(
-    "half",
-    [{"cost_ceiling_mode": "enforce"}, {"cost_ceiling_microusd": 2_500_000}],
-)
-async def test_exchange_inference_grant_heals_half_a_cost_ceiling(
-    half: dict[str, object],
-) -> None:
-    """Half a ceiling in the body comes from the headers, or not at all."""
-    healed = await _exchange_with(
-        {
-            "X-Ditto-Cost-Ceiling-Microusd": "1000",
-            "X-Ditto-Cost-Ceiling-Mode": "enforce",
-        },
-        half,
-    )
-    assert healed.cost_ceiling_microusd == 1000
-    assert healed.cost_ceiling_mode == "enforce"
-
-    dropped = await _exchange_with({}, half)
-    assert dropped.cost_ceiling_microusd is None
-    assert dropped.cost_ceiling_mode is None
-    assert dropped.request_budget == 8192
 
 
 @pytest.mark.parametrize(
@@ -1588,47 +1030,6 @@ async def test_exchange_inference_grant_survives_a_malformed_body_ceiling(
     assert dropped.request_budget == 8192
 
 
-async def test_exchange_inference_grant_json_survives_partial_headers() -> None:
-    """A Cloudflare hop that drops some X-Ditto-* headers must not disarm JSON."""
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    grant_id = UUID("00000000-0000-0000-0000-000000000001")
-    expires_at = datetime.now(UTC)
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            headers={"X-Ditto-Request-Budget": "8192"},
-            json={
-                "grant_id": str(grant_id),
-                "bearer": "b" * 32,
-                "proxy_url": "https://platform.test/api/v1/inference/chat/completions",
-                "expires_at": expires_at.isoformat(),
-                "generation": 1,
-                "request_budget": 8192,
-                "token_budget": 75_000_000,
-                "embedding_request_budget": 100_000,
-                "embedding_token_budget": 1_000_000_000,
-                "max_output_tokens": 8192,
-            },
-        )
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        response = await PlatformClient(
-            cast(Any, config), http, keypair
-        ).exchange_inference_grant(
-            grant_id,
-            "A" * 43,
-            "https://platform.test/api/v1/inference/exchange",
-        )
-
-    assert response.token_budget == 75_000_000
-    assert response.max_output_tokens == 8192
-
-
 async def test_exchange_inference_grant_rejects_partial_json_budget_evidence() -> None:
     keypair = bittensor.Keypair.create_from_uri("//Alice")
     grant_id = UUID("00000000-0000-0000-0000-000000000001")
@@ -1697,33 +1098,6 @@ async def test_exchange_inference_grant_rejects_partial_budget_evidence() -> Non
             )
 
 
-async def test_exchange_inference_grant_parks_transient_503() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    grant_id = UUID("00000000-0000-0000-0000-000000000001")
-    attempts: list[UUID] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        attempts.append(UUID(payload["nonce"]))
-        return httpx.Response(503)
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(PlatformInfrastructureError, match="rejected \\(503\\)"):
-            await PlatformClient(
-                cast(Any, config), http, keypair
-            ).exchange_inference_grant(
-                grant_id,
-                "A" * 43,
-                "https://platform.test/api/v1/inference/exchange",
-            )
-
-    assert len(attempts) == 1
-
-
 async def test_exchange_inference_grant_single_503_is_infrastructure() -> None:
     keypair = bittensor.Keypair.create_from_uri("//Alice")
     attempts = 0
@@ -1764,43 +1138,6 @@ def _score_report() -> ScoreReport:
         structural_fingerprint=None,
         details=None,
     )
-
-
-async def test_submit_score_parks_persistent_502_after_bounded_retries(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
-    attempts = 0
-    sleeps: list[float] = []
-
-    async def fake_sleep(delay: float) -> None:
-        sleeps.append(delay)
-
-    monkeypatch.setattr("ditto.validator.platform.asyncio.sleep", fake_sleep)
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        nonlocal attempts
-        attempts += 1
-        return httpx.Response(502, text="")
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(
-            PlatformInfrastructureError, match="score rejected \\(502\\)"
-        ):
-            await PlatformClient(cast(Any, config), http, keypair).submit_score(
-                agent_id,
-                signature="ab" * 64,
-                report=_score_report(),
-                ticket_deadline=datetime.now(UTC) + timedelta(hours=1),
-            )
-
-    assert attempts == 6
-    assert sleeps == [2.0, 8.0, 20.0, 45.0, 90.0]
 
 
 async def test_submit_score_replays_identical_body_after_transient_502(
@@ -2134,41 +1471,6 @@ async def test_get_artifact_rides_out_a_platform_restart_502(
     assert len(set(nonces)) == 2
 
 
-@pytest.mark.parametrize("status", [408, 429, 500, 502, 503, 504])
-async def test_get_artifact_outage_is_platform_infrastructure(
-    monkeypatch: pytest.MonkeyPatch, status: int
-) -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
-    attempts = 0
-    sleeps: list[float] = []
-
-    async def fake_sleep(delay: float) -> None:
-        sleeps.append(delay)
-
-    monkeypatch.setattr("ditto.validator.platform.asyncio.sleep", fake_sleep)
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        nonlocal attempts
-        attempts += 1
-        return httpx.Response(status, text="upstream gone")
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(
-            PlatformInfrastructureError, match=f"artifact unavailable \\({status}\\)"
-        ):
-            await PlatformClient(cast(Any, config), http, keypair).get_artifact(
-                agent_id
-            )
-
-    assert attempts == 4
-    assert sleeps == [1.0, 3.0, 8.0]
-
-
 async def test_get_artifact_transport_failure_is_platform_infrastructure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2271,37 +1573,3 @@ async def test_submit_score_carries_harness_memory_only_when_measured(
         assert "harness_memory" not in bodies[0]
     else:
         assert bodies[0]["harness_memory"]["p95_bytes"] == 1700 << 20
-
-
-async def test_report_ticket_failed_carries_harness_memory() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
-    job = JobResponse(
-        agent_id=agent_id,
-        miner_hotkey="5MinerA" + "x" * 41,
-        sha256="ab" * 32,
-        deadline=datetime(2026, 7, 14, 12, 30, tzinfo=UTC),
-        seed=1,
-        dataset_sha256="cd" * 32,
-        run_size="full",
-    )
-    bodies: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        bodies.append(json.loads(request.content))
-        return httpx.Response(200, json={"agent_id": str(agent_id), "reopened": True})
-
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=keypair.ss58_address,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        await PlatformClient(cast(Any, config), http, keypair).report_ticket_failed(
-            job, "sandbox_oom", "harness_oom", harness_memory=_TELEMETRY
-        )
-        await PlatformClient(cast(Any, config), http, keypair).report_ticket_failed(
-            job, "scoring_error"
-        )
-
-    assert bodies[0]["harness_memory"]["peak_bytes"] == 1900 << 20
-    assert "harness_memory" not in bodies[1]

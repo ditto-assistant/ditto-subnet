@@ -368,6 +368,9 @@ DEFAULT_SEED_COMPLETION_MICROUSD_PER_MTOK = 81_500
 MAX_SEED_PRICE_MICROUSD_PER_MTOK = 100_000_000
 DEFAULT_SEED_COST_CEILING_MICROUSD = 500_000
 MAX_SEED_COST_CEILING_MICROUSD = 10_000_000
+MAX_SEED_DAILY_CAP_MICROUSD = 1_000_000_000
+SeedBillingMode = Literal["platform", "miner_ditto_balance"]
+DEFAULT_SEED_BILLING_MODE: SeedBillingMode = "platform"
 DEFAULT_SEED_REQUEST_BUDGET = 4_096
 MAX_SEED_REQUEST_BUDGET = 32_768
 DEFAULT_SEED_TOKEN_BUDGET = 20_000_000
@@ -392,6 +395,7 @@ class SeedLaneSettings(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
 
     enabled: bool = True
+    billing_mode: SeedBillingMode = DEFAULT_SEED_BILLING_MODE
     model: Annotated[str, Field(pattern=DECISION_MODEL_PATTERN)] | None = (
         DEFAULT_SEED_MODEL
     )

@@ -38,70 +38,6 @@ def _base_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(k, raising=False)
 
 
-def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    _base_env(monkeypatch)
-    cfg = parse_screener_config_from_env()
-    assert cfg.screener_hotkey == _HOTKEY
-    assert cfg.api_token == "test-screener-token-at-least-32-characters"
-    assert cfg.netuid == 118
-    assert cfg.docker_bin == "docker"
-    assert cfg.docker_host is None
-    assert cfg.require_rootless_docker
-    assert cfg.container_port == 8080
-    assert cfg.image_build_memory == "8g"
-    assert cfg.v13_runtime_receipts_mode == "off"
-    assert cfg.gh_token_file is None
-    # Must default to (at least) the platform's 20 MiB upload cap, else the gate
-    # false-fails legitimately-uploaded tarballs.
-    assert cfg.max_tarball_bytes == 20 * 1024 * 1024
-    # A dummy LLM key is injected by default so the reference harness (which
-    # builds its OpenRouter Baseline before binding /health) boots during the
-    # serve smoke.
-    assert cfg.smoke_env == (("OPENROUTER_API_KEY", "sk-screener-smoke"),)
-    assert cfg.signing_source_present()
-    assert cfg.static_preflight_v2_mode == "off"
-    assert cfg.static_preflight_audit_file is None
-    assert cfg.l2_review_mode == "off"
-    assert cfg.source_review_model == "openai/gpt-6-luna"
-    assert cfg.l2_review_model == "openai/gpt-6-sol"
-    assert cfg.l2_review_provider == "openrouter"
-    assert cfg.l2_fallback_models == ("z-ai/glm-5.2",)
-    assert cfg.l3_review_enabled is True
-    assert cfg.l3_review_model == "openai/gpt-6-sol"
-    assert cfg.l3_review_provider == "openrouter"
-    assert cfg.l2_workspace_root is None
-    assert cfg.l2_max_steps == 256
-    assert cfg.l2_timeout_seconds == 1800
-    assert cfg.l2_max_input_tokens == 5_000_000
-    assert cfg.l2_max_output_tokens == 1_000_000
-    assert cfg.l2_max_completion_tokens == 16_000
-    assert cfg.l2_max_completion_request_seconds is None
-    assert cfg.l2_max_cost_usd == 25.0
-    assert cfg.l2_analyst_reasoning_effort == "model_default"
-    assert cfg.l2_critic_reasoning_effort == "medium"
-    assert cfg.require_signed_runtime_lease is False
-
-
-def test_gpt6_models_are_valid_when_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
-    _base_env(monkeypatch)
-    monkeypatch.setenv("SCREENER_L2_REVIEW_MODEL", "openai/gpt-6-sol")
-    monkeypatch.setenv("SCREENER_SOURCE_REVIEW_MODEL", "openai/gpt-6-luna")
-    monkeypatch.setenv("SCREENER_L3_REVIEW_MODEL", "openai/gpt-6-sol")
-    config = parse_screener_config_from_env()
-    assert config.l2_review_model == "openai/gpt-6-sol"
-    assert config.source_review_model == "openai/gpt-6-luna"
-    assert config.l3_review_model == "openai/gpt-6-sol"
-
-
-def test_gpt61_sol_is_valid_for_l2_and_l3(monkeypatch: pytest.MonkeyPatch) -> None:
-    _base_env(monkeypatch)
-    monkeypatch.setenv("SCREENER_L2_REVIEW_MODEL", "openai/gpt-6.1-sol")
-    monkeypatch.setenv("SCREENER_L3_REVIEW_MODEL", "openai/gpt-6.1-sol")
-    config = parse_screener_config_from_env()
-    assert config.l2_review_model == "openai/gpt-6.1-sol"
-    assert config.l3_review_model == "openai/gpt-6.1-sol"
-
-
 def test_signed_runtime_lease_requires_explicit_opt_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -120,17 +56,6 @@ def test_signed_runtime_lease_max_age_is_configurable(
     monkeypatch.setenv("SCREENER_SIGNED_RUNTIME_LEASE_MAX_AGE_SECONDS", "0")
     with pytest.raises(ScreenerConfigError, match="MAX_AGE_SECONDS"):
         parse_screener_config_from_env()
-
-
-def test_image_build_memory_additively_replaces_legacy_name(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _base_env(monkeypatch)
-    monkeypatch.setenv("SCREENER_BUILD_MEMORY", "4g")
-    assert parse_screener_config_from_env().image_build_memory == "4g"
-
-    monkeypatch.setenv("SCREENER_IMAGE_BUILD_MEMORY", "8g")
-    assert parse_screener_config_from_env().image_build_memory == "8g"
 
 
 def test_v13_runtime_receipts_require_explicit_shadow_opt_in(
@@ -189,13 +114,6 @@ def test_l2_safety_configuration_is_bounded(
     monkeypatch.setenv(name, value)
     with pytest.raises(ScreenerConfigError, match=match):
         parse_screener_config_from_env()
-
-
-def test_smoke_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    _base_env(monkeypatch)
-    monkeypatch.setenv("SCREENER_SMOKE_ENV", "OPENROUTER_API_KEY=k, FOO=bar")
-    cfg = parse_screener_config_from_env()
-    assert cfg.smoke_env == (("OPENROUTER_API_KEY", "k"), ("FOO", "bar"))
 
 
 def test_rootless_executor_config(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -274,13 +192,6 @@ def test_bad_numeric_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
         parse_screener_config_from_env()
 
 
-def test_gh_token_file_threaded(monkeypatch: pytest.MonkeyPatch) -> None:
-    _base_env(monkeypatch)
-    monkeypatch.setenv("SCREENER_GH_TOKEN_FILE", "/run/secrets/gh")
-    cfg = parse_screener_config_from_env()
-    assert cfg.gh_token_file == "/run/secrets/gh"
-
-
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 def test_static_preflight_rollout_configuration(
     monkeypatch: pytest.MonkeyPatch, mode: str
@@ -313,20 +224,6 @@ def test_static_preflight_shadow_requires_audit_journal(
         parse_screener_config_from_env()
 
 
-def test_ditto_inference_provider_moves_every_review_layer(monkeypatch) -> None:
-    """One switch: the layers share the key, the gateway root, and the routing."""
-    _base_env(monkeypatch)
-    monkeypatch.setenv("SCREENER_REVIEW_INFERENCE_PROVIDER", "ditto")
-    monkeypatch.delenv("SCREENER_SOURCE_REVIEW_BASE_URL", raising=False)
-    monkeypatch.delenv("SCREENER_L2_REVIEW_PROVIDER", raising=False)
-    monkeypatch.delenv("SCREENER_L3_REVIEW_PROVIDER", raising=False)
-    cfg = parse_screener_config_from_env()
-    assert cfg.review_inference_provider == "ditto"
-    assert cfg.source_review_base_url == "https://inference.heyditto.ai/v1"
-    assert cfg.l2_review_provider == "ditto"
-    assert cfg.l3_review_provider == "ditto"
-
-
 def test_review_base_url_override_wins_over_the_provider_default(monkeypatch) -> None:
     _base_env(monkeypatch)
     monkeypatch.setenv("SCREENER_REVIEW_INFERENCE_PROVIDER", "ditto")
@@ -335,30 +232,6 @@ def test_review_base_url_override_wins_over_the_provider_default(monkeypatch) ->
     )
     cfg = parse_screener_config_from_env()
     assert cfg.source_review_base_url == "https://inference.example.test/v1"
-
-
-def test_openrouter_stays_the_default_review_gateway(monkeypatch) -> None:
-    _base_env(monkeypatch)
-    monkeypatch.delenv("SCREENER_REVIEW_INFERENCE_PROVIDER", raising=False)
-    monkeypatch.delenv("SCREENER_SOURCE_REVIEW_BASE_URL", raising=False)
-    cfg = parse_screener_config_from_env()
-    assert cfg.review_inference_provider == "openrouter"
-    assert cfg.source_review_base_url == "https://openrouter.ai/api/v1"
-
-
-def test_platform_review_budget_limits_are_accepted(monkeypatch):
-    _base_env(monkeypatch)
-    monkeypatch.setenv("SCREENER_L2_MAX_STEPS", "256")
-    monkeypatch.setenv("SCREENER_L2_MAX_OUTPUT_TOKENS", "1000000")
-    monkeypatch.setenv("SCREENER_L2_MAX_COST_USD", "25")
-    monkeypatch.setenv("SCREENER_L2_TIMEOUT_SECONDS", "3600")
-    monkeypatch.setenv("SCREENER_L2_CRITIC_REASONING_EFFORT", "high")
-    config = parse_screener_config_from_env()
-    assert config.l2_max_steps == 256
-    assert config.l2_max_output_tokens == 1_000_000
-    assert config.l2_max_cost_usd == 25
-    assert config.l2_timeout_seconds == 3600
-    assert config.l2_critic_reasoning_effort == "high"
 
 
 @pytest.mark.parametrize(

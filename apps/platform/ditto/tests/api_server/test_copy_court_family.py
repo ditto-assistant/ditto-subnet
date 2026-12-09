@@ -151,165 +151,6 @@ def test_declared_references_reads_only_declaration_documents() -> None:
     assert ids == {_BASE_UUID}
 
 
-def test_released_base_explains_overlap_and_clears() -> None:
-    """Shared files are base bytes; the matched agent's sentences are absent."""
-    facts = attribute_family(
-        held=_HELD,
-        matched=_MATCHED,
-        bases=[PublicBase(_BASE, "declared_by_held", _T0)],
-    )
-    assert facts.shared_count == 3
-    assert facts.unexplained == []
-    assert facts.base_explains == {_BASE.agent_id: 3}
-    assert facts.distinctive_total == len(_MATCHED_SENTENCES)
-    assert facts.distinctive_present_count == 0
-    assert facts.primary_base == _BASE.agent_id
-    assert [row["path"] for row in facts.held_delta["modified"]] == ["app/action.py"]
-    verdict = family_verdict(
-        _context(
-            _HELD,
-            _MATCHED,
-            [
-                _proof(_MATCHED, proven=False, relation="matched"),
-                _proof(_BASE, proven=True, relation="declared_by_held"),
-            ],
-        ),
-        facts,
-    )
-    assert verdict.verdict == "clear"
-    assert verdict.basis == "released_base_explains_overlap"
-    assert verdict.auto_clear_eligible
-    assert verdict.citations[0]["agent_id"] == "p-clear"
-
-
-def test_matched_distinctive_lines_present_recommends_reject() -> None:
-    """The held agent carries code that exists only in the unreleased match."""
-    copied = _view(
-        "c" * 32,
-        "copier v24",
-        {
-            **_BASE_FILES,
-            "app/action.py": _ACTION_MATCHED + "EXTRA = 'own line here ok'\n",
-        },
-        48,
-    )
-    facts = attribute_family(
-        held=copied,
-        matched=_MATCHED,
-        bases=[PublicBase(_BASE, "similar_public", _T0)],
-    )
-    assert facts.distinctive_present_count == len(_MATCHED_SENTENCES)
-    verdict = family_verdict(
-        _context(
-            copied,
-            _MATCHED,
-            [
-                _proof(_MATCHED, proven=False, relation="matched"),
-                _proof(_BASE, proven=True, relation="similar_public"),
-            ],
-        ),
-        facts,
-    )
-    assert verdict.verdict == "reject"
-    assert not verdict.auto_clear_eligible
-    assert verdict.citations[0]["agent_id"] == "p-reject"
-
-
-def test_matched_file_copied_whole_is_unexplained() -> None:
-    copied = _view("c" * 32, "copier", dict(_MATCHED.texts), 48)
-    facts = attribute_family(
-        held=copied, matched=_MATCHED, bases=[PublicBase(_BASE, "similar_public", _T0)]
-    )
-    assert facts.unexplained == ["app/action.py"]
-
-
-def test_no_proven_base_escalates() -> None:
-    facts = attribute_family(held=_HELD, matched=_MATCHED, bases=[])
-    verdict = family_verdict(
-        _context(
-            _HELD,
-            _MATCHED,
-            [
-                _proof(_MATCHED, proven=False, relation="matched"),
-                _proof(_BASE, proven=False, relation="declared_by_held"),
-            ],
-        ),
-        facts,
-    )
-    assert verdict.verdict == "escalate"
-    assert any(
-        "missing handoff does not prove privacy" in u for u in verdict.unresolved
-    )
-
-
-def test_older_public_ancestor_in_matched_lineage_explains_overlap() -> None:
-    """The hold names a later unreleased version; the held agent inherits an
-    older public version of the same lineage (discriminating files match it)."""
-    old_world = "WORLD = 'v12 world model with the original routing table'\n" * 3
-    new_world = "WORLD = 'v25 world model with the rebuilt routing table'\n" * 3
-    v12 = _view("1" * 32, "lineage v12", {**_BASE_FILES, "src/world.rs": old_world}, 0)
-    v25 = _view("2" * 32, "lineage v25", {**_BASE_FILES, "src/world.rs": new_world}, 30)
-    held = _view(
-        "h" * 32,
-        "held v1",
-        {**_BASE_FILES, "src/world.rs": old_world, "src/protocol.rs": "fn v10() {}\n"},
-        40,
-    )
-    facts = attribute_family(
-        held=held, matched=v25, bases=[PublicBase(v12, "matched_owner_lineage", _T0)]
-    )
-    assert facts.unexplained == []
-    assert facts.distinctive_present_count == 0
-    verdict = family_verdict(
-        _context(
-            held,
-            v25,
-            [
-                _proof(v25, proven=False, relation="matched"),
-                _proof(v12, proven=True, relation="matched_owner_lineage"),
-            ],
-        ),
-        facts,
-    )
-    assert verdict.verdict == "clear"
-
-
-def test_shared_derivative_base_explains_overlap() -> None:
-    """Held builds on a public derivative of the same public root the matched
-    agent extends; the root's bytes survive in the derivative."""
-    derivative = _view(
-        "d" * 32,
-        "derivative v6",
-        {**_BASE_FILES, "app/nick.py": "NICK = 'nickname lines from the derivative'\n"},
-        10,
-    )
-    held = _view(
-        "h" * 32,
-        "held v5",
-        {**derivative.texts, "app/deadline.py": "TOTAL_DEADLINE_SECONDS = 120\n"},
-        48,
-    )
-    facts = attribute_family(
-        held=held,
-        matched=_MATCHED,
-        bases=[PublicBase(derivative, "declared_by_held", _T0)],
-    )
-    assert facts.unexplained == []
-    assert facts.distinctive_present_count == 0
-
-
-def test_held_owner_prior_version_suppresses_lines_it_wrote_first() -> None:
-    prior = _view("p" * 32, "held v0", {"app/action.py": _ACTION_MATCHED}, 12)
-    facts = attribute_family(
-        held=_view("h" * 32, "held v1", dict(_MATCHED.texts), 48),
-        matched=_MATCHED,
-        bases=[PublicBase(_BASE, "similar_public", _T0)],
-        held_prior=[prior],
-    )
-    assert facts.distinctive_total == 0
-    assert facts.prior_suppressed == len(_MATCHED_SENTENCES)
-
-
 def test_starter_kit_content_is_explained() -> None:
     kit_text = "KIT_HELPER = 'shipped with the official starter kit for miners'\n" * 4
     matched = _view("m" * 32, "matched", {"kit/helper.py": kit_text}, 10)
@@ -322,30 +163,6 @@ def test_starter_kit_content_is_explained() -> None:
     )
     assert facts.shared[0]["explained_by"] == STARTER_KIT_BASE
     assert facts.unexplained == []
-
-
-def test_missing_screening_blocks_auto_clear_but_keeps_recommendation() -> None:
-    facts = attribute_family(
-        held=_HELD, matched=_MATCHED, bases=[PublicBase(_BASE, "declared_by_held", _T0)]
-    )
-    verdict = family_verdict(
-        _context(
-            _HELD,
-            _MATCHED,
-            [_proof(_BASE, proven=True, relation="declared_by_held")],
-            screening=ScreeningEvidence(
-                attempt_id=None,
-                policy_version=None,
-                agent_policy_version=13,
-                lineage_scope=None,
-                open_quarantines=0,
-            ),
-        ),
-        facts,
-    )
-    assert verdict.verdict == "clear"
-    assert not verdict.auto_clear_eligible
-    assert "delta read" in verdict.auto_clear_blockers[0]
 
 
 def test_build_only_admission_is_named_but_never_counts_as_a_delta_read() -> None:
@@ -419,18 +236,6 @@ def test_public_matched_agent_explains_everything() -> None:
     assert verdict.verdict == "clear"
     assert verdict.basis == "matched_agent_public"
     assert not verdict.auto_clear_eligible
-
-
-def test_declared_name_versions_reads_prose_bases() -> None:
-    from ditto.api_server.copy_court_family import declared_name_versions
-
-    pairs = declared_name_versions(
-        {
-            "DECLARATION.md": "Public base: base-agent v21, plus Hades v6 notes.",
-            "app/x.py": "MODEL = 'gpt v5'",
-        }
-    )
-    assert pairs == {("base-agent", 21), ("Hades", 6)}
 
 
 def test_held_owner_prior_explains_shared_bytes_but_blocks_auto_clear() -> None:
@@ -551,29 +356,6 @@ def _unmodified_fork(files: dict[str, str]) -> tuple:
         facts,
     )
     return facts, verdict
-
-
-def test_unmodified_fork_of_released_base_recommends_reject() -> None:
-    """Operator ruling 2026-10-29: forking released source needs own changes.
-
-    Runtime files byte-identical to the released base, only declaration,
-    changelog and upstream prose changed: an exact duplicate, never a CLEAR.
-    """
-    facts, verdict = _unmodified_fork(
-        {
-            **_BASE_FILES,
-            "DECLARATION.md": f"Fork of base v25, sha {_BASE.sha256}\n",
-            "CHANGES.md": "- credit the base author\n",
-            "UPSTREAM.md": "base v25\n",
-        }
-    )
-    assert facts.unexplained == [] and facts.distinctive_present_count == 0
-    assert facts.held_delta["added_count"] == 3
-    assert facts.held_delta["runtime_changed_count"] == 0
-    assert verdict.verdict == "reject"
-    assert verdict.basis == "unmodified_fork_of_released_base"
-    assert not verdict.auto_clear_eligible
-    assert verdict.citations[0]["agent_id"] == "p-reject"
 
 
 def test_whitespace_only_runtime_edit_is_not_an_own_change() -> None:

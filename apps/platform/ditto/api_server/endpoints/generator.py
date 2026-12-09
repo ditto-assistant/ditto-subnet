@@ -26,6 +26,7 @@ board here expose identities, lifecycle, and aggregate outcomes only.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Sequence
@@ -93,6 +94,7 @@ from ditto.api_server.upload_feedback import hotkey_not_registered_message
 from ditto.chain.errors import ChainError
 from ditto.db.queries.attestation import get_bound_coldkey_for_hotkey
 from ditto.db.queries.bans import is_hotkey_banned
+from ditto.db.queries.first_seen_log import append_first_seen_entry
 from ditto.db.queries.generator import (
     case_status_counts,
     get_submission,
@@ -107,6 +109,10 @@ from ditto.db.queries.generator import (
     lock_source_tree,
     supersede_active,
     superseded_by,
+)
+from ditto.db.queries.generator_unreleased_copy import (
+    prepare_submission_index,
+    store_generator_items,
 )
 from ditto.db.queries.name_claims import upload_name_is_reserved
 from ditto.db.queries.payments import (
@@ -478,6 +484,12 @@ async def upload_submission(
             ) from exc
         _ensure_payment_fresh(verified)
 
+    # Offload CPU-bound feature extraction before acquiring per-hotkey and
+    # per-tree transaction locks so concurrent uploads do not wait on it.
+    index_keys, index_error = await asyncio.to_thread(
+        prepare_submission_index, upload.raw
+    )
+
     await lock_hotkey_uploads(session, payload.hotkey)
     await lock_source_tree(session, upload.info.tree_sha256)
     now = datetime.now(UTC)
@@ -514,6 +526,29 @@ async def upload_submission(
         superseded = await supersede_active(
             session, miner_hotkey=payload.hotkey, keep=row.submission_id, now=now
         )
+        await store_generator_items(
+            session,
+            submission_id=row.submission_id,
+            keys=index_keys,
+            error=index_error,
+        )
+        first_seen_config = request.app.state.config.first_seen_log
+        if first_seen_config.enabled:
+            first_seen_signer = first_seen_config.build_signer()
+            if first_seen_signer is None:
+                raise RuntimeError(
+                    "first-seen commitment log is enabled without a signing key"
+                )
+            await append_first_seen_entry(
+                session,
+                signer=first_seen_signer,
+                artifact_id=row.submission_id,
+                lane="generator",
+                source_sha256=row.source_sha256,
+                tree_sha256=row.tree_sha256,
+                owner_key=row.owner_key,
+                uploaded_at=row.submitted_at,
+            )
         await session.commit()
     except PaymentReplayedError:
         await session.rollback()

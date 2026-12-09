@@ -393,6 +393,7 @@ from ditto.db.queries.scores import (
     get_score_for_validator,
     list_anti_copy_history,
     list_eligible_ledger,
+    list_owner_anti_copy_history,
     list_rejected_artifacts,
     list_scores_for_agent,
     quorum_composites,
@@ -485,16 +486,8 @@ def _assert_private_dataset_capability(heartbeat: ValidatorHeartbeat | None) -> 
         raise HTTPException(503, "validator cannot execute private datasets")
 
 
-async def _validator_scores_source_free(
-    session: AsyncSession, *, validator_hotkey: str
-) -> bool:
-    """Whether this validator's scorer runs a screened image without source.
-
-    Read from the signed heartbeat capability. Validators that do not
-    advertise it still receive the source URL so the existing fleet keeps
-    scoring until it updates.
-    """
-    heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
+def heartbeat_scores_source_free(heartbeat: ValidatorHeartbeat | None) -> bool:
+    """Whether a signed heartbeat advertises verified source-free scoring."""
     capabilities = heartbeat.capabilities if heartbeat is not None else None
     scorer = (
         capabilities.get("scorer_benchmarks")
@@ -506,6 +499,55 @@ async def _validator_scores_source_free(
         and scorer.get("source_free_screened_images") is True
         and scorer.get("status") == "fresh_verified"
     )
+
+
+def _assert_validator_source_free(
+    heartbeat: ValidatorHeartbeat | None,
+    *,
+    now: datetime,
+    heartbeat_max_age_seconds: int,
+) -> None:
+    """Refuse work when source-free enforcement is on and the scorer lacks it."""
+    if heartbeat is None:
+        raise HTTPException(
+            status_code=428,
+            detail=(
+                "validator heartbeat required before requesting work; "
+                "update and restart ditto-subnet"
+            ),
+        )
+    seen_at = heartbeat.seen_at
+    if seen_at.tzinfo is None:
+        seen_at = seen_at.replace(tzinfo=UTC)
+    if now - seen_at > timedelta(seconds=heartbeat_max_age_seconds):
+        raise HTTPException(
+            status_code=428,
+            detail=(
+                "validator heartbeat is stale; confirm the current validator "
+                "release is running before requesting work"
+            ),
+        )
+    if not heartbeat_scores_source_free(heartbeat):
+        raise HTTPException(
+            status_code=426,
+            detail=(
+                "validator scorer does not advertise fresh_verified "
+                "source_free_screened_images; update ditto-subnet and dittobench-api"
+            ),
+        )
+
+
+async def _validator_scores_source_free(
+    session: AsyncSession, *, validator_hotkey: str
+) -> bool:
+    """Whether this validator's scorer runs a screened image without source.
+
+    Read from the signed heartbeat capability. Validators that do not
+    advertise it still receive the source URL when enforcement is off so the
+    existing fleet keeps scoring until it updates.
+    """
+    heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
+    return heartbeat_scores_source_free(heartbeat)
 
 
 def _inference_grant_offer(
@@ -1801,6 +1843,13 @@ def _reported_v9_base_evidence(report: ScoreReport) -> V9BaseEvidence | None:
     return V9BaseEvidence.model_validate(raw)
 
 
+class _DeferredRotationSlice(Exception):
+    """Sentinel to roll back a rotation retest savepoint while its slice is pending."""
+
+    def __init__(self, exc: HTTPException) -> None:
+        self.exc = exc
+
+
 async def _dueling_lease_fields(
     request: Request,
     session: AsyncSession,
@@ -1809,6 +1858,7 @@ async def _dueling_lease_fields(
     agent: Agent,
     run_seed: int | None,
     now: datetime,
+    priority: bool = False,
 ) -> dict[str, Any]:
     """The generator slice a bench v16+ lease carries, pinned on the ticket.
 
@@ -1833,6 +1883,7 @@ async def _dueling_lease_fields(
             pinned_season_id=ticket.dueling_season_id,
             pinned_slice_sha256=ticket.slice_sha256,
             now=now,
+            priority=priority,
         )
     except DuelingSliceUnavailable as exc:
         raise HTTPException(
@@ -1871,6 +1922,7 @@ async def _activate_dueling_rotation_retest(
     ttl: timedelta,
     settings: ContinualRetestSettings | None = None,
     season_seeds: bool = True,
+    skip_agent_ids: Collection[UUID] = (),
 ) -> ValidatorTicket | None:
     """Promote this validator's next dueling season rotation re-test, if any.
 
@@ -1927,6 +1979,7 @@ async def _activate_dueling_rotation_retest(
         allow_parallel_ordinary=True,
         allow_parallel_contract_retests=True,
         ttl=ttl,
+        skip_agent_ids=skip_agent_ids,
     )
     if ticket is not None and settings is not None and ticket.agent_id not in resumable:
         await assign_rotation_seed(
@@ -1937,6 +1990,158 @@ async def _activate_dueling_rotation_retest(
             allow_season_seed=season_seeds,
         )
     return ticket
+
+
+async def _pre_skip_promoted_pending_rotation_agents(
+    session: AsyncSession,
+    *,
+    validator_hotkey: str,
+    heartbeat: ValidatorHeartbeat | None,
+    bench_version: int,
+    settings: ContinualRetestSettings | None,
+) -> list[UUID]:
+    """Return queued rotation-retest agent IDs whose open-season slice is
+    already ``leased`` or ``pending`` with ``lease_priority``.
+
+    Avoids repeating savepoint promotion + rollback + secondary DB round-trips
+    inside the global allocator lock on every poll while ``challenge-scorer``
+    is already building the slice. Never skips ready, failed, unreserved, or
+    unpromoted slices.
+    """
+    from ditto.api_models.continual_retest_settings import CROWN_DUEL_PROTOCOL
+    from ditto.api_server.dueling_seasons import open_season
+    from ditto.db.models import DuelingSlicePreparation
+    from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED
+    from ditto.db.queries.score_retests import latest_retest_events_for_validator
+
+    season = await open_season(session, bench_version)
+    if season is None or season.season_seed is None:
+        return []
+    season_id_str = str(season.id)
+    latest = await latest_retest_events_for_validator(
+        session, validator_hotkey=validator_hotkey
+    )
+    queued_agent_ids = [
+        entry.agent_id
+        for entry in latest.values()
+        if entry.event == EVENT_SCORE_RETEST_QUEUED
+        and entry.payload.get("basis") == DUELING_ROTATION_RETEST_BASIS
+        and int(entry.payload.get("bench_version", -1)) == bench_version
+        and entry.payload.get("dueling_season_id") == season_id_str
+    ]
+    if not queued_agent_ids:
+        return []
+    protocol = heartbeat.protocol_version if heartbeat is not None else None
+    if (
+        settings is not None
+        and not season.shadow
+        and rotation_seeds_active(settings, bench_version=bench_version)
+        and protocol is not None
+        and protocol >= CROWN_DUEL_PROTOCOL
+    ):
+        from ditto.api_server.confirmation_seed_anchor import anchor_season_key
+        from ditto.api_server.season_duel import (
+            season_duel_seed_count,
+            season_duel_seeds,
+        )
+        from ditto.db.models import ConfirmationSeedAnchor
+
+        duel_count = season_duel_seed_count(settings, bench_version=bench_version)
+        if duel_count is not None:
+            season_key = await anchor_season_key(session, bench_version)
+            anchor = await session.scalar(
+                select(ConfirmationSeedAnchor)
+                .where(
+                    ConfirmationSeedAnchor.bench_version == bench_version,
+                    ConfirmationSeedAnchor.season_key == season_key,
+                    ConfirmationSeedAnchor.anchor_block_hash.is_not(None),
+                )
+                .order_by(
+                    ConfirmationSeedAnchor.anchor_block,
+                    ConfirmationSeedAnchor.champion_agent_id,
+                )
+                .limit(1)
+            )
+            if anchor is not None and anchor.anchor_block_hash is not None:
+                duel_seeds = [
+                    int(s)
+                    for s in season_duel_seeds(
+                        anchor.champion_agent_id,
+                        version=bench_version,
+                        count=duel_count,
+                        block_hash=anchor.anchor_block_hash,
+                        allow_fresh_seeds=True,
+                    )
+                ]
+                rows = (
+                    await session.execute(
+                        select(
+                            DuelingSlicePreparation.run_seed,
+                            DuelingSlicePreparation.status,
+                            DuelingSlicePreparation.requested_by,
+                        ).where(
+                            DuelingSlicePreparation.season_id == season.id,
+                            DuelingSlicePreparation.run_seed.in_(duel_seeds),
+                        )
+                    )
+                ).all()
+                by_seed = {int(s): (st, rb) for s, st, rb in rows}
+                if all(
+                    (info := by_seed.get(s)) is not None
+                    and (
+                        info[0] == "leased"
+                        or (info[0] == "pending" and info[1] == "lease_priority")
+                    )
+                    for s in duel_seeds
+                ):
+                    return queued_agent_ids
+                return []
+
+    seed_rows = (
+        await session.execute(
+            select(
+                Agent.agent_id,
+                BenchmarkDataset.seed_block_hash,
+                Agent.dataset_seed_block_hash,
+            )
+            .outerjoin(
+                BenchmarkDataset,
+                (BenchmarkDataset.agent_id == Agent.agent_id)
+                & (BenchmarkDataset.bench_version == bench_version),
+            )
+            .where(Agent.agent_id.in_(queued_agent_ids))
+        )
+    ).all()
+    seed_by_agent: dict[UUID, int] = {}
+    for aid, ds_hash, agent_hash in seed_rows:
+        bh = ds_hash or agent_hash
+        if bh:
+            seed_by_agent[aid] = derive_validator_seed(bh, aid, validator_hotkey)
+    if not seed_by_agent:
+        return []
+    prep_rows = (
+        await session.execute(
+            select(
+                DuelingSlicePreparation.run_seed,
+                DuelingSlicePreparation.status,
+                DuelingSlicePreparation.requested_by,
+            ).where(
+                DuelingSlicePreparation.season_id == season.id,
+                DuelingSlicePreparation.run_seed.in_(set(seed_by_agent.values())),
+            )
+        )
+    ).all()
+    promoted_pending_seeds = {
+        int(run_seed)
+        for run_seed, status, requested_by in prep_rows
+        if status == "leased"
+        or (status == "pending" and requested_by == "lease_priority")
+    }
+    return [
+        aid
+        for aid in queued_agent_ids
+        if seed_by_agent.get(aid) in promoted_pending_seeds
+    ]
 
 
 async def _activate_outage_void_retest(
@@ -3857,6 +4062,7 @@ async def request_job(
                 )
         else:
             ticket = None
+        prefetched_dueling_fields: dict[str, Any] | None = None
         if ticket is None and rollout is None:
             # Resume only the active benchmark when there is no open rollout.
             # An open rollout is an exclusive desired-era transition: the v9
@@ -3980,6 +4186,7 @@ async def request_job(
                         validator_running_benchmark=slot_running_benchmark,
                         slot_id=slot_id,
                     )
+                deferred_rotation_503: HTTPException | None = None
                 if (
                     not gated
                     and ticket is None
@@ -3987,17 +4194,116 @@ async def request_job(
                 ):
                     # A dueling season rotation re-scores the champion, then
                     # the retest cohort by rank, ahead of ordinary quorum work.
-                    ticket = await _activate_dueling_rotation_retest(
-                        session,
-                        validator_hotkey=payload.validator_hotkey,
-                        heartbeat=heartbeat,
-                        bench_version=canonical_version,
-                        now=now,
-                        validator_running_benchmark=slot_running_benchmark,
-                        slot_id=slot_id,
-                        ttl=ticket_ttl,
-                        settings=await _continual_settings(request),
+                    # If the next rotation re-test's dueling slice is still
+                    # pending, reserve/promote it with priority, roll back the
+                    # savepoint, try later queued rotation re-tests, and fall
+                    # through to ready-slice ordinary work so free validator
+                    # slots do not stall behind one pending slice.
+                    continual_settings = await _continual_settings(request)
+                    skipped_rotation_agents = (
+                        await _pre_skip_promoted_pending_rotation_agents(
+                            session,
+                            validator_hotkey=payload.validator_hotkey,
+                            heartbeat=heartbeat,
+                            bench_version=canonical_version,
+                            settings=continual_settings,
+                        )
                     )
+                    if skipped_rotation_agents:
+                        from ditto.api_server.dueling_seasons import (
+                            SLICE_RETRY_AFTER_SECONDS,
+                        )
+
+                        deferred_rotation_503 = HTTPException(
+                            503,
+                            "dueling slice preparation pending",
+                            headers={
+                                "Retry-After": str(SLICE_RETRY_AFTER_SECONDS),
+                                "Cache-Control": "no-store",
+                            },
+                        )
+                    for _ in range(16):
+                        try:
+                            async with session.begin_nested():
+                                candidate_ticket = (
+                                    await _activate_dueling_rotation_retest(
+                                        session,
+                                        validator_hotkey=payload.validator_hotkey,
+                                        heartbeat=heartbeat,
+                                        bench_version=canonical_version,
+                                        now=now,
+                                        validator_running_benchmark=(
+                                            slot_running_benchmark
+                                        ),
+                                        slot_id=slot_id,
+                                        ttl=ticket_ttl,
+                                        settings=continual_settings,
+                                        skip_agent_ids=skipped_rotation_agents,
+                                    )
+                                )
+                                if candidate_ticket is None:
+                                    break
+                                if candidate_ticket.slice_sha256 is not None:
+                                    ticket = candidate_ticket
+                                    break
+                                rot_agent = await get_agent_by_id(
+                                    session, agent_id=candidate_ticket.agent_id
+                                )
+                                assert rot_agent is not None
+                                rot_dataset = await session.get(
+                                    BenchmarkDataset,
+                                    (
+                                        rot_agent.agent_id,
+                                        candidate_ticket.bench_version,
+                                    ),
+                                )
+                                rot_seed_block_hash = (
+                                    rot_dataset.seed_block_hash
+                                    if rot_dataset is not None
+                                    else rot_agent.dataset_seed_block_hash
+                                )
+                                if candidate_ticket.seed is not None:
+                                    rot_run_seed: int | None = candidate_ticket.seed
+                                elif (
+                                    rot_seed_block_hash is not None
+                                    and generator.run_size is not None
+                                ):
+                                    rot_run_seed = derive_validator_seed(
+                                        rot_seed_block_hash,
+                                        rot_agent.agent_id,
+                                        payload.validator_hotkey,
+                                    )
+                                else:
+                                    rot_run_seed = (
+                                        rot_dataset.seed
+                                        if rot_dataset is not None
+                                        else rot_agent.dataset_seed
+                                    )
+                                try:
+                                    rot_dueling_fields = await _dueling_lease_fields(
+                                        request,
+                                        session,
+                                        ticket=candidate_ticket,
+                                        agent=rot_agent,
+                                        run_seed=rot_run_seed,
+                                        now=now,
+                                        priority=True,
+                                    )
+                                except HTTPException as exc:
+                                    if exc.status_code == 503 and "pending" in str(
+                                        exc.detail
+                                    ):
+                                        skipped_rotation_agents.append(
+                                            candidate_ticket.agent_id
+                                        )
+                                        raise _DeferredRotationSlice(exc) from None
+                                    raise
+                                ticket = candidate_ticket
+                                prefetched_dueling_fields = rot_dueling_fields
+                                break
+                        except _DeferredRotationSlice as deferred:
+                            if deferred_rotation_503 is None:
+                                deferred_rotation_503 = deferred.exc
                 if not gated and ticket is None:
                     # SN-489: a canonical score that measured a provider
                     # outage is re-run on its own validator ahead of ordinary
@@ -4035,8 +4341,11 @@ async def request_job(
                         similarity_concurrent_submission_limit=(
                             queue_policy.similarity_budget.concurrent_submission_limit
                         ),
+                        only_ready_dueling_slices=deferred_rotation_503 is not None,
                     )
                 )
+                if ticket is None and deferred_rotation_503 is not None:
+                    raise deferred_rotation_503
             if ticket is None and rollout is None:
                 # Operator score re-tests are idle-capacity backfill. Ordinary
                 # quorum scoring owns the slot whenever it has a candidate.
@@ -4166,6 +4475,7 @@ async def request_job(
             # Phase B2: a season-seeded rotation re-score keeps its duel seed
             # and the season anchor's binding; the validator re-derives it.
             season_binding = await season_seed_binding(session, ticket)
+            needs_dataset_sha = False
             if season_binding is not None:
                 if ticket.dataset_sha256 is None:
                     if generator.run_size is None:
@@ -4177,31 +4487,45 @@ async def request_job(
                             "is unavailable",
                         )
                     assert ticket.seed is not None
-                    ticket.dataset_sha256 = await lease_dataset_sha(
-                        request,
-                        generator,
-                        seed=ticket.seed,
-                        bench_version=ticket.bench_version,
-                    )
+                    needs_dataset_sha = True
             elif seed_block_hash is not None and generator.run_size is not None:
                 expected_seed = derive_validator_seed(
                     seed_block_hash, agent.agent_id, payload.validator_hotkey
                 )
                 if ticket.seed is None:
                     ticket.seed = expected_seed
-                    ticket.dataset_sha256 = await lease_dataset_sha(
-                        request,
-                        generator,
-                        seed=expected_seed,
-                        bench_version=ticket.bench_version,
-                    )
                     ticket.seed_block = seed_block
                     ticket.seed_block_hash = seed_block_hash
+                    needs_dataset_sha = True
                 elif ticket.seed != expected_seed:
                     raise HTTPException(
                         status_code=409,
                         detail="ticket seed does not match its validator identity",
                     )
+            # Check dueling-slice availability and inference capability BEFORE
+            # calling the external generate service (`lease_dataset_sha`). When
+            # no dueling season is open (e.g. a rollout waiting for its shadow
+            # season boundary) or a slice is still pending preparation, failing
+            # fast avoids holding the global dispatch lock for 4-7s per poll on
+            # a transaction that immediately rolls back.
+            dueling_fields = (
+                prefetched_dueling_fields
+                if prefetched_dueling_fields is not None
+                else await _dueling_lease_fields(
+                    request,
+                    session,
+                    ticket=ticket,
+                    agent=agent,
+                    run_seed=(
+                        ticket.seed
+                        if ticket.seed is not None
+                        else (
+                            dataset.seed if dataset is not None else agent.dataset_seed
+                        )
+                    ),
+                    now=now,
+                )
+            )
             contract = benchmark_contract(ticket.bench_version)
             historical_source_ticket = (
                 source_backfill_rollout is not None
@@ -4241,18 +4565,14 @@ async def request_job(
                     status_code=503,
                     detail="ticket inference capability is unavailable",
                 )
-            dueling_fields = await _dueling_lease_fields(
-                request,
-                session,
-                ticket=ticket,
-                agent=agent,
-                run_seed=(
-                    ticket.seed
-                    if ticket.seed is not None
-                    else (dataset.seed if dataset is not None else agent.dataset_seed)
-                ),
-                now=now,
-            )
+            if needs_dataset_sha:
+                assert ticket.seed is not None
+                ticket.dataset_sha256 = await lease_dataset_sha(
+                    request,
+                    generator,
+                    seed=ticket.seed,
+                    bench_version=ticket.bench_version,
+                )
             job = JobResponse(
                 **dueling_fields,
                 agent_id=agent.agent_id,
@@ -6444,34 +6764,6 @@ async def _issue_continual_retest_job(
                 status_code=503,
                 detail="top-5 confirmation dataset generation is unavailable",
             )
-        confirmation_datasets = [
-            ConfirmationDatasetPin(
-                seed=selected_wave_seed,
-                dataset_sha256=await lease_dataset_sha(
-                    request,
-                    generator,
-                    seed=selected_wave_seed,
-                    bench_version=canonical_version,
-                ),
-                run_size=generator.run_size,
-                anchor_agent_id=(
-                    seed_binding.anchor_agent_id if seed_binding is not None else None
-                ),
-                seed_index=(
-                    seed_binding.seed_index if seed_binding is not None else None
-                ),
-                seed_block=(
-                    seed_binding.seed_block if seed_binding is not None else None
-                ),
-                seed_block_hash=(
-                    seed_binding.seed_block_hash if seed_binding is not None else None
-                ),
-            )
-        ]
-    for pin in confirmation_datasets:
-        pin.private_dataset_mode = await _private_dataset_mode(
-            session, pin.dataset_sha256, heartbeat
-        )
     # Place this retest on a real execution slot. The lane occupies one
     # slot exactly like a canonical lease, so it answers the same two
     # questions the canonical lane already answers: which slots is this
@@ -6510,10 +6802,8 @@ async def _issue_continual_retest_job(
         now=now,
         ttl=ticket_ttl,
         bench_version=canonical_version,
-        seed=(selected_wave_seed if confirmation_datasets else None),
-        dataset_sha256=(
-            confirmation_datasets[0].dataset_sha256 if confirmation_datasets else None
-        ),
+        seed=(selected_wave_seed if canonical_version >= 3 else None),
+        dataset_sha256=None,
         slot_id=retest_slot,
     )
     if ticket is None:
@@ -6545,6 +6835,20 @@ async def _issue_continual_retest_job(
     dataset = await session.get(
         BenchmarkDataset, (agent.agent_id, ticket.bench_version)
     )
+    # Resolve the dueling slice and inference grant BEFORE calling the external
+    # generate service (`lease_dataset_sha`), mirroring ``request_job``.
+    dueling_fields = await _dueling_lease_fields(
+        request,
+        session,
+        ticket=ticket,
+        agent=agent,
+        run_seed=(
+            ticket.seed
+            if ticket.seed is not None
+            else (dataset.seed if dataset is not None else agent.dataset_seed)
+        ),
+        now=now,
+    )
     contract = benchmark_contract(ticket.bench_version)
     inference_grant = await ensure_inference_grant(
         session,
@@ -6564,18 +6868,43 @@ async def _issue_continual_retest_job(
             status_code=503,
             detail="ticket inference capability is unavailable",
         )
-    dueling_fields = await _dueling_lease_fields(
-        request,
-        session,
-        ticket=ticket,
-        agent=agent,
-        run_seed=(
-            ticket.seed
-            if ticket.seed is not None
-            else (dataset.seed if dataset is not None else agent.dataset_seed)
-        ),
-        now=now,
-    )
+    if canonical_version >= 3:
+        assert generator.run_size is not None
+        dataset_sha256 = (
+            ticket.dataset_sha256
+            if ticket.seed == selected_wave_seed and ticket.dataset_sha256 is not None
+            else await lease_dataset_sha(
+                request,
+                generator,
+                seed=selected_wave_seed,
+                bench_version=canonical_version,
+            )
+        )
+        if ticket.seed == selected_wave_seed and ticket.dataset_sha256 is None:
+            ticket.dataset_sha256 = dataset_sha256
+        confirmation_datasets = [
+            ConfirmationDatasetPin(
+                seed=selected_wave_seed,
+                dataset_sha256=dataset_sha256,
+                run_size=generator.run_size,
+                anchor_agent_id=(
+                    seed_binding.anchor_agent_id if seed_binding is not None else None
+                ),
+                seed_index=(
+                    seed_binding.seed_index if seed_binding is not None else None
+                ),
+                seed_block=(
+                    seed_binding.seed_block if seed_binding is not None else None
+                ),
+                seed_block_hash=(
+                    seed_binding.seed_block_hash if seed_binding is not None else None
+                ),
+            )
+        ]
+    for pin in confirmation_datasets:
+        pin.private_dataset_mode = await _private_dataset_mode(
+            session, pin.dataset_sha256, heartbeat
+        )
     job = JobResponse(
         **dueling_fields,
         agent_id=agent.agent_id,
@@ -7164,46 +7493,56 @@ async def _assert_validator_compatible(
     config: ValidatorCompatibilityConfig,
 ) -> None:
     """Reject scoring work until a fresh, supported heartbeat is observed."""
-    if config.minimum_software_version is None:
+    if (
+        config.minimum_software_version is None
+        and not config.require_source_free_screened_images
+    ):
         return
     heartbeat = await session.get(ValidatorHeartbeat, validator_hotkey)
-    if heartbeat is None:
-        raise HTTPException(
-            status_code=428,
-            detail=(
-                "validator heartbeat required before requesting work; "
-                "update and restart ditto-subnet"
-            ),
-        )
-    seen_at = heartbeat.seen_at
-    if seen_at.tzinfo is None:
-        seen_at = seen_at.replace(tzinfo=UTC)
-    if now - seen_at > timedelta(seconds=config.heartbeat_max_age_seconds):
-        raise HTTPException(
-            status_code=428,
-            detail=(
-                "validator heartbeat is stale; confirm the current validator "
-                "release is running before requesting work"
-            ),
-        )
-    if heartbeat.protocol_version < config.minimum_protocol_version:
-        raise HTTPException(
-            status_code=426,
-            detail=(
-                f"validator protocol {heartbeat.protocol_version} is below required "
-                f"{config.minimum_protocol_version}; update ditto-subnet"
-            ),
-        )
-    current = _stable_version(heartbeat.software_version)
-    minimum = _stable_version(config.minimum_software_version)
-    assert minimum is not None  # validated at process boot
-    if current is None or current < minimum:
-        raise HTTPException(
-            status_code=426,
-            detail=(
-                f"validator software {heartbeat.software_version!r} is below required "
-                f"{config.minimum_software_version}; update ditto-subnet"
-            ),
+    if config.minimum_software_version is not None:
+        if heartbeat is None:
+            raise HTTPException(
+                status_code=428,
+                detail=(
+                    "validator heartbeat required before requesting work; "
+                    "update and restart ditto-subnet"
+                ),
+            )
+        seen_at = heartbeat.seen_at
+        if seen_at.tzinfo is None:
+            seen_at = seen_at.replace(tzinfo=UTC)
+        if now - seen_at > timedelta(seconds=config.heartbeat_max_age_seconds):
+            raise HTTPException(
+                status_code=428,
+                detail=(
+                    "validator heartbeat is stale; confirm the current validator "
+                    "release is running before requesting work"
+                ),
+            )
+        if heartbeat.protocol_version < config.minimum_protocol_version:
+            raise HTTPException(
+                status_code=426,
+                detail=(
+                    f"validator protocol {heartbeat.protocol_version} is below "
+                    f"required {config.minimum_protocol_version}; update ditto-subnet"
+                ),
+            )
+        current = _stable_version(heartbeat.software_version)
+        minimum = _stable_version(config.minimum_software_version)
+        assert minimum is not None  # validated at process boot
+        if current is None or current < minimum:
+            raise HTTPException(
+                status_code=426,
+                detail=(
+                    f"validator software {heartbeat.software_version!r} is below "
+                    f"required {config.minimum_software_version}; update ditto-subnet"
+                ),
+            )
+    if config.require_source_free_screened_images:
+        _assert_validator_source_free(
+            heartbeat,
+            now=now,
+            heartbeat_max_age_seconds=config.heartbeat_max_age_seconds,
         )
 
 
@@ -7393,12 +7732,20 @@ async def agent_artifact(
             key=_screened_image_key(agent_id, agent.screened_image_upload_id),
             expires_in=int(_ARTIFACT_URL_TTL.total_seconds()),
         )
+    compatibility = request.app.state.config.validator_compatibility
+    require_source_free = compatibility.require_source_free_screened_images
+    if require_source_free and image_url is None:
+        raise HTTPException(
+            status_code=409,
+            detail="screened image required; validator source tarballs are disabled",
+        )
     # The screened image is what runs, and Platform computes the structural
     # fingerprint itself, so a validator whose scorer can run the image alone
-    # never receives miner source.
+    # never receives miner source. When ``require_source_free`` is on, source
+    # URLs are never returned to validators regardless of heartbeat capability.
     url = (
         None
-        if source_free and image_url is not None
+        if require_source_free or (source_free and image_url is not None)
         else await storage.presigned_get_url(
             key=_artifact_key(agent_id),
             expires_in=int(_ARTIFACT_URL_TTL.total_seconds()),
@@ -8098,6 +8445,19 @@ async def submit_score(
                         netuid=expected_netuid(),
                     )
                 )
+                # This owner's full prior clean lineage across benchmark eras
+                # and statuses (including live champions, earlier-era scored
+                # generations, and earlier in-flight uploads that passed
+                # screening). Same-owner alibi only: never triggers a hold and
+                # never accuses another owner.
+                owner_history = await list_owner_anti_copy_history(
+                    session,
+                    miner_hotkey=agent.miner_hotkey,
+                    miner_coldkey=miner_coldkey,
+                    linked_owner_hotkeys=linked_hotkeys,
+                    before=agent.created_at,
+                    exclude_agent_id=agent_id,
+                )
                 # Which earlier artifacts the subnet had itself published by the
                 # time this one was uploaded. Read against the release policy as
                 # it stood *then*, not as it stands now: judging a past upload
@@ -8168,6 +8528,7 @@ async def submit_score(
                     prompt_fingerprint=agent.prompt_fingerprint,
                     eligible=eligible,
                     eligible_history=eligible_history,
+                    owner_history=owner_history,
                     public_release_candidates=released_kings_outside_pool,
                 )
                 if not decision.held:
@@ -8321,6 +8682,17 @@ async def submit_score(
                             agent_id,
                             withdrawal.kind,
                             withdrawal.detail,
+                        )
+                    if is_dueling_bench_version(ticket.bench_version):
+                        from ditto.api_server.dueling_seasons import (
+                            queue_stale_quorum_retests,
+                        )
+
+                        await queue_stale_quorum_retests(
+                            session,
+                            agent_id=agent_id,
+                            bench_version=ticket.bench_version,
+                            now=audit_now,
                         )
                 # Reproduce-under-transform audit (v3 Part A). A share of every
                 # run's cases is re-asked under a transform derived from the
@@ -8929,7 +9301,10 @@ async def submit_transcript(
     digest = hashlib.sha256(body).hexdigest()
 
     score = await get_score_for_validator(
-        session, agent_id=agent_id, validator_hotkey=validator
+        session,
+        agent_id=agent_id,
+        validator_hotkey=validator,
+        run_id=run_id,
     )
     if score is None or score.run_id != run_id:
         raise HTTPException(

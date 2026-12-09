@@ -277,15 +277,28 @@ export function compactValidatorFleet(response: ValidatorFleetObservability) {
       serving: serving(row),
     }))
 
+  const servingCount = validators.filter((row) => serving(row)).length
+  const onlineServingCount = validators.filter((row) => row.online && serving(row)).length
+  const sourceFreeServingCount = validators.filter(
+    (row) => serving(row) && row.source_free_screened_images,
+  ).length
+  const onlineSourceFreeServingCount = validators.filter(
+    (row) => row.online && serving(row) && row.source_free_screened_images,
+  ).length
+
   return {
     generated_at: response.generated_at,
     active_bench_version: response.active_bench_version,
     online_window_seconds: response.online_window_seconds,
     stale_window_seconds: response.stale_window_seconds,
+    require_source_free_screened_images: response.require_source_free_screened_images,
     reported_count: response.reported_count ?? validators.length,
     online_count: response.online_count ?? validators.filter((row) => row.online).length,
-    serving_count: validators.filter((row) => serving(row)).length,
-    online_serving_count: validators.filter((row) => row.online && serving(row)).length,
+    serving_count: servingCount,
+    online_serving_count: onlineServingCount,
+    source_free_serving_count: sourceFreeServingCount,
+    online_source_free_serving_count: onlineSourceFreeServingCount,
+    source_free_summary: `${sourceFreeServingCount} of ${servingCount} serving validators advertise source-free (${onlineSourceFreeServingCount} of ${onlineServingCount} online serving)`,
     software_obsolete_count: validators.filter(
       (row) => row.bench_serviceability === 'software_obsolete',
     ).length,
@@ -306,6 +319,9 @@ export function compactValidatorFleet(response: ValidatorFleetObservability) {
       ),
       scorer_source_revisions: versionHistogram(
         rolloutRows((row) => row.scorer?.source_revision ?? null),
+      ),
+      source_free_screened_images: versionHistogram(
+        rolloutRows((row) => (row.source_free_screened_images ? 'true' : 'false')),
       ),
       // Sorted, deduplicated and comma-joined so one version set is one bucket
       // and "16" and "" (forwards none) bucket separately; a

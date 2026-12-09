@@ -6,7 +6,11 @@ import {
   githubRevocationReadInputSchema, githubRevocationWriteInputSchema,
 } from '../lib/contributor.schemas'
 import { fetchAgentSourceReleaseEvidence } from './source-release-evidence.service'
-import { fetchArtifactFetchAudit } from './artifact-fetch-audit.service'
+import {
+  fetchArtifactFetchAudit,
+  fetchValidatorArtifactFetchSummary,
+} from './artifact-fetch-audit.service'
+import { fetchFirstSeenProof } from './first-seen-proof.service'
 import { fetchUploadPaymentProof } from './upload-payment-proof.service'
 import { uploadPaymentProofInputSchema } from '../lib/upload-payment-proof.schemas'
 import { fetchInfraVoids, fetchProviderOutages, voidInfraScores } from './infra-voids.service'
@@ -80,6 +84,8 @@ import {
   fetchGeneratorSourceExcerpt,
   fetchGeneratorSourceFiles,
   fetchGeneratorSubmission,
+  fetchGeneratorUnreleasedCopySignal,
+  fetchGeneratorUnreleasedCopySignals,
   listGeneratorSubmissions,
   rejectGenerator,
   reinstateGenerator,
@@ -101,9 +107,11 @@ import {
   republishGeneratorRoundCommitment,
   tickGeneratorRounds,
   voidGeneratorRound,
+  fetchGeneratorFrontierAffectedDatasets,
   fetchGeneratorFrontierAudit,
   fetchGeneratorRoundFrontier,
   listGeneratorFrontierAudits,
+  reselectGeneratorFrontierAffectedDatasets,
   rerunGeneratorRoundFrontier,
   ruleGeneratorFrontierAudit,
   settleGeneratorRoundFrontier,
@@ -127,7 +135,9 @@ import {
   republishRoundCommitmentInputSchema,
   voidGeneratorRoundInputSchema,
   generatorFrontierAuditInputSchema,
+  listGeneratorFrontierAffectedInputSchema,
   listGeneratorFrontierAuditsInputSchema,
+  reselectGeneratorFrontierAffectedInputSchema,
   rerunGeneratorFrontierInputSchema,
   ruleGeneratorFrontierAuditInputSchema,
   settleGeneratorFrontierInputSchema,
@@ -135,6 +145,7 @@ import {
   generatorRunIdInputSchema,
   generatorSourceSearchInputSchema,
   generatorSubmissionIdInputSchema,
+  generatorUnreleasedCopySignalsInputSchema,
   listGeneratorSubmissionsInputSchema,
   rejectGeneratorInputSchema,
   reinstateGeneratorInputSchema,
@@ -263,6 +274,7 @@ import {
   ownerFootprintLookupInputSchema,
   agentEmissionEligibilityInputSchema,
   setBurnSettingsInputSchema,
+  setGammaRouteSettingsInputSchema,
   setCleanBoardSettingsInputSchema,
   setTrackShareSettingsInputSchema,
   setEmissionAllocationInputSchema,
@@ -492,6 +504,8 @@ import {
   fetchAgentEmissionEligibility,
   setValidatorIssuancePause,
   fetchBurnSettings,
+  fetchGammaRoute,
+  setGammaRouteSettings,
   fetchCleanBoardSettings,
   fetchEmissionEligibility,
   setBurnSettings,
@@ -901,6 +915,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   set_generator_competition_settings: 'Write complete generator policy with CAS and APPLY GENERATOR COMPETITION {MODE}.',
   list_generator_submissions: 'Page generator submissions with latest run; filter hotkey/status.',
   get_generator_submission: 'Read one generator submission, lease, runs and reinstate blockers (source via list_generator_source_files).',
+  list_generator_unreleased_copy_signals: 'Page generator unreleased-copy signals and hold coverage.',
+  get_generator_unreleased_copy_signal: 'Generator unreleased-copy evidence, path:line both sides. Artifact scope.',
   get_generator_run: 'Read one qualification run: evaluation and outcome; seeds once finished.',
   list_generator_source_files: 'Generator archive manifest; has_more/truncated means incomplete. Artifact scope.',
   search_generator_source: 'Search generator source: regex/literal, pathGlob, context, has_more paging. Artifact scope.',
@@ -945,6 +961,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   rule_generator_frontier_audit: 'Rule a frontier audit VALID or INVALID; RULE FRONTIER AUDIT {round} {column} ... Write.',
   settle_generator_round_frontier: 'Settle a round\'s frontier now with SETTLE GENERATOR FRONTIER {n}. Write.',
   rerun_generator_round_frontier: 'Re-run a held/zero-credit frontier oracle with RERUN GENERATOR FRONTIER {n}. Write.',
+  preview_generator_frontier_affected_datasets: 'Dry-run report of non-top-N datasets penalized during a broken-oracle window.',
+  reselect_generator_frontier_affected_datasets: 'Bounded dry-run/re-selection of broken-oracle datasets; RESELECT FRONTIER AFFECTED DATASETS. Write.',
   register_default_generator: 'Register the public default generator (uploadKey or sourceBase64) that fills empty counted columns.',
   create_default_generator_upload: 'Presigned five-minute PUT for one default-generator archive under this operator\'s prefix.',
   rescore_generator_submission: 'Re-qualify an active generator now on fresh seeds.',
@@ -1020,7 +1038,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_validator_slot_settings:
     'Read slot/disk policy, per-validator overrides, round reservation, per-validator fleet sizing and history (default 0). A validator advertising above cap is not an underutilized host.',
   get_validator_fleet:
-    'Read validator heartbeats, stack identity, scorer round/dueling-slice versions, and version histograms.',
+    'Read validator heartbeats, stack identity, scorer source-free/round/dueling-slice status, and version histograms.',
   get_scoring_lease_settings:
     'Read the scoring ticket TTL for new leases, bounds, and history.',
   set_scoring_lease_settings:
@@ -1028,7 +1046,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   list_validator_assignments:
     'Active validator leases.',
   get_validator_capacity:
-    'Read per-slot state and unusable reason, serviceable/claimed slots, queue age, relay load.',
+    'Read per-slot state and unusable reason, serviceable/claimed slots, queue age, relay load, run health vs peers.',
   get_validator_request_outcomes:
     'Per-validator/slot job-poll outcomes (204 gates, 428/426/409) and allocator fence holder.',
   list_harness_memory:
@@ -1067,8 +1085,16 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
     'Exact-SHA public handoffs versus candidate upload; derived eligibility is not publication proof. Missing audit is unknown, not private. See tool help.',
   get_artifact_fetch_audit:
     'Who got source/image URLs before a time; agentId or sha. IPs hashed. See help.',
+  get_validator_artifact_fetch_summary:
+    'Fleet-wide validator served_source/screened-image fetch counts over a bounded window (default 30d, max 90d). See help.',
+  get_first_seen_proof:
+    'Signed first-seen leaf, RFC-6962 Merkle path and signed checkpoint for an artifactId, sourceSha256 or treeSha256; hashes only, verifiable offline.',
   set_burn_settings:
     'Set burn/payout curve; an allocation owns burn once set. MOVES TAO. See tool help.',
+  get_gamma_route:
+    'SN118->SN117 gamma route: dry-run reserve, spend, share and unsigned signing requests.',
+  set_gamma_route_settings:
+    'Set gamma-route policy (off|dry_run, watermarks, cap, stop). Never signs. See help.',
   get_burn_settings:
     'Read burn, miner remainder, revision and fleet fold. Optional history, default 0.',
   get_clean_board_policy:
@@ -1916,6 +1942,23 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     inputSchema: generatorSubmissionIdInputSchema.extend({ submissionId: sourceAgentId() }), annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchGeneratorSubmission(input)))
 
+  registerTool('list_generator_unreleased_copy_signals', {
+    title: 'List generator unreleased copy signals',
+    description: 'Page recorded generator unreleased-copy signals, highest score first: submission identity, owner_key, status, copy_held, flagged, top_score, top matched submission, mode, enforcement outcome and computed_at, plus coverage (submissions, indexed, unreadable, evaluated, flagged, held) and effective_mode/effective_threshold. flaggedOnly=true (default) is the operator review queue; set it false with minScore to inspect near misses. Names no source text; read get_generator_unreleased_copy_signal for path:line evidence. Requires backroom:read.',
+    inputSchema: generatorUnreleasedCopySignalsInputSchema.shape,
+    annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchGeneratorUnreleasedCopySignals(input)))
+
+  registerTool('get_generator_unreleased_copy_signal', {
+    title: 'Get generator unreleased copy signal',
+    description: 'Read one generator submission\'s unreleased-copy evaluation: per-file content hashes, alpha-renamed file shapes, normalized non-trivial lines and 3-line structural windows compared against earlier other-owner unreleased generator submissions (excluding vendor/, the public starter kit, public_default, publicly released generators, own earlier history and common idioms). Returns recorded evaluation with up to five matches and path:line evidence on both sides, plus index info, hold state and effective mode/threshold. live=true recomputes read-only without writing a signal or placing a hold. A flag in enforce mode produces an operator review hold and never auto-rejects. Requires the dedicated backroom:artifact:read scope.',
+    inputSchema: {
+      submissionId: sourceAgentId(),
+      live: z.boolean().default(false),
+    },
+    annotations: toolAnnotations('read'),
+  }, async (input) => artifact(() => fetchGeneratorUnreleasedCopySignal(input)))
+
   registerTool('get_generator_run', {
     title: 'Get generator run',
     description: 'One qualification run: status (qualified, invalid, copy, abandoned) and outcome, settings revision, scorer version, the stored evaluation (sandbox, build result and binary SHA-256, per-seed pack SHA-256, validation summary with up to 50 issues, generation errors, durations, determinism, and the probe result without its seed), and the outcome summary (case and probe counts, or copy_of/overlap for a behavioral copy). seeds is null while the run is leased and the exact seeds once it finished, so an operator can regenerate the packs with `challenge rehearse`. Round results live on get_generator_round. Requires backroom:read.',
@@ -2153,7 +2196,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('list_generator_source_releases', {
     title: 'List generator source releases',
-    description: 'Pinned dueling generators\' source releases (bench v16+), one per submission: tree/source SHA-256, first and last pinning season, release_at = max(last pinning season reveal, first pinning season close + embargo_hours), released_at, embargo, disclosure, scorer revision. status: waiting_close, waiting_reveal, embargoed, due (releases next tick), withheld (due but policy does not publish), released (public archive). counts covers every row. Requires backroom:read.',
+    description: 'Pinned dueling generators\' source releases (bench v16+), one per submission: tree/source SHA-256, first and last pinning season, release_at = max(first pinning season reveal, first pinning season close + embargo_hours), released_at, embargo, disclosure, scorer revision. status: waiting_close, waiting_reveal, embargoed, due (releases next tick), withheld (due but policy does not publish), released (public archive). counts covers every row. Requires backroom:read.',
     inputSchema: listGeneratorSourceReleasesInputSchema, annotations: toolAnnotations('read'),
   }, async (input) => result(await listGeneratorSourceReleases(input)))
 
@@ -2234,6 +2277,18 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     description: 'Re-run the frontier oracle on a held or zero-credit settled round under current oracle settings (oracle -> audit -> settle), or pass replaceSettled=true to revert a settled nonzero-credit round to its pre-frontier base_columns and re-run it. Refuses healthy open rounds and live oracle leases. Audited. Confirmation: RERUN GENERATOR FRONTIER {roundIndex} (or REPLACE SETTLED GENERATOR FRONTIER {roundIndex} with replaceSettled=true). Requires backroom:write.',
     inputSchema: rerunGeneratorFrontierInputSchema, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => rerunGeneratorRoundFrontier(input, props.session.email)))
+
+  registerTool('preview_generator_frontier_affected_datasets', {
+    title: 'Preview frontier affected datasets',
+    description: 'Read-only dry-run report of active qualified non-top-N generator datasets whose latest scored round had unsolved cases in a broken-oracle window (held or zero-credit settled with zero oracle attestations; excludes live oracle leases, operator-failed audits, and rounds with working oracle attestations; pair includeNoFrontierLane with a round window). Reports top_n_cutoff_score, blockers, per-dataset severity and dispositions, and bounded selection up to maxDatasets (1..20, default 5). Writes nothing. Requires backroom:read.',
+    inputSchema: listGeneratorFrontierAffectedInputSchema, annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchGeneratorFrontierAffectedDatasets(input)))
+
+  registerTool('reselect_generator_frontier_affected_datasets', {
+    title: 'Reselect frontier affected datasets',
+    description: 'Dry-run (dryRun=true default) or execute bounded priority exploration re-selection of up to maxDatasets (1..20, default 5) non-top-N generator datasets penalized during a broken-oracle window, keeping round_score intact so genuinely new waiting miners are not overtaken, live ledger verdicts and top-N counted columns stay unchanged, and a late-settling oracle can still restore scores. Audited. Confirmation when dryRun=false: RESELECT FRONTIER AFFECTED DATASETS. Requires backroom:write.',
+    inputSchema: reselectGeneratorFrontierAffectedInputSchema, annotations: toolAnnotations('write', true),
+  }, async (input) => write(() => reselectGeneratorFrontierAffectedDatasets(input, props.session.email)))
 
   registerTool('create_default_generator_upload', {
     title: 'Create default generator upload',
@@ -2345,7 +2400,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('reconcile_bounty_transfer', {
     title: 'Reconcile bounty transfer',
-    description: 'Settle a dispatched or uncertain transfer from what the executor (chain) shows (RECONCILE BOUNTY TRANSFER {transferId}). Never resend an uncertain transfer; reconcile it. rehearsalOutcome is required, and each reconciliation is audited with its operator. Requires backroom:write.',
+    description: 'Settle a dispatched or uncertain transfer from what the executor (chain) shows (RECONCILE BOUNTY TRANSFER {transferId}). Never resend an uncertain transfer; reconcile it. Pass rehearsalOutcome for rehearsal transfers, or a finalized chain receipt ({block_hash, block_number, extrinsic_index}) for live manual-chain transfers. To abandon an unsent live transfer with manualOutcome (failed|expired), a different operator than the dispatcher must pass reason and confirmation ABANDON BOUNTY TRANSFER {transferId} NOT SENT. Each reconciliation is audited with its operator. Requires backroom:write.',
     inputSchema: bountyCatalogInputs.reconcile, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => reconcileBountyTransfer(props.session.email, input)))
 
@@ -2851,6 +2906,31 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchArtifactFetchAudit(input)))
 
+  registerTool('get_validator_artifact_fetch_summary', {
+    title: 'Get fleet-wide validator artifact fetch summary',
+    description: 'Summarize validator artifact fetches (requester_kind=validator) across the fleet for a bounded time window (windowDays defaults to 30, max 90; before defaults to now). Returns totals and counts grouped by endpoint, served_source (true/false), and served_screened_image (true/false/null), plus per-validator counts identified only by a short hotkey prefix and 12-char keyed hash (never full hotkeys). Carries absence_proves_no_fetch=false because the underlying audit is fail-open: missing rows never prove an artifact was not served. Requires backroom:read and changes nothing.',
+    inputSchema: {
+      windowDays: z.number().int().min(1).max(90).optional(),
+      before: z.string().optional(),
+    },
+    annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchValidatorArtifactFetchSummary(input)))
+
+  registerTool('get_first_seen_proof', {
+    title: 'Get signed first-seen commitment and Merkle inclusion proof',
+    description:
+      'Read the signed append-only first-seen commitment and RFC-6962 Merkle inclusion proof for one artifactId, sourceSha256, or treeSha256 (supply exactly one; optional lane agent|generator and optional checkpointId to pin two proofs to one common signed root for offline ordering verification). Returns leaf hashes, opaque keyed owner_commitment, Merkle audit_path, signed checkpoint root, Ed25519 signature, signer_public_keys, and flags state (enabled, authority_enabled, chain_anchor_enabled). Never returns source bytes, raw hotkeys, or raw coldkeys. Anyone can verify inclusion and strict upload ordering offline against the published public checkpoints without trusting Backroom. Requires backroom:read and changes nothing.',
+    inputSchema: {
+      artifactId: sourceAgentId().optional(),
+      sourceSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      treeSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      lane: z.enum(['agent', 'generator']).optional(),
+      checkpointId: z.number().int().min(1).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    },
+    annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchFirstSeenProof(input)))
+
   registerTool(
     'set_source_release_policy',
     {
@@ -3020,7 +3100,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Get screening infrastructure retries',
       description:
-        'Read how Platform is retrying screening attempts that failed on Ditto infrastructure (the policy auto_retry_reason_codes: docker-build-infrastructure, worker-claim-not-started, l2-runtime-evidence-unavailable when no signed scorer-cohort lease was available at claim, source-review-adjudicator-key-unavailable when the node\'s source-review court key file was unusable, and image-upload-platform-unavailable when Platform or object storage answered a transport failure or 5xx while the worker stored the screened image (initiate, part mint or part store, after the worker\'s own retries), and l2-late-result when the L2/L3 deep review ran past its timeout_seconds stage budget or the attempt lease (retried once only: policy auto_retry_max_retries_by_code bounds it to 1, so a second consecutive late result is capped for the operator); source-review-unavailable, worker-lease-orphaned, worker-platform-request-failed, l2-cache-lock-timeout and image-upload-failed (an upload 4xx such as an oversized image, or a failed completion) stay on the operator retry), and why an agent is or is not being retried. Returns the effective policy (backoff base/cap, jitter, max age, max consecutive failures, per-code automatic retry bounds in auto_retry_max_retries_by_code, breaker threshold/window/open/probe durations, all in seconds); a summary with a count per state (backoff, breaker_held, probe_due, due, capped), not_admitted, aged_out_agents, open_breakers, half_open_breakers and breakers_total; the parked agents (agent id, latest attempt id, reason code, provider/lane, consecutive failure count, failed_at, backoff_until, next_retry_at, state, breaker_phase, admitted, claim_outlook), earliest next_retry_at first; and each signature\'s circuit breaker (phase, opened_at, open_until, last_probe_at, next_probe_at, parked agents). Everything is derived from screening attempt history at read time and nothing is stored, so it can lag a claim that lands a moment later. Agents in the capped state, and aged_out_agents (parked on an infrastructure failure older than the max age with no operator retry; counted, not listed individually), are never retried automatically and wait for an operator retry. The breaker is per signature (reason code, provider, lane), and a breaker with a known provider holds and probes only workers on that provider: a worker on another provider can still claim those agents by backoff alone (that run is not a probe), while a signature with no provider holds every worker. This view is computed with no particular claimant, so breaker_held and waiting_breaker mean held for workers on the signature\'s provider. Breaker phase is computed at read time: open while now < open_until, half_open after that until a probe recovers or the failures age out of the history window (one probe per signature per probe interval is allowed; its other agents stay held), closed otherwise; recovery needs a probe on the signature\'s provider and lane that shows the local build worked, so a screening-lane signature (a non-build code such as source-review-adjudicator-key-unavailable reported with failure detail) stays half_open, one probe per probe interval, until its failures age out, except image-upload-platform-unavailable, which closes on a probe on its provider that finished with a verified screened-image upload, and l2-late-result, which closes on a probe on its provider whose review finished (a pass with a verified screened image, or a source-review-confirmed-violation reject; a quarantine never closes it); a half_open breaker with no parked agents is history, not a live hold. parked_agents counts agents parked now, not historical failures. claim_outlook ready means admitted with the backoff and breaker hold elapsed; the claim may still skip it (one probe per signature per pass, ownership rules); not_admitted, needs_operator, waiting_backoff and waiting_breaker (held for workers on that provider) say why not. Rows are bounded (agents_limit, breakers_limit); the summary counts everything and *_truncated says when rows were cut. Carries no error text, source, or miner identity. Requires backroom:read and changes nothing.',
+        'Read how Platform is retrying screening attempts that failed on Ditto infrastructure (the policy auto_retry_reason_codes: docker-build-infrastructure, worker-claim-not-started, l2-runtime-evidence-unavailable when no signed scorer-cohort lease was available at claim, source-review-adjudicator-key-unavailable when the node\'s source-review court key file was unusable, image-upload-platform-unavailable when Platform or object storage answered a transport failure or 5xx while the worker stored the screened image (initiate, part mint or part store, after the worker\'s own retries), l2-late-result when the L2/L3 deep review ran past its timeout_seconds stage budget or the attempt lease (retried once only: policy auto_retry_max_retries_by_code bounds it to 1, so a second consecutive late result is capped for the operator), and executor-isolation-unavailable when the worker\'s rootless Docker isolation check failed before any build, container, or source review started (retried up to three times: policy auto_retry_max_retries_by_code bounds it to 3, so a fourth consecutive failure is capped for the operator); source-review-unavailable, worker-lease-orphaned, worker-platform-request-failed, l2-cache-lock-timeout and image-upload-failed (an upload 4xx such as an oversized image, or a failed completion) stay on the operator retry), and why an agent is or is not being retried. Returns the effective policy (backoff base/cap, jitter, max age, max consecutive failures, per-code automatic retry bounds in auto_retry_max_retries_by_code, breaker threshold/window/open/probe durations, all in seconds); a summary with a count per state (backoff, breaker_held, probe_due, due, capped), not_admitted, aged_out_agents, open_breakers, half_open_breakers and breakers_total; the parked agents (agent id, latest attempt id, reason code, provider/lane, consecutive failure count, failed_at, backoff_until, next_retry_at, state, breaker_phase, admitted, claim_outlook), earliest next_retry_at first; and each signature\'s circuit breaker (phase, opened_at, open_until, last_probe_at, next_probe_at, parked agents). Everything is derived from screening attempt history at read time and nothing is stored, so it can lag a claim that lands a moment later. Agents in the capped state, and aged_out_agents (parked on an infrastructure failure older than the max age with no operator retry; counted, not listed individually), are never retried automatically and wait for an operator retry. The breaker is per signature (reason code, provider, lane), and a breaker with a known provider holds and probes only workers on that provider: a worker on another provider can still claim those agents by backoff alone (that run is not a probe), while a signature with no provider holds every worker. This view is computed with no particular claimant, so breaker_held and waiting_breaker mean held for workers on the signature\'s provider. Breaker phase is computed at read time: open while now < open_until, half_open after that until a probe recovers or the failures age out of the history window (one probe per signature per probe interval is allowed; its other agents stay held), closed otherwise; recovery needs a probe on the signature\'s provider and lane that shows the local build worked, so a screening-lane signature (a non-build code such as source-review-adjudicator-key-unavailable reported with failure detail) stays half_open, one probe per probe interval, until its failures age out, except image-upload-platform-unavailable, which closes on a probe on its provider that finished with a verified screened-image upload, l2-late-result, which closes on a probe on its provider whose review finished (a pass with a verified screened image, or a source-review-confirmed-violation reject; a quarantine never closes it), and executor-isolation-unavailable, which closes on a local build probe on its provider (a pass with a verified image or a docker-build reject without a remote image build); a half_open breaker with no parked agents is history, not a live hold. parked_agents counts agents parked now, not historical failures. claim_outlook ready means admitted with the backoff and breaker hold elapsed; the claim may still skip it (one probe per signature per pass, ownership rules); not_admitted, needs_operator, waiting_backoff and waiting_breaker (held for workers on that provider) say why not. Rows are bounded (agents_limit, breakers_limit); the summary counts everything and *_truncated says when rows were cut. Carries no error text, source, or miner identity. Requires backroom:read and changes nothing.',
       annotations: toolAnnotations('read'),
     },
     async () => result(await fetchScreeningInfraRetries()),
@@ -3627,7 +3707,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Get validator fleet',
       description:
-        'Read the platform public validator heartbeat view with the identity the slot-cap console drops. Each row keeps software_version, protocol_version, stack component revisions (ditto_subnet, dittobench_api, model_relay, sandbox), scorer probe identity, updater current/candidate versions and updater self-refresh evidence, bench_serviceability, host metrics, host_specs (CPUs, RAM MiB, root disk GiB, architecture; heartbeat v32+, null on older validators), live work counts, and claimed_slots (signed occupancy before ticket confirmation). active_benchmarks includes up to eight ticket-bound aggregate progress entries: agent_id, slot_id, bench_version, started_at, stage, completed_checks, total_checks, percent, stalled, and purpose. Missing progress is unknown, not zero; pair with reported_at and online before judging freshness. Calibration manifests, private run tokens, and per-case data are stripped. The rollout histogram is computed on the whole fleet before any hotkey filter or page, so online_serving_count and version buckets answer "is this SHA on enough validators" without paging. A missing updater_status is heartbeat protocol older than v23, not a failed update; self_refresh_installed is explicit from v26 onward. software_obsolete validators are issued no scoring work. Requires backroom:read; a failed fleet read is an error, never an empty fleet.',
+        'Read the platform public validator heartbeat view with the identity the slot-cap console drops. Each row keeps software_version, protocol_version, stack component revisions (ditto_subnet, dittobench_api, model_relay, sandbox), scorer probe identity, source_free_screened_images and scorer_benchmarks_status (fresh_verified is required for source-free), updater current/candidate versions and updater self-refresh evidence, bench_serviceability, host metrics, host_specs (CPUs, RAM MiB, root disk GiB, architecture; heartbeat v32+, null on older validators), live work counts, and claimed_slots (signed occupancy before ticket confirmation). active_benchmarks includes up to eight ticket-bound aggregate progress entries: agent_id, slot_id, bench_version, started_at, stage, completed_checks, total_checks, percent, stalled, and purpose. Missing progress is unknown, not zero; pair with reported_at and online before judging freshness. Calibration manifests, private run tokens, and per-case data are stripped. The rollout histogram and source-free counts (require_source_free_screened_images, source_free_serving_count, online_source_free_serving_count, source_free_summary, rollout.source_free_screened_images) are computed on the whole fleet before any hotkey filter or page, so online_serving_count, source-free adoption, and version buckets answer rollout readiness without paging. A missing updater_status is heartbeat protocol older than v23, not a failed update; self_refresh_installed is explicit from v26 onward. software_obsolete validators are issued no scoring work. Requires backroom:read; a failed fleet read is an error, never an empty fleet.',
       inputSchema: {
         validatorHotkey: z.string().min(1).max(64).optional(),
         ...MCP_PAGINATION_INPUT,
@@ -3686,7 +3766,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Get validator capacity',
       description:
-        'Read whether one slow submission is delaying unrelated work. Built from the same heartbeat, slot-policy, and lease reconciliation get_validator_fleet reads, restricted to validators inside its online window (a stale heartbeat contributes nothing). Per validator: serviceable_slots (allowed_slots narrowed to healthy_slots, zero unless bench_serviceability is serving), reserved_round_slots (how many of the allowed slots are held back for generator-round runs and so never take canonical or retest work; zero while validator rounds are disabled), claimed_slots (distinct ordinary slots held by a live lease, signed occupancy, or an evicted-but-maybe-running orphan; longmem confirmation slots excluded), and each live lease with age_seconds, stage, completed/total checks, stalled, and its live inference grant\'s inference_chat_requests, inference_embedding_requests, inference_last_activity_at and inference_idle_seconds. A lease whose grant served a request inside the 15-minute stall grace is executing cases whatever stage says and is never stalled; stage preparing with a climbing request count is a generator-round run on a validator that does not yet forward scorer progress, while no requests or a long idle is a real prepare-stage wedge. checks_per_minute and estimated_remaining_slot_minutes are ESTIMATES: completed checks over the minutes from ticket issue to the latest heartbeat, so pre-run stages drag the rate down and the projection covers only the current run; both are null until a check completes, never zero. Fleet totals sum the known projections and count the rest as unestimated_assignment_count. eligible_unleased_count and oldest_eligible_unleased_age_seconds apply the allocator\'s fleet-wide queue filter to active-era submissions with quorum slots left and no live lease, on its FIFO clock; owner serialization and per-validator exclusions are not applied, so the count is an upper bound. relay is live chat and embedding active_requests against the global concurrency limit; use get_inference_runtime_metrics for windows, peaks, and RPM. Idle serviceable slots beside an old queue age point at admission, not capacity; full claimed slots with long projections point at slow runs. validators is capped at 64 rows (validators_truncated); totals always cover the whole live fleet. Requires backroom:read and changes nothing.',
+        'Read whether one slow submission is delaying unrelated work. Built from the same heartbeat, slot-policy, and lease reconciliation get_validator_fleet reads, restricted to validators inside its online window (a stale heartbeat contributes nothing). Per validator: serviceable_slots (allowed_slots narrowed to healthy_slots, zero unless bench_serviceability is serving), reserved_round_slots (how many of the allowed slots are held back for generator-round runs and so never take canonical or retest work; zero while validator rounds are disabled), claimed_slots (distinct ordinary slots held by a live lease, signed occupancy, or an evicted-but-maybe-running orphan; longmem confirmation slots excluded), and each live lease with age_seconds, stage, completed/total checks, stalled, and its live inference grant\'s inference_chat_requests, inference_embedding_requests, inference_last_activity_at and inference_idle_seconds. A lease whose grant served a request inside the 15-minute stall grace is executing cases whatever stage says and is never stalled; stage preparing with a climbing request count is a generator-round run on a validator that does not yet forward scorer progress, while no requests or a long idle is a real prepare-stage wedge. checks_per_minute and estimated_remaining_slot_minutes are ESTIMATES: completed checks over the minutes from ticket issue to the latest heartbeat, so pre-run stages drag the rate down and the projection covers only the current run; both are null until a check completes, never zero. Fleet totals sum the known projections and count the rest as unestimated_assignment_count. eligible_unleased_count and oldest_eligible_unleased_age_seconds apply the allocator\'s fleet-wide queue filter to active-era submissions with quorum slots left and no live lease, on its FIFO clock; owner serialization and per-validator exclusions are not applied, so the count is an upper bound. relay is live chat and embedding active_requests against the global concurrency limit; use get_inference_runtime_metrics for windows, peaks, and RPM. Idle serviceable slots beside an old queue age point at admission, not capacity; full claimed slots with long projections point at slow runs. run_health compares each validator\'s canonical runs on the active benchmark over run_health_window_hours (48) with the other validators that ran the same agents: median_peer_run_ratio (own run over the peers\' median on that agent; null below five shared runs), dropped_leases and drop_rate (expired leases on agents a peer scored, excluding provider-outage parks, saturated relay lanes and agent-owned OOM or allowance), and seed_deadline_expiries (stopped in starting_harness at the scorer\'s /seed deadline). reasons slow_runs (ratio >= 1.75), peer_scored_expiries (>= 3 drops and >= 20%) and seed_deadline_expiries (>= 2) mark a host that heartbeats healthy and serving but runs slowly or drops leases; run_health_flagged_validator_count counts them. It is telemetry: no reason changes dispatch. validators is capped at 64 rows (validators_truncated); totals always cover the whole live fleet. Requires backroom:read and changes nothing.',
       annotations: toolAnnotations('read'),
     },
     async () => result(await fetchValidatorCapacity()),
@@ -4196,6 +4276,27 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
 
   registerTool(
+    'get_gamma_route',
+    {
+      title: 'Get SN117 gamma route',
+      description:
+        'Read the controller that sizes the SN118 emission share routed into SN117 (EveryFrame) gamma so Ditto video spend stays funded without overpaying. Returns the effective policy (mode off|dry_run, low/high watermarks in USD, horizon_hours, cap_bps, step_bps, min_change_blocks, emergency_stop, reserve_hotkeys) and source, apply_path (always "none": Platform holds no key), the loop state, and the newest decisions (decisionLimit, default 5, max 50). Each decision records the finalized block, current_bps on chain, target_bps, reasons, reserve_usd (SN117 deposits plus EveryFrame remaining_usd), spend_usd_per_hour, accrual per bps and the forecast; a would_set decision carries signing_request: the exact unsigned AdminUtils.sudo_set_subnet_emission_weights_v2 call (whole split, gamma taken from the owner slot), its sha256 digest and the preconditions a human signer must re-check. Revision history is newest-first and opt-in with historyLimit (default 0). Requires backroom:read and changes nothing.',
+      inputSchema: {
+        ...MCP_SETTINGS_HISTORY_INPUT,
+        decisionLimit: z.number().int().min(0).max(50).default(5),
+      },
+      annotations: toolAnnotations('read'),
+    },
+    async ({ historyLimit, historyOffset, decisionLimit }) =>
+      result(
+        compacted(
+          pageRevisionHistory(await fetchGammaRoute(decisionLimit), historyLimit, historyOffset),
+          REVISION_LISTS,
+        ),
+      ),
+  )
+
+  registerTool(
     'get_burn_settings',
     {
       title: 'Get emission burn settings',
@@ -4585,6 +4686,18 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('write', true),
     },
     async (input) => write(() => setBurnSettings(input, props.session.email)),
+  )
+
+  registerTool(
+    'set_gamma_route_settings',
+    {
+      title: 'Set SN117 gamma route policy',
+      description:
+        'Append one revision of the SN118->SN117 gamma-route policy. settings may be partial: omitted fields keep the effective value, mode is required. mode off reads nothing; dry_run reads the finalized chain and EveryFrame balances every interval_seconds and records what it would sign. There is no apply mode: this tool never signs, never submits and never changes the chain split. emergency_stop=true makes the next decision a signing request to 0%, which a human still signs. Bounds: watermarks 0..1e6 USD (low < high), horizon_hours <= 1440, cap_bps <= 1000 (chain max 10%), step_bps divides cap_bps, min_change_blocks >= 360 (chain rate limit). Supply expectedRevision exactly as get_gamma_route reports it (0 before the first write), an operator reason, and the confirmation "APPLY GAMMA ROUTE SETTINGS". Requires backroom:write.',
+      inputSchema: setGammaRouteSettingsInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => setGammaRouteSettings(input, props.session.email)),
   )
 
   registerTool(

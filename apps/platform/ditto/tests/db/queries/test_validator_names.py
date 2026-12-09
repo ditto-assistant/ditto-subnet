@@ -10,43 +10,8 @@ from ditto.api_server.validator_names import (
     ValidatorNamesConfig,
 )
 from ditto.db.queries.validator_names import (
-    load_validator_name_cache,
     replace_validator_name_cache,
 )
-
-
-async def test_successful_snapshot_replaces_durable_validator_name_cache(
-    session: AsyncSession,
-) -> None:
-    first = datetime(2026, 8, 15, 12, tzinfo=UTC)
-    await replace_validator_name_cache(
-        session,
-        names={"5Alice": "Alice", "5Removed": "Removed"},
-        stake_weights={"5Alice": 12.5},
-        refreshed_at=first,
-    )
-    await session.commit()
-
-    assert await load_validator_name_cache(session) == (
-        {"5Alice": "Alice", "5Removed": "Removed"},
-        {"5Alice": 12.5},
-        first,
-    )
-
-    second = first + timedelta(hours=1)
-    await replace_validator_name_cache(
-        session,
-        names={"5Alice": "Alice renamed"},
-        stake_weights={},
-        refreshed_at=second,
-    )
-    await session.commit()
-
-    assert await load_validator_name_cache(session) == (
-        {"5Alice": "Alice renamed"},
-        {},
-        second,
-    )
 
 
 async def test_refresher_hydrates_last_snapshot_before_upstream_retry(

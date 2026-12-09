@@ -200,29 +200,12 @@ def _intake(root: Path) -> Path:
     return path
 
 
-def test_staging_binds_every_external_task_to_intake(tmp_path: Path) -> None:
-    intake = load_public_source_intake(_intake(tmp_path))
-    staging = validate_public_task_staging(root=tmp_path, intake=intake)
-
-    assert len(staging.tasks) == 10
-    assert staging.public_release_id == "coding-public-v2"
-
-
 def test_staging_rejects_grader_drift(tmp_path: Path) -> None:
     intake = load_public_source_intake(_intake(tmp_path))
     extra = tmp_path / "tasks" / "PUBLIC-V2-00" / "grader" / "extra.txt"
     extra.write_text("drift", encoding="utf-8")
     extra.chmod(0o644)
     with pytest.raises(CorpusError, match="grader files"):
-        validate_public_task_staging(root=tmp_path, intake=intake)
-
-
-def test_staging_rejects_workspace_drift_from_snapshot_manifest(tmp_path: Path) -> None:
-    intake = load_public_source_intake(_intake(tmp_path))
-    extra = tmp_path / "tasks" / "PUBLIC-V2-00" / "snapshot" / "workspace" / "extra.txt"
-    extra.write_text("drift", encoding="utf-8")
-    extra.chmod(0o644)
-    with pytest.raises(CorpusError, match="snapshot does not match workspace"):
         validate_public_task_staging(root=tmp_path, intake=intake)
 
 

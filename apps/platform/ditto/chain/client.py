@@ -850,6 +850,52 @@ class ChainClient:
             f"{summary or 'no archive endpoint configured'}"
         )
 
+    async def get_block_extrinsics(
+        self, block_number: int, block_hash: str
+    ) -> list[ExtrinsicInfo]:
+        """Read every extrinsic in ``block_hash`` from Substrate archive/live RPC."""
+        from async_substrate_interface import AsyncSubstrateInterface
+
+        failures: list[tuple[str, Exception]] = []
+        urls = tuple(
+            dict.fromkeys((*self._historical_substrate_urls(), self._substrate_url()))
+        )
+        for url in urls:
+            provider = urlsplit(url).hostname or "configured archive"
+            try:
+                async with asyncio.timeout(self._config.archive_rpc_timeout_seconds):
+                    async with AsyncSubstrateInterface(url=url) as substrate:
+                        block = await substrate.get_block(block_hash=block_hash)
+            except Exception as error:
+                failures.append((provider, error))
+                logger.warning(
+                    "block extrinsics read failed provider=%s block=%s error=%s",
+                    provider,
+                    block_hash,
+                    self._safe_rpc_error(error),
+                )
+                continue
+            extrinsics = (block or {}).get("extrinsics")
+            if not extrinsics:
+                failures.append((provider, RuntimeError("block body unavailable")))
+                continue
+            return [
+                _extrinsic_info_from_substrate(raw, block_number, index)
+                for index, raw in enumerate(extrinsics)
+            ]
+
+        summary = "; ".join(
+            f"{provider}: {self._safe_rpc_error(error)}" for provider, error in failures
+        )
+        if failures and all(isinstance(error, TimeoutError) for _, error in failures):
+            raise ChainTimeoutError(
+                f"get_block_extrinsics({block_hash}) timed out: {summary}"
+            )
+        raise ChainConnectionError(
+            f"get_block_extrinsics({block_hash}) failed: "
+            f"{summary or 'no archive endpoint configured'}"
+        )
+
     async def get_block_hash(self, block_number: int) -> str:
         """Resolve the canonical hash for ``block_number`` from Substrate.
 

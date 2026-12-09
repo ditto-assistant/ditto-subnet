@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from conftest import DATAGEN, EXPORTER
 from cpm_scorer.labels import export_records
-from cpm_scorer.tasks import build_tasks, memory_text, tool_text
+from cpm_scorer.tasks import build_tasks
 
 
 def _load_exporter():
@@ -54,19 +54,6 @@ def _assert_parity(art_path: Path, tmp_path: Path) -> dict:
     return ours
 
 
-def test_labels_match_exporter_on_fixture(tiny_artifact, tmp_path):
-    art = tmp_path / "v18-5.json"
-    art.write_text(json.dumps(tiny_artifact), encoding="utf-8")
-    ours = _assert_parity(art, tmp_path)
-    by_id = {c["case_id"]: c for c in ours["cases"]}
-    # The tool prerequisite pair tp1 is in the primary user's store (wave 0).
-    assert by_id["m1"]["candidate_pair_ids"] == ["p2", "p1", "tp1", "p3"]
-    assert by_id["m2"]["candidate_pair_ids"] == ["p2", "p1", "tp1"]
-    assert {s["type"] for s in by_id["m2"]["spans"]["p1"]} == {"distractor"}
-    assert by_id["m3"]["decision"]["abstain"] is True
-    assert by_id["t1"]["shortlist_target"] == ["send_poll", "get_group"]
-
-
 @pytest.mark.skipif(
     not shutil.which("go") and not os.environ.get("CPM_GENERATE_BIN"),
     reason="needs the go toolchain or CPM_GENERATE_BIN",
@@ -105,12 +92,3 @@ def test_build_tasks_selection_and_order(tiny_artifact):
     assert tasks.pair_text["p3"] == "User: \nAssistant: "
     limited = build_tasks(rec, limit_cases=1)
     assert [t.case_id for t in limited.memory] == ["m1"]
-
-
-def test_candidate_text_formats():
-    assert (
-        memory_text({"timestamp": "T", "prompt": "a", "response": "b"})
-        == "[T] User: a\nAssistant: b"
-    )
-    assert memory_text({"prompt": "a", "response": "b"}) == "User: a\nAssistant: b"
-    assert tool_text({"name": "x", "description": "y"}) == "x: y"

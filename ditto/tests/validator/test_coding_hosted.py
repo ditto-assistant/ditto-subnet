@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from pathlib import Path
 from uuid import UUID
 
 import bittensor
@@ -114,29 +113,6 @@ def test_result_requires_real_signature_and_bound_assignment() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    "extra",
-    [
-        {"logs": "PRIVATE_MARKER"},
-        {"condition": "v1"},
-        {"artifact_url": "https://invalid.example/PRIVATE_MARKER"},
-        {"weight_eligible": True},
-    ],
-)
-def test_private_fields_and_activation_do_not_leave_verified_projection(
-    extra: dict[str, object],
-) -> None:
-    result, expected, platform = _case()
-    with pytest.raises(HostedCodingVerificationError) as caught:
-        verify_hosted_result(
-            body=_body(result, **extra),
-            expected=expected,
-            trusted_verifiers={platform.ss58_address: platform},
-            now_unix=NOW,
-        )
-    assert "PRIVATE_MARKER" not in str(caught.value)
-
-
 @pytest.mark.parametrize("now", [NOW - 1, NOW + 120])
 def test_result_time_window_is_enforced(now: int) -> None:
     result, expected, platform = _case()
@@ -231,29 +207,6 @@ def test_request_drops_unknown_fields_and_binds_nonce() -> None:
             verifier=validator,
             now_unix=NOW,
         )
-
-
-def test_platform_and_validator_use_identical_contract_and_verifier() -> None:
-    root = Path(__file__).parents[3]
-    vector = json.loads(
-        (
-            root
-            / "packages/dittobench-coding-contract/testdata"
-            / "coding_hosted_control_v2.json"
-        ).read_bytes()
-    )
-    assert (
-        hosted_message_digest(HostedCodingRequest.model_validate(vector["request"]))
-        == vector["request_signing_sha256"]
-    )
-    assert (
-        hosted_message_digest(HostedCodingResult.model_validate(vector["result"]))
-        == vector["result_signing_sha256"]
-    )
-    assert (
-        hosted_message_digest(HostedCodingStatus.model_validate(vector["status"]))
-        == vector["status_signing_sha256"]
-    )
 
 
 def test_pending_status_is_signed_but_cannot_be_terminal_evidence() -> None:

@@ -6,7 +6,9 @@ the allocator's shared queue filter, and the live hosted-inference load. This
 module adds only the roll-up and the progress-rate estimate.
 
 Read-only by design. The distributed slow lane the issue also asks for is a
-scheduling change and is out of scope here.
+scheduling change and is out of scope here. Each row also carries its run
+health against peers on the same agents (#2921,
+``ditto.db.queries.validator_run_health``).
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from ditto.api_models.validator_capacity import (
     ValidatorCapacityEntry,
     ValidatorCapacitySlot,
     ValidatorCapacitySummary,
+    ValidatorRunHealth,
 )
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
@@ -44,6 +47,11 @@ from ditto.db.queries.inference_observability import (
     load_live_lease_inference_activity,
 )
 from ditto.db.queries.queue_order import unleased_queue_backlog
+from ditto.db.queries.validator_run_health import (
+    RUN_HEALTH_WINDOW,
+    ValidatorRunHealthRow,
+    load_validator_run_health,
+)
 
 router = APIRouter(tags=["admin"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
@@ -116,6 +124,7 @@ def _slot_breakdown(
     *,
     claimed: set[str],
     memory_admitted: int | None,
+    require_source_free: bool = False,
 ) -> list[ValidatorCapacitySlot]:
     """Label every configured slot, mirroring the validator's and dispatch's gates.
 
@@ -124,7 +133,8 @@ def _slot_breakdown(
     slot it does not offer is unusable for the validator's reason. Platform
     then funds at most ``allowed_slots`` of the offered slots, holding the last
     ``reserved_round_slots`` of those for generator rounds, and none at all when
-    the validator cannot serve the active benchmark or issuance is paused.
+    the validator cannot serve the active benchmark, lacks required source-free
+    support, or issuance is paused.
     """
     healthy = set(validator.healthy_slots)
     slot_ids = sorted(
@@ -139,6 +149,8 @@ def _slot_breakdown(
         platform_reason = "bench_scorer_unverified"
     elif validator.bench_serviceability == "software_obsolete":
         platform_reason = "bench_software_obsolete"
+    elif require_source_free and not validator.source_free_screened_images:
+        platform_reason = "source_free_required"
     elif validator.issuance_paused:
         platform_reason = "issuance_paused"
     funded = [] if platform_reason else offered[: validator.allowed_slots]
@@ -187,6 +199,8 @@ def _entry(
     now: datetime,
     activity: Mapping[LeaseSlotKey, LeaseInferenceActivity] | None = None,
     sandbox_memory_limit_mib: int | None = None,
+    require_source_free: bool = False,
+    run_health: ValidatorRunHealthRow | None = None,
 ) -> ValidatorCapacityEntry:
     # ``assigned_benchmarks`` is every live lease with its synchronized progress
     # merged in, so a lease the validator has not reported yet still appears
@@ -211,7 +225,15 @@ def _entry(
         sandbox_memory_limit_mib=sandbox_memory_limit_mib,
     )
     memory_admitted = admission.admitted_slots if admission is not None else None
-    slots = _slot_breakdown(validator, claimed=claimed, memory_admitted=memory_admitted)
+    source_free_blocked = (
+        require_source_free and not validator.source_free_screened_images
+    )
+    slots = _slot_breakdown(
+        validator,
+        claimed=claimed,
+        memory_admitted=memory_admitted,
+        require_source_free=require_source_free,
+    )
     return ValidatorCapacityEntry(
         validator_hotkey=validator.validator_hotkey,
         seen_at=validator.seen_at,
@@ -221,7 +243,7 @@ def _entry(
         configured_slots=validator.configured_slots,
         serviceable_slots=(
             min(validator.allowed_slots, len(validator.healthy_slots))
-            if validator.bench_serviceability == "serving"
+            if validator.bench_serviceability == "serving" and not source_free_blocked
             else 0
         ),
         reserved_round_slots=validator.reserved_round_slots,
@@ -242,6 +264,22 @@ def _entry(
         memory_note=admission.note() if admission is not None else None,
         unusable_slots=sum(slot.state == "unusable" for slot in slots),
         slots=slots,
+        run_health=_run_health(run_health),
+    )
+
+
+def _run_health(row: ValidatorRunHealthRow | None) -> ValidatorRunHealth | None:
+    if row is None:
+        return None
+    return ValidatorRunHealth(
+        scored_runs=row.scored_runs,
+        shared_agent_runs=row.shared_agent_runs,
+        median_run_seconds=row.median_run_seconds,
+        median_peer_run_ratio=row.median_peer_run_ratio,
+        dropped_leases=row.dropped_leases,
+        drop_rate=row.drop_rate,
+        seed_deadline_expiries=row.seed_deadline_expiries,
+        reasons=list(row.reasons),
     )
 
 
@@ -266,6 +304,9 @@ async def get_validator_capacity(
         await latest_inference_concurrency_settings_revision(session)
     )
     sandbox_memory_limit_mib = settings.benchmark_runtime.sandbox_memory_limit_mib
+    run_health = await load_validator_run_health(
+        session, bench_version=fleet.active_bench_version, now=now
+    )
     entries = sorted(
         (
             _entry(
@@ -273,6 +314,8 @@ async def get_validator_capacity(
                 now=now,
                 activity=activity,
                 sandbox_memory_limit_mib=sandbox_memory_limit_mib,
+                require_source_free=fleet.require_source_free_screened_images,
+                run_health=run_health.get(validator.validator_hotkey),
             )
             for validator in fleet.validators
             if validator.online
@@ -355,6 +398,11 @@ async def get_validator_capacity(
             else None
         ),
         relay=relay,
+        run_health_window_hours=int(RUN_HEALTH_WINDOW.total_seconds() // 3600),
+        run_health_flagged_validator_count=sum(
+            entry.run_health is not None and bool(entry.run_health.reasons)
+            for entry in entries
+        ),
         validators=entries[:VALIDATOR_ROW_LIMIT],
         validators_truncated=len(entries) > VALIDATOR_ROW_LIMIT,
     )

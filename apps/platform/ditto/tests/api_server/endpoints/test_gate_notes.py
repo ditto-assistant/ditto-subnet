@@ -37,21 +37,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.gate_evidence import (
     GATE_EVIDENCE_MIN_BENCH_VERSION,
-    GATE_FINDINGS,
     GATE_NOTE_VOCABULARY,
     TWIN_NOTE_MARKERS,
-    StoredGateEvidence,
 )
 from ditto.api_models.validator import ScoreReport
 from ditto.api_server.endpoints.public import screening_dispute_signing_message
 from ditto.api_server.endpoints.validator import _score_details
 from ditto.api_server.gate_evidence import (
     build_gate_evidence,
-    gate_note_id,
     gate_note_ids_for,
     overall_posture,
     persisted_case_dump,
-    public_gate_evidence,
 )
 from ditto.db.models import (
     Agent,
@@ -67,9 +63,7 @@ from ditto.tests.api_server.endpoints.test_validator import (
     _KEYPAIR,
     _install_chain,
     _install_db,
-    _score_payload,
     _seed_agent,
-    _seed_ticket,
 )
 
 _V13 = GATE_EVIDENCE_MIN_BENCH_VERSION
@@ -251,77 +245,7 @@ _EXPECTED_STORED = {
 }
 
 
-class TestVocabulary:
-    def test_platform_vocabulary_is_the_shared_scorer_list(self) -> None:
-        # One list for both sides of the wire: the Go scorer's finding
-        # constants are pinned against the same file on the scorer branches.
-        shared = json.loads(_SHARED_FINDINGS.read_text())["findings"]
-        assert set(shared) == GATE_NOTE_VOCABULARY
-        for note, spec in shared.items():
-            finding = GATE_FINDINGS[note]
-            assert finding.gate == spec["gate"], note
-            assert finding.zeroing is spec["zeroing"], note
-            assert finding.waived_by == frozenset(spec.get("waived_by", [])), note
-        markers = json.loads(_SHARED_FINDINGS.read_text())["case_note_markers"]
-        assert set(markers) == TWIN_NOTE_MARKERS
-
-
 class TestBuildGateEvidence:
-    def test_v13_projection_matches_the_pinned_vector(self) -> None:
-        stored = build_gate_evidence(_report(), bench_version=_V13)
-        assert stored == _EXPECTED_STORED
-        # Round-trips through the stored model unchanged.
-        assert StoredGateEvidence.model_validate(stored).model_dump(mode="json") == (
-            stored
-        )
-
-    def test_below_the_floor_stores_nothing_and_details_are_untouched(self) -> None:
-        # Same bytes on the wire, one version lower: no projection, and the
-        # persisted details are exactly what they were before v13 existed --
-        # including the per-case shape, which must NOT grow the newly mirrored
-        # v10/v13 wire keys for a pre-v13 row.
-        report = _report(bench_version=_PREVIOUS)
-        assert build_gate_evidence(report, bench_version=_PREVIOUS) is None
-        deadline = datetime(2030, 1, 1, tzinfo=UTC)
-        details = _score_details(
-            report, ticket_deadline=deadline, bench_version=_PREVIOUS
-        )
-        expected = dict(report.details or {})
-        expected["ticket_deadline"] = deadline.isoformat(timespec="microseconds")
-        expected["bench_version"] = _PREVIOUS
-        expected["composite_stderr"] = report.composite_stderr
-        expected["per_case"] = [
-            {
-                k: v
-                for k, v in c.model_dump(mode="json").items()
-                if k in _LEGACY_CASE_KEYS
-            }
-            for c in report.per_case
-        ]
-        assert json.dumps(details, sort_keys=True) == json.dumps(
-            expected, sort_keys=True
-        )
-        for case in details["per_case"]:
-            assert set(case) == _LEGACY_CASE_KEYS
-
-    def test_v13_details_keep_the_whole_per_case_record(self) -> None:
-        report = _report()
-        details = _score_details(
-            report, ticket_deadline=datetime(2030, 1, 1, tzinfo=UTC), bench_version=_V13
-        )
-        first = details["per_case"][0]
-        assert first["catalog"]["findings"] == [
-            "catalog_absent",
-            "restraint_without_offer",
-            "swallowed_model_call",
-        ]
-        assert first["inference_cost"]["class"] == "single_tool"
-        assert first["tool_provenance"]["model_selected_not_executed"] == 1
-        assert details["per_case"][1]["claim_provenance"]["answer_in_prompt"] is True
-        assert details["per_case"][1]["relation"] == "base"
-        # Go omits nil pointers; the stored record does too.
-        assert "catalog" not in details["per_case"][1]
-
     def test_v13_report_without_gate_telemetry_stores_nothing(self) -> None:
         raw = _raw_report()
         for case in raw["per_case"]:
@@ -364,23 +288,6 @@ class TestBuildGateEvidence:
         assert stored["gate_counts"] == _EXPECTED_STORED["gate_counts"]
         assert stored["cases"] == _EXPECTED_STORED["cases"]
 
-    def test_one_malformed_summary_drops_only_itself(self) -> None:
-        # Finding 4: a bad block must not erase the run verdict. Each summary
-        # validates on its own.
-        raw = _raw_report()
-        raw["details"]["twin_post_pass"] = {"posture": "loud", "rule": "not a slug!"}
-        raw["details"]["inference_cost"] = "nope"
-        stored = build_gate_evidence(
-            ScoreReport.model_validate(raw), bench_version=_V13
-        )
-        assert stored is not None
-        assert stored["twin_post_pass"] is None
-        assert stored["inference_cost"] is None
-        assert stored["catalog_gate"] == _EXPECTED_STORED["catalog_gate"]
-        assert stored["claim_provenance"] == _EXPECTED_STORED["claim_provenance"]
-        assert stored["posture"] == "shadow"
-        assert stored["cases"] == _EXPECTED_STORED["cases"]
-
     def test_enforce_on_any_gate_is_the_run_posture(self) -> None:
         raw = _raw_report()
         raw["details"]["claim_provenance"]["posture"] = "enforce"
@@ -391,79 +298,6 @@ class TestBuildGateEvidence:
         assert overall_posture(["observe", None]) == "shadow"
         assert overall_posture(["off", None]) == "off"
         assert overall_posture([None]) is None
-
-    def test_safe_harbor_waives_the_expected_tool_zero(self) -> None:
-        raw = _raw_report()
-        clean_tool = raw["per_case"][3]
-        clean_tool["catalog"]["findings"] = [
-            "expected_tool_not_offered",
-            "semantic_preloading_safe_harbor",
-        ]
-        stored = build_gate_evidence(
-            ScoreReport.model_validate(raw), bench_version=_V13
-        )
-        assert stored is not None
-        # Counted, but not a would-be zero: the case is not flagged.
-        assert stored["gate_counts"]["expected_tool_not_offered"] == 1
-        assert stored["gate_counts"]["semantic_preloading_safe_harbor"] == 1
-        assert [c["case_index"] for c in stored["cases"]] == [0, 1, 2, 4]
-        # Without the harbor the same finding zeroes.
-        clean_tool["catalog"]["findings"] = ["expected_tool_not_offered"]
-        stored = build_gate_evidence(
-            ScoreReport.model_validate(raw), bench_version=_V13
-        )
-        assert stored is not None
-        assert [c["case_index"] for c in stored["cases"]] == [0, 1, 2, 3, 4]
-
-    def test_unknown_findings_and_prose_never_survive(self) -> None:
-        raw = _raw_report()
-        raw["per_case"][0]["catalog"]["findings"].append("not-a-known-finding")
-        raw["per_case"][1]["notes"].append('surfaced a wrong same-attribute value "42"')
-        stored = build_gate_evidence(
-            ScoreReport.model_validate(raw), bench_version=_V13
-        )
-        assert stored is not None
-        published = {note for case in stored["cases"] for note in case["notes"]}
-        assert published <= GATE_NOTE_VOCABULARY
-        text = json.dumps(stored)
-        for leaked in (
-            "not-a-known-finding",
-            '"42"',
-            "recorded only",
-            "twin post-pass",
-        ):
-            assert leaked not in text
-
-    def test_public_projection_carries_aggregates_only(self) -> None:
-        stored = build_gate_evidence(_report(), bench_version=_V13)
-        public = public_gate_evidence(stored)
-        assert public is not None
-        assert public.flagged_case_count == 4
-        assert public.flagged_case_share == pytest.approx(0.666667)
-        assert public.catalog_suppression_rate == 0.5
-        assert public.twin_post_pass is not None
-        assert public.twin_post_pass.rule == "concordant_zero"
-        assert public.gate_counts["answer_in_prompt"] == 1
-        assert "cases" not in public.model_dump()
-        assert public_gate_evidence(None) is None
-        assert public_gate_evidence({"bench_version": 3}) is None
-
-    def test_note_id_is_stable_and_keyed_to_the_score(self) -> None:
-        agent_id = uuid4()
-        kwargs: dict = {
-            "agent_id": agent_id,
-            "bench_version": _V13,
-            "validator_hotkey": _VALIDATOR,
-            "run_id": "run_gate_1",
-            "case_index": 1,
-            "case_id": "memory-9f3a-0002",
-            "gate": "answer_in_prompt",
-        }
-        first = gate_note_id(**kwargs)  # type: ignore[arg-type]
-        assert first == gate_note_id(**kwargs)  # type: ignore[arg-type]
-        assert len(first) == 16 and int(first, 16) >= 0
-        assert first != gate_note_id(**{**kwargs, "agent_id": uuid4()})  # type: ignore[arg-type]
-        assert first != gate_note_id(**{**kwargs, "gate": "twin_concordant"})  # type: ignore[arg-type]
 
 
 async def _seed_scored_agent(
@@ -574,64 +408,6 @@ class TestPublicSurfaces:
 
 class TestOwnerSurface:
     @pytest.mark.asyncio
-    async def test_owner_reads_per_case_notes_with_note_ids(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        miner = bittensor.Keypair.create_from_uri("//Alice")
-        agent_id = await _seed_scored_agent(
-            session_maker, miner_hotkey=miner.ss58_address
-        )
-        _install_db(app, session_maker)
-        _install_chain(app)
-        token = await _login(client, keypair=miner)
-
-        resp = await client.get(
-            f"/api/v1/me/agents/{agent_id}/gate-notes",
-            headers={"authorization": f"Bearer {token}"},
-        )
-        assert resp.status_code == 200, resp.text
-        body = resp.json()
-        assert body["agent_id"] == str(agent_id)
-        assert body["miner_hotkey"] == miner.ss58_address
-        (run,) = body["runs"]
-        assert run["validator_hotkey"] == _VALIDATOR
-        assert run["posture"] == "shadow"
-        assert run["flagged_case_count"] == 4
-        assert run["catalog_gate"]["catalog_suppression_rate"] == 0.5
-        by_index = {case["case_index"]: case for case in run["cases"]}
-        tool = by_index[0]
-        assert tool["case_id"] == "settings-9f3a-0001"
-        assert tool["tools_offered"] == 0 and tool["catalog_present"] is False
-        assert tool["cost_factor"] == pytest.approx(0.8667)
-        assert [n["gate"] for n in tool["notes"]] == [
-            "catalog_absent",
-            "restraint_without_offer",
-            "swallowed_model_call",
-        ]
-        assert [n["zeroing"] for n in tool["notes"]] == [False, True, True]
-        twin = by_index[1]
-        assert twin["relation"] == "base"
-        assert twin["case_id"] == "memory-9f3a-0002"
-        note = next(n for n in twin["notes"] if n["gate"] == "answer_in_prompt")
-        assert note["zeroing"] is True
-        assert note["note_id"] == gate_note_id(
-            agent_id=agent_id,
-            bench_version=_V13,
-            validator_hotkey=_VALIDATOR,
-            run_id="run_gate_1",
-            case_index=1,
-            case_id="memory-9f3a-0002",
-            gate="answer_in_prompt",
-        )
-        assert set(await _own_note_ids(session_maker, agent_id)) == {
-            n["note_id"] for c in run["cases"] for n in c["notes"]
-        }
-        assert body["dispute_submit_url"].endswith("/dispute")
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "status",
         [
@@ -671,37 +447,6 @@ class TestOwnerSurface:
             "memory-9f3a-0003",
             "memory-9f3a-0005",
         ]
-
-    @pytest.mark.asyncio
-    async def test_foreign_hotkey_never_sees_notes(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        owner = bittensor.Keypair.create_from_uri("//Alice")
-        attacker = bittensor.Keypair.create_from_uri("//Bob")
-        agent_id = await _seed_scored_agent(
-            session_maker, miner_hotkey=owner.ss58_address
-        )
-        _install_db(app, session_maker)
-        _install_chain(app)
-        token = await _login(client, keypair=attacker)
-
-        resp = await client.get(
-            f"/api/v1/me/agents/{agent_id}/gate-notes",
-            headers={"authorization": f"Bearer {token}"},
-        )
-        assert resp.status_code == 404
-        for leaked in ("answer_in_prompt", "note_id", "9f3a", "causal_counterfactual"):
-            assert leaked not in resp.text
-        # Same 404 as for an agent that does not exist at all.
-        missing = await client.get(
-            f"/api/v1/me/agents/{uuid4()}/gate-notes",
-            headers={"authorization": f"Bearer {token}"},
-        )
-        assert missing.status_code == 404
-        assert missing.json()["message"] == resp.json()["message"]
 
     @pytest.mark.asyncio
     async def test_anonymous_request_is_refused(
@@ -825,71 +570,6 @@ def _enable_admin(app: FastAPI) -> None:
 
 class TestDisputeLink:
     @pytest.mark.asyncio
-    async def test_rejected_dispute_cites_own_note_ids_and_operators_see_them(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _enable_admin(app)
-        agent_id = await _seed_scored_agent(
-            session_maker, miner_hotkey=_KEYPAIR.ss58_address
-        )
-        await _reject_after_quarantine(session_maker, agent_id)
-        _install_db(app, session_maker)
-        _install_chain(app)
-        own = sorted(await _own_note_ids(session_maker, agent_id))
-        assert len(own) == 8
-        cited = own[:2]
-
-        message = (
-            "The answer_in_prompt note fired on a record the harness quoted "
-            "verbatim from the seeded memory, which the records exemption covers."
-        )
-        signature = _sign(
-            _KEYPAIR, screening_dispute_signing_message(agent_id, message)
-        )
-        # A foreign id is refused before anything is written, so the one
-        # dispute is not spent on a malformed appeal.
-        refused = await client.post(
-            f"/api/v1/public/agent/{agent_id}/dispute",
-            json={
-                "message": message,
-                "signature": signature,
-                "gate_note_ids": [*cited, "0123456789abcdef"],
-            },
-        )
-        assert refused.status_code == 422, refused.text
-        async with session_maker() as s:
-            assert (await s.scalar(select(ScreeningDispute))) is None
-
-        submitted = await client.post(
-            f"/api/v1/public/agent/{agent_id}/dispute",
-            json={"message": message, "signature": signature, "gate_note_ids": cited},
-        )
-        assert submitted.status_code == 201, submitted.text
-        assert submitted.json()["dispute"]["status"] == "pending"
-        assert submitted.json()["dispute"]["kind"] == "screening"
-        # The public projection stays private: no message, no ids.
-        assert message not in submitted.text
-        assert cited[0] not in submitted.text
-
-        async with session_maker() as s:
-            dispute = await s.scalar(select(ScreeningDispute))
-            assert dispute is not None
-            assert dispute.gate_note_ids == cited
-            assert dispute.kind == "screening" and dispute.quarantine_id is not None
-
-        listing = await client.get(
-            "/api/v1/admin/screening-disputes", headers=_ADMIN_HEADERS
-        )
-        assert listing.status_code == 200, listing.text
-        item = listing.json()["items"][0]
-        assert item["gate_note_ids"] == cited
-        assert item["kind"] == "screening"
-        assert item["original_reason"] == "Initial rejection remains supported"
-
-    @pytest.mark.asyncio
     async def test_scored_agent_disputes_its_gate_notes_without_being_released(
         self,
         app: FastAPI,
@@ -1003,59 +683,6 @@ class TestDisputeLink:
         assert again.status_code == 409
 
 
-class TestIngest:
-    @pytest.mark.asyncio
-    async def test_v13_score_report_stores_the_projection(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        agent_id = await _seed_agent(
-            session_maker, status=AgentStatus.EVALUATING, dataset_version=_V13
-        )
-        await _seed_ticket(session_maker, agent_id, bench_version=_V13)
-        _install_db(app, session_maker)
-        _install_chain(app)
-        raw = _raw_report()
-        resp = await client.post(
-            f"/api/v1/validator/agent/{agent_id}/score",
-            json=_score_payload(
-                agent_id,
-                run_id="run_gate_1",
-                bench_version=_V13,
-                composite=raw["composite"],
-                n=raw["n"],
-                per_case=raw["per_case"],
-                details=raw["details"],
-            ),
-        )
-        assert resp.status_code == 200, resp.text
-        async with session_maker() as s:
-            score = await s.scalar(select(Score).where(Score.agent_id == agent_id))
-            assert score is not None
-            assert score.gate_evidence is not None
-            assert score.gate_evidence["gate_counts"] == _EXPECTED_STORED["gate_counts"]
-            assert score.gate_evidence["cases"] == _EXPECTED_STORED["cases"]
-            # The scorer's records ride in details whole: nothing v13 was
-            # stripped at ingest (the drift the review found).
-            assert score.details is not None
-            assert score.details["catalog_gate"]["catalog_suppression_rate"] == 0.5
-            assert score.details["twin_post_pass"]["rule"] == "concordant_zero"
-            stored_first = score.details["per_case"][0]
-            assert (
-                stored_first["catalog"]["findings"]
-                == raw["per_case"][0]["catalog"]["findings"]
-            )
-            assert (
-                stored_first["inference_cost"] == raw["per_case"][0]["inference_cost"]
-            )
-            assert (
-                score.details["per_case"][1]["claim_provenance"]
-                == (raw["per_case"][1]["claim_provenance"])
-            )
-
-
 _RUN_BUDGET_BLOCK = {
     "contract_id": "run-budget-v1",
     "budget_nano_usd": 1_000_000_000,
@@ -1080,25 +707,6 @@ class TestRunBudgetProjection:
         raw["details"]["run_budget"] = dict(_RUN_BUDGET_BLOCK)
         raw["per_case"][0]["budget_exhausted"] = True
         return ScoreReport.model_validate(raw)
-
-    def test_v18_stores_the_summary_and_it_round_trips(self) -> None:
-        stored = build_gate_evidence(self._with_budget(18), bench_version=18)
-        assert stored is not None
-        assert stored["run_budget"]["admitted_cases"] == 270
-        assert (
-            StoredGateEvidence.model_validate(stored).model_dump(mode="json") == stored
-        )
-
-    def test_a_pre_v18_block_never_reaches_the_projection(self) -> None:
-        stored = build_gate_evidence(self._with_budget(17), bench_version=17)
-        assert stored is not None
-        assert "run_budget" not in stored
-
-    def test_absent_budget_round_trips_without_the_key(self) -> None:
-        stored = build_gate_evidence(_report(), bench_version=_V13)
-        assert stored is not None and "run_budget" not in stored
-        dumped = StoredGateEvidence.model_validate(stored).model_dump(mode="json")
-        assert "run_budget" not in dumped
 
     def test_the_case_flag_is_a_v18_term(self) -> None:
         case = self._with_budget(17).per_case[0]

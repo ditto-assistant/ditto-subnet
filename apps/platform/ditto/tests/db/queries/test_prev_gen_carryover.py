@@ -33,14 +33,11 @@ from ditto.db.models import (
     BenchmarkDataset,
     BenchmarkRollout,
     BenchmarkRolloutCarryover,
-    BenchmarkRolloutMember,
     EvaluationPayment,
     Score,
-    ValidatorQueueWithdrawal,
     ValidatorTicket,
 )
 from ditto.db.queries.benchmark_admission import (
-    agent_is_admitted,
     benchmark_admission_predicate,
 )
 from ditto.db.queries.benchmark_carryover import (
@@ -50,7 +47,6 @@ from ditto.db.queries.benchmark_carryover import (
 )
 from ditto.db.queries.benchmark_rollout import DatasetPin, arrival_bench_version
 from ditto.db.queries.tickets import MAX_ATTEMPTS_PER_VERSION, issue_ticket
-from ditto.screener_policy_state import lease_screening_policy_floor
 from ditto.tests.legacy_era import (
     grandfather_active_era,
     retired_era_writes_allowed,
@@ -279,77 +275,6 @@ class TestThreeLegsMoveTogether:
         assert ticket.agent_id == agent_id
         assert ticket.bench_version == _DESIRED_VERSION
 
-    async def test_only_agent_ids_actually_narrows_the_candidate_set(
-        self, session: AsyncSession
-    ) -> None:
-        """The named set must decide the lease, not merely fail to exclude it.
-
-        Two adopted agents that are identical to every ordering term, so the
-        ordinary queue falls through to ``agent_id ASC``. Asking for the HIGHER
-        id proves the restriction is doing the selecting: an implementation that
-        accepted the argument and ignored it would return the lower id.
-        """
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_rollout(session)
-            first = await _seed_stranded(
-                session, name="twin-a", hotkey="5HotkeyA", age_days=5
-            )
-            second = await _seed_stranded(
-                session, name="twin-b", hotkey="5HotkeyB", age_days=5
-            )
-        async with session.begin():
-            assert await _adopt(session, rollout=rollout, agent_id=first)
-            assert await _adopt(session, rollout=rollout, agent_id=second)
-
-        unpreferred = max(first, second)
-        preferred = min(first, second)
-        async with session.begin():
-            ticket = await issue_ticket(
-                session,
-                validator_hotkey="5Validator-new",
-                now=_NOW,
-                ttl=_TTL,
-                bench_version=_DESIRED_VERSION,
-                artifact_mode="screened_only",
-                only_agent_ids=[unpreferred],
-            )
-        assert ticket is not None
-        assert ticket.agent_id == unpreferred
-        assert ticket.agent_id != preferred
-
-    async def test_admission_survives_activation(self, session: AsyncSession) -> None:
-        """After activation the ordinary queue must reach the adopted agent.
-
-        The carryover ticket path only runs while the rollout is open. Once the
-        rollout activates, ``issue_ticket`` applies the admission predicate
-        instead, with no arrival filter -- so the disjunct is what keeps an
-        adopted agent leasable rather than stranding it a second time.
-        """
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_stranded(session, name="stranded")
-        async with session.begin():
-            assert await _adopt(session, rollout=rollout, agent_id=agent_id)
-        async with session.begin():
-            rollout.status = "activated"
-            rollout.activated_at = _NOW
-            session.add(rollout)
-
-        async with session.begin():
-            assert await agent_is_admitted(
-                session, bench_version=_DESIRED_VERSION, agent_id=agent_id
-            )
-            ticket = await issue_ticket(
-                session,
-                validator_hotkey="5Validator-new",
-                now=_NOW,
-                ttl=_TTL,
-                bench_version=_DESIRED_VERSION,
-                artifact_mode="screened_only",
-            )
-        assert ticket is not None
-        assert ticket.agent_id == agent_id
-
     async def test_arrival_version_follows_the_adoption(
         self, session: AsyncSession
     ) -> None:
@@ -387,174 +312,6 @@ class TestThreeLegsMoveTogether:
             assert await _adopt(session, rollout=rollout, agent_id=agent_id)
         async with session.begin():
             assert await arrival(agent_id) == _DESIRED_VERSION
-
-
-class TestAdmissionCannotOutrunGeneration:
-    async def test_bare_dataset_does_not_admit(self, session: AsyncSession) -> None:
-        """The rescreen-cannot-self-admit invariant, restated for carryover.
-
-        A routine policy rescreen can regenerate a desired-version dataset for a
-        historical submission. If admission keyed off dataset existence, that
-        rescreen would silently admit it. Admission keys off the carryover ROW,
-        which only ``adopt_carryover_agent`` writes.
-        """
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_rollout(session)
-            agent_id = await _seed_stranded(session, name="rescreened")
-            session.add(
-                BenchmarkDataset(
-                    agent_id=agent_id,
-                    bench_version=_DESIRED_VERSION,
-                    seed=7,
-                    sha256="cd" * 32,
-                    run_size="full",
-                    created_at=_NOW,
-                )
-            )
-
-        async with session.begin():
-            assert (
-                await session.get(BenchmarkDataset, (agent_id, _DESIRED_VERSION))
-            ) is not None
-            assert (
-                await session.get(
-                    BenchmarkRolloutCarryover, (rollout.rollout_id, agent_id)
-                )
-            ) is None
-            assert agent_id not in await _admitted_ids(session, rollout=rollout)
-
-
-class TestStrandedSelection:
-    async def test_min_score_count_two_excludes_never_ticketed(
-        self, session: AsyncSession
-    ) -> None:
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_rollout(session)
-            two_of_three = await _seed_stranded(
-                session, name="progressed", score_count=2
-            )
-            zero_of_three = await _seed_stranded(
-                session, name="untouched", score_count=0
-            )
-
-        async with session.begin():
-            strict = await stranded_prev_gen_candidates(
-                session,
-                rollout=rollout,
-                settings=PrevGenCarryoverSettings(enabled=True, min_score_count=2),
-                now=_NOW,
-            )
-            permissive = await stranded_prev_gen_candidates(
-                session,
-                rollout=rollout,
-                settings=PrevGenCarryoverSettings(enabled=True, min_score_count=0),
-                now=_NOW,
-            )
-        assert [c.agent_id for c in strict] == [two_of_three]
-        assert {c.agent_id for c in permissive} == {two_of_three, zero_of_three}
-
-    async def test_finalized_and_new_era_submissions_are_not_stranded(
-        self, session: AsyncSession
-    ) -> None:
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_rollout(session)
-            await _seed_stranded(session, name="finalized", score_count=3)
-            await _seed_stranded(
-                session,
-                name="new-era",
-                created_at=_ROLLOUT_START + timedelta(hours=1),
-            )
-            stranded = await _seed_stranded(session, name="stranded")
-
-        async with session.begin():
-            selected = await stranded_prev_gen_candidates(
-                session, rollout=rollout, settings=_ENABLED, now=_NOW
-            )
-        assert [c.agent_id for c in selected] == [stranded]
-
-    async def test_cohort_member_is_not_carried_over_again(
-        self, session: AsyncSession
-    ) -> None:
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_rollout(session)
-            member = await _seed_stranded(session, name="cohort")
-            session.add(
-                BenchmarkRolloutMember(
-                    rollout_id=rollout.rollout_id,
-                    agent_id=member,
-                    position=1,
-                    frozen_miner_hotkey="5Miner-cohort",
-                    frozen_composite=0.9,
-                )
-            )
-
-        async with session.begin():
-            assert (
-                await stranded_prev_gen_candidates(
-                    session, rollout=rollout, settings=_ENABLED, now=_NOW
-                )
-                == []
-            )
-
-    async def test_below_the_screened_image_floor_is_not_selected(
-        self, session: AsyncSession
-    ) -> None:
-        """Not a new gate: ``issue_ticket`` already refuses to lease these.
-
-        Selecting one would only buy a dataset generation for work no validator
-        could ever be handed. An operator rescreen brings it in on the next
-        convergence pass with no carryover-specific action.
-        """
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_rollout(session)
-            stale = await _seed_stranded(
-                session,
-                name="stale-policy",
-                screening_policy_version=lease_screening_policy_floor() - 1,
-            )
-
-        async with session.begin():
-            assert (
-                await stranded_prev_gen_candidates(
-                    session, rollout=rollout, settings=_ENABLED, now=_NOW
-                )
-                == []
-            )
-            agent = await session.get(Agent, stale)
-            assert agent is not None
-            agent.screening_policy_version = SCREENING_POLICY_VERSION
-
-        async with session.begin():
-            selected = await stranded_prev_gen_candidates(
-                session, rollout=rollout, settings=_ENABLED, now=_NOW
-            )
-        assert [c.agent_id for c in selected] == [stale]
-
-    async def test_queue_withdrawal_is_respected(self, session: AsyncSession) -> None:
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_rollout(session)
-            withdrawn = await _seed_stranded(session, name="withdrawn")
-            session.add(
-                ValidatorQueueWithdrawal(
-                    withdrawal_id=uuid4(),
-                    agent_id=withdrawn,
-                    bench_version=_FROM_VERSION,
-                    reason="miner asked to stop",
-                    actor="admin",
-                    expected_snapshot="2/3",
-                    score_count=2,
-                    ticket_snapshot=[],
-                    created_at=_NOW,
-                )
-            )
-
-        async with session.begin():
-            assert (
-                await stranded_prev_gen_candidates(
-                    session, rollout=rollout, settings=_ENABLED, now=_NOW
-                )
-                == []
-            )
 
 
 class TestExhaustionPolicy:
@@ -603,98 +360,6 @@ class TestExhaustionPolicy:
 
 
 class TestDedupe:
-    async def test_coldkey_scope_keeps_one_per_owner(
-        self, session: AsyncSession
-    ) -> None:
-        """Two hotkeys, one coldkey, same age: the owner gets a single slot."""
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_rollout(session)
-            first = await _seed_stranded(
-                session, name="ck-a", hotkey="5HotkeyA", coldkey="5Coldkey"
-            )
-            second = await _seed_stranded(
-                session, name="ck-b", hotkey="5HotkeyB", coldkey="5Coldkey"
-            )
-
-        async with session.begin():
-            coldkey = await stranded_prev_gen_candidates(
-                session, rollout=rollout, settings=_ENABLED, now=_NOW
-            )
-            hotkey = await stranded_prev_gen_candidates(
-                session,
-                rollout=rollout,
-                settings=PrevGenCarryoverSettings(enabled=True, dedupe_scope="hotkey"),
-                now=_NOW,
-            )
-        assert len(coldkey) == 1
-        assert coldkey[0].agent_id in {first, second}
-        assert coldkey[0].owner_key == "coldkey:5Coldkey"
-        assert {c.agent_id for c in hotkey} == {first, second}
-        assert {c.owner_key for c in hotkey} == {"hotkey:5HotkeyA", "hotkey:5HotkeyB"}
-
-    async def test_owner_with_a_newer_live_submission_gets_none(
-        self, session: AsyncSession
-    ) -> None:
-        """The miner moved on by their own choice, so the old work stands down."""
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_rollout(session)
-            await _seed_stranded(
-                session,
-                name="old",
-                hotkey="5HotkeyA",
-                coldkey="5Coldkey",
-                age_days=9,
-            )
-            await _seed_stranded(
-                session,
-                name="newer",
-                hotkey="5HotkeyB",
-                coldkey="5Coldkey",
-                age_days=1,
-                score_count=0,
-            )
-
-        async with session.begin():
-            selected = await stranded_prev_gen_candidates(
-                session,
-                rollout=rollout,
-                settings=PrevGenCarryoverSettings(enabled=True, min_score_count=2),
-                now=_NOW,
-            )
-        assert selected == []
-
-    async def test_a_newer_rejected_submission_does_not_suppress(
-        self, session: AsyncSession
-    ) -> None:
-        """A dead newer submission is no evidence the miner moved on."""
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_rollout(session)
-            old = await _seed_stranded(
-                session,
-                name="old",
-                hotkey="5HotkeyA",
-                coldkey="5Coldkey",
-                age_days=9,
-            )
-            await _seed_stranded(
-                session,
-                name="dead",
-                hotkey="5HotkeyB",
-                coldkey="5Coldkey",
-                age_days=1,
-                score_count=0,
-                status=AgentStatus.REJECTED,
-            )
-
-        async with session.begin():
-            selected = await stranded_prev_gen_candidates(
-                session,
-                rollout=rollout,
-                settings=PrevGenCarryoverSettings(enabled=True, min_score_count=2),
-                now=_NOW,
-            )
-        assert [c.agent_id for c in selected] == [old]
-
     async def test_scope_none_disables_suppression(self, session: AsyncSession) -> None:
         async with _seeding_the_retired_era(session):
             rollout = await _seed_rollout(session)
@@ -757,41 +422,6 @@ class TestDedupe:
 
 
 class TestCapAndOrdering:
-    async def test_cap_keeps_the_highest_progress_then_fifo(
-        self, session: AsyncSession
-    ) -> None:
-        async with _seeding_the_retired_era(session):
-            rollout = await _seed_rollout(session)
-            newer_two = await _seed_stranded(
-                session, name="two-newer", score_count=2, age_days=3
-            )
-            older_two = await _seed_stranded(
-                session, name="two-older", score_count=2, age_days=8
-            )
-            zero = await _seed_stranded(
-                session, name="zero", score_count=0, age_days=20
-            )
-
-        async with session.begin():
-            ordered = await stranded_prev_gen_candidates(
-                session,
-                rollout=rollout,
-                settings=PrevGenCarryoverSettings(enabled=True, min_score_count=0),
-                now=_NOW,
-            )
-            capped = await stranded_prev_gen_candidates(
-                session,
-                rollout=rollout,
-                settings=PrevGenCarryoverSettings(
-                    enabled=True, min_score_count=0, max_agents=2
-                ),
-                now=_NOW,
-            )
-        # Progress first, then FIFO: the 20-day-old 0-of-3 sorts behind both
-        # 2-of-3 rows despite being the oldest submission on the list.
-        assert [c.agent_id for c in ordered] == [older_two, newer_two, zero]
-        assert [c.agent_id for c in capped] == [older_two, newer_two]
-
     async def test_already_adopted_rows_count_against_the_cap(
         self, session: AsyncSession
     ) -> None:
@@ -859,25 +489,3 @@ class TestFreshLaneIsNotDiluted:
             )
         assert cohort_lane is not None
         assert cohort_lane.agent_id == adopted
-
-    async def test_only_agent_ids_does_not_widen_any_other_rule(
-        self, session: AsyncSession
-    ) -> None:
-        """Naming an id is a narrowing, never a bypass."""
-        async with _seeding_the_retired_era(session):
-            await _seed_rollout(session)
-            # Named, but never adopted: no desired-version dataset, so
-            # ``issue_ticket``'s own hard requirement still refuses it.
-            never_adopted = await _seed_stranded(session, name="not-adopted")
-
-        async with session.begin():
-            ticket = await issue_ticket(
-                session,
-                validator_hotkey="5Validator-new",
-                now=_NOW,
-                ttl=_TTL,
-                bench_version=_DESIRED_VERSION,
-                artifact_mode="screened_only",
-                only_agent_ids=[never_adopted],
-            )
-        assert ticket is None

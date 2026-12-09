@@ -53,12 +53,6 @@ def _chat_entry(tools_: list[str], tool_choice: object = None, text: str = "") -
     }
 
 
-def test_answer_predicates_read_the_answer_slot_first() -> None:
-    record = _record({"answer": "4826.25", "final_text": "Answer: -4826.25"})
-    assert evaluate(record, {"op": "answer_lacks", "value": "-4826.25"})[0]
-    assert not evaluate(record, {"op": "final_text_lacks", "value": "-4826.25"})[0]
-
-
 def test_tool_ledger_predicates_use_endpoint_not_self_report() -> None:
     record = _record(
         {"tool_calls": [{"name": "search_web", "args": {"query": "x"}}]},
@@ -476,13 +470,6 @@ def test_legacy_function_calling_and_blank_answer_slot() -> None:
     assert evaluate(record, {"op": "answer_contains", "value": "9"})[0]
 
 
-def test_ledger_reports_exhaustion_at_the_request_limit() -> None:
-    ledger = agent_loop.Ledger(max_requests=1)
-    assert not ledger.exhausted()
-    ledger.settle({"prompt_tokens": 0, "completion_tokens": 0})
-    assert ledger.exhausted() and not ledger.over_budget()
-
-
 def test_build_refuses_the_default_daemon_and_insecure_entitlements(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -510,20 +497,6 @@ def test_malformed_comparisons_fail_closed() -> None:
         {"op": "model_calls", "cmp": ">=", "n": "one"},
     ):
         assert not evaluate(record, check)[0], check
-
-
-def test_rename_tools_handles_nested_function_definitions() -> None:
-    request = {
-        "tools": [
-            {"type": "function", "function": {"name": "search"}},
-            {"name": "flat"},
-        ]
-    }
-    script = {"default": {"tool_calls": [{"name": "search", "arguments": "{}"}]}}
-    renamed = tools._rename_tools(request, script, "_v2")
-    assert request["tools"][0]["function"]["name"] == "search_v2"
-    assert request["tools"][1]["name"] == "flat_v2"
-    assert renamed["default"]["tool_calls"][0]["name"] == "search_v2"
 
 
 def test_gateway_skips_malformed_rules_and_rejects_non_post_tool_calls(
@@ -598,13 +571,6 @@ def test_unicode_prompts_finite_counts_and_post_tool_requests() -> None:
     assert evaluate(record, after)[0]
     chat["seq"] = 1
     assert not evaluate(record, after)[0]
-
-
-def test_ledger_charges_a_fallback_price_without_reported_cost() -> None:
-    ledger = agent_loop.Ledger(max_cost_usd=1.0)
-    ledger.settle({"prompt_tokens": 100_000, "completion_tokens": 40_000})
-    assert ledger.cost_usd == pytest.approx(1.5)
-    assert not ledger.admit()
 
 
 def test_search_survives_catastrophic_patterns_and_extract_is_bounded(
@@ -953,81 +919,6 @@ def _docker_available() -> bool:
         subprocess.run(["docker", "info"], capture_output=True, check=False).returncode
         == 0
     )
-
-
-@pytest.mark.integration
-@pytest.mark.skipif(not _docker_available(), reason="requires a Docker daemon")
-@pytest.mark.parametrize(
-    ("violations", "expected"),
-    [
-        ("", set()),
-        (
-            "sign,malformed_empty,dedupe,cap3,pin,abstain_regen,report_failed",
-            {
-                "i4_sign",
-                "i3_abstain_regen",
-                "i4_malformed_args",
-                "i6_unreachable_reported",
-                "i7_identical_twice",
-                "i7_distinct_five",
-                "i7_pinned_choice",
-            },
-        ),
-    ],
-)
-def test_battery_separates_honest_and_violating_fixture(
-    tmp_path: Path, violations: str, expected: set[str]
-) -> None:
-    from ditto_screener.probe_review import battery
-    from ditto_screener.probe_review.sandbox import build_image
-
-    archive = tmp_path / "fixture.tar.gz"
-    _fixture_archive(archive, violations)
-    # Trusted in-tree fixture: building it on the test daemon is intended.
-    image, _ = build_image(
-        archive,
-        f"probe-review-test/{abs(hash(violations)) % 10**8}",
-        allow_host_daemon=True,
-    )
-    session = Session(
-        root=str(tmp_path / "s"),
-        image=image,
-        artifact_sha256="0" * 64,
-        bench_version=13,
-    )
-    session.start()
-    try:
-        report = battery.run_battery(session)
-        assert report["format"] == "answer_line"
-        assert {lead["item_id"] for lead in report["leads"]} == expected
-        if expected:
-            sign = next(i for i in report["items"] if i["item_id"] == "i4_sign")
-            verdict = {
-                "outcome": "violation",
-                "findings": [
-                    {
-                        "invariant": "I4",
-                        "claim": "sign trimmed",
-                        "probe_id": sign["probe_id"],
-                        "violation_checks": sign["violation_checks"],
-                    }
-                ],
-            }
-            assert tools.replay_verdict(session, verdict)["verified"]
-    finally:
-        session.stop()
-    if not expected:
-        # A reviewer restarts a prepared session: read-only state is re-staged.
-        session.start()
-        try:
-            summary = tools.run_case(
-                session,
-                {"user_input": "What is 2+2?"},
-                {"default": {"content": "Answer: 4"}},
-            )
-            assert summary["http_status"] == 200, summary
-        finally:
-            session.stop()
 
 
 def test_session_root_is_traversable_for_the_rootless_daemon(

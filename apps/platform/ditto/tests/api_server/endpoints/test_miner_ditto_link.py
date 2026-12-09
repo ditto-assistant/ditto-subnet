@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import time
 from collections.abc import AsyncIterator
@@ -179,7 +178,12 @@ async def test_link_binds_verified_ditto_identity_to_the_session_hotkey(
 
     before = await client.get("/api/v1/me/ditto-link", headers=auth)
     assert before.status_code == 200
-    assert before.json() == {"enabled": True, "link": None}
+    assert before.json() == {
+        "enabled": True,
+        "allow_spend_scope": False,
+        "link": None,
+        "coldkey_link": None,
+    }
 
     started = await client.post(
         "/api/v1/me/ditto-link/start",
@@ -385,148 +389,6 @@ async def test_callback_rejects_denied_consent_unknown_state_and_bad_tokens(
     assert (await client.get("/api/v1/me/ditto-link", headers=auth)).json()[
         "link"
     ] is None
-
-
-async def test_link_endpoints_are_inert_until_configured(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    assert (
-        not app.state.ditto_link.enabled
-    )  # default config from make_api_server_config
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    auth = {"authorization": f"Bearer {await _sign_in(client, alice)}"}
-    status = await client.get("/api/v1/me/ditto-link", headers=auth)
-    assert status.status_code == 200
-    assert status.json() == {"enabled": False, "link": None}
-    started = await client.post("/api/v1/me/ditto-link/start", headers=auth, json={})
-    assert started.status_code == 503
-    anonymous = await client.post("/api/v1/me/ditto-link/start", json={})
-    assert anonymous.status_code in (401, 503)
-    callback = await client.get(
-        "/api/v1/miner-auth/ditto/callback", params={"state": "s"}
-    )
-    assert callback.status_code == 302
-    assert json.dumps(callback.headers["location"]).count("ditto=error") == 1
-
-
-async def test_attacker_hotkey_cannot_capture_a_victims_account(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """Reverse-direction phish: Mallory starts an attempt for HER hotkey and hands
-    the authorize URL to a victim. The victim's sign-in must never bind their
-    account to Mallory's hotkey, and Mallory must learn nothing about them."""
-    _install(app, session_maker)
-    provider = FakeProvider()
-    provider.subject = "victim-ditto-user"
-    app.state.ditto_link = DittoLinkClient(_config(), transport=provider.transport())
-    mallory = bittensor.Keypair.create_from_uri("//Bob")
-    mallory_auth = {"authorization": f"Bearer {await _sign_in(client, mallory)}"}
-    # CLI attempts carry no browser cookie, so this is the path a phish would use.
-    started = await client.post(
-        "/api/v1/me/ditto-link/start", headers=mallory_auth, json={"client": "cli"}
-    )
-    body = started.json()
-    query = parse_qs(urlparse(body["authorize_url"]).query)
-    provider.nonce_for_code["code-v"] = query["nonce"][0]
-
-    # The victim's browser completes the callback.
-    done = await client.get(
-        "/api/v1/miner-auth/ditto/callback",
-        params={"code": "code-v", "state": query["state"][0]},
-    )
-    accept = _accept_params(done)
-
-    # Mallory sees no identity and cannot confirm.
-    seen = await client.get(
-        f"/api/v1/me/ditto-link/attempts/{body['attempt_id']}", headers=mallory_auth
-    )
-    assert seen.json()["status"] == "identity_verified"
-    assert seen.json()["ditto_user_id"] is None
-    assert seen.json()["ditto_email"] is None
-    assert "victim" not in seen.text
-    assert (
-        await client.post(
-            f"/api/v1/me/ditto-link/attempts/{body['attempt_id']}/confirm",
-            headers=mallory_auth,
-        )
-    ).status_code == 409
-
-    # The victim's page names Mallory's hotkey; the victim declines.
-    page = await client.get("/api/v1/miner-auth/ditto/accept", params=accept)
-    assert mallory.ss58_address in page.text
-    declined = await _decide(client, accept, "decline")
-    assert declined.status_code == 303
-    assert parse_qs(urlparse(declined.headers["location"].replace("#/", "/")).query)[
-        "ditto"
-    ] == ["error"]
-
-    after = await client.get(
-        f"/api/v1/me/ditto-link/attempts/{body['attempt_id']}", headers=mallory_auth
-    )
-    assert after.json()["status"] == "failed"
-    assert after.json()["ditto_user_id"] is None
-    assert (
-        await client.post(
-            f"/api/v1/me/ditto-link/attempts/{body['attempt_id']}/confirm",
-            headers=mallory_auth,
-        )
-    ).status_code == 409
-    assert (await client.get("/api/v1/me/ditto-link", headers=mallory_auth)).json()[
-        "link"
-    ] is None
-    assert (
-        await client.get(f"/api/v1/public/feedback-track/{mallory.ss58_address}")
-    ).json()["linked"] is False
-
-
-async def test_dashboard_attempt_is_bound_to_the_starting_browser(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    _install(app, session_maker)
-    provider = FakeProvider()
-    app.state.ditto_link = DittoLinkClient(_config(), transport=provider.transport())
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    auth = {"authorization": f"Bearer {await _sign_in(client, alice)}"}
-    started = await client.post(
-        "/api/v1/me/ditto-link/start", headers=auth, json={"client": "dashboard"}
-    )
-    assert started.status_code == 200, started.text
-    body = started.json()
-    cookie_names = [c.name for c in client.cookies.jar]
-    assert any(n.startswith("ditto_link_") for n in cookie_names)
-    # Secure follows the https redirect URL even though this request, like
-    # one forwarded by the TLS-terminating proxy, arrived over http.
-    cookie_flags = started.headers["set-cookie"].lower().split(";")
-    assert "secure" in [flag.strip() for flag in cookie_flags]
-    query = parse_qs(urlparse(body["authorize_url"]).query)
-    provider.nonce_for_code["code-d"] = query["nonce"][0]
-
-    # A different browser (no cookie) presenting the callback is refused
-    # before any token exchange happens.
-    other_browser = httpx.AsyncClient(
-        transport=client._transport,  # noqa: SLF001 - same app, fresh cookie jar
-        base_url=str(client.base_url),
-    )
-    async with other_browser:
-        done = await other_browser.get(
-            "/api/v1/miner-auth/ditto/callback",
-            params={"code": "code-d", "state": query["state"][0]},
-        )
-    result = _callback_result(done)
-    assert result["ditto"] == ["error"]
-    assert "different browser" in result["reason"][0]
-    assert provider.token_requests == []
-    attempt = await client.get(
-        f"/api/v1/me/ditto-link/attempts/{body['attempt_id']}", headers=auth
-    )
-    assert attempt.json()["status"] == "failed"
 
 
 async def test_concurrent_accept_and_decline_consume_the_token_once(

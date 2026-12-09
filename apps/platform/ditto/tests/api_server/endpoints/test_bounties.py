@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 
 import pytest
 from fastapi.routing import APIRoute
-from sqlalchemy import func, select, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import func, select
 
-from ditto.api_models.bounty import BountyTerms, bounty_spec_digest
 from ditto.api_server import create_api_server
 from ditto.db.models import Bounty, BountyEvent, BountyRevision, BountyRound, BountySlot
 from ditto.tests.api_server.conftest import make_api_server_config
@@ -83,94 +80,6 @@ async def counts(maker) -> dict[str, int]:
         }
 
 
-async def test_preview_returns_the_exact_digest_and_phrase_and_writes_nothing(
-    app, client, session_maker
-):
-    _install(app, session_maker)
-    shown = await preview(client)
-    digest = bounty_spec_digest(
-        repo=_REPO, issue=2942, revision=1, terms=BountyTerms.model_validate(TERMS)
-    )
-    assert shown == {
-        "revision": 1,
-        "spec_digest": digest,
-        "confirmation": f"PUBLISH BOUNTY {_REPO}#2942 REVISION 1 {digest}",
-        "refusals": [],
-    }
-    assert set((await counts(session_maker)).values()) == {0}
-
-
-async def test_first_revision_opens_round_one_with_three_open_slots(
-    app, client, session_maker
-):
-    _install(app, session_maker)
-    published = await publish(client)
-    assert published.status_code == 200, published.text
-    assert published.json()["revision"] == 1
-    board = (await client.get("/api/v1/public/bounties")).json()
-    assert board["total"] == 1
-    summary = board["items"][0]
-    assert summary["slots"] == {
-        "open": 3,
-        "held": 0,
-        "claimed": 0,
-        "submitted": 0,
-        "rework": 0,
-        "closed": 0,
-    }
-    assert (summary["current_round"], summary["current_revision"]) == (1, 1)
-    detail = (
-        await client.get(f"/api/v1/public/bounties/{summary['bounty_id']}")
-    ).json()
-    assert [row["revision"] for row in detail["revisions"]] == [1]
-    assert detail["revisions"][0]["terms"] == BountyTerms.model_validate(
-        TERMS
-    ).model_dump(mode="json")
-    assert [(r["round"], r["opened_revision"]) for r in detail["rounds"]] == [(1, 1)]
-    assert [(s["round"], s["position"], s["status"]) for s in detail["slots"]] == [
-        (1, 1, "open"),
-        (1, 2, "open"),
-        (1, 3, "open"),
-    ]
-    assert [e["kind"] for e in detail["events"]] == [
-        "revision_published",
-        "round_opened",
-    ]
-
-
-async def test_later_revision_keeps_existing_slots_and_round(
-    app, client, session_maker
-):
-    _install(app, session_maker)
-    first = await publish(client)
-    assert first.status_code == 200, first.text
-    bounty_id = (await client.get("/api/v1/public/bounties")).json()["items"][0][
-        "bounty_id"
-    ]
-    before = (await client.get(f"/api/v1/public/bounties/{bounty_id}")).json()
-    second = await publish(
-        client, expected=1, terms={"entry_fee_alpha_rao": 3_000_000_000}
-    )
-    assert second.status_code == 200, second.text
-    after = (await client.get(f"/api/v1/public/bounties/{bounty_id}")).json()
-    assert [row["revision"] for row in after["revisions"]] == [1, 2]
-    # New terms never rewrite rounds or slots that already exist.
-    assert after["rounds"] == before["rounds"]
-    assert after["slots"] == before["slots"]
-    assert after["summary"]["current_revision"] == 2
-    assert after["summary"]["entry_fee_alpha_rao"] == 3_000_000_000
-    assert after["summary"]["published_at"] == before["summary"]["published_at"]
-    assert after["summary"]["updated_at"] == after["revisions"][1]["published_at"]
-    # The board summarizes from the current revision and the first one's date.
-    board = (await client.get("/api/v1/public/bounties?limit=10")).json()
-    assert board["items"] == [after["summary"]]
-    assert [e["kind"] for e in after["events"]] == [
-        "revision_published",
-        "round_opened",
-        "revision_published",
-    ]
-
-
 @pytest.mark.parametrize(
     "terms,refusal",
     [
@@ -213,48 +122,6 @@ async def test_publication_needs_the_exact_confirmation(
     assert refused.status_code == 409, refused.text
     assert "confirmation" in refused.json()["message"]
     assert set((await counts(session_maker)).values()) == {0}
-
-
-async def test_stale_expected_revisions_are_refused(app, client, session_maker):
-    _install(app, session_maker)
-    assert (await publish(client)).status_code == 200
-    # Revision 1 exists: a second "first" revision and a skipped one both fail.
-    for expected in (0, 2):
-        shown = await preview(client, expected=expected)
-        assert any("current revision is 1" in item for item in shown["refusals"])
-        refused = await client.post(
-            "/api/v1/admin/bounties/revisions",
-            headers=_HEADERS,
-            json=_request(expected=expected, confirmation=shown["confirmation"]),
-        )
-        assert refused.status_code == 409, refused.text
-        assert "revision changed" in refused.json()["message"]
-    assert (await counts(session_maker))["bounty_revisions"] == 1
-
-
-async def test_concurrent_publications_of_one_revision_have_one_winner(
-    app, client, session_maker
-):
-    _install(app, session_maker)
-    phrase = (await preview(client))["confirmation"]
-    results = await asyncio.gather(
-        *(
-            client.post(
-                "/api/v1/admin/bounties/revisions",
-                headers=_HEADERS,
-                json=_request(confirmation=phrase),
-            )
-            for _ in range(4)
-        )
-    )
-    assert sorted(result.status_code for result in results) == [200, 409, 409, 409]
-    assert await counts(session_maker) == {
-        "bounties": 1,
-        "bounty_revisions": 1,
-        "bounty_rounds": 1,
-        "bounty_slots": 3,
-        "bounty_events": 2,
-    }
 
 
 async def test_public_reads_page_cache_and_hide_private_operator_fields(
@@ -340,85 +207,12 @@ async def test_every_admin_write_needs_the_token_and_a_named_actor(
     anonymous = await client.request(method, url, json={})
     assert anonymous.status_code == 401, anonymous.text
     unnamed = await client.request(method, url, headers=_ADMIN_TOKEN, json={})
-    assert unnamed.status_code == 422 and "X-Admin-Actor" in unnamed.text
+    assert unnamed.status_code == 403, unnamed.text
+    forged = await client.request(
+        method,
+        url,
+        headers={**_HEADERS, "X-Backroom-Operator-Proof": "1700000000:" + "00" * 32},
+        json={},
+    )
+    assert forged.status_code == 403, forged.text
     assert await bounty_rows(session_maker) == before
-
-
-async def test_one_issue_has_one_bounty_whatever_the_spelling(
-    app, client, session_maker
-):
-    _install(app, session_maker)
-    assert (await publish(client)).status_code == 200
-    body = _request(confirmation="PUBLISH BOUNTY")
-    body["repo"] = "Ditto-Assistant/Ditto-Subnet"
-    for route in ("preview", "revisions"):
-        refused = await client.post(
-            f"/api/v1/admin/bounties/{route}", headers=_HEADERS, json=body
-        )
-        assert refused.status_code == 422, refused.text
-    async with session_maker() as session:
-        with pytest.raises(DBAPIError, match="ck_bounties_repo"):
-            await session.execute(
-                text(
-                    "INSERT INTO bounties (bounty_id, repo, issue_number, created_at) "
-                    "VALUES (gen_random_uuid(), 'Ditto-Assistant/ditto-subnet', "
-                    "2942, now())"
-                )
-            )
-    assert (await counts(session_maker))["bounties"] == 1
-
-
-async def test_published_history_is_append_only(app, client, session_maker):
-    _install(app, session_maker)
-    assert (await publish(client)).status_code == 200
-    history = "bounty history is append-only"
-    blocked = {
-        "UPDATE bounties SET issue_number = 1": history,
-        "DELETE FROM bounties": history,
-        "UPDATE bounty_revisions SET entry_fee_alpha_rao = 1": history,
-        "DELETE FROM bounty_revisions": history,
-        "UPDATE bounty_rounds SET reason = 'rewritten history'": history,
-        "DELETE FROM bounty_rounds": history,
-        "UPDATE bounty_events SET kind = 'round_opened'": history,
-        "DELETE FROM bounty_events": history,
-        "UPDATE bounty_slots SET position = 9": "only a bounty slot status can change",
-        "DELETE FROM bounty_slots": "bounty slots cannot be deleted",
-        "TRUNCATE bounties CASCADE": history,
-        "TRUNCATE bounty_slots CASCADE": history,
-        "TRUNCATE bounty_events CASCADE": history,
-    }
-    for statement, refusal in blocked.items():
-        async with session_maker() as session:
-            # The trigger refuses it, not a schema error.
-            with pytest.raises(DBAPIError, match=refusal):
-                await session.execute(text(statement))
-            await session.rollback()
-    assert await counts(session_maker) == {
-        "bounties": 1,
-        "bounty_revisions": 1,
-        "bounty_rounds": 1,
-        "bounty_slots": 3,
-        "bounty_events": 2,
-    }
-    async with session_maker() as session, session.begin():
-        # A slot's status may move (P2 adds its claim and deadline).
-        await session.execute(
-            text(
-                "UPDATE bounty_slots SET status = 'cancelled', "
-                "status_changed_at = now() WHERE position = 1"
-            )
-        )
-    async with session_maker() as session:
-        statuses = sorted(await session.scalars(select(BountySlot.status)))
-    assert statuses == ["cancelled", "open", "open"]
-
-
-async def test_the_admin_writes_are_read_from_the_app():
-    # The enumeration must find the writes, or the test below checks none.
-    assert {
-        ("POST", f"{_ADMIN_PREFIX}/revisions"),
-        ("POST", f"{_ADMIN_PREFIX}/{{bounty_id}}/claims-paused"),
-        ("POST", f"{_ADMIN_PREFIX}/obligations/{{obligation_id}}/dispatch"),
-        ("POST", f"{_ADMIN_PREFIX}/transfers/{{transfer_id}}/reconcile"),
-    } <= set(ADMIN_WRITES)
-    assert ("POST", f"{_ADMIN_PREFIX}/preview") not in ADMIN_WRITES

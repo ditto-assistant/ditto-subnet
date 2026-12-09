@@ -68,6 +68,12 @@ from ditto.api_server.endpoints.admin_emission_allocation import (
 from ditto.api_server.endpoints.admin_emission_eligibility import (
     router as admin_emission_eligibility_router,
 )
+from ditto.api_server.endpoints.admin_first_seen import (
+    router as admin_first_seen_router,
+)
+from ditto.api_server.endpoints.admin_gamma_route import (
+    router as admin_gamma_route_router,
+)
 from ditto.api_server.endpoints.admin_generator_competition import (
     router as admin_generator_competition_router,
 )
@@ -228,6 +234,9 @@ from ditto.api_server.endpoints.miner_ditto_link import (
 )
 from ditto.api_server.endpoints.miner_mcp import router as miner_mcp_router
 from ditto.api_server.endpoints.miner_me import router as miner_me_router
+from ditto.api_server.endpoints.miner_seed_billing import (
+    router as miner_seed_billing_router,
+)
 from ditto.api_server.endpoints.model_context import router as model_context_router
 from ditto.api_server.endpoints.model_context_scorer import (
     router as model_context_scorer_router,
@@ -236,6 +245,9 @@ from ditto.api_server.endpoints.name_claims import router as name_claims_router
 from ditto.api_server.endpoints.public import router as public_router
 from ditto.api_server.endpoints.public_dueling import (
     router as public_dueling_router,
+)
+from ditto.api_server.endpoints.public_first_seen import (
+    router as public_first_seen_router,
 )
 from ditto.api_server.endpoints.retrieval import router as retrieval_router
 from ditto.api_server.endpoints.scoring import router as scoring_router
@@ -259,11 +271,13 @@ __all__ = [
     "admin_attestation_router",
     "admin_benchmark_rollout_router",
     "admin_burn_settings_router",
+    "admin_gamma_route_router",
     "admin_clean_board_settings_router",
     "admin_edge_lane_settings_router",
     "admin_track_share_settings_router",
     "admin_emission_allocation_router",
     "admin_emission_eligibility_router",
+    "admin_first_seen_router",
     "admin_treasury_settings_router",
     "admin_treasury_receipts_router",
     "admin_treasury_quote_router",
@@ -273,6 +287,7 @@ __all__ = [
     "admin_generator_competition_router",
     "admin_dueling_router",
     "public_dueling_router",
+    "public_first_seen_router",
     "admin_generator_rounds_router",
     "admin_scoring_lease_settings_router",
     "generator_router",
@@ -326,6 +341,7 @@ __all__ = [
     "miner_auth_router",
     "miner_avatars_router",
     "miner_ditto_link_router",
+    "miner_seed_billing_router",
     "miner_github_link_router",
     "contributor_cla_router",
     "bounties_admin_router",

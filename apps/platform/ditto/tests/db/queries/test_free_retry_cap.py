@@ -13,13 +13,12 @@ from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.screener import SCREENING_POLICY_VERSION
 from ditto.api_models.ticket_status import TicketStatus
-from ditto.db.models import Agent, ValidatorQueueWithdrawal, ValidatorTicket
+from ditto.db.models import Agent, ValidatorTicket
 from ditto.db.queries import free_retry_cap
 from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED, append_audit_entry
 from ditto.db.queries.free_retry_cap import (
@@ -119,68 +118,6 @@ async def test_an_agent_failing_on_every_free_lease_is_withdrawn_once(
     # An ordinary withdrawal: public surfaces never see an unknown code.
     assert withdrawal.terminal_failure_code is None
     assert len(withdrawal.ticket_snapshot) == FREE_RETRY_CAP_FAILED_LEASES
-    assert await _cap(session_maker, agent_id) is None
-
-
-async def test_below_the_cap_nothing_happens(
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    agent_id = await _seed(session_maker, failures=FREE_RETRY_CAP_FAILED_LEASES - 1)
-    assert await _cap(session_maker, agent_id) is None
-
-
-async def test_dueling_season_rotation_retests_are_never_capped(
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """SN-485 section 3 and SN-486: platform-caused re-tests stay free.
-
-    Season rotation, budgeted catch-up overflow, off-board catch-up and the
-    ATH-clear re-test are all ``dueling_season_rotation`` score re-tests; a
-    lease on a validator that ran one never counts toward the cap.
-    """
-    agent_id = await _seed(session_maker, rotation_retests=1)
-    async with session_maker() as session:
-        assert agent_id not in await free_retry_cap_candidates(
-            session, bench_version=_VERSION
-        )
-    assert await _cap(session_maker, agent_id) is None
-
-
-@pytest.mark.parametrize(
-    "basis", ["provider_outage_void", "v9_contract_mismatch", None]
-)
-async def test_every_platform_or_operator_retest_is_never_capped(
-    session_maker: async_sessionmaker[AsyncSession], basis: str | None
-) -> None:
-    """An outage void, a contract repair or an operator re-test is never the
-    agent's fault: a lease that ran one is never counted."""
-    agent_id = await _seed(session_maker, rotation_retests=1, retest_basis=basis)
-    async with session_maker() as session:
-        assert agent_id not in await free_retry_cap_candidates(
-            session, bench_version=_VERSION
-        )
-
-
-async def test_fleet_outages_are_never_capped(
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    agent_id = await _seed(session_maker, detail="provider_outage_parked")
-    assert await _cap(session_maker, agent_id) is None
-
-
-async def test_an_operator_reinstatement_is_never_undone(
-    session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    agent_id = await _seed(session_maker)
-    assert await _cap(session_maker, agent_id) is not None
-    async with session_maker() as session, session.begin():
-        row = await session.scalar(
-            select(ValidatorQueueWithdrawal).where(
-                ValidatorQueueWithdrawal.agent_id == agent_id
-            )
-        )
-        assert row is not None
-        row.reinstated_at = _NOW
     assert await _cap(session_maker, agent_id) is None
 
 

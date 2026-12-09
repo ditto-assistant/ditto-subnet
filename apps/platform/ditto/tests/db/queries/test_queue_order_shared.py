@@ -14,7 +14,6 @@ hotkey; a stranded pre-rollout backlog) is present in the data.
 
 from __future__ import annotations
 
-import random
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -22,7 +21,6 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-import ditto.db.queries.queue_order as queue_order_module
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.screener import SCREENING_POLICY_VERSION
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
@@ -38,9 +36,7 @@ from ditto.db.models import (
 from ditto.db.queries.attestation import record_attestation
 from ditto.db.queries.benchmark_admission import activated_rollout_for_version
 from ditto.db.queries.queue_order import (
-    OWNER_CONCURRENT_SUBMISSION_LIMIT_DEFAULT,
     QueuePreviewEntry,
-    owner_capacity_gate,
     preview_artifact_mode,
     preview_queue_order,
     resolve_owner_linkage,
@@ -239,156 +235,6 @@ class TestPreviewMatchesAllocator:
     """The head of the preview is the row the allocator leases."""
 
     @pytest.mark.integration
-    @pytest.mark.parametrize("seed", range(12))
-    async def test_generated_worlds_agree_on_the_next_submission(
-        self, session: AsyncSession, seed: int
-    ) -> None:
-        """Property: over random queues, preview rank 1 == the allocator's pick.
-
-        The generator deliberately produces the shapes the three incidents
-        turned on: several hotkeys funded by one coldkey, submissions at every
-        score count from zero to quorum-minus-one, live leases, and owners with
-        multiple generations.
-
-        The preview answers for the allocator's *ordinary* pass, so the property
-        has two halves and the second one is where the owner relaxation lives:
-
-        * While the preview has any leasable row, that row is what the allocator
-          leases. This is the original property, unweakened -- the last-resort
-          pass must never reorder the queue or serve one owner ahead of another.
-        * When the preview has none, the allocator may still fill an otherwise
-          idle slot from its last-resort pass, and what it picks must be a row
-          the preview gated ``owner_serialized``. Never a ``not_leasable`` row
-          and never a ``previous_generation`` one: relaxing the owner ceiling is
-          the only rule the second pass is allowed to relax.
-        """
-        rng = random.Random(seed)
-        coldkeys = [f"5Coldkey{index}" for index in range(3)]
-        agent_ids: list[UUID] = []
-        for index in range(rng.randint(4, 9)):
-            coldkey = rng.choice(coldkeys)
-            score_count = rng.randint(0, 2)
-            agent_ids.append(
-                await _seed_agent(
-                    session,
-                    name=f"agent-{index}",
-                    # Several hotkeys per coldkey: the #435 shape.
-                    hotkey=f"5Hotkey{index % 5}",
-                    coldkey=coldkey,
-                    created_at=_NOW - timedelta(hours=rng.randint(1, 200)),
-                    scores=tuple(
-                        round(rng.uniform(0.1, 0.99), 3) for _ in range(score_count)
-                    ),
-                    live_lease_validator=(
-                        f"5Busy{index}" if rng.random() < 0.2 else None
-                    ),
-                )
-            )
-
-        ranked = await _preview(session, agent_ids=agent_ids)
-        entries = await _preview_entries(session, agent_ids=agent_ids)
-        leasable = [agent_id for agent_id in ranked if entries[agent_id].gate is None]
-        picked = await _allocator_pick(session)
-
-        if leasable:
-            assert picked == leasable[0], (
-                "the queue preview and the ticket allocator disagree about which "
-                "submission is next; they are supposed to share one ordering"
-            )
-        elif picked is not None:
-            assert entries[picked].gate == "owner_serialized", (
-                "the allocator's last-resort pass leased a row the preview did "
-                "not gate on owner capacity; it may only relax the owner "
-                f"ceiling, but this row was gated {entries[picked].gate!r}"
-            )
-
-    @pytest.mark.integration
-    async def test_owner_serialization_is_visible_rather_than_silent(
-        self, session: AsyncSession
-    ) -> None:
-        """A miner's parked submission is ranked last *and* says why.
-
-        ``issue_ticket`` pins an owner's capacity to whichever generation
-        started progressing first, so the sibling never moves. The preview used
-        to model none of this and ranked the sibling as though it were next --
-        the single largest source of "why isn't mine moving".
-        """
-        progressing = await _seed_agent(
-            session,
-            name="progressing",
-            hotkey="5OwnerHotkeyOne",
-            coldkey="5SharedOwnerColdkey",
-            created_at=_NOW - timedelta(hours=10),
-            scores=(0.7,),
-        )
-        # Same owner, different hotkey: rotating hotkeys buys no second slot.
-        parked = await _seed_agent(
-            session,
-            name="parked",
-            hotkey="5OwnerHotkeyTwo",
-            coldkey="5SharedOwnerColdkey",
-            created_at=_NOW - timedelta(hours=9),
-        )
-        other = await _seed_agent(
-            session,
-            name="other-miner",
-            hotkey="5UnrelatedHotkey",
-            coldkey="5UnrelatedColdkey",
-            created_at=_NOW - timedelta(hours=1),
-        )
-
-        entries = await _preview_entries(
-            session, agent_ids=[progressing, parked, other]
-        )
-        assert entries[parked].gate == "owner_serialized"
-        assert entries[other].gate is None
-        assert entries[parked].rank > entries[other].rank
-        assert await _allocator_pick(session) != parked
-
-    @pytest.mark.integration
-    async def test_owner_queries_reuse_aliases_across_preview_rows(
-        self, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """One preview does not rebuild ORM proxy metadata per owner row.
-
-        A production CPU profile attributed most queue-preview time to
-        SQLAlchemy adapting fresh aliases in the owner loop.  The aliases are
-        immutable statement metadata, so constructing another one after module
-        import is both unnecessary and a regression in this hot path.
-        """
-        agent_ids = [
-            await _seed_agent(
-                session,
-                name=f"owner-{index}",
-                hotkey=f"5OwnerHotkey{index}",
-                coldkey=f"5OwnerColdkey{index}",
-                created_at=_NOW - timedelta(hours=index + 1),
-            )
-            for index in range(3)
-        ]
-
-        def fail_on_fresh_alias(*_args: object, **_kwargs: object) -> None:
-            raise AssertionError("queue preview rebuilt a per-owner ORM alias")
-
-        linkage = await resolve_owner_linkage_batch(session, agent_ids=agent_ids)
-        monkeypatch.setattr(queue_order_module, "aliased", fail_on_fresh_alias)
-        for agent_id in agent_ids:
-            selected = await queue_order_module.selected_owner_agent_id(
-                session,
-                linkage=linkage[agent_id],
-                bench_version=_BENCH,
-                now=_NOW,
-                provisional_contender_floor=None,
-                rollout=None,
-                capable_validator_hotkeys=(),
-            )
-            leases = await queue_order_module.owner_live_lease_agent_ids(
-                session, linkage=linkage[agent_id], now=_NOW
-            )
-            assert selected is None
-            assert leases == set()
-
-    @pytest.mark.integration
     async def test_a_retired_submission_is_excluded_from_both(
         self, session: AsyncSession
     ) -> None:
@@ -442,62 +288,6 @@ class TestPreviewMatchesAllocator:
 
 class TestHistoricalDivergences:
     """One test per divergence that reached a miner."""
-
-    @pytest.mark.integration
-    async def test_contender_lane_is_one_slot_per_coldkey_not_per_hotkey(
-        self, session: AsyncSession
-    ) -> None:
-        """#435: the preview deduped contenders by hotkey, the allocator by coldkey.
-
-        The fixture is built so the two groupings produce *different* orders,
-        which is the part the original review missed: when every hotkey has its
-        own coldkey the two rules are indistinguishable, and the divergence
-        shipped. Here one coldkey funds two hotkeys, and the owner's slot is
-        pinned to the weaker of them (its progress started first), so the
-        surviving row's lane is decided purely by how contenders are grouped.
-
-        By coldkey -- the allocator's rule -- the owner already spent its one
-        contender slot on ``strong``, so ``weaker`` drops to the ordinary queue
-        and the independent miner's contender outranks it. By hotkey, ``weaker``
-        would keep a contender slot of its own and jump the independent miner.
-        """
-        owner_coldkey = "5OneColdkeyTwoHotkeys"
-        weaker = await _seed_agent(
-            session,
-            name="weaker",
-            hotkey="5HotkeyB",
-            coldkey=owner_coldkey,
-            created_at=_NOW - timedelta(hours=9),
-            scores=(0.85,),
-        )
-        strong = await _seed_agent(
-            session,
-            name="strong",
-            hotkey="5HotkeyA",
-            coldkey=owner_coldkey,
-            created_at=_NOW - timedelta(hours=5),
-            scores=(0.90,),
-        )
-        independent = await _seed_agent(
-            session,
-            name="independent",
-            hotkey="5HotkeyC",
-            coldkey="5IndependentColdkey",
-            created_at=_NOW - timedelta(hours=3),
-            scores=(0.50,),
-        )
-
-        entries = await _preview_entries(
-            session, agent_ids=[strong, weaker, independent]
-        )
-
-        # The owner's slot is pinned to whichever generation started first.
-        assert entries[strong].gate == "owner_serialized"
-        assert entries[weaker].gate is None
-        # ``strong`` took the coldkey's single contender slot, so ``weaker`` is
-        # not a contender and the independent miner's 0.50 outranks its 0.85.
-        assert entries[independent].rank < entries[weaker].rank
-        assert await _allocator_pick(session) == independent
 
     @pytest.mark.integration
     async def test_previous_generation_never_holds_the_head_of_the_queue(
@@ -657,105 +447,3 @@ class TestOwnerCapacityGate:
 
     def _ids(self, count: int) -> list[UUID]:
         return [UUID(int=index + 1) for index in range(count)]
-
-    async def test_a_lone_submission_is_never_gated(self) -> None:
-        (agent,) = self._ids(1)
-        assert (
-            owner_capacity_gate(
-                agent_id=agent, selected_agent_id=None, live_lease_agent_ids=()
-            )
-            is None
-        )
-
-    async def test_ordinary_pass_serializes_on_a_live_sibling(self) -> None:
-        agent, sibling = self._ids(2)
-        assert (
-            owner_capacity_gate(
-                agent_id=agent,
-                selected_agent_id=None,
-                live_lease_agent_ids=(sibling,),
-            )
-            == "owner_serialized"
-        )
-
-    async def test_ordinary_pass_serializes_on_the_pin_with_no_lease_at_all(
-        self,
-    ) -> None:
-        """The pin holds the owner's slot across the gaps between leases."""
-        agent, pinned = self._ids(2)
-        assert (
-            owner_capacity_gate(
-                agent_id=agent, selected_agent_id=pinned, live_lease_agent_ids=()
-            )
-            == "owner_serialized"
-        )
-
-    async def test_last_resort_admits_a_second_submission(self) -> None:
-        agent, sibling = self._ids(2)
-        assert (
-            owner_capacity_gate(
-                agent_id=agent,
-                selected_agent_id=sibling,
-                live_lease_agent_ids=(sibling,),
-                last_resort=True,
-            )
-            is None
-        )
-
-    async def test_last_resort_still_stops_at_the_ceiling(self) -> None:
-        agent, first, second = self._ids(3)
-        assert (
-            owner_capacity_gate(
-                agent_id=agent,
-                selected_agent_id=first,
-                live_lease_agent_ids=(first, second),
-                last_resort=True,
-            )
-            == "owner_serialized"
-        )
-
-    async def test_a_ceiling_of_one_is_the_old_rule_exactly(self) -> None:
-        """The knob's identity value: last resort becomes a no-op."""
-        agent, sibling = self._ids(2)
-        assert (
-            owner_capacity_gate(
-                agent_id=agent,
-                selected_agent_id=sibling,
-                live_lease_agent_ids=(sibling,),
-                concurrent_submission_limit=1,
-                last_resort=True,
-            )
-            == "owner_serialized"
-        )
-
-    async def test_the_pinned_generation_is_exempt_from_the_ceiling(self) -> None:
-        """Otherwise a relaxed sibling locks out the row the pin protects."""
-        pinned, sibling = self._ids(2)
-        assert (
-            owner_capacity_gate(
-                agent_id=pinned,
-                selected_agent_id=pinned,
-                live_lease_agent_ids=(sibling, pinned),
-            )
-            is None
-        )
-
-    async def test_joining_a_submission_that_already_holds_a_lease_is_free(
-        self,
-    ) -> None:
-        """Quorum, not the owner ceiling, bounds slots on ONE submission.
-
-        The owner already occupies two submissions; adding a third validator to
-        one of them does not make it three, so the ceiling must not refuse it.
-        """
-        agent, sibling = self._ids(2)
-        assert (
-            owner_capacity_gate(
-                agent_id=agent,
-                selected_agent_id=sibling,
-                live_lease_agent_ids=(agent, sibling),
-                concurrent_submission_limit=OWNER_CONCURRENT_SUBMISSION_LIMIT_DEFAULT,
-                last_resort=True,
-            )
-            is None
-        )

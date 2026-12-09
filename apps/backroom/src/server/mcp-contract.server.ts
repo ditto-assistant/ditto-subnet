@@ -73,6 +73,7 @@ export const WRITE_TOOL_NAMES = new Set([
   'rule_generator_frontier_audit',
   'settle_generator_round_frontier',
   'rerun_generator_round_frontier',
+  'reselect_generator_frontier_affected_datasets',
   'register_default_generator',
   'create_default_generator_upload',
   'set_model_context_settings',
@@ -174,6 +175,7 @@ export const WRITE_TOOL_NAMES = new Set([
   'record_bounty_evaluation',
   'decide_bounty_evaluation',
   'set_burn_settings',
+  'set_gamma_route_settings',
   'set_clean_board_policy',
   'set_track_share_settings',
   'set_emission_allocation',
@@ -184,6 +186,8 @@ export const WRITE_TOOL_NAMES = new Set([
 export const TOOL_SCOPE_REQUIREMENTS = new Map<string, string>([
   ['get_agent_source_release_evidence', BACKROOM_READ_SCOPE],
   ['get_artifact_fetch_audit', BACKROOM_READ_SCOPE],
+  ['get_validator_artifact_fetch_summary', BACKROOM_READ_SCOPE],
+  ['get_first_seen_proof', BACKROOM_READ_SCOPE],
   ...[...WRITE_TOOL_NAMES].map((name) => [name, BACKROOM_WRITE_SCOPE] as const),
   ['get_screening_artifact', BACKROOM_ARTIFACT_SCOPE],
   // A closed round's dataset is every column's generated cases: private
@@ -230,6 +234,7 @@ export const TOOL_SCOPE_REQUIREMENTS = new Map<string, string>([
   // The unreleased-copy evidence quotes normalized source text and path:line
   // locations from two submissions, so it gates the same.
   ['get_unreleased_copy_signal', BACKROOM_ARTIFACT_SCOPE],
+  ['get_generator_unreleased_copy_signal', BACKROOM_ARTIFACT_SCOPE],
   ['get_screening_review_lineage', BACKROOM_ARTIFACT_SCOPE],
   // Baseline diffs render miner source against the starter kit, so they gate on
   // the same dedicated artifact scope.

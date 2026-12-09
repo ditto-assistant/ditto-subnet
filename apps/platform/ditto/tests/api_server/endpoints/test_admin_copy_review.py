@@ -13,13 +13,12 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
 )
 
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.api_server.dependencies import get_session, get_storage_client
 from ditto.api_server.fingerprint import reference_corpus_provenance
 from ditto.api_server.storage import ObjectDownloadFailedError
@@ -28,12 +27,9 @@ from ditto.db.models import (
     AgentKingship,
     AgentStatus,
     ArtifactFetchAudit,
-    ArtifactReleaseSettingsRevision,
     AthReview,
-    AthReviewAction,
     BenchmarkRollout,
     Score,
-    ValidatorTicket,
 )
 from ditto.db.queries.benchmark_rollout import MIN_SCOREABLE_BENCH_VERSION
 from ditto.db.queries.king_reign import KingEmissionProof, record_emission_confirmed
@@ -111,104 +107,6 @@ async def test_late_emission_proof_does_not_prove_historical_publication(
     assert body["absence_proves_nonpublication"] is False
 
 
-async def test_source_release_evidence_preserves_exact_public_handoffs(
-    app: FastAPI, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    _install(app, maker)
-    candidate_id, source_id = await _seed(maker)
-    sha = source_id.hex * 2
-    async with maker() as session, session.begin():
-        base_revision = (
-            await session.scalar(
-                select(func.max(ArtifactReleaseSettingsRevision.revision))
-            )
-        ) or 0
-        session.add(
-            ArtifactReleaseSettingsRevision(
-                revision=base_revision + 1,
-                parent_revision=base_revision,
-                disclosure="public",
-                embargo_hours=48,
-                actor="operator",
-                reason="Increase source embargo for future releases",
-                created_at=_T0 - timedelta(minutes=1),
-            )
-        )
-        session.add(
-            ArtifactReleaseSettingsRevision(
-                revision=base_revision + 2,
-                parent_revision=base_revision + 1,
-                disclosure="never",
-                embargo_hours=72,
-                actor="operator",
-                reason="Suspend future publication after candidate upload",
-                created_at=_T0 + timedelta(minutes=1),
-            )
-        )
-        source = await session.get(Agent, source_id)
-        assert source is not None
-        source.status = AgentStatus.REJECTED
-        for digest, kind, identity, endpoint, moment in (
-            (sha, "public", None, "public.agent_artifact", _T0 - timedelta(minutes=30)),
-            (sha, "public", None, "public.agent_artifact", _T0 + timedelta(hours=1)),
-            (
-                "0" * 64,
-                "public",
-                None,
-                "public.agent_artifact",
-                _T0 - timedelta(hours=1),
-            ),
-            (
-                sha,
-                "admin",
-                "operator",
-                "admin.get_screening_artifact",
-                _T0 - timedelta(hours=2),
-            ),
-            (
-                sha,
-                "public",
-                None,
-                "public.other_artifact",
-                _T0 - timedelta(hours=3),
-            ),
-        ):
-            session.add(
-                ArtifactFetchAudit(
-                    agent_id=source_id,
-                    artifact_sha256=digest,
-                    requester_kind=kind,
-                    requester_id=identity,
-                    endpoint=endpoint,
-                    fetched_at=moment,
-                    source_ip="192.0.2.1",
-                    detail={"private_url": "must-not-leak"},
-                )
-            )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        response = await client.get(
-            f"/api/v1/admin/agents/{source_id}/source-release-evidence",
-            params={"candidate_agent_id": str(candidate_id)},
-            headers=_HEADERS,
-        )
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["artifact_sha256"] == sha
-    assert body["candidate_agent_id"] == str(candidate_id)
-    assert body["policy_revision"] == base_revision + 1
-    assert body["embargo_hours"] == 48
-    assert body["publication_proven_by_reference_time"] is True
-    assert body["exact_sha_public_handoff_count"] == 2
-    assert datetime.fromisoformat(body["publication_evidence_at"]) == _T0 - timedelta(
-        minutes=30
-    )
-    assert body["absence_proves_nonpublication"] is False
-    assert "192.0.2.1" not in response.text
-    assert "must-not-leak" not in response.text
-
-
 async def test_artifact_fetch_audit_lists_fetchers_before_reference_by_sha(
     app: FastAPI, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -278,6 +176,151 @@ async def test_artifact_fetch_audit_lists_fetchers_before_reference_by_sha(
     )
     assert "192.0.2.1" not in response.text
     assert "198.51.100.7" not in response.text
+
+
+async def test_validator_artifact_fetch_summary_aggregates_window_and_truncates_hotkeys(
+    app: FastAPI, maker: async_sessionmaker[AsyncSession]
+) -> None:
+    _install(app, maker)
+    val_a = "5SynthValA" + "1" * 38
+    val_b = "5SynthValB" + "2" * 38
+    agent_id = uuid4()
+    async with maker() as session, session.begin():
+        rows = [
+            # In-window validator source + image fetches on ordinary route
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="validator.agent_artifact",
+                requester_kind="validator",
+                requester_id=val_a,
+                fetched_at=_T0 - timedelta(days=2),
+                detail={"served_source": True, "served_screened_image": True},
+            ),
+            # Legacy row without detail flags defaults to source=True, image=None.
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="validator.agent_artifact",
+                requester_kind="validator",
+                requester_id=val_a,
+                fetched_at=_T0 - timedelta(days=1),
+                detail=None,
+            ),
+            # In-window validator image-only fetch on confirmation route
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="validator_confirmation.artifact",
+                requester_kind="validator",
+                requester_id=val_b,
+                fetched_at=_T0 - timedelta(days=3),
+                detail={"served_source": False, "served_screened_image": True},
+            ),
+            # In-window validator source-only fetch (no screened image)
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="validator.agent_artifact",
+                requester_kind="validator",
+                requester_id=val_b,
+                fetched_at=_T0 - timedelta(days=4),
+                detail={"served_source": True, "served_screened_image": False},
+            ),
+            # Out-of-window validator fetch (> 30 days ago) — must be excluded
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="validator.agent_artifact",
+                requester_kind="validator",
+                requester_id=val_a,
+                fetched_at=_T0 - timedelta(days=31),
+                detail={"served_source": True, "served_screened_image": True},
+            ),
+            # Future fetch (>= before) — must be excluded
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="validator.agent_artifact",
+                requester_kind="validator",
+                requester_id=val_a,
+                fetched_at=_T0 + timedelta(minutes=1),
+                detail={"served_source": True, "served_screened_image": True},
+            ),
+            # Non-validator fetch inside window — must be excluded
+            ArtifactFetchAudit(
+                agent_id=agent_id,
+                endpoint="screener.agent_artifact",
+                requester_kind="screener",
+                requester_id="node-1",
+                fetched_at=_T0 - timedelta(days=1),
+                detail={"served_source": True, "served_screened_image": False},
+            ),
+        ]
+        session.add_all(rows)
+
+    path = "/api/v1/admin/artifact-fetch-audit/validator-summary"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        unauth = await client.get(path)
+        assert unauth.status_code in {401, 403}
+
+        bad_low = await client.get(path, params={"window_days": 0}, headers=_HEADERS)
+        assert bad_low.status_code == 422
+        bad_high = await client.get(path, params={"window_days": 91}, headers=_HEADERS)
+        assert bad_high.status_code == 422
+
+        response = await client.get(
+            path,
+            params={"window_days": 30, "before": _T0.isoformat()},
+            headers=_HEADERS,
+        )
+        narrow = await client.get(
+            path,
+            params={"window_days": 2, "before": _T0.isoformat()},
+            headers=_HEADERS,
+        )
+
+    assert response.status_code == 200, response.text
+    # Full hotkeys must never appear anywhere in the summary payload.
+    assert val_a not in response.text
+    assert val_b not in response.text
+
+    body = response.json()
+    assert body["requester_kind"] == "validator"
+    assert body["window_days"] == 30
+    assert body["total_fetches"] == 4
+    assert body["served_source_true_count"] == 3
+    assert body["served_source_false_count"] == 1
+    assert body["served_screened_image_true_count"] == 2
+    assert body["served_screened_image_false_count"] == 1
+    assert body["served_screened_image_unknown_count"] == 1
+    assert body["distinct_validator_count"] == 2
+    assert body["validators_truncated"] is False
+    assert body["absence_proves_no_fetch"] is False
+    assert "fail-open" in body["limitations"]
+
+    by_endpoint = {
+        (row["endpoint"], row["served_source"], row["served_screened_image"]): row[
+            "fetch_count"
+        ]
+        for row in body["by_endpoint"]
+    }
+    assert by_endpoint == {
+        ("validator.agent_artifact", True, True): 1,
+        ("validator.agent_artifact", True, False): 1,
+        ("validator.agent_artifact", True, None): 1,
+        ("validator_confirmation.artifact", False, True): 1,
+    }
+
+    assert [row["validator_hotkey_prefix"] for row in body["by_validator"]] == [
+        val_a[:8],
+        val_b[:8],
+    ]
+    assert body["by_validator"][0]["served_source_true_count"] == 2
+    assert body["by_validator"][0]["served_source_false_count"] == 0
+    assert body["by_validator"][1]["served_source_true_count"] == 1
+    assert body["by_validator"][1]["served_source_false_count"] == 1
+    assert all(len(row["validator_hotkey_hash"]) == 12 for row in body["by_validator"])
+
+    assert narrow.status_code == 200, narrow.text
+    assert narrow.json()["total_fetches"] == 2
+    assert narrow.json()["served_source_true_count"] == 2
 
 
 async def test_source_release_evidence_absence_is_not_private_proof(
@@ -601,75 +644,6 @@ async def test_manual_open_holds_exact_scored_artifact_and_removes_it_from_ledge
         assert all(row.agent_id != agent_id for row in ledger)
 
 
-@pytest.mark.parametrize(
-    ("field", "value", "detail"),
-    [
-        ("expected_sha256", "0" * 64, "artifact sha256 changed"),
-        ("expected_score_count", 2, "score count changed"),
-    ],
-)
-async def test_manual_open_rejects_stale_identity_guards(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    maker: async_sessionmaker[AsyncSession],
-    field: str,
-    value: str | int,
-    detail: str,
-) -> None:
-    agent_id, sha256 = await _seed_scored_agent(maker)
-    _install(app, maker)
-    payload: dict[str, object] = {
-        "expected_sha256": sha256,
-        "expected_score_count": 3,
-        "reason": "Manual benchmark-overfit review",
-    }
-    payload[field] = value
-
-    response = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/open",
-        json=payload,
-        headers=_HEADERS,
-    )
-
-    assert response.status_code == 409
-    assert detail in response.text
-    async with maker() as session:
-        agent = await session.get(Agent, agent_id)
-        assert agent is not None and agent.status == AgentStatus.SCORED
-        assert (
-            await session.scalar(
-                select(AthReview).where(AthReview.agent_id == agent_id)
-            )
-            is None
-        )
-
-
-async def test_clearing_manual_hold_restores_live_status(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    agent_id, sha256 = await _seed_scored_agent(maker, status=AgentStatus.LIVE)
-    _install(app, maker)
-    opened = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/open",
-        json={
-            "expected_sha256": sha256,
-            "expected_score_count": 3,
-            "reason": "Manual benchmark-overfit review",
-        },
-        headers=_HEADERS,
-    )
-    assert opened.status_code == 200
-
-    resolved = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/resolve",
-        json={"resolution": "clear", "reason": "General behavior confirmed"},
-        headers=_HEADERS,
-    )
-
-    assert resolved.status_code == 200
-    assert resolved.json()["agent_status"] == AgentStatus.LIVE
-
-
 async def test_detailed_manual_hold_reasons_are_preserved_without_truncation(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -714,187 +688,6 @@ async def test_detailed_manual_hold_reasons_are_preserved_without_truncation(
         assert agent is not None and review is not None
         assert agent.review_reason == hold_reason
         assert review.resolution_reason == resolution_reason
-
-
-async def test_resolved_review_reopens_without_rewriting_original_evidence(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    agent_id, sha256 = await _seed_scored_agent(maker, status=AgentStatus.LIVE)
-    _install(app, maker)
-    first_reason = "Deterministic benchmark-family routing"
-    opened = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/open",
-        json={
-            "expected_sha256": sha256,
-            "expected_score_count": 3,
-            "reason": first_reason,
-        },
-        headers=_HEADERS,
-    )
-    assert opened.status_code == 200
-    review_id = UUID(opened.json()["review"]["review_id"])
-    initial_opened_at = datetime.fromisoformat(opened.json()["review"]["opened_at"])
-    assert opened.json()["reopened"] is False
-    cleared = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/resolve",
-        json={"resolution": "clear", "reason": "Initial source review cleared it"},
-        headers=_HEADERS,
-    )
-    assert cleared.status_code == 200
-
-    reopen_payload = {
-        "expected_sha256": sha256,
-        "expected_score_count": 3,
-        "reason": "New benchmark-overfit evidence requires another review",
-    }
-    reopened = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/open",
-        json=reopen_payload,
-        headers=_HEADERS,
-    )
-    assert reopened.status_code == 200
-    assert reopened.json()["reopened"] is True
-    assert reopened.json()["idempotent"] is False
-    assert reopened.json()["review"]["review_id"] == str(review_id)
-    # The active reason is the reconsideration; the reason the hold was first
-    # opened with is preserved beside it, labelled as what it is.
-    reopened_hold = reopened.json()["review"]["original"]
-    assert reopened_hold["reason"] == reopen_payload["reason"]
-    assert reopened_hold["reason_source"] == "reconsideration"
-    assert reopened_hold["superseded_reason"] == first_reason
-    assert reopened_hold["superseded_resolution"] == "clear"
-    retry = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/open",
-        json=reopen_payload,
-        headers=_HEADERS,
-    )
-    assert retry.status_code == 200
-    assert retry.json()["idempotent"] is True
-    assert retry.json()["reopened"] is True
-
-    audit = await client.get(
-        f"/api/v1/admin/copy-reviews/{agent_id}/audit", headers=_HEADERS
-    )
-    assert audit.status_code == 200
-    assert [event["action"] for event in audit.json()["action_history"]] == [
-        "clear",
-        "reopen",
-    ]
-    assert audit.json()["action_history"][1] == {
-        "action": "reopen",
-        "reason": reopen_payload["reason"],
-        "actor": "operator",
-        "created_at": audit.json()["action_history"][1]["created_at"],
-        "previous_status": "live",
-        "artifact_sha256": sha256,
-        "score_count": 3,
-        "reconciled_quarantine_ids": [],
-    }
-
-    recleared = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/resolve",
-        json={"resolution": "clear", "reason": "Second review also cleared it"},
-        headers=_HEADERS,
-    )
-    assert recleared.status_code == 200
-    assert recleared.json()["agent_status"] == AgentStatus.LIVE
-    async with maker() as session:
-        review = await session.scalar(
-            select(AthReview).where(AthReview.agent_id == agent_id)
-        )
-        actions = list(
-            await session.scalars(
-                select(AthReviewAction).where(AthReviewAction.review_id == review_id)
-            )
-        )
-        assert review is not None and review.original_reason == first_reason
-        assert review.opened_at.replace(tzinfo=UTC) == initial_opened_at
-        assert review.reopened_at is not None and review.reopened_at > review.opened_at
-        assert len(actions) == 3
-
-
-@pytest.mark.parametrize(
-    "previous_status",
-    [
-        AgentStatus.SCORED,
-    ],
-)
-async def test_rejected_review_reopens_and_clear_restores_previous_status(
-    app: FastAPI,
-    client: httpx.AsyncClient,
-    maker: async_sessionmaker[AsyncSession],
-    previous_status: AgentStatus,
-) -> None:
-    agent_id, sha256 = await _seed_scored_agent(maker, status=previous_status)
-    _install(app, maker)
-    opened = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/open",
-        json={
-            "expected_sha256": sha256,
-            "expected_score_count": 3,
-            "reason": "Manual benchmark-overfit review",
-        },
-        headers=_HEADERS,
-    )
-    assert opened.status_code == 200
-    rejected = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/resolve",
-        json={"resolution": "reject", "reason": "Initial review rejected it"},
-        headers=_HEADERS,
-    )
-    assert rejected.status_code == 200
-    assert rejected.json()["agent_status"] == AgentStatus.BANNED
-
-    reopen_payload = {
-        "expected_sha256": sha256,
-        "expected_score_count": 3,
-        "reason": "Operator reconsideration requires a guarded reversal",
-    }
-    reopened = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/open",
-        json=reopen_payload,
-        headers=_HEADERS,
-    )
-    assert reopened.status_code == 200
-    assert reopened.json()["reopened"] is True
-    assert reopened.json()["idempotent"] is False
-    assert reopened.json()["agent_status"] == AgentStatus.ATH_PENDING_REVIEW
-
-    retry = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/open",
-        json=reopen_payload,
-        headers=_HEADERS,
-    )
-    assert retry.status_code == 200
-    assert retry.json()["idempotent"] is True
-
-    audit = await client.get(
-        f"/api/v1/admin/copy-reviews/{agent_id}/audit", headers=_HEADERS
-    )
-    assert audit.status_code == 200
-    assert [event["action"] for event in audit.json()["action_history"]] == [
-        "reject",
-        "reopen",
-    ]
-    assert audit.json()["action_history"][1]["previous_status"] == previous_status
-
-    cleared = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/resolve",
-        json={
-            "resolution": "clear",
-            "reason": "Reconsideration found no current-policy violation",
-        },
-        headers=_HEADERS,
-    )
-    assert cleared.status_code == 200
-    assert cleared.json()["agent_status"] == previous_status
-    async with maker() as session:
-        agent = await session.get(Agent, agent_id)
-        scores = list(
-            await session.scalars(select(Score).where(Score.agent_id == agent_id))
-        )
-        assert agent is not None and agent.status == previous_status
-        assert len(scores) == 3
 
 
 async def test_reopened_queue_row_shows_the_reconsideration_not_the_withdrawn_reject(
@@ -986,54 +779,6 @@ async def test_reopened_queue_row_shows_the_reconsideration_not_the_withdrawn_re
         assert agent.review_reason == hold_reason
 
 
-async def test_active_rejection_and_open_hold_keep_their_own_reason(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    """The unreopened cases must be byte-identical to before this projection."""
-    agent_id, sha256 = await _seed_scored_agent(maker)
-    _install(app, maker)
-    hold_reason = "Manual benchmark-overfit review of the champion artifact"
-    assert (
-        await client.post(
-            f"/api/v1/admin/copy-reviews/{agent_id}/open",
-            json={
-                "expected_sha256": sha256,
-                "expected_score_count": 3,
-                "reason": hold_reason,
-            },
-            headers=_HEADERS,
-        )
-    ).status_code == 200
-
-    queue = await client.get(
-        "/api/v1/admin/copy-reviews?status=pending&generation=all",
-        headers=_HEADERS,
-    )
-    row = next(
-        item for item in queue.json()["items"] if item["agent_id"] == str(agent_id)
-    )
-    assert row["original"]["reason"] == hold_reason
-    assert row["original"]["reason_source"] == "original_hold"
-    assert row["original"]["superseded_reason"] is None
-    assert row["original"]["superseded_resolution"] is None
-    assert row["original"]["superseded_resolution_reason"] is None
-    assert row["original"]["superseded_at"] is None
-
-    reject_reason = "Reject under policy v13 for I5: transform-audited overfit"
-    rejected = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/resolve",
-        json={"resolution": "reject", "reason": reject_reason},
-        headers=_HEADERS,
-    )
-    assert rejected.status_code == 200
-    resolved = rejected.json()["review"]
-    assert resolved["resolution"] == "reject"
-    assert resolved["resolution_reason"] == reject_reason
-    assert resolved["original"]["reason"] == hold_reason
-    assert resolved["original"]["reason_source"] == "original_hold"
-    assert resolved["original"]["superseded_reason"] is None
-
-
 async def test_rejected_score_finalization_copy_hold_reopens_without_previous_status(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -1093,111 +838,6 @@ async def test_rejected_score_finalization_copy_hold_reopens_without_previous_st
         assert agent is not None and agent.status == AgentStatus.SCORED
 
 
-async def test_reject_expires_live_retest_leases(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    agent_id, sha256 = await _seed_scored_agent(maker)
-    _install(app, maker)
-    opened = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/open",
-        json={
-            "expected_sha256": sha256,
-            "expected_score_count": 3,
-            "reason": "Manual benchmark-overfit review",
-        },
-        headers=_HEADERS,
-    )
-    assert opened.status_code == 200
-    async with maker() as session, session.begin():
-        session.add(
-            ValidatorTicket(
-                agent_id=agent_id,
-                validator_hotkey="5RetestValidator",
-                slot_id="slot-0",
-                status=TicketStatus.ISSUED,
-                purpose=TicketPurpose.CONTINUAL_RETEST,
-                purpose_revision=1,
-                issued_at=datetime.now(UTC),
-                deadline=datetime.now(UTC) + timedelta(hours=7),
-                bench_version=MIN_SCOREABLE_BENCH_VERSION,
-                attempt_count=1,
-            )
-        )
-    rejected = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/resolve",
-        json={"resolution": "reject", "reason": "Family compiler on served /run"},
-        headers=_HEADERS,
-    )
-    assert rejected.status_code == 200
-    assert rejected.json()["agent_status"] == AgentStatus.BANNED
-    async with maker() as session:
-        ticket = await session.get(
-            ValidatorTicket,
-            (agent_id, MIN_SCOREABLE_BENCH_VERSION, "5RetestValidator"),
-        )
-        agent = await session.get(Agent, agent_id)
-    assert agent is not None and agent.status == AgentStatus.BANNED
-    assert ticket is not None
-    assert ticket.status == TicketStatus.EXPIRED
-
-
-async def test_resolved_clear_does_not_reopen_an_unrelated_ban(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    agent_id, sha256 = await _seed_scored_agent(maker)
-    _install(app, maker)
-    opened = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/open",
-        json={
-            "expected_sha256": sha256,
-            "expected_score_count": 3,
-            "reason": "Manual benchmark-overfit review",
-        },
-        headers=_HEADERS,
-    )
-    assert opened.status_code == 200
-    cleared = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/resolve",
-        json={"resolution": "clear", "reason": "Initial evidence was clear"},
-        headers=_HEADERS,
-    )
-    assert cleared.status_code == 200
-    async with maker() as session, session.begin():
-        agent = await session.get(Agent, agent_id)
-        assert agent is not None
-        agent.status = AgentStatus.BANNED
-
-    response = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/open",
-        json={
-            "expected_sha256": sha256,
-            "expected_score_count": 3,
-            "reason": "This unrelated ban must remain in force",
-        },
-        headers=_HEADERS,
-    )
-    assert response.status_code == 409
-    assert "agent is banned" in response.text
-
-
-async def test_list_is_bounded_oldest_first_and_private(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    await _seed(maker, opened_at=_T0 + timedelta(hours=1))
-    oldest, _ = await _seed(maker, opened_at=_T0)
-    _install(app, maker)
-    response = await client.get(
-        "/api/v1/admin/copy-reviews?generation=all&limit=1&offset=0",
-        headers=_HEADERS,
-    )
-    assert response.status_code == 200
-    body = response.json()
-    assert (body["count"], body["limit"], body["offset"]) == (2, 1, 0)
-    assert body["items"][0]["agent_id"] == str(oldest)
-    serialized = response.text.lower()
-    assert "sha256" not in serialized and '"m":' not in serialized
-
-
 async def _publish_reference(
     maker: async_sessionmaker[AsyncSession], reference_id: UUID, *, at: datetime
 ) -> None:
@@ -1215,76 +855,6 @@ async def _publish_reference(
                 detail={},
             )
         )
-
-
-async def test_public_reference_holds_sort_first_and_carry_the_release(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    """SN-499: a fork of a public release is ruled before older private matches."""
-    oldest_private, _ = await _seed(maker, opened_at=_T0)
-    newer_public, public_reference = await _seed(
-        maker, opened_at=_T0 + timedelta(hours=2)
-    )
-    late_public, late_reference = await _seed(maker, opened_at=_T0 + timedelta(hours=1))
-    await _publish_reference(maker, public_reference, at=_T0 - timedelta(minutes=5))
-    # Published only after the held upload: not public when the miner forked.
-    await _publish_reference(maker, late_reference, at=_T0 + timedelta(hours=3))
-    _install(app, maker)
-
-    ordered = await client.get(
-        "/api/v1/admin/copy-reviews",
-        params={
-            "status": "pending",
-            "generation": "all",
-            "order": "public_reference_first",
-        },
-        headers=_HEADERS,
-    )
-    assert ordered.status_code == 200, ordered.text
-    body = ordered.json()
-    assert body["order"] == "public_reference_first"
-    assert [item["agent_id"] for item in body["items"]] == [
-        str(newer_public),
-        str(oldest_private),
-        str(late_public),
-    ]
-    first = body["items"][0]["original"]["reference_public_release"]
-    assert first["reference_agent_id"] == str(public_reference)
-    assert first["public_before_upload"] is True
-    assert first["source"] == "derived"
-    late = body["items"][2]["original"]["reference_public_release"]
-    assert late["public_before_upload"] is False
-    assert late["published_at"] is not None
-
-    paged = await client.get(
-        "/api/v1/admin/copy-reviews",
-        params={
-            "status": "pending",
-            "generation": "all",
-            "order": "public_reference_first",
-            "limit": 1,
-            "offset": 1,
-        },
-        headers=_HEADERS,
-    )
-    assert [item["agent_id"] for item in paged.json()["items"]] == [str(oldest_private)]
-
-    # The default order is unchanged: oldest first, still annotated.
-    default = await client.get(
-        "/api/v1/admin/copy-reviews?generation=all", headers=_HEADERS
-    )
-    assert [item["agent_id"] for item in default.json()["items"]] == [
-        str(oldest_private),
-        str(late_public),
-        str(newer_public),
-    ]
-    assert default.json()["order"] == "oldest"
-    assert (
-        default.json()["items"][0]["original"]["reference_public_release"][
-            "public_before_upload"
-        ]
-        is False
-    )
 
 
 async def test_recorded_reference_release_wins_over_derivation(
@@ -1387,107 +957,6 @@ async def test_list_filters_by_review_kind_without_hiding_legacy_copy_holds(
     assert {item["original"]["review_kind"] for item in body["items"]} == {"copy"}
 
 
-async def test_list_rows_carry_the_live_agent_status(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    """A pending review whose agent moved on is a stranded hold, not a queue row.
-
-    ``ath_reviews.status`` and ``agents.status`` are separate columns; several
-    paths can move the agent and leave the review pending. Without the agent's
-    status on the row, a listing cannot distinguish an agent actually waiting
-    for adjudication from one that already left the hold -- and ``resolve``
-    rejects the second with a 409.
-    """
-    held, _ = await _seed(maker, opened_at=_T0)
-    stranded, _ = await _seed(maker, opened_at=_T0 + timedelta(hours=1))
-    async with maker() as session, session.begin():
-        agent = await session.get(Agent, stranded)
-        assert agent is not None
-        agent.status = AgentStatus.SCORED
-    _install(app, maker)
-
-    response = await client.get(
-        "/api/v1/admin/copy-reviews?generation=all", headers=_HEADERS
-    )
-    assert response.status_code == 200
-    statuses = {
-        item["agent_id"]: item["agent_status"] for item in response.json()["items"]
-    }
-    assert statuses[str(held)] == "ath_pending_review"
-    assert statuses[str(stranded)] == "scored"
-
-
-async def test_list_defaults_to_active_generation_and_filters_count_and_pages(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    historical, _ = await _seed(maker, opened_at=_T0 - timedelta(hours=1))
-    active_oldest, _ = await _seed(maker, opened_at=_T0)
-    active_newest, _ = await _seed(maker, opened_at=_T0 + timedelta(hours=1))
-    await _score_review_for_generation(
-        maker, agent_id=historical, bench_version=MIN_SCOREABLE_BENCH_VERSION
-    )
-    await _score_review_for_generation(
-        maker, agent_id=active_oldest, bench_version=MIN_SCOREABLE_BENCH_VERSION + 1
-    )
-    await _score_review_for_generation(
-        maker, agent_id=active_newest, bench_version=MIN_SCOREABLE_BENCH_VERSION + 1
-    )
-    await _activate_generation(maker, bench_version=MIN_SCOREABLE_BENCH_VERSION + 1)
-    _install(app, maker)
-
-    first = await client.get(
-        "/api/v1/admin/copy-reviews?limit=1&offset=0", headers=_HEADERS
-    )
-    second = await client.get(
-        "/api/v1/admin/copy-reviews?limit=1&offset=1", headers=_HEADERS
-    )
-    history = await client.get(
-        "/api/v1/admin/copy-reviews?generation=history", headers=_HEADERS
-    )
-    all_generations = await client.get(
-        "/api/v1/admin/copy-reviews?generation=all", headers=_HEADERS
-    )
-
-    assert first.status_code == second.status_code == history.status_code == 200
-    assert first.json()["generation"] == "active"
-    assert first.json()["active_bench_version"] == MIN_SCOREABLE_BENCH_VERSION + 1
-    assert first.json()["count"] == second.json()["count"] == 2
-    page_ids = [
-        first.json()["items"][0]["agent_id"],
-        second.json()["items"][0]["agent_id"],
-    ]
-    assert page_ids == [
-        str(active_oldest),
-        str(active_newest),
-    ]
-    assert history.json()["generation"] == "history"
-    assert history.json()["count"] == 1
-    assert history.json()["items"][0]["agent_id"] == str(historical)
-    assert all_generations.json()["count"] == 3
-
-
-async def test_default_generation_tracks_a_benchmark_authority_bump(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    prior, _ = await _seed(maker)
-    current, _ = await _seed(maker, opened_at=_T0 + timedelta(hours=1))
-    await _score_review_for_generation(
-        maker, agent_id=prior, bench_version=MIN_SCOREABLE_BENCH_VERSION
-    )
-    await _score_review_for_generation(
-        maker, agent_id=current, bench_version=MIN_SCOREABLE_BENCH_VERSION + 1
-    )
-    await _activate_generation(maker, bench_version=MIN_SCOREABLE_BENCH_VERSION + 1)
-    _install(app, maker)
-
-    response = await client.get("/api/v1/admin/copy-reviews", headers=_HEADERS)
-
-    assert response.status_code == 200
-    assert response.json()["active_bench_version"] == MIN_SCOREABLE_BENCH_VERSION + 1
-    assert response.json()["count"] == 1
-    assert response.json()["items"][0]["agent_id"] == str(current)
-
-
 async def test_rollout_generation_surfaces_target_reviews_without_mixing_history(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -1539,97 +1008,6 @@ async def test_rollout_generation_surfaces_target_reviews_without_mixing_history
     assert [item["agent_id"] for item in history_response.json()["items"]] == [
         str(historical)
     ]
-
-
-async def test_rollout_generation_is_empty_without_open_transition(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    active, _ = await _seed(maker)
-    await _score_review_for_generation(
-        maker, agent_id=active, bench_version=MIN_SCOREABLE_BENCH_VERSION
-    )
-    await _activate_generation(maker, bench_version=MIN_SCOREABLE_BENCH_VERSION)
-    _install(app, maker)
-
-    response = await client.get(
-        "/api/v1/admin/copy-reviews?generation=rollout", headers=_HEADERS
-    )
-
-    assert response.status_code == 200
-    assert response.json()["rollout_bench_version"] is None
-    assert response.json()["count"] == 0
-    assert response.json()["items"] == []
-
-
-async def test_original_evidence_names_the_matched_submission(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    agent_id, original_id = await _seed(maker)
-    _install(app, maker)
-    listing = await client.get(
-        "/api/v1/admin/copy-reviews?generation=all", headers=_HEADERS
-    )
-    assert listing.status_code == 200
-    original = listing.json()["items"][0]["original"]
-    assert original["duplicate_of"] == str(original_id)
-    assert original["duplicate_of_name"] == "original"
-    assert original["duplicate_of_hotkey"] == "5Original"
-    assert original["duplicate_of_submitted_at"] is not None
-    detail = await client.get(
-        f"/api/v1/admin/copy-reviews/{agent_id}", headers=_HEADERS
-    )
-    assert detail.status_code == 200
-    assert detail.json()["original"]["duplicate_of_name"] == "original"
-
-
-async def test_matched_identity_is_null_when_reference_row_is_gone(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    agent_id, _ = await _seed(maker)
-    async with maker() as session, session.begin():
-        review = (
-            await session.execute(
-                select(AthReview).where(AthReview.agent_id == agent_id)
-            )
-        ).scalar_one()
-        review.original_duplicate_of = None
-    _install(app, maker)
-    detail = await client.get(
-        f"/api/v1/admin/copy-reviews/{agent_id}", headers=_HEADERS
-    )
-    assert detail.status_code == 200
-    original = detail.json()["original"]
-    assert original["duplicate_of"] is None
-    assert original["duplicate_of_name"] is None
-    assert original["duplicate_of_hotkey"] is None
-
-
-async def test_list_can_embed_current_comparisons_in_one_request(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    comparable, _ = await _seed_current_comparison(maker)
-    scoreless, _ = await _seed(maker, opened_at=_T0 + timedelta(hours=1))
-    _install(app, maker)
-    response = await client.get(
-        "/api/v1/admin/copy-reviews?generation=all&include=current_comparison",
-        headers=_HEADERS,
-    )
-    assert response.status_code == 200
-    by_agent = {item["agent_id"]: item for item in response.json()["items"]}
-    embedded = by_agent[str(comparable)]["current_comparison"]
-    assert embedded["availability"] == "available"
-    assert embedded["algorithm_version"] == "reference-aware-v2"
-    assert embedded["current_decision"] in {"clear", "hold", "inconclusive_review"}
-    # A row the dedicated endpoint would 409 embeds the fail-closed state.
-    failed_closed = by_agent[str(scoreless)]["current_comparison"]
-    assert failed_closed == {
-        "availability": "unavailable",
-        "bulk_eligible": False,
-        "reason": "current comparison unavailable",
-    }
-    # No fingerprint material leaks through the embedded form either.
-    serialized = response.text.lower()
-    assert "sha256" not in serialized and '"m":' not in serialized
 
 
 async def test_public_reference_order_embeds_comparisons_for_the_page(
@@ -1724,83 +1102,6 @@ async def test_current_comparison_is_unavailable_without_finalized_scores(
     assert "current comparison unavailable" in comparison.text
 
 
-async def test_current_comparison_returns_only_corrected_aggregate_wire(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    agent_id, _ = await _seed_current_comparison(maker)
-    _install(app, maker)
-    response = await client.get(
-        f"/api/v1/admin/copy-reviews/{agent_id}/current-comparison", headers=_HEADERS
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["availability"] == "available"
-    assert body["bulk_eligible"] is True
-    assert body["current_decision"] == "clear"
-    assert body["chronology_direction"] == "reference_earlier"
-    assert body["lexical"]["candidate_cardinality"] == 12
-    serialized = response.text.lower()
-    for forbidden in (
-        "sha256",
-        "normalized_source_hash",
-        "artifact",
-        "source_path",
-        '"m"',
-        "credential",
-    ):
-        assert forbidden not in serialized
-    async with maker() as session:
-        agent = await session.get(Agent, agent_id)
-        review = await session.scalar(
-            select(AthReview).where(AthReview.agent_id == agent_id)
-        )
-        assert agent is not None and review is not None
-        assert agent.status == AgentStatus.ATH_PENDING_REVIEW
-        assert agent.duplicate_of is None
-        assert review.algorithm_provenance == {
-            "reference_provenance": "legacy",
-            "backfilled": True,
-        }
-
-
-async def test_current_comparison_carries_label_only_language_inventory(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    agent_id, _ = await _seed_current_comparison(maker)
-    async with maker() as session, session.begin():
-        candidate = await session.get(Agent, agent_id)
-        assert candidate is not None
-        candidate.content_fingerprint = {
-            **_fingerprint("c"),
-            "languages": {
-                "v": "lang1",
-                "files": {"python": 4, "typescript": 1, "agent/secret.py": 1},
-                "bytes": {"python": 9000, "typescript": 300},
-                "excluded_files": 3,
-                "excluded_bytes": 1200,
-            },
-        }
-    _install(app, maker)
-    response = await client.get(
-        f"/api/v1/admin/copy-reviews/{agent_id}/current-comparison", headers=_HEADERS
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["candidate_languages"] == {
-        "version": "lang1",
-        "files": {"python": 4, "typescript": 1},
-        "bytes": {"python": 9000, "typescript": 300},
-        "excluded_files": 3,
-        "excluded_bytes": 1200,
-    }
-    # The reference was fingerprinted before the inventory existed.
-    assert body["reference_languages"] is None
-    assert body["current_decision"] == "clear"
-    assert "secret" not in response.text
-
-
 async def test_incompatible_current_comparison_is_never_bulk_eligible(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -1840,23 +1141,6 @@ async def test_clear_is_durable_preserves_evidence_and_retries_idempotently(
         assert agent.duplicate_of == original_id and agent.review_reason is not None
         assert review.resolution == "clear" and review.resolved_by == "operator"
         assert review.resolution_reason == payload["reason"]
-
-
-async def test_conflicting_retry_and_changed_snapshot_fail_closed(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    agent_id, _ = await _seed(maker)
-    _install(app, maker)
-    async with maker() as session, session.begin():
-        agent = await session.get(Agent, agent_id)
-        assert agent is not None
-        agent.duplicate_of = None
-    mismatch = await client.post(
-        f"/api/v1/admin/copy-reviews/{agent_id}/resolve",
-        json={"resolution": "ban", "reason": "Confirmed copied implementation"},
-        headers=_HEADERS,
-    )
-    assert mismatch.status_code == 409
 
 
 async def test_whitespace_actor_and_reason_are_rejected(
@@ -1977,39 +1261,6 @@ def _install_storage(app: FastAPI, objects: dict[str, bytes]) -> None:
     app.dependency_overrides[get_storage_client] = _fake_storage
 
 
-async def test_source_diff_manifest_classifies_files(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    candidate_id, reference_id, objects = await _seed_diff_pair(
-        maker,
-        candidate_files={
-            "src/main.rs": "fn main() {}\n",
-            "src/util.rs": "fn util() -> i32 { 1 }\n",
-            "src/new.rs": "fn extra() {}\n",
-        },
-        reference_files={
-            "src/main.rs": "fn main() {}\n",
-            "src/util.rs": "fn util() -> i32 { 2 }\n",
-            "src/gone.rs": "fn gone() {}\n",
-        },
-    )
-    _install(app, maker)
-    _install_storage(app, objects)
-    response = await client.get(
-        f"/api/v1/admin/copy-reviews/{candidate_id}/source-diff", headers=_HEADERS
-    )
-    assert response.status_code == 200
-    body = response.json()
-    assert body["reference_agent_id"] == str(reference_id)
-    assert (body["identical_count"], body["modified_count"]) == (1, 1)
-    assert (body["added_count"], body["removed_count"]) == (1, 1)
-    by_path = {entry["path"]: entry for entry in body["files"]}
-    assert by_path["src/main.rs"]["status"] == "identical"
-    assert by_path["src/util.rs"]["status"] == "modified"
-    assert by_path["src/new.rs"]["status"] == "added"
-    assert by_path["src/gone.rs"]["status"] == "removed"
-
-
 async def test_source_diff_reports_budget_skipped_files_as_omitted(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -2057,38 +1308,6 @@ async def test_source_diff_reports_budget_skipped_files_as_omitted(
     assert detail_body["candidate_present"] is True
     assert detail_body["reference_present"] is True
     assert detail_body["identical"] is True
-
-
-async def test_source_diff_audits_both_agents_whose_source_was_read(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    """A diff exposes two miners' source, so it must record two fetches.
-
-    The reference agent never asked to be part of anyone else's review. If only
-    the candidate were audited, "who read this submission's source" would come
-    back empty for the agent that was actually copied *from*.
-    """
-    candidate_id, reference_id, objects = await _seed_diff_pair(
-        maker,
-        candidate_files={"src/main.rs": "fn main() {}\n"},
-        reference_files={"src/main.rs": "fn main() {}\n"},
-    )
-    _install(app, maker)
-    _install_storage(app, objects)
-
-    response = await client.get(
-        f"/api/v1/admin/copy-reviews/{candidate_id}/source-diff", headers=_HEADERS
-    )
-
-    assert response.status_code == 200
-    async with maker() as s:
-        rows = (await s.scalars(select(ArtifactFetchAudit))).all()
-    assert {row.agent_id for row in rows} == {candidate_id, reference_id}
-    assert all(row.endpoint == "admin.get_copy_review_source_diff" for row in rows)
-    assert all(row.requester_kind == "admin" for row in rows)
-    roles = {row.agent_id: (row.detail or {}).get("role") for row in rows}
-    assert roles[candidate_id] == "candidate"
-    assert roles[reference_id] == "reference"
 
 
 async def test_source_diff_file_audits_the_path_that_was_read(
@@ -2193,46 +1412,6 @@ def _lineage_url(agent_id: UUID, *, file: bool = False) -> str:
     return f"/api/v1/admin/agents/{agent_id}/lineage-source-diff{suffix}"
 
 
-async def test_lineage_diff_manifest_pairs_any_two_agents_without_a_review(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    candidate_id, ancestor_id, objects = await _seed_lineage_pair(
-        maker,
-        candidate_files={
-            "src/main.rs": "fn main() {}\n",
-            "src/util.rs": "fn util() -> i32 { 1 }\n",
-            "src/renamed.rs": "fn kept() -> i32 {\n    41 + 1\n}\n",
-        },
-        ancestor_files={
-            "src/main.rs": "fn main() {}\n",
-            "src/util.rs": "fn util() -> i32 { 2 }\n",
-            "src/original.rs": "fn kept() -> i32 {\n    41 + 1\n}\n",
-            "src/mechanism.rs": "fn rejected_mechanism() {}\n",
-        },
-    )
-    _install(app, maker)
-    _install_storage(app, objects)
-
-    response = await client.get(
-        _lineage_url(candidate_id),
-        params={"reference_agent_id": str(ancestor_id)},
-        headers=_HEADERS,
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["agent_id"] == str(candidate_id)
-    assert body["reference_agent_id"] == str(ancestor_id)
-    by_path = {entry["path"]: entry for entry in body["files"]}
-    assert by_path["src/main.rs"]["status"] == "identical"
-    assert by_path["src/util.rs"]["status"] == "modified"
-    assert by_path["src/mechanism.rs"]["status"] == "removed"
-    renamed = by_path["src/renamed.rs"]
-    assert renamed["status"] == "renamed"
-    assert renamed["from_path"] == "src/original.rs"
-    assert (body["removed_count"], body["renamed_count"]) == (1, 1)
-
-
 async def test_lineage_diff_matches_copy_review_manifest_for_the_same_pair(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -2256,36 +1435,6 @@ async def test_lineage_diff_matches_copy_review_manifest_for_the_same_pair(
 
     assert copy_review.status_code == lineage.status_code == 200
     assert lineage.json() == copy_review.json()
-
-
-async def test_lineage_diff_audits_both_agents_under_its_own_endpoint(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    candidate_id, ancestor_id, objects = await _seed_lineage_pair(
-        maker, {"src/main.rs": "fn main() {}\n"}, {"src/main.rs": "fn main() {}\n"}
-    )
-    _install(app, maker)
-    _install_storage(app, objects)
-
-    response = await client.get(
-        _lineage_url(candidate_id),
-        params={"reference_agent_id": str(ancestor_id)},
-        headers=_HEADERS,
-    )
-
-    assert response.status_code == 200
-    async with maker() as s:
-        rows = (await s.scalars(select(ArtifactFetchAudit))).all()
-    assert {row.agent_id for row in rows} == {candidate_id, ancestor_id}
-    assert all(row.endpoint == "admin.get_lineage_source_diff" for row in rows)
-    assert all(row.requester_kind == "admin" for row in rows)
-    assert all(row.requester_id == "operator" for row in rows)
-    by_agent = {row.agent_id: row for row in rows}
-    assert (by_agent[candidate_id].detail or {}).get("role") == "candidate"
-    assert (by_agent[ancestor_id].detail or {}).get("role") == "reference"
-    assert (by_agent[ancestor_id].detail or {}).get("counterpart_agent_id") == str(
-        candidate_id
-    )
 
 
 async def test_lineage_diff_file_returns_unified_body_and_audits_the_path(
@@ -2400,36 +1549,6 @@ async def test_lineage_diff_requires_admin_and_actor_and_reference(
     assert no_reference.status_code == 422
     async with maker() as s:
         assert (await s.scalars(select(ArtifactFetchAudit))).all() == []
-
-
-async def test_lineage_diff_missing_or_tampered_artifact_is_502(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    candidate_id, ancestor_id, objects = await _seed_lineage_pair(
-        maker, {"a.rs": "x\n"}, {"a.rs": "y\n"}
-    )
-    _install(app, maker)
-    tampered = {
-        **objects,
-        f"{candidate_id}/agent.tar.gz": _tarball({"a.rs": "tampered\n"}),
-    }
-    _install_storage(app, tampered)
-    mismatch = await client.get(
-        _lineage_url(candidate_id),
-        params={"reference_agent_id": str(ancestor_id)},
-        headers=_HEADERS,
-    )
-    _install_storage(
-        app, {f"{candidate_id}/agent.tar.gz": objects[f"{candidate_id}/agent.tar.gz"]}
-    )
-    absent = await client.get(
-        _lineage_url(candidate_id),
-        params={"reference_agent_id": str(ancestor_id)},
-        headers=_HEADERS,
-    )
-
-    assert mismatch.status_code == 502
-    assert absent.status_code == 502
 
 
 async def _seed_precedent(

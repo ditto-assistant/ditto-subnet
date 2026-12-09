@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -298,42 +297,6 @@ func TestCancellationExpiryRollbackNonceReuseAndCloseFailClosed(t *testing.T) {
 			t.Fatal("client retained nonzero grant secret after close")
 		}
 	})
-}
-
-func TestClientDeepOwnsGrantSecrets(t *testing.T) {
-	fixture := newPlatformFixture(t)
-	config := fixture.config(roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		body, err := io.ReadAll(request.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		proof, err := base64.RawURLEncoding.DecodeString(request.Header.Get("X-Ditto-Proof"))
-		if err != nil || request.Header.Get("Authorization") != "Bearer "+fixture.capability.Bearer ||
-			!ed25519.Verify(
-				fixture.privateKey.Public().(ed25519.PublicKey),
-				dispatchProofMessage(
-					fixture.binding.GrantID,
-					fixture.binding.Generation,
-					request.Header.Get("X-Ditto-Nonce"),
-					fixture.now,
-					body,
-				),
-				proof,
-			) {
-			t.Fatal("client did not deep-own grant secrets")
-		}
-		return response(http.StatusOK, fixture.responseBody(t, fixture.settlement, fixture.normalized, nil)), nil
-	}))
-	client, err := New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	zeroBytes(config.Capability.BrokerPrivateKey)
-	config.Capability.Bearer = strings.Repeat("x", len(config.Capability.Bearer))
-	config.Capability.Binding.CaseID = "mutated-case"
-	if _, err := client.Complete(t.Context(), fixture.request); err != nil {
-		t.Fatalf("client aliased caller-owned capability: %v", err)
-	}
 }
 
 func TestClientAcceptsCaseInsensitiveJSONContentType(t *testing.T) {

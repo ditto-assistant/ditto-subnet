@@ -13,23 +13,38 @@ import (
 
 const getActiveMinerDittoLinkForAgent = `-- name: GetActiveMinerDittoLinkForAgent :one
 
-SELECT l.miner_hotkey, l.ditto_user_id, l.ditto_email, l.linked_via
+SELECT
+    a.miner_hotkey,
+    COALESCE(hl.ditto_user_id, cl.ditto_user_id)::text AS ditto_user_id,
+    COALESCE(hl.ditto_email, cl.ditto_email) AS ditto_email,
+    COALESCE(hl.linked_via, cl.linked_via)::text AS linked_via,
+    COALESCE(hl.credits_spend_enabled, cl.credits_spend_enabled, false)::boolean AS credits_spend_enabled
 FROM agents a
-JOIN miner_ditto_links l ON l.miner_hotkey = a.miner_hotkey
+LEFT JOIN miner_ditto_links hl
+    ON hl.miner_hotkey = a.miner_hotkey
+   AND hl.revoked_at IS NULL
+LEFT JOIN evaluation_payments ep
+    ON ep.agent_id = a.agent_id
+   AND hl.miner_hotkey IS NULL
+LEFT JOIN coldkey_ditto_links cl
+    ON cl.miner_coldkey = ep.miner_coldkey
+   AND cl.revoked_at IS NULL
 WHERE a.agent_id = $1::uuid
-  AND l.revoked_at IS NULL
+  AND (hl.ditto_user_id IS NOT NULL OR cl.ditto_user_id IS NOT NULL)
 `
 
 type GetActiveMinerDittoLinkForAgentRow struct {
-	MinerHotkey string      `json:"minerHotkey"`
-	DittoUserID string      `json:"dittoUserId"`
-	DittoEmail  pgtype.Text `json:"dittoEmail"`
-	LinkedVia   string      `json:"linkedVia"`
+	MinerHotkey         string      `json:"minerHotkey"`
+	DittoUserID         string      `json:"dittoUserId"`
+	DittoEmail          pgtype.Text `json:"dittoEmail"`
+	LinkedVia           string      `json:"linkedVia"`
+	CreditsSpendEnabled bool        `json:"creditsSpendEnabled"`
 }
 
-// Miner ↔ Ditto account links (apps/platform migration 7a2c91d4e5f0). Read-only
-// here: the Platform owns linking; the relay only asks "does this agent's
-// miner have a consenting Ditto account?" to attribute a Ditto Router call.
+// Miner ↔ Ditto account links (apps/platform migrations 7a2c91d4e5f0 + e8c4f1a2b930).
+// Read-only here: the Platform owns linking; the relay resolves the active
+// consenting Ditto account for an agent's hotkey, falling back to a direct
+// coldkey link when the hotkey has a recorded payment coldkey.
 // No lock: the row is advisory attribution, never a budget gate.
 func (q *Queries) GetActiveMinerDittoLinkForAgent(ctx context.Context, agentID pgtype.UUID) (GetActiveMinerDittoLinkForAgentRow, error) {
 	row := q.db.QueryRow(ctx, getActiveMinerDittoLinkForAgent, agentID)
@@ -39,6 +54,26 @@ func (q *Queries) GetActiveMinerDittoLinkForAgent(ctx context.Context, agentID p
 		&i.DittoUserID,
 		&i.DittoEmail,
 		&i.LinkedVia,
+		&i.CreditsSpendEnabled,
 	)
+	return i, err
+}
+
+const getMinerSeedBillingSettings = `-- name: GetMinerSeedBillingSettings :one
+SELECT ditto_user_id, per_run_cap_microusd, daily_cap_microusd
+FROM miner_seed_billing_settings
+WHERE ditto_user_id = $1::text
+`
+
+type GetMinerSeedBillingSettingsRow struct {
+	DittoUserID       string      `json:"dittoUserId"`
+	PerRunCapMicrousd int64       `json:"perRunCapMicrousd"`
+	DailyCapMicrousd  pgtype.Int8 `json:"dailyCapMicrousd"`
+}
+
+func (q *Queries) GetMinerSeedBillingSettings(ctx context.Context, dittoUserID string) (GetMinerSeedBillingSettingsRow, error) {
+	row := q.db.QueryRow(ctx, getMinerSeedBillingSettings, dittoUserID)
+	var i GetMinerSeedBillingSettingsRow
+	err := row.Scan(&i.DittoUserID, &i.PerRunCapMicrousd, &i.DailyCapMicrousd)
 	return i, err
 }

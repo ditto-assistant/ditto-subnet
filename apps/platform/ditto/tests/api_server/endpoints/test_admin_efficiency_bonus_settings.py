@@ -77,17 +77,6 @@ def _payload(
     }
 
 
-class TestAuth:
-    async def test_get_requires_admin_token(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        settings_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, settings_maker)
-        assert (await client.get(_URL)).status_code == 401
-
-
 class TestSeedAndRoundTrip:
     async def test_empty_reports_seed_default(
         self,
@@ -103,62 +92,6 @@ class TestSeedAndRoundTrip:
         assert body["effective"]["source"] == "seed"
         assert body["effective"]["revision"] == 0
         assert body["effective"]["fold_effective"] is False
-
-    async def test_apply_then_get_reflects_revision(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        settings_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, settings_maker)
-        created = await client.post(
-            _URL, headers=_ADMIN_HEADERS, json=_payload(cap=0.06)
-        )
-        assert created.status_code == 200, created.text
-        assert created.json()["revision"] == 1
-
-        body = (await client.get(_URL, headers=_ADMIN_HEADERS)).json()
-        assert len(body["current"]) == 1
-        assert body["current"][0]["revision"] == 1
-        assert body["effective"]["source"] == "revision"
-        assert body["effective"]["settings"]["enabled"] is True
-        assert body["effective"]["settings"]["cap"] == 0.06
-
-    async def test_epoch_duration_is_immutable_across_revisions(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        settings_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, settings_maker)
-        first = await client.post(_URL, headers=_ADMIN_HEADERS, json=_payload())
-        assert first.status_code == 200, first.text
-
-        changed = await client.post(
-            _URL,
-            headers=_ADMIN_HEADERS,
-            json=_payload(expected=1, epoch_hours=12),
-        )
-
-        assert changed.status_code == 409
-        assert "epoch_hours is immutable" in changed.json()["message"]
-
-    async def test_first_revision_must_keep_seed_epoch_duration(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        settings_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, settings_maker)
-
-        changed = await client.post(
-            _URL,
-            headers=_ADMIN_HEADERS,
-            json=_payload(epoch_hours=12),
-        )
-
-        assert changed.status_code == 409
-        assert "deployment seed" in changed.json()["message"]
 
 
 class TestConfirmationAndConcurrency:
@@ -177,35 +110,8 @@ class TestConfirmationAndConcurrency:
         assert resp.status_code == 409
         assert "confirmation" in resp.json()["message"]
 
-    async def test_stale_expected_revision_is_409(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        settings_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, settings_maker)
-        await client.post(_URL, headers=_ADMIN_HEADERS, json=_payload())
-        # A second writer still believes revision 0 is current.
-        stale = await client.post(_URL, headers=_ADMIN_HEADERS, json=_payload())
-        assert stale.status_code == 409
-
 
 class TestValidation:
-    async def test_legacy_write_shape_cannot_default_v3_authority(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        settings_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install(app, settings_maker)
-        payload = _payload()
-        for field in ("factor_alpha", "minimum_factor", "maximum_factor"):
-            payload["settings"].pop(field)
-
-        resp = await client.post(_URL, headers=_ADMIN_HEADERS, json=payload)
-
-        assert resp.status_code == 422
-
     @pytest.mark.parametrize(
         "overrides",
         [

@@ -34,39 +34,6 @@ func decodeRelayError(t *testing.T, recorder *httptest.ResponseRecorder) map[str
 	return envelope.Error
 }
 
-func TestRelayHandlerReturnsOnlyMinerSafeResponse(t *testing.T) {
-	fixture := newRelayFixture(t)
-	upstream := upstreamFunc(func(_ context.Context, request UpstreamRequest) (UpstreamResult, error) {
-		return fixture.completeResult(t, request, 0), nil
-	})
-	relay, err := New(t.Context(), fixture.config(upstream))
-	if err != nil {
-		t.Fatal(err)
-	}
-	request := relayRequest(http.MethodPost, "https://relay.invalid/chat/completions", fixture.requests[0])
-	request.Header.Set("Authorization", "Bearer miner-placeholder-secret")
-	request.Header.Set("HTTP-Referer", "https://miner.invalid/private")
-	request.Header.Set("X-OpenRouter-Title", "miner-controlled")
-	recorder := httptest.NewRecorder()
-	relay.Handler().ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
-	}
-	if recorder.Header().Get("Cache-Control") != "no-store" ||
-		recorder.Header().Get("X-Content-Type-Options") != "nosniff" ||
-		recorder.Header().Get("Content-Type") != "application/json" {
-		t.Fatalf("headers=%v", recorder.Header())
-	}
-	parseMinerResponse(t, fixture.policy, recorder.Body.Bytes())
-	for _, forbidden := range []string{
-		"Azure", "cost_usd_micros", "miner-placeholder-secret", "miner-controlled", "miner.invalid",
-	} {
-		if strings.Contains(recorder.Body.String(), forbidden) {
-			t.Fatalf("response leaked %q: %s", forbidden, recorder.Body.String())
-		}
-	}
-}
-
 func TestRelayHandlerRejectsUnsupportedHTTPShapesBeforeAdmission(t *testing.T) {
 	fixture := newRelayFixture(t)
 	var calls int

@@ -83,6 +83,8 @@ from ditto.api_server.endpoints import (
     admin_efficiency_bonus_settings_router,
     admin_emission_allocation_router,
     admin_emission_eligibility_router,
+    admin_first_seen_router,
+    admin_gamma_route_router,
     admin_generator_competition_router,
     admin_generator_rounds_router,
     admin_harness_memory_router,
@@ -147,10 +149,12 @@ from ditto.api_server.endpoints import (
     miner_github_link_router,
     miner_mcp_router,
     miner_me_router,
+    miner_seed_billing_router,
     model_context_router,
     model_context_scorer_router,
     name_claims_router,
     public_dueling_router,
+    public_first_seen_router,
     public_router,
     retrieval_router,
     scoring_router,
@@ -195,6 +199,7 @@ from ditto.api_server.endpoints.verification_replay import (
     screener_router as screener_verification_replay_router,
 )
 from ditto.api_server.errors import ApiServerConfigError, ApiServerLifespanError
+from ditto.api_server.first_seen_publisher import FirstSeenCheckpointPublisher
 from ditto.api_server.gc_tuning import apply_gc_tuning, parse_gc_tuning_from_env
 from ditto.api_server.generator_round_reservation import (
     GeneratorRoundReservationResolver,
@@ -569,11 +574,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             unreleased_copy = UnreleasedCopySentinel(
                 session_maker=app.state.session_maker,
                 storage=getattr(app.state, "storage", None),
+                first_seen_authority_enabled=config.first_seen_log.authority_enabled,
             )
             stack.push_async_callback(unreleased_copy.aclose)
             if run_background_tasks:
                 await unreleased_copy.start()
             app.state.unreleased_copy_sentinel = unreleased_copy
+            # Signed periodic Merkle root checkpoints for the first-seen log
+            # (SN-521). Default OFF: inert until DITTO_FIRST_SEEN_LOG_ENABLED=true.
+            first_seen_publisher = FirstSeenCheckpointPublisher(
+                session_maker=app.state.session_maker,
+                config=config.first_seen_log,
+            )
+            stack.push_async_callback(first_seen_publisher.aclose)
+            if run_background_tasks and config.first_seen_log.enabled:
+                await first_seen_publisher.start()
+            app.state.first_seen_checkpoint_publisher = first_seen_publisher
             # Competition improvement metrics: measurement only. Reads every
             # source table and writes only its own competition_* tables.
             improvement = CompetitionImprovementJob(
@@ -644,6 +660,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             stack.push_async_callback(app.state.treasury_manual_loop.aclose)
             if run_background_tasks:
                 await app.state.treasury_manual_loop.start()
+
+            from ditto.api_server.gamma_route import GammaRouteLoop
+
+            # Inert until an operator stores mode=dry_run; never signs.
+            app.state.gamma_route_loop = GammaRouteLoop(app.state)
+            stack.push_async_callback(app.state.gamma_route_loop.aclose)
+            if run_background_tasks:
+                await app.state.gamma_route_loop.start()
 
             validator_names = app.state.validator_names
             stack.push_async_callback(validator_names.aclose)
@@ -755,10 +779,34 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     # DITTO_LINK_* names the DittoBench app; tests swap in a mock transport.
     app.state.ditto_link = DittoLinkClient(config.ditto_link)
     app.state.github_link = GithubLinkClient(config.github_link)
-    # v1 bounties run in rehearsal funding only: fees are simulated, no funds
-    # move. A live verifier is a separately approved change (#2944).
-    app.state.bounty_fee_verifier = SimulatedBountyFeeVerifier()
-    app.state.bounty_transfer_executor = SimulatedTransferExecutor()
+    # Bounties default to rehearsal funding only (no funds move). Setting
+    # DITTO_BOUNTY_LIVE_FUNDING_ENABLED=true wires the Finney chain fee verifier
+    # and off-VM manual-reconciled transfer executor alongside rehearsal.
+    if config.bounty_live_funding_enabled:
+        from ditto.api_server.bounty_live import (
+            FinneyBountyFeeVerifier,
+            HybridBountyFeeVerifier,
+            HybridBountyTransferExecutor,
+            ManualBountyTransferExecutor,
+        )
+
+        app.state.bounty_fee_verifier = HybridBountyFeeVerifier(
+            simulated=SimulatedBountyFeeVerifier(),
+            live=FinneyBountyFeeVerifier(
+                lambda: app.state.chain, netuid=config.chain.netuid
+            ),
+        )
+        app.state.bounty_transfer_executor = HybridBountyTransferExecutor(
+            simulated=SimulatedTransferExecutor(),
+            live=ManualBountyTransferExecutor(
+                lambda: app.state.chain,
+                netuid=config.chain.netuid,
+                award_funding_coldkey=config.bounty_award_funding_coldkey,
+            ),
+        )
+    else:
+        app.state.bounty_fee_verifier = SimulatedBountyFeeVerifier()
+        app.state.bounty_transfer_executor = SimulatedTransferExecutor()
 
     # Starlette inserts each middleware at position 0, so the LAST
     # add_middleware call ends up outermost on the wire. RequestIDMiddleware
@@ -844,6 +892,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(miner_auth_router, prefix="/api/v1")
     app.include_router(miner_me_router, prefix="/api/v1")
     app.include_router(miner_ditto_link_router, prefix="/api/v1")
+    app.include_router(miner_seed_billing_router, prefix="/api/v1")
     app.include_router(miner_github_link_router, prefix="/api/v1")
     app.include_router(contributor_cla_router, prefix="/api/v1")
     app.include_router(bounties_public_router, prefix="/api/v1")
@@ -889,6 +938,8 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_generator_rounds_router, prefix="/api/v1")
     app.include_router(admin_dueling_router, prefix="/api/v1")
     app.include_router(public_dueling_router, prefix="/api/v1")
+    app.include_router(public_first_seen_router, prefix="/api/v1")
+    app.include_router(admin_first_seen_router, prefix="/api/v1")
     app.include_router(admin_inference_observability_router, prefix="/api/v1")
     app.include_router(admin_traces_router, prefix="/api/v1")
     app.include_router(admin_efficiency_bonus_settings_router, prefix="/api/v1")
@@ -933,6 +984,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_continual_retest_settings_router, prefix="/api/v1")
     app.include_router(admin_claim_provenance_router, prefix="/api/v1")
     app.include_router(admin_burn_settings_router, prefix="/api/v1")
+    app.include_router(admin_gamma_route_router, prefix="/api/v1")
     app.include_router(admin_clean_board_settings_router, prefix="/api/v1")
     app.include_router(admin_edge_lane_settings_router, prefix="/api/v1")
     app.include_router(admin_edge_lane_router, prefix="/api/v1")

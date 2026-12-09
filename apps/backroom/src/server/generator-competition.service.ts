@@ -35,6 +35,10 @@ import {
   generatorSubmissionDetailSchema,
   generatorSubmissionIdInputSchema,
   generatorSubmissionListSchema,
+  generatorUnreleasedCopySignalInputSchema,
+  generatorUnreleasedCopySignalListSchema,
+  generatorUnreleasedCopySignalSchema,
+  generatorUnreleasedCopySignalsInputSchema,
   generatorPromotionInputSchema,
   listGeneratorSubmissionsInputSchema,
   rejectGeneratorInputSchema,
@@ -42,11 +46,14 @@ import {
   rescoreGeneratorInputSchema,
   rotateGeneratorProbeInputSchema,
   setGeneratorSettingsInputSchema,
+  generatorFrontierAffectedReportSchema,
   generatorFrontierAuditDetailSchema,
   generatorFrontierAuditInputSchema,
   generatorFrontierAuditListSchema,
   generatorFrontierSchema,
+  listGeneratorFrontierAffectedInputSchema,
   listGeneratorFrontierAuditsInputSchema,
+  reselectGeneratorFrontierAffectedInputSchema,
   rerunGeneratorFrontierInputSchema,
   ruleGeneratorFrontierAuditInputSchema,
   settleGeneratorFrontierInputSchema,
@@ -150,6 +157,31 @@ export async function fetchGeneratorSubmission(rawInput: unknown) {
   const { submissionId } = generatorSubmissionIdInputSchema.parse(rawInput)
   return generatorSubmissionDetailSchema.parse(
     await platformAdminRequest(`${BASE}/submissions/${encodeURIComponent(submissionId)}`),
+  )
+}
+
+export async function fetchGeneratorUnreleasedCopySignals(rawInput: unknown) {
+  const input = generatorUnreleasedCopySignalsInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    flagged_only: String(input.flaggedOnly),
+    min_score: String(input.minScore),
+    limit: String(input.limit),
+    offset: String(input.offset),
+  })
+  return generatorUnreleasedCopySignalListSchema.parse(
+    await platformAdminRequest(`${BASE}/unreleased-copy/signals?${params}`),
+  )
+}
+
+export async function fetchGeneratorUnreleasedCopySignal(rawInput: unknown) {
+  const input = generatorUnreleasedCopySignalInputSchema.parse(rawInput)
+  const params = new URLSearchParams()
+  if (input.live) params.set('live', 'true')
+  const suffix = params.size > 0 ? `?${params}` : ''
+  return generatorUnreleasedCopySignalSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/unreleased-copy/submissions/${encodeURIComponent(input.submissionId)}${suffix}`,
+    ),
   )
 }
 
@@ -496,7 +528,7 @@ export async function registerDefaultGenerator(rawInput: unknown, actor: string)
 
 // --- frontier cases ----------------------------------------------------------
 
-type FrontierWriteKind = 'rule' | 'settle' | 'rerun'
+type FrontierWriteKind = 'rule' | 'settle' | 'rerun' | 'reselect'
 
 // Keep Platform's refusal text and name what was not applied. A 409 is a
 // state conflict (already ruled or settled, no open audit, a case outside the
@@ -511,7 +543,9 @@ export function frontierRefusal(kind: FrontierWriteKind, cause: unknown) {
       ? 'Nothing was ruled'
       : kind === 'rerun'
         ? 'Nothing was re-run'
-        : 'Nothing was settled'
+        : kind === 'reselect'
+          ? 'Nothing was re-selected'
+          : 'Nothing was settled'
   const recovery =
     cause.status === 422
       ? kind === 'rule'
@@ -521,7 +555,9 @@ export function frontierRefusal(kind: FrontierWriteKind, cause: unknown) {
         ? 're-read get_generator_round_frontier and get_generator_frontier_audit: the audit may already be ruled or the round settled, and an invalid ruling may name only cases from the sample; resubmit with the exact confirmation they imply.'
         : kind === 'rerun'
           ? 're-read get_generator_round_frontier: only held or zero-credit settled rounds with no live oracle lease can be re-run.'
-          : 're-read get_generator_round_frontier: the round may already be settled or have no frontier lane.'
+          : kind === 'reselect'
+            ? 're-read preview_generator_frontier_affected_datasets: check blockers (mode, frontier_enabled, challenger_columns) and pass the exact confirmation phrase with dryRun=false.'
+            : 're-read get_generator_round_frontier: the round may already be settled or have no frontier lane.'
   return new Error(`${cause.message}. ${nothing}: ${recovery}`)
 }
 
@@ -609,6 +645,42 @@ export async function rerunGeneratorRoundFrontier(rawInput: unknown, actor: stri
           actor,
           confirmation: input.confirmation,
           ...(input.replaceSettled ? { replace_settled: true } : {}),
+        },
+      }),
+    ),
+  )
+}
+
+export async function fetchGeneratorFrontierAffectedDatasets(rawInput: unknown) {
+  const input = listGeneratorFrontierAffectedInputSchema.parse(rawInput)
+  const params = new URLSearchParams({
+    max_datasets: String(input.maxDatasets),
+    include_no_frontier_lane: String(input.includeNoFrontierLane),
+  })
+  if (input.minRoundIndex !== undefined) params.set('min_round_index', String(input.minRoundIndex))
+  if (input.maxRoundIndex !== undefined) params.set('max_round_index', String(input.maxRoundIndex))
+  return generatorFrontierAffectedReportSchema.parse(
+    await platformAdminRequest(`${BASE}/frontier/affected-datasets?${params}`),
+  )
+}
+
+export async function reselectGeneratorFrontierAffectedDatasets(rawInput: unknown, actor: string) {
+  const input = reselectGeneratorFrontierAffectedInputSchema.parse(rawInput)
+  return frontierWrite('reselect', async () =>
+    generatorFrontierAffectedReportSchema.parse(
+      await platformAdminRequest(`${BASE}/frontier/reselect-affected`, {
+        method: 'POST',
+        actor,
+        body: {
+          dry_run: input.dryRun,
+          max_datasets: input.maxDatasets,
+          ...(input.minRoundIndex !== undefined ? { min_round_index: input.minRoundIndex } : {}),
+          ...(input.maxRoundIndex !== undefined ? { max_round_index: input.maxRoundIndex } : {}),
+          include_no_frontier_lane: input.includeNoFrontierLane,
+          ...(input.submissionIds !== undefined ? { submission_ids: input.submissionIds } : {}),
+          reason: input.reason,
+          actor,
+          ...(input.confirmation !== undefined ? { confirmation: input.confirmation } : {}),
         },
       }),
     ),

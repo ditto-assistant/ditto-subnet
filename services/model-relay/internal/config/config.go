@@ -121,9 +121,15 @@ type Config struct {
 type DittoRouterConfig struct {
 	Enabled          bool     // DITTO_ROUTER_UPSTREAM_ENABLED, default false
 	URL              string   // DITTO_ROUTER_UPSTREAM_URL, default https://inference.heyditto.ai/v1/chat/completions
-	APIKey           string   // DITTO_ROUTER_API_KEY; REQUIRED when Enabled (an owner-minted app endpoint key)
+	APIKey           string   // DITTO_ROUTER_API_KEY; REQUIRED when Enabled (unless seed-only with SeedAPIKey)
+	SeedURL          string   // DITTO_ROUTER_SEED_UPSTREAM_URL; optional override for the "seed" lane (defaults to URL)
+	SeedAPIKey       string   // DITTO_ROUTER_SEED_API_KEY; optional override for the "seed" lane (defaults to APIKey)
 	OnBehalfOfHeader string   // DITTO_ROUTER_ON_BEHALF_OF_HEADER, default X-Ditto-On-Behalf-Of
-	Lanes            []string // DITTO_ROUTER_LANES csv of {screener, competition}; default empty (nothing routed)
+	Lanes            []string // DITTO_ROUTER_LANES csv of {screener, competition, seed}; default empty (nothing routed)
+	// RequireSpendConsent gates Ditto Router routing on a link row whose OAuth
+	// grant includes credits:spend (user-billed endpoints). Default false keeps
+	// sponsor-billed attribution working for identity-only links.
+	RequireSpendConsent bool // DITTO_ROUTER_REQUIRE_SPEND_CONSENT, default false
 	// CompetitionAck is DITTO_ROUTER_COMPETITION_ACK and must equal
 	// CompetitionAckValue before "competition" may appear in Lanes.
 	CompetitionAck string
@@ -136,11 +142,32 @@ const CompetitionAckValue = "memories-off-locked-model"
 const (
 	DittoRouterLaneScreener    = "screener"
 	DittoRouterLaneCompetition = "competition"
+	DittoRouterLaneSeed        = "seed"
 )
+
+// SeedConfig returns the DittoRouterConfig to use for the dedicated POST /seed
+// lane, applying optional seed-specific URL and API key overrides.
+func (c DittoRouterConfig) SeedConfig() DittoRouterConfig {
+	out := c
+	if out.SeedURL != "" {
+		out.URL = out.SeedURL
+	}
+	if out.SeedAPIKey != "" {
+		out.APIKey = out.SeedAPIKey
+	}
+	return out
+}
 
 // RoutesLane reports whether the Ditto Router upstream is on for lane.
 func (c DittoRouterConfig) RoutesLane(lane string) bool {
-	if !c.Enabled || c.APIKey == "" {
+	if !c.Enabled {
+		return false
+	}
+	if lane == DittoRouterLaneSeed {
+		if c.SeedAPIKey == "" && c.APIKey == "" {
+			return false
+		}
+	} else if c.APIKey == "" {
 		return false
 	}
 	for _, l := range c.Lanes {
@@ -554,17 +581,27 @@ func loadDittoRouter(r *envReader) DittoRouterConfig {
 		}
 	}
 	cfg := DittoRouterConfig{
-		Enabled:          r.boolval("DITTO_ROUTER_UPSTREAM_ENABLED", false),
-		URL:              r.str("DITTO_ROUTER_UPSTREAM_URL", "https://inference.heyditto.ai/v1/chat/completions"),
-		APIKey:           r.str("DITTO_ROUTER_API_KEY", ""),
-		OnBehalfOfHeader: r.str("DITTO_ROUTER_ON_BEHALF_OF_HEADER", "X-Ditto-On-Behalf-Of"),
-		Lanes:            lanes,
-		CompetitionAck:   r.str("DITTO_ROUTER_COMPETITION_ACK", ""),
+		Enabled:             r.boolval("DITTO_ROUTER_UPSTREAM_ENABLED", false),
+		URL:                 r.str("DITTO_ROUTER_UPSTREAM_URL", "https://inference.heyditto.ai/v1/chat/completions"),
+		APIKey:              r.str("DITTO_ROUTER_API_KEY", ""),
+		SeedURL:             r.str("DITTO_ROUTER_SEED_UPSTREAM_URL", ""),
+		SeedAPIKey:          r.str("DITTO_ROUTER_SEED_API_KEY", ""),
+		OnBehalfOfHeader:    r.str("DITTO_ROUTER_ON_BEHALF_OF_HEADER", "X-Ditto-On-Behalf-Of"),
+		Lanes:               lanes,
+		RequireSpendConsent: r.boolval("DITTO_ROUTER_REQUIRE_SPEND_CONSENT", false),
+		CompetitionAck:      r.str("DITTO_ROUTER_COMPETITION_ACK", ""),
 	}
 	if !cfg.Enabled {
 		return cfg
 	}
-	if cfg.APIKey == "" {
+	seedOnly := len(cfg.Lanes) > 0
+	for _, lane := range cfg.Lanes {
+		if lane != DittoRouterLaneSeed {
+			seedOnly = false
+			break
+		}
+	}
+	if cfg.APIKey == "" && !(seedOnly && cfg.SeedAPIKey != "") {
 		r.fail("DITTO_ROUTER_API_KEY is required when DITTO_ROUTER_UPSTREAM_ENABLED is true")
 	}
 	// The same credential-boundary pin as the OpenRouter URLs: the relay
@@ -574,15 +611,21 @@ func loadDittoRouter(r *envReader) DittoRouterConfig {
 		u.Path != "/v1/chat/completions" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		r.fail("DITTO_ROUTER_UPSTREAM_URL must be Ditto's https .../v1/chat/completions, got %q", cfg.URL)
 	}
+	if cfg.SeedURL != "" {
+		if u, err := url.Parse(cfg.SeedURL); err != nil || u.Scheme != "https" || !dittoInferenceHost(u.Hostname()) ||
+			u.Path != "/v1/chat/completions" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			r.fail("DITTO_ROUTER_SEED_UPSTREAM_URL must be Ditto's https .../v1/chat/completions, got %q", cfg.SeedURL)
+		}
+	}
 	for _, lane := range cfg.Lanes {
 		switch lane {
-		case DittoRouterLaneScreener:
+		case DittoRouterLaneScreener, DittoRouterLaneSeed:
 		case DittoRouterLaneCompetition:
 			if cfg.CompetitionAck != CompetitionAckValue {
 				r.fail("DITTO_ROUTER_LANES includes competition; set DITTO_ROUTER_COMPETITION_ACK=%s to confirm the Router endpoint has memories off and a locked model", CompetitionAckValue)
 			}
 		default:
-			r.fail("DITTO_ROUTER_LANES has unknown lane %q (screener, competition)", lane)
+			r.fail("DITTO_ROUTER_LANES has unknown lane %q (screener, competition, seed)", lane)
 		}
 	}
 	if strings.TrimSpace(cfg.OnBehalfOfHeader) == "" {

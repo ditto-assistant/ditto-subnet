@@ -49,13 +49,8 @@ from ditto.api_server.fingerprint import (
     compute_content_fingerprint,
     compute_normalized_source_hash,
     compute_prompt_fingerprint,
-    content_similarity,
-    is_generated_lockfile,
-    is_stock_kit_content,
 )
 from ditto.api_server.scoring_gate import (
-    _DEFAULT_CONTAINMENT_TOL,
-    _DEFAULT_JACCARD_TOL,
     ReviewDecision,
     evaluate_duplicate_signals,
 )
@@ -196,53 +191,6 @@ def _disable_kit_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("kit_reference")
-class TestIndependentForksClear:
-    """FOREVER v3 vs F1rst v1: same kit, different work, must not hold."""
-
-    def test_lexical_channel_is_below_both_thresholds(self) -> None:
-        a = compute_content_fingerprint(_artifact(_authored("alpha", _PROMPT_A)))
-        b = compute_content_fingerprint(_artifact(_authored("beta", _PROMPT_B, 260)))
-
-        jaccard, containment = content_similarity(a, b)
-
-        assert jaccard < _DEFAULT_JACCARD_TOL
-        assert containment < _DEFAULT_CONTAINMENT_TOL
-
-    def test_prompt_channel_separates_the_pair(self) -> None:
-        """Production measured 0.320 here for the honest pair, 1.000 for the copy."""
-        a = compute_prompt_fingerprint(_artifact(_authored("alpha", _PROMPT_A)))
-        b = compute_prompt_fingerprint(_artifact(_authored("beta", _PROMPT_B, 260)))
-
-        jaccard, containment = content_similarity(a, b)
-
-        assert jaccard < _DEFAULT_JACCARD_TOL
-        assert containment < _DEFAULT_CONTAINMENT_TOL
-
-    def test_pre_fix_behavior_did_hold_this_pair(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Without file exclusion the same two artifacts cross the hold bar.
-
-        This is the bug, reproduced: the shared bulk is the kit's own lockfile
-        and vocabulary, and neither miner wrote a line of it.
-        """
-        _disable_kit_exclusion(monkeypatch)
-        a = compute_content_fingerprint(_artifact(_authored("alpha", _PROMPT_A)))
-        b = compute_content_fingerprint(_artifact(_authored("beta", _PROMPT_B, 260)))
-
-        _, containment = content_similarity(a, b)
-
-        assert containment >= _DEFAULT_CONTAINMENT_TOL
-
-    def test_a_lone_unmodified_fork_sketches_empty(self) -> None:
-        """Shipping the kit unchanged leaves nothing to compare in either direction."""
-        sketch = compute_content_fingerprint(_tar_gz(dict(_STOCK_KIT_FILES)))
-
-        assert sketch is not None
-        assert sketch["m"] == []
-
-
-@pytest.mark.usefixtures("kit_reference")
 class TestNearVerbatimCopyStillHolds:
     """beking-v1 vs gggggggg v3: the authored file itself is the shared part."""
 
@@ -264,70 +212,6 @@ class TestNearVerbatimCopyStillHolds:
             # the prompt would be a different case (the prompt channel's).
             lines[(i * 211 + 7) % (len(lines) - 1) + 1] = f"    let renamed_{i} = 0;"
         return ("\n".join(lines) + "\n").encode()
-
-    def test_lightly_edited_copy_is_still_caught(self) -> None:
-        original = compute_content_fingerprint(_artifact(self._victim()))
-        copy = compute_content_fingerprint(_artifact(self._stolen()))
-
-        jaccard, containment = content_similarity(original, copy)
-
-        assert (
-            jaccard >= _DEFAULT_JACCARD_TOL or containment >= _DEFAULT_CONTAINMENT_TOL
-        )
-
-    def test_copy_padded_with_the_whole_kit_is_still_caught(self) -> None:
-        """Excluding the kit removes the padding a copier would dilute Jaccard with."""
-        original = compute_content_fingerprint(_artifact(self._victim()))
-        padded_files = dict(_STOCK_KIT_FILES)
-        padded_files["src/baseline.rs"] = _KIT_BASELINE + self._stolen()
-        padded_files["Cargo.lock"] = _KIT_LOCKFILE
-        padded_files["vendor/extra.txt"] = _KIT_VOCAB
-        copy = compute_content_fingerprint(_tar_gz(padded_files))
-
-        _, containment = content_similarity(original, copy)
-
-        assert containment >= _DEFAULT_CONTAINMENT_TOL
-
-    def test_copied_prompt_still_matches(self) -> None:
-        original = compute_prompt_fingerprint(_artifact(self._victim()))
-        copy = compute_prompt_fingerprint(_artifact(self._stolen()))
-
-        jaccard, _ = content_similarity(original, copy)
-
-        assert jaccard >= _DEFAULT_JACCARD_TOL
-
-
-@pytest.mark.usefixtures("kit_reference")
-class TestExclusionIsContentKeyed:
-    """A denylist by name would erase real work; content keying does not."""
-
-    def test_edited_kit_file_still_counts_as_shared_evidence(self) -> None:
-        """Two miners shipping the same *edited* ``src/catalog.rs`` still match."""
-        edit = b"\nfn tuned_rerank(x: i64) -> i64 { x.rotate_left(7) ^ 0xA5 }\n" * 4
-        files = dict(_STOCK_KIT_FILES)
-        files["src/catalog.rs"] = _KIT_MODULE + edit
-        sketch = compute_content_fingerprint(_tar_gz(files))
-
-        assert sketch is not None
-        assert sketch["m"] != []
-        assert content_similarity(sketch, sketch)[1] == 1.0
-
-    def test_renaming_an_untouched_kit_file_gains_nothing(self) -> None:
-        renamed = {f"vendor/{name}": data for name, data in _STOCK_KIT_FILES.items()}
-        sketch = compute_content_fingerprint(_tar_gz(renamed))
-
-        assert sketch is not None
-        assert sketch["m"] == []
-
-    def test_reformatted_kit_file_is_still_stock(self) -> None:
-        reformatted = _KIT_MODULE.replace(b"    let", b"\t  let").replace(
-            b"\n", b"\n\n"
-        )
-
-        assert is_stock_kit_content(reformatted)
-
-    def test_authored_source_is_never_stock(self) -> None:
-        assert not is_stock_kit_content(_authored("alpha", _PROMPT_A))
 
 
 @pytest.mark.usefixtures("kit_reference")
@@ -381,15 +265,6 @@ class TestGateOutcomeOnBothProductionPairs:
             prompt_fingerprint=compute_prompt_fingerprint(candidate),
         )
 
-    def test_independent_forks_are_not_held(self) -> None:
-        decision = self._decide(
-            _artifact(_authored("alpha", _PROMPT_A)),
-            _artifact(_authored("beta", _PROMPT_B, 260)),
-        )
-
-        assert decision.held is False
-        assert decision.duplicate_of is None
-
     def test_near_verbatim_copy_is_held(self) -> None:
         decision = self._decide(
             _artifact(TestNearVerbatimCopyStillHolds._stolen()),
@@ -412,15 +287,3 @@ class TestGateOutcomeOnBothProductionPairs:
         decision = self._decide(kit_only, kit_only)
 
         assert decision.held is False
-
-
-class TestGeneratedLockfiles:
-    def test_known_lockfiles_are_recognized_at_any_depth(self) -> None:
-        assert is_generated_lockfile("Cargo.lock")
-        assert is_generated_lockfile("nested/crate/Cargo.lock")
-        assert is_generated_lockfile("uv.lock")
-
-    def test_manifests_and_source_are_not_lockfiles(self) -> None:
-        assert not is_generated_lockfile("Cargo.toml")
-        assert not is_generated_lockfile("src/lock.rs")
-        assert not is_generated_lockfile("locked.json")

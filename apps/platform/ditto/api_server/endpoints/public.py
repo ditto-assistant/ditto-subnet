@@ -1716,6 +1716,7 @@ def _health_reasons(
     scorer_reasons: list[str],
     bench_reason: str | None = None,
     memory_reason: str | None = None,
+    source_free_reason: str | None = None,
 ) -> list[str]:
     """Human-readable labels explaining a non-healthy fleet badge.
 
@@ -1729,6 +1730,9 @@ def _health_reasons(
         # First, because it is the reason the validator earns nothing: every other
         # label describes a validator that is at least in the running.
         reasons.append(bench_reason)
+    if source_free_reason is not None:
+        # Same class: refused every new ticket while source-free is enforced.
+        reasons.append(source_free_reason)
     if memory_reason is not None:
         # Equally final: a host that fits no harness earns nothing either.
         reasons.append(memory_reason)
@@ -5700,6 +5704,7 @@ def _validator_heartbeats_response(
     lease_inference_activity: Mapping[LeaseSlotKey, LeaseInferenceActivity]
     | None = None,
     sandbox_memory_limit_mib: int | None = None,
+    require_source_free_screened_images: bool = False,
 ) -> PublicValidatorHeartbeatsResponse:
     """Reconcile platform leases and signed heartbeat claims without conflating them.
 
@@ -5936,6 +5941,26 @@ def _validator_heartbeats_response(
         )
         memory_note = memory.note() if memory is not None else None
         memory_admits_nothing = memory is not None and memory.admitted_slots == 0
+        scorer_benchmarks = (
+            capabilities.scorer_benchmarks if capabilities is not None else None
+        )
+        scorer_benchmarks_status = (
+            scorer_benchmarks.status if scorer_benchmarks is not None else None
+        )
+        source_free_screened_images = bool(
+            scorer_benchmarks is not None
+            and scorer_benchmarks.status == "fresh_verified"
+            and scorer_benchmarks.source_free_screened_images is True
+        )
+        source_free_blocked = (
+            require_source_free_screened_images and not source_free_screened_images
+        )
+        source_free_reason = (
+            "source-free screened images required "
+            "(scorer does not advertise fresh_verified source_free_screened_images)"
+            if source_free_blocked
+            else None
+        )
         entries.append(
             PublicValidatorHeartbeat(
                 validator_hotkey=row.validator_hotkey,
@@ -6023,6 +6048,7 @@ def _validator_heartbeats_response(
                     "critical"
                     if scorer_liveness == "not_serving"
                     or bench_serviceability != "serving"
+                    or source_free_blocked
                     or memory_admits_nothing
                     else (
                         "warning"
@@ -6047,8 +6073,11 @@ def _validator_heartbeats_response(
                         protocol_version=row.protocol_version,
                     ),
                     memory_reason=memory_note if memory_admits_nothing else None,
+                    source_free_reason=source_free_reason,
                 ),
                 bench_serviceability=bench_serviceability,
+                source_free_screened_images=source_free_screened_images,
+                scorer_benchmarks_status=scorer_benchmarks_status,
                 system_metrics=metrics,
                 host_specs=host_specs,
                 capabilities=capabilities,
@@ -6069,9 +6098,22 @@ def _validator_heartbeats_response(
         ),
         reported_count=len(entries),
         online_count=sum(entry.online for entry in entries),
+        serving_count=sum(entry.bench_serviceability == "serving" for entry in entries),
+        source_free_serving_count=sum(
+            entry.bench_serviceability == "serving"
+            and entry.source_free_screened_images
+            for entry in entries
+        ),
+        require_source_free_screened_images=require_source_free_screened_images,
         sandbox_memory_limit_mib=sandbox_memory_limit_mib,
         validators=entries,
     )
+
+
+def _require_source_free_screened_images(app_state: Any) -> bool:
+    config = getattr(app_state, "config", None)
+    compatibility = getattr(config, "validator_compatibility", None)
+    return bool(getattr(compatibility, "require_source_free_screened_images", False))
 
 
 async def load_validator_fleet(
@@ -6093,6 +6135,7 @@ async def load_validator_fleet(
             session, now=now
         )
     assignments = await list_active_validator_assignments(session, now=now)
+    require_source_free = _require_source_free_screened_images(app_state)
     return _validator_heartbeats_response(
         rows=await list_validator_heartbeats(session),
         assignments=assignments,
@@ -6114,6 +6157,7 @@ async def load_validator_fleet(
         sandbox_memory_limit_mib=await _live_sandbox_memory_limit_mib(
             app_state, session
         ),
+        require_source_free_screened_images=require_source_free,
     )
 
 
@@ -6954,6 +6998,13 @@ async def queue_preview_for_rows(
     so a fix landed for one of them cannot miss the other -- which is exactly
     how the operations board kept ranking a stranded previous-generation
     backlog at the head of the queue after ``/activity`` had been corrected.
+
+    While a forward benchmark rollout is collecting ahead of ``bench_version``
+    (``open_rollout.desired_version > bench_version``), validators lease
+    desired-version submissions first and those submissions only hold a
+    ``desired_version`` dataset. Preview against the open rollout's target
+    version so fresh desired-era submissions are not falsely badged
+    ``not_leasable`` ("Not queued") behind pre-rollout source-backfill rows.
     """
     waiting = (
         waiting_agent_ids
@@ -6962,19 +7013,40 @@ async def queue_preview_for_rows(
     )
     if not waiting:
         return {}
+    collecting_rollout = await open_rollout(session)
+    if (
+        collecting_rollout is not None
+        and collecting_rollout.desired_version > bench_version
+    ):
+        preview_version = collecting_rollout.desired_version
+        preview_rollout: BenchmarkRollout | None = collecting_rollout
+        (
+            preview_continuation_floor,
+            preview_provisional_floor,
+        ) = await get_score_priority_floors(
+            session,
+            bench_version=preview_version,
+            now=now,
+            active_version=bench_version,
+        )
+    else:
+        preview_version = bench_version
+        preview_rollout = rollout
+        preview_continuation_floor = score_continuation_floor
+        preview_provisional_floor = provisional_contender_floor
     return await preview_queue_order(
         session,
-        bench_version=bench_version,
+        bench_version=preview_version,
         now=now,
         agent_ids=waiting,
-        score_continuation_floor=score_continuation_floor,
-        provisional_contender_floor=provisional_contender_floor,
-        rollout=rollout,
+        score_continuation_floor=preview_continuation_floor,
+        provisional_contender_floor=preview_provisional_floor,
+        rollout=preview_rollout,
         previous_generation_agent_ids=await prev_generation_agent_ids(
             session,
-            bench_version=bench_version,
+            bench_version=preview_version,
             agent_ids=waiting,
-            rollout=rollout,
+            rollout=preview_rollout,
         ),
     )
 
@@ -8390,9 +8462,14 @@ async def operations(
             request.app.state, session
         ),
         # The dashboard reads the fleet from this snapshot, not /validators, so
-        # it needs the same cap for its memory-limited slots and fix path.
+        # it needs the same cap for its memory-limited slots and fix path, plus
+        # the live source-free enforcement flag so blocked validators never read
+        # healthy on the dashboard.
         sandbox_memory_limit_mib=await _live_sandbox_memory_limit_mib(
             request.app.state, session
+        ),
+        require_source_free_screened_images=_require_source_free_screened_images(
+            request.app.state
         ),
     )
     rows_by_agent = {row.agent.agent_id: row for row in activity_rows}

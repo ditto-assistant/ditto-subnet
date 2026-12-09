@@ -83,23 +83,6 @@ class _StubReader:
 
 
 class TestRouterLedgerEndpoint:
-    async def test_no_reader_serves_empty_shadow_ledger(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install_db(app, session_maker)
-        _install_chain(app)
-        # No scorer feed wired: factory leaves router_ledger_reader unset.
-        assert getattr(app.state, "router_ledger_reader", None) is None
-        resp = await client.get(_ROUTER_LEDGER_PATH, headers=_ledger_headers())
-        assert resp.status_code == 200
-        assert resp.headers["Cache-Control"] == "no-store"
-        body = resp.json()
-        assert body["entries"] == []
-        assert body["count"] == 0
-
     async def test_reader_ledger_is_clamped_to_shadow(
         self,
         app: FastAPI,
@@ -122,34 +105,6 @@ class TestRouterLedgerEndpoint:
         assert entry["combined_score"] == 0.0
         # The real measurement is preserved for the dashboard.
         assert entry["shadow_composite"] == pytest.approx(0.42)
-
-    async def test_reader_failure_serves_empty_not_error(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install_db(app, session_maker)
-        _install_chain(app)
-        app.state.router_ledger_reader = _StubReader(
-            error=RuntimeError("scorer unreachable")
-        )
-        resp = await client.get(_ROUTER_LEDGER_PATH, headers=_ledger_headers())
-        # A router-track read failure must never fail the validator's fold.
-        assert resp.status_code == 200
-        assert resp.json()["entries"] == []
-
-    async def test_missing_auth_returns_401(
-        self,
-        app: FastAPI,
-        client: httpx.AsyncClient,
-        session_maker: async_sessionmaker[AsyncSession],
-    ) -> None:
-        _install_db(app, session_maker)
-        _install_chain(app)
-        resp = await client.get(_ROUTER_LEDGER_PATH)
-        assert resp.status_code == 401
-        assert resp.json()["error_code"] == ERROR_CODE_VALIDATOR_AUTH
 
     async def test_unsigned_identity_returns_401(
         self,

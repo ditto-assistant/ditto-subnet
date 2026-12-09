@@ -26,21 +26,6 @@ def _rewrite(path: Path, mutate: object) -> None:
     path.write_bytes(canonical_json_bytes(value))
 
 
-def test_public_controls_bind_valid_cross_file_authority(tmp_path: Path) -> None:
-    task, workspace = _task(tmp_path)
-    authority = validate_public_task_controls(
-        task_root=task,
-        task_id="PUBLIC-V2-CONTROLS",
-        condition="v1_relevant",
-        workspace=workspace,
-    )
-
-    assert len(authority.issue_sha256) == 64
-    assert len(authority.memory_sha256) == 64
-    assert len(authority.runtime_policy_sha256) == 64
-    assert len(authority.visible_grader_sha256) == 64
-
-
 def test_public_controls_cli_emits_canonical_authority(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

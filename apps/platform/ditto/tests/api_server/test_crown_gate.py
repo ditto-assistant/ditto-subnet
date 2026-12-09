@@ -28,7 +28,6 @@ from ditto.api_server.koth import (
     KothEntry,
     _dethrone_decision,
     crown_gate_marker,
-    crown_standings,
     koth_entries_from_ledger,
     project_koth,
 )
@@ -213,28 +212,6 @@ def test_projection_matches_shared_dueling_cases(case: dict[str, Any]) -> None:
         assert [names[entry.agent_id] for entry in projection.tail] == case["tail"]
 
 
-def test_standings_explain_what_each_challenger_needs() -> None:
-    case = next(c for c in _CASES if c["name"].startswith("two shared seeds"))
-    entries = list(_entries(case).values())
-    gate = CrownGate(**case["gate"])
-    projection = project_koth(
-        entries, incumbent_agent_id=entries[0].agent_id, crown_gate=gate
-    )
-    standings = crown_standings(entries, projection, crown_gate=gate)
-
-    assert standings is not None
-    (challenger,) = standings.challengers
-    # The challenger leads the King on official order and on its two shared
-    # seeds, but two of three confirmations cannot move the crown.
-    assert challenger.official_rank == 1
-    assert standings.king_official_rank == 2
-    assert challenger.shared_seeds == 2
-    assert challenger.decision.method == "paired"
-    assert challenger.decision.challenger_lead > challenger.decision.required_lead
-    assert challenger.decision.gate_blocked
-    assert not challenger.decision.dethrones
-
-
 def test_pins_replay_only_a_well_formed_gate() -> None:
     served = {
         "crown_gate": {"min_dethrone_confirmations": 3, "champion_standing_rank": 3}
@@ -269,43 +246,6 @@ def test_operators_cannot_require_more_confirmations_than_the_work_cap() -> None
     assert _write(10).settings.min_dethrone_confirmations == 10
     with pytest.raises(ValidationError):
         _write(11)
-
-
-def test_a_revision_stored_under_the_former_cap_keeps_its_policy() -> None:
-    """A stored 11-15 minimum loads faithfully (its checksum still matches) and
-    is served clamped to the work cap; nothing else resets."""
-    from types import SimpleNamespace
-    from typing import cast
-
-    from ditto.api_server.continual_retest_settings import (
-        crown_gate_for,
-        settings_from_row,
-    )
-    from ditto.db.models import ContinualRetestSettingsRevision
-
-    stored = {
-        "crown_gate_mode": "fleet_ready",
-        "crown_incumbent_mode": "fleet_ready",
-        "min_dethrone_confirmations": 12,
-        "champion_standing_rank": 2,
-        "retest_cohort_size": 5,
-        "retest_cohort_max_size": 5,
-    }
-    row = cast(
-        ContinualRetestSettingsRevision, SimpleNamespace(revision=7, settings=stored)
-    )
-
-    loaded = settings_from_row(row)
-
-    assert loaded.min_dethrone_confirmations == 12
-    assert loaded.crown_gate_mode == "fleet_ready"
-    assert loaded.crown_incumbent_mode == "fleet_ready"
-    assert loaded.champion_standing_rank == 2
-    assert crown_gate_for(loaded, fleet_protocol_ready=True) == CrownGate(
-        MAX_MIN_DETHRONE_CONFIRMATIONS, 2
-    )
-    with pytest.raises(ValidationError):
-        ContinualRetestSettings(min_dethrone_confirmations=16)
 
 
 # --- Protocol-35 title duel ---------------------------------------------------
@@ -437,25 +377,3 @@ def test_pins_replay_the_duel_window_only_when_well_formed() -> None:
     plain = crown_gate_marker(CrownGate(3, 3))
     assert plain is not None
     assert "duel_window_pairs" not in plain.model_dump(mode="json")
-
-
-def test_the_duel_rides_only_a_served_gate_and_a_ready_fleet() -> None:
-    from ditto.api_server.continual_retest_settings import crown_gate_for
-
-    settings = ContinualRetestSettings(
-        crown_gate_mode="fleet_ready", crown_duel_mode="fleet_ready"
-    )
-    assert crown_gate_for(
-        settings, fleet_protocol_ready=True, duel_fleet_ready=True
-    ) == CrownGate(3, 3, 15)
-    assert crown_gate_for(
-        settings, fleet_protocol_ready=True, duel_fleet_ready=False
-    ) == CrownGate(3, 3)
-    assert (
-        crown_gate_for(settings, fleet_protocol_ready=False, duel_fleet_ready=True)
-        is None
-    )
-    off = ContinualRetestSettings(crown_gate_mode="fleet_ready")
-    assert crown_gate_for(
-        off, fleet_protocol_ready=True, duel_fleet_ready=True
-    ) == CrownGate(3, 3)

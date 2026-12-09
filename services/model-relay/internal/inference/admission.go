@@ -128,6 +128,8 @@ type beginResult struct {
 	// ticketPurpose is the locked ticket's purpose ("" when the row was
 	// missing). It selects only the scored provider-routing canary.
 	ticketPurpose string
+	// seedOnBehalfOf is the verified Ditto user id for miner-billed seed_chat.
+	seedOnBehalfOf string
 	// costCeilingWouldDecline: a shadow cost ceiling would have refused this
 	// admission. The grant counter rides the admission transaction; the
 	// Prometheus counter is published by recordAdmissionCommitted only after
@@ -413,10 +415,55 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 		}
 		return decline(relayhttp.DeclineTokenBudgetExhausted)
 	}
-	// Step 13a: dedicated seeding-lane hard dollar cap ($0.50/run, SN-508).
-	// Declines only seed_chat calls with 4110 and never exhausts the grant.
-	if p.kind == kindSeedChat && seedCostCeilingReached(&grant) {
-		return decline(relayhttp.DeclineCostCeilingExhausted)
+	// Step 13a: dedicated seeding-lane hard dollar cap ($0.50/run, SN-508),
+	// miner balance exhaustion short-circuit (HTTP 402 / 4111), live link &
+	// spend-consent check, and rolling 24h miner daily spend cap. Never
+	// exhausts the grant for live QA.
+	var seedOnBehalfOf string
+	if p.kind == kindSeedChat {
+		if grant.SeedBalanceExhaustedAt.Valid {
+			return decline(relayhttp.DeclineSeedBalanceExhausted)
+		}
+		if seedCostCeilingReached(&grant) {
+			return decline(relayhttp.DeclineCostCeilingExhausted)
+		}
+		if grant.SeedBillingMode == seedBillingModeMinerDitto {
+			if !grant.SeedBillingDittoUserID.Valid || grant.SeedBillingDittoUserID.String == "" {
+				return decline(relayhttp.DeclineSeedBalanceExhausted)
+			}
+			link, lerr := q.GetActiveMinerDittoLinkForAgent(ctx, grant.AgentID)
+			if lerr != nil && !errors.Is(lerr, pgx.ErrNoRows) {
+				return nil, nil, lerr
+			}
+			if lerr != nil || link.DittoUserID != grant.SeedBillingDittoUserID.String || !link.CreditsSpendEnabled {
+				return decline(relayhttp.DeclineSeedBalanceExhausted)
+			}
+			seedOnBehalfOf = link.DittoUserID
+			settings, serr := q.GetMinerSeedBillingSettings(ctx, seedOnBehalfOf)
+			if serr != nil && !errors.Is(serr, pgx.ErrNoRows) {
+				return nil, nil, serr
+			}
+			if serr == nil {
+				if settings.PerRunCapMicrousd <= 0 {
+					return decline(relayhttp.DeclineCostCeilingExhausted)
+				}
+				if settings.DailyCapMicrousd.Valid {
+					if settings.DailyCapMicrousd.Int64 <= 0 {
+						return decline(relayhttp.DeclineCostCeilingExhausted)
+					}
+					spent24h, spErr := q.SumMinerBilledSeedSpendSince(ctx, postgres.SumMinerBilledSeedSpendSinceParams{
+						DittoUserID: seedOnBehalfOf,
+						Since:       pgTime(p.now.Add(-24 * time.Hour)),
+					})
+					if spErr != nil {
+						return nil, nil, spErr
+					}
+					if spent24h >= settings.DailyCapMicrousd.Int64 {
+						return decline(relayhttp.DeclineCostCeilingExhausted)
+					}
+				}
+			}
+		}
 	}
 	// Step 13b: the run's cost ceiling (#3271), over QA lanes, from settled
 	// ledger cost only: the call that crossed it was allowed to finish and is
@@ -605,6 +652,7 @@ func beginInferenceRequest(ctx context.Context, tx pgx.Tx, q *postgres.Queries, 
 	}
 	return &beginResult{
 		grant: grant, request: request, ticketPurpose: purpose,
+		seedOnBehalfOf:          seedOnBehalfOf,
 		costCeilingWouldDecline: wouldDecline, kind: p.kind,
 	}, nil, nil
 }

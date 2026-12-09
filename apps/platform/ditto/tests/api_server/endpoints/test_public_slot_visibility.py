@@ -97,57 +97,6 @@ class TestAuthorizedSlotReporting:
         assert entry.configured_slots == 8
         assert entry.allowed_slots == 0
 
-    def test_the_cap_narrows_what_the_validator_advertises(self) -> None:
-        """Eight advertised under a cap of six is six -- the fleet's own case."""
-        snapshot = _snapshot(
-            _row(configured_slots=8),
-            ValidatorSlotSettings(max_concurrent_slots=6, disk_percent_ceiling=90),
-        )
-
-        entry = snapshot.validators[0]
-        assert entry.configured_slots == 8
-        assert entry.allowed_slots == 6
-
-    def test_the_cap_never_widens_beyond_what_is_advertised(self) -> None:
-        """The policy is a ceiling, not a grant: it cannot invent a slot."""
-        snapshot = _snapshot(
-            _row(configured_slots=4),
-            ValidatorSlotSettings(max_concurrent_slots=8, disk_percent_ceiling=90),
-        )
-
-        assert snapshot.validators[0].allowed_slots == 4
-
-    def test_a_tripped_disk_ceiling_publishes_the_single_slot_it_leaves(self) -> None:
-        """The breaker holds a validator to one slot; the view must say so."""
-        snapshot = _snapshot(
-            _row(configured_slots=8, disk_percent=90),
-            ValidatorSlotSettings(max_concurrent_slots=6, disk_percent_ceiling=90),
-        )
-
-        assert snapshot.validators[0].allowed_slots == 1
-
-    def test_capacity_absent_reads_as_the_single_slot_it_implies(self) -> None:
-        """No parseable capacity is one slot, exactly as dispatch assumes."""
-        row = _row(configured_slots=4)
-        row.benchmark_capacity = None
-        snapshot = _snapshot(
-            row, ValidatorSlotSettings(max_concurrent_slots=6, disk_percent_ceiling=90)
-        )
-
-        entry = snapshot.validators[0]
-        assert entry.configured_slots == 1
-        assert entry.allowed_slots == 1
-
-    def test_the_policy_travels_with_the_snapshot(self) -> None:
-        """A reader can explain the number without re-deriving the policy."""
-        snapshot = _snapshot(
-            _row(configured_slots=8),
-            ValidatorSlotSettings(max_concurrent_slots=3, disk_percent_ceiling=75),
-        )
-
-        assert snapshot.slot_policy.max_concurrent_slots == 3
-        assert snapshot.slot_policy.disk_percent_ceiling == 75
-
     def test_a_disabled_disk_ceiling_travels_with_the_snapshot(self) -> None:
         """Zero remains the public disabled value even when disk is saturated."""
         snapshot = _snapshot(

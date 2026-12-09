@@ -6,11 +6,13 @@ its columns has its exact pinned archive published. Publishing is part of the
 contract (season open refuses ``disclosure = never``). For one pinned
 submission:
 
-``release_at = max(revealed_at of the last season that pinned it,
+``release_at = max(revealed_at of the first season that pinned it,
 closed_at of the first season that pinned it + embargo_hours)``
 
 so a generator that holds a column for a long time still becomes auditable
-once the embargo runs out after its first season. :func:`sync_generator_source_releases`
+once the embargo runs out after its first season, even while it remains pinned
+in later open seasons (whose own ``secret_s`` and slice seeds stay private
+until those seasons reveal). :func:`sync_generator_source_releases`
 recomputes every row on each season tick and marks a row released the first
 tick at or after ``release_at`` while the source release policy publishes.
 The public default generator is already public and never gets a row; it is
@@ -59,14 +61,14 @@ MAX_PRUNED_SLICES_PER_TICK = 500
 def release_time(
     *,
     first_closed_at: datetime | None,
-    last_revealed_at: datetime | None,
+    first_revealed_at: datetime | None,
     embargo_hours: int,
 ) -> datetime | None:
-    """``max(last reveal, first close + embargo)``, or None while either is
+    """``max(first reveal, first close + embargo)``, or None while either is
     unknown."""
-    if first_closed_at is None or last_revealed_at is None:
+    if first_closed_at is None or first_revealed_at is None:
         return None
-    return max(last_revealed_at, first_closed_at + timedelta(hours=embargo_hours))
+    return max(first_revealed_at, first_closed_at + timedelta(hours=embargo_hours))
 
 
 async def sync_generator_source_releases(
@@ -125,7 +127,7 @@ async def sync_generator_source_releases(
         first, last = history[0], history[-1]
         release_at = release_time(
             first_closed_at=first.closed_at,
-            last_revealed_at=last.revealed_at,
+            first_revealed_at=first.revealed_at,
             embargo_hours=policy.embargo_hours,
         )
         row = existing.get(submission_id)

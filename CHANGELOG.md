@@ -2,6 +2,354 @@
 
 <!-- version list -->
 
+## v0.529.0 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Release generator sources on first-season embargo
+  ([#3729](https://github.com/ditto-assistant/ditto-subnet/pull/3729),
+  [`fad81aa`](https://github.com/ditto-assistant/ditto-subnet/commit/fad81aa5c59df86b9e1bb0c8d6e3cad89df7cb10))
+
+- **scorer**: Drop timed-out tool cases and identity placeholder at v20
+  ([#3695](https://github.com/ditto-assistant/ditto-subnet/pull/3695),
+  [`2abf770`](https://github.com/ditto-assistant/ditto-subnet/commit/2abf77004fc0f9cf4e3a5ba6643cbddd043346dd))
+
+- **starter-kit**: Match the validator's claim-span normaliser in local gate replay
+  ([#2837](https://github.com/ditto-assistant/ditto-subnet/pull/2837),
+  [`a5d0477`](https://github.com/ditto-assistant/ditto-subnet/commit/a5d04774ecd30847aa804d3c82e313946f40afa2))
+
+### Features
+
+- **platform,backroom**: Flag slow and lease-dropping validators
+  ([#3696](https://github.com/ditto-assistant/ditto-subnet/pull/3696),
+  [`b76fc4c`](https://github.com/ditto-assistant/ditto-subnet/commit/b76fc4ce0451081d4338a010e684d8faf9e6adc4))
+
+
+## v0.528.5 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Refresh expired-season scores when an agent finalizes across a 3-season gap
+  ([#3728](https://github.com/ditto-assistant/ditto-subnet/pull/3728),
+  [`861e7d8`](https://github.com/ditto-assistant/ditto-subnet/commit/861e7d8be738dec7bf2eb6b64e1991fe4f987ef2))
+
+
+## v0.528.4 (2026-12-08)
+
+### Performance Improvements
+
+- **dueling**: Pre-skip promoted pending rotation slices and make priority promotion atomic
+  ([#3727](https://github.com/ditto-assistant/ditto-subnet/pull/3727),
+  [`0487540`](https://github.com/ditto-assistant/ditto-subnet/commit/0487540d72585e2ad0ba272b65e08420da238135))
+
+
+## v0.528.3 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Prioritize live slice leases, eliminate rotation head-of-line blocking, and prewarm
+  rotation retests ([#3726](https://github.com/ditto-assistant/ditto-subnet/pull/3726),
+  [`74b30a2`](https://github.com/ditto-assistant/ditto-subnet/commit/74b30a2f8796da035f691b0de3e167c7baf7daaf))
+
+### Performance Improvements
+
+- **aws-fast-executor**: Enable vLLM Triton GatedDeltaNet kernel in CPM server
+  ([#3725](https://github.com/ditto-assistant/ditto-subnet/pull/3725),
+  [`227b79c`](https://github.com/ditto-assistant/ditto-subnet/commit/227b79c815b32d16fb52c2964e8a20dadb34e695))
+
+
+## v0.528.2 (2026-12-08)
+
+### Bug Fixes
+
+- **dueling**: Eliminate 26x pack-validation bottleneck, closed-season slice deadlock, and
+  empty-board rotation ([#3724](https://github.com/ditto-assistant/ditto-subnet/pull/3724),
+  [`e9ffbdc`](https://github.com/ditto-assistant/ditto-subnet/commit/e9ffbdc6943402588e5c0e0b7918e0091deb46e1))
+
+
+## v0.528.1 (2026-12-07)
+
+### Performance Improvements
+
+- **scoring**: Parallelize challenge-scorer and pre-warm dueling slices
+  ([#3720](https://github.com/ditto-assistant/ditto-subnet/pull/3720),
+  [`6729517`](https://github.com/ditto-assistant/ditto-subnet/commit/672951724613a596d74bbecd2d67fb7c611c0513))
+
+
+## v0.528.0 (2026-12-07)
+
+### Bug Fixes
+
+- **challenge**: Disable HTML escaping in dataset encoding and restore v13 contract vector tests
+  ([#3719](https://github.com/ditto-assistant/ditto-subnet/pull/3719),
+  [`145075b`](https://github.com/ditto-assistant/ditto-subnet/commit/145075bd3a72fa30b15f0b95f6ce6a5b30c76168))
+
+### Chores
+
+- **tests**: Prune redundant and dead tests across subnet suites
+  ([#3718](https://github.com/ditto-assistant/ditto-subnet/pull/3718),
+  [`7be875d`](https://github.com/ditto-assistant/ditto-subnet/commit/7be875d5b1389ceb7bd43d216b1b91959a776d5c))
+
+### Features
+
+- **aws-fast-executor**: Upgrade CPM span packer to v2-r16-warm
+  ([#3717](https://github.com/ditto-assistant/ditto-subnet/pull/3717),
+  [`b7a94ba`](https://github.com/ditto-assistant/ditto-subnet/commit/b7a94baa0294b6a68756791214fa1d595dba26a5))
+
+
+## v0.527.0 (2026-12-05)
+
+### Bug Fixes
+
+- **screener**: Retry transient Platform faults on post-claim artifact, lineage, revision, and
+  receipt calls ([#3707](https://github.com/ditto-assistant/ditto-subnet/pull/3707),
+  [`7228644`](https://github.com/ditto-assistant/ditto-subnet/commit/7228644116915775beb4829bed4d8cfc5fe9cbf5))
+
+### Features
+
+- **infra**: Serve DocPointer v2 (4B) and Tools Head v2 (0.6B) on aws-fast-executor
+  ([#3706](https://github.com/ditto-assistant/ditto-subnet/pull/3706),
+  [`7b84ab1`](https://github.com/ditto-assistant/ditto-subnet/commit/7b84ab1e78788b8649f25c2856770e5b07280f6e))
+
+
+## v0.526.2 (2026-12-05)
+
+### Bug Fixes
+
+- **platform**: Prefer ready dueling slices in active and fresh queue dispatch
+  ([#3704](https://github.com/ditto-assistant/ditto-subnet/pull/3704),
+  [`30de652`](https://github.com/ditto-assistant/ditto-subnet/commit/30de65230c139a79f8c195f4bff016ff8f52b373))
+
+### Documentation
+
+- Add SN118 product-harvest Wave 3 addendum (2026-12-05)
+  ([#3705](https://github.com/ditto-assistant/ditto-subnet/pull/3705),
+  [`895cc31`](https://github.com/ditto-assistant/ditto-subnet/commit/895cc31b5402963842c1398b8cdb7b455ef22132))
+
+
+## v0.526.1 (2026-12-05)
+
+### Bug Fixes
+
+- **platform**: Coalesce efficiency watermark checks, fix multi-era transcript 500, and prefer ready
+  dueling slices ([#3703](https://github.com/ditto-assistant/ditto-subnet/pull/3703),
+  [`5a6c7e7`](https://github.com/ditto-assistant/ditto-subnet/commit/5a6c7e7f0e4172de23cf09aa1eb97d310be6a7e7))
+
+
+## v0.526.0 (2026-12-05)
+
+### Documentation
+
+- **research**: Add SN118 local-model product bridge contract [DITTO-3569]
+  ([#3701](https://github.com/ditto-assistant/ditto-subnet/pull/3701),
+  [`8dbfd79`](https://github.com/ditto-assistant/ditto-subnet/commit/8dbfd799c773007d9eefeee55cec53ee56b52985))
+
+### Features
+
+- **inference**: Add miner-billed POST /seed via linked Ditto credits (SN-508)
+  ([#3702](https://github.com/ditto-assistant/ditto-subnet/pull/3702),
+  [`51f13e7`](https://github.com/ditto-assistant/ditto-subnet/commit/51f13e78c522d503faa74f243164f3e3a58a569d))
+
+
+## v0.525.3 (2026-12-05)
+
+### Bug Fixes
+
+- **platform**: Preview validator queue against open rollout desired version instead of active
+  version ([#3700](https://github.com/ditto-assistant/ditto-subnet/pull/3700),
+  [`7c964aa`](https://github.com/ditto-assistant/ditto-subnet/commit/7c964aadec45aac59d88c5b3817cf5c6b21486e2))
+
+
+## v0.525.2 (2026-12-05)
+
+### Bug Fixes
+
+- **backroom,platform**: Preserve dueling_season in rollout control schema and prioritize public
+  default generator qualification
+  ([#3699](https://github.com/ditto-assistant/ditto-subnet/pull/3699),
+  [`d65911e`](https://github.com/ditto-assistant/ditto-subnet/commit/d65911e1a94a3543a36989fc518b1ef566f7420a))
+
+
+## v0.525.1 (2026-12-05)
+
+### Bug Fixes
+
+- **platform,backroom**: Fail fast on dueling leases before dataset generation and accept v14
+  verification receipts ([#3698](https://github.com/ditto-assistant/ditto-subnet/pull/3698),
+  [`510456c`](https://github.com/ditto-assistant/ditto-subnet/commit/510456c9eb8cc5cb8730024a084ab85f2e596e5a))
+
+
+## v0.525.0 (2026-12-04)
+
+### Bug Fixes
+
+- **infra**: Doc pointer review follow-ups
+  ([#3682](https://github.com/ditto-assistant/ditto-subnet/pull/3682),
+  [`9224683`](https://github.com/ditto-assistant/ditto-subnet/commit/9224683fc2b2b69cfc991d6538ebb162d1dc8cd8))
+
+### Chores
+
+- **infra**: Clear fast executor termination protection for its replacement
+  ([#3683](https://github.com/ditto-assistant/ditto-subnet/pull/3683),
+  [`e56eb85`](https://github.com/ditto-assistant/ditto-subnet/commit/e56eb8561224253d27aadbaf0c6cc2cf07fd1f5b))
+
+- **infra**: Take the fast executor down for its doc pointer replacement
+  ([#3684](https://github.com/ditto-assistant/ditto-subnet/pull/3684),
+  [`801eeae`](https://github.com/ditto-assistant/ditto-subnet/commit/801eeaeee51abe8366a8a96a7c45da43833b3058))
+
+### Features
+
+- **infra**: Bring the fast executor back with the doc pointer server
+  ([#3685](https://github.com/ditto-assistant/ditto-subnet/pull/3685),
+  [`08e3fae`](https://github.com/ditto-assistant/ditto-subnet/commit/08e3faea6e5644cd909f2f612aedfe7dda91277b))
+
+- **infra**: Serve the doc pointer encoders on the fast executor and pull models anonymously
+  ([#3681](https://github.com/ditto-assistant/ditto-subnet/pull/3681),
+  [`f350fc5`](https://github.com/ditto-assistant/ditto-subnet/commit/f350fc5b798a6a7e110e34045f48b030f3f925b3))
+
+- **platform,backroom**: Dry-run SN117 gamma-route reserve controller
+  ([#3694](https://github.com/ditto-assistant/ditto-subnet/pull/3694),
+  [`67610c8`](https://github.com/ditto-assistant/ditto-subnet/commit/67610c8ab0c942ebbb87055e5683e0ddb415e2a7))
+
+
+## v0.524.0 (2026-12-03)
+
+### Features
+
+- **platform,backroom**: Bounded re-selection for broken-oracle datasets
+  ([#3679](https://github.com/ditto-assistant/ditto-subnet/pull/3679),
+  [`89116dd`](https://github.com/ditto-assistant/ditto-subnet/commit/89116ddd741ea3b2074949a79097737ecc151fab))
+
+
+## v0.523.2 (2026-12-03)
+
+### Bug Fixes
+
+- **screener,platform,backroom**: Auto-retry executor isolation failures
+  ([#3677](https://github.com/ditto-assistant/ditto-subnet/pull/3677),
+  [`ae861ef`](https://github.com/ditto-assistant/ditto-subnet/commit/ae861ef0bd377ab4b134bf541dd45fda33172550))
+
+
+## v0.523.1 (2026-12-02)
+
+### Bug Fixes
+
+- **platform**: Exempt continuous same-lineage submissions in copy gate
+  ([#3678](https://github.com/ditto-assistant/ditto-subnet/pull/3678),
+  [`2360da4`](https://github.com/ditto-assistant/ditto-subnet/commit/2360da4ec29d8a91c21b3d203e98c731dad87dce))
+
+
+## v0.523.0 (2026-12-02)
+
+### Features
+
+- **platform,backroom**: Add generator copy hold and fetch audit
+  ([#3676](https://github.com/ditto-assistant/ditto-subnet/pull/3676),
+  [`bf18505`](https://github.com/ditto-assistant/ditto-subnet/commit/bf18505469c75ef8a076f8daf7f4d2c3ce368da1))
+
+- **platform,backroom,relay,cli**: Finish live bounty funding and coldkey Ditto OAuth linking
+  ([#3673](https://github.com/ditto-assistant/ditto-subnet/pull/3673),
+  [`9d1bd94`](https://github.com/ditto-assistant/ditto-subnet/commit/9d1bd94bc5890fdabf6334b8d7a3200f54c1b0c4))
+
+
+## v0.522.0 (2026-12-02)
+
+### Features
+
+- **platform,backroom**: Add signed first-seen commitment log (SN-521)
+  ([#3675](https://github.com/ditto-assistant/ditto-subnet/pull/3675),
+  [`6b56599`](https://github.com/ditto-assistant/ditto-subnet/commit/6b56599c553d4b78fcf765b5743ad7b854ece4e3))
+
+
+## v0.521.0 (2026-12-02)
+
+### Features
+
+- **platform,backroom**: Gate validator source tarballs behind flag
+  ([#3674](https://github.com/ditto-assistant/ditto-subnet/pull/3674),
+  [`b15d797`](https://github.com/ditto-assistant/ditto-subnet/commit/b15d79790a82839f45ee19ea69e1f7f18f00717b))
+
+
+## v0.520.1 (2026-12-02)
+
+### Bug Fixes
+
+- **scorer**: Clean up isolated networks on Docker 29 CLI and classify pool exhaustion as infra
+  ([#3671](https://github.com/ditto-assistant/ditto-subnet/pull/3671),
+  [`e8a3f99`](https://github.com/ditto-assistant/ditto-subnet/commit/e8a3f992a863fdd24c0697e2b93ec04a2ab00316))
+
+
+## v0.520.0 (2026-12-02)
+
+### Bug Fixes
+
+- **infra**: Let the CI role launch the fast executor into its network
+  ([#3664](https://github.com/ditto-assistant/ditto-subnet/pull/3664),
+  [`df1451d`](https://github.com/ditto-assistant/ditto-subnet/commit/df1451dbd74944d3ab4b20f8f9ade3b602589204))
+
+- **infra**: Move the fast executor's ci grants into a managed policy
+  ([#3662](https://github.com/ditto-assistant/ditto-subnet/pull/3662),
+  [`6534727`](https://github.com/ditto-assistant/ditto-subnet/commit/6534727ee9c242d6d532aedd1ef51dea18bb9c7f))
+
+- **screener,platform**: Gate rootless wake and copy-gate direction
+  ([#3670](https://github.com/ditto-assistant/ditto-subnet/pull/3670),
+  [`ffd698e`](https://github.com/ditto-assistant/ditto-subnet/commit/ffd698e5083395174277291011de9dded8e25916))
+
+### Chores
+
+- **infra**: Take the fast executor down for its replacement
+  ([#3667](https://github.com/ditto-assistant/ditto-subnet/pull/3667),
+  [`8a78467`](https://github.com/ditto-assistant/ditto-subnet/commit/8a78467230ccfc332ba41cd08afecac68b5e5c44))
+
+### Documentation
+
+- **research**: CPM scorer on Bittensor compute, and open questions for ML review
+  ([#3583](https://github.com/ditto-assistant/ditto-subnet/pull/3583),
+  [`89c4aaf`](https://github.com/ditto-assistant/ditto-subnet/commit/89c4aaf75f53ce73be35c6d0b7edf0947f07f4ae))
+
+- **research**: Draft CPM v2 span extraction with Mac mini PoCs
+  ([#3607](https://github.com/ditto-assistant/ditto-subnet/pull/3607),
+  [`752fa94`](https://github.com/ditto-assistant/ditto-subnet/commit/752fa94b2ea0def4cbafa8f30834d169f34684f9))
+
+- **research**: Recall decoding for the CPM span model (span-v2.md §14)
+  ([#3657](https://github.com/ditto-assistant/ditto-subnet/pull/3657),
+  [`ba3ce3e`](https://github.com/ditto-assistant/ditto-subnet/commit/ba3ce3e436a79259c3dac23afedddc1a90c83f47))
+
+- **research**: Run the executor, tools head and CPM locally on a Mac
+  ([#3656](https://github.com/ditto-assistant/ditto-subnet/pull/3656),
+  [`763c0d4`](https://github.com/ditto-assistant/ditto-subnet/commit/763c0d44c7c401977768acd0be548b7e4a5a9879))
+
+### Features
+
+- **infra**: Add an inert aws gpu stack that serves the fast executor, tools head and shadow cpm
+  packer over https ([#3647](https://github.com/ditto-assistant/ditto-subnet/pull/3647),
+  [`301b329`](https://github.com/ditto-assistant/ditto-subnet/commit/301b329eb2e1655ff66baaac76a5ef8f2c85aafb))
+
+- **infra**: Bring the fast executor back with prompt-cache reporting
+  ([#3668](https://github.com/ditto-assistant/ditto-subnet/pull/3668),
+  [`36d4388`](https://github.com/ditto-assistant/ditto-subnet/commit/36d4388370db4eb843b8c0384f1de0d04b2490ab))
+
+- **infra**: Create the fast executor's secret containers (phase 1)
+  ([#3661](https://github.com/ditto-assistant/ditto-subnet/pull/3661),
+  [`6c13418`](https://github.com/ditto-assistant/ditto-subnet/commit/6c134181426e0f25c63fbe28596b8e822eb72139))
+
+- **infra**: Give the fast executor a stable Elastic IP
+  ([#3669](https://github.com/ditto-assistant/ditto-subnet/pull/3669),
+  [`374d422`](https://github.com/ditto-assistant/ditto-subnet/commit/374d422ed85602885d9b8b09bfa772136fbcc4f5))
+
+- **infra**: Point fast-executor.heyditto.ai at the executor host
+  ([#3665](https://github.com/ditto-assistant/ditto-subnet/pull/3665),
+  [`7767070`](https://github.com/ditto-assistant/ditto-subnet/commit/7767070c942d2d750e6c67f5f3d42ec4786e2405))
+
+- **infra**: Report prompt-cache hits from the fast executor
+  ([#3666](https://github.com/ditto-assistant/ditto-subnet/pull/3666),
+  [`649fe30`](https://github.com/ditto-assistant/ditto-subnet/commit/649fe3079bc80f1cc91efa6ee9dfb8a8aa2243e0))
+
+- **infra**: Turn on the fast executor host (phase 2)
+  ([#3663](https://github.com/ditto-assistant/ditto-subnet/pull/3663),
+  [`f96f330`](https://github.com/ditto-assistant/ditto-subnet/commit/f96f330569260b78feea933aa192dad3f010b759))
+
+
 ## v0.519.0 (2026-12-01)
 
 ### Features

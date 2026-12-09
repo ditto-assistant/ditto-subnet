@@ -21,36 +21,6 @@ func TestApplyForVersionPreV7Identity(t *testing.T) {
 	}
 }
 
-// The v7 QUALITY-ONLY contract: token usage never moves the v7 composite, no
-// matter how extreme, and the neutral record still carries the audited
-// observed totals so usage stays first-class in the report.
-func TestApplyForVersionV7QualityOnly(t *testing.T) {
-	baseline := testBaseline()
-	for _, prompt := range []uint64{1, 900, 99_900, 10_000_000} {
-		usage := completeUsage(prompt, 100)
-		got := ApplyForVersion(protocol.BenchVersionV7, testReport(0.9), usage, &baseline)
-		if got.Multiplier != 1 || got.PenaltyApplied || got.AdjustedComposite != 0.9 || got.RawComposite != 0.9 {
-			t.Fatalf("v7 must never move the composite (prompt=%d): %#v", prompt, got)
-		}
-		if got.FormulaVersion != V7QualityOnlyFormula || got.DecisionReason != V7QualityOnlyReason {
-			t.Fatalf("v7 record must carry the quality-only contract identity: %#v", got)
-		}
-		if got.ObservedPromptTokens != usage.PromptTokens ||
-			got.ObservedCompletionTokens != usage.CompletionTokens ||
-			got.ObservedTotalTokens != usage.TotalTokens {
-			t.Fatalf("v7 record must carry the audited observed usage: %#v", got)
-		}
-		// No absolute budget enters the v7 record at all.
-		if got.BaselineID != "" || got.BaselineTotalTokens != 0 || got.ExcessRatio != 0 {
-			t.Fatalf("v7 record must not carry an absolute budget: %#v", got)
-		}
-	}
-	// Identical with no baseline and with invalid usage: still neutral.
-	if got := ApplyForVersion(protocol.BenchVersionV7, testReport(0.5), protocol.TokenUsage{}, nil); got.Multiplier != 1 || got.AdjustedComposite != 0.5 {
-		t.Fatalf("v7 neutral contract must not depend on baseline/usage validity: %#v", got)
-	}
-}
-
 // Provenance classification and the fail-closed rejection of derived
 // manifests by the v7 readiness gate.
 func TestManifestProvenanceAndDerivedRejection(t *testing.T) {

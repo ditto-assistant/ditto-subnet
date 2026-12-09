@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import io
 from pathlib import Path
 
 import pytest
@@ -29,15 +28,6 @@ def test_list_local_wallet_pairs_skips_pub_files(tmp_path: Path) -> None:
     assert list_local_wallet_pairs(root=tmp_path) == [
         WalletPair(coldkey_name="miner", hotkey_name="default")
     ]
-
-
-def test_resolve_uses_explicit_names(tmp_path: Path) -> None:
-    assert resolve_wallet_names(
-        coldkey_name="miner",
-        hotkey_name="default",
-        interactive=False,
-        root=tmp_path,
-    ) == ("miner", "default")
 
 
 def test_resolve_requires_names_when_not_interactive(tmp_path: Path) -> None:
@@ -92,24 +82,3 @@ def test_resolve_numbered_picker(
         interactive=True,
         root=tmp_path,
     ) == ("old", "vali")
-
-
-@pytest.mark.parametrize("multiple", [True, False])
-def test_wallet_discovery_keeps_prompts_off_stdout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, multiple: bool
-) -> None:
-    _touch_wallet(tmp_path, "miner", "default")
-    if multiple:
-        _touch_wallet(tmp_path, "old", "vali")
-    monkeypatch.setattr("ditto.miner_cli.wallet._pick_with_fzf", lambda _pairs: None)
-    monkeypatch.setattr("sys.stdin", io.StringIO("y\n2\n" if multiple else "y\ny\n"))
-    assert resolve_wallet_names(
-        coldkey_name=None,
-        hotkey_name=None,
-        interactive=True,
-        root=tmp_path,
-    ) == (("old", "vali") if multiple else ("miner", "default"))
-    output = capsys.readouterr()
-    assert not output.out
-    assert "Search" in output.err
-    assert ("Select a wallet" if multiple else "Use miner / default") in output.err

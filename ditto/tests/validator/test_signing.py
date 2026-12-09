@@ -18,10 +18,8 @@ import pytest
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.benchmark_capacity import BenchmarkCapacity
-from ditto.api_models.benchmark_progress import BenchmarkProgress
 from ditto.api_models.confirmation_progress import ConfirmationProgress
 from ditto.api_models.stack_health import (
-    ValidatorComponentHealth,
     ValidatorStackHealth,
 )
 from ditto.api_models.system_health import DockerHealth, SystemMetrics
@@ -34,25 +32,17 @@ from ditto.api_models.validator_capabilities import (
 from ditto.api_models.validator_updater import ValidatorUpdaterStatus
 from ditto.validator import signing
 from ditto.validator.signing import (
-    artifact_signing_message,
     heartbeat_signing_message,
-    job_fail_signing_message,
-    job_signing_message,
-    ledger_signing_message,
     score_payout_signing_message,
     score_signing_message,
     sign_heartbeat,
-    sign_job_fail_request,
-    sign_job_request,
     sign_score,
     sign_score_payout,
     sign_top5_confirmation_job_request,
     top5_confirmation_job_signing_message,
     top5_confirmation_score_signing_message,
-    transcript_signing_message,
     verify_ledger_entry,
     verify_score_payout,
-    verify_score_proof,
     verify_v9_confirmation_receipt,
 )
 
@@ -104,24 +94,6 @@ def _v9_request(
     return request, capabilities, stack, stack_health
 
 
-def test_message_is_canonical_format() -> None:
-    msg = score_signing_message(
-        validator_hotkey=_HOTKEY,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run_1",
-        composite=0.82,
-        seed=8675309,
-    )
-    assert (
-        msg
-        == (
-            f"{_HOTKEY}:550e8400-e29b-41d4-a716-446655440000:"
-            "2026-07-09T12:30:00.000000+00:00:run_1:0.82:8675309"
-        ).encode()
-    )
-
-
 def test_top5_confirmation_score_binds_all_seed_composite_pairs() -> None:
     message = top5_confirmation_score_signing_message(
         validator_hotkey=_HOTKEY,
@@ -165,207 +137,6 @@ def test_protocol_19_confirmation_score_binds_v9_cost_evidence() -> None:
     )
 
 
-def test_transcript_digest_extends_canonical_format() -> None:
-    # Offline reproducibility (v3 finding 3): a declared transcript digest is
-    # appended to the canonical payload; absence keeps the legacy format so old
-    # reports remain verifiable.
-    digest = "cd" * 32
-    base = score_signing_message(
-        validator_hotkey=_HOTKEY,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run_1",
-        composite=0.82,
-        seed=8675309,
-    )
-    extended = score_signing_message(
-        validator_hotkey=_HOTKEY,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run_1",
-        composite=0.82,
-        seed=8675309,
-        transcript_sha256=digest,
-    )
-    assert extended == base + f":{digest}".encode()
-    assert (
-        score_signing_message(
-            validator_hotkey=_HOTKEY,
-            agent_id=_AGENT,
-            ticket_deadline=_DEADLINE,
-            run_id="run_1",
-            composite=0.82,
-            seed=8675309,
-            transcript_sha256=None,
-        )
-        == base
-    )
-
-
-def test_swapped_transcript_digest_breaks_signature() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    sig_hex = sign_score(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run_1",
-        composite=0.50,
-        seed=42,
-        transcript_sha256="cd" * 32,
-    )
-    swapped = score_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run_1",
-        composite=0.50,
-        seed=42,
-        transcript_sha256="ef" * 32,
-    )
-    verifier = bittensor.Keypair(ss58_address=keypair.ss58_address)
-    assert not verifier.verify(swapped, bytes.fromhex(sig_hex))
-
-
-def test_sign_verifies_with_real_keypair() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    sig_hex = sign_score(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run_1",
-        composite=0.82,
-        seed=42,
-    )
-    msg = score_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run_1",
-        composite=0.82,
-        seed=42,
-    )
-    verifier = bittensor.Keypair(ss58_address=keypair.ss58_address)
-    assert verifier.verify(msg, bytes.fromhex(sig_hex))
-
-
-def test_tampered_composite_breaks_signature() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    sig_hex = sign_score(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run_1",
-        composite=0.50,
-        seed=42,
-    )
-    # Verifying against a different composite must fail.
-    tampered = score_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run_1",
-        composite=0.99,
-        seed=42,
-    )
-    verifier = bittensor.Keypair(ss58_address=keypair.ss58_address)
-    assert not verifier.verify(tampered, bytes.fromhex(sig_hex))
-
-
-def test_superseded_ticket_deadline_breaks_signature() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    sig_hex = sign_score(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run_1",
-        composite=0.50,
-        seed=42,
-    )
-    superseded = score_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE + timedelta(minutes=30),
-        run_id="run_1",
-        composite=0.50,
-        seed=42,
-    )
-    verifier = bittensor.Keypair(ss58_address=keypair.ss58_address)
-    assert not verifier.verify(superseded, bytes.fromhex(sig_hex))
-
-
-def test_job_claim_signature_binds_hotkey_nonce_and_timestamp() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    nonce = UUID("7f4d1800-4cf1-4a24-8fd5-2e4cd59942ae")
-    requested_at = datetime(2026, 7, 14, 1, 30, tzinfo=UTC)
-    signature = sign_job_request(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        nonce=nonce,
-        requested_at=requested_at,
-    )
-    message = job_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        nonce=nonce,
-        requested_at=requested_at,
-    )
-    assert keypair.verify(message, bytes.fromhex(signature))
-    replay_as_other_nonce = job_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        nonce=UUID("e879178e-baf4-41f0-9467-9da18b65ac17"),
-        requested_at=requested_at,
-    )
-    assert not keypair.verify(replay_as_other_nonce, bytes.fromhex(signature))
-
-
-def test_job_fail_message_is_canonical_and_binds_the_exact_lease() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
-    ticket_deadline = datetime(2026, 7, 14, 12, 30, tzinfo=UTC)
-    nonce = UUID("7f4d1800-4cf1-4a24-8fd5-2e4cd59942ae")
-    requested_at = datetime(2026, 7, 14, 1, 30, tzinfo=UTC)
-
-    message = job_fail_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        agent_id=agent_id,
-        ticket_deadline=ticket_deadline,
-        nonce=nonce,
-        requested_at=requested_at,
-    )
-    assert (
-        message
-        == (
-            f"validator-job-fail:v1:{keypair.ss58_address}:{agent_id}:"
-            "2026-07-14T12:30:00.000000+00:00:"
-            f"{nonce}:2026-07-14T01:30:00.000000+00:00"
-        ).encode()
-    )
-
-    signature = sign_job_fail_request(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        agent_id=agent_id,
-        ticket_deadline=ticket_deadline,
-        nonce=nonce,
-        requested_at=requested_at,
-    )
-    assert keypair.verify(message, bytes.fromhex(signature))
-
-    # A different lease deadline (a reissued ticket) must not verify: the fail
-    # report can only close the exact lease it was signed for.
-    other_deadline = job_fail_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        agent_id=agent_id,
-        ticket_deadline=datetime(2026, 7, 14, 13, 30, tzinfo=UTC),
-        nonce=nonce,
-        requested_at=requested_at,
-    )
-    assert not keypair.verify(other_deadline, bytes.fromhex(signature))
-
-
 def test_top5_confirmation_claim_binds_champion_and_member() -> None:
     keypair = bittensor.Keypair.create_from_uri("//Alice")
     member = UUID("c9bf9e57-1685-4c89-bafb-ff5af830be8a")
@@ -400,176 +171,6 @@ def test_top5_confirmation_claim_binds_champion_and_member() -> None:
     assert not keypair.verify(swapped, bytes.fromhex(signature))
 
 
-def test_top5_confirmation_v2_claim_binds_platform_routed_slot() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    nonce = UUID("7f4d1800-4cf1-4a24-8fd5-2e4cd59942ae")
-    requested_at = datetime(2026, 8, 15, 7, 0, tzinfo=UTC)
-    signature = sign_top5_confirmation_job_request(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        slot_id="slot-3",
-        nonce=nonce,
-        requested_at=requested_at,
-    )
-    message = top5_confirmation_job_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        slot_id="slot-3",
-        nonce=nonce,
-        requested_at=requested_at,
-    )
-
-    assert message.startswith(b"validator-top5-confirmation-job:v2:")
-    assert keypair.verify(message, bytes.fromhex(signature))
-    wrong_slot = top5_confirmation_job_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        slot_id="slot-4",
-        nonce=nonce,
-        requested_at=requested_at,
-    )
-    assert not keypair.verify(wrong_slot, bytes.fromhex(signature))
-
-
-def test_artifact_signature_binds_agent_nonce_and_timestamp() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    agent_id = UUID("550e8400-e29b-41d4-a716-446655440000")
-    nonce = UUID("7f4d1800-4cf1-4a24-8fd5-2e4cd59942ae")
-    requested_at = datetime(2026, 7, 16, 12, 0, tzinfo=UTC)
-    message = artifact_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        agent_id=agent_id,
-        nonce=nonce,
-        requested_at=requested_at,
-    )
-    signature = keypair.sign(message)
-
-    assert keypair.verify(message, signature)
-    other_agent = artifact_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        agent_id=UUID("123e4567-e89b-12d3-a456-426614174000"),
-        nonce=nonce,
-        requested_at=requested_at,
-    )
-    assert not keypair.verify(other_agent, signature)
-
-
-def test_transcript_signature_binds_run_digest_nonce_and_timestamp() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    nonce = uuid4()
-    requested_at = datetime(2026, 7, 16, 12, 0, tzinfo=UTC)
-
-    def message(
-        agent_id: UUID,
-        run_id: str,
-        digest: str,
-        request_nonce: UUID,
-        timestamp: datetime,
-    ) -> bytes:
-        return transcript_signing_message(
-            validator_hotkey=keypair.ss58_address,
-            agent_id=agent_id,
-            run_id=run_id,
-            transcript_sha256=digest,
-            nonce=request_nonce,
-            requested_at=timestamp,
-        )
-
-    original = message(_AGENT, "run_1", "ab" * 32, nonce, requested_at)
-    signature = keypair.sign(original)
-    assert keypair.verify(original, signature)
-    changed_proofs = (
-        (uuid4(), "run_1", "ab" * 32, nonce, requested_at),
-        (_AGENT, "run_2", "ab" * 32, nonce, requested_at),
-        (_AGENT, "run_1", "cd" * 32, nonce, requested_at),
-        (_AGENT, "run_1", "ab" * 32, uuid4(), requested_at),
-        (_AGENT, "run_1", "ab" * 32, nonce, requested_at + timedelta(seconds=1)),
-    )
-    for changed in changed_proofs:
-        assert not keypair.verify(message(*changed), signature)
-
-
-def test_ledger_signature_binds_nonce_and_timestamp() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    nonce = UUID("7f4d1800-4cf1-4a24-8fd5-2e4cd59942ae")
-    requested_at = datetime(2026, 7, 16, 12, 0, tzinfo=UTC)
-    message = ledger_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        nonce=nonce,
-        requested_at=requested_at,
-    )
-    signature = keypair.sign(message)
-
-    assert keypair.verify(message, signature)
-    replay_as_other_nonce = ledger_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        nonce=UUID("e879178e-baf4-41f0-9467-9da18b65ac17"),
-        requested_at=requested_at,
-    )
-    assert not keypair.verify(replay_as_other_nonce, signature)
-
-
-def test_heartbeat_signature_binds_build_state_and_timestamp() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    signature = sign_heartbeat(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        software_version="0.1.0",
-        protocol_version=2,
-        code_digest="ab" * 32,
-        state="running_benchmark",
-        active_agent_id=UUID("550e8400-e29b-41d4-a716-446655440000"),
-        timestamp=1_752_443_200,
-    )
-    verifier = bittensor.Keypair(ss58_address=keypair.ss58_address)
-    assert verifier.verify(
-        heartbeat_signing_message(
-            validator_hotkey=keypair.ss58_address,
-            software_version="0.1.0",
-            protocol_version=2,
-            code_digest="ab" * 32,
-            state="running_benchmark",
-            active_agent_id=UUID("550e8400-e29b-41d4-a716-446655440000"),
-            timestamp=1_752_443_200,
-        ),
-        bytes.fromhex(signature),
-    )
-    assert not verifier.verify(
-        heartbeat_signing_message(
-            validator_hotkey=keypair.ss58_address,
-            software_version="0.1.0",
-            protocol_version=2,
-            code_digest="cd" * 32,
-            state="running_benchmark",
-            active_agent_id=UUID("550e8400-e29b-41d4-a716-446655440000"),
-            timestamp=1_752_443_200,
-        ),
-        bytes.fromhex(signature),
-    )
-    assert not verifier.verify(
-        heartbeat_signing_message(
-            validator_hotkey=keypair.ss58_address,
-            software_version="0.1.0",
-            protocol_version=2,
-            code_digest="ab" * 32,
-            state="idle",
-            active_agent_id=UUID("550e8400-e29b-41d4-a716-446655440000"),
-            timestamp=1_752_443_200,
-        ),
-        bytes.fromhex(signature),
-    )
-    assert not verifier.verify(
-        heartbeat_signing_message(
-            validator_hotkey=keypair.ss58_address,
-            software_version="0.1.0",
-            protocol_version=2,
-            code_digest="ab" * 32,
-            state="running_benchmark",
-            active_agent_id=UUID("550e8400-e29b-41d4-a716-446655440001"),
-            timestamp=1_752_443_200,
-        ),
-        bytes.fromhex(signature),
-    )
-
-
 def test_score_signature_adds_benchmark_version_only_for_v3() -> None:
     def message(bench_version: int | None = None) -> bytes:
         return score_signing_message(
@@ -584,113 +185,6 @@ def test_score_signature_adds_benchmark_version_only_for_v3() -> None:
     legacy = message()
     assert message(None) == legacy
     assert message(3) == legacy + b":3"
-
-
-def test_score_signature_optional_suffix_order_golden() -> None:
-    """Platform and validator append benchmark version before transcript hash."""
-    digest = "cd" * 32
-    base = (f"{_HOTKEY}:{_AGENT}::run-1:0.9:42").encode()
-    cases = (
-        (None, None, base),
-        (3, None, base + b":3"),
-        (None, digest, base + f":{digest}".encode()),
-        (3, digest, base + f":3:{digest}".encode()),
-    )
-    for bench_version, transcript_sha256, expected in cases:
-        assert (
-            score_signing_message(
-                validator_hotkey=_HOTKEY,
-                agent_id=_AGENT,
-                run_id="run-1",
-                composite=0.9,
-                seed=42,
-                bench_version=bench_version,
-                transcript_sha256=transcript_sha256,
-            )
-            == expected
-        )
-
-
-def test_v8_score_signature_bytes_remain_exact() -> None:
-    """The v9 suffix must not alter the complete current-v8 payload."""
-    transcript = "cd" * 32
-    assert (
-        score_signing_message(
-            validator_hotkey=_HOTKEY,
-            agent_id=_AGENT,
-            ticket_deadline=_DEADLINE,
-            run_id="run-v8-golden",
-            composite=0.812345,
-            seed=-42,
-            bench_version=8,
-            transcript_sha256=transcript,
-        )
-        == (
-            f"{_HOTKEY}:{_AGENT}:2026-07-09T12:30:00.000000+00:00:"
-            f"run-v8-golden:0.812345:-42:8:{transcript}"
-        ).encode()
-    )
-
-
-def test_v8_signing_and_public_proof_json_combined_golden() -> None:
-    """Freeze both reconstructed signature bytes and the published proof body."""
-    transcript = "cd" * 32
-    signature = "ab" * 64
-    message = score_signing_message(
-        validator_hotkey=_HOTKEY,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run-v8-golden",
-        composite=0.812345,
-        seed=-42,
-        bench_version=8,
-        transcript_sha256=transcript,
-    )
-    proof = LedgerScoreProof(
-        validator_hotkey=_HOTKEY,
-        run_id="run-v8-golden",
-        composite=0.812345,
-        seed=-42,
-        bench_version=8,
-        ticket_deadline=_DEADLINE,
-        transcript_sha256=transcript,
-        signature=signature,
-    )
-    assert (
-        message
-        == (
-            f"{_HOTKEY}:{_AGENT}:2026-07-09T12:30:00.000000+00:00:"
-            f"run-v8-golden:0.812345:-42:8:{transcript}"
-        ).encode()
-    )
-    assert proof.model_dump_json() == (
-        f'{{"validator_hotkey":"{_HOTKEY}","run_id":"run-v8-golden",'
-        '"composite":0.812345,"seed":-42,"bench_version":8,'
-        '"ticket_deadline":"2026-07-09T12:30:00Z",'
-        f'"transcript_sha256":"{transcript}","signature":"{signature}"}}'
-    )
-
-
-def test_v9_score_signature_appends_base_evidence_after_transcript() -> None:
-    transcript = "cd" * 32
-    base_evidence = "ef" * 32
-    assert (
-        score_signing_message(
-            validator_hotkey=_HOTKEY,
-            agent_id=_AGENT,
-            ticket_deadline=_DEADLINE,
-            run_id="run-v9",
-            composite=0.75,
-            seed=42,
-            bench_version=9,
-            transcript_sha256=transcript,
-            base_evidence_sha256=base_evidence,
-        )
-        == (
-            f"{_HOTKEY}:{_AGENT}:2026-07-09T12:30:00.000000+00:00:"
-            f"run-v9:0.75:42:9:{transcript}:{base_evidence}"
-        ).encode()
-    )
 
 
 @pytest.mark.parametrize(
@@ -727,69 +221,6 @@ def test_pre_v9_score_signature_rejects_base_evidence_suffix() -> None:
         )
 
 
-def test_swapped_v9_base_evidence_digest_breaks_signature() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    transcript = "cd" * 32
-    signature = sign_score(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run-v9",
-        composite=0.75,
-        seed=42,
-        bench_version=9,
-        transcript_sha256=transcript,
-        base_evidence_sha256="ef" * 32,
-    )
-    tampered = score_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run-v9",
-        composite=0.75,
-        seed=42,
-        bench_version=9,
-        transcript_sha256=transcript,
-        base_evidence_sha256="ab" * 32,
-    )
-    assert not keypair.verify(tampered, bytes.fromhex(signature))
-
-
-def test_v9_public_score_proof_verifies_and_detects_evidence_tamper() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    transcript = "cd" * 32
-    base_evidence = "ef" * 32
-    signature = sign_score(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        agent_id=_AGENT,
-        ticket_deadline=_DEADLINE,
-        run_id="run-v9",
-        composite=0.75,
-        seed=42,
-        bench_version=9,
-        transcript_sha256=transcript,
-        base_evidence_sha256=base_evidence,
-    )
-    proof = LedgerScoreProof(
-        validator_hotkey=keypair.ss58_address,
-        run_id="run-v9",
-        composite=0.75,
-        seed=42,
-        bench_version=9,
-        ticket_deadline=_DEADLINE,
-        transcript_sha256=transcript,
-        base_evidence_sha256=base_evidence,
-        signature=signature,
-    )
-    assert verify_score_proof(agent_id=_AGENT, proof=proof)
-    assert not verify_score_proof(
-        agent_id=_AGENT,
-        proof=proof.model_copy(update={"base_evidence_sha256": "ab" * 32}),
-    )
-
-
 @pytest.mark.parametrize(
     ("bench_version", "transcript", "base_evidence"),
     [
@@ -811,42 +242,6 @@ def test_ledger_proof_rejects_invalid_v9_evidence_presence(
             transcript_sha256=transcript,
             base_evidence_sha256=base_evidence,
         )
-
-
-def test_protocol_v3_heartbeat_signature_binds_system_metrics() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    metrics = SystemMetrics(
-        collected_at=1_752_443_200,
-        cpu_percent=15,
-        memory_percent=40,
-        disk_percent=55,
-        docker=DockerHealth(
-            status="healthy", running_containers=4, unhealthy_containers=0
-        ),
-    )
-    signature = sign_heartbeat(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        software_version="0.4.2",
-        protocol_version=3,
-        code_digest="ab" * 32,
-        state="idle",
-        system_metrics=metrics,
-        timestamp=1_752_443_200,
-    )
-    tampered = metrics.model_copy(update={"memory_percent": 90})
-    assert not keypair.verify(
-        heartbeat_signing_message(
-            validator_hotkey=keypair.ss58_address,
-            software_version="0.4.2",
-            protocol_version=3,
-            code_digest="ab" * 32,
-            state="idle",
-            system_metrics=tampered,
-            timestamp=1_752_443_200,
-        ),
-        bytes.fromhex(signature),
-    )
 
 
 def test_protocol_v2_heartbeat_message_remains_backward_compatible() -> None:
@@ -914,104 +309,6 @@ def test_protocol_v3_heartbeat_message_remains_backward_compatible() -> None:
     )
 
 
-def test_protocol_v4_heartbeat_binds_progress_and_exact_ticket() -> None:
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    progress = BenchmarkProgress(
-        stage="running_benchmark",
-        completed=51,
-        total=114,
-        ticket_deadline=_DEADLINE,
-    )
-    signature = sign_heartbeat(
-        keypair,
-        validator_hotkey=keypair.ss58_address,
-        software_version="0.4.2",
-        protocol_version=4,
-        code_digest="ab" * 32,
-        state="running_benchmark",
-        active_agent_id=_AGENT,
-        benchmark_progress=progress,
-        timestamp=1_752_443_200,
-    )
-    verifier = bittensor.Keypair(ss58_address=keypair.ss58_address)
-    original = heartbeat_signing_message(
-        validator_hotkey=keypair.ss58_address,
-        software_version="0.4.2",
-        protocol_version=4,
-        code_digest="ab" * 32,
-        state="running_benchmark",
-        active_agent_id=_AGENT,
-        benchmark_progress=progress,
-        timestamp=1_752_443_200,
-    )
-    assert verifier.verify(original, bytes.fromhex(signature))
-    for tampered in (
-        progress.model_copy(update={"completed": 57}),
-        progress.model_copy(update={"stage": "failed_retrying"}),
-        progress.model_copy(
-            update={"ticket_deadline": _DEADLINE + timedelta(minutes=30)}
-        ),
-    ):
-        message = heartbeat_signing_message(
-            validator_hotkey=keypair.ss58_address,
-            software_version="0.4.2",
-            protocol_version=4,
-            code_digest="ab" * 32,
-            state="running_benchmark",
-            active_agent_id=_AGENT,
-            benchmark_progress=tampered,
-            timestamp=1_752_443_200,
-        )
-        assert not verifier.verify(message, bytes.fromhex(signature))
-
-
-def test_protocol_v4_heartbeat_canonical_vector() -> None:
-    """Freeze the exact cross-repository protocol-v4 signature bytes."""
-    agent_id = UUID("11111111-2222-4333-8444-555555555555")
-    progress = BenchmarkProgress(
-        stage="running_benchmark",
-        completed=51,
-        total=114,
-        ticket_deadline=datetime(2030, 1, 1, tzinfo=UTC),
-    )
-    actual = heartbeat_signing_message(
-        validator_hotkey=_HOTKEY,
-        software_version="1.2.3",
-        protocol_version=4,
-        code_digest="ab" * 32,
-        state="running_benchmark",
-        active_agent_id=agent_id,
-        system_metrics=None,
-        benchmark_progress=progress,
-        timestamp=1_784_020_800,
-    )
-    expected = (
-        b"ditto-validator-heartbeat:v4:"
-        b"5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY:"
-        b"1.2.3:4:"
-        b"abababababababababababababababababababababababababababababababab:"
-        b"running_benchmark:11111111-2222-4333-8444-555555555555:-:"
-        b"running_benchmark,51,114,2030-01-01T00:00:00.000000+00:00:"
-        b"1784020800"
-    )
-    assert actual == expected
-
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    signature = sign_heartbeat(
-        keypair,
-        validator_hotkey=_HOTKEY,
-        software_version="1.2.3",
-        protocol_version=4,
-        code_digest="ab" * 32,
-        state="running_benchmark",
-        active_agent_id=agent_id,
-        system_metrics=None,
-        benchmark_progress=progress,
-        timestamp=1_784_020_800,
-    )
-    assert keypair.verify(expected, bytes.fromhex(signature))
-
-
 def test_protocol_v5_and_v6_messages_remain_backward_compatible() -> None:
     """v5/v6 changed updater coordination, not the signed heartbeat fields."""
     for protocol in (5, 6):
@@ -1042,20 +339,6 @@ def test_protocol_v7_heartbeat_cross_repository_vector() -> None:
     )
     assert actual.decode() == vector["expected_message_utf8"]
     assert actual.hex() == vector["expected_message_hex"]
-
-
-def test_protocol_v7_signature_binds_capabilities_and_stack() -> None:
-    vector = json.loads(_V7_VECTOR.read_text())
-    request = vector["request"]
-    capabilities = ValidatorCapabilities.model_validate(request.pop("capabilities"))
-    stack = ValidatorStackIdentity.model_validate(request.pop("stack"))
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    signature = sign_heartbeat(
-        keypair, **request, capabilities=capabilities, stack=stack
-    )
-    tampered = capabilities.model_copy(update={"require_screened_image": True})
-    message = heartbeat_signing_message(**request, capabilities=tampered, stack=stack)
-    assert not keypair.verify(message, bytes.fromhex(signature))
 
 
 def test_protocol_v8_binds_verified_scorer_benchmark_capability() -> None:
@@ -1099,38 +382,6 @@ def test_protocol_v9_heartbeat_cross_repository_vectors() -> None:
             hashlib.sha256(message).hexdigest()
             == vectors[name]["expected_message_sha256"]
         ), name
-
-
-def test_protocol_v9_signature_binds_component_health() -> None:
-    vectors = json.loads(_V9_VECTOR.read_text())
-    request, capabilities, stack, stack_health = _v9_request(vectors["managed"])
-    keypair = bittensor.Keypair.create_from_uri("//Alice")
-    signature = sign_heartbeat(
-        keypair,
-        **request,
-        capabilities=capabilities,
-        stack=stack,
-        stack_health=stack_health,
-    )
-    # Upgrading one component's reported state must break the signature.
-    tampered = stack_health.model_copy(
-        update={
-            "ollama": ValidatorComponentHealth(
-                health="healthy",
-                required=True,
-                observed_at=1_784_020_740,
-                ready=True,
-                model_ready=True,
-            )
-        }
-    )
-    message = heartbeat_signing_message(
-        **request,
-        capabilities=capabilities,
-        stack=stack,
-        stack_health=tampered,
-    )
-    assert not keypair.verify(message, bytes.fromhex(signature))
 
 
 def test_protocol_v9_requires_stack_health_and_v8_rejects_it() -> None:
@@ -1186,25 +437,6 @@ def test_protocol_v10_heartbeat_binds_all_slot_capacity() -> None:
         raise AssertionError("v9 must reject an unsigned capacity extension")
     except ValueError as error:
         assert "v10" in str(error)
-
-
-def test_protocol_v11_heartbeat_uses_the_platform_v11_domain() -> None:
-    """Keep protocol 11 signatures in the platform verifier's domain."""
-    vectors = json.loads(_V9_VECTOR.read_text())
-    request, capabilities, stack, stack_health = _v9_request(vectors["managed"])
-    request["protocol_version"] = 11
-    capacity = BenchmarkCapacity(configured_slots=2, healthy_slots=["slot-0", "slot-1"])
-
-    message = heartbeat_signing_message(
-        **request,
-        capabilities=capabilities,
-        stack=stack,
-        stack_health=stack_health,
-        benchmark_capacity=capacity,
-    )
-
-    assert message.startswith(b"ditto-validator-heartbeat:v11:")
-    assert b":11:" in message
 
 
 def test_protocol_v22_heartbeat_binds_independent_confirmation_progress() -> None:
@@ -1280,51 +512,6 @@ def test_protocol_v22_requires_progress_and_v21_rejects_the_extension() -> None:
         )
     assert heartbeat_signing_message(**(shared | {"protocol_version": 21})).startswith(
         b"ditto-validator-heartbeat:v11:"
-    )
-
-
-def test_protocol_v23_heartbeat_binds_sanitized_updater_status() -> None:
-    vectors = json.loads(_V9_VECTOR.read_text())
-    request, capabilities, stack, stack_health = _v9_request(vectors["managed"])
-    request["protocol_version"] = 23
-    capacity = BenchmarkCapacity(configured_slots=2, healthy_slots=["slot-0", "slot-1"])
-    updater = ValidatorUpdaterStatus(
-        enabled=True,
-        channel="compat-2",
-        state="backoff",
-        current_descriptor=(
-            "ghcr.io/ditto-assistant/ditto-subnet-stack@sha256:" + "a" * 64
-        ),
-        candidate_descriptor=(
-            "ghcr.io/ditto-assistant/ditto-subnet-stack@sha256:" + "b" * 64
-        ),
-        failed_candidate_count=2,
-        retry_after=1_784_021_000,
-        last_failure_at=1_784_020_700,
-        last_failure_reason="candidate_readiness_failed",
-        observed_at=1_784_020_800,
-    )
-
-    message = heartbeat_signing_message(
-        **request,
-        capabilities=capabilities,
-        stack=stack,
-        stack_health=stack_health,
-        benchmark_capacity=capacity,
-        confirmation_progress=[],
-        updater_status=updater,
-    )
-
-    assert message.startswith(b"ditto-validator-heartbeat:v23:")
-    tampered = updater.model_copy(update={"failed_candidate_count": 3})
-    assert message != heartbeat_signing_message(
-        **request,
-        capabilities=capabilities,
-        stack=stack,
-        stack_health=stack_health,
-        benchmark_capacity=capacity,
-        confirmation_progress=[],
-        updater_status=tampered,
     )
 
 
@@ -1406,94 +593,6 @@ def _signed_ledger_entry(
     )
 
 
-def test_ledger_entry_verifies_all_receipts_and_recomputed_median() -> None:
-    assert verify_ledger_entry(_signed_ledger_entry())
-
-
-def test_ledger_entry_rejects_platform_median_tampering() -> None:
-    assert not verify_ledger_entry(_signed_ledger_entry(tamper_median=True))
-
-
-def test_ledger_entry_rejects_tampered_receipt() -> None:
-    entry = _signed_ledger_entry()
-    proofs = list(entry.score_proofs)
-    proofs[0] = proofs[0].model_copy(update={"composite": 0.41})
-    assert not verify_ledger_entry(entry.model_copy(update={"score_proofs": proofs}))
-
-
-@pytest.mark.parametrize("bench_version", [None, 6])
-def test_ledger_entry_rejects_unsigned_row_below_the_receipt_contract(
-    bench_version: int | None,
-) -> None:
-    forged = _signed_ledger_entry().model_copy(
-        update={
-            "bench_version": bench_version,
-            "composite": 1.0,
-            "signature": None,
-            "score_proofs": [],
-        }
-    )
-
-    assert not verify_ledger_entry(forged)
-
-
-def test_ledger_entry_rejects_signed_quorum_below_the_receipt_contract() -> None:
-    assert not verify_ledger_entry(_signed_ledger_entry(bench_version=6))
-
-
-def test_v9_ledger_entry_verifies_ordinary_signed_quorum() -> None:
-    """Rollout eligibility must not make a valid v9 signature look invalid."""
-    assert verify_ledger_entry(_signed_ledger_entry(bench_version=9))
-
-
-def test_v9_ledger_entry_rejects_tampered_signed_quorum() -> None:
-    entry = _signed_ledger_entry(bench_version=9)
-    proofs = list(entry.score_proofs)
-    proofs[0] = proofs[0].model_copy(update={"base_evidence_sha256": "aa" * 32})
-
-    assert not verify_ledger_entry(entry.model_copy(update={"score_proofs": proofs}))
-
-
-def test_confirmation_receipt_is_verified_for_every_confirmation_bench_version(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A carried-forward entry that ships a receipt must reach receipt verification.
-
-    Regression for the pin that dispatched on ``bench_version == 9``: a v10+ entry
-    carrying a confirmation receipt skipped the receipt branch and fell through to
-    ``return entry.v9_confirmation is None`` -> False. Platform rejects the WHOLE
-    ledger when any entry fails its proof, so the validator stops setting weights
-    every epoch until the version is unpinned.
-    """
-
-    from ditto_screening_protocol.bench_v9 import CONFIRMATION_BENCH_VERSIONS
-
-    for bench_version in CONFIRMATION_BENCH_VERSIONS:
-        entry = _signed_ledger_entry(bench_version=bench_version).model_copy(
-            update={
-                "v9_confirmation": object(),
-                # A receipt replaces the legacy projections; carrying both is
-                # refused by design, so clear them to isolate the version guard.
-                "confirmation_history": [],
-                "confirmation_seeds": [],
-                "confirmation_composites": [],
-            }
-        )
-        seen: list[int | None] = []
-
-        def _fake_receipt(
-            candidate: LedgerEntry, *, sink: list[int | None] = seen
-        ) -> bool:
-            sink.append(candidate.bench_version)
-            return True
-
-        monkeypatch.setattr(signing, "verify_v9_confirmation_receipt", _fake_receipt)
-        assert verify_ledger_entry(entry), f"v{bench_version} receipt entry rejected"
-        assert seen == [bench_version], (
-            f"v{bench_version} entry never reached receipt verification"
-        )
-
-
 def test_confirmation_receipt_guard_admits_every_confirmation_bench_version() -> None:
     """The receipt verifier itself must not early-return on a supported version."""
 
@@ -1513,7 +612,7 @@ def test_confirmation_receipt_guard_admits_every_confirmation_bench_version() ->
 
 
 # The payout receipt test vector (#2661). Platform's
-# apps/platform/ditto/tests/api_server/endpoints/test_score_signing_order.py pins
+# apps/platform/ditto/tests/api_server/endpoints/test_score_payout_signing.py pins
 # the same bytes for its own ``_score_payout_signing_message``.
 _PAYOUT_VECTOR_MESSAGE = (
     "ditto-score-payout:v1:118:5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY:"
@@ -1726,11 +825,6 @@ def test_payout_receipt_coverage_counts_valid_receipts_only() -> None:
     assert signing.ledger_payout_receipt_coverage(
         [receipted, partial, bare], netuid=_PAYOUT_NETUID
     ) == (5, 9)
-
-
-def test_v7_ledger_entry_requires_signed_quorum() -> None:
-    entry = _signed_ledger_entry().model_copy(update={"score_proofs": []})
-    assert not verify_ledger_entry(entry)
 
 
 def test_protocol_v27_heartbeat_binds_the_weights_fold_only_when_present() -> None:

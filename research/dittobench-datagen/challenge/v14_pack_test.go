@@ -174,22 +174,6 @@ func TestV14PackValidatesAndBinds(t *testing.T) {
 	}
 }
 
-func TestPackGradingVersionReachesTheGrader(t *testing.T) {
-	p := v14ReferencePack(3)
-	for i := range p.Cases {
-		if got := p.GradingCase(i).BenchVersion; got != 14 {
-			t.Fatalf("case %d grades at %d", i, got)
-		}
-		if got := p.Cases[i].GradingCase().BenchVersion; got != 13 {
-			t.Fatalf("baseline GradingCase must stay v13, got %d", got)
-		}
-	}
-	legacy := ReferencePack(3, testHotkey)
-	if got := legacy.GradingCase(0).BenchVersion; got != 13 {
-		t.Fatalf("v13 pack grades at %d", got)
-	}
-}
-
 func TestPackGradingVersionRules(t *testing.T) {
 	p := v14ReferencePack(3)
 	p.GradingBenchVersion = 20

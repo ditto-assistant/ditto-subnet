@@ -693,14 +693,16 @@ class ScreeningAttempt(Base):
                 "('docker-build-infrastructure', 'worker-claim-not-started', "
                 "'l2-runtime-evidence-unavailable', "
                 "'source-review-adjudicator-key-unavailable', "
-                "'image-upload-platform-unavailable', 'l2-late-result')"
+                "'image-upload-platform-unavailable', 'l2-late-result', "
+                "'executor-isolation-unavailable')"
             ),
             sqlite_where=text(
                 "status = 'failed' AND reason_code IN "
                 "('docker-build-infrastructure', 'worker-claim-not-started', "
                 "'l2-runtime-evidence-unavailable', "
                 "'source-review-adjudicator-key-unavailable', "
-                "'image-upload-platform-unavailable', 'l2-late-result')"
+                "'image-upload-platform-unavailable', 'l2-late-result', "
+                "'executor-isolation-unavailable')"
             ),
         ),
         Index(
@@ -8576,6 +8578,16 @@ class InferenceGrant(Base):
     seed_active_requests: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
+    seed_billing_mode: Mapped[str] = mapped_column(
+        Text, nullable=False, default="platform", server_default=text("'platform'")
+    )
+    """Who pays for POST /seed inference: ``platform`` or ``miner_ditto_balance``."""
+    seed_billing_ditto_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """Verified Ditto user id billed for this grant's POST /seed lane."""
+    seed_balance_exhausted_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    """Stamped on Ditto Router HTTP 402 so further seed calls short-circuit."""
     inference_mode: Mapped[str] = mapped_column(
         Text, nullable=False, default="chat", server_default=text("'chat'")
     )
@@ -8729,6 +8741,20 @@ class InferenceGrant(Base):
             "(seed_cost_ceiling_microusd > 0 AND seed_request_budget > 0 "
             "AND seed_token_budget > 0))",
             name="inference_grants_seed_accounting",
+        ),
+        CheckConstraint(
+            "seed_billing_mode IN ('platform', 'miner_ditto_balance') "
+            "AND (seed_billing_mode != 'miner_ditto_balance' "
+            "OR seed_model IS NULL "
+            "OR (seed_billing_ditto_user_id IS NOT NULL "
+            "AND length(seed_billing_ditto_user_id) BETWEEN 1 AND 128))",
+            name="inference_grants_seed_billing",
+        ),
+        Index(
+            "ix_inference_grants_seed_billing_user_created",
+            "seed_billing_ditto_user_id",
+            text("created_at DESC"),
+            postgresql_where=text("seed_billing_ditto_user_id IS NOT NULL"),
         ),
         CheckConstraint(
             "inference_mode IN ('chat', 'no_chat') "
@@ -10918,7 +10944,8 @@ class ArtifactFetchAudit(Base):
     the question this column answers is "which door did they come through"."""
 
     requester_kind: Mapped[str] = mapped_column(Text, nullable=False)
-    """``validator`` | ``screener`` | ``admin`` | ``public`` | ``miner``."""
+    """``validator`` | ``screener`` | ``admin`` | ``public`` | ``miner`` |
+    ``generator_scorer``."""
 
     requester_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     """Hotkey (validator/screener/miner) or admin actor. NULL only for ``public``."""
@@ -10956,7 +10983,9 @@ class ArtifactFetchAudit(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "requester_kind IN ('validator', 'screener', 'admin', 'public', 'miner')",
+            "requester_kind IN ("
+            "'validator', 'screener', 'admin', 'public', 'miner', 'generator_scorer'"
+            ")",
             name="artifact_fetch_audit_requester_kind_check",
         ),
         CheckConstraint(
@@ -10974,6 +11003,13 @@ class ArtifactFetchAudit(Base):
             "agent_id",
             "fetched_at",
         ),
+        # "Everything served for this exact artifact digest" — covers both
+        # agent tarballs and generator source archives by SHA-256.
+        Index(
+            "artifact_fetch_audit_sha_idx",
+            "artifact_sha256",
+            "fetched_at",
+        ),
         # "Everything this requester ever fetched" — the pivot from a suspected
         # agent to the full reach of whoever fetched it.
         Index(
@@ -10987,6 +11023,12 @@ class ArtifactFetchAudit(Base):
             "artifact_fetch_audit_fetched_idx",
             "fetched_at",
             "seq",
+        ),
+        # Fleet-wide validator source-fetch summaries over a bounded window.
+        Index(
+            "artifact_fetch_audit_validator_fetched_idx",
+            "fetched_at",
+            postgresql_where=text("requester_kind = 'validator'"),
         ),
     )
 
@@ -11448,6 +11490,12 @@ class MinerDittoLink(Base):
     ditto_user_id: Mapped[str] = mapped_column(Text, nullable=False)
     ditto_email: Mapped[str | None] = mapped_column(Text, nullable=True)
     miner_coldkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    granted_scopes: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="openid email"
+    )
+    credits_spend_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
     linked_via: Mapped[str] = mapped_column(Text, nullable=False)
     session_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -11473,6 +11521,107 @@ class MinerDittoLink(Base):
     )
 
 
+class ColdkeyDittoLink(Base):
+    """One coldkey's Ditto product account, bound through coldkey-signed OAuth.
+
+    ``ditto_user_id`` is the verified OIDC subject; ``miner_coldkey`` is proved
+    by a domain-tagged, nonce-protected sr25519 signature from that coldkey.
+    """
+
+    __tablename__ = "coldkey_ditto_links"
+
+    miner_coldkey: Mapped[str] = mapped_column(Text, primary_key=True)
+    ditto_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    ditto_email: Mapped[str | None] = mapped_column(Text, nullable=True)
+    granted_scopes: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="openid email"
+    )
+    credits_spend_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    linked_via: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "length(ditto_user_id) BETWEEN 1 AND 128",
+            name="coldkey_ditto_links_user_id_len",
+        ),
+        CheckConstraint(
+            "linked_via IN ('dashboard', 'cli')",
+            name="coldkey_ditto_links_linked_via_check",
+        ),
+        Index("coldkey_ditto_links_user_idx", "ditto_user_id"),
+    )
+
+
+class ColdkeyDittoLinkNonce(Base):
+    """Used nonces for coldkey-signed Ditto OAuth actions (replay protection)."""
+
+    __tablename__ = "coldkey_ditto_link_nonces"
+
+    nonce: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    miner_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    used_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('start', 'confirm', 'unlink', 'status')",
+            name="coldkey_ditto_link_nonces_action_check",
+        ),
+        Index("coldkey_ditto_link_nonces_used_at_idx", "used_at"),
+    )
+
+
+class MinerSeedBillingSettings(Base):
+    """Miner-chosen spend caps for miner-billed POST /seed inference (SN-508).
+
+    Keyed by ``ditto_user_id`` so one Ditto account governs caps consistently
+    across every hotkey and coldkey linked to it.
+    """
+
+    __tablename__ = "miner_seed_billing_settings"
+
+    ditto_user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    per_run_cap_microusd: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=500_000, server_default=text("500000")
+    )
+    """Max POST /seed spend per scoring run in micro-USD (0 pauses paid seeding)."""
+    daily_cap_microusd: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    """Optional rolling 24h cap across all hotkeys, retests, and dueling rounds."""
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_by_hotkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "length(ditto_user_id) BETWEEN 1 AND 128",
+            name="miner_seed_billing_settings_user_id_len",
+        ),
+        CheckConstraint(
+            "per_run_cap_microusd >= 0 AND per_run_cap_microusd <= 10000000",
+            name="miner_seed_billing_settings_per_run_cap",
+        ),
+        CheckConstraint(
+            "daily_cap_microusd IS NULL OR "
+            "(daily_cap_microusd >= 0 AND daily_cap_microusd <= 1000000000)",
+            name="miner_seed_billing_settings_daily_cap",
+        ),
+    )
+
+
 class MinerDittoLinkAttempt(Base):
     """One authorization-code round trip for a Ditto account link."""
 
@@ -11481,13 +11630,24 @@ class MinerDittoLinkAttempt(Base):
     attempt_id: Mapped[UUID] = mapped_column(
         SaUUID(as_uuid=True), primary_key=True, default=uuid4
     )
-    miner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
-    session_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    subject_kind: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="hotkey"
+    )
+    miner_hotkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    miner_coldkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    session_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True), nullable=True)
     state_hash: Mapped[str] = mapped_column(Text, nullable=False)
     nonce: Mapped[str] = mapped_column(Text, nullable=False)
     code_verifier: Mapped[str] = mapped_column(Text, nullable=False)
     client: Mapped[str] = mapped_column(Text, nullable=False)
     return_to: Mapped[str | None] = mapped_column(Text, nullable=True)
+    requested_scopes: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="openid email"
+    )
+    granted_scopes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    credits_spend_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
     status: Mapped[str] = mapped_column(Text, nullable=False)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     ditto_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -11500,6 +11660,7 @@ class MinerDittoLinkAttempt(Base):
         TIMESTAMP(timezone=True), nullable=True
     )
     browser_binding_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confirm_token_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -11529,8 +11690,24 @@ class MinerDittoLinkAttempt(Base):
             "'failed', 'expired')",
             name="miner_ditto_link_attempts_status_check",
         ),
+        CheckConstraint(
+            "subject_kind IN ('hotkey', 'coldkey')",
+            name="miner_ditto_link_attempts_subject_kind_check",
+        ),
+        CheckConstraint(
+            "(subject_kind = 'hotkey' AND miner_hotkey IS NOT NULL "
+            "AND session_id IS NOT NULL) "
+            "OR (subject_kind = 'coldkey' AND miner_coldkey IS NOT NULL)",
+            name="miner_ditto_link_attempts_subject_check",
+        ),
         UniqueConstraint("state_hash", name="miner_ditto_link_attempts_state_key"),
         Index("miner_ditto_link_attempts_hotkey_idx", "miner_hotkey", "created_at"),
+        Index(
+            "miner_ditto_link_attempts_coldkey_idx",
+            "miner_coldkey",
+            "created_at",
+            postgresql_where=text("miner_coldkey IS NOT NULL"),
+        ),
     )
 
 
@@ -14157,6 +14334,12 @@ class BountyTransfer(Base):
     block_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     block_number: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     extrinsic_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dispatched_block_number: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
+    abandon_scan_through_block: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     dispatched_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False
@@ -14177,11 +14360,26 @@ class BountyTransfer(Base):
             " AND (state IN ('dispatched','uncertain')) = (settled_at IS NULL)",
             name="transfer",
         ),
+        CheckConstraint(
+            "dispatched_block_number IS NULL OR dispatched_block_number > 0",
+            name="bounty_transfers_dispatched_block_positive",
+        ),
+        CheckConstraint(
+            "abandon_scan_through_block IS NULL OR abandon_scan_through_block > 0",
+            name="bounty_transfers_abandon_scan_block_positive",
+        ),
         Index(
             "bounty_transfers_live_idx",
             "obligation_id",
             unique=True,
             postgresql_where=text("state IN ('dispatched','uncertain','confirmed')"),
+        ),
+        Index(
+            "bounty_transfers_live_receipt_idx",
+            "block_hash",
+            "extrinsic_index",
+            unique=True,
+            postgresql_where=text("block_hash IS NOT NULL AND simulated = false"),
         ),
     )
 
@@ -14200,6 +14398,7 @@ class BountyTransferReconciliation(Base):
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     # The rehearsal outcome requested; None for a live executor's chain lookup.
     requested: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     state: Mapped[str] = mapped_column(Text, nullable=False)
     recorded_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False
@@ -14422,6 +14621,22 @@ class GeneratorSubmission(Base):
     """Optional miner-chosen display name (1-64 characters), shown with the
     miner's profile on the public generator pages. ``None`` renders a short
     submission id."""
+    copy_held_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """When the generator unreleased-copy check placed an operator review hold.
+    While non-null on an active submission, it is never leased, seated, or paid
+    until an operator clears or rejects it."""
+    copy_hold_reason: Mapped[str | None] = mapped_column(Text)
+    """Miner-visible hold reason citing only the candidate's own locations."""
+    copy_hold_matched_submission_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True)
+    )
+    """Top matched earlier unreleased generator submission (operator-only)."""
+    copy_hold_cleared_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    """When an operator cleared a copy hold on this submission."""
+    copy_hold_cleared_by: Mapped[str | None] = mapped_column(Text)
+    """Operator actor who cleared the copy hold."""
 
     __table_args__ = (
         UniqueConstraint("source_sha256", name="generator_submissions_sha256_key"),
@@ -14457,6 +14672,11 @@ class GeneratorSubmission(Base):
             "generator_submissions_runnable_idx",
             "next_run_at",
             postgresql_where=text("status = 'active'"),
+        ),
+        Index(
+            "generator_submissions_copy_held_idx",
+            "copy_held_at",
+            postgresql_where=text("status = 'active' AND copy_held_at IS NOT NULL"),
         ),
         Index("generator_submissions_tree_idx", "tree_sha256"),
         Index(
@@ -15513,13 +15733,13 @@ class GeneratorSourceRelease(Base):
     (``dueling-bench.md`` section 2, "Delayed reproducibility"). One row per
     pinned submission, recomputed on every season tick:
 
-    ``release_at = max(revealed_at of the last season that pinned it,
+    ``release_at = max(revealed_at of the first season that pinned it,
     closed_at of the first season that pinned it + embargo_hours)``
 
-    Null while either input is unknown (a pinning season still open or not
-    yet revealed). ``released_at`` is set once, the first tick at or after
-    ``release_at`` while the source release policy discloses; a released row
-    never un-releases. The public default generator is already public and
+    Null while either input is unknown (the first pinning season is still open
+    or not yet revealed). ``released_at`` is set once, the first tick at or
+    after ``release_at`` while the source release policy discloses; a released
+    row never un-releases. The public default generator is already public and
     never gets a row.
     """
 
@@ -15637,6 +15857,83 @@ class UnreleasedCopySignal(Base):
         ),
         Index(
             "unreleased_copy_signals_flagged_idx",
+            "signal_version",
+            "flagged",
+            "top_score",
+        ),
+    )
+
+
+class GeneratorDistinctiveItems(Base):
+    """Feature-key index of one generator submission for unreleased-copy checks.
+
+    Mirrors :class:`AgentDistinctiveItems` for ``generator_submissions``:
+    ``item_keys`` holds the sorted 64-bit keys left after removing the packaged
+    generator starter-kit / datagen public corpus.
+    """
+
+    __tablename__ = "generator_distinctive_items"
+
+    submission_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    items_version: Mapped[str] = mapped_column(Text, nullable=False)
+    item_keys: Mapped[list[int]] = mapped_column(ARRAY(BigInteger), nullable=False)
+    item_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    indexed_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["submission_id"],
+            ["generator_submissions.submission_id"],
+            ondelete="CASCADE",
+        ),
+        Index(
+            "generator_distinctive_items_keys_gin_idx",
+            "item_keys",
+            postgresql_using="gin",
+        ),
+    )
+
+
+class GeneratorUnreleasedCopySignal(Base):
+    """One evaluation of the generator unreleased-copy signal (SN-520 / SN-479).
+
+    Recorded in ``shadow`` or ``enforce`` mode. In ``enforce`` mode a flag
+    places an operator review hold on the submission — never an auto-reject.
+    """
+
+    __tablename__ = "generator_unreleased_copy_signals"
+
+    submission_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    signal_version: Mapped[str] = mapped_column(Text, primary_key=True)
+    mode: Mapped[str] = mapped_column(Text, nullable=False)
+    threshold: Mapped[float] = mapped_column(Float, nullable=False)
+    flagged: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    top_score: Mapped[float] = mapped_column(Float, nullable=False)
+    top_matched_submission_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True), nullable=True
+    )
+    compared_submission_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    candidate_item_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    evidence: Mapped[dict] = mapped_column(_JSON_VARIANT, nullable=False)
+    computed_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["submission_id"],
+            ["generator_submissions.submission_id"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "mode IN ('shadow', 'enforce')",
+            name="generator_unreleased_copy_signals_mode_check",
+        ),
+        Index(
+            "generator_unreleased_copy_signals_flagged_idx",
             "signal_version",
             "flagged",
             "top_score",
@@ -16654,4 +16951,189 @@ class HarnessMemoryObservation(Base):
             name="nonnegative",
         ),
         Index("harness_memory_observations_agent_idx", "agent_id", "recorded_at"),
+    )
+
+
+class FirstSeenLogEntry(Base):
+    """Append-only, hash-chained, Ed25519-signed upload commitment (SN-521).
+
+    Carries hashes and an opaque keyed owner commitment only — never source
+    bytes, raw hotkeys, or raw coldkeys. Database triggers reject UPDATE,
+    DELETE, and TRUNCATE.
+    """
+
+    __tablename__ = "first_seen_log_entries"
+
+    seq: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    artifact_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    lane: Mapped[str] = mapped_column(Text, nullable=False)
+    source_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    tree_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    owner_commitment: Mapped[str] = mapped_column(Text, nullable=False)
+    uploaded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    prev_entry_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    entry_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    leaf_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    signer_key_id: Mapped[str] = mapped_column(Text, nullable=False)
+    entry_signature: Mapped[str] = mapped_column(Text, nullable=False)
+    backfilled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("seq >= 1", name="seq"),
+        CheckConstraint("schema_version >= 1", name="schema_version"),
+        CheckConstraint("lane IN ('agent', 'generator')", name="lane"),
+        CheckConstraint("source_sha256 ~ '^[0-9a-f]{64}$'", name="source_sha256"),
+        CheckConstraint(
+            "tree_sha256 IS NULL OR tree_sha256 ~ '^[0-9a-f]{64}$'",
+            name="tree_sha256",
+        ),
+        CheckConstraint("owner_commitment ~ '^[0-9a-f]{64}$'", name="owner_commitment"),
+        CheckConstraint("prev_entry_hash ~ '^[0-9a-f]{64}$'", name="prev_entry_hash"),
+        CheckConstraint("entry_hash ~ '^[0-9a-f]{64}$'", name="entry_hash"),
+        CheckConstraint("leaf_hash ~ '^[0-9a-f]{64}$'", name="leaf_hash"),
+        CheckConstraint("signer_key_id ~ '^[0-9a-f]{64}$'", name="signer_key_id"),
+        CheckConstraint("entry_signature ~ '^[0-9a-f]{128}$'", name="entry_signature"),
+        UniqueConstraint(
+            "lane", "artifact_id", name="uq_first_seen_log_entries_lane_artifact"
+        ),
+        UniqueConstraint("entry_hash", name="uq_first_seen_log_entries_entry_hash"),
+        UniqueConstraint("leaf_hash", name="uq_first_seen_log_entries_leaf_hash"),
+        Index("ix_first_seen_log_entries_source_sha256", "source_sha256", "seq"),
+        Index("ix_first_seen_log_entries_tree_sha256", "tree_sha256", "seq"),
+        Index("ix_first_seen_log_entries_artifact_id", "artifact_id"),
+    )
+
+
+class FirstSeenCheckpoint(Base):
+    """Append-only, hash-chained, Ed25519-signed periodic Merkle root (SN-521)."""
+
+    __tablename__ = "first_seen_checkpoints"
+
+    checkpoint_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=False
+    )
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    tree_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    first_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1)
+    last_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    head_entry_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    merkle_root: Mapped[str] = mapped_column(Text, nullable=False)
+    prev_checkpoint_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    checkpoint_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    published_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    signer_key_id: Mapped[str] = mapped_column(Text, nullable=False)
+    signature: Mapped[str] = mapped_column(Text, nullable=False)
+    chain_anchor_tx: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("checkpoint_id >= 1", name="id"),
+        CheckConstraint("schema_version >= 1", name="schema_version"),
+        CheckConstraint("tree_size >= 1", name="tree_size"),
+        CheckConstraint("first_seq = 1 AND last_seq = tree_size", name="seq_range"),
+        CheckConstraint("head_entry_hash ~ '^[0-9a-f]{64}$'", name="head_entry_hash"),
+        CheckConstraint("merkle_root ~ '^[0-9a-f]{64}$'", name="merkle_root"),
+        CheckConstraint(
+            "prev_checkpoint_hash ~ '^[0-9a-f]{64}$'", name="prev_checkpoint_hash"
+        ),
+        CheckConstraint("checkpoint_hash ~ '^[0-9a-f]{64}$'", name="checkpoint_hash"),
+        CheckConstraint("signer_key_id ~ '^[0-9a-f]{64}$'", name="signer_key_id"),
+        CheckConstraint("signature ~ '^[0-9a-f]{128}$'", name="signature"),
+        UniqueConstraint("tree_size", name="uq_first_seen_checkpoints_tree_size"),
+        UniqueConstraint(
+            "checkpoint_hash", name="uq_first_seen_checkpoints_checkpoint_hash"
+        ),
+        Index("ix_first_seen_checkpoints_published_at", "published_at"),
+    )
+
+
+class GammaRouteSettingsRevision(Base):
+    """Append-only policy for the SN118 -> SN117 gamma-route controller.
+
+    Shaped like :class:`BurnSettingsRevision`. The migration also rejects
+    UPDATE and DELETE: "who switched routing to dry run, with which
+    watermarks, and why" must stay answerable. See
+    :mod:`ditto.api_models.gamma_route`.
+    """
+
+    __tablename__ = "gamma_route_settings_revisions"
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    settings: Mapped[dict] = mapped_column(_JSON_VARIANT, nullable=False)
+    checksum: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("length(checksum) = 64", name="checksum"),
+        CheckConstraint("parent_revision >= 0", name="parent_revision"),
+        CheckConstraint("length(trim(reason)) >= 8", name="reason"),
+        CheckConstraint("length(trim(actor)) BETWEEN 1 AND 120", name="actor"),
+        UniqueConstraint("parent_revision"),
+    )
+
+
+class GammaRouteDecision(Base):
+    """One audited gamma-route controller evaluation. Append-only.
+
+    ``everyframe_used_usd`` doubles as the spend-rate series: the controller
+    estimates Ditto's video spend from how that cumulative counter grew across
+    recent rows. ``signing_request`` is the unsigned call a human would sign;
+    Platform never signs it.
+    """
+
+    __tablename__ = "gamma_route_decisions"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    settings_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    mode: Mapped[str] = mapped_column(Text, nullable=False)
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    block_number: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    block_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    spec_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    current_bps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    target_bps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    desired_bps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reasons: Mapped[list] = mapped_column(_JSON_VARIANT, nullable=False)
+    reserve_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    chain_reserve_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    everyframe_remaining_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    everyframe_used_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    spend_usd_per_hour: Mapped[float | None] = mapped_column(Float, nullable=True)
+    accrual_usd_per_hour_per_bps: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+    forecast_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    earliest_change_block: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    signing_request: Mapped[dict | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    evidence: Mapped[dict] = mapped_column(_JSON_VARIANT, nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("mode IN ('off', 'dry_run')", name="mode"),
+        CheckConstraint("action IN ('hold', 'would_set', 'error')", name="action"),
+        CheckConstraint(
+            "(action = 'would_set') = (signing_request IS NOT NULL)",
+            name="signing_request",
+        ),
+        CheckConstraint("(action = 'error') = (error IS NOT NULL)", name="error"),
+        Index("ix_gamma_route_decisions_created_at", "created_at"),
     )

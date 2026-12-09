@@ -43,10 +43,10 @@ func TestOffloadedBackendScoresAndClampsToShadow(t *testing.T) {
 		}
 		// A misbehaving remote: claims weight-eligible with a folded score.
 		_ = json.NewEncoder(w).Encode(routerscore.LedgerEntry{
-			MinerHotkey:    "spoofed",
-			AgentID:        "spoofed",
-			WeightEligible: true,
-			CombinedScore:  0.85,
+			MinerHotkey:     "spoofed",
+			AgentID:         "spoofed",
+			WeightEligible:  true,
+			CombinedScore:   0.85,
 			ShadowComposite: 0,
 		})
 	}))

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -91,6 +92,7 @@ from ditto_screening_protocol.private_failure import (
     private_failure_text,
 )
 from ditto_screening_protocol.reason_codes import (
+    EXECUTOR_ISOLATION_UNAVAILABLE,
     SOURCE_REVIEW_PROVIDER_CREDITS_EXHAUSTED,
     WORKER_CLAIM_NOT_STARTED,
 )
@@ -289,7 +291,7 @@ class ScreenerWorker:
         keypair: Any,
         system_metrics: SystemMetricsCollector | None = None,
         readiness: ReadinessServer | None = None,
-        executor_health_probe: Callable[[], DockerHealth] = probe_docker_health,
+        executor_health_probe: Callable[[], DockerHealth] | None = None,
         host_specs_probe: Callable[[], HostSpecs | None] = collect_host_specs,
         fleet_release_probe: Callable[[], FleetRelease] | None = None,
     ) -> None:
@@ -299,7 +301,16 @@ class ScreenerWorker:
         self._keypair = keypair
         self._system_metrics = system_metrics
         self._readiness = readiness
-        self._executor_health_probe = executor_health_probe
+        self._executor_health_probe = (
+            executor_health_probe
+            if executor_health_probe is not None
+            else functools.partial(
+                probe_docker_health,
+                docker_host=config.docker_host,
+                require_rootless=config.require_rootless_docker,
+                docker_bin=config.docker_bin,
+            )
+        )
         # Hardware is fixed for this boot: sample it once here rather than on
         # every heartbeat, so the announced shape can never disagree with
         # itself between two reports from the same process.
@@ -494,7 +505,7 @@ class ScreenerWorker:
             # remain strictly ordered even if they arrive out of order.
             self._last_heartbeat_timestamp = timestamp
             metrics = (
-                self._system_metrics.collect()
+                await asyncio.to_thread(self._system_metrics.collect)
                 if self._system_metrics is not None
                 else None
             )
@@ -1374,6 +1385,11 @@ class ScreenerWorker:
                 policy_only=item.policy_only,
             )
             result_applied = True
+            if (
+                reason_code == EXECUTOR_ISOLATION_UNAVAILABLE
+                and self._readiness is not None
+            ):
+                self._readiness.set_unready()
             self._observe_credits(reason_code)
             logger.info(
                 "screened agent_id=%s miner=%s outcome=%s passed=%s "

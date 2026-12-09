@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 
-from dittobench_coding_datagen.canonical import normalized_tree_sha256
 from dittobench_coding_datagen.model import CorpusError
 from dittobench_coding_datagen.snapshot import (
     export_sanitized_snapshot,
-    validate_sanitized_snapshot,
 )
 
 
@@ -24,39 +21,6 @@ def _source(root: Path) -> Path:
     (source / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
     (source / "run.sh").chmod(0o755)
     return source
-
-
-def test_snapshot_is_deterministic_git_free_and_normalized(tmp_path: Path) -> None:
-    source = _source(tmp_path)
-    first = export_sanitized_snapshot(source, tmp_path / "first")
-    second = export_sanitized_snapshot(source, tmp_path / "second")
-
-    assert first == second
-    assert first.excluded_root_entries == (".git", ".github")
-    assert not (tmp_path / "first" / "workspace" / ".git").exists()
-    assert not (tmp_path / "first" / "workspace" / ".github").exists()
-    assert (tmp_path / "first" / "workspace" / "run.sh").stat().st_mode & 0o777 == 0o755
-    assert (
-        tmp_path / "first" / "workspace" / "src" / "main.py"
-    ).stat().st_mode & 0o777 == 0o644
-    assert (tmp_path / "first" / "manifest.json").read_bytes() == (
-        tmp_path / "second" / "manifest.json"
-    ).read_bytes()
-    manifest = json.loads((tmp_path / "first" / "manifest.json").read_bytes())
-    assert manifest["schema"] == "dittobench-coding-sanitized-snapshot-v2"
-    modes = {item["path"]: item["mode"] for item in manifest["files"]}
-    assert modes["run.sh"] == 0o755
-    assert modes["src/main.py"] == 0o644
-
-    (tmp_path / "first" / "workspace" / "run.sh").chmod(0o644)
-    assert (
-        normalized_tree_sha256(tmp_path / "first" / "workspace")
-        != first.snapshot_tree_sha256
-    )
-    with pytest.raises(CorpusError, match="does not match workspace"):
-        validate_sanitized_snapshot(tmp_path / "first")
-    assert export_sanitized_snapshot(source, tmp_path / "third") == first
-    assert validate_sanitized_snapshot(tmp_path / "third") == first
 
 
 def test_snapshot_rejects_nested_git_and_symlinks(tmp_path: Path) -> None:

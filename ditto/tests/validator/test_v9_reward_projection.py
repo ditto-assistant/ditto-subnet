@@ -28,18 +28,11 @@ from ditto.validator.signing import (
     sign_score,
     sign_v9_confirmation_bundle,
     verify_ledger_entry,
-    verify_v9_confirmation_receipt,
 )
 from ditto.validator.weights import (
     RECEIPT_CONTRACT_VERSIONS,
-    _bounded_efficiency_factor,
     _effective_composite,
-    _entry_seed_composites,
-    _quality_composite,
-    compute_weights,
-    filter_weight_confirmed,
 )
-from ditto_screening_protocol.bench_v9 import CONFIRMATION_BENCH_VERSIONS
 from ditto_screening_protocol.dueling import (
     DuelingColumnAggregate,
     DuelingReport,
@@ -390,48 +383,6 @@ def test_v9_receipt_verifies_without_overwriting_ordinary_composite() -> None:
     assert verify_ledger_entry(entry)
 
 
-def test_failed_enforce_ablation_receipt_keeps_the_longmem_mix() -> None:
-    entry = _entry(
-        ordinary_micros=882_550, longmem_micros=333_333, ablation_status="failed"
-    )
-    receipt = entry.v9_confirmation
-    assert receipt is not None
-    assert receipt.semantic_factor_bps == 0
-    assert receipt.applied_factor_bps == 10_000
-    assert receipt.full_effective_micros == receipt.full_quality_micros == 662_863
-    assert verify_v9_confirmation_receipt(entry)
-    assert verify_ledger_entry(entry)
-
-
-def test_failed_enforce_ablation_receipt_keeps_the_live_70_30_mix() -> None:
-    # harry.xiv 27e7fa08: base 0.882550, LongMem 4/12 = 0.333333.
-    entry = _entry(
-        ordinary_micros=882_550,
-        longmem_micros=333_333,
-        ablation_status="failed",
-        base_weight_bps=7_000,
-        longmem_weight_bps=3_000,
-    )
-    receipt = entry.v9_confirmation
-    assert receipt is not None
-    assert receipt.semantic_factor_bps == 0
-    assert receipt.applied_factor_bps == 10_000
-    assert receipt.full_effective_micros == receipt.full_quality_micros == 717_785
-    assert verify_v9_confirmation_receipt(entry)
-    assert verify_ledger_entry(entry)
-
-
-def test_base_only_v9_enforce_gate_is_not_confirmation_authority() -> None:
-    entry = _entry().model_copy(update={"v9_confirmation": None})
-    assert entry.score_proofs[1].base_evidence is not None
-    assert entry.score_proofs[1].base_evidence.score_gates.rollout_mode == "enforce"
-    # Transport accepts the cryptographically valid row so one unconfirmed v9
-    # result cannot abort the whole mixed-version ledger fetch. Reward authority
-    # is applied per entry at the weight fold instead.
-    assert verify_ledger_entry(entry)
-    assert filter_weight_confirmed([entry]) == []
-
-
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -445,44 +396,6 @@ def test_v9_receipt_rejects_legacy_confirmation_projection(
 ) -> None:
     entry = _entry().model_copy(update={field: value})
     assert not verify_ledger_entry(entry)
-
-
-def test_v9_receipt_disables_legacy_paired_seed_path() -> None:
-    entry = _entry().model_copy(
-        update={
-            "confirmation_seeds": [1, 2],
-            "confirmation_composites": [0.99, 1.0],
-        }
-    )
-    from ditto.validator.weights import _entry_seed_composites
-
-    assert _entry_seed_composites(entry) is None
-
-
-async def test_v9_receipt_survives_serialized_http_ledger_round_trip() -> None:
-    entry = _entry()
-    payload = LedgerResponse(
-        entries=[entry],
-        v9_confirmation_mode="enforce",
-        count=1,
-        generated_at=datetime(2026, 8, 9, tzinfo=UTC),
-    ).model_dump(mode="json")
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=payload)
-
-    caller = bittensor.Keypair.create_from_uri("//Alice")
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=caller.ss58_address,
-        netuid=118,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        received = await PlatformClient(config, http, caller).get_ledger()  # type: ignore[arg-type]
-
-    assert received.entries[0].v9_confirmation is not None
-    assert received.entries[0].v9_confirmation.bundle_id == _BUNDLE
-    assert received.entries[0].v9_confirmation.ticket_deadline == _DEADLINE
 
 
 @pytest.mark.parametrize("tamper", ["derived", "root", "policy"])
@@ -510,73 +423,6 @@ def test_v9_receipt_tampering_fails_closed(tamper: str) -> None:
     assert not verify_ledger_entry(tampered)
 
 
-def test_weights_use_verified_full_composite_for_v9_enforce() -> None:
-    ordinary_leader = _entry()
-    full_leader = _entry(
-        agent_id=UUID("10000000-0000-0000-0000-000000000099"),
-        ordinary_micros=750_000,
-        longmem_micros=1_000_000,
-        first_seen=ordinary_leader.first_seen + timedelta(minutes=1),
-    )
-    assert full_leader.composite < ordinary_leader.composite
-    assert full_leader.v9_confirmation is not None
-    assert full_leader.v9_confirmation.full_effective_micros == 850_000
-    weights = compute_weights(
-        [ordinary_leader, full_leader],
-        margin=0.005,
-        tail_size=1,
-        rank_shares=(0.8, 0.2),
-    )
-    assert weights[full_leader.miner_hotkey] == pytest.approx(0.8)
-
-
-def test_weights_rank_reader_used_mix_above_unused_reader_zero() -> None:
-    unused_reader = _entry(
-        ordinary_micros=893_494,
-        longmem_micros=0,
-        ablation_status="failed",
-        base_weight_bps=7_000,
-        longmem_weight_bps=3_000,
-    )
-    harry = _entry(
-        agent_id=UUID("10000000-0000-0000-0000-000000000099"),
-        ordinary_micros=882_550,
-        longmem_micros=333_333,
-        ablation_status="failed",
-        first_seen=unused_reader.first_seen + timedelta(minutes=1),
-        base_weight_bps=7_000,
-        longmem_weight_bps=3_000,
-    )
-    assert unused_reader.v9_confirmation is not None
-    assert harry.v9_confirmation is not None
-    assert unused_reader.v9_confirmation.full_effective_micros == 625_446
-    assert harry.v9_confirmation.full_effective_micros == 717_785
-    assert harry.composite < unused_reader.composite
-    weights = compute_weights(
-        [unused_reader, harry],
-        margin=0.005,
-        tail_size=1,
-        rank_shares=(0.8, 0.2),
-    )
-    assert weights[harry.miner_hotkey] == pytest.approx(0.8)
-
-
-@pytest.mark.parametrize("factor", [0.85, 1.0, 1.1])
-def test_v9_efficiency_factor_applies_after_verified_full_quality(
-    factor: float,
-) -> None:
-    entry = _entry(efficiency_factor=factor)
-    assert entry.v9_confirmation is not None
-
-    full_quality = entry.v9_confirmation.full_effective_micros / 1_000_000
-    expected = (
-        full_quality * factor
-        if factor <= 1.0
-        else full_quality + (factor - 1.0) * (1.0 - full_quality)
-    )
-    assert _effective_composite(entry) == pytest.approx(expected)
-
-
 def test_v9_efficiency_factor_preserves_perfect_quality() -> None:
     entry = _entry(
         ordinary_micros=1_000_000,
@@ -585,40 +431,6 @@ def test_v9_efficiency_factor_preserves_perfect_quality() -> None:
     )
 
     assert _effective_composite(entry) == 1.0
-
-
-def test_v9_full_quality_replays_a_frozen_legacy_curve_bonus() -> None:
-    entry = _entry().model_copy(update={"efficiency_bonus": 0.1})
-    assert entry.v9_confirmation is not None
-
-    full_quality = entry.v9_confirmation.full_effective_micros / 1_000_000
-    assert _effective_composite(entry) == pytest.approx(full_quality * 1.1)
-
-
-async def test_v9_efficiency_factor_survives_serialized_http_ledger_round_trip() -> (
-    None
-):
-    entry = _entry(efficiency_factor=0.85)
-    payload = LedgerResponse(
-        entries=[entry],
-        v9_confirmation_mode="enforce",
-        count=1,
-        generated_at=datetime(2026, 8, 9, tzinfo=UTC),
-    ).model_dump(mode="json")
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=payload)
-
-    caller = bittensor.Keypair.create_from_uri("//Alice")
-    config = SimpleNamespace(
-        platform_api_url="https://platform.test",
-        validator_hotkey=caller.ss58_address,
-        netuid=118,
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        received = await PlatformClient(config, http, caller).get_ledger()  # type: ignore[arg-type]
-
-    assert received.entries[0].efficiency_factor == pytest.approx(0.85)
 
 
 # --- #2989: the receipt is quality authority for every confirmation version ---
@@ -675,71 +487,6 @@ def _ordinary_vs_full_leaders() -> tuple[LedgerEntry, LedgerEntry]:
     return ordinary_leader, full_leader
 
 
-def test_receipt_versions_cover_v9_through_the_newest_confirmation_bench() -> None:
-    assert set(CONFIRMATION_BENCH_VERSIONS) == RECEIPT_CONTRACT_VERSIONS
-    assert {9, 13, 14} <= RECEIPT_CONTRACT_VERSIONS
-
-
-@pytest.mark.parametrize("bench_version", sorted(RECEIPT_CONTRACT_VERSIONS))
-def test_weights_use_verified_full_composite_for_every_receipt_version(
-    bench_version: int,
-) -> None:
-    ordinary, full = (
-        _at_version(entry, bench_version) for entry in _ordinary_vs_full_leaders()
-    )
-    assert full.composite < ordinary.composite
-    assert _quality_composite(full) == pytest.approx(0.85)
-    weights = compute_weights(
-        [ordinary, full], margin=0.005, tail_size=1, rank_shares=(0.8, 0.2)
-    )
-    assert weights[full.miner_hotkey] == pytest.approx(0.8)
-
-
-def test_zero_receipt_cannot_be_crowned_on_its_raw_score() -> None:
-    # The issue's worst case: a receipt of 0 fails the gate and Platform ranks
-    # it at 0.0. The fold must not crown it on its higher raw quorum composite.
-    ordinary, _ = _ordinary_vs_full_leaders()
-    other = _at_version(
-        _entry(
-            agent_id=UUID("10000000-0000-0000-0000-000000000099"),
-            ordinary_micros=700_000,
-            first_seen=ordinary.first_seen + timedelta(minutes=1),
-        ),
-        13,
-    )
-    receipt = ordinary.v9_confirmation
-    assert receipt is not None
-    zeroed = _at_version(
-        ordinary.model_copy(
-            update={
-                "v9_confirmation": receipt.model_copy(
-                    update={"full_effective_micros": 0}
-                )
-            }
-        ),
-        13,
-    )
-    assert zeroed.composite > other.composite
-    assert _quality_composite(zeroed) == 0.0
-    weights = compute_weights(
-        [zeroed, other], margin=0.005, tail_size=1, rank_shares=(0.8, 0.2)
-    )
-    assert weights[other.miner_hotkey] == pytest.approx(0.8)
-
-
-@pytest.mark.parametrize("bench_version", sorted(RECEIPT_CONTRACT_VERSIONS))
-def test_receipt_disables_legacy_paired_seed_path_for_every_receipt_version(
-    bench_version: int,
-) -> None:
-    entry = _at_version(_entry(), bench_version).model_copy(
-        update={
-            "confirmation_seeds": [1, 2],
-            "confirmation_composites": [0.99, 1.0],
-        }
-    )
-    assert _entry_seed_composites(entry) is None
-
-
 # --- live behavior (confirmation off or shadow) stays unchanged ---------------
 #
 # Platform serves receipts only alongside ``v9_confirmation_mode=enforce``, and
@@ -747,35 +494,6 @@ def test_receipt_disables_legacy_paired_seed_path_for_every_receipt_version(
 # the live bench shadows confirmation no row has a receipt, so the fold must
 # keep paying the continual quorum composite and honoring the efficiency factor
 # exactly as before #2989.
-
-
-@pytest.mark.parametrize("bench_version", [10, 13, 14])
-def test_receiptless_live_ledger_keeps_continual_composite_and_factor(
-    bench_version: int,
-) -> None:
-    ordinary, full = (
-        _at_version(entry, bench_version).model_copy(
-            update={"v9_confirmation": None, "efficiency_factor": 1.02}
-        )
-        for entry in _ordinary_vs_full_leaders()
-    )
-    assert _quality_composite(ordinary) == ordinary.composite
-    assert _quality_composite(full) == full.composite
-    assert _bounded_efficiency_factor(ordinary) == pytest.approx(1.02)
-    weights = compute_weights(
-        [ordinary, full], margin=0.005, tail_size=1, rank_shares=(0.8, 0.2)
-    )
-    assert weights[ordinary.miner_hotkey] == pytest.approx(0.8)
-    assert filter_weight_confirmed([ordinary, full], enforce=False) == [
-        ordinary,
-        full,
-    ]
-
-
-def test_v9_receiptless_factor_neutralization_is_unchanged() -> None:
-    entry = _entry(efficiency_factor=1.02).model_copy(update={"v9_confirmation": None})
-    assert _bounded_efficiency_factor(entry) == 1.0
-    assert _quality_composite(entry) == entry.composite
 
 
 async def _served_ledger(

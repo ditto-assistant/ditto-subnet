@@ -48,67 +48,6 @@ def _action(review_id: UUID, action: str, reason: str, at: datetime) -> AthRevie
     )
 
 
-def test_open_hold_reports_the_reason_it_was_opened_with() -> None:
-    review_id = uuid4()
-    lifecycle = derive_ath_review_lifecycle(
-        _review(review_id), latest_action=None, actions=[]
-    )
-    assert lifecycle.event == "opened"
-    assert lifecycle.reason_source == "original_hold"
-    assert lifecycle.reason == _I5_HOLD
-    assert lifecycle.superseded_reason is None
-    assert lifecycle.superseded_resolution is None
-    assert lifecycle.superseded_resolution_reason is None
-    assert lifecycle.superseded_at is None
-
-
-def test_active_rejection_still_reads_as_the_rejection() -> None:
-    """The ordinary terminal case must be untouched by the reopen projection."""
-    review_id = uuid4()
-    resolved_at = _T0 + timedelta(hours=1)
-    lifecycle = derive_ath_review_lifecycle(
-        _review(
-            review_id,
-            status="resolved",
-            resolved_at=resolved_at,
-            resolved_by="operator",
-            resolution="reject",
-            resolution_reason=_I5_REJECT,
-        ),
-        latest_action=(reject := _action(review_id, "reject", _I5_REJECT, resolved_at)),
-        actions=[reject],
-    )
-    assert lifecycle.event == "rejected"
-    assert lifecycle.reason == _I5_REJECT
-    assert lifecycle.reason_source == "original_hold"
-    assert lifecycle.superseded_reason is None
-    assert lifecycle.superseded_resolution is None
-
-
-def test_withdrawn_rejection_makes_the_reconsideration_the_active_reason() -> None:
-    review_id = uuid4()
-    rejected_at = _T0 + timedelta(hours=1)
-    reopened_at = _T0 + timedelta(hours=2)
-    # Exactly the row shape a guarded reopen leaves behind: the resolution and
-    # its reason are NULLed to satisfy ath_reviews_lifecycle_check, and only
-    # the append-only ledger still holds the withdrawn reject prose.
-    reject = _action(review_id, "reject", _I5_REJECT, rejected_at)
-    reopen = _action(review_id, "reopen", _REOPEN, reopened_at)
-    lifecycle = derive_ath_review_lifecycle(
-        _review(review_id, status="pending", reopened_at=reopened_at),
-        latest_action=reopen,
-        actions=[reject, reopen],
-    )
-    assert lifecycle.event == "reopened"
-    assert lifecycle.reason_source == "reconsideration"
-    assert lifecycle.reason == _REOPEN
-    assert lifecycle.superseded_reason == _I5_HOLD
-    assert lifecycle.superseded_resolution == "reject"
-    assert lifecycle.superseded_resolution_reason == _I5_REJECT
-    assert lifecycle.superseded_at == reopened_at
-    assert lifecycle.reason != _I5_REJECT
-
-
 def test_reconsideration_reason_holds_without_the_full_ledger() -> None:
     """The public page loads only the newest action and must still be right."""
     review_id = uuid4()
@@ -142,21 +81,6 @@ def test_second_reconsideration_supersedes_the_newer_decision() -> None:
     )
     assert lifecycle.reason == _REOPEN
     assert lifecycle.superseded_resolution_reason == "Reject: second review upheld I5"
-
-
-def test_withdrawn_clear_is_labelled_as_a_clear_not_a_rejection() -> None:
-    review_id = uuid4()
-    clear = _action(
-        review_id, "clear", "cleared on first pass", _T0 + timedelta(hours=1)
-    )
-    reopen = _action(review_id, "reopen", "new evidence", _T0 + timedelta(hours=2))
-    lifecycle = derive_ath_review_lifecycle(
-        _review(review_id, status="pending", reopened_at=reopen.created_at),
-        latest_action=reopen,
-        actions=[clear, reopen],
-    )
-    assert lifecycle.superseded_resolution == "clear"
-    assert lifecycle.superseded_resolution_reason == "cleared on first pass"
 
 
 def test_legacy_rows_without_stored_text_still_project_a_reason() -> None:

@@ -6,7 +6,7 @@ import (
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
 
-const invalidV9IdentityCapabilityTool = "invalid_v9_identity_capability"
+const invalidV9IdentityCapabilityTool = scorer.InvalidV9IdentityCapabilityTool
 
 const invalidV9IdentityCapabilityNote = "invalid harness-authored v9 identity capability; case scored zero"
 

@@ -1,7 +1,7 @@
 """store the validator's optional score payout receipt (#2661)
 
 Revision ID: 4d8b2f6a1c37
-Revises: 9a4f2c8e7b13
+Revises: 4f9e2b6a8c15
 Create Date: 2026-12-01
 
 A score signature binds the agent, lease, run and composite, but not the miner
@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from ditto.db.migration_lock import safe_add_column, safe_drop_column
 
 revision: str = "4d8b2f6a1c37"
-down_revision: str | Sequence[str] | None = "9a4f2c8e7b13"
+down_revision: str | Sequence[str] | None = "4f9e2b6a8c15"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

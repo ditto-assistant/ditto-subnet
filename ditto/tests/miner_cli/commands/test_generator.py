@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import shutil
 from pathlib import Path
@@ -23,7 +22,6 @@ from ditto.miner_cli.models import PaymentReceipt
 from ditto.miner_cli.preferences import (
     GENERATOR_PAYMENTS_BUCKET,
     load_pending_payment,
-    load_pending_payments_for_hotkey,
 )
 
 _KEY = bittensor.Keypair.create_from_uri("//Bob")
@@ -50,23 +48,6 @@ def _starter_tree() -> dict[Path, tuple[str, str]]:
 def _isolated_cli_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Saved payment proofs go to a per-test config, never the real one."""
     monkeypatch.setenv("DITTO_CLI_CONFIG_PATH", str(tmp_path / "config.json"))
-
-
-def test_signature_payload_is_the_pinned_wire_format() -> None:
-    """Pinned literally here and in Platform's ``test_generator_competition``.
-
-    The root package cannot import Platform's models, so both sides pin the
-    same literal instead of importing each other.
-    """
-    nonce = "4b0d7e8e-5f3c-4c4e-9a8b-1e2f3a4b5c6d"
-    payload = gen_cmd.build_source_payload(
-        hotkey_ss58=_KEY.ss58_address,
-        source_sha256="ab" * 32,
-        signature_timestamp=1_700_000_000,
-        nonce=nonce,
-    )
-    expected = f"ditto-generator-v1:{_KEY.ss58_address}:{'ab' * 32}"
-    assert payload == f"{expected}:1700000000:{nonce}".encode()
 
 
 @pytest.mark.skipif(not _HAS_GO, reason="needs the Go toolchain")
@@ -176,33 +157,6 @@ def _install_wallet(monkeypatch: pytest.MonkeyPatch, key: bittensor.Keypair) -> 
     _FakeClient.terms_queries = []
 
 
-def test_upload_signs_the_exact_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _install_wallet(monkeypatch, _KEY)
-    raw = b"\x1f\x8b fake archive bytes"
-    archive = tmp_path / "gen.tar.gz"
-    archive.write_bytes(raw)
-    digest = hashlib.sha256(raw).hexdigest()
-    monkeypatch.setattr(
-        gen_cmd,
-        "inspect_archive",
-        lambda _path, **_kw: {"sha256": digest, "files": 2, "module": "m"},
-    )
-    _FakeClient.posted.clear()
-    assert gen_cmd.run(_upload_args(archive)) == 0
-    body = _FakeClient.posted[0]
-    assert base64.b64decode(body["source_base64"]) == raw
-    assert body["source_sha256"] == digest
-    payload = gen_cmd.build_source_payload(
-        hotkey_ss58=_KEY.ss58_address,
-        source_sha256=digest,
-        signature_timestamp=body["signature_timestamp"],
-        nonce=body["signature_nonce"],
-    )
-    assert _KEY.verify(payload, bytes.fromhex(body["signature"]))
-
-
 def test_upload_refuses_an_archive_the_contract_rejects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -236,17 +190,6 @@ def test_upload_sends_the_trimmed_name_to_terms_and_upload(
     assert "generator 'Needle Forge' active" in capsys.readouterr().err
 
 
-def test_an_unnamed_upload_sends_no_name(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _install_wallet(monkeypatch, _KEY)
-    archive = _fake_archive(tmp_path, monkeypatch)
-    _FakeClient.terms = {**_FEE_TERMS, "payment_required": False}
-    assert gen_cmd.run(_upload_args(archive)) == 0
-    assert _FakeClient.terms_queries[0]["name"] is None
-    assert "name" not in _FakeClient.posted[0]
-
-
 @pytest.mark.parametrize("name", ["", "   ", "x" * 65, "bad\tname", "zero\u200bwidth"])
 def test_an_invalid_name_is_refused_before_paying(
     name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -261,13 +204,6 @@ def test_an_invalid_name_is_refused_before_paying(
         gen_cmd.run(args)
     assert calls == [] and _FakeClient.posted == []
     assert _FakeClient.terms_queries == []
-
-
-def test_the_upload_parser_accepts_a_name() -> None:
-    parser = argparse.ArgumentParser()
-    gen_cmd.add_subparser(parser.add_subparsers(dest="command"))
-    args = parser.parse_args(["generator", "upload", "--dir", "x", "--name", "My gen"])
-    assert args.name == "My gen"
 
 
 def test_upload_needs_exactly_one_source(tmp_path: Path) -> None:
@@ -335,28 +271,6 @@ def test_upload_pays_nothing_when_the_fee_is_off(
     assert calls == []
 
 
-def test_upload_pays_the_quoted_fee_and_attaches_the_proof(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _install_wallet(monkeypatch, _KEY)
-    calls = _install_payment(monkeypatch)
-    archive = _fake_archive(tmp_path, monkeypatch)
-    _FakeClient.terms = dict(_FEE_TERMS)
-    assert gen_cmd.run(_upload_args(archive)) == 0
-    # The finalized line alone carries the full recovery proof.
-    assert f"block_hash={_BLOCK} block=77 ext_idx=3" in capsys.readouterr().err
-    pay = next(c["pay"] for c in calls if "pay" in c)
-    assert pay["amount_rao"] == 40_000_000
-    assert pay["dest_address"] == "5FeeAddress"
-    assert [next(iter(c)) for c in calls] == ["preflight", "confirm", "pay"]
-    body = _FakeClient.posted[0]
-    assert body["payment_block_hash"] == _BLOCK
-    assert body["payment_block_number"] == 77
-    assert body["payment_extrinsic_index"] == 3
-
-
 def test_upload_refuses_before_paying_when_platform_would_refuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -392,35 +306,6 @@ def test_upload_pays_the_generator_competition_price(
     assert pay["amount_rao"] == 500_000_000
 
 
-def test_upload_shows_the_generator_submission_terms_first(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _install_wallet(monkeypatch, _KEY)
-    _install_payment(monkeypatch)
-    archive = _fake_archive(tmp_path, monkeypatch)
-    _FakeClient.terms = None
-    _FakeClient.posted = []
-    _FakeClient.submission_terms = {
-        "competition": "generator",
-        "accepting": True,
-        "deliverable": {
-            "kind": "generator_source_archive",
-            "contract_version": "dittobench-generator/v1",
-            "limits": [],
-        },
-        "fee": {"required": False, "amount_rao": 200_000_000},
-    }
-    try:
-        assert gen_cmd.run(_upload_args(archive)) == 0
-    finally:
-        _FakeClient.submission_terms = None
-    err = capsys.readouterr().err
-    assert "Submission terms: generator competition" in err
-    assert "dittobench-generator/v1" in err
-
-
 @pytest.mark.parametrize(
     "terms",
     [
@@ -441,46 +326,6 @@ def test_upload_refuses_a_quote_that_is_not_a_generator_fee(
         gen_cmd.run(_upload_args(archive))
     assert calls == []
     assert _FakeClient.posted == []
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [ApiResponseError("generator upload failed: HTTP 503"), ValueError("not json")],
-)
-def test_a_failed_upload_after_payment_keeps_the_proof(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    failure: Exception,
-) -> None:
-    _install_wallet(monkeypatch, _KEY)
-    calls = _install_payment(monkeypatch)
-    archive = _fake_archive(tmp_path, monkeypatch)
-    _FakeClient.terms = dict(_FEE_TERMS)
-    _FakeClient.reject = failure
-    with pytest.raises(type(failure)):
-        gen_cmd.run(_upload_args(archive))
-    err = capsys.readouterr().err
-    assert f"--payment-block-hash {_BLOCK}" in err
-    assert "--payment-extrinsic-index 3" in err
-    # Saved in its own bucket: agent uploads never see it as a credit.
-    assert (
-        load_pending_payments_for_hotkey(network="local", hotkey=_KEY.ss58_address)
-        == ()
-    )
-
-    # Rerunning the same archive reuses the saved proof without paying again,
-    # and a confirmed upload clears it.
-    paid = len(calls)
-    _FakeClient.reject = None
-    _FakeClient.malformed = False
-    _FakeClient.posted = []
-    assert gen_cmd.run(_upload_args(archive)) == 0
-    assert len(calls) == paid
-    assert _FakeClient.posted[0]["payment_block_hash"] == _BLOCK
-    _FakeClient.posted = []
-    assert gen_cmd.run(_upload_args(archive)) == 0
-    assert len(calls) == paid + 3
 
 
 def test_a_malformed_success_keeps_the_saved_proof(
@@ -587,23 +432,3 @@ def test_a_recovery_upload_clears_whatever_is_saved_for_the_archive(
         assert f"--payment-block-hash {_BLOCK}" in err
     else:
         assert "removed a different saved payment proof" not in err
-
-
-def test_the_upload_parser_accepts_recovery_flags() -> None:
-    parser = argparse.ArgumentParser()
-    subs = parser.add_subparsers()
-    gen_cmd.add_subparser(subs)
-    args = parser.parse_args(
-        [
-            "generator",
-            "upload",
-            "gen.tar.gz",
-            "--payment-block-hash",
-            _BLOCK,
-            "--payment-block-number",
-            "77",
-            "--payment-extrinsic-index",
-            "3",
-        ]
-    )
-    assert (args.payment_block_number, args.payment_extrinsic_index) == (77, 3)

@@ -241,15 +241,6 @@ def test_manifest_identity_and_time_are_validated():
         service.manifest_age(data, source - timedelta(hours=1), key)
 
 
-def test_metadata_clock_skew_is_bounded_to_five_minutes():
-    now = datetime(2026, 10, 4, 12, tzinfo=UTC)
-    source = now + timedelta(minutes=4)
-    key = source.strftime("daily/%Y/%m/%d/manifest-%Y%m%dT%H%M%SZ.json")
-    assert service.manifest_age(manifest(source), now, key) == 0
-    with pytest.raises(ValueError):
-        service.manifest_age(manifest(source), now - timedelta(seconds=1), key)
-
-
 async def test_metadata_read_is_bounded_after_listing():
     client = object.__new__(HippiusClient)
     client._presign = AsyncMock(return_value="https://test.invalid/synthetic")

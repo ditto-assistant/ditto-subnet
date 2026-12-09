@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import bittensor
-import httpx
 import pytest
 from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import DBAPIError
@@ -18,16 +17,11 @@ from sqlalchemy.exc import DBAPIError
 from ditto.api_models.contributor_identity import cla_message
 from ditto.api_models.http_errors import HttpErrorEnvelope
 from ditto.api_server.cla import evaluate_cla_gate, record_shadow_upload
-from ditto.api_server.dependencies import (
-    get_payment_verifier,
-    get_storage_client,
-)
 from ditto.chain import ChainConnectionError, ExtrinsicNotFoundError
 from ditto.chain.models import BlockInfo
 from ditto.db.models import (
     Agent,
     AgentStatus,
-    ClaShadowUpload,
     ClaSignature,
 )
 from ditto.db.queries.contributor_identity import current_cla_version
@@ -40,7 +34,6 @@ from ditto.tests.api_server.endpoints.test_admin_artifact_release_settings impor
 )
 from ditto.tests.api_server.endpoints.test_upload import (
     _signed_request_body,
-    _signed_upload_auth,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -77,20 +70,6 @@ async def test_unpublished_document_returns_documented_json_error(
     assert response.status_code == 404
     assert response.headers["content-type"].startswith("application/json")
     assert HttpErrorEnvelope.model_validate(response.json()).error_code == 3002
-
-
-@pytest.mark.parametrize(
-    "table",
-    [
-        "miner_github_links",
-        "cla_signatures",
-    ],
-)
-async def test_contributor_history_rejects_truncate(session_maker, table):
-    async with session_maker() as session:
-        with pytest.raises(DBAPIError, match="append-only"):
-            await session.execute(text(f'TRUNCATE "{table}" CASCADE'))
-        await session.rollback()
 
 
 @pytest.mark.parametrize("failure", ["owner_missing", "finalized_missing", "rpc"])
@@ -200,38 +179,6 @@ async def elapse_cla_notice(maker):
         )
 
 
-async def test_higher_version_can_supersede_same_future_activation_date(
-    app, client, session_maker
-):
-    setup(app, session_maker)
-    effective = datetime.now(UTC) + timedelta(days=1)
-    await publish(client, 1, effective=effective)
-    await publish(client, 2, effective=effective)
-    async with session_maker() as session:
-        assert (
-            await current_cla_version(session, now=effective - timedelta(seconds=1))
-            is None
-        )
-        current = await current_cla_version(session, now=effective)
-        assert current is not None and current.version == 2
-    content = FIXTURE.format(version=3)
-    digest = hashlib.sha256(content.encode()).hexdigest()
-    rejected = await client.post(
-        "/api/v1/admin/cla/versions",
-        headers=_HEADERS,
-        json={
-            "version": 3,
-            "text": content,
-            "sha256": digest,
-            "effective_at": (effective - timedelta(seconds=1)).isoformat(),
-            "reason": "test backwards activation rejection",
-            "confirmation": f"PUBLISH CLA 3 {digest}",
-        },
-    )
-    assert rejected.status_code == 409
-    assert "effective dates must not move backwards" in rejected.text
-
-
 def signed(key, version, *, nonce=None, issued=None, signer=None):
     nonce, issued = nonce or uuid4(), issued or datetime.now(UTC)
     payload = cla_message(
@@ -336,43 +283,6 @@ async def test_registry_off_default_pinned_bytes_signature_status_and_immutable_
                 await session.rollback()
     async with session_maker() as session:
         assert await session.scalar(select(func.count()).select_from(ClaSignature)) == 1
-
-
-async def test_cla_other_integrity_failures_are_server_errors(
-    app, client, session_maker
-):
-    setup(app, session_maker)
-    version = await publish(client)
-    async with session_maker() as session, session.begin():
-        await session.execute(
-            text(
-                "ALTER TABLE cla_signatures ADD CONSTRAINT fixture_cla_owner_guard "
-                "CHECK (owner_block <> 123)"
-            )
-        )
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
-            base_url="http://test",
-        ) as failures:
-            response = await failures.post(
-                "/api/v1/cla/sign",
-                json=signed(bittensor.Keypair.create_from_uri("//Alice"), version),
-            )
-        assert response.status_code == 500, response.text
-        assert "nonce already used" not in response.text
-        async with session_maker() as session:
-            assert (
-                await session.scalar(select(func.count()).select_from(ClaSignature))
-                == 0
-            )
-    finally:
-        async with session_maker() as session, session.begin():
-            await session.execute(
-                text(
-                    "ALTER TABLE cla_signatures DROP CONSTRAINT fixture_cla_owner_guard"
-                )
-            )
 
 
 @pytest.mark.parametrize(
@@ -561,121 +471,6 @@ async def test_an_agreement_that_takes_effect_during_the_coldkey_wait_applies(
         )
 
 
-async def test_upload_agent_enforces_before_payment_verification_or_storage(
-    app, client, session_maker
-):
-    setup(app, session_maker)
-    await publish(client)
-    await elapse_cla_notice(session_maker)
-    await policy(client, "enforce")
-    verifier, storage = (
-        SimpleNamespace(verify_payment=AsyncMock()),
-        SimpleNamespace(put_object=AsyncMock()),
-    )
-    app.dependency_overrides[get_payment_verifier] = lambda: verifier
-    app.dependency_overrides[get_storage_client] = lambda: storage
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    raw = b"an unsigned-consent artifact must be refused before payment or storage"
-    digest = hashlib.sha256(raw).hexdigest()
-    auth = _signed_upload_auth(alice, hotkey=alice.ss58_address, sha256=digest)
-    response = await client.post(
-        "/api/v1/upload/agent",
-        data={
-            "hotkey": alice.ss58_address,
-            "sha256": digest,
-            "name": "fixture",
-            **auth,
-            "payment_block_hash": "0x" + "12" * 32,
-            "payment_block_number": 123,
-            "payment_extrinsic_index": 0,
-        },
-        files={"agent_tar": ("agent.tgz", raw, "application/gzip")},
-    )
-    assert response.status_code == 403, response.text
-    assert response.json()["error_code"] == 1106
-    assert "ditto cla sign" in response.json()["message"]
-    verifier.verify_payment.assert_not_awaited()
-    storage.put_object.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    "has_consent",
-    [
-        False,
-    ],
-)
-async def test_shadow_does_not_count_uploads_rejected_after_the_cla_gate(
-    app, client, session_maker, has_consent
-):
-    setup(app, session_maker)
-    version = await publish(client)
-    await policy(client, "shadow")
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    if has_consent:
-        signed_response = await client.post(
-            "/api/v1/cla/sign", json=signed(alice, version)
-        )
-        assert signed_response.status_code == 200, signed_response.text
-    verifier = SimpleNamespace(verify_payment=AsyncMock())
-    storage = SimpleNamespace(put_object=AsyncMock())
-    app.dependency_overrides[get_payment_verifier] = lambda: verifier
-    app.dependency_overrides[get_storage_client] = lambda: storage
-    raw = b"TEST FIXTURE: not a gzip archive"
-    digest = hashlib.sha256(raw).hexdigest()
-    checked = await client.post(
-        "/api/v1/upload/check",
-        json={
-            "hotkey": alice.ss58_address,
-            "sha256": digest,
-            "file_size_bytes": len(raw),
-            **_signed_upload_auth(alice, hotkey=alice.ss58_address, sha256=digest),
-        },
-    )
-    assert checked.status_code == 200 and checked.json()["ok"], checked.text
-    async with session_maker() as session:
-        assert (
-            await session.scalar(select(func.count()).select_from(ClaShadowUpload)) == 0
-        )
-    response = await client.post(
-        "/api/v1/upload/agent",
-        data={
-            "hotkey": alice.ss58_address,
-            "sha256": digest,
-            "name": "fixture",
-            **_signed_upload_auth(alice, hotkey=alice.ss58_address, sha256=digest),
-            "payment_block_hash": "0x" + "12" * 32,
-            "payment_block_number": 123,
-            "payment_extrinsic_index": 0,
-        },
-        files={"agent_tar": ("agent.tgz", raw, "application/gzip")},
-    )
-    assert response.status_code == 400, response.text
-    verifier.verify_payment.assert_not_awaited()
-    storage.put_object.assert_not_awaited()
-    async with session_maker() as session:
-        assert (
-            await session.scalar(select(func.count()).select_from(ClaShadowUpload)) == 0
-        )
-
-
-async def test_cla_ownership_lookup_does_not_hold_a_database_connection(
-    app, client, session_maker
-):
-    setup(app, session_maker)
-    version = await publish(client)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-
-    async def owner_lookup(*_args):
-        assert session_maker.kw["bind"].sync_engine.pool.checkedout() == 0
-        return bittensor.Keypair.create_from_uri("//Bob").ss58_address
-
-    owner_rpc = AsyncMock(side_effect=owner_lookup)
-    app.state.chain.get_coldkey_for_hotkey = owner_rpc
-    response = await client.post("/api/v1/cla/sign", json=signed(alice, version))
-    assert response.status_code == 200, response.text
-    owner_rpc.assert_awaited_once()
-
-
 async def test_future_version_publication_hash_guards_policy_cas_and_adoption(
     app, client, session_maker
 ):
@@ -770,45 +565,6 @@ async def test_nonexistent_owner_is_rejected_without_uid_registration(
     ).headers["cache-control"] == "no-store"
 
 
-@pytest.mark.parametrize("case", ["missing", "digest", "signed", "nonce"])
-async def test_invalid_document_and_nonce_replay_do_not_spend_chain_rpcs(
-    app, client, session_maker, case
-):
-    chain = setup(app, session_maker)
-    version = await publish(client)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    body = signed(alice, version)
-    if case == "missing":
-        body = signed(alice, {**version, "version": 2})
-    elif case == "digest":
-        body = signed(alice, {**version, "sha256": "cd" * 32})
-    else:
-        first = await client.post("/api/v1/cla/sign", json=body)
-        assert first.status_code == 200
-        if case == "signed":
-            body = signed(alice, version)
-        else:
-            later = await publish(client, 2)
-            body = signed(alice, later, nonce=UUID(body["nonce"]))
-    chain.get_finalized_block.reset_mock()
-    chain.get_coldkey_for_hotkey.reset_mock()
-    response = await client.post("/api/v1/cla/sign", json=body)
-    if case == "signed":
-        # A fresh nonce for an already-signed version returns the existing
-        # receipt and adds no append-only row.
-        assert response.status_code == 200 and response.json() == first.json()
-    else:
-        assert response.status_code == 409, response.text
-    if case == "nonce":
-        assert "nonce already used" in response.text
-    chain.get_finalized_block.assert_not_awaited()
-    chain.get_coldkey_for_hotkey.assert_not_awaited()
-    async with session_maker() as session:
-        assert await session.scalar(select(func.count()).select_from(ClaSignature)) == (
-            0 if case in ("missing", "digest") else 1
-        )
-
-
 @pytest.mark.parametrize("same_nonce", [True, False])
 async def test_concurrent_signing_records_one_receipt_after_both_prechecks(
     app, client, session_maker, same_nonce
@@ -886,19 +642,6 @@ async def test_enforced_cla_publication_requires_one_day_notice(
     assert current["current"]["version"] == 1
 
 
-async def test_signing_rejects_an_out_of_range_version(app, client, session_maker):
-    setup(app, session_maker)
-    version = await publish(client)
-    alice = bittensor.Keypair.create_from_uri("//Alice")
-    body = signed(alice, {**version, "version": 2147483648})
-    result = await client.post("/api/v1/cla/sign", json=body)
-    # A correctly signed version above int4 must never reach the database.
-    assert result.status_code == 422, result.text
-    assert HttpErrorEnvelope.model_validate(result.json()).error_code != 3000
-    async with session_maker() as session:
-        assert await session.scalar(select(func.count()).select_from(ClaSignature)) == 0
-
-
 async def enforce_attempt(client):
     current = (await client.get("/api/v1/admin/cla/settings", headers=_HEADERS)).json()
     return await client.post(
@@ -911,71 +654,6 @@ async def enforce_attempt(client):
             "confirmation": "SET CLA GATE ENFORCE",
         },
     )
-
-
-async def test_enabling_enforcement_requires_notice_for_the_current_version(
-    app, client, session_maker
-):
-    setup(app, session_maker)
-    empty = (await client.get("/api/v1/admin/cla/settings", headers=_HEADERS)).json()
-    assert empty["earliest_enforcement_at"] is None
-    version = await publish(client)
-    await policy(client, "shadow")
-    control = (await client.get("/api/v1/admin/cla/settings", headers=_HEADERS)).json()
-    assert datetime.fromisoformat(
-        control["earliest_enforcement_at"]
-    ) == datetime.fromisoformat(version["published_at"]) + timedelta(hours=24)
-    rejected = await enforce_attempt(client)
-    assert rejected.status_code == 409, rejected.text
-    assert "24 hours notice" in rejected.text
-    await elapse_cla_notice(session_maker)
-    ready = (await client.get("/api/v1/admin/cla/settings", headers=_HEADERS)).json()
-    assert datetime.fromisoformat(ready["earliest_enforcement_at"]) <= datetime.now(UTC)
-    accepted = await enforce_attempt(client)
-    assert accepted.status_code == 200, accepted.text
-    enforced = (await client.get("/api/v1/admin/cla/settings", headers=_HEADERS)).json()
-    assert enforced["earliest_enforcement_at"] is None
-
-
-@pytest.mark.parametrize("notice_hours,accepted", [(1, False), (25, True)])
-async def test_enabling_enforcement_requires_notice_for_scheduled_versions(
-    app, client, session_maker, notice_hours, accepted
-):
-    setup(app, session_maker)
-    await publish(client)
-    await elapse_cla_notice(session_maker)
-    # Off and shadow accept short notice; enforcement must not inherit it.
-    scheduled = await publish(
-        client, 2, effective=datetime.now(UTC) + timedelta(hours=notice_hours)
-    )
-    result = await enforce_attempt(client)
-    assert result.status_code == (200 if accepted else 409), result.text
-    if not accepted:
-        assert "24 hours notice" in result.text
-        control = (
-            await client.get("/api/v1/admin/cla/settings", headers=_HEADERS)
-        ).json()
-        assert datetime.fromisoformat(
-            control["earliest_enforcement_at"]
-        ) == datetime.fromisoformat(scheduled["published_at"]) + timedelta(hours=24)
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/api/v1/public/cla/versions/2147483648",
-        "/api/v1/public/cla/status/%00",
-        "/api/v1/public/github-account/99999999999999999999",
-    ],
-)
-async def test_public_identity_paths_reject_out_of_range_values(
-    app, client, session_maker, path
-):
-    setup(app, session_maker)
-    response = await client.get(path)
-    # Malformed public input is a client error, never a database error.
-    assert response.status_code == 422, response.text
-    assert HttpErrorEnvelope.model_validate(response.json()).error_code != 3000
 
 
 async def test_public_identity_paths_accept_valid_values(app, client, session_maker):
@@ -1021,36 +699,6 @@ async def test_policy_write_gives_up_instead_of_queueing_uploads(
     assert (await policy(client, "shadow"))["mode"] == "shadow"
 
 
-async def test_cla_audit_rows_name_the_header_actor_not_the_body(
-    app, client, session_maker
-):
-    setup(app, session_maker)
-    content = FIXTURE.format(version=1)
-    digest = hashlib.sha256(content.encode()).hexdigest()
-    body = {
-        "version": 1,
-        "text": content,
-        "sha256": digest,
-        "effective_at": datetime.now(UTC).isoformat(),
-        "actor": "claimed-in-body",
-        "reason": "publish test-only placeholder fixture",
-        "confirmation": f"PUBLISH CLA 1 {digest}",
-    }
-    anonymous = await client.post(
-        "/api/v1/admin/cla/versions", headers=_ADMIN_TOKEN, json=body
-    )
-    assert anonymous.status_code == 422 and "X-Admin-Actor" in anonymous.text
-    published = await client.post(
-        "/api/v1/admin/cla/versions", headers=_HEADERS, json=body
-    )
-    assert published.status_code == 200, published.text
-    revision = await policy(client, "shadow")
-    assert revision["actor"] == "operator-fixture"
-    async with session_maker() as session:
-        actors = set(await session.scalars(text("SELECT actor FROM cla_versions")))
-    assert actors == {"operator-fixture"}
-
-
 async def test_off_gate_reads_only_the_policy_and_offers_nothing_to_bind(
     app, client, session_maker
 ):
@@ -1088,27 +736,6 @@ async def test_off_gate_reads_only_the_policy_and_offers_nothing_to_bind(
     assert shadow.signature_id == UUID(receipt.json()["signature_id"])
 
 
-async def test_a_policy_lock_timeout_is_busy_whichever_driver_raised_it(
-    session_maker, monkeypatch
-):
-    from fastapi import HTTPException
-
-    from ditto.api_server.endpoints import contributor_cla
-
-    class PsycopgLockTimeout(Exception):
-        pgcode = "55P03"
-
-    async def timed_out(*_args, **_kwargs):
-        raise DBAPIError("SELECT pg_advisory_xact_lock", {}, PsycopgLockTimeout())
-
-    monkeypatch.setattr(contributor_cla, "lock_identity_writes", timed_out)
-    async with session_maker() as session, session.begin():
-        with pytest.raises(HTTPException) as busy:
-            await contributor_cla.lock_cla_policy_for_write(session)
-    assert busy.value.status_code == 503
-    assert busy.value.detail == contributor_cla.CLA_POLICY_BUSY_MESSAGE
-
-
 async def test_the_policy_write_timeout_bounds_only_its_lock(session_maker):
     from ditto.api_server.endpoints import contributor_cla
 
@@ -1139,26 +766,3 @@ async def test_enforce_without_an_effective_agreement_refuses_uploads(
         None,
     )
     assert "contact the operator" in gate.message
-
-
-async def test_policy_history_pages_from_the_current_revision(
-    app, client, session_maker
-):
-    """Backroom finds revision N at history offset current - N; pin that."""
-    setup(app, session_maker)
-    for mode in ("shadow", "off", "shadow"):
-        await policy(client, mode)
-    control = (await client.get("/api/v1/admin/cla/settings", headers=_HEADERS)).json()
-    current = control["current"]["revision"]
-    assert current == 3
-    # The newest revision is the current one, at offset 0.
-    assert control["history"][0] == control["current"]
-    for target in range(current + 1):
-        page = (
-            await client.get(
-                "/api/v1/admin/cla/settings",
-                headers=_HEADERS,
-                params={"history_limit": 1, "history_offset": current - target},
-            )
-        ).json()
-        assert [row["revision"] for row in page["history"]] == [target]

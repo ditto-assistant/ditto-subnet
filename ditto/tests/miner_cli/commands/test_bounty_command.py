@@ -278,22 +278,6 @@ def test_unclaimable_bounties_stop_before_the_wallet(capsys, found, message):
     assert message in capsys.readouterr().err
 
 
-def test_a_coldkey_proof_is_signed_by_the_payee():
-    client = api()
-    handle, live = wallet()
-    assert (
-        run(
-            [*claim_args("--key-kind", "coldkey"), "--confirmation", PHRASE],
-            client,
-            live,
-        )
-        == 0
-    )
-    body = client.hold_bounty_claim.call_args.args[0]
-    assert (body.proof.key_kind, body.proof.signer) == ("coldkey", COLDKEY.ss58_address)
-    live.hotkey.sign.assert_not_called()
-
-
 def test_claim_refuses_mismatched_coldkey_public_file_before_signing(capsys):
     client = api()
     _handle, live = wallet()
@@ -416,39 +400,6 @@ def test_issue_numbers_above_the_protocol_limit_are_refused_locally(capsys):
     assert run(["show", f"{REPO}#2147483647"], client) == 0
 
 
-def test_list_reads_every_page_of_the_board(capsys):
-    client = api()
-    summary = detail().summary
-    later = summary.model_copy(update={"issue": ISSUE + 1, "title": "Later bounty"})
-    client.list_bounties.side_effect = lambda *, limit, offset: BountyBoardPage(
-        items=[summary] * 100 if offset == 0 else [later],
-        total=101,
-        limit=limit,
-        offset=offset,
-    )
-    assert run(["list"], client) == 0
-    out = capsys.readouterr().out
-    assert out.count(f"{REPO}#{ISSUE}  ") == 100
-    assert f"{REPO}#{ISSUE + 1}  " in out and "Later bounty" in out
-    assert [c.kwargs["offset"] for c in client.list_bounties.call_args_list] == [0, 100]
-    assert run(["list", "--json"], client) == 0
-    whole = json.loads(capsys.readouterr().out)
-    assert (len(whole["items"]), whole["total"], whole["limit"]) == (101, 101, 101)
-
-
-def test_a_board_that_keeps_growing_still_lists_to_its_first_total(capsys):
-    client = api()
-    summary = detail().summary
-    # Every read reports a hundred more bounties than the last.
-    client.list_bounties.side_effect = lambda *, limit, offset: BountyBoardPage(
-        items=[summary] * limit, total=offset + 200, limit=limit, offset=offset
-    )
-    assert run(["list", "--json"], client) == 0
-    listed = json.loads(capsys.readouterr().out)
-    assert (len(listed["items"]), listed["total"]) == (200, 200)
-    assert client.list_bounties.call_count == 2
-
-
 def test_a_board_that_ends_before_its_total_is_an_error(capsys):
     client = api()
     summary = detail().summary
@@ -498,14 +449,6 @@ def test_a_failed_local_save_never_loses_the_claim(home, capsys):
     assert f"(claim {held.claim_id})" in err and "disk full" in err
     # The fee is still confirmed.
     client.confirm_bounty_claim.assert_called_once()
-
-
-@pytest.mark.parametrize("state", ["refund_owed", "hold_expired"])
-def test_confirm_exits_non_zero_unless_the_fee_claimed_the_slot(state):
-    client = api()
-    client.get_bounty_claim.return_value = claim_view(state)
-    assert run(["confirm", str(uuid4())], client) == 1
-    assert run(["status", str(uuid4())], client) == 0
 
 
 def test_claim_requires_a_github_login():

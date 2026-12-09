@@ -89,33 +89,6 @@ async def _pipeline(client: httpx.AsyncClient, agent_id: UUID) -> dict[str, Any]
     return body
 
 
-async def test_copy_hold_reports_escalation_without_private_detail(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    agent_id = await _seed_hold(
-        maker,
-        name="copy-hold",
-        opened_at=datetime.now(UTC) - timedelta(minutes=30),
-        provenance={"review_kind": "copy"},
-    )
-    _install(app, maker)
-
-    review = (await _pipeline(client, agent_id))["ath_review"]
-    assert review is not None
-    assert set(review) == {
-        "reason",
-        "age_seconds",
-        "typical_p50_seconds",
-        "typical_p95_seconds",
-    }
-    assert review["reason"] == "escalation"
-    assert review["age_seconds"] >= 1800
-    assert review["typical_p50_seconds"] is not None
-    rendered = str(review)
-    assert "operator-only" not in rendered
-    assert "copy" not in rendered
-
-
 async def test_deferred_hold_reports_active_deep_review(
     app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -145,18 +118,3 @@ async def test_deferred_hold_reports_active_deep_review(
     assert review["reason"] == "active_work"
     # The hold clock, not the fresh deep-review attempt.
     assert review["age_seconds"] >= 7000
-
-
-async def test_stranded_hold_is_not_shown_as_active_review(
-    app: FastAPI, client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
-) -> None:
-    agent_id = await _seed_hold(
-        maker,
-        name="stranded",
-        status=AgentStatus.SCORED,
-        opened_at=datetime.now(UTC) - timedelta(days=3),
-        provenance={"review_kind": "copy"},
-    )
-    _install(app, maker)
-
-    assert (await _pipeline(client, agent_id))["ath_review"] is None

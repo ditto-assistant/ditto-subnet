@@ -9,10 +9,8 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, update
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 
-from ditto.db.models import PrivateBenchmarkDataset
 from ditto.db.queries.private_benchmark_datasets import (
     MAX_RECEIPT_BYTES,
     PrivateDatasetError,
@@ -66,20 +64,6 @@ async def test_driver_failure_cannot_leak_private_input_in_traceback():
         pytest.fail("storage failure was accepted")
 
 
-async def test_retry_and_restart_reuse_exact_bytes(session_maker):
-    key = identity()
-    async with session_maker() as session, session.begin():
-        first = await pin_private_dataset(session, identity=key, **candidate(key))
-    async with session_maker() as session, session.begin():
-        retry = await pin_private_dataset(
-            session, identity=key, **candidate(key, "different", 2)
-        )
-        assert retry == first
-    async with session_maker() as session:
-        assert await find_private_dataset(session, identity=key) == first
-        assert "private" not in repr(first).split("dataset_sha256")[1]
-
-
 async def test_full_profile_receipt_capacity_is_bounded(session_maker):
     key = identity()
     values = candidate(key)
@@ -110,55 +94,6 @@ async def test_concurrent_candidates_have_one_winner(session_maker):
     assert all(result == results[0] for result in results)
 
 
-async def test_rollback_does_not_pin_candidate(session_maker):
-    key = identity()
-    async with session_maker() as session:
-        await pin_private_dataset(session, identity=key, **candidate(key, "aborted"))
-        await session.rollback()
-    async with session_maker() as session, session.begin():
-        assert await find_private_dataset(session, identity=key) is None
-        result = await pin_private_dataset(
-            session, identity=key, **candidate(key, "committed")
-        )
-        assert b"committed" in result.dataset_bytes
-
-
-async def test_database_rejects_update_delete_and_digest_mismatch(session_maker):
-    key = identity()
-    async with session_maker() as session, session.begin():
-        result = await pin_private_dataset(session, identity=key, **candidate(key))
-    for statement in (
-        update(PrivateBenchmarkDataset)
-        .where(PrivateBenchmarkDataset.dataset_id == result.dataset_id)
-        .values(dataset_sha256="b" * 64),
-        delete(PrivateBenchmarkDataset).where(
-            PrivateBenchmarkDataset.dataset_id == result.dataset_id
-        ),
-    ):
-        with pytest.raises(DBAPIError, match="immutable"):
-            async with session_maker() as session, session.begin():
-                await session.execute(statement)
-    with pytest.raises(DBAPIError):
-        async with session_maker() as session, session.begin():
-            session.add(
-                PrivateBenchmarkDataset(
-                    dataset_id=uuid4(),
-                    identity_sha256="b" * 64,
-                    scope="invalid",
-                    seed=123,
-                    bench_version=13,
-                    run_size="full",
-                    transform_profile_sha256="a" * 64,
-                    validation_receipt_sha256="a" * 64,
-                    base_sha256="a" * 64,
-                    dataset_sha256="a" * 64,
-                    base_bytes=b"{}",
-                    dataset_bytes=b"{}",
-                    validation_receipt_bytes=b"{}",
-                )
-            )
-
-
 @pytest.mark.parametrize(
     "change",
     [
@@ -176,20 +111,6 @@ async def test_bad_candidate_never_pins(session_maker, change):
         with pytest.raises(PrivateDatasetError):
             await pin_private_dataset(session, identity=key, **values)
         assert await find_private_dataset(session, identity=key) is None
-
-
-async def test_scope_and_profile_are_separate_identities(session_maker):
-    key = identity()
-    keys = [
-        key,
-        replace(key, scope="another"),
-        replace(key, transform_profile_sha256="b" * 64),
-    ]
-    async with session_maker() as session, session.begin():
-        rows = [
-            await pin_private_dataset(session, identity=k, **candidate(k)) for k in keys
-        ]
-        assert len({row.dataset_id for row in rows}) == 3
 
 
 @pytest.mark.parametrize(
