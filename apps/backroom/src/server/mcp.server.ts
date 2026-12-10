@@ -2331,13 +2331,13 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('get_bounty_payout_policy', {
     title: 'Get bounty payout policy',
-    description: 'Read the payout policy revision in force: amounts up to single_approver_max_alpha_rao need one approver, up to dual_approver_max_alpha_rao two distinct approvers, and nobody may approve more. Returns null before the first revision, when no obligation can be approved. Pass revision to read that exact revision instead, or null when it does not exist. Requires backroom:read.',
+    description: 'Read the payout policy revision in force: alpha amounts up to single_approver_max_alpha_rao need one approver, up to dual_approver_max_alpha_rao two distinct approvers, and nobody may approve more. Optional single_approver_max_credits / dual_approver_max_credits govern ditto_credits awards (null blocks credit approvals fail-closed). Returns null before the first revision, when no obligation can be approved. Pass revision to read that exact revision instead, or null when it does not exist. Requires backroom:read.',
     inputSchema: bountyCatalogInputs.policyRead, annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchBountyPayoutPolicy(input)))
 
   registerTool('preview_bounty_revision', {
     title: 'Preview bounty revision',
-    description: 'Return the exact spec digest, the confirmation phrase PUBLISH BOUNTY {repo}#{issue} REVISION {n} {digest}, and every refusal for these terms. Writes nothing. Repos are lowercase owner/name; v1 requires rehearsal funding, three slots and distinct escrow keys. Requires backroom:read.',
+    description: 'Return the exact spec digest (ditto-bounty-spec:v1 for alpha, ditto-bounty-spec:v2 for ditto_credits), the confirmation phrase PUBLISH BOUNTY {repo}#{issue} REVISION {n} {digest}, and every refusal for these terms. Writes nothing. Repos are lowercase owner/name; set payout_asset=ditto_credits with reward_pool_credits>0 and reward_pool_alpha_rao=0 to pay awards in Ditto credits (live ditto_credits requires DITTO_BOUNTY_LIVE_FUNDING_ENABLED and DITTO_BOUNTY_CREDITS_ENABLED). Requires backroom:read.',
     inputSchema: bountyCatalogInputs.preview, annotations: toolAnnotations('read'),
   }, async (input) => result(await previewBountyRevision(props.session.email, input)))
 
@@ -2379,31 +2379,31 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('award_bounty_claim', {
     title: 'Award bounty claim',
-    description: 'Award accepted work amountAlphaRao with public attribution and a private reason (AWARD BOUNTY CLAIM {claimId} {amount} ALPHA RAO). Awards never exceed the pool of the revision the claim signed; a shared award awards each accepted claim. Recording an award moves no money. Requires backroom:write.',
+    description: 'Award accepted work with public attribution and a private reason: pass amountAlphaRao (AWARD BOUNTY CLAIM {claimId} {amount} ALPHA RAO) for alpha revisions, or amountCredits (AWARD BOUNTY CLAIM {claimId} {amount} DITTO CREDITS) for ditto_credits revisions. Awards never exceed the pool of the revision the claim signed; a shared award awards each accepted claim. Recording an award moves no money. Requires backroom:write.',
     inputSchema: bountyCatalogInputs.award, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => awardBountyClaim(props.session.email, input)))
 
   registerTool('set_bounty_payout_policy', {
     title: 'Set bounty payout policy',
-    description: 'Append payout policy revision expectedRevision+1 (SET BOUNTY PAYOUT POLICY {revision}) with single- and dual-approver limits in alpha rao. Approvals under an older revision stop counting. Requires backroom:write.',
+    description: 'Append payout policy revision expectedRevision+1 (SET BOUNTY PAYOUT POLICY {revision}) with single- and dual-approver limits in alpha rao and optional paired Ditto credits limits (singleApproverMaxCredits, dualApproverMaxCredits). Approvals under an older revision stop counting. Requires backroom:write.',
     inputSchema: bountyCatalogInputs.policy, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => setBountyPayoutPolicy(props.session.email, input)))
 
   registerTool('approve_bounty_obligation', {
     title: 'Approve bounty obligation',
-    description: 'Approve one obligation round binding its exact payee, amount and the policy revision in force (APPROVE BOUNTY OBLIGATION {obligationId} ROUND {r} {amount} ALPHA RAO TO {payee}). Whoever decided the award or accepted the work may not approve it; amounts above the single limit need a second, distinct approver. An award is held while its hotkey owner is not its payee. Requires backroom:write.',
+    description: 'Approve one obligation round binding its exact payee, amount and the policy revision in force: pass amountAlphaRao (APPROVE BOUNTY OBLIGATION {obligationId} ROUND {r} {amount} ALPHA RAO TO {payee}) for alpha obligations, or amountCredits (... {amount} DITTO CREDITS TO {payee}) for ditto_credits obligations. Whoever decided the award or accepted the work may not approve it; amounts above the single limit need a second, distinct approver. An award is held while its hotkey owner is not its payee. Requires backroom:write.',
     inputSchema: bountyCatalogInputs.approve, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => approveBountyObligation(props.session.email, input)))
 
   registerTool('dispatch_bounty_obligation', {
     title: 'Dispatch bounty obligation',
-    description: 'Dispatch an approved round once (DISPATCH BOUNTY OBLIGATION {obligationId} ROUND {r}). The dispatch is recorded before sending; a held award is refused. A failed or expired transfer needs fresh approvals for the next round; an unknown outcome is uncertain and must be reconciled first. v1 is simulated: rehearsalOutcome names the outcome (confirmed, failed or unknown) and is required; no funds move. Requires backroom:write.',
+    description: 'Dispatch an approved round once (DISPATCH BOUNTY OBLIGATION {obligationId} ROUND {r}). The dispatch is recorded before sending; a held award (including payee_ditto_account_unlinked for ditto_credits obligations without a verified linked Ditto account) is refused cleanly without failing the obligation. A failed or expired transfer needs fresh approvals for the next round; an unknown outcome is uncertain and must be reconciled first. Rehearsal obligations require rehearsalOutcome (confirmed, failed or unknown); live alpha or ditto_credits obligations omit it. Requires backroom:write.',
     inputSchema: bountyCatalogInputs.dispatch, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => dispatchBountyObligation(props.session.email, input)))
 
   registerTool('reconcile_bounty_transfer', {
     title: 'Reconcile bounty transfer',
-    description: 'Settle a dispatched or uncertain transfer from what the executor (chain) shows (RECONCILE BOUNTY TRANSFER {transferId}). Never resend an uncertain transfer; reconcile it. Pass rehearsalOutcome for rehearsal transfers, or a finalized chain receipt ({block_hash, block_number, extrinsic_index}) for live manual-chain transfers. To abandon an unsent live transfer with manualOutcome (failed|expired), a different operator than the dispatcher must pass reason and confirmation ABANDON BOUNTY TRANSFER {transferId} NOT SENT. Each reconciliation is audited with its operator. Requires backroom:write.',
+    description: 'Settle a dispatched or uncertain transfer from what the executor shows (RECONCILE BOUNTY TRANSFER {transferId}). Never resend an uncertain transfer; reconcile it. Pass rehearsalOutcome for rehearsal transfers, a finalized chain receipt ({block_hash, block_number, extrinsic_index}) for live alpha manual-chain transfers, or omit receipt/manualOutcome for live ditto_credits transfers to query Ditto by idempotency_key. To abandon an unsent live transfer with manualOutcome (failed|expired), a different operator than the dispatcher must pass reason and confirmation ABANDON BOUNTY TRANSFER {transferId} NOT SENT. Each reconciliation is audited with its operator. Requires backroom:write.',
     inputSchema: bountyCatalogInputs.reconcile, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => reconcileBountyTransfer(props.session.email, input)))
 

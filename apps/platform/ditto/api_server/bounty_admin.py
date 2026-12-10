@@ -40,10 +40,12 @@ from ditto.api_models.bounty import (
 )
 from ditto.api_server import bounty, bounty_claims
 from ditto.api_server.bounty_claims import claim_views
+from ditto.api_server.bounty_credits import resolve_bounty_ditto_accounts_batch
 from ditto.api_server.bounty_evaluation import evaluation_view
 from ditto.api_server.bounty_obligations import (
+    DITTO_ACCOUNT_LOOKUP_SKIP_STATES,
     current_policy,
-    obligation_state,
+    obligation_states,
     obligation_view,
 )
 from ditto.api_server.bounty_report import bounty_report
@@ -242,12 +244,17 @@ async def _audit(
             )
         ):
             assert obligation.actor is not None
+            award_detail = (
+                f"{obligation.amount_credits} ditto credits"
+                if obligation.asset == "ditto_credits"
+                else f"{obligation.amount_alpha_rao} alpha rao"
+            )
             entries.append(
                 _entry(
                     "award_recorded",
                     obligation.actor,
                     obligation.decision_reason,
-                    f"{obligation.amount_alpha_rao} alpha rao",
+                    award_detail,
                     obligation.created_at,
                     claim_id=obligation.claim_id,
                     obligation_id=obligation.obligation_id,
@@ -264,12 +271,17 @@ async def _audit(
                 .where(BountyObligation.claim_id.in_(claim_ids))
             )
         ).all():
+            approval_amount = (
+                f"{approval.amount_credits} ditto credits"
+                if approval.asset == "ditto_credits"
+                else f"{approval.amount_alpha_rao} alpha rao"
+            )
             entries.append(
                 _entry(
                     "obligation_approved",
                     approval.actor,
                     None,
-                    f"round {approval.round} {approval.amount_alpha_rao} alpha rao to "
+                    f"round {approval.round} {approval_amount} to "
                     f"{approval.payee_coldkey} under policy {approval.policy_revision}",
                     approval.approved_at,
                     claim_id=owed.claim_id,
@@ -392,7 +404,7 @@ async def operator_view(session: AsyncSession, bounty_id: UUID) -> BountyOperato
         if claim_ids
         else []
     )
-    views = await claim_views(session, claims, now=now)
+    views = await claim_views(session, claims, now=now, include_private=True)
     appeal_views = [
         BountyAdminAppealView(
             appeal_id=appeal.appeal_id,
@@ -537,8 +549,9 @@ async def settlement_queue(
     wanted = (state,) if state else OPEN_SETTLEMENT_STATES
     policy = await current_policy(session)
     query = (
-        select(BountyObligation, Bounty)
+        select(BountyObligation, Bounty, BountyClaim.hotkey)
         .join(Bounty, Bounty.bounty_id == BountyObligation.bounty_id)
+        .join(BountyClaim, BountyClaim.claim_id == BountyObligation.claim_id)
         .where(BountyObligation.kind != "fee_retained")
         .order_by(BountyObligation.created_at, BountyObligation.obligation_id)
     )
@@ -552,9 +565,21 @@ async def settlement_queue(
             )
         )
     rows = (await session.execute(query)).all()
+    all_obligations = [obligation for obligation, _owner, _hotkey in rows]
+    states = await obligation_states(session, all_obligations, policy)
+    credit_pairs = [
+        (obligation.payee_coldkey, hotkey)
+        for obligation, _owner, hotkey in rows
+        if obligation.asset == "ditto_credits"
+        and states[obligation.obligation_id].state
+        not in DITTO_ACCOUNT_LOOKUP_SKIP_STATES
+    ]
+    ditto_accounts = await resolve_bounty_ditto_accounts_batch(
+        session, pairs=credit_pairs
+    )
     items: list[BountySettlementItem] = []
-    for obligation, owner in rows:
-        current = await obligation_state(session, obligation, policy)
+    for obligation, owner, hotkey in rows:
+        current = states[obligation.obligation_id]
         if current.state not in wanted:
             continue
         approvers = (
@@ -582,7 +607,18 @@ async def settlement_queue(
                 issue=owner.issue_number,
                 claim_id=obligation.claim_id,
                 obligation=await obligation_view(
-                    session, obligation, policy, state=current
+                    session,
+                    obligation,
+                    policy,
+                    state=current,
+                    include_private=True,
+                    ditto_account=ditto_accounts.get(
+                        (obligation.payee_coldkey, hotkey)
+                    ),
+                    ditto_account_resolved=(
+                        obligation.asset != "ditto_credits"
+                        or current.state not in DITTO_ACCOUNT_LOOKUP_SKIP_STATES
+                    ),
                 ),
                 approvers=approvers,
             )

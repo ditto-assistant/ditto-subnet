@@ -26,6 +26,7 @@ from ditto.api_server.ath_review_queue_slo_config import (
     AthReviewQueueSloConfig,
     parse_ath_review_queue_slo_config_from_env,
 )
+from ditto.api_server.bounty_credits import DittoBountyCreditsConfig
 from ditto.api_server.datapipeline import (
     DataPipelineConfig,
     parse_data_pipeline_config_from_env,
@@ -537,6 +538,14 @@ class ApiServerConfig:
     Refunds verify against each revision's ``fee_escrow_coldkey``; awards
     verify against this coldkey and fail closed when unset."""
 
+    bounty_credits: DittoBountyCreditsConfig = field(
+        default_factory=DittoBountyCreditsConfig
+    )
+    """Live Ditto credits bounty payout adapter settings (off by default).
+    Controlled by ``DITTO_BOUNTY_CREDITS_ENABLED``,
+    ``DITTO_BOUNTY_CREDITS_GRANT_URL``, and ``DITTO_BOUNTY_CREDITS_API_TOKEN``;
+    fails closed on dispatch when credentials or URL are unconfigured."""
+
     dashboard_enabled: bool = True
     """Serve the public dashboard SPA (``dashboard/index.html``) at ``/``.
 
@@ -1043,6 +1052,7 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         bounty_award_funding_coldkey=(
             os.environ.get("DITTO_BOUNTY_AWARD_FUNDING_COLDKEY", "").strip() or None
         ),
+        bounty_credits=parse_bounty_credits_config_from_env(),
         dashboard_enabled=dashboard_enabled,
         dashboard_wandb_url=dashboard_wandb_url,
         top5_backoff_base=top5_backoff_base,
@@ -1164,6 +1174,54 @@ def check_ditto_link_config(config: DittoLinkConfig) -> None:
         )
 
 
+def parse_bounty_credits_config_from_env() -> DittoBountyCreditsConfig:
+    """``DITTO_BOUNTY_CREDITS_*``: live Ditto credits bounty payouts. Off by default."""
+    enabled = (
+        os.environ.get("DITTO_BOUNTY_CREDITS_ENABLED", "false").strip().lower()
+        in _TRUTHY
+    )
+    try:
+        timeout_seconds = float(
+            os.environ.get("DITTO_BOUNTY_CREDITS_TIMEOUT_SECONDS", "10")
+        )
+    except ValueError as error:
+        raise ApiServerConfigError(
+            "DITTO_BOUNTY_CREDITS_TIMEOUT_SECONDS must be numeric"
+        ) from error
+    grant_url = (
+        os.environ.get("DITTO_BOUNTY_CREDITS_GRANT_URL", "").strip().rstrip("/") or None
+    )
+    api_token = os.environ.get("DITTO_BOUNTY_CREDITS_API_TOKEN", "").strip() or None
+    return DittoBountyCreditsConfig(
+        enabled=enabled,
+        grant_url=grant_url,
+        api_token=api_token,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def check_bounty_credits_config(config: DittoBountyCreditsConfig) -> None:
+    if config.grant_url is not None:
+        try:
+            parsed = urlparse(config.grant_url)
+            local_http = parsed.scheme == "http" and parsed.hostname in {
+                "localhost",
+                "127.0.0.1",
+                "::1",
+            }
+            allowed = bool(parsed.hostname) and (parsed.scheme == "https" or local_http)
+        except ValueError:
+            allowed = False
+        if not allowed:
+            raise ApiServerConfigError(
+                "DITTO_BOUNTY_CREDITS_GRANT_URL must be an https URL"
+            )
+    if not 1 <= config.timeout_seconds <= 60:
+        raise ApiServerConfigError(
+            "DITTO_BOUNTY_CREDITS_TIMEOUT_SECONDS must be between 1 and 60"
+        )
+
+
 def check_config(config: ApiServerConfig) -> None:
     """Validate port range + log-level set membership.
 
@@ -1173,6 +1231,7 @@ def check_config(config: ApiServerConfig) -> None:
     """
     check_private_preparation_config(config.private_preparation)
     check_ditto_link_config(config.ditto_link)
+    check_bounty_credits_config(config.bounty_credits)
     check_github_link_config(config.github_link)
     check_first_seen_log_config(config.first_seen_log)
     if not 1 <= config.port <= 65535:

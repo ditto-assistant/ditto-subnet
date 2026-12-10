@@ -354,7 +354,10 @@ class ManualBountyTransferExecutor:
         /,
         *,
         rehearsal: str | None,
+        payee_ditto_user_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> TransferOutcome:
+        del payee_ditto_user_id, idempotency_key
         if rehearsal is not None:
             raise ValueError("a live executor does not accept a rehearsal outcome")
         logger.info(
@@ -380,7 +383,10 @@ class ManualBountyTransferExecutor:
         dispatched_block_number: int | None = None,
         scanned_through_block: int | None = None,
         used_receipts: frozenset[tuple[str, int]] = frozenset(),
+        payee_ditto_user_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> TransferOutcome:
+        del payee_ditto_user_id, idempotency_key
         if rehearsal is not None:
             raise ValueError("a live executor does not accept a rehearsal outcome")
         if receipt is not None and manual_outcome is not None:
@@ -468,16 +474,37 @@ class ManualBountyTransferExecutor:
 
 
 class HybridBountyTransferExecutor:
-    """Selects simulated or live transfer execution by obligation funding mode."""
+    """Selects simulated or live transfer execution by obligation mode and asset."""
 
     def __init__(
         self,
         *,
         simulated: BountyTransferExecutor | None = None,
         live: BountyTransferExecutor,
+        live_credits: BountyTransferExecutor | None = None,
     ) -> None:
         self._simulated = simulated or SimulatedTransferExecutor()
         self._live = live
+        self._live_credits = live_credits
 
-    def for_mode(self, *, simulated: bool) -> BountyTransferExecutor:
-        return self._simulated if simulated else self._live
+    def for_mode(
+        self, *, simulated: bool, asset: str = "alpha"
+    ) -> BountyTransferExecutor:
+        if simulated:
+            return self._simulated
+        if asset == "ditto_credits":
+            if self._live_credits is None:
+                raise HTTPException(
+                    503,
+                    "Ditto credits bounty payouts are not enabled "
+                    "(DITTO_BOUNTY_CREDITS_ENABLED)",
+                )
+            return self._live_credits
+        return self._live
+
+    async def aclose(self) -> None:
+        """Close any sub-executor that owns an async client (e.g. credits HTTP pool)."""
+        for delegate in (self._simulated, self._live, self._live_credits):
+            closer = getattr(delegate, "aclose", None)
+            if callable(closer):
+                await closer()

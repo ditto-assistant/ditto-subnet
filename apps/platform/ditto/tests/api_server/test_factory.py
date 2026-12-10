@@ -319,6 +319,78 @@ class TestRouteDiscoveryIsSingleton:
         *_, evidence = await self._refresher_for_role(role, monkeypatch)
         assert evidence.github_pool.is_closed
 
+    async def test_shutdown_closes_bounty_credits_http_client(
+        self, monkeypatch
+    ) -> None:
+        from ditto.api_server.bounty_credits import DittoBountyCreditsConfig
+
+        monkeypatch.setenv("DITTO_ROLE", "platform")
+        refresher = MagicMock()
+        refresher.start = AsyncMock()
+        refresher.aclose = AsyncMock()
+        capacity_event_janitor = MagicMock()
+        capacity_event_janitor.start = AsyncMock()
+        capacity_event_janitor.aclose = AsyncMock()
+        engine = MagicMock()
+        engine.dispose = AsyncMock()
+        chain_ctx = MagicMock()
+        chain_ctx.__aenter__ = AsyncMock(return_value=MagicMock())
+        chain_ctx.__aexit__ = AsyncMock(return_value=False)
+        storage_ctx = MagicMock()
+        storage_ctx.__aenter__ = AsyncMock(return_value=MagicMock())
+        storage_ctx.__aexit__ = AsyncMock(return_value=False)
+        closeable = MagicMock()
+        closeable.aclose = AsyncMock()
+
+        with (
+            patch("ditto.api_server.factory.create_db_engine", return_value=engine),
+            patch(
+                "ditto.api_server.factory.create_session_maker",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "ditto.api_server.factory.create_chain_client", return_value=chain_ctx
+            ),
+            patch(
+                "ditto.api_server.factory.create_price_oracle", return_value=closeable
+            ),
+            patch("ditto.api_server.factory.create_payment_verifier"),
+            patch(
+                "ditto.api_server.factory.create_storage_client",
+                return_value=storage_ctx,
+            ),
+            patch("ditto.api_server.factory.create_embedder", return_value=closeable),
+            patch("ditto.api_server.factory.create_generator", return_value=closeable),
+            patch(
+                "ditto.api_server.factory.ProviderRouteRefresher",
+                return_value=refresher,
+            ),
+            patch(
+                "ditto.api_server.factory.ScreenerCapacityEventJanitor",
+                return_value=capacity_event_janitor,
+            ),
+        ):
+            app = create_api_server(
+                make_api_server_config(
+                    bounty_live_funding_enabled=True,
+                    bounty_credits=DittoBountyCreditsConfig(
+                        enabled=True,
+                        grant_url="https://api.heyditto.ai/v1/credits/grants",
+                        api_token="synthetic-token",
+                    ),
+                )
+            )
+            app.state.validator_names.start = AsyncMock()
+            app.state.validator_names.hydrate = AsyncMock()
+            app.state.validator_names.aclose = AsyncMock()
+            credits_executor = app.state.bounty_transfer_executor.for_mode(
+                simulated=False, asset="ditto_credits"
+            )
+            assert credits_executor._client.is_closed is False
+            async with app.router.lifespan_context(app):
+                assert credits_executor._client.is_closed is False
+            assert credits_executor._client.is_closed is True
+
     async def test_relay_does_not_start_route_discovery(self, monkeypatch):
         refresher, _observed = await self._refresher_for_role("relay", monkeypatch)
         refresher.start.assert_not_awaited()

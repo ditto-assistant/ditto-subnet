@@ -13597,6 +13597,10 @@ class BountyRevision(Base):
     reviewer_login: Mapped[str] = mapped_column(Text, nullable=False)
     entry_fee_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
     reward_pool_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    payout_asset: Mapped[str] = mapped_column(
+        Text, nullable=False, default="alpha", server_default="alpha"
+    )
+    reward_pool_credits: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     attempts_per_round: Mapped[int] = mapped_column(Integer, nullable=False)
     delivery_days: Mapped[int] = mapped_column(Integer, nullable=False)
     review_days: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -13633,6 +13637,13 @@ class BountyRevision(Base):
             " AND hold_minutes BETWEEN 1 AND 1440"
             " AND funding_mode IN ('rehearsal','live')",
             name="terms",
+        ),
+        CheckConstraint(
+            "payout_asset IN ('alpha','ditto_credits')"
+            " AND ((payout_asset = 'alpha' AND reward_pool_credits IS NULL)"
+            " OR (payout_asset = 'ditto_credits' AND reward_pool_credits IS NOT NULL"
+            " AND reward_pool_credits > 0 AND reward_pool_alpha_rao = 0))",
+            name="payout_asset",
         ),
     )
 
@@ -13988,8 +13999,12 @@ class BountyObligation(Base):
     claim_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
+    asset: Mapped[str] = mapped_column(
+        Text, nullable=False, default="alpha", server_default="alpha"
+    )
     payee_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
     amount_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    amount_credits: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     block_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     extrinsic_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     simulated: Mapped[bool] = mapped_column(Boolean, nullable=False)
@@ -14031,7 +14046,13 @@ class BountyObligation(Base):
             ["bounty_submissions.claim_id", "bounty_submissions.submission_id"],
         ),
         CheckConstraint(
-            "kind IN ('fee_refund','fee_retained','award') AND amount_alpha_rao > 0"
+            "kind IN ('fee_refund','fee_retained','award')"
+            " AND asset IN ('alpha','ditto_credits')"
+            " AND ((asset = 'alpha' AND amount_alpha_rao > 0"
+            " AND amount_credits IS NULL)"
+            " OR (asset = 'ditto_credits' AND kind = 'award'"
+            " AND amount_alpha_rao = 0 AND amount_credits IS NOT NULL"
+            " AND amount_credits > 0))"
             " AND reason IN ("
             + ",".join(f"'{r}'" for r in BOUNTY_OBLIGATION_REASONS)
             + ")"
@@ -14264,7 +14285,7 @@ class BountySlotAction(Base):
 
 
 class BountyPayoutPolicy(Base):
-    """Approval thresholds in alpha rao, as revisions. Append-only; latest wins."""
+    """Approval thresholds in alpha rao (and optional Ditto credits), as revisions."""
 
     __tablename__ = "bounty_payout_policies"
     revision: Mapped[int] = mapped_column(
@@ -14274,6 +14295,12 @@ class BountyPayoutPolicy(Base):
         BigInteger, nullable=False
     )
     dual_approver_max_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    single_approver_max_credits: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
+    dual_approver_max_credits: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -14284,6 +14311,14 @@ class BountyPayoutPolicy(Base):
             "revision > 0 AND single_approver_max_alpha_rao >= 0"
             " AND dual_approver_max_alpha_rao >= single_approver_max_alpha_rao",
             name="policy",
+        ),
+        CheckConstraint(
+            "(single_approver_max_credits IS NULL) ="
+            " (dual_approver_max_credits IS NULL)"
+            " AND (single_approver_max_credits IS NULL"
+            " OR (single_approver_max_credits >= 0"
+            " AND dual_approver_max_credits >= single_approver_max_credits))",
+            name="policy_credits",
         ),
     )
 
@@ -14298,8 +14333,12 @@ class BountyObligationApproval(Base):
     approval_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
     obligation_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
     round: Mapped[int] = mapped_column(Integer, nullable=False)
+    asset: Mapped[str] = mapped_column(
+        Text, nullable=False, default="alpha", server_default="alpha"
+    )
     payee_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
     amount_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    amount_credits: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     policy_revision: Mapped[int] = mapped_column(Integer, nullable=False)
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     approved_at: Mapped[datetime] = mapped_column(
@@ -14309,7 +14348,14 @@ class BountyObligationApproval(Base):
         UniqueConstraint("obligation_id", "round", "actor", "policy_revision"),
         ForeignKeyConstraint(["obligation_id"], ["bounty_obligations.obligation_id"]),
         ForeignKeyConstraint(["policy_revision"], ["bounty_payout_policies.revision"]),
-        CheckConstraint("round > 0 AND amount_alpha_rao > 0", name="approval"),
+        CheckConstraint(
+            "round > 0 AND asset IN ('alpha','ditto_credits')"
+            " AND ((asset = 'alpha' AND amount_alpha_rao > 0"
+            " AND amount_credits IS NULL)"
+            " OR (asset = 'ditto_credits' AND amount_alpha_rao = 0"
+            " AND amount_credits IS NOT NULL AND amount_credits > 0))",
+            name="approval",
+        ),
     )
 
 
@@ -14320,12 +14366,20 @@ class BountyTransfer(Base):
     transfer_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
     obligation_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
     round: Mapped[int] = mapped_column(Integer, nullable=False)
+    asset: Mapped[str] = mapped_column(
+        Text, nullable=False, default="alpha", server_default="alpha"
+    )
     executor: Mapped[str] = mapped_column(Text, nullable=False)
     simulated: Mapped[bool] = mapped_column(Boolean, nullable=False)
     state: Mapped[str] = mapped_column(Text, nullable=False)
     block_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     block_number: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     extrinsic_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    payee_ditto_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ditto_link_source: Mapped[str | None] = mapped_column(Text, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    external_receipt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     dispatched_block_number: Mapped[int | None] = mapped_column(
         BigInteger, nullable=True
     )
@@ -14345,11 +14399,26 @@ class BountyTransfer(Base):
         CheckConstraint(
             "state IN ("
             + ",".join(f"'{s}'" for s in BOUNTY_TRANSFER_STATES)
-            + ") AND round > 0"
+            + ") AND round > 0 AND asset IN ('alpha','ditto_credits')"
+            " AND (state IN ('dispatched','uncertain')) = (settled_at IS NULL)"
+            " AND ((asset = 'alpha'"
             " AND (state = 'confirmed') = (block_hash IS NOT NULL)"
             " AND (block_hash IS NULL) = (extrinsic_index IS NULL)"
             " AND (block_hash IS NULL) = (block_number IS NULL)"
-            " AND (state IN ('dispatched','uncertain')) = (settled_at IS NULL)",
+            " AND payee_ditto_user_id IS NULL"
+            " AND ditto_link_source IS NULL"
+            " AND idempotency_key IS NULL"
+            " AND external_receipt IS NULL)"
+            " OR (asset = 'ditto_credits'"
+            " AND block_hash IS NULL"
+            " AND block_number IS NULL"
+            " AND extrinsic_index IS NULL"
+            " AND payee_ditto_user_id IS NOT NULL"
+            " AND length(payee_ditto_user_id) BETWEEN 1 AND 128"
+            " AND ditto_link_source IN ('coldkey','hotkey')"
+            " AND idempotency_key IS NOT NULL"
+            " AND length(idempotency_key) BETWEEN 8 AND 128"
+            " AND (state = 'confirmed') = (external_receipt IS NOT NULL)))",
             name="transfer",
         ),
         CheckConstraint(
@@ -14372,6 +14441,18 @@ class BountyTransfer(Base):
             "extrinsic_index",
             unique=True,
             postgresql_where=text("block_hash IS NOT NULL AND simulated = false"),
+        ),
+        Index(
+            "bounty_transfers_live_external_receipt_idx",
+            "external_receipt",
+            unique=True,
+            postgresql_where=text("external_receipt IS NOT NULL AND simulated = false"),
+        ),
+        Index(
+            "bounty_transfers_idempotency_key_idx",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL AND simulated = false"),
         ),
     )
 

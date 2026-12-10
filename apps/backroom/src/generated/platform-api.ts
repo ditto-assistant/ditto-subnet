@@ -21143,7 +21143,9 @@ export interface components {
          */
         BountyApprovalRequest: {
             /** Amount Alpha Rao */
-            amount_alpha_rao: number;
+            amount_alpha_rao?: number | null;
+            /** Amount Credits */
+            amount_credits?: number | null;
             /** Confirmation */
             confirmation: string;
             /** Payee Coldkey */
@@ -21184,7 +21186,9 @@ export interface components {
         /** BountyAwardRequest */
         BountyAwardRequest: {
             /** Amount Alpha Rao */
-            amount_alpha_rao: number;
+            amount_alpha_rao?: number | null;
+            /** Amount Credits */
+            amount_credits?: number | null;
             /** Attribution */
             attribution: string;
             /** Confirmation */
@@ -21536,10 +21540,18 @@ export interface components {
         BountyObligationView: {
             /** Amount Alpha Rao */
             amount_alpha_rao: number;
+            /** Amount Credits */
+            amount_credits?: number | null;
             /** Approvals */
             approvals: number;
             /** Approvals Required */
             approvals_required: number | null;
+            /**
+             * Asset
+             * @default alpha
+             * @enum {string}
+             */
+            asset: "alpha" | "ditto_credits";
             /** Attribution */
             attribution: string | null;
             /**
@@ -21547,6 +21559,8 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Ditto Link Source */
+            ditto_link_source?: ("coldkey" | "hotkey") | null;
             /**
              * Kind
              * @enum {string}
@@ -21559,6 +21573,10 @@ export interface components {
             obligation_id: string;
             /** Payee Coldkey */
             payee_coldkey: string;
+            /** Payee Ditto User Id */
+            payee_ditto_user_id?: string | null;
+            /** Payout Hold Reason */
+            payout_hold_reason?: string | null;
             /**
              * Reason
              * @enum {string}
@@ -21598,12 +21616,16 @@ export interface components {
             confirmation: string;
             /** Dual Approver Max Alpha Rao */
             dual_approver_max_alpha_rao: number;
+            /** Dual Approver Max Credits */
+            dual_approver_max_credits?: number | null;
             /** Expected Revision */
             expected_revision: number;
             /** Reason */
             reason: string;
             /** Single Approver Max Alpha Rao */
             single_approver_max_alpha_rao: number;
+            /** Single Approver Max Credits */
+            single_approver_max_credits?: number | null;
         };
         /** BountyPayoutPolicyView */
         BountyPayoutPolicyView: {
@@ -21616,12 +21638,16 @@ export interface components {
             created_at: string;
             /** Dual Approver Max Alpha Rao */
             dual_approver_max_alpha_rao: number;
+            /** Dual Approver Max Credits */
+            dual_approver_max_credits?: number | null;
             /** Reason */
             reason: string;
             /** Revision */
             revision: number;
             /** Single Approver Max Alpha Rao */
             single_approver_max_alpha_rao: number;
+            /** Single Approver Max Credits */
+            single_approver_max_credits?: number | null;
         };
         /** BountyPublishPreview */
         BountyPublishPreview: {
@@ -21729,7 +21755,17 @@ export interface components {
             /** Appeals Upheld */
             appeals_upheld: number;
             awarded: components["schemas"]["BountyReportAmount"];
+            /**
+             * Awarded Credits
+             * @default 0
+             */
+            awarded_credits: number;
             awards_paid: components["schemas"]["BountyReportAmount"];
+            /**
+             * Awards Paid Credits
+             * @default 0
+             */
+            awards_paid_credits: number;
             /** Checks */
             checks: components["schemas"]["BountyReportCheck"][];
             /** Claims */
@@ -21761,6 +21797,12 @@ export interface components {
             operator_actions: number;
             payments_return_owed: components["schemas"]["BountyReportAmount"];
             payments_returned: components["schemas"]["BountyReportAmount"];
+            /**
+             * Payout Asset
+             * @default alpha
+             * @enum {string}
+             */
+            payout_asset: "alpha" | "ditto_credits";
             /** Publish To First Accept Seconds */
             publish_to_first_accept_seconds: number | null;
             /**
@@ -21776,6 +21818,8 @@ export interface components {
             revision: number;
             /** Reward Pool Alpha Rao */
             reward_pool_alpha_rao: number;
+            /** Reward Pool Credits */
+            reward_pool_credits?: number | null;
             slots: components["schemas"]["BountySlotCounts"];
             /** Spec Digest */
             spec_digest: string;
@@ -21839,6 +21883,11 @@ export interface components {
             attribution: string | null;
             /** Award Alpha Rao */
             award_alpha_rao: number;
+            /**
+             * Award Credits
+             * @default 0
+             */
+            award_credits: number;
             /** Award State */
             award_state: ("retained" | "awaiting_approval" | "over_policy_limit" | "approved" | "dispatched" | "uncertain" | "confirmed" | "failed") | null;
             /**
@@ -21906,6 +21955,16 @@ export interface components {
         BountyReportReceipt: {
             /** Amount Alpha Rao */
             amount_alpha_rao: number;
+            /** Amount Credits */
+            amount_credits?: number | null;
+            /**
+             * Asset
+             * @default alpha
+             * @enum {string}
+             */
+            asset: "alpha" | "ditto_credits";
+            /** External Receipt */
+            external_receipt?: string | null;
             /**
              * Kind
              * @enum {string}
@@ -21916,7 +21975,7 @@ export interface components {
              * Format: uuid
              */
             obligation_id: string;
-            receipt: components["schemas"]["BountyFeeReceipt"];
+            receipt?: components["schemas"]["BountyFeeReceipt"] | null;
             /** Round */
             round: number;
             /** Settled At */
@@ -22177,6 +22236,11 @@ export interface components {
             /** Awarded Alpha Rao */
             awarded_alpha_rao: number;
             /**
+             * Awarded Credits
+             * @default 0
+             */
+            awarded_credits: number;
+            /**
              * Bounty Id
              * Format: uuid
              */
@@ -22199,6 +22263,12 @@ export interface components {
             /** Issue */
             issue: number;
             /**
+             * Payout Asset
+             * @default alpha
+             * @enum {string}
+             */
+            payout_asset: "alpha" | "ditto_credits";
+            /**
              * Published At
              * Format: date-time
              */
@@ -22213,6 +22283,8 @@ export interface components {
             reviews_overdue: number;
             /** Reward Pool Alpha Rao */
             reward_pool_alpha_rao: number;
+            /** Reward Pool Credits */
+            reward_pool_credits?: number | null;
             slots: components["schemas"]["BountySlotCounts"];
             /** Spec Digest */
             spec_digest: string;
@@ -22262,6 +22334,12 @@ export interface components {
              * @default 30
              */
             hold_minutes: number;
+            /**
+             * Payout Asset
+             * @default alpha
+             * @enum {string}
+             */
+            payout_asset: "alpha" | "ditto_credits";
             /** Public Interfaces */
             public_interfaces: string;
             /**
@@ -22271,8 +22349,13 @@ export interface components {
             review_days: number;
             /** Reviewer Login */
             reviewer_login: string;
-            /** Reward Pool Alpha Rao */
+            /**
+             * Reward Pool Alpha Rao
+             * @default 0
+             */
             reward_pool_alpha_rao: number;
+            /** Reward Pool Credits */
+            reward_pool_credits?: number | null;
             /** Scope */
             scope: string;
             /** Title */
@@ -22281,10 +22364,26 @@ export interface components {
         /** BountyTransferView */
         BountyTransferView: {
             /**
+             * Asset
+             * @default alpha
+             * @enum {string}
+             */
+            asset: "alpha" | "ditto_credits";
+            /**
              * Dispatched At
              * Format: date-time
              */
             dispatched_at: string;
+            /** Ditto Link Source */
+            ditto_link_source?: ("coldkey" | "hotkey") | null;
+            /** Error Detail */
+            error_detail?: string | null;
+            /** External Receipt */
+            external_receipt?: string | null;
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+            /** Payee Ditto User Id */
+            payee_ditto_user_id?: string | null;
             receipt: components["schemas"]["BountyFeeReceipt"] | null;
             /** Round */
             round: number;

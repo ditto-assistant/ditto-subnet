@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BountiesPage, alphaAmount, claimOutcome } from "./BountiesPage";
+import { BountiesPage, alphaAmount, claimOutcome, creditsAmount } from "./BountiesPage";
 import { HTTPError, getJSON } from "../lib/api";
 import { refreshAllEndpoints } from "../data/useEndpoint";
 import { loadFixture } from "../test-fixtures";
@@ -516,5 +516,97 @@ describe("alphaAmount", () => {
 
   it("refuses an amount JSON could not carry exactly", () => {
     expect(alphaAmount(Number.MAX_SAFE_INTEGER + 2)).toBe("Unknown");
+  });
+});
+
+describe("ditto_credits bounties", () => {
+  it("formats Ditto credits amounts exactly and refuses invalid values", () => {
+    expect(creditsAmount(0)).toBe("0 credits");
+    expect(creditsAmount(250_000_000)).toBe("250,000,000 credits");
+    expect(creditsAmount(null)).toBe("Unknown");
+    expect(creditsAmount(undefined)).toBe("Unknown");
+    expect(creditsAmount(-1)).toBe("Unknown");
+    expect(creditsAmount(Number.MAX_SAFE_INTEGER + 2)).toBe("Unknown");
+  });
+
+  it("renders Ditto credits amounts on the board, detail view, and obligation rows instead of 0 alpha", async () => {
+    const creditsDetail = structuredClone(detail);
+    creditsDetail.summary.title = "Ditto credits bounty";
+    creditsDetail.summary.funding_mode = "live";
+    creditsDetail.summary.payout_asset = "ditto_credits";
+    creditsDetail.summary.reward_pool_alpha_rao = 0;
+    creditsDetail.summary.reward_pool_credits = 500_000_000;
+    creditsDetail.summary.awarded_alpha_rao = 0;
+    creditsDetail.summary.awarded_credits = 250_000_000;
+    const latestTerms = creditsDetail.revisions.at(-1)!.terms;
+    latestTerms.funding_mode = "live";
+    latestTerms.payout_asset = "ditto_credits";
+    latestTerms.reward_pool_alpha_rao = 0;
+    latestTerms.reward_pool_credits = 500_000_000;
+
+    const alice = structuredClone(claimOf("alice-dev"));
+    alice.funding_mode = "live";
+    const award = alice.obligations.find((entry) => entry.kind === "award")!;
+    award.asset = "ditto_credits";
+    award.amount_alpha_rao = 0;
+    award.amount_credits = 250_000_000;
+    award.simulated = false;
+    award.state = "confirmed";
+    award.payout_hold_reason = "payee_ditto_account_unlinked";
+    award.transfers = [
+      {
+        transfer_id: "00000000-0000-4000-8000-0000000000cc",
+        round: 1,
+        asset: "ditto_credits",
+        state: "confirmed",
+        receipt: null,
+        external_receipt: "grant-rec-42",
+        simulated: false,
+        dispatched_at: "2026-12-09T12:00:00Z",
+        settled_at: "2026-12-09T12:00:05Z",
+      },
+    ];
+
+    vi.mocked(getJSON).mockImplementation(((path: string) => {
+      const pathname = path.split("?")[0];
+      if (pathname === "/public/bounties") {
+        return Promise.resolve({ ...board, items: [creditsDetail.summary] });
+      }
+      if (pathname === `/public/bounties/${bountyId}`) {
+        return Promise.resolve(creditsDetail);
+      }
+      if (pathname === `/bounties/claims/${alice.claim_id}`) {
+        return Promise.resolve(alice);
+      }
+      return serve(path);
+    }) as typeof getJSON);
+
+    render(() => <BountiesPage />);
+    const table = await screen.findByRole("table", { name: "Published bounties" });
+    const row = within(table).getAllByRole("row")[1]!;
+    expect(within(row).getByText("Live Credits")).toBeInTheDocument();
+    expect(row).toHaveTextContent("2 α");
+    expect(row).toHaveTextContent("500,000,000 credits");
+    expect(row).toHaveTextContent("250,000,000 credits awarded");
+    expect(row).not.toHaveTextContent("0 α");
+    expect(screen.getByRole("note")).toHaveTextContent("pay approved awards in Ditto credits");
+
+    fireEvent.click(within(row).getByRole("button", { name: "Ditto credits bounty" }));
+    await screen.findByRole("heading", { name: "Terms" });
+    expect(screen.getByText("Entry fee").nextElementSibling).toHaveTextContent("2 α");
+    expect(screen.getByText("Reward pool").nextElementSibling).toHaveTextContent(
+      "500,000,000 credits",
+    );
+    expect(screen.getByText("Awarded").nextElementSibling).toHaveTextContent("250,000,000 credits");
+
+    const aliceRow = slotRow(alice.position);
+    fireEvent.click(within(aliceRow).getByRole("button", { name: "Claim record" }));
+    const payments = await within(aliceRow).findByText("Payments");
+    const body = payments.closest(".bounty-claim-body") as HTMLElement;
+    expect(body).toHaveTextContent("Fee refund 2 α (simulated) · Confirmed");
+    expect(body).toHaveTextContent("Award 250,000,000 credits · Confirmed");
+    expect(body).not.toHaveTextContent("Award 0 α");
+    expect(body).toHaveTextContent("Payout held: link a Ditto account to receive credits");
+    expect(body).toHaveTextContent("grant-rec-42");
   });
 });

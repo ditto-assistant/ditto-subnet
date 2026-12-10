@@ -675,6 +675,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             # Built with the app (tests swap it); its pooled public lookup
             # client closes with the process.
             stack.push_async_callback(app.state.github_link.aclose)
+            bounty_executor = getattr(app.state, "bounty_transfer_executor", None)
+            bounty_executor_aclose = getattr(bounty_executor, "aclose", None)
+            if callable(bounty_executor_aclose):
+                stack.push_async_callback(bounty_executor_aclose)
             if run_background_tasks:
                 await validator_names.start(app.state.session_maker)
             elif _process_role() == PLATFORM_ROLE:
@@ -784,6 +788,9 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     # DITTO_BOUNTY_LIVE_FUNDING_ENABLED=true wires the Finney chain fee verifier
     # and off-VM manual-reconciled transfer executor alongside rehearsal.
     if config.bounty_live_funding_enabled:
+        from ditto.api_server.bounty_credits import (
+            DittoCreditsBountyTransferExecutor,
+        )
         from ditto.api_server.bounty_live import (
             FinneyBountyFeeVerifier,
             HybridBountyFeeVerifier,
@@ -797,6 +804,11 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
                 lambda: app.state.chain, netuid=config.chain.netuid
             ),
         )
+        live_credits = (
+            DittoCreditsBountyTransferExecutor(config.bounty_credits)
+            if config.bounty_credits.enabled
+            else None
+        )
         app.state.bounty_transfer_executor = HybridBountyTransferExecutor(
             simulated=SimulatedTransferExecutor(),
             live=ManualBountyTransferExecutor(
@@ -804,6 +816,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
                 netuid=config.chain.netuid,
                 award_funding_coldkey=config.bounty_award_funding_coldkey,
             ),
+            live_credits=live_credits,
         )
     else:
         app.state.bounty_fee_verifier = SimulatedBountyFeeVerifier()
