@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.532.0 (2026-12-10)
+
+### Bug Fixes
+
+- **platform**: Redirect legacy public dashboard pages
+  ([#3734](https://github.com/ditto-assistant/ditto-subnet/pull/3734),
+  [`e8c6b86`](https://github.com/ditto-assistant/ditto-subnet/commit/e8c6b861637f64519013a80489579796f0f19ea0))
+
+### Features
+
+- **bounty**: Support Ditto credits payouts via linked Ditto accounts
+  ([#3733](https://github.com/ditto-assistant/ditto-subnet/pull/3733),
+  [`35e8fe5`](https://github.com/ditto-assistant/ditto-subnet/commit/35e8fe5f785b10f32c52bf23e239dcfc914c1876))
+
+
 ## v0.531.0 (2026-12-09)
 
 ### Features
