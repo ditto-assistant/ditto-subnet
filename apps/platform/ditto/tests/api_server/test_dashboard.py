@@ -21,9 +21,14 @@ from fastapi import FastAPI
 from httpx import ASGITransport
 
 from ditto.api_server import factory
+from ditto.api_server.dashboard_seo import CRAWLABLE_PAGE_PATHS
 from ditto.api_server.factory import create_api_server
 
-from .conftest import make_api_server_config
+from .conftest import (
+    make_api_server_config,
+    override_get_chain_client,
+    override_get_session,
+)
 
 # A minimal but representative Vite build: the two ``ditto:`` meta tags the
 # server and SPA read, the inline theme bootstrap (runs before CSS paints),
@@ -127,6 +132,68 @@ async def _get(app: FastAPI, path: str) -> httpx.Response:
 
 @pytest.mark.usefixtures("fake_dist")
 class TestDashboard:
+    async def test_legacy_api_host_redirects_public_dashboard_pages(self) -> None:
+        app = create_api_server(make_api_server_config(dashboard_enabled=True))
+        paths = (
+            "/",
+            *CRAWLABLE_PAGE_PATHS,
+            "/agent/6c10d0df-fc93-4903-a939-147d51cea1cc",
+            "/miners/5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+            "/h/example%23handle?view=a%2Fb&view=second",
+        )
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="https://platform-api.heyditto.ai",
+        ) as client:
+            for path in paths:
+                for method in ("GET", "HEAD"):
+                    response = await client.request(method, path)
+                    assert response.status_code == 301, (method, path)
+                    assert (
+                        response.headers["location"] == f"https://dittobench.ai{path}"
+                    )
+
+            forwarded = await client.get(
+                "https://dittobench.ai/leaderboard",
+                headers={"X-Forwarded-Host": "platform-api.heyditto.ai"},
+            )
+            assert forwarded.status_code == 200
+            assert "location" not in forwarded.headers
+
+    async def test_legacy_api_host_only_redirects_public_dashboard_pages(self) -> None:
+        app = create_api_server(make_api_server_config(dashboard_enabled=True))
+        override_get_session(app)
+        override_get_chain_client(app)
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="https://platform-api.heyditto.ai",
+        ) as client:
+            health = await client.get("/health")
+            assert health.status_code == 200
+            assert health.json()["status"] == "ok"
+            assert "location" not in health.headers
+
+            glossary = await client.get("/api/v1/public/bench/glossary")
+            assert glossary.status_code == 200
+            assert glossary.json()["categories"]
+            assert "location" not in glossary.headers
+
+            schema = await client.get("/openapi.json")
+            assert schema.status_code == 200
+            assert "/api/v1/public/bench/config" in schema.json()["paths"]
+            assert "location" not in schema.headers
+
+            for method, path, status in (
+                ("GET", "/api/v1/public/unknown", 404),
+                ("GET", "/reviews", 200),
+                ("GET", "/robots.txt", 200),
+                ("GET", "/assets/index-Ab12Cd34.js", 200),
+                ("POST", "/leaderboard", 405),
+            ):
+                response = await client.request(method, path)
+                assert response.status_code == status, (method, path)
+                assert "location" not in response.headers
+
     async def test_gamma_direct_load_and_refresh_serve_dashboard(self) -> None:
         app = create_api_server(make_api_server_config(dashboard_enabled=True))
         transport = ASGITransport(app=app)

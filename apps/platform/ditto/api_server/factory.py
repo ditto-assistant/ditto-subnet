@@ -17,7 +17,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
 import ditto
 from ditto.api_server.bounty_claims import SimulatedBountyFeeVerifier
@@ -45,6 +45,7 @@ from ditto.api_server.dashboard_seo import (
     llms_txt,
     load_seo_snapshot,
     public_origin,
+    public_page_redirect_location,
     robots_txt,
     sitemap_xml,
 )
@@ -1076,8 +1077,19 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
                     )
                 return HTMLResponse(content=body, headers=headers)
 
-            @app.get("/", include_in_schema=False, response_class=HTMLResponse)
-            async def dashboard(request: Request) -> Response:
+            @app.api_route(
+                "/",
+                methods=["GET", "HEAD"],
+                include_in_schema=False,
+                response_class=HTMLResponse,
+                name="dashboard",
+            )
+            async def public_dashboard_response(request: Request) -> Response:
+                # This handler is registered only for public HTML pages. API
+                # routes, health, assets, and the miner sign-in use other handlers.
+                location = public_page_redirect_location(request)
+                if location is not None:
+                    return RedirectResponse(location, status_code=301)
                 return await dashboard_response(request)
 
             @app.get("/robots.txt", include_in_schema=False)
@@ -1118,8 +1130,8 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
             for page_path in CRAWLABLE_PAGE_PATHS:
                 app.add_api_route(
                     page_path,
-                    dashboard_response,
-                    methods=["GET"],
+                    public_dashboard_response,
+                    methods=["GET", "HEAD"],
                     include_in_schema=False,
                     response_class=HTMLResponse,
                     name=f"dashboard_{page_path.strip('/').replace('/', '_')}",
@@ -1138,8 +1150,8 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
             for entity_kind in ("agents", "miners", "validators", "screeners"):
                 app.add_api_route(
                     f"/{entity_kind}/{{entity_id}}",
-                    dashboard_response,
-                    methods=["GET"],
+                    public_dashboard_response,
+                    methods=["GET", "HEAD"],
                     include_in_schema=False,
                     response_class=HTMLResponse,
                     name=f"dashboard_{entity_kind}",
@@ -1147,16 +1159,16 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
             for entity_kind in ("agent", "miner"):
                 app.add_api_route(
                     f"/{entity_kind}/{{entity_id}}",
-                    dashboard_response,
-                    methods=["GET"],
+                    public_dashboard_response,
+                    methods=["GET", "HEAD"],
                     include_in_schema=False,
                     response_class=HTMLResponse,
                     name=f"dashboard_{entity_kind}",
                 )
             app.add_api_route(
                 "/h/{handle}",
-                dashboard_response,
-                methods=["GET"],
+                public_dashboard_response,
+                methods=["GET", "HEAD"],
                 include_in_schema=False,
                 response_class=HTMLResponse,
                 name="dashboard_miner_handle",
