@@ -319,6 +319,17 @@ def public_origin(request: Request) -> str:
     return f"{proto}://{host}"
 
 
+def public_page_redirect_location(request: Request) -> str | None:
+    """Move public HTML pages off the legacy API origin."""
+    if request.url.hostname != "platform-api.heyditto.ai":
+        return None
+
+    path = quote(request.scope["path"])
+    query = request.scope["query_string"].decode("latin-1")
+    location = f"{_DEFAULT_ORIGIN}{path}"
+    return f"{location}?{query}" if query else location
+
+
 def robots_txt(origin: str) -> str:
     return (
         "# robots.txt for the Ditto SN118 public dashboard\n"
