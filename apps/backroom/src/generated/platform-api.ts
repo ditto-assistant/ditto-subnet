@@ -2592,8 +2592,33 @@ export interface paths {
         /**
          * Admin Round Dataset
          * @description The exact round dataset bytes, for reproducing a closed round.
+         *
+         *     Whole-dataset callers outside Backroom only: a round dataset can exceed
+         *     one MCP tool result, so Backroom reads ``/dataset/chunk`` instead.
          */
         get: operations["admin_round_dataset_api_v1_admin_generator_competition_rounds__round_index__dataset_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/rounds/{round_index}/dataset/chunk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Round Dataset Chunk
+         * @description One byte range of a closed round's exact dataset. Postgres slices the
+         *     bytes, so neither the whole dataset nor the round's other large columns
+         *     leave the database; read from offset 0 and follow ``next_offset``.
+         */
+        get: operations["admin_round_dataset_chunk_api_v1_admin_generator_competition_rounds__round_index__dataset_chunk_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -30227,6 +30252,32 @@ export interface components {
              * @default 0
              */
             target: number;
+        };
+        /**
+         * GeneratorRoundDatasetChunkResponse
+         * @description ``limit`` bytes of a round dataset from ``offset``. Concatenating the
+         *     decoded chunks from offset 0 until ``next_offset`` is null rebuilds the
+         *     exact dataset, whose SHA-256 is ``dataset_sha256``.
+         */
+        GeneratorRoundDatasetChunkResponse: {
+            /** Chunk Base64 */
+            chunk_base64: string;
+            /** Chunk Bytes */
+            chunk_bytes: number;
+            /** Chunk Sha256 */
+            chunk_sha256: string;
+            /** Dataset Sha256 */
+            dataset_sha256: string;
+            /** Next Offset */
+            next_offset: number | null;
+            /** Offset */
+            offset: number;
+            /** Round Index */
+            round_index: number;
+            /** Seed */
+            seed: string;
+            /** Size Bytes */
+            size_bytes: number;
         };
         /** GeneratorRoundDatasetResponse */
         GeneratorRoundDatasetResponse: {
@@ -59797,6 +59848,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GeneratorRoundDatasetResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_round_dataset_chunk_api_v1_admin_generator_competition_rounds__round_index__dataset_chunk_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                round_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GeneratorRoundDatasetChunkResponse"];
                 };
             };
             /** @description Validation Error */

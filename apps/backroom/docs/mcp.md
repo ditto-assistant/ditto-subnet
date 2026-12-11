@@ -387,8 +387,11 @@ opens, once it is scored or void.
     - the scored matrix;
     - what a round opened now would freeze, and every blocker;
     - the round driver's last tick.
-  - `get_generator_round_dataset` (`backroom:artifact:read`) downloads a
-    closed round's exact dataset to reproduce it.
+  - `get_generator_round_dataset` (`backroom:artifact:read`) pages a closed
+    round's exact dataset bytes to reproduce it. A whole dataset (5.4 MB for
+    an 8-column round) exceeds one MCP tool result (1 MiB), so each call
+    returns at most 512 KiB from `offset` with `next_offset`; concatenate the
+    decoded chunks until `next_offset` is null and check `dataset_sha256`.
   - `get_dueling_season` reads the dueling bench (bench v16+) seasons: the
     target version (shadow while only rolling out) and why no season can
     open; the open, committed and recent seasons; or one season by id with
