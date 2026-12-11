@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.533.2 (2026-12-11)
+
+### Bug Fixes
+
+- **platform**: Bound anonymous public reads so they cannot exhaust the DB pool
+  ([#3744](https://github.com/ditto-assistant/ditto-subnet/pull/3744),
+  [`9e80e6f`](https://github.com/ditto-assistant/ditto-subnet/commit/9e80e6fdacbc14898a02a3e101303712d6ff916b))
+
+
 ## v0.533.1 (2026-12-11)
 
 ### Performance Improvements
