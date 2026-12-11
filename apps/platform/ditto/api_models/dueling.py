@@ -599,7 +599,33 @@ class GeneratorSourceReleaseView(DuelingModel):
     updated_at: datetime
 
 
+class GeneratorPaymentReplayView(DuelingModel):
+    """How far the generator payment replay (``first_paid_at``) has got.
+
+    Each season tick replays only the ledger epoch pins after
+    ``processed_through``; the whole history is replayed once at first run
+    (``initial``) and again only when data at or before the watermark changes
+    (``history_changed``).
+    """
+
+    processed_through: datetime | None = None
+    """``pinned_at`` of the latest ledger epoch pin replayed."""
+    paying_pins: int = 0
+    """Paying pins replayed since the last full replay, that one included."""
+    full_replays: int = 0
+    last_full_replay_at: datetime | None = None
+    last_full_replay_reason: Literal["initial", "history_changed"] | None = None
+    last_full_replay_pins: int | None = None
+    last_full_replay_ms: int | None = None
+    last_advanced_at: datetime | None = None
+    """The last tick that replayed anything (full or new pins)."""
+    last_advance_pins: int | None = None
+    last_advance_ms: int | None = None
+
+
 class AdminGeneratorSourceReleasesResponse(DuelingModel):
     items: list[GeneratorSourceReleaseView]
     counts: dict[str, int] = Field(default_factory=dict)
     """Rows by status across the whole table."""
+    payment_replay: GeneratorPaymentReplayView | None = None
+    """The payment replay watermark; null before its first tick."""

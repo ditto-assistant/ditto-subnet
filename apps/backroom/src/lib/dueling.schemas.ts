@@ -227,6 +227,21 @@ export const generatorSourceReleasesSchema = z.object({
     updated_at: z.string(),
   })),
   counts: z.record(z.string(), z.number().int()).default({}),
+  // The first_paid_at replay watermark: each season tick replays only ledger
+  // epoch pins after processed_through; a full replay runs once at first
+  // (initial) and again only when history before it changed.
+  payment_replay: z.object({
+    processed_through: nullableString.optional().default(null),
+    paying_pins: z.number().int().optional().default(0),
+    full_replays: z.number().int().optional().default(0),
+    last_full_replay_at: nullableString.optional().default(null),
+    last_full_replay_reason: z.enum(['initial', 'history_changed']).nullable().optional().default(null),
+    last_full_replay_pins: z.number().int().nullable().optional().default(null),
+    last_full_replay_ms: z.number().int().nullable().optional().default(null),
+    last_advanced_at: nullableString.optional().default(null),
+    last_advance_pins: z.number().int().nullable().optional().default(null),
+    last_advance_ms: z.number().int().nullable().optional().default(null),
+  }).nullable().optional().default(null),
 })
 
 export const listGeneratorSourceReleasesInputSchema = z.object({

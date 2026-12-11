@@ -409,7 +409,11 @@ opens, once it is scored or void.
     less than the embargo after its countdown first appeared) and its
     `release_basis` (`pinned`, `paid` or `notice`), and status (`held` = paid
     but rejected or copy-held, so no paid clock runs). Miners read the same clocks at public
-    `GET /public/dueling/generator-sources`.
+    `GET /public/dueling/generator-sources`. `payment_replay` shows the
+    `first_paid_at` replay watermark: each season tick replays only the ledger
+    epoch pins after `processed_through`; `full_replays` counts whole-history
+    replays (`initial` once, then `history_changed` when a late pin or round,
+    a backdated qualification or a cleared copy hold changes data before it).
   - `list_generator_promotion_candidates` returns discriminating round cases.
   - `get_generator_board` returns the ledger validators fold.
 - **Writes (`backroom:write`, actor recorded):**

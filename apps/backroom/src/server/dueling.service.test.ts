@@ -129,6 +129,18 @@ describe('dueling season tools', () => {
             },
           ],
           counts: { released: 1, embargoed: 2 },
+          payment_replay: {
+            processed_through: '2026-12-06T00:00:00Z',
+            paying_pins: 1800,
+            full_replays: 1,
+            last_full_replay_at: '2026-12-05T12:00:00Z',
+            last_full_replay_reason: 'initial',
+            last_full_replay_pins: 1790,
+            last_full_replay_ms: 150,
+            last_advanced_at: '2026-12-06T00:00:00Z',
+            last_advance_pins: 1,
+            last_advance_ms: 16,
+          },
         })
       }
       if (url.includes('/dueling/slices')) {
@@ -154,6 +166,7 @@ describe('dueling season tools', () => {
       expect(json(await client.callTool({ name: 'list_generator_source_releases', arguments: { status: 'embargoed' } })))
         .toMatchObject({
           counts: { released: 1, embargoed: 2 },
+          payment_replay: { full_replays: 1, last_full_replay_reason: 'initial', paying_pins: 1800 },
           items: [{
             first_revealed_at: '2026-12-05T18:25:00Z',
             last_revealed_at: null,

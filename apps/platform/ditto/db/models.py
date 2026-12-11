@@ -15909,6 +15909,61 @@ class GeneratorSourceRelease(Base):
     )
 
 
+class GeneratorPaymentReplayState(Base):
+    """How far the generator payment replay has processed ledger epoch pins.
+
+    Platform does not freeze who the generator ledger paid, so the source
+    release sync replays each paying pin once and records first payments on
+    ``generator_source_releases.first_paid_at``, in the same transaction that
+    advances ``processed_through`` here. A later tick reads only the pins after
+    it. ``history_fingerprint`` summarizes every replay input dated at or
+    before ``processed_through``; when it changes (a late-committed pin or
+    round, a backdated qualification, a cleared copy hold), or before the
+    first run, the next tick replays the whole history once. One row.
+    """
+
+    __tablename__ = "generator_payment_replay_state"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    processed_through: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """``pinned_at`` of the latest ledger epoch pin replayed (paying or not)."""
+    history_fingerprint: Mapped[str | None] = mapped_column(Text)
+    paying_pins: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    """Paying pins replayed since the last full replay, that one included."""
+    full_replays: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    last_full_replay_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    last_full_replay_reason: Mapped[str | None] = mapped_column(Text)
+    """``initial`` (no watermark yet) or ``history_changed``."""
+    last_full_replay_pins: Mapped[int | None] = mapped_column(Integer)
+    last_full_replay_ms: Mapped[int | None] = mapped_column(Integer)
+    last_advanced_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """The last tick that replayed anything (full or incremental)."""
+    last_advance_pins: Mapped[int | None] = mapped_column(Integer)
+    last_advance_ms: Mapped[int | None] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="singleton"),
+        CheckConstraint(
+            "paying_pins >= 0 AND full_replays >= 0",
+            name="counts",
+        ),
+        CheckConstraint(
+            "last_full_replay_reason IS NULL OR last_full_replay_reason IN "
+            "('initial', 'history_changed')",
+            name="reason",
+        ),
+    )
+
+
 class AgentDistinctiveItems(Base):
     """Distinctive-item index of one artifact for the unreleased-copy signal.
 
