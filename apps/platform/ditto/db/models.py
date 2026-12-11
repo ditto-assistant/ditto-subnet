@@ -17308,3 +17308,107 @@ class GammaRouteDecision(Base):
         CheckConstraint("(action = 'error') = (error IS NOT NULL)", name="error"),
         Index("ix_gamma_route_decisions_created_at", "created_at"),
     )
+
+
+WATCHER_EVENT_KINDS = (
+    "observation",
+    "decision",
+    "miner_reply",
+    "issue_filed",
+    "job_dispatched",
+    "review_requested",
+    "skipped",
+    "error",
+)
+
+
+class WatcherEvent(Base):
+    """One self-reported subnet-watcher event. Append-only.
+
+    An automated watcher (a Ditto workflow or Ditto Code job connected to the
+    SN118 Backroom MCP) records what it observed, what it decided, and which
+    external action it took: a miner reply, a filed GitHub issue, a dispatched
+    coding job or a PR review request. ``actor`` is the Backroom operator whose
+    OAuth grant the watcher used. Rows are telemetry for operators; they change
+    no subnet state and prove nothing about the external system they describe.
+    ``event_id`` is the caller's idempotency key and ``payload_sha256`` the
+    canonical digest that decides whether a replay matches.
+    """
+
+    __tablename__ = "watcher_events"
+
+    seq: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    event_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    run_id: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    agent_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True), nullable=True)
+    hotkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    github_repo: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    issue_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    job_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    external_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dedupe_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    details: Mapped[dict | None] = mapped_column(_JSON_VARIANT, nullable=True)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    client_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payload_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    occurred_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    redacted_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN (" + ", ".join(f"'{kind}'" for kind in WATCHER_EVENT_KINDS) + ")",
+            name="kind",
+        ),
+        CheckConstraint("length(trim(run_id)) BETWEEN 1 AND 200", name="run_id"),
+        CheckConstraint(
+            "(redacted_at IS NULL AND summary IS NOT NULL "
+            "AND length(trim(summary)) BETWEEN 1 AND 4000) "
+            "OR (redacted_at IS NOT NULL AND summary IS NULL)",
+            name="summary",
+        ),
+        CheckConstraint(
+            "(redacted_at IS NULL AND details IS NOT NULL) "
+            "OR (redacted_at IS NOT NULL AND details IS NULL)",
+            name="details",
+        ),
+        CheckConstraint("length(trim(actor)) >= 1", name="actor"),
+        CheckConstraint("pr_number IS NULL OR pr_number > 0", name="pr_number"),
+        CheckConstraint(
+            "issue_number IS NULL OR issue_number > 0", name="issue_number"
+        ),
+        CheckConstraint(
+            "external_url IS NULL OR external_url LIKE 'https://%'",
+            name="external_url",
+        ),
+        CheckConstraint("payload_sha256 ~ '^[0-9a-f]{64}$'", name="payload_sha256"),
+        UniqueConstraint("event_id"),
+        Index("ix_watcher_events_run_id", "run_id", "seq"),
+        Index("ix_watcher_events_kind", "kind", "seq"),
+        Index("ix_watcher_events_recorded_at", "recorded_at"),
+        Index("ix_watcher_events_actor_recorded_at", "actor", "recorded_at"),
+        Index(
+            "ix_watcher_events_dedupe_key",
+            "dedupe_key",
+            postgresql_where=text("dedupe_key IS NOT NULL"),
+        ),
+        Index(
+            "ix_watcher_events_agent_id",
+            "agent_id",
+            postgresql_where=text("agent_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_watcher_events_hotkey",
+            "hotkey",
+            postgresql_where=text("hotkey IS NOT NULL"),
+        ),
+    )

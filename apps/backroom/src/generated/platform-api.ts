@@ -6948,6 +6948,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/watcher-events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Watcher Events
+         * @description Page watcher events newest first, filtered by exact subject or run.
+         */
+        get: operations["watcher_events_api_v1_admin_watcher_events_get"];
+        put?: never;
+        /**
+         * Record Watcher Event
+         * @description Append one watcher event; an identical replay of ``event_id`` returns it.
+         */
+        post: operations["record_watcher_event_api_v1_admin_watcher_events_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/attestations/owner-link": {
         parameters: {
             query?: never;
@@ -19663,6 +19687,137 @@ export interface components {
              */
             idempotent: boolean;
             quarantine: components["schemas"]["AdminQuarantineItem"];
+        };
+        /** AdminWatcherEvent */
+        AdminWatcherEvent: {
+            /** Actor */
+            actor: string;
+            /** Agent Id */
+            agent_id: string | null;
+            /** Client Name */
+            client_name: string | null;
+            /** Dedupe Key */
+            dedupe_key: string | null;
+            /** Details */
+            details: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Event Id
+             * Format: uuid
+             */
+            event_id: string;
+            /** External Url */
+            external_url: string | null;
+            /** Github Repo */
+            github_repo: string | null;
+            /** Hotkey */
+            hotkey: string | null;
+            /** Issue Number */
+            issue_number: number | null;
+            /** Job Id */
+            job_id: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "observation" | "decision" | "miner_reply" | "issue_filed" | "job_dispatched" | "review_requested" | "skipped" | "error";
+            /** Occurred At */
+            occurred_at: string | null;
+            /** Pr Number */
+            pr_number: number | null;
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /** Redacted At */
+            redacted_at?: string | null;
+            /** Run Id */
+            run_id: string;
+            /** Seq */
+            seq: number;
+            /** Summary */
+            summary: string | null;
+        };
+        /**
+         * AdminWatcherEventPage
+         * @description Newest-first page. ``counts_by_kind`` covers every filter except ``kind``.
+         */
+        AdminWatcherEventPage: {
+            /** Counts By Kind */
+            counts_by_kind: {
+                [key: string]: number;
+            };
+            /** Events */
+            events: components["schemas"]["AdminWatcherEvent"][];
+            /** Has More */
+            has_more: boolean;
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /**
+             * Self Reported
+             * @default true
+             * @constant
+             */
+            self_reported: true;
+            /** Total */
+            total: number;
+        };
+        /**
+         * AdminWatcherEventRecordRequest
+         * @description One event a watcher reports. ``event_id`` is the idempotency key.
+         */
+        AdminWatcherEventRecordRequest: {
+            /** Agent Id */
+            agent_id?: string | null;
+            /** Client Name */
+            client_name?: string | null;
+            /** Dedupe Key */
+            dedupe_key?: string | null;
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Event Id
+             * Format: uuid
+             */
+            event_id: string;
+            /** External Url */
+            external_url?: string | null;
+            /** Github Repo */
+            github_repo?: string | null;
+            /** Hotkey */
+            hotkey?: string | null;
+            /** Issue Number */
+            issue_number?: number | null;
+            /** Job Id */
+            job_id?: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "observation" | "decision" | "miner_reply" | "issue_filed" | "job_dispatched" | "review_requested" | "skipped" | "error";
+            /** Occurred At */
+            occurred_at?: string | null;
+            /** Pr Number */
+            pr_number?: number | null;
+            /** Run Id */
+            run_id: string;
+            /** Summary */
+            summary: string;
+        };
+        /**
+         * AdminWatcherEventRecordResponse
+         * @description ``created`` is false when ``event_id`` was already recorded identically.
+         */
+        AdminWatcherEventRecordResponse: {
+            /** Created */
+            created: boolean;
+            event: components["schemas"]["AdminWatcherEvent"];
         };
         /**
          * AgentEmissionEligibility
@@ -68073,6 +68228,87 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ValidatorWeightDiagnosticsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    watcher_events_api_v1_admin_watcher_events_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+                event_id?: string | null;
+                run_id?: string | null;
+                kind?: ("observation" | "decision" | "miner_reply" | "issue_filed" | "job_dispatched" | "review_requested" | "skipped" | "error") | null;
+                agent_id?: string | null;
+                hotkey?: string | null;
+                dedupe_key?: string | null;
+                github_repo?: string | null;
+                pr_number?: number | null;
+                issue_number?: number | null;
+                job_id?: string | null;
+                since?: string | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminWatcherEventPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_watcher_event_api_v1_admin_watcher_events_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-admin-actor"?: string | null;
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminWatcherEventRecordRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminWatcherEventRecordResponse"];
                 };
             };
             /** @description Validation Error */
