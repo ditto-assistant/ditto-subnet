@@ -337,9 +337,11 @@ The four starter families are:
 - **Go past the panel, not past the evidence.** A case every agent fails
   still pays if it is valid. Make it hard through retrieval and resolution
   (supersession, joins, interference), keep the cited evidence complete, and
-  declare your real competitors in `distractor_answers` so the oracle sees
-  them. `challenge.OracleContext(pack, caseID)` shows you exactly what the
-  oracle will read.
+  declare your real competitors in `distractor_answers`. The frontier oracle
+  reads the same memory the panel does (`challenge.OraclePack`), so the only
+  way to earn frontier credit is a case a strong harness can solve from that
+  memory. Modelling the oracle's retrieval to steer what it sees is grounds
+  for an operator reject.
 - **Fill a wide space.** A family that can only produce a few distinct cases
   repeats itself across seeds and rounds, and repeats are duplicates.
 - **Measure, then keep what splits.** Rehearse against agents, read the

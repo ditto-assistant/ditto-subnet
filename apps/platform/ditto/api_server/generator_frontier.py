@@ -462,8 +462,12 @@ def oracle_model_capable(heartbeat: ValidatorHeartbeat | None, model: str) -> bo
 
 
 def oracle_capable(heartbeat: ValidatorHeartbeat | None) -> bool:
-    """The validator's scorer runs the frontier oracle mode. The round column
-    capacity check (version, freshness, inference) is applied separately."""
+    """The validator's scorer runs the frontier oracle mode on oracle contract
+    v2: the oracle seeds the column's whole memory, exactly what the panel
+    saw. A scorer still on the retired v1 window (a per-case context a
+    generator could reimplement and steer, round 26244) is never leased an
+    oracle or escalation job. The round column capacity check (version,
+    freshness, inference) is applied separately."""
     if heartbeat is None:
         return False
     try:
@@ -476,6 +480,7 @@ def oracle_capable(heartbeat: ValidatorHeartbeat | None) -> bool:
         and scorer.status == "fresh_verified"
         and scorer.generator_rounds
         and scorer.generator_frontier_oracle
+        and scorer.generator_frontier_oracle_full_memory
     )
 
 

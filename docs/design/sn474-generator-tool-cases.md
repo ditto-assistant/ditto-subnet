@@ -354,10 +354,17 @@ also the one with agent-cost exposure (section 6.4).
 
 ### 4.1 What the frontier oracle needs
 
-- Today `OracleContext` gives the pinned reference harness a bounded memory:
-  the cited evidence, declared competitors and BM25 neighbours, up to 32
-  pairs (`research/dittobench-datagen/challenge/oracle.go:87`). A pass at
+- Oracle contract v2 (round 26244 fix) retired the bounded `OracleContext`
+  memory window: the oracle now seeds the column's whole memory, exactly as
+  the panel does (`challenge.OraclePack`). The v1 window was a public,
+  deterministic function of the pack ranked with the answer key, so a
+  generator reimplemented it and placed decoys just outside it. A pass at
   `solve_threshold` or above attests a panel-unsolved case.
+- **Caution for the bounded tool menu below:** a menu derived from the case's
+  required, expected and forbidden tools is the same hazard. A generator can
+  predict it and keep its decoy tools off it. Prefer the panel's full catalog
+  for the oracle, or draw the menu with the secret round seed so a generator
+  cannot predict it.
 - For a tool case the oracle runs the same world through the same fixture and
   the observed endpoint. It gets two extras:
   - **A bounded menu:** the required, expected and forbidden tools plus a few

@@ -35,15 +35,15 @@ const (
 	DefaultModel = "z-ai/glm-5.3-flash"
 
 	// DefaultMaxContextChars bounds the formatted memory block sent to the
-	// model. Every challenge.OracleContext (<= 32 pairs, typically 4K-20K
-	// chars) fits completely inside this budget with zero retrieval loss, while
-	// larger haystacks (e.g. canonical scoring runs) stay safely inside the
-	// locked scoring model's 131K-token context window.
+	// model. Under oracle contract v2 the oracle seeds the round column's whole
+	// memory (challenge.OraclePack, up to 2,000 pairs per pack), so BM25 over
+	// the question picks the pairs that fit; a small haystack fits whole. The
+	// budget stays safely inside the locked scoring model's context window.
 	DefaultMaxContextChars = 96_000
 
-	// Retained-memory admission bounds for MemoryStore. A maximal 8x80 oracle
-	// round seeds at most 640 users x 32 pairs = 20,480 pairs; a single
-	// generator pack has at most 2,000 pairs per user.
+	// Retained-memory admission bounds for MemoryStore. A maximal oracle
+	// round (contract v2) seeds 8 column packs of at most 4 users, 2,000 pairs
+	// and 4 MiB each: 32 users, 16,000 pairs, 32 MiB.
 	DefaultMaxSeedUsers        = 1_024
 	DefaultMaxSeedPairsPerUser = 4_096
 	DefaultMaxSeedTotalPairs   = 32_768
@@ -464,10 +464,10 @@ func formatPair(p MemoryPair) string {
 }
 
 // formatMemories renders the user's seeded pairs chronologically.
-// When all pairs fit within maxChars (true for 100% of challenge.OracleContext
-// graphs, which hold at most 32 pairs), every pair is included verbatim.
-// If a larger haystack exceeds maxChars (e.g., canonical scoring), BM25 picks
-// the highest-scoring subset that fits and preserves chronological order.
+// When all pairs fit within maxChars, every pair is included verbatim. When
+// the haystack exceeds maxChars (a full column memory under oracle contract
+// v2, or canonical scoring), BM25 picks the highest-scoring subset that fits
+// and preserves chronological order.
 func formatMemories(pairs []MemoryPair, question string, maxChars int) string {
 	if len(pairs) == 0 {
 		return "(none)"

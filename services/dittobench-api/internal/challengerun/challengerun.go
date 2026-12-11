@@ -106,7 +106,7 @@ type Options struct {
 // oracleSingleDateDirectiveSuffix instructs a frontier oracle harness running
 // a single-date case not to include extraneous anchor or context dates in its
 // reply. It is appended only to the wire prompt sent to the oracle harness;
-// OracleContext hashing and MemoryCase grading keep the unmodified question.
+// MemoryCase grading keeps the unmodified question.
 const oracleSingleDateDirectiveSuffix = "\n\nState only the requested date in your reply; do not mention any other dates."
 
 // CaseOutcome is one graded case: the panel result the scorer submits plus the
@@ -141,12 +141,13 @@ func Execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Opti
 }
 
 // ExecuteOracle runs the frontier oracle on a validated source pack: it
-// derives challenge.OraclePack for caseIDs (one memory graph per case, seeded
-// with only that case's challenge.OracleContext) and executes it exactly like
-// Execute, graded at the source pack's declared policy. The derived pack is a
-// trusted derivation of a valid pack, so it is executed without re-running
-// pack validation (it holds one user and wave per case by design). Outcomes
-// are in caseIDs order and carry the source pack's case ids.
+// derives challenge.OraclePack for caseIDs (the source pack's memory waves
+// unchanged, only the listed cases) and executes it exactly like Execute, so
+// the oracle seeds and searches the same memory every panel agent did and is
+// graded at the source pack's declared policy. The derived pack is a trusted
+// derivation of a valid pack, so it is executed without re-running pack
+// validation (it may hold fewer than challenge.MinCases cases). Outcomes are
+// in caseIDs order and carry the source pack's case ids.
 func ExecuteOracle(ctx context.Context, harnessURL string, source challenge.Pack, caseIDs []string, opts Options) ([]CaseOutcome, error) {
 	if r := challenge.Validate(source); !r.Valid {
 		return nil, fmt.Errorf("challenge pack is invalid (%d issues)", len(r.Issues))
@@ -157,7 +158,7 @@ func ExecuteOracle(ctx context.Context, harnessURL string, source challenge.Pack
 	if opts.BeginSeedWave != nil {
 		return nil, errors.New("seed inference lane is not valid in ExecuteOracle")
 	}
-	oracle, _, err := challenge.OraclePack(source, caseIDs)
+	oracle, err := challenge.OraclePack(source, caseIDs)
 	if err != nil {
 		return nil, fmt.Errorf("oracle pack: %w", err)
 	}

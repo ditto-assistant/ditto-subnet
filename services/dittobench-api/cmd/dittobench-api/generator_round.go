@@ -30,8 +30,9 @@ const generatorRoundMode = "generator-round-v1"
 
 // generatorFrontierOracleMode runs the frontier oracle (a subnet-run
 // reference harness) on a round dataset's frontier candidates: the cases the
-// panel left unsolved, named by OracleCaseIDs. Each case is answered from
-// only its challenge.OracleContext (challengerun.ExecuteOracle) and graded
+// panel left unsolved, named by OracleCaseIDs. The oracle seeds the column's
+// whole memory, exactly as a panel run does (challengerun.ExecuteOracle,
+// challenge.OracleContractV2), and each case is graded
 // like a panel case. It is advertised under its own name, so Platform leases
 // an oracle job only to a validator whose scorer runs it.
 const generatorFrontierOracleMode = "generator-frontier-oracle-v1"
@@ -50,6 +51,15 @@ func isGeneratorRoundMode(mode string) bool {
 func generatorRoundMaxCasesFeature() string {
 	return fmt.Sprintf("generator-round-max-cases-%d", challenge.MaxCases)
 }
+
+// generatorFrontierOracleFullMemoryFeature says this scorer runs oracle
+// contract v2 (challenge.OracleContractV2): a frontier oracle run seeds the
+// source pack's whole memory, exactly what the panel saw, instead of the
+// retired v1 per-case window a generator could predict and steer. The
+// validator forwards it as generator_frontier_oracle_full_memory, and Platform
+// leases oracle jobs only to validators that do, so an older scorer never
+// answers on the steerable window.
+const generatorFrontierOracleFullMemoryFeature = "generator-frontier-oracle-full-memory-v1"
 
 // generatorFrontierOracleModelFeaturePrefix names the model this scorer lets
 // a frontier oracle run answer on (llm.FrontierOracleModel). The validator

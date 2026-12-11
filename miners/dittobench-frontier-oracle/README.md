@@ -11,9 +11,10 @@ pipelines over `/seed`, and take multi-turn agent loops—spending **~24.9M prom
 tokens per round** (~122K mean / 156K median / 228K max prompt tokens per call,
 ~$1.29/round = ~$6.45/day on `z-ai/glm-5.3-flash`).
 
-Every frontier oracle case is a **memory-only** question whose `/seed` wave
-already contains the exact bounded `challenge.OracleContext` (at most 32 pairs,
-already chronologically ordered). This harness:
+Every frontier oracle case is a **memory-only** question. Under oracle contract
+v2 the oracle seeds the round column's whole memory, exactly as the panel did
+(`challenge.OraclePack`: at most 4 users and 2,000 pairs per column pack), so
+it has to retrieve like any panel agent. This harness:
 
 - **Sends zero tool definitions** (`tools` and `tool_choice` are completely
   omitted from chat completion requests), cutting prompt sizes from ~156K
@@ -22,11 +23,10 @@ already chronologically ordered). This harness:
 - **Makes zero embedding calls and writes nothing to disk**: seeded pairs live
   in RAM per `user_id` with idempotent upsert semantics and chronological
   ordering.
-- **Zero retrieval loss on oracle contexts**: every seeded pair in an
-  `OracleContext` (<=32 pairs) fits inside the default 96,000-character context
-  budget and is included verbatim in one single-turn completion. If run on a
-  larger haystack (e.g. canonical scoring to reach `SCORED`), a pure-Go BM25
-  fallback bounds the prompt cleanly within 96,000 chars (~24K tokens).
+- **Bounded retrieval over the full column memory**: a user's memory that fits
+  the default 96,000-character budget is included verbatim in one single-turn
+  completion; a larger one goes through a pure-Go BM25 index over the question
+  that bounds the prompt within 96,000 chars (~24K tokens).
 - **Advertises `memory_only_oracle_v1` on `GET /health`**: updated
   `dittobench-api` scorers skip tool-catalog generation and tool-endpoint setup
   on `generator-frontier-oracle-v1` runs for harnesses advertising this

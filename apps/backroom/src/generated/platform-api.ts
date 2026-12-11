@@ -45800,6 +45800,11 @@ export interface components {
              * @default false
              */
             generator_frontier_oracle: boolean;
+            /**
+             * Generator Frontier Oracle Full Memory
+             * @default false
+             */
+            generator_frontier_oracle_full_memory: boolean;
             /** Generator Frontier Oracle Models */
             generator_frontier_oracle_models?: string[] | null;
             /** Generator Round Bench Versions */

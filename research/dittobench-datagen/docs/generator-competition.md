@@ -627,36 +627,59 @@ attestations and params → the score `ScoreCases` gives with the attestations).
 The scorer needs no change, and an older scorer can never silently drop
 attestations.
 
-### Witness 1: the frontier oracle (`challenge.OracleContext`)
+### Witness 1: the frontier oracle (`challenge.OraclePack`, oracle contract v2)
 
-A subnet-run reference solver answers each unsolved case from a small,
-deterministic context, graded by the production grader at the pack's declared
-policy. Passing (score ≥ `solve_threshold`) attests the case.
+A subnet-run reference harness answers each unsolved case from **the same
+memory the panel searched**, graded by the production grader at the pack's
+declared policy. Passing (score ≥ `solve_threshold`) attests the case.
 
-The context is **not** the user's whole visible memory: a pack may seed 2,000
-pairs of up to 4,000 characters each, which does not fit any prompt. It is
-also **not** the cited evidence alone: the generator writes the answer key, so a
-case citing a decoy or a superseded fact as its evidence, with a gold answer to
-match, would be "answered" by repeating the planted fact. `OracleContext`
-therefore builds, per case:
+`challenge.OraclePack(pack, case_ids)` keeps the column pack's memory waves
+byte for byte (every user, every wave, in order) and keeps only the candidate
+cases, unchanged (same user, `run_after_wave`, question and grading). The
+oracle seeds those waves exactly as a panel run does and answers each case
+after its wave, so it has to retrieve the answer from the question alone,
+among every fact the panel agents saw, decoys included. A pass therefore means
+what frontier credit claims: a reference harness solved the case from the
+memory the panel had. Since a generator cannot change what the oracle sees
+without changing what the panel sees, it has no oracle view to steer. Citing
+a decoy as evidence earns nothing either: the oracle never reads the answer
+key.
 
-1. every evidence pair the case cites (at most 8);
-2. the visible pairs (same user, seeded at or before `run_after_wave`) that
-   state a declared `distractor_answers`, `forbidden_answer`, or `dump_guard`
-   value: the competitors the generator itself declares;
-3. the visible pairs ranked highest by BM25 against the question and evidence
-   text, until `OracleCompetitorPairs` (24) competitors are chosen;
-4. all in chronological order with timestamps, and no pair id, session id, or
-   evidence marker.
+**Contract v1 is retired (round 26244).** v1 gave the oracle a per-case
+window of at most 32 pairs (`OracleContext`): the cited evidence, pairs
+stating a declared competitor, and the top BM25 pairs ranked against the
+question **and the cited evidence text**. That window was a public,
+deterministic function of the pack, ranked with the answer key no panel agent
+has. A generator reimplemented it, dry-ran each case's window, and placed its
+lure decoys just outside every window and inside what panel agents must
+search. The oracle then answered from a curated context (62 of 63 cases at
+1.0) while the panel failed, and the cases scored as frontier. v2 removes the
+window, and with it everything there was to predict. A scorer advertises v2 as
+the feature `generator-frontier-oracle-full-memory-v1`. The validator forwards
+it as `scorer_benchmarks.generator_frontier_oracle_full_memory`, and Platform
+leases oracle and escalation jobs only to validators that forward it. So no
+oracle answers on the v1 window once Platform ships, even during a mixed-fleet
+rollout. Until enough validators advertise it, oracle lanes wait and settle
+without credit at `frontier_oracle_timeout_hours`, as a lane with no capable
+validator always has.
 
-So a context holds at most `OracleMaxPairs` (32) pairs however large the
-haystack is, and the oracle still has to choose the right fact among the
-closest competitors. A pass is a uniqueness witness, not a grounding check
-(validation already proves the gold appears in the cited text).
-`ContextSHA256` commits to the exact context, and `VerifyOracleContext`
-re-derives it from the pack and hashes the supplied context itself (a context
-with altered memories or question is refused even if it carries the canonical
-digest), so every attestation can be reproduced from the revealed round.
+The panel's memory is at most `MaxPairs` (2,000) pairs per pack, and the
+oracle harness bounds its own prompt by retrieving from it, as any panel
+harness does. The reference memory-only oracle
+(`miners/dittobench-frontier-oracle`) uses a BM25 index over the question.
+Frontier credit is now harder to earn than under v1: a valid case that only a
+curated window made easy stays unsolved. That is the intended meaning.
+
+**Modelling the oracle is not allowed.** A generator must not reimplement,
+dry-run, or otherwise model the frontier oracle's (or escalation agent's)
+context, retrieval, prompt or model in order to decide what to place in
+memory or how to word it. Examples: computing which pairs a reference harness
+would retrieve and moving decoys relative to that set, or tuning wording
+against the oracle harness's ranking. Under v2 this buys nothing against the
+oracle's view, since the oracle sees what the panel sees. It is still steering
+a witness, and source that does it is grounds for an operator reject, like a
+copy. Generators that model *panel* retrieval to make cases hard are fair game:
+that is the competition.
 
 The oracle is not a panel member. It never counts toward `solvers`, the mean,
 or `min_solver_owners`, and it is not an agent miners compete with. It only
@@ -665,9 +688,10 @@ moves a case from `unsolved` to `frontier`.
 ### Witness 2: the sampled operator audit (`challenge.FrontierAuditSample`)
 
 The oracle can be wrong in one direction that matters: a case it passes that is
-still not a fair memory question. The examples are a contradicting fact worded
-too differently to rank in its 24 competitors, or text that only breaks miner
-harnesses (for example a prompt injection planted in memory). For each column
+still not a fair memory question. The examples are a case whose wording
+happens to suit the reference harness's retrieval but not a fair reading, or
+text that only breaks miner harnesses (for example a prompt injection planted
+in memory). For each column
 with oracle-attested cases, Platform picks `frontier_audit_cases` of them with
 
 ```
@@ -696,15 +720,13 @@ when caught, not just the broken cases' share.
 
 The oracle is a subnet-run reference **harness**, named by the Platform
 setting `frontier_oracle_agent_id`: a screened agent image like any other, run
-by validators on a Platform-issued ticket with ticket inference. Only its
-memory changes. `challenge.OraclePack(pack, case_ids)` derives a pack with one
-memory graph per candidate case, seeded with that case's `OracleContext` and
-nothing else, keeping each case's question, gold answer and grading policy. All
-graphs are seeded before any case runs, so cases run concurrently. The oracle
-is then graded by the production grader exactly as a panel agent would be.
-Reusing the harness path means the oracle needs no new inference credential,
-sandbox, or grader. A stronger oracle is an operator choice of a different
-reference agent, not a contract change.
+by validators on a Platform-issued ticket with ticket inference. It runs the
+candidate cases on `challenge.OraclePack(pack, case_ids)`: the column's memory
+waves unchanged and only the candidate cases, each keeping its question, gold
+answer and grading policy. It is then graded by the production grader exactly
+as a panel agent would be. Reusing the harness path means the oracle needs no
+new inference credential, sandbox, or grader. A stronger oracle is an operator
+choice of a different reference agent, not a contract change.
 
 ### The oracle's model
 
@@ -747,7 +769,8 @@ attestations. The lane that produces them:
 2. **Oracle.** If `frontier_weight > 0`, an oracle agent is configured and
    any column has unsolved cases, Platform leases one oracle job for the
    round's candidates (dataset mode `generator-frontier-oracle-v1`, the
-   candidate round case ids) to a validator that advertises the mode. The
+   candidate round case ids) to a validator that advertises the mode and the
+   full-memory oracle contract (`generator_frontier_oracle_full_memory`). The
    validator posts signed per-case scores. Only unsolved cases are sent, so
    the cost tracks how hard the round was, not its size. A case the oracle
    passes is attested; a faulted case is not. Platform refuses a report as an
@@ -778,8 +801,8 @@ A case the panel and the oracle both fail stays `unsolved`, so a hard but
 valid case scores like a broken one. The escalation tier re-checks a capped
 sample of those cases with a stronger subnet-run reference agent
 (`frontier_escalation_agent_id`, unset by default). It is Platform-only: the
-same dataset mode (`generator-frontier-oracle-v1`), the same bounded
-`OracleContext`, the same validator capability and the same
+same dataset mode (`generator-frontier-oracle-v1`), the same full-memory
+`OraclePack`, the same validator capabilities and the same
 `FrontierCases`/`apply_frontier` contract, so no bench or pack version
 changes. "Stronger" means a different reference harness. Both runs answer on
 the round's frozen `frontier_oracle_model`: the contract model when unset (see

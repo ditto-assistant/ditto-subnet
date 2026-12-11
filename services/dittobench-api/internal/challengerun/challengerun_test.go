@@ -269,7 +269,7 @@ func TestExecuteSkipsSeedingOnceTheBudgetIsSpent(t *testing.T) {
 	}
 }
 
-func TestExecuteOracleSeedsOnlyEachCasesContext(t *testing.T) {
+func TestExecuteOracleSeedsThePanelsWholeMemory(t *testing.T) {
 	p := challenge.ReferencePack(4, testHotkey)
 	ids := []string{p.Cases[5].ID, p.Cases[0].ID}
 	h := &fakeHarness{answer: answersByQuestion(p, gold)}
@@ -287,17 +287,28 @@ func TestExecuteOracleSeedsOnlyEachCasesContext(t *testing.T) {
 			t.Fatalf("a gold answer grades 1 under the oracle: %+v", o)
 		}
 	}
-	// One seeding per case, each with that case's bounded context, under
-	// distinct opaque users, and only the requested cases ran.
-	if len(h.seeded) != 2 || len(h.runs) != 2 {
-		t.Fatalf("seeded %d graphs and ran %d cases", len(h.seeded), len(h.runs))
+	// The oracle seeds every source wave with every pair, exactly as a panel
+	// run does, and only the requested cases run.
+	if len(h.runs) != 2 {
+		t.Fatalf("ran %d cases, want 2", len(h.runs))
 	}
-	if h.seeded[0].UserID == h.seeded[1].UserID {
-		t.Fatal("each oracle case needs its own memory graph")
+	panel := &fakeHarness{answer: answersByQuestion(p, gold)}
+	panelSrv := httptest.NewServer(panel)
+	defer panelSrv.Close()
+	if _, err := Execute(context.Background(), panelSrv.URL, p, Options{Nonce: []byte("pinned")}); err != nil {
+		t.Fatal(err)
 	}
-	for _, w := range h.seeded {
-		if len(w.Pairs) == 0 || len(w.Pairs) > challenge.OracleMaxPairs {
-			t.Fatalf("an oracle graph holds 1..%d pairs, got %d", challenge.OracleMaxPairs, len(w.Pairs))
+	if len(h.seeded) != len(panel.seeded) {
+		t.Fatalf("oracle seeded %d waves, the panel %d", len(h.seeded), len(panel.seeded))
+	}
+	for i := range h.seeded {
+		if len(h.seeded[i].Pairs) != len(panel.seeded[i].Pairs) || h.seeded[i].UserID != panel.seeded[i].UserID {
+			t.Fatalf("oracle wave %d differs from the panel's", i)
+		}
+		for j := range h.seeded[i].Pairs {
+			if h.seeded[i].Pairs[j] != panel.seeded[i].Pairs[j] {
+				t.Fatalf("oracle wave %d pair %d differs from the panel's", i, j)
+			}
 		}
 	}
 	if _, err := ExecuteOracle(context.Background(), srv.URL, p, []string{"missing"}, Options{}); err == nil {
@@ -308,6 +319,68 @@ func TestExecuteOracleSeedsOnlyEachCasesContext(t *testing.T) {
 	bad.Cases[0].EvidencePairIDs = nil
 	if _, err := ExecuteOracle(context.Background(), srv.URL, bad, ids, Options{}); err == nil {
 		t.Fatal("the source pack must still validate")
+	}
+}
+
+// TestExecuteOracleNoFreeFrontierFromHiddenDecoy is the round 26244
+// regression end to end. The generator plants an undeclared decoy for a case,
+// worded to share no term with the question or the cited evidence, so the
+// retired v1 oracle window (evidence, declared competitors, BM25 against the
+// question plus evidence) never contained it. A harness that is misled by the
+// decoy whenever it can see it fails the panel; under v1 the same harness, as
+// oracle, saw only the curated window and passed, attesting the case
+// frontier. Under v2 the oracle seeds the decoy too and fails like the panel,
+// so the case stays unsolved.
+func TestExecuteOracleNoFreeFrontierFromHiddenDecoy(t *testing.T) {
+	p := challenge.ReferencePack(7, testHotkey)
+	c := p.Cases[0]
+	const decoyAnswer = "Zzdecoyville"
+	steered := p
+	steered.MemoryWaves = append([]protocol.SeedRequest(nil), p.MemoryWaves...)
+	planted := false
+	for wi := range steered.MemoryWaves {
+		w := steered.MemoryWaves[wi]
+		if planted || w.UserID != c.UserID || wi > c.RunAfterWave {
+			continue
+		}
+		w.Pairs = append(append([]protocol.MemoryPair(nil), w.Pairs...), protocol.MemoryPair{
+			PairID: "decoy-hidden", SessionID: "decoy", Timestamp: w.Pairs[len(w.Pairs)-1].Timestamp,
+			Prompt: "Quick aside, zxqv kplm.", Response: decoyAnswer + " qwfp",
+		})
+		steered.MemoryWaves[wi] = w
+		planted = true
+	}
+	if !planted {
+		t.Fatal("test setup: case has no visible wave")
+	}
+	if r := challenge.Validate(steered); !r.Valid {
+		t.Fatalf("the steered pack must be valid: %+v", r.Issues)
+	}
+	h := &fakeHarness{}
+	// Answers the gold unless the decoy was seeded into its memory.
+	h.answer = func(q string) (string, int) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		for _, w := range h.seeded {
+			for _, pr := range w.Pairs {
+				if strings.Contains(pr.Response, decoyAnswer) {
+					return decoyAnswer, http.StatusOK
+				}
+			}
+		}
+		return gold(c), http.StatusOK
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	out, err := ExecuteOracle(context.Background(), srv.URL, steered, []string{c.ID}, Options{Nonce: []byte("pinned")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 1 || out[0].Fault {
+		t.Fatalf("oracle outcome: %+v", out)
+	}
+	if out[0].Score >= 0.5 {
+		t.Fatalf("an oracle misled by the hidden decoy must not pass (score %.2f): the case would be attested frontier", out[0].Score)
 	}
 }
 
