@@ -55,12 +55,20 @@ describe('scanPublicText', () => {
 
   it('does not read Discord mention snowflakes or message links as seeds', () => {
     const scan = scanPublicText(
-      'Thanks <@123456789012345678>, see <#987654321098765432> and ' +
-        'https://discord.com/channels/123456789012345678/234567890123456789/345678901234567890.',
+      'Thanks <@123456789012345678>, see <#987654321098765432>, ' +
+        'https://discord.com/channels/123456789012345678/234567890123456789/345678901234567890, and ' +
+        'https://discord.com/channels/@me/234567890123456789/345678901234567890.',
       'miner',
       [MINER],
     )
     expect(scan).toEqual({ blockers: [], warnings: [] })
+
+    const pathSeed = scanPublicText(
+      'Archive /data/seeds/123456789012345678.tar was referenced.',
+      'miner',
+      [MINER],
+    )
+    expect(rules(pathSeed.warnings)).toEqual(['possible_dataset_seed'])
   })
 
   it('flags a 16-20 digit seed followed by sentence punctuation while ignoring decimal fractions', () => {

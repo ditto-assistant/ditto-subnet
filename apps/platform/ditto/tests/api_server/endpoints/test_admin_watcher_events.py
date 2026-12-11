@@ -326,7 +326,11 @@ async def test_concurrent_posts_serialize_per_actor_daily_cap(
     async with session_maker() as holder:
         await holder.begin()
         await holder.execute(
-            select(func.pg_advisory_xact_lock(func.hashtext("watcher-events:" + actor)))
+            select(
+                func.pg_advisory_xact_lock(
+                    func.hashtextextended("watcher-events:" + actor, 0)
+                )
+            )
         )
         await holder.execute(
             text(

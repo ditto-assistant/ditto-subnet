@@ -78,7 +78,11 @@ async def get_watcher_event(
 async def lock_watcher_event_actor(session: AsyncSession, actor: str) -> None:
     """Serialize new watcher-event writes for ``actor`` in the current transaction."""
     await session.execute(
-        select(func.pg_advisory_xact_lock(func.hashtext("watcher-events:" + actor)))
+        select(
+            func.pg_advisory_xact_lock(
+                func.hashtextextended("watcher-events:" + actor, 0)
+            )
+        )
     )
 
 
