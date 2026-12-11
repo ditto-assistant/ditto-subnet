@@ -5,6 +5,9 @@ from __future__ import annotations
 from ditto.api_server.endpoints.admin_airdrops import (
     router as admin_airdrops_router,
 )
+from ditto.api_server.endpoints.admin_api_saturation import (
+    router as admin_api_saturation_router,
+)
 from ditto.api_server.endpoints.admin_artifact_release_settings import (
     router as admin_artifact_release_settings_router,
 )
@@ -262,6 +265,7 @@ from ditto.api_server.endpoints.validator_confirmation import (
 )
 
 __all__ = [
+    "admin_api_saturation_router",
     "admin_database_backup_router",
     "admin_registration_freshness_router",
     "health_router",

@@ -844,6 +844,7 @@ describe('Backroom MCP tools', () => {
         'list_validator_assignments',
         'get_validator_capacity',
         'get_validator_request_outcomes',
+        'get_platform_api_saturation',
         'list_harness_memory',
         'get_agent_harness_memory',
         'list_confirmation_bundles',
@@ -1267,7 +1268,10 @@ describe('Backroom MCP tools', () => {
     // bounded settings write schema: measured 267,969 bytes; keep about 0.5 KB.
     // The Ditto account-link read (get_ditto_account_links; one-line summary,
     // detail in tool help) adds 785 bytes: measured 268,754 bytes; keep ~0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(269_300)
+    // The SN-531 Platform API saturation read (get_platform_api_saturation;
+    // one-line summary, detail in tool help) adds 789 bytes: measured 269,543
+    // bytes; keep ~0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(270_100)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
@@ -1343,7 +1347,8 @@ describe('Backroom MCP tools', () => {
       // the SN-522 validator fetch summary, SN-521 first-seen proof summary, and
       // SN-520 two generator unreleased-copy reads bring it to ~32,165; keep ~200 chars.
       // The two one-line SN117 gamma-route summaries measure 32,474; keep ~200 chars.
-      32_675,
+      // The one-line SN-531 API saturation summary measures 32,684; keep ~200 chars.
+      32_885,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
     expect(
@@ -5856,6 +5861,48 @@ describe('Backroom MCP tools', () => {
     )
     expect(readJsonResult(response)).toMatchObject({
       validators: [{ last_outcome: 'http_428', outcomes: [{ recent_15m: 9 }] }],
+    })
+
+    await client.close()
+    await server.close()
+  })
+
+  it('reads Platform API saturation through the session-free admin endpoint', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const fetchMock = vi.fn().mockResolvedValue(
+      Response.json({
+        observed_at: '2026-12-11T03:53:00Z',
+        tracking_since: '2026-12-10T23:59:20Z',
+        db_pool: {
+          max_connections: 30,
+          checked_out: 30,
+          idle: 0,
+          checkout_timeout_seconds: 30,
+          checkout_timeouts_total: 88,
+          first_checkout_timeout_at: '2026-12-11T03:51:40Z',
+          last_checkout_timeout_at: '2026-12-11T03:52:59Z',
+        },
+        public_read_admission: {
+          enabled: true,
+          limit: 8,
+          queue_timeout_seconds: 2,
+          in_flight: 8,
+          waiting: 3,
+          admitted_total: 41_220,
+          shed_total: 517,
+        },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const response = await client.callTool({ name: 'get_platform_api_saturation', arguments: {} })
+
+    expect(response.isError).not.toBe(true)
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/api/v1/admin/api-saturation')
+    expect(readJsonResult(response)).toMatchObject({
+      db_pool: { checked_out: 30, checkout_timeouts_total: 88 },
+      public_read_admission: { limit: 8, shed_total: 517 },
     })
 
     await client.close()

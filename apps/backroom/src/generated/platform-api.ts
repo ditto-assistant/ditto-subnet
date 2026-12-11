@@ -361,6 +361,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/api-saturation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Api Saturation
+         * @description DB pool checkout state, pool timeouts, and the public-read gate.
+         */
+        get: operations["get_api_saturation_api_v1_admin_api_saturation_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/artifact-fetch-audit": {
         parameters: {
             query?: never;
@@ -20237,6 +20257,25 @@ export interface components {
             /** Received */
             received: boolean;
         };
+        /**
+         * ApiSaturation
+         * @description Live Platform API saturation, from this process's memory.
+         */
+        ApiSaturation: {
+            /** @description Absent only in a process started without its database engine. */
+            db_pool?: components["schemas"]["DbPoolSaturation"] | null;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            public_read_admission: components["schemas"]["PublicReadAdmissionState"];
+            /**
+             * Tracking Since
+             * Format: date-time
+             */
+            tracking_since: string;
+        };
         /** AppliedScreenerReviewSettings */
         AppliedScreenerReviewSettings: {
             /** Checksum */
@@ -25844,6 +25883,38 @@ export interface components {
             name: string;
             /** Status */
             status: string;
+        };
+        /** DbPoolSaturation */
+        DbPoolSaturation: {
+            /**
+             * Checked Out
+             * @description Connections held by requests right now.
+             */
+            checked_out: number;
+            /**
+             * Checkout Timeout Seconds
+             * @description How long a request waits for a connection.
+             */
+            checkout_timeout_seconds: number;
+            /**
+             * Checkout Timeouts Total
+             * @description Requests that waited the full checkout timeout and failed (QueuePool limit reached) since tracking_since.
+             */
+            checkout_timeouts_total: number;
+            /** First Checkout Timeout At */
+            first_checkout_timeout_at?: string | null;
+            /**
+             * Idle
+             * @description Open connections not in use.
+             */
+            idle: number;
+            /** Last Checkout Timeout At */
+            last_checkout_timeout_at?: string | null;
+            /**
+             * Max Connections
+             * @description Pool ceiling: resident size plus overflow.
+             */
+            max_connections: number;
         };
         /** DecisionLaneErrorCount */
         DecisionLaneErrorCount: {
@@ -41640,6 +41711,29 @@ export interface components {
              */
             verification_command?: string | null;
         };
+        /** PublicReadAdmissionState */
+        PublicReadAdmissionState: {
+            /** Admitted Total */
+            admitted_total: number;
+            /** Enabled */
+            enabled: boolean;
+            /** In Flight */
+            in_flight: number;
+            /**
+             * Limit
+             * @description Uncached anonymous /api/v1/public and /api/v1/generator reads admitted at once; never more than half the pool.
+             */
+            limit: number;
+            /** Queue Timeout Seconds */
+            queue_timeout_seconds: number;
+            /**
+             * Shed Total
+             * @description Reads answered 503 + Retry-After since start.
+             */
+            shed_total: number;
+            /** Waiting */
+            waiting: number;
+        };
         /**
          * PublicRewardEligibility
          * @description Whether one exact artifact is earning, and in plain words why not.
@@ -54580,6 +54674,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AirdropRunReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_api_saturation_api_v1_admin_api_saturation_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSaturation"];
                 };
             };
             /** @description Validation Error */

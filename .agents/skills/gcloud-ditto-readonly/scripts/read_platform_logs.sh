@@ -19,7 +19,7 @@ usage() {
 Usage:
   read_platform_logs.sh tail [lines]
   read_platform_logs.sh grep <extended-regex> [context-lines] [max-lines]
-  read_platform_logs.sh --file <api|relay-1|relay-2|image-cleanup> <mode> ...
+  read_platform_logs.sh --file <api|relay-1|relay-2|image-cleanup|caddy> <mode> ...
 
 Examples:
   read_platform_logs.sh tail 200
@@ -39,6 +39,8 @@ command -v gcloud >/dev/null 2>&1 || { echo "error: gcloud is required" >&2; exi
 # locally (single quotes) and is resolved on the VM, so a relay redeploy
 # never silently points this at a stale file.
 log_path="$LOG_DIR/ditto-api.out.log"
+# pm2 logs belong to deploy; Caddy's access log belongs to the caddy user.
+log_user="deploy"
 if [[ "${1:-}" == "--file" ]]; then
     case "${2:-}" in
         api) log_path="$LOG_DIR/ditto-api.out.log" ;;
@@ -46,6 +48,12 @@ if [[ "${1:-}" == "--file" ]]; then
             log_path='$(ls -t /opt/ditto-platform-relay/releases/*/logs/ditto-api-'"${2}"'.out.log 2>/dev/null | head -1)'
             ;;
         image-cleanup) log_path="$LOG_DIR/ditto-image-cleanup.err.log" ;;
+        # Caddy's JSON access log: client IP, user agent, host, status and
+        # duration per request. Rolled at 50 MiB, so the live file is bounded.
+        caddy)
+            log_path="/opt/ditto/logs/caddy/platform.log"
+            log_user="caddy"
+            ;;
         *) usage; exit 2 ;;
     esac
     shift 2
@@ -57,7 +65,7 @@ tail)
     lines="${2:-200}"
     [[ "$lines" =~ ^[0-9]+$ ]] && (( lines >= 1 && lines <= 2000 )) || {
         echo "error: tail lines must be 1-2000" >&2; exit 2; }
-    remote_command="sudo -n -u deploy bash -c 'tail -n $lines $log_path'"
+    remote_command="sudo -n -u $log_user bash -c 'tail -n $lines $log_path'"
     ;;
 grep)
     pattern="${2:-}"
@@ -74,7 +82,7 @@ grep)
     printf -v quoted_pattern '%q' "$pattern"
     # Search only the trailing slice: the log is multi-GB and unrotated, and
     # live diagnosis wants the newest occurrences anyway.
-    remote_command="sudo -n -u deploy bash -c 'tail -c 500000000 $log_path | grep -aE -C $context -- $quoted_pattern | tail -n $max_lines'"
+    remote_command="sudo -n -u $log_user bash -c 'tail -c 500000000 $log_path | grep -aE -C $context -- $quoted_pattern | tail -n $max_lines'"
     ;;
 *)
     usage; exit 2 ;;

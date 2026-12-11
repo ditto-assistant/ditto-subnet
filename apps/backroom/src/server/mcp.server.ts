@@ -496,6 +496,7 @@ import {
   fetchValidatorFleetObservability,
   fetchValidatorCapacity,
   fetchValidatorRequestOutcomes,
+  fetchApiSaturation,
   fetchHarnessMemoryList,
   fetchAgentHarnessMemory,
   fetchValidatorWeightDiagnostics,
@@ -1050,6 +1051,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
     'Read per-slot state and unusable reason, serviceable/claimed slots, queue age, relay load, run health vs peers.',
   get_validator_request_outcomes:
     'Per-validator/slot job-poll outcomes (204 gates, 428/426/409) and allocator fence holder.',
+  get_platform_api_saturation:
+    'Platform API DB pool checkout state, pool timeouts, and public-read gate shedding.',
   list_harness_memory:
     'Operator-only harness memory per agent: peak, P50/P95 medians, OOM runs.',
   get_agent_harness_memory:
@@ -3798,6 +3801,18 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('read'),
     },
     async ({ validatorHotkey }) => result(await fetchValidatorRequestOutcomes(validatorHotkey)),
+  )
+
+  registerTool(
+    'get_platform_api_saturation',
+    {
+      title: 'Get Platform API saturation',
+      description:
+        'Read why Platform API reads may be stalling, from the API process\'s memory (resets on deploy; see tracking_since). Answered without a database session, so it responds while the pool is exhausted. db_pool: max_connections, checked_out (connections held by in-flight requests), idle, checkout_timeout_seconds, and checkout_timeouts_total with first/last_checkout_timeout_at (requests that waited the full timeout for a connection: QueuePool limit reached, the SN-531 failure mode where admin reads, validator polls and /health all time out). public_read_admission: the gate on uncached anonymous GETs under /api/v1/public and /api/v1/generator, which keeps public and crawler load to at most limit connections (never more than half the pool); in_flight, waiting, admitted_total and shed_total (answered 503 + Retry-After). checked_out near max_connections with a rising checkout_timeouts_total means the control plane is starved; a rising shed_total with healthy pool headroom means the gate is absorbing public load as designed. If this read itself times out, the API event loop is stalled. Requires backroom:read and changes nothing.',
+      inputSchema: {},
+      annotations: toolAnnotations('read'),
+    },
+    async () => result(await fetchApiSaturation()),
   )
 
   registerTool(

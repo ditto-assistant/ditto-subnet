@@ -82,6 +82,11 @@ MIN_CAPACITY_EVENT_RETENTION_DAYS = 7
 # floor keeps a typo from refusing every ordinary JSON request.
 DEFAULT_REQUEST_BODY_MAX_BYTES = 32 << 20
 MIN_REQUEST_BODY_MAX_BYTES = 1 << 20
+# Anonymous public reads admitted at once (SN-531). Normal dashboard traffic
+# runs 2-3 uncached reads at a time; the 30-connection prod pool keeps at least
+# 22 for validators, screeners, Backroom and health. Default on.
+DEFAULT_PUBLIC_READ_MAX_IN_FLIGHT = 8
+DEFAULT_PUBLIC_READ_QUEUE_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -615,6 +620,16 @@ class ApiServerConfig:
     ``0``, the default, installs no limiter. See
     :mod:`ditto.api_server.middleware.public_rate_limit`."""
 
+    public_read_max_in_flight: int = DEFAULT_PUBLIC_READ_MAX_IN_FLIGHT
+    """Concurrent uncached anonymous ``GET`` reads under ``/api/v1/public/`` and
+    ``/api/v1/generator/`` (``DITTO_PUBLIC_READ_MAX_IN_FLIGHT``). The applied
+    cap is also held to half the database pool. ``0`` disables the gate. See
+    :mod:`ditto.api_server.middleware.public_read_admission` (SN-531)."""
+
+    public_read_queue_seconds: float = DEFAULT_PUBLIC_READ_QUEUE_SECONDS
+    """How long a gated read may wait for a slot before it is answered ``503``
+    (``DITTO_PUBLIC_READ_QUEUE_SECONDS``)."""
+
     request_body_max_bytes: int = DEFAULT_REQUEST_BODY_MAX_BYTES
     """Byte cap on any request body without a tighter route cap
     (``DITTO_REQUEST_BODY_MAX_BYTES``). See
@@ -961,6 +976,33 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         )
 
     try:
+        public_read_max_in_flight = int(
+            os.environ.get(
+                "DITTO_PUBLIC_READ_MAX_IN_FLIGHT",
+                str(DEFAULT_PUBLIC_READ_MAX_IN_FLIGHT),
+            )
+        )
+        public_read_queue_seconds = float(
+            os.environ.get(
+                "DITTO_PUBLIC_READ_QUEUE_SECONDS",
+                str(DEFAULT_PUBLIC_READ_QUEUE_SECONDS),
+            )
+        )
+    except ValueError as error:
+        raise ApiServerConfigError(
+            "DITTO_PUBLIC_READ_MAX_IN_FLIGHT must be an integer and "
+            "DITTO_PUBLIC_READ_QUEUE_SECONDS a number"
+        ) from error
+    if public_read_max_in_flight < 0:
+        raise ApiServerConfigError(
+            "DITTO_PUBLIC_READ_MAX_IN_FLIGHT must be non-negative (0 disables)"
+        )
+    if not 0 <= public_read_queue_seconds <= 30:
+        raise ApiServerConfigError(
+            "DITTO_PUBLIC_READ_QUEUE_SECONDS must be between 0 and 30"
+        )
+
+    try:
         request_body_max_bytes = int(
             os.environ.get(
                 "DITTO_REQUEST_BODY_MAX_BYTES", str(DEFAULT_REQUEST_BODY_MAX_BYTES)
@@ -1062,6 +1104,8 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         source_review_queue_slo=parse_source_review_queue_slo_config_from_env(),
         ath_review_queue_slo=parse_ath_review_queue_slo_config_from_env(),
         public_rate_limit_per_minute=public_rate_limit_per_minute,
+        public_read_max_in_flight=public_read_max_in_flight,
+        public_read_queue_seconds=public_read_queue_seconds,
         request_body_max_bytes=request_body_max_bytes,
         first_seen_log=parse_first_seen_log_config_from_env(),
     )
