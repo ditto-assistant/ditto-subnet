@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.533.1 (2026-12-11)
+
+### Performance Improvements
+
+- **platform**: Replay generator payments from a durable watermark
+  ([#3746](https://github.com/ditto-assistant/ditto-subnet/pull/3746),
+  [`b6944b2`](https://github.com/ditto-assistant/ditto-subnet/commit/b6944b2d6fdcf23287ac0814af2ff735bc96da74))
+
+
 ## v0.533.0 (2026-12-11)
 
 ### Bug Fixes
