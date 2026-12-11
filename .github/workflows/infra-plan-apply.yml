@@ -146,7 +146,7 @@ jobs:
         if: startsWith(inputs.root, 'aws-')
         # GitHub OIDC -> the role owned by infra/terraform/stacks/aws-bootstrap.
         # GCP auth above still seals the plan in the private GCS prefix.
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::339713011188:role/ditto-subnet-infra-plan
           role-session-name: infra-plan-${{ github.run_id }}
@@ -429,7 +429,7 @@ jobs:
         if: startsWith(inputs.root, 'aws-')
         # GitHub OIDC -> the role owned by infra/terraform/stacks/aws-bootstrap.
         # GCP auth above still fetches the sealed plan from GCS.
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::339713011188:role/ditto-subnet-infra-apply
           role-session-name: infra-apply-${{ github.run_id }}
