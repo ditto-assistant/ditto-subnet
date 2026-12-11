@@ -266,9 +266,13 @@ _HISTORY_FINGERPRINT = text(
     """
     SELECT
       (SELECT count(*) FROM ledger_epoch_snapshots WHERE pinned_at <= :w),
-      (SELECT count(*) || ':' || coalesce(sum(round_index), 0)
+      (SELECT count(*) || ':' || coalesce(md5(string_agg(
+           round_index::text || '|' || extract(epoch FROM scored_at)::text,
+           ',' ORDER BY round_index)), '')
          FROM generator_rounds WHERE status = 'scored' AND scored_at <= :w),
-      (SELECT count(*) || ':' || coalesce(sum(round_index), 0)
+      (SELECT count(*) || ':' || coalesce(md5(string_agg(
+           round_index::text || '|' || extract(epoch FROM closed_at)::text,
+           ',' ORDER BY round_index)), '')
          FROM generator_rounds WHERE status = 'skipped' AND closed_at <= :w),
       (SELECT count(*) || ':' || coalesce(max(revision), 0)
          FROM generator_competition_settings_revisions WHERE created_at <= :w),
@@ -286,8 +290,9 @@ _HISTORY_FINGERPRINT = text(
 async def _history_fingerprint(session: AsyncSession, through: datetime) -> str:
     """Every replay input that could change a pin at or before ``through``.
 
-    Pins, rounds and settings revisions are appended at their own timestamps,
-    so a count per kind notices a late or backdated one. A submission can pay
+    Pins and settings revisions are appended at their own timestamps, so a
+    count per kind notices a late or backdated one; rounds are digested with
+    their timestamps, so a round re-dated in place is noticed too. A submission can pay
     at such a pin only if it qualified by then, and only its qualification and
     any copy hold dated by then decide that, so a hold placed later does not
     change this. One row of aggregates; nothing is detoasted.
@@ -373,17 +378,21 @@ async def new_first_payments(
     ):
         reason = "history_changed"
     after = None if reason is not None else state.processed_through
-    pins, latest = await _paying_pins(session, now=now, after=after)
+    _, latest = await _paying_pins(session, now=now, after=after)
     if latest is None and (reason is None or state.processed_through is None):
         # Nothing new (or no pin at all yet): no work and no write.
         return {}
-    # Fingerprint before the replay reads anything: a row committed while it
-    # runs then differs from the stored fingerprint, and the next tick replays
-    # the whole history instead of treating that row as already processed.
+    # Fingerprint before reading any replay input, the pins included: a row
+    # committed after this is either read below (a pin up to ``latest``) or
+    # differs from the stored fingerprint, so the next tick replays the whole
+    # history instead of treating that row as already processed.
     through = latest if latest is not None else state.processed_through
     fingerprint = (
         None if through is None else await _history_fingerprint(session, through)
     )
+    pins: list[datetime] = []
+    if latest is not None:
+        pins, _ = await _paying_pins(session, now=latest, after=after)
     paid = await _replay_first_paid(session, pins)
     if latest is not None:
         state.processed_through = latest
