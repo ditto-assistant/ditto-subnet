@@ -1129,3 +1129,82 @@ async def test_multi_hotkey_owner_cannot_roll_back_to_older_hotkey_score(
 
     entries = await _ledger(session_maker)
     assert [e.submission_id for e in entries] == [peer_id]
+
+
+async def test_exploration_column_does_not_displace_counted_incumbent_upgrade(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A higher-scoring non-counted exploration column cannot displace a counted
+    incumbent from incumbent upgrade priority."""
+    top_ids = [uuid4() for _ in range(5)]
+    top_subs = [
+        _Sub(f"cnt-{i}", f"coldkey:cnt{i}", f"5Cnt{i}", submitted_hours_ago=72)
+        for i in range(5)
+    ]
+    # 5th counted incumbent (lowest score among counted) upgrades directly S -> A.
+    upgrade_id = uuid4()
+    top_subs[4].status = "superseded"
+    top_subs[4].status_reason = f"superseded by {upgrade_id}"
+    upgrade_sub = _Sub(
+        "cnt4-upgrade",
+        "coldkey:cnt4",
+        "5Cnt4",
+        status="active",
+        submitted_hours_ago=1,
+    )
+    # Non-counted exploration column out-scores every counted incumbent.
+    expl_id = uuid4()
+    expl_sub = _Sub("expl-hi", "coldkey:expl", "5ExplHi", submitted_hours_ago=72)
+    extra_id = uuid4()
+    extra_sub = _Sub("extra-ex", "coldkey:extex", "5ExtEx", submitted_hours_ago=72)
+    crowd_ids = [uuid4() for _ in range(4)]
+    crowd_subs = [
+        _Sub(f"cr-{i}", f"coldkey:cr{i}", f"5Cr{i}", submitted_hours_ago=10)
+        for i in range(4)
+    ]
+
+    async with session_maker() as session, session.begin():
+        rows: list[GeneratorSubmission] = []
+        for idx, (sid, sub) in enumerate(zip(top_ids, top_subs, strict=True)):
+            row = _row(sub, sid)
+            row.round_score = 0.90 - idx * 0.05
+            row.round_scored_index = 700
+            rows.append(row)
+        expl_row = _row(expl_sub, expl_id)
+        expl_row.round_score = 0.99
+        expl_row.round_scored_index = 700
+        rows.append(expl_row)
+        extra_row = _row(extra_sub, extra_id)
+        extra_row.round_score = 0.40
+        extra_row.round_scored_index = 700
+        rows.append(extra_row)
+        up_row = _row(upgrade_sub, upgrade_id)
+        up_row.qualified_at = _NOW - timedelta(minutes=5)
+        rows.append(up_row)
+        for idx, (sid, sub) in enumerate(zip(crowd_ids, crowd_subs, strict=True)):
+            row = _row(sub, sid)
+            row.qualified_at = _NOW - timedelta(hours=5 - idx)
+            rows.append(row)
+        session.add_all(rows)
+        await session.flush()
+        r700, v700 = _round(
+            700,
+            _NOW - timedelta(hours=2),
+            [
+                (f"c{i}", top_ids[i], top_subs[i], 0.90 - i * 0.05, True)
+                for i in range(5)
+            ]
+            + [
+                ("c5", expl_id, expl_sub, 0.99, False),
+                ("c6", extra_id, extra_sub, 0.40, False),
+            ],
+        )
+        session.add(r700)
+        await session.flush()
+        session.add_all(v700)
+
+    async with session_maker() as session:
+        selection = await select_round_columns(session, _SETTINGS)
+    seated_ids = [UUID(c["submission_id"]) for c in selection.columns]
+    assert len(seated_ids) == 8
+    assert upgrade_id in seated_ids

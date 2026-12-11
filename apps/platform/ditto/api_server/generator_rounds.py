@@ -3279,7 +3279,7 @@ async def _incumbent_upgrade_challengers(
                     UUID(col["submission_id"]),
                 )
             )
-        ranked_cols.sort(key=lambda item: (-item[0], not item[1], item[2]))
+        ranked_cols.sort(key=lambda item: (not item[1], -item[0], item[2]))
         for score, _counted, _cid, sid in ranked_cols[:counted_columns]:
             prior = incumbent_best.get(sid)
             if prior is None or r_idx > prior[0]:
