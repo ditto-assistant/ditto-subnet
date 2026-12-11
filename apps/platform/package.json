@@ -5,7 +5,7 @@
     "lint:copy": "faircopy lint"
   },
   "devDependencies": {
-    "@faircopy/astro": "1.27.3",
+    "@faircopy/astro": "1.28.0",
     "faircopy": "1.27.3"
   },
   "engines": {
