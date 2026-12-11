@@ -567,14 +567,30 @@ func chunkRecords(items []string, maxChars int) [][]string {
 	return chunks
 }
 
-// extractionReply normalises one sweep reply: "NONE" (or empty) means the
-// chunk held nothing relevant.
+// extractionReply normalises one sweep reply: an empty reply, or a one-line
+// "NONE" (including chatty variants such as "NONE — nothing relevant") means
+// the chunk held nothing relevant. Multi-line replies are kept: they may
+// carry copied records after a preamble.
 func extractionReply(text string) string {
 	text = strings.TrimSpace(text)
-	if text == "" || strings.EqualFold(strings.Trim(text, " .\"'`*"), "none") {
+	if text == "" {
+		return ""
+	}
+	if strings.Contains(text, "\n") {
+		return text
+	}
+	word := strings.ToLower(strings.Trim(text, " .\"'`*"))
+	if word == "none" {
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(word, "none"); ok && rest != "" && !isLetterOrDigit(rest[0]) {
 		return ""
 	}
 	return text
+}
+
+func isLetterOrDigit(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
 }
 
 // RunLimits enforces rate and lifetime spend caps on paid inference dispatches.
@@ -928,12 +944,17 @@ func (o *Oracle) Run(ctx context.Context, req RunRequest) (RunResponse, error) {
 	overflow := joinedLen(records) > maxChars
 
 	// Reserve the whole run up front: the answering call at its largest, plus
-	// one read per chunk when the memory has to be swept.
+	// every sweep pass when the memory has to be swept. A later pass re-reads
+	// only the previous pass's excerpts, normally far smaller than its input,
+	// so maxSweepPasses times the first pass covers the sweep; Reconcile
+	// settles the actual usage afterwards.
 	estimated := estimateTokens(oracleSystemPrompt, min(joinedLen(records), maxChars), req.UserInput)
 	if overflow {
+		var firstPass int64
 		for _, chunk := range chunkRecords(records, maxChars) {
-			estimated += estimateTokens(sweepSystemPrompt, joinedLen(chunk), req.UserInput)
+			firstPass += estimateTokens(sweepSystemPrompt, joinedLen(chunk), req.UserInput)
 		}
+		estimated += firstPass * maxSweepPasses
 	}
 	if err := o.limiter.Admit(estimated); err != nil {
 		return RunResponse{}, err
