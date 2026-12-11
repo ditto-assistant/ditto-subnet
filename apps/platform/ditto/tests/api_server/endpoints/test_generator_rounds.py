@@ -2306,3 +2306,137 @@ def test_round_seconds_left_tracks_the_closing_boundary() -> None:
     # Past the closing epoch no time is left; before the round, no estimate.
     assert round_seconds_left(row, _head(epoch=32, last_epoch_block=0, block=1)) == 0
     assert round_seconds_left(row, _head(epoch=27, last_epoch_block=0, block=1)) is None
+
+
+class TestRoundDatasetChunks:
+    """Backroom pages a closed round's dataset by byte offset: one 5.4 MB
+    dataset does not fit one MCP tool result (1 MiB) and did not reliably
+    finish inside Backroom's 20 s Platform budget."""
+
+    @staticmethod
+    async def _store_round(
+        session_maker: async_sessionmaker[AsyncSession],
+        round_index: int,
+        *,
+        status: str,
+        dataset: bytes,
+    ) -> None:
+        now = datetime.now(UTC)
+        async with session_maker() as session, session.begin():
+            session.add(
+                GeneratorRound(
+                    round_index=round_index,
+                    status=status,
+                    epochs_per_round=4,
+                    first_epoch_index=round_index * 4,
+                    secret=b"\x01" * 32,
+                    commitment=f"{round_index:064x}",
+                    committed_at=now - timedelta(hours=2),
+                    committed_epoch_index=round_index * 4 - 1,
+                    commitment_publication="disabled",
+                    open_epoch_index=round_index * 4,
+                    opened_at=now - timedelta(hours=1),
+                    seed="cd" * 32,
+                    cases_per_column=8,
+                    bench_version=14,
+                    columns=[],
+                    panel=[],
+                    dataset_bytes=dataset,
+                    dataset_sha256=hashlib.sha256(dataset).hexdigest(),
+                    # The chunk read must never load these: give them weight.
+                    column_cases={"c0": ["x" * 64] * 2000},
+                )
+            )
+
+    async def test_chunks_rebuild_the_exact_dataset(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from ditto.api_server.endpoints.admin_generator_rounds import (
+            DATASET_CHUNK_MAX_BYTES,
+        )
+
+        _install(app, session_maker)
+        # Incompressible and longer than two default chunks, so the last
+        # chunk is partial and TOAST compression cannot hide an off-by-one.
+        dataset = hashlib.shake_256(b"round 41").digest(
+            2 * DATASET_CHUNK_MAX_BYTES + 777
+        )
+        await self._store_round(session_maker, 41, status="scored", dataset=dataset)
+
+        url = f"{_ROUNDS_URL}/41/dataset/chunk"
+        rebuilt = b""
+        offset: int | None = 0
+        pages = 0
+        while offset is not None:
+            resp = await client.get(url, params={"offset": offset}, headers=_ADMIN)
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            chunk = base64.b64decode(body["chunk_base64"])
+            assert body["offset"] == offset == len(rebuilt)
+            assert body["chunk_bytes"] == len(chunk) <= DATASET_CHUNK_MAX_BYTES
+            assert body["chunk_sha256"] == hashlib.sha256(chunk).hexdigest()
+            assert body["size_bytes"] == len(dataset)
+            assert body["dataset_sha256"] == hashlib.sha256(dataset).hexdigest()
+            assert body["seed"] == "cd" * 32
+            rebuilt += chunk
+            offset = body["next_offset"]
+            pages += 1
+        assert pages == 3
+        assert rebuilt == dataset
+
+        # A smaller page and an arbitrary offset slice the same bytes.
+        resp = await client.get(
+            url, params={"offset": 1000, "limit": 10}, headers=_ADMIN
+        )
+        assert resp.status_code == 200, resp.text
+        assert base64.b64decode(resp.json()["chunk_base64"]) == dataset[1000:1010]
+        assert resp.json()["next_offset"] == 1010
+
+        # The whole-dataset read still serves the same exact bytes.
+        whole = await client.get(f"{_ROUNDS_URL}/41/dataset", headers=_ADMIN)
+        assert whole.status_code == 200, whole.text
+        assert base64.b64decode(whole.json()["dataset_base64"]) == dataset
+
+    async def test_chunk_refusals(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from ditto.api_server.endpoints.admin_generator_rounds import (
+            DATASET_CHUNK_MAX_BYTES,
+        )
+
+        _install(app, session_maker)
+        await self._store_round(session_maker, 42, status="scored", dataset=b"{}")
+        await self._store_round(session_maker, 43, status="running", dataset=b"{}")
+        url = f"{_ROUNDS_URL}/42/dataset/chunk"
+
+        assert (await client.get(url)).status_code in {401, 403}
+        assert (
+            await client.get(url, params={"offset": 2}, headers=_ADMIN)
+        ).status_code == 416
+        assert (
+            await client.get(
+                url, params={"limit": DATASET_CHUNK_MAX_BYTES + 1}, headers=_ADMIN
+            )
+        ).status_code == 422
+        assert (
+            await client.get(url, params={"offset": -1}, headers=_ADMIN)
+        ).status_code == 422
+        assert (
+            await client.get(f"{_ROUNDS_URL}/43/dataset/chunk", headers=_ADMIN)
+        ).status_code == 409
+        assert (
+            await client.get(f"{_ROUNDS_URL}/43/dataset", headers=_ADMIN)
+        ).status_code == 409
+        assert (
+            await client.get(f"{_ROUNDS_URL}/999/dataset/chunk", headers=_ADMIN)
+        ).status_code == 404
+        resp = await client.get(url, headers=_ADMIN)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["next_offset"] is None
+        assert base64.b64decode(resp.json()["chunk_base64"]) == b"{}"
