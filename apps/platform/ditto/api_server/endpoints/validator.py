@@ -2292,6 +2292,36 @@ def _score_signing_message(
     return msg.encode()
 
 
+def _score_payout_signing_message(
+    *,
+    netuid: int,
+    validator_hotkey: str,
+    agent_id: UUID,
+    ticket_deadline: datetime,
+    run_id: str,
+    miner_hotkey: str,
+    n: int,
+) -> bytes:
+    """Canonical bytes a score payout receipt is verified against (#2661).
+
+    Must match the validator's ``score_payout_signing_message`` byte-for-byte:
+    ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:``
+    ``{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``, with the lease token
+    formatted as in :func:`_score_signing_message`. It is a second signature
+    next to the score signature, never a suffix of it, so the score message
+    keeps the bytes every deployed reader verifies. Both sides pin one test
+    vector. A malformed field raises ``ValueError``.
+    """
+    if n < 0:
+        raise ValueError("a score payout receipt requires a non-negative case count")
+    if not miner_hotkey or ":" in miner_hotkey:
+        raise ValueError("a score payout receipt requires a miner hotkey")
+    return (
+        f"ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:"
+        f"{_lease_token(ticket_deadline)}:{run_id}:{miner_hotkey}:{n}"
+    ).encode()
+
+
 def _job_signing_message(
     validator_hotkey: str,
     nonce: UUID,
@@ -7769,7 +7799,12 @@ async def agent_artifact(
     "/agent/{agent_id}/score",
     response_model=SubmitScoreResponse,
     responses={
-        401: {"description": "Signature did not verify / not a permitted validator."},
+        401: {
+            "description": (
+                "Signature or payout receipt did not verify / not a permitted "
+                "validator."
+            )
+        },
         404: {"description": "No agent with the given id."},
         409: {"description": "Agent is not in a scoreable state."},
         422: {"description": "Malformed request body or UUID path parameter."},
@@ -7864,6 +7899,37 @@ async def submit_score(
                 status_code=409,
                 detail="score submission is missing its ticket lease deadline",
             )
+        # The optional payout receipt (#2661) binds the hotkey this score pays
+        # and the case count it scored. It is checked against the locked agent
+        # row, before any retry or canary branch, so a receipt that names a
+        # different miner, n or subnet is never accepted or stored. Absent, the
+        # submission is an older validator's and is accepted as before.
+        if payload.payout_signature is not None:
+            try:
+                payout_signed = _score_payout_signing_message(
+                    netuid=netuid,
+                    validator_hotkey=payload.validator_hotkey,
+                    agent_id=agent_id,
+                    ticket_deadline=payload.ticket_deadline,
+                    run_id=report.run_id,
+                    miner_hotkey=agent.miner_hotkey,
+                    n=report.n,
+                )
+            except ValueError:
+                payout_verified = False
+            else:
+                payout_verified = _verify_signature(
+                    payload.validator_hotkey, payout_signed, payload.payout_signature
+                )
+            if not payout_verified:
+                raise HTTPException(
+                    status_code=401,
+                    detail=(
+                        "score payout receipt did not verify against this agent's "
+                        f"miner hotkey, the report's n={report.n} and netuid "
+                        f"{netuid}"
+                    ),
+                )
         prior_ticket = await session.get(
             ValidatorTicket,
             (agent_id, report_version, payload.validator_hotkey),
@@ -7927,6 +7993,13 @@ async def submit_score(
                 == _aware_utc(report.generated_at)
                 and _retry_details_match(prior_score.details, retry_details)
             )
+            # A payout receipt is not part of the comparison: when present it
+            # already verified above over (netuid, lease, run_id, the agent's
+            # miner hotkey, n), every one of which the comparison pins, so any
+            # valid receipt attests the stored result. sr25519 signatures are
+            # randomized, so a re-signed retry differs in bytes, not meaning.
+            # The retry writes nothing: a receipt the first write lacked is not
+            # backfilled, keeping an exact retry free of side effects.
             if exact_retry:
                 return SubmitScoreResponse(
                     agent_id=agent_id, status=agent.status, accepted=True
@@ -8171,6 +8244,7 @@ async def submit_score(
             n=report.n,
             generated_at=report.generated_at,
             signature=payload.signature,
+            payout_signature=payload.payout_signature,
             details=score_details or None,
             model_usage=model_usage,
             gate_evidence=gate_evidence,

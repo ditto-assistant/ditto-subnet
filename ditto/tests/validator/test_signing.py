@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import bittensor
@@ -29,14 +30,19 @@ from ditto.api_models.validator_capabilities import (
     ValidatorStackIdentity,
 )
 from ditto.api_models.validator_updater import ValidatorUpdaterStatus
+from ditto.validator import signing
 from ditto.validator.signing import (
     heartbeat_signing_message,
+    score_payout_signing_message,
     score_signing_message,
     sign_heartbeat,
     sign_score,
+    sign_score_payout,
     sign_top5_confirmation_job_request,
     top5_confirmation_job_signing_message,
     top5_confirmation_score_signing_message,
+    verify_ledger_entry,
+    verify_score_payout,
     verify_v9_confirmation_receipt,
 )
 
@@ -603,6 +609,222 @@ def test_confirmation_receipt_guard_admits_every_confirmation_bench_version() ->
         # No receipt attached: the guard must still refuse, but for the missing
         # receipt rather than the version.
         assert not verify_v9_confirmation_receipt(entry)
+
+
+# The payout receipt test vector (#2661). Platform's
+# apps/platform/ditto/tests/api_server/endpoints/test_score_payout_signing.py pins
+# the same bytes for its own ``_score_payout_signing_message``.
+_PAYOUT_VECTOR_MESSAGE = (
+    "ditto-score-payout:v1:118:5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY:"
+    "550e8400-e29b-41d4-a716-446655440000:2026-08-08T12:34:56.123456+00:00:"
+    "run-payout-golden:5DhaT8U7LVwnnJNUU8VL1XEipicatoaDVVq7cHo227gogVZm:114"
+)
+_PAYOUT_MINER = "5DhaT8U7LVwnnJNUU8VL1XEipicatoaDVVq7cHo227gogVZm"
+
+
+def test_payout_receipt_message_matches_the_pinned_vector() -> None:
+    assert (
+        score_payout_signing_message(
+            netuid=118,
+            validator_hotkey=_HOTKEY,
+            agent_id=_AGENT,
+            ticket_deadline=datetime.fromisoformat("2026-08-08T21:34:56.123456+09:00"),
+            run_id="run-payout-golden",
+            miner_hotkey=_PAYOUT_MINER,
+            n=114,
+        ).decode()
+        == _PAYOUT_VECTOR_MESSAGE
+    )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"ticket_deadline": None},
+        {"n": -1},
+        {"n": True},
+        {"netuid": -1},
+        {"miner_hotkey": ""},
+        {"miner_hotkey": "a:b"},
+    ],
+)
+def test_payout_receipt_refuses_an_unbindable_field(override: dict) -> None:
+    kwargs: dict[str, Any] = {
+        "netuid": 118,
+        "validator_hotkey": _HOTKEY,
+        "agent_id": _AGENT,
+        "ticket_deadline": _DEADLINE,
+        "run_id": "run_1",
+        "miner_hotkey": _PAYOUT_MINER,
+        "n": 30,
+    }
+    with pytest.raises(ValueError):
+        score_payout_signing_message(**(kwargs | override))
+
+
+def test_payout_receipt_is_separate_from_the_score_signature() -> None:
+    """The receipt never touches the score message bytes old readers verify."""
+    keypair = bittensor.Keypair.create_from_uri("//PayoutSigner")
+    fields: dict[str, Any] = {
+        "netuid": 118,
+        "validator_hotkey": keypair.ss58_address,
+        "agent_id": _AGENT,
+        "ticket_deadline": _DEADLINE,
+        "run_id": "run_1",
+        "miner_hotkey": _PAYOUT_MINER,
+        "n": 30,
+    }
+    receipt = sign_score_payout(keypair, **fields)
+    assert verify_score_payout(**fields, signature=receipt)
+    for override in (
+        {"netuid": 117},
+        {"miner_hotkey": _HOTKEY},
+        {"n": 31},
+        {"run_id": "run_2"},
+        {"agent_id": uuid4()},
+        {"ticket_deadline": _DEADLINE + timedelta(microseconds=1)},
+        {"validator_hotkey": _HOTKEY},
+        {"ticket_deadline": None},
+        {"n": None},
+    ):
+        assert not verify_score_payout(**(fields | override), signature=receipt)
+    assert not verify_score_payout(**fields, signature=None)
+    assert not verify_score_payout(**fields, signature="zz")
+    # A score signature over the same lease is not a payout receipt.
+    score_signature = sign_score(
+        keypair,
+        validator_hotkey=keypair.ss58_address,
+        agent_id=_AGENT,
+        ticket_deadline=_DEADLINE,
+        run_id="run_1",
+        composite=0.5,
+        seed=1,
+    )
+    assert not verify_score_payout(**fields, signature=score_signature)
+
+
+_PAYOUT_NETUID = 118
+
+
+def _payout_receipted_entry(
+    *, bench_version: int = 12, ns: tuple[int, int, int] = (114, 114, 114)
+) -> LedgerEntry:
+    """A verified quorum whose every proof carries a payout receipt."""
+    entry = _signed_ledger_entry(bench_version=bench_version)
+    keypairs = {
+        kp.ss58_address: kp
+        for kp in (bittensor.Keypair.create_from_uri(f"//Ledger{i}") for i in range(3))
+    }
+    proofs = [
+        proof.model_copy(
+            update={
+                "n": n,
+                "payout_signature": sign_score_payout(
+                    keypairs[proof.validator_hotkey],
+                    netuid=_PAYOUT_NETUID,
+                    validator_hotkey=proof.validator_hotkey,
+                    agent_id=entry.agent_id,
+                    ticket_deadline=_DEADLINE,
+                    run_id=proof.run_id,
+                    miner_hotkey=entry.miner_hotkey,
+                    n=n,
+                ),
+            }
+        )
+        for proof, n in zip(entry.score_proofs, ns, strict=True)
+    ]
+    return entry.model_copy(update={"score_proofs": proofs, "n": proofs[1].n})
+
+
+def test_payout_receipts_are_not_enforced_while_the_floor_is_unset() -> None:
+    """Shipped unset: acceptance is exactly what it was before receipts."""
+    assert signing.MIN_PAYOUT_RECEIPT_BENCH_VERSION is None
+    entry = _payout_receipted_entry()
+    assert verify_ledger_entry(_signed_ledger_entry(bench_version=12))
+    rebound = entry.model_copy(update={"miner_hotkey": _PAYOUT_MINER, "n": 1})
+    assert verify_ledger_entry(rebound)
+    assert verify_ledger_entry(rebound, netuid=_PAYOUT_NETUID)
+
+
+def test_enforced_floor_accepts_a_fully_receipted_quorum(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(signing, "MIN_PAYOUT_RECEIPT_BENCH_VERSION", 12)
+    assert verify_ledger_entry(_payout_receipted_entry(), netuid=_PAYOUT_NETUID)
+
+
+def test_enforced_floor_binds_each_proof_to_its_own_n(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Runs with different case counts stay valid; only the median row's n is
+    compared with the served entry."""
+    monkeypatch.setattr(signing, "MIN_PAYOUT_RECEIPT_BENCH_VERSION", 12)
+    entry = _payout_receipted_entry(ns=(100, 114, 120))
+    assert entry.n == 114
+    assert verify_ledger_entry(entry, netuid=_PAYOUT_NETUID)
+    assert not verify_ledger_entry(
+        entry.model_copy(update={"n": 120}), netuid=_PAYOUT_NETUID
+    )
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "rebound_miner",
+        "missing_receipt",
+        "missing_n",
+        "relabelled_n",
+        "wrong_netuid",
+        "no_netuid",
+        "receipt_from_another_proof",
+    ],
+)
+def test_enforced_floor_refuses_an_unbound_payout(
+    monkeypatch: pytest.MonkeyPatch, tamper: str
+) -> None:
+    monkeypatch.setattr(signing, "MIN_PAYOUT_RECEIPT_BENCH_VERSION", 12)
+    entry = _payout_receipted_entry()
+    proofs = list(entry.score_proofs)
+    netuid: int | None = _PAYOUT_NETUID
+    if tamper == "rebound_miner":
+        entry = entry.model_copy(update={"miner_hotkey": _PAYOUT_MINER})
+    elif tamper == "missing_receipt":
+        proofs[0] = proofs[0].model_copy(update={"payout_signature": None})
+    elif tamper == "missing_n":
+        proofs[2] = proofs[2].model_copy(update={"n": None})
+    elif tamper == "relabelled_n":
+        proofs[0] = proofs[0].model_copy(update={"n": 113})
+    elif tamper == "wrong_netuid":
+        netuid = 1
+    elif tamper == "no_netuid":
+        netuid = None
+    else:
+        proofs[0] = proofs[0].model_copy(
+            update={"payout_signature": proofs[1].payout_signature}
+        )
+    entry = entry.model_copy(update={"score_proofs": proofs})
+    assert not verify_ledger_entry(entry, netuid=netuid)
+
+
+def test_enforced_floor_leaves_older_bench_versions_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(signing, "MIN_PAYOUT_RECEIPT_BENCH_VERSION", 13)
+    assert verify_ledger_entry(_signed_ledger_entry(bench_version=12))
+    assert not signing.payout_receipts_required(12)
+    assert signing.payout_receipts_required(13)
+    assert not signing.payout_receipts_required(None)
+
+
+def test_payout_receipt_coverage_counts_valid_receipts_only() -> None:
+    receipted = _payout_receipted_entry()
+    proofs = list(receipted.score_proofs)
+    proofs[0] = proofs[0].model_copy(update={"n": 1})
+    partial = receipted.model_copy(update={"score_proofs": proofs})
+    bare = _signed_ledger_entry(bench_version=12)
+    assert signing.ledger_payout_receipt_coverage(
+        [receipted, partial, bare], netuid=_PAYOUT_NETUID
+    ) == (5, 9)
 
 
 def test_protocol_v27_heartbeat_binds_the_weights_fold_only_when_present() -> None:

@@ -21,6 +21,7 @@ import bittensor
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
+from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -264,6 +265,8 @@ def test_v9_score_proof_publishes_signature_bound_base_evidence_digest() -> None
                 seed=42,
                 bench_version=9,
                 signature="ab" * 64,
+                n=114,
+                payout_signature=None,
                 details={
                     "ticket_deadline": "2026-08-08T12:00:00+00:00",
                     "transcript_sha256": "cd" * 32,
@@ -554,6 +557,39 @@ class TestScoringLedger:
         resp = await client.get("/api/v1/scoring/scores", headers=_ledger_headers())
         assert resp.status_code == 401
         assert resp.json()["error_code"] == ERROR_CODE_VALIDATOR_AUTH
+
+    async def test_ledger_proof_serves_a_payout_receipt_with_its_own_n(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """#2661: a stored receipt rides its proof with that score's n; a proof
+        without one serves neither key, exactly as before receipts."""
+        await _seed_scored(session_maker, miner=_MINER, composite=0.9)
+        async with session_maker() as session, session.begin():
+            score = (
+                await session.scalars(
+                    select(Score).where(Score.validator_hotkey == _VALIDATOR_HOTKEY)
+                )
+            ).one()
+            score.payout_signature = "ef" * 64
+            score.n = 19
+        _install_db(app, session_maker)
+        _install_chain(app)
+
+        resp = await client.get("/api/v1/scoring/scores", headers=_ledger_headers())
+
+        assert resp.status_code == 200, resp.text
+        proofs = {
+            proof["validator_hotkey"]: proof
+            for proof in resp.json()["entries"][0]["score_proofs"]
+        }
+        assert proofs[_VALIDATOR_HOTKEY]["payout_signature"] == "ef" * 64
+        assert proofs[_VALIDATOR_HOTKEY]["n"] == 19
+        for witness in _QUORUM_WITNESSES[:2]:
+            assert "payout_signature" not in proofs[witness]
+            assert "n" not in proofs[witness]
 
 
 def _schedule(epoch_index: int, *, block: int) -> EpochSchedule:

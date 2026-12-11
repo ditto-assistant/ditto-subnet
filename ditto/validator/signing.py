@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import TYPE_CHECKING, Any, Literal
@@ -107,6 +107,24 @@ if TYPE_CHECKING:
 
 MIN_RECEIPT_BENCH_VERSION = 7
 """First benchmark contract whose ledger rows must carry signed quorum receipts."""
+
+MIN_PAYOUT_RECEIPT_BENCH_VERSION: int | None = None
+"""First benchmark contract whose quorum receipts must also bind the payout (#2661).
+
+A score signature binds only ``agent_id``; the ``miner_hotkey`` the weight is
+paid to and the row's ``n`` are served by Platform unsigned. A payout receipt
+(:func:`score_payout_signing_message`) is a second, domain-separated signature
+over those fields. ``None`` (the shipped value) verifies nothing beyond the
+score receipts, so every ledger an older reader accepts is still accepted.
+
+It is code, not a served marker, so a compromised Platform cannot switch it
+off. It is set in a later release to the first bench version whose canonical
+scores all carry receipts (Backroom's ``get_benchmark_rollout_control`` reports
+``payout_receipt_coverage`` for the active version). From that version on,
+:func:`verify_ledger_entry` refuses a row unless every quorum proof carries a
+valid payout receipt for the served ``miner_hotkey`` and the lower-median
+proof's ``n`` equals the served ``n``.
+"""
 
 
 def load_validator_keypair(config: ValidatorConfig) -> Any:
@@ -215,6 +233,99 @@ def sign_score(
     )
     signature: bytes = keypair.sign(message)
     return signature.hex()
+
+
+def score_payout_signing_message(
+    *,
+    netuid: int,
+    validator_hotkey: str,
+    agent_id: UUID,
+    ticket_deadline: datetime | None,
+    run_id: str,
+    miner_hotkey: str,
+    n: int,
+) -> bytes:
+    """Build the canonical bytes a score payout receipt is signed over (#2661).
+
+    ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:``
+    ``{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``. It sits next to the score
+    signature rather than extending it: the score message keeps its bytes, so
+    every deployed reader still verifies it, while the receipt binds the hotkey
+    the score pays and the case count the validator actually scored. The lease
+    token is formatted exactly as in :func:`score_signing_message`. Platform's
+    ``_score_payout_signing_message`` must reproduce these bytes exactly; both
+    sides pin the same test vector.
+    """
+    if ticket_deadline is None:
+        raise ValueError("a score payout receipt requires the ticket lease deadline")
+    if isinstance(netuid, bool) or not isinstance(netuid, int) or netuid < 0:
+        raise ValueError("a score payout receipt requires a non-negative netuid")
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+        raise ValueError("a score payout receipt requires a non-negative case count")
+    if not miner_hotkey or ":" in miner_hotkey:
+        raise ValueError("a score payout receipt requires a miner hotkey")
+    lease = ticket_deadline.astimezone(UTC).isoformat(timespec="microseconds")
+    return (
+        f"ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:{lease}:"
+        f"{run_id}:{miner_hotkey}:{n}"
+    ).encode()
+
+
+def sign_score_payout(
+    keypair: Any,
+    *,
+    netuid: int,
+    validator_hotkey: str,
+    agent_id: UUID,
+    ticket_deadline: datetime,
+    run_id: str,
+    miner_hotkey: str,
+    n: int,
+) -> str:
+    """Return the hex sr25519 payout receipt for one score submission."""
+    message = score_payout_signing_message(
+        netuid=netuid,
+        validator_hotkey=validator_hotkey,
+        agent_id=agent_id,
+        ticket_deadline=ticket_deadline,
+        run_id=run_id,
+        miner_hotkey=miner_hotkey,
+        n=n,
+    )
+    signature: bytes = keypair.sign(message)
+    return signature.hex()
+
+
+def verify_score_payout(
+    *,
+    netuid: int,
+    validator_hotkey: str,
+    agent_id: UUID,
+    ticket_deadline: datetime | None,
+    run_id: str,
+    miner_hotkey: str,
+    n: int | None,
+    signature: str | None,
+) -> bool:
+    """Verify one payout receipt; any missing or malformed field fails closed."""
+    if not signature or n is None:
+        return False
+    try:
+        message = score_payout_signing_message(
+            netuid=netuid,
+            validator_hotkey=validator_hotkey,
+            agent_id=agent_id,
+            ticket_deadline=ticket_deadline,
+            run_id=run_id,
+            miner_hotkey=miner_hotkey,
+            n=n,
+        )
+        import bittensor
+
+        verifier = bittensor.Keypair(ss58_address=validator_hotkey)
+        return bool(verifier.verify(message, bytes.fromhex(signature)))
+    except (TypeError, ValueError):
+        return False
 
 
 def sign_coding_certification(
@@ -874,7 +985,56 @@ def verify_v9_confirmation_receipt(entry: LedgerEntry) -> bool:
         return False
 
 
-def verify_ledger_entry(entry: LedgerEntry, *, quorum: int = 3) -> bool:
+def verify_proof_payout(
+    entry: LedgerEntry, proof: LedgerScoreProof, *, netuid: int
+) -> bool:
+    """Whether ``proof`` carries a valid payout receipt for the served row.
+
+    The receipt is checked against the entry's ``agent_id`` and ``miner_hotkey``
+    and the proof's own ``n``: each scorer binds the case count it scored, and
+    nothing here compares ``n`` across the quorum.
+    """
+    return verify_score_payout(
+        netuid=netuid,
+        validator_hotkey=proof.validator_hotkey,
+        agent_id=entry.agent_id,
+        ticket_deadline=proof.ticket_deadline,
+        run_id=proof.run_id,
+        miner_hotkey=entry.miner_hotkey,
+        n=proof.n,
+        signature=proof.payout_signature,
+    )
+
+
+def payout_receipts_required(bench_version: int | None) -> bool:
+    """Whether :data:`MIN_PAYOUT_RECEIPT_BENCH_VERSION` enforces this version."""
+    floor = MIN_PAYOUT_RECEIPT_BENCH_VERSION
+    return floor is not None and bench_version is not None and bench_version >= floor
+
+
+def ledger_payout_receipt_coverage(
+    entries: Sequence[LedgerEntry], *, netuid: int
+) -> tuple[int, int]:
+    """Count ``(proofs with a valid payout receipt, all proofs)`` across a ledger.
+
+    Report-only: while the floor is unset this is how a reader sees how far the
+    fleet is from a ledger the floor could enforce, without refusing anything.
+    """
+    valid = 0
+    total = 0
+    for entry in entries:
+        for proof in entry.score_proofs:
+            total += 1
+            if proof.payout_signature and verify_proof_payout(
+                entry, proof, netuid=netuid
+            ):
+                valid += 1
+    return valid, total
+
+
+def verify_ledger_entry(
+    entry: LedgerEntry, *, quorum: int = 3, netuid: int | None = None
+) -> bool:
     """Verify the quorum receipts and platform-selected lower median.
 
     The platform is a transport/indexer here, not a score authority: every
@@ -882,6 +1042,12 @@ def verify_ledger_entry(entry: LedgerEntry, *, quorum: int = 3) -> bool:
     must exactly match the deterministic lower-median receipt. This function
     answers only that cryptographic question; whether a verified score contract
     is ready for the active weight fold is a separate rollout decision.
+
+    From :data:`MIN_PAYOUT_RECEIPT_BENCH_VERSION` on, every proof must also
+    carry a payout receipt binding the served ``miner_hotkey`` and its own
+    ``n`` on ``netuid``, and the lower-median proof's ``n`` must be the served
+    ``n``. An enforced row read without a ``netuid`` cannot be checked and is
+    refused. While the floor is unset nothing here reads ``netuid``.
     """
     # v7 made signed quorum receipts mandatory, and Platform serves only the
     # active and rollout-target versions, so a row without a receipt-bearing
@@ -911,6 +1077,11 @@ def verify_ledger_entry(entry: LedgerEntry, *, quorum: int = 3) -> bool:
     )
     if not ordinary_valid:
         return False
+    if payout_receipts_required(entry.bench_version):
+        if netuid is None or median.n != entry.n:
+            return False
+        if any(not verify_proof_payout(entry, p, netuid=netuid) for p in proofs):
+            return False
     if supports_confirmation(entry.bench_version) and entry.v9_confirmation is not None:
         # The v9 receipt replaces every legacy continual-score projection. A
         # Platform must not be able to attach unsigned paired evidence and make

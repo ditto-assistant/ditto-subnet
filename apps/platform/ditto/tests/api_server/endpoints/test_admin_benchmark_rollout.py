@@ -454,6 +454,53 @@ def _expand_payload(
     }
 
 
+async def test_control_reports_payout_receipt_coverage_of_the_active_version(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """#2661: receipt coverage and fleet readiness for the active version.
+
+    Read-only evidence for setting the validator-side payout receipt floor:
+    how many of the active version's canonical scores carry a receipt, and
+    whether every live scorer of that version reports protocol 37.
+    """
+    _install(app, session_maker)
+    now = datetime.now(UTC).replace(microsecond=0)
+    members = await _seed_start_ready(session_maker, now)
+    async with session_maker() as session, session.begin():
+        scores = (
+            await session.scalars(
+                select(Score).where(Score.agent_id == members[0].agent_id)
+            )
+        ).all()
+        for score in scores[:2]:
+            score.payout_signature = "cd" * 64
+
+    response = await client.get("/api/v1/admin/benchmark-rollout", headers=_HEADERS)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["payout_receipt_coverage"] == {
+        "bench_version": 7,
+        "score_rows": 15,
+        "score_rows_with_receipt": 2,
+        "score_rows_without_receipt": 13,
+        "required_protocol": 37,
+        "fleet_supports_protocol": False,
+    }
+    assert "payout_receipt_coverage" not in body["degraded_sections"]
+
+    async with session_maker() as session, session.begin():
+        for heartbeat in (await session.scalars(select(ValidatorHeartbeat))).all():
+            heartbeat.protocol_version = 37
+
+    response = await client.get("/api/v1/admin/benchmark-rollout", headers=_HEADERS)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["payout_receipt_coverage"]["fleet_supports_protocol"]
+
+
 async def test_control_reads_the_cohort_once_and_never_writes(
     app: FastAPI,
     client: httpx.AsyncClient,

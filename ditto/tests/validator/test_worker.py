@@ -1489,6 +1489,69 @@ class TestRunOnce:
         dittobench.take_harness_memory.assert_called_once_with("run-b")
         assert platform.submit_score.await_args.kwargs["harness_memory"] == telemetry
 
+    async def test_score_carries_a_payout_receipt_for_the_leased_miner(self) -> None:
+        """#2661: the receipt binds the job's miner hotkey, the report's n and
+        the configured netuid, next to the unchanged score signature."""
+        import bittensor
+
+        from ditto.validator.signing import verify_score_payout
+
+        keypair = bittensor.Keypair.create_from_uri("//PayoutWorker")
+        job = _job("5MinerA" + "x" * 41)
+        platform = _platform_with_ledger(jobs=[job], ledger=[])
+        report = _report("run-a", 0.7)
+        dittobench = MagicMock()
+        dittobench.preflight = AsyncMock()
+        dittobench.score_tarball = AsyncMock(return_value=report)
+        dittobench.last_details = {}
+        config = _config()
+        config.validator_hotkey = keypair.ss58_address
+        worker = ValidatorWorker(
+            config=config,
+            platform=platform,
+            dittobench=dittobench,
+            chain=MagicMock(),
+            keypair=keypair,
+        )
+
+        await worker.run_once(set_weights=False)
+
+        kwargs = platform.submit_score.await_args.kwargs
+        receipt = {
+            "netuid": config.netuid,
+            "validator_hotkey": keypair.ss58_address,
+            "agent_id": job.agent_id,
+            "ticket_deadline": job.deadline,
+            "run_id": "run-a",
+            "miner_hotkey": job.miner_hotkey,
+            "n": report.n,
+            "signature": kwargs["payout_signature"],
+        }
+        assert verify_score_payout(**receipt)
+        assert not verify_score_payout(**(receipt | {"miner_hotkey": "5Other"}))
+        assert not verify_score_payout(**(receipt | {"n": report.n + 1}))
+
+    async def test_unbindable_payout_receipt_never_costs_the_score(self) -> None:
+        """The receipt is optional: a field it cannot bind drops only the
+        receipt, and the finished run is still submitted."""
+        platform = _platform_with_ledger(jobs=[_job("5Miner:" + "x" * 41)], ledger=[])
+        dittobench = MagicMock()
+        dittobench.preflight = AsyncMock()
+        dittobench.score_tarball = AsyncMock(return_value=_report("run-a", 0.7))
+        dittobench.last_details = {}
+        worker = ValidatorWorker(
+            config=_config(),
+            platform=platform,
+            dittobench=dittobench,
+            chain=MagicMock(),
+            keypair=MagicMock(sign=MagicMock(return_value=b"\x01" * 64)),
+        )
+
+        await worker.run_once(set_weights=False)
+
+        platform.submit_score.assert_awaited_once()
+        assert platform.submit_score.await_args.kwargs["payout_signature"] is None
+
     async def test_expired_ticket_report_is_not_submitted(self) -> None:
         platform = _platform_with_ledger(jobs=[], ledger=[])
         worker = ValidatorWorker(

@@ -401,6 +401,12 @@ def _score_proof(score: Score | LedgerScoreProofRow) -> LedgerScoreProof:
             else None
         ),
         signature=score.signature,
+        # #2661: a payout receipt and the n it binds travel together. A proof
+        # without a receipt serves neither, so the ledger, and every pin built
+        # from it, stays byte-identical until validators send receipts (both
+        # fields are dropped from JSON when absent).
+        n=score.n if score.payout_signature else None,
+        payout_signature=score.payout_signature or None,
     )
 
 

@@ -3049,6 +3049,14 @@ describe('Backroom MCP tools', () => {
           next_opens_at: '2026-12-05T05:40:00+00:00',
           scheduled: true,
         },
+        payout_receipt_coverage: {
+          bench_version: 11,
+          score_rows: 30,
+          score_rows_with_receipt: 12,
+          score_rows_without_receipt: 18,
+          required_protocol: 37,
+          fleet_supports_protocol: true,
+        },
       }),
     )
     vi.stubGlobal('fetch', fetchMock)
@@ -3070,6 +3078,11 @@ describe('Backroom MCP tools', () => {
         next_round_epoch: 104900,
         next_opens_at: '2026-12-05T05:40:00+00:00',
         scheduled: true,
+      },
+      payout_receipt_coverage: {
+        bench_version: 11,
+        score_rows_with_receipt: 12,
+        fleet_supports_protocol: true,
       },
     })
     expect(fetchMock).toHaveBeenCalledWith(
