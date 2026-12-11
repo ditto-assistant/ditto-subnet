@@ -377,13 +377,18 @@ async def new_first_payments(
     if latest is None and (reason is None or state.processed_through is None):
         # Nothing new (or no pin at all yet): no work and no write.
         return {}
+    # Fingerprint before the replay reads anything: a row committed while it
+    # runs then differs from the stored fingerprint, and the next tick replays
+    # the whole history instead of treating that row as already processed.
+    through = latest if latest is not None else state.processed_through
+    fingerprint = (
+        None if through is None else await _history_fingerprint(session, through)
+    )
     paid = await _replay_first_paid(session, pins)
     if latest is not None:
         state.processed_through = latest
-    if state.processed_through is not None:
-        state.history_fingerprint = await _history_fingerprint(
-            session, state.processed_through
-        )
+    if fingerprint is not None:
+        state.history_fingerprint = fingerprint
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     if reason is not None:
         state.full_replays += 1

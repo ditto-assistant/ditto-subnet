@@ -1065,6 +1065,46 @@ class TestIncrementalReplay:
         assert state is not None and state.full_replays == 2
         assert state.last_full_replay_reason == "history_changed"
 
+    async def test_a_round_committed_during_a_replay_is_not_skipped(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The fingerprint is taken before the replay reads: a backdated round
+        that commits mid-replay forces the next tick's full replay."""
+        await _paid_lane(session_maker)
+        gen = await _miner(session_maker, salt="mid-replay")
+        await _sync(session_maker, _NOW)
+        await _pin(session_maker, epoch=2000, at=_NOW + timedelta(minutes=1))
+        real = releases_mod._replay_first_paid
+        calls: list[int] = []
+
+        async def racing(
+            session: AsyncSession, pins: list[datetime]
+        ) -> dict[UUID, releases_mod.FirstPaid]:
+            calls.append(len(pins))
+            if len(calls) == 1:
+                await _round(
+                    session_maker,
+                    index=500,
+                    scored_at=_T0 + timedelta(hours=2),
+                    subs=[gen],
+                )
+            return await real(session, pins)
+
+        monkeypatch.setattr(releases_mod, "_replay_first_paid", racing)
+        await _sync(session_maker, _NOW + timedelta(minutes=2))
+        assert await _recorded(session_maker) == {}
+        await _sync(session_maker, _NOW + timedelta(minutes=3))
+        assert calls == [1, 37]
+        assert (await _recorded(session_maker))[gen.submission_id] == (
+            _T0 + timedelta(hours=7),
+            500,
+        )
+        state = await _state(session_maker)
+        assert state is not None
+        assert state.last_full_replay_reason == "history_changed"
+
     async def test_a_cleared_copy_hold_moves_first_paid_earlier(
         self, session_maker: async_sessionmaker[AsyncSession], replayed: list[int]
     ) -> None:
