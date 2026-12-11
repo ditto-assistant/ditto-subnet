@@ -124,7 +124,9 @@ Each must be closed, or waived by the operator, before activation.
   `bench_version >= 16`. Recheck `TOP5_MIN_CONFIRMATION_SEEDS` too: 35-case
   columns are noisier per seed.
 - **Generator source release.** A miner column's cases are revealed only after
-  that generator's source is released (embargo, `privacy_window_rounds`).
+  that generator's source is released (embargo, `privacy_window_rounds`). Since
+  2026-12-11 a generator that was paid but never pinned is released too, on
+  `first_paid_at + embargo_hours`.
   Source release must be live before any miner generator column enters a
   season that can be revealed.
 - **Outlier and anomaly thresholds** recalibrated on the v16 shadow

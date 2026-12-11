@@ -218,21 +218,52 @@ slice_seed(run,c) = H("dittobench-dueling-slice/v1" || season_seed || u64be(run_
 v13 promises that anyone holding the public seed can reproduce the dataset.
 v16 delays that promise but keeps it: every slice becomes reproducible once its
 generator's source is published. Publishing the source is a required part of
-the contract, not an option. For generators that hold a v16 column, it replaces
-the "source is never public" rule in generator-competition.md "Privacy".
+the contract, not an option.
+
+The rule (decided 2026-12-11): **if a generator was paid or pinned, its source
+goes public after the embargo. If it was neither, it stays private.** It
+replaces the "source is never public" rule in generator-competition.md
+"Privacy". Generator pay itself does not change.
+
+- **Pinned** means the generator held a column in any v16+ season.
+- **Paid** means a ledger epoch paid it generator weight: the epoch's pin
+  served a generator track share, the generator competition was in `enforce`
+  mode, and the generator ledger's entry for its owner was this submission,
+  qualified and not copy-held. The ledger pays each owner its most recently
+  scored round column within `window_days`, so a generator can be paid without
+  ever holding a dueling column (a superseded version is the usual case).
+  Platform does not freeze the generator ledger with each epoch pin, so
+  `first_paid_at` is replayed from the pins, the generator settings revisions,
+  and the scored rounds (`first_paid_generators` in
+  `apps/platform/ditto/api_server/generator_source_releases.py`).
 
 - **What is published.** The exact archive pinned by `tree_sha256` for every
-  generator that held a column in any v16 season, plus the challenge-scorer
+  paid or pinned generator, plus (for a pinned one) the challenge-scorer
   revision that built it. The public default generator is already public.
-- **When.** `release_at = max(reveal of the first season that pinned it, close of
-  the first season that pinned it + embargo_hours)`. `embargo_hours` comes from
-  the existing source release policy (`apps/platform/ditto/api_models/artifact_release_settings.py`,
-  read with `get_source_release_policy`). The reveal comes from
-  `privacy_window_rounds`. So a generator that holds a column for a long time
-  still becomes auditable once the embargo runs out, even while it remains
-  pinned in later seasons (whose own `secret_s` and slice seeds stay private
-  until those seasons reveal). That is deliberate: it pushes generator miners
-  to keep submitting new work, which is the point of the duel.
+- **When.** Two clocks, and the earlier one wins:
+  - `pinned_release_at = max(reveal of the first season that pinned it, close of
+    the first season that pinned it + embargo_hours)`;
+  - `paid_release_at = first_paid_at + embargo_hours`;
+  - `release_at = min` of the ones that exist.
+
+  `embargo_hours` comes from the existing source release policy
+  (`apps/platform/ditto/api_models/artifact_release_settings.py`, read with
+  `get_source_release_policy`). The reveal comes from `privacy_window_rounds`.
+  So a generator that holds a column, or keeps being paid, for a long time
+  still becomes auditable once the embargo runs out after its first season or
+  first payment, even while it remains pinned in later seasons (whose own
+  `secret_s` and slice seeds stay private until those seasons reveal). That is
+  deliberate: it pushes generator miners to keep submitting new work, which is
+  the point of the duel. A paid generator that is now rejected or copy-held
+  keeps its recorded payment but gets no paid clock while it stays so, because
+  publishing a suspected copy would leak the source it copied. A released
+  source is never recalled.
+- **Where to see it.** `GET /api/v1/public/dueling/generator-sources` lists every
+  paid or pinned generator with a public clock (`release_reason`,
+  `release_basis`, `first_paid_at`, both clocks, `release_at`), soonest first;
+  `.../generator-sources/{submission_id}` is one; `.../archive` serves it once
+  released. A pin in a season that has not revealed is not disclosed (the row
+  reads `paid` until then). Operators use Backroom `list_generator_source_releases`.
 - **Activation guard.** v16 activation, and every season open, refuse to run
   while the source release policy has `disclosure = never`. A generator
   uploaded under v16 rules accepts this disclosure at upload time, through the
