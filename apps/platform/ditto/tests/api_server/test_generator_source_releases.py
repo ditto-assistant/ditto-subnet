@@ -2,7 +2,9 @@
 
 A generator's source goes public after the embargo when it was paid (a ledger
 epoch paid it generator weight) or pinned (it held a dueling column); one that
-was neither stays private. ``release_at`` is the earlier of the two clocks.
+was neither stays private. ``release_at`` is the earlier of the two clocks,
+but never before the notice clock: ``embargo_hours`` after the row (the public
+countdown) first existed.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import ditto.api_server.generator_source_releases as releases_mod
@@ -24,7 +26,9 @@ from ditto.api_server.endpoints.admin_dueling import release_status
 from ditto.api_server.generator_rounds import SKIPPED_UNCHANGED
 from ditto.api_server.generator_source_releases import (
     earliest_release,
+    effective_release,
     first_paid_generators,
+    notice_release_time,
     paid_release_time,
     sync_generator_source_releases,
 )
@@ -239,6 +243,27 @@ def test_clock_helpers() -> None:
     assert earliest_release(None, None) is None
     assert earliest_release(_T0, None) == _T0
     assert earliest_release(_T0 + _EMBARGO, _T0) == _T0
+    assert notice_release_time(_T0, embargo_hours=48) == _T0 + _EMBARGO
+    # The notice clock only delays; it never creates a clock on its own.
+    late = _T0 + 2 * _EMBARGO
+    assert (
+        effective_release(
+            pinned_release_at=None, paid_release_at=None, notice_release_at=late
+        )
+        is None
+    )
+    assert (
+        effective_release(
+            pinned_release_at=_T0, paid_release_at=None, notice_release_at=late
+        )
+        == late
+    )
+    assert (
+        effective_release(
+            pinned_release_at=late, paid_release_at=_T0, notice_release_at=_T0
+        )
+        == _T0
+    )
 
 
 class TestFirstPaid:
@@ -348,6 +373,8 @@ class TestFirstPaid:
         assert paid[late_qual.submission_id].paid_at == _T0 + timedelta(hours=25)
         assert paid[rejected.submission_id].paid_at == _T0 + timedelta(hours=7)
         # The rejection keeps the payment on record but runs no paid clock.
+        # Rows first appear an embargo before now, so the notice has run.
+        assert await _sync(session_maker, _NOW - _EMBARGO) == []
         assert await _sync(session_maker, _NOW) == [
             f"generator {late_qual.submission_id}: source released (paid)"
         ]
@@ -452,8 +479,9 @@ class TestPaidOrPinnedRelease:
         )
         first_paid = _T0 + timedelta(hours=7)
 
-        # Inside the embargo: a row with the paid clock, not released.
-        assert await _sync(session_maker, first_paid + timedelta(hours=1)) == []
+        # Inside the embargo: a row with the paid clock, not released. The
+        # row appears on the paying pin's own tick, so the notice clock ties.
+        assert await _sync(session_maker, first_paid) == []
         row = await _row(session_maker, gen)
         assert row is not None
         assert row.release_reason == "paid"
@@ -462,6 +490,7 @@ class TestPaidOrPinnedRelease:
         assert row.seasons == 0
         assert row.pinned_release_at is None
         assert row.paid_release_at == first_paid + _EMBARGO
+        assert row.notice_release_at == first_paid + _EMBARGO
         assert row.release_at == first_paid + _EMBARGO
         assert row.released_at is None
 
@@ -503,6 +532,7 @@ class TestPaidOrPinnedRelease:
         await _round(
             session_maker, index=500, scored_at=_T0 + timedelta(hours=2), subs=[gen]
         )
+        await _sync(session_maker, _NOW - _EMBARGO)
         await _sync(session_maker, _NOW)
         row = await _row(session_maker, gen)
         assert row is not None and row.release_reason == "paid"
@@ -519,6 +549,8 @@ class TestPaidOrPinnedRelease:
             closed_at=closed,
             revealed_at=closed + timedelta(hours=7),
         )
+        # Its row appeared while the season was still open.
+        assert await _sync(session_maker, closed - timedelta(hours=1)) == []
         notes = await _sync(session_maker, _NOW)
         assert notes == [f"generator {gen.submission_id}: source released (pinned)"]
         row = await _row(session_maker, gen)
@@ -542,6 +574,7 @@ class TestPaidOrPinnedRelease:
         # Pinned in a season that closed later than the first payment.
         closed = _NOW - timedelta(hours=10)
         await _reveal_pin(session_maker, gen, closed_at=closed, revealed_at=closed)
+        await _sync(session_maker, _T0 + timedelta(hours=7))
         notes = await _sync(session_maker, _NOW)
         assert notes == [
             f"generator {gen.submission_id}: source released (pinned_and_paid)"
@@ -573,6 +606,7 @@ class TestPaidOrPinnedRelease:
         await _reveal_pin(
             session_maker, gen, closed_at=_NOW - timedelta(hours=1), revealed_at=None
         )
+        await _sync(session_maker, _T0 + timedelta(hours=7))
         await _sync(session_maker, _NOW)
         row = await _row(session_maker, gen)
         assert row is not None and row.release_reason == "pinned_and_paid"
@@ -623,7 +657,7 @@ class TestPaidOrPinnedRelease:
 
         with monkeypatch.context() as patch:
             patch.setattr(releases_mod, "artifact_release_policy", _never)
-            assert await _sync(session_maker, _NOW) == []
+            assert await _sync(session_maker, _T0 + timedelta(hours=7)) == []
         row = await _row(session_maker, gen)
         assert row is not None and row.released_at is None
         assert release_status(row, now=_NOW) == "withheld"
@@ -667,3 +701,125 @@ class TestPaidOrPinnedRelease:
         assert row.paid_release_at is None and row.release_at is None
         assert row.released_at is None
         assert release_status(row, now=_NOW) == "held"
+
+
+class TestNoticeClock:
+    """No source goes public less than the embargo after its countdown first
+    appeared (owner decision on #3745: a 48h notice on every release row)."""
+
+    async def test_backfilled_paid_generator_waits_a_full_notice(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install(app, session_maker)
+        await _paid_lane(session_maker)
+        gen = await _miner(session_maker, salt="backfill")
+        await _round(
+            session_maker, index=500, scored_at=_T0 + timedelta(hours=2), subs=[gen]
+        )
+        first_paid = _T0 + timedelta(hours=7)
+        # Paid days ago; its row first appears at T (the deploy's first tick).
+        t = _NOW - timedelta(hours=24)
+        assert await _sync(session_maker, t) == []
+        row = await _row(session_maker, gen)
+        assert row is not None
+        assert row.created_at == t
+        assert row.paid_release_at == first_paid + _EMBARGO < t
+        assert row.notice_release_at == t + _EMBARGO
+        assert row.release_at == t + _EMBARGO
+        assert row.released_at is None
+        assert release_status(row, now=t) == "embargoed"
+
+        public = (
+            await client.get(f"{_BASE}/generator-sources/{gen.submission_id}")
+        ).json()
+        assert public["release_basis"] == "notice"
+        assert public["available"] is False
+        assert datetime.fromisoformat(public["notice_release_at"]) == t + _EMBARGO
+        assert datetime.fromisoformat(public["release_at"]) == t + _EMBARGO
+        [item] = (await client.get(_RELEASES, headers=_ADMIN)).json()["items"]
+        assert item["release_basis"] == "notice"
+        assert datetime.fromisoformat(item["created_at"]) == t
+
+        # Not at T, not a minute before T + 48h; on the first tick after.
+        assert await _sync(session_maker, t + _EMBARGO - timedelta(minutes=1)) == []
+        assert await _sync(session_maker, t + _EMBARGO) == [
+            f"generator {gen.submission_id}: source released (paid)"
+        ]
+        row = await _row(session_maker, gen)
+        assert row is not None and row.released_at == t + _EMBARGO
+
+    async def test_existing_pinned_row_is_unaffected(
+        self, session_maker: async_sessionmaker[AsyncSession]
+    ) -> None:
+        gen = await _miner(session_maker, salt="pre-existing")
+        closed = _NOW - timedelta(hours=60)
+        await _reveal_pin(
+            session_maker,
+            gen,
+            closed_at=closed,
+            revealed_at=closed + timedelta(hours=7),
+        )
+        # A row the pre-notice code created while the season was open.
+        created = closed - timedelta(hours=20)
+        assert await _sync(session_maker, created) == []
+        async with session_maker() as session, session.begin():
+            # As the pre-notice schema left it, then the migration's backfill.
+            await session.execute(
+                text(
+                    "UPDATE generator_source_releases SET notice_release_at = NULL "
+                    "WHERE submission_id = :sid"
+                ),
+                {"sid": gen.submission_id},
+            )
+            await session.execute(
+                text(
+                    "UPDATE generator_source_releases SET notice_release_at = "
+                    "created_at + make_interval(hours => embargo_hours) "
+                    "WHERE submission_id = :sid"
+                ),
+                {"sid": gen.submission_id},
+            )
+        row = await _row(session_maker, gen)
+        assert row is not None
+        assert row.created_at == created
+        assert row.notice_release_at == created + _EMBARGO
+        assert row.release_at == row.pinned_release_at == closed + _EMBARGO
+
+        # The pinned clock binds exactly as before: released on time.
+        assert await _sync(session_maker, closed + _EMBARGO) == [
+            f"generator {gen.submission_id}: source released (pinned)"
+        ]
+        row = await _row(session_maker, gen)
+        assert row is not None
+        assert row.released_at == closed + _EMBARGO
+        assert row.release_at == closed + _EMBARGO
+        assert releases_mod.release_basis(row) == "pinned"
+
+    async def test_new_pinned_row_past_its_pinned_clock_waits_for_notice(
+        self, session_maker: async_sessionmaker[AsyncSession]
+    ) -> None:
+        gen = await _miner(session_maker, salt="late-pinned")
+        closed = _NOW - timedelta(hours=60)
+        await _reveal_pin(
+            session_maker,
+            gen,
+            closed_at=closed,
+            revealed_at=closed + timedelta(hours=7),
+        )
+        # The pinned clock ran out 12h ago, but the row first appears now.
+        assert await _sync(session_maker, _NOW) == []
+        row = await _row(session_maker, gen)
+        assert row is not None
+        assert row.pinned_release_at == closed + _EMBARGO < _NOW
+        assert row.release_at == _NOW + _EMBARGO
+        assert releases_mod.release_basis(row) == "notice"
+        assert release_status(row, now=_NOW) == "embargoed"
+
+        assert await _sync(session_maker, _NOW + _EMBARGO) == [
+            f"generator {gen.submission_id}: source released (pinned)"
+        ]
+        row = await _row(session_maker, gen)
+        assert row is not None and row.released_at == _NOW + _EMBARGO

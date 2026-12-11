@@ -46,6 +46,7 @@ from ditto.api_models.dueling import (
 from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.generator_source_releases import (
+    clock_basis,
     release_reason,
     season_pins,
     slice_pins,
@@ -89,11 +90,13 @@ def _source_view(
     paid = release is not None and release.first_paid_at is not None
     reason = release_reason(pinned=pinned_public, paid=paid)
     basis = None
-    if release is not None and release.release_at is not None:
-        if pinned_public and release.pinned_release_at == release.release_at:
-            basis = "pinned"
-        elif paid and release.paid_release_at == release.release_at:
-            basis = "paid"
+    if release is not None:
+        basis = clock_basis(
+            release_at=release.release_at,
+            pinned_release_at=release.pinned_release_at if pinned_public else None,
+            paid_release_at=release.paid_release_at if paid else None,
+            notice_release_at=release.notice_release_at,
+        )
     return PublicGeneratorSource(
         submission_id=sub.submission_id,
         miner_hotkey=sub.miner_hotkey,
@@ -102,12 +105,19 @@ def _source_view(
         source_sha256=sub.source_sha256,
         public_default=bool(sub.public_default),
         release_reason=reason,
-        release_basis=basis,  # type: ignore[arg-type]
+        release_basis=basis,
         first_paid_at=None if release is None else release.first_paid_at,
         pinned_release_at=(
             None if release is None or not pinned_public else release.pinned_release_at
         ),
         paid_release_at=None if release is None else release.paid_release_at,
+        # Only when binding: the row's creation time could date an
+        # unrevealed pin.
+        notice_release_at=(
+            release.notice_release_at
+            if release is not None and basis == "notice"
+            else None
+        ),
         release_at=None if release is None else release.release_at,
         released_at=None if release is None else release.released_at,
         available=bool(sub.public_default) or (released and publishes),

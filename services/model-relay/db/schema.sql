@@ -5422,6 +5422,7 @@ CREATE TABLE public.generator_source_releases (
     first_paid_round_index bigint,
     pinned_release_at timestamp with time zone,
     paid_release_at timestamp with time zone,
+    notice_release_at timestamp with time zone,
     CONSTRAINT ck_generator_source_releases_bench_floor CHECK (((bench_version IS NULL) OR (bench_version >= 16))),
     CONSTRAINT ck_generator_source_releases_counts_check CHECK (((seasons >= 0) AND (embargo_hours >= 0))),
     CONSTRAINT ck_generator_source_releases_generator_source_releases__5544 CHECK (((released_at IS NULL) OR (release_at IS NOT NULL))),

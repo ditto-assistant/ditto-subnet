@@ -105,7 +105,7 @@ describe('dueling season tools', () => {
               tree_sha256: 'c'.repeat(64),
               source_sha256: 'd'.repeat(64),
               release_reason: 'paid',
-              release_basis: 'paid',
+              release_basis: 'notice',
               bench_version: null,
               first_season_id: null,
               last_season_id: null,
@@ -117,9 +117,11 @@ describe('dueling season tools', () => {
               first_paid_round_index: 26227,
               pinned_release_at: null,
               paid_release_at: '2026-12-06T09:00:00Z',
+              notice_release_at: '2026-12-07T12:00:00Z',
+              created_at: '2026-12-05T12:00:00Z',
               embargo_hours: 48,
               disclosure: 'public',
-              release_at: '2026-12-06T09:00:00Z',
+              release_at: '2026-12-07T12:00:00Z',
               released_at: null,
               scorer_version: null,
               status: 'embargoed',
@@ -160,11 +162,15 @@ describe('dueling season tools', () => {
             status: 'embargoed',
           }, {
             release_reason: 'paid',
-            release_basis: 'paid',
+            // Paid before its row existed: the 48h notice clock binds.
+            release_basis: 'notice',
             first_season_id: null,
             bench_version: null,
             first_paid_at: '2026-12-04T09:00:00Z',
             paid_release_at: '2026-12-06T09:00:00Z',
+            notice_release_at: '2026-12-07T12:00:00Z',
+            created_at: '2026-12-05T12:00:00Z',
+            release_at: '2026-12-07T12:00:00Z',
           }],
         })
       const [releasesUrl] = fetchMock.mock.calls.find(([url]) => String(url).includes('/source-releases')) as [string]

@@ -440,7 +440,7 @@ GeneratorSourceReleaseReason = Literal["pinned", "paid", "pinned_and_paid"]
 """Why a source release row exists: the generator held a dueling column
 (pinned), earned generator weight (paid), or both."""
 
-GeneratorSourceReleaseBasis = Literal["pinned", "paid"]
+GeneratorSourceReleaseBasis = Literal["pinned", "paid", "notice"]
 """Which clock set ``release_at`` (the earlier one; pinned on a tie)."""
 
 
@@ -482,7 +482,8 @@ class PublicGeneratorSource(DuelingModel):
     the public default generator. A pin in a season that has not revealed is
     not shown."""
     release_basis: GeneratorSourceReleaseBasis | None = None
-    """Which clock set ``release_at``."""
+    """Which clock set ``release_at``: ``pinned``, ``paid``, or ``notice``
+    (the countdown had not yet run a full embargo when the others came due)."""
     first_paid_at: datetime | None = None
     """The first ledger epoch that paid it generator weight."""
     pinned_release_at: datetime | None = None
@@ -490,9 +491,14 @@ class PublicGeneratorSource(DuelingModel):
     paid_release_at: datetime | None = None
     """``first_paid_at + embargo_hours``; null while the generator is
     rejected or copy-held."""
+    notice_release_at: datetime | None = None
+    """``embargo_hours`` after this countdown first became visible; shown
+    when it is the binding clock."""
     release_at: datetime | None = None
-    """The earlier of ``pinned_release_at`` and ``paid_release_at``: when the
-    archive becomes downloadable (on the next season tick at or after it)."""
+    """The effective release time: the earlier of ``pinned_release_at`` and
+    ``paid_release_at``, but never before the notice clock (no source goes
+    public less than ``embargo_hours`` after its countdown first appeared).
+    The archive becomes downloadable on the next season tick at or after it."""
     released_at: datetime | None = None
     available: bool
     """Whether ``archive_path`` serves the archive now."""
@@ -580,6 +586,10 @@ class GeneratorSourceReleaseView(DuelingModel):
     first_paid_round_index: int | None = None
     pinned_release_at: datetime | None = None
     paid_release_at: datetime | None = None
+    notice_release_at: datetime | None = None
+    """``created_at + embargo_hours``: ``release_at`` is never earlier."""
+    created_at: datetime | None = None
+    """When this row (the public countdown) first existed."""
     embargo_hours: int
     disclosure: str
     release_at: datetime | None

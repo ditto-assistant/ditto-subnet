@@ -400,9 +400,12 @@ opens, once it is scored or void.
   - `list_generator_source_releases` lists one row per paid or pinned miner
     generator (neither: no row, the source stays private) with
     `release_reason` (`pinned`, `paid`, `pinned_and_paid`), `first_paid_at`,
-    both clocks (`pinned_release_at`, `paid_release_at`), `release_at` (the
-    earlier) and its `release_basis`, and status (`held` = paid but rejected or
-    copy-held, so no paid clock runs). Miners read the same clocks at public
+    both clocks (`pinned_release_at`, `paid_release_at`), the notice clock
+    (`notice_release_at` = `created_at` + embargo), `release_at` (the earlier
+    of pinned and paid, never before the notice clock: no source goes public
+    less than the embargo after its countdown first appeared) and its
+    `release_basis` (`pinned`, `paid` or `notice`), and status (`held` = paid
+    but rejected or copy-held, so no paid clock runs). Miners read the same clocks at public
     `GET /public/dueling/generator-sources`.
   - `list_generator_promotion_candidates` returns discriminating round cases.
   - `get_generator_board` returns the ledger validators fold.

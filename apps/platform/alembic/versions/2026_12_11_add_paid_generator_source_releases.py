@@ -11,6 +11,12 @@ season fields become nullable and the row records why it exists
 (``release_reason``), when the generator was first paid, and both candidate
 release times. Existing rows are all pinned. ``generator_source_releases`` is
 a small, cold table (one row per pinned generator): plain ALTERs are fine.
+
+The notice clock: no source goes public less than ``embargo_hours`` after its
+row (its public countdown) first existed, so ``release_at`` is never earlier
+than ``created_at + embargo_hours`` (``notice_release_at``). An existing row
+was created when its generator was first pinned, before that season closed,
+so its notice clock never binds and its release is unchanged.
 """
 
 from collections.abc import Sequence
@@ -53,8 +59,12 @@ def upgrade() -> None:
     op.add_column(TABLE, sa.Column("first_paid_round_index", sa.BigInteger()))
     op.add_column(TABLE, sa.Column("pinned_release_at", ts))
     op.add_column(TABLE, sa.Column("paid_release_at", ts))
+    op.add_column(TABLE, sa.Column("notice_release_at", ts))
     # Every existing row is pinned: its release_at was the pinned formula.
-    op.execute(f"UPDATE {TABLE} SET pinned_release_at = release_at")
+    op.execute(
+        f"UPDATE {TABLE} SET pinned_release_at = release_at, "
+        "notice_release_at = created_at + make_interval(hours => embargo_hours)"
+    )
     for column, existing_type in (
         ("bench_version", sa.Integer()),
         ("first_season_id", sa.UUID()),
@@ -110,6 +120,7 @@ def downgrade() -> None:
     ):
         op.alter_column(TABLE, column, existing_type=existing_type, nullable=False)
     for column in (
+        "notice_release_at",
         "paid_release_at",
         "pinned_release_at",
         "first_paid_round_index",

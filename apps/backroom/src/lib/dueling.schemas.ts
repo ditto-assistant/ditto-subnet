@@ -187,8 +187,11 @@ export const duelingSlicesSchema = z.object({
 
 // Each paid or pinned generator's source release: pinned_release_at =
 // max(reveal of the first season that pinned it, its close + embargo_hours),
-// paid_release_at = first_paid_at + embargo_hours, release_at = the earlier;
-// released once due while the policy publishes. Neither paid nor pinned: no row.
+// paid_release_at = first_paid_at + embargo_hours, notice_release_at =
+// created_at + embargo_hours, release_at = max(the earlier of pinned and paid,
+// notice): no source goes public less than the embargo after its countdown
+// first appeared. Released once due while the policy publishes. Neither paid
+// nor pinned: no row.
 export const generatorSourceReleaseStatus = z.enum([
   'waiting_close', 'waiting_reveal', 'held', 'embargoed', 'due', 'withheld', 'released',
 ])
@@ -201,7 +204,7 @@ export const generatorSourceReleasesSchema = z.object({
     tree_sha256: z.string(),
     source_sha256: z.string(),
     release_reason: z.enum(['pinned', 'paid', 'pinned_and_paid']).optional().default('pinned'),
-    release_basis: z.enum(['pinned', 'paid']).nullable().optional().default(null),
+    release_basis: z.enum(['pinned', 'paid', 'notice']).nullable().optional().default(null),
     bench_version: z.number().int().nullable(),
     first_season_id: uuid.nullable(),
     last_season_id: uuid.nullable(),
@@ -213,6 +216,8 @@ export const generatorSourceReleasesSchema = z.object({
     first_paid_round_index: z.number().int().nullable().optional().default(null),
     pinned_release_at: nullableString.optional().default(null),
     paid_release_at: nullableString.optional().default(null),
+    notice_release_at: nullableString.optional().default(null),
+    created_at: nullableString.optional().default(null),
     embargo_hours: z.number().int(),
     disclosure: z.string(),
     release_at: nullableString,

@@ -587,6 +587,8 @@ async def admin_generator_source_releases(
             first_paid_round_index=row.first_paid_round_index,
             pinned_release_at=row.pinned_release_at,
             paid_release_at=row.paid_release_at,
+            notice_release_at=row.notice_release_at,
+            created_at=row.created_at,
             embargo_hours=row.embargo_hours,
             disclosure=row.disclosure,
             release_at=row.release_at,

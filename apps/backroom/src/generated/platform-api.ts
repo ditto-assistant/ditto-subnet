@@ -31004,6 +31004,8 @@ export interface components {
         GeneratorSourceReleaseView: {
             /** Bench Version */
             bench_version: number | null;
+            /** Created At */
+            created_at?: string | null;
             /** Disclosure */
             disclosure: string;
             /** Embargo Hours */
@@ -31024,6 +31026,8 @@ export interface components {
             last_season_id: string | null;
             /** Miner Hotkey */
             miner_hotkey: string;
+            /** Notice Release At */
+            notice_release_at?: string | null;
             /** Owner Key */
             owner_key: string;
             /** Paid Release At */
@@ -31033,7 +31037,7 @@ export interface components {
             /** Release At */
             release_at: string | null;
             /** Release Basis */
-            release_basis?: ("pinned" | "paid") | null;
+            release_basis?: ("pinned" | "paid" | "notice") | null;
             /**
              * Release Reason
              * @default pinned
@@ -40177,6 +40181,8 @@ export interface components {
             first_paid_at?: string | null;
             /** Miner Hotkey */
             miner_hotkey: string;
+            /** Notice Release At */
+            notice_release_at?: string | null;
             /** Owner Key */
             owner_key: string;
             /** Paid Release At */
@@ -40188,7 +40194,7 @@ export interface components {
             /** Release At */
             release_at?: string | null;
             /** Release Basis */
-            release_basis?: ("pinned" | "paid") | null;
+            release_basis?: ("pinned" | "paid" | "notice") | null;
             /** Release Reason */
             release_reason?: ("pinned" | "paid" | "pinned_and_paid") | null;
             /** Released At */

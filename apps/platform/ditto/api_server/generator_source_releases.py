@@ -24,7 +24,16 @@ For one submission:
 * ``pinned_release_at = max(revealed_at of the first season that pinned it,
   closed_at of the first season that pinned it + embargo_hours)``
 * ``paid_release_at = first_paid_at + embargo_hours``
-* ``release_at`` = the earliest of the two that exist.
+* ``notice_release_at = created_at + embargo_hours``, where ``created_at`` is
+  when the row (the public countdown) first existed
+* ``release_at = max(the earlier of the pinned and paid clocks that exist,
+  notice_release_at)``.
+
+The notice clock is one general rule: **no source goes public less than the
+embargo after its countdown first became visible.** A generator paid long
+before its row existed (the backfill when paid release shipped) gets a row at
+T and releases at T + embargo, not at T. A pinned row is created when its first
+season opens, before that season closes, so its notice clock never binds.
 
 A generator that holds a column for a long time still becomes auditable once
 the embargo runs out after its first season (or its first payment), even
@@ -82,6 +91,7 @@ PINNING_STATUSES = ("open", "closed", "revealed")
 """Season statuses whose frozen columns were served to agent runs."""
 
 ReleaseReason = Literal["pinned", "paid", "pinned_and_paid"]
+ReleaseBasis = Literal["pinned", "paid", "notice"]
 
 _SCORED_COLUMN_IDS: ColumnClause[Any] = literal_column(
     "'$.columns[*] ? (exists(@.pack)).column_id'::jsonpath"
@@ -128,6 +138,26 @@ def earliest_release(*candidates: datetime | None) -> datetime | None:
     return min(known) if known else None
 
 
+def notice_release_time(created_at: datetime, *, embargo_hours: int) -> datetime:
+    """The notice clock: ``created_at + embargo``, when the public countdown
+    has run for a full embargo."""
+    return created_at + timedelta(hours=embargo_hours)
+
+
+def effective_release(
+    *,
+    pinned_release_at: datetime | None,
+    paid_release_at: datetime | None,
+    notice_release_at: datetime | None,
+) -> datetime | None:
+    """``max(earliest of the pinned and paid clocks, notice clock)``; None
+    while neither the pinned nor the paid clock is known."""
+    earliest = earliest_release(pinned_release_at, paid_release_at)
+    if earliest is None or notice_release_at is None:
+        return earliest
+    return max(earliest, notice_release_at)
+
+
 def release_reason(*, pinned: bool, paid: bool) -> ReleaseReason | None:
     if pinned and paid:
         return "pinned_and_paid"
@@ -138,15 +168,34 @@ def release_reason(*, pinned: bool, paid: bool) -> ReleaseReason | None:
     return None
 
 
-def release_basis(row: GeneratorSourceRelease) -> Literal["pinned", "paid"] | None:
-    """Which clock set ``release_at`` (pinned wins a tie)."""
-    if row.release_at is None:
+def clock_basis(
+    *,
+    release_at: datetime | None,
+    pinned_release_at: datetime | None,
+    paid_release_at: datetime | None,
+    notice_release_at: datetime | None,
+) -> ReleaseBasis | None:
+    """Which clock set ``release_at`` (pinned, then paid, wins a tie)."""
+    if release_at is None:
         return None
-    if row.pinned_release_at is not None and row.pinned_release_at == row.release_at:
-        return "pinned"
-    if row.paid_release_at is not None and row.paid_release_at == row.release_at:
-        return "paid"
+    for basis, clock in (
+        ("pinned", pinned_release_at),
+        ("paid", paid_release_at),
+        ("notice", notice_release_at),
+    ):
+        if clock is not None and clock == release_at:
+            return basis  # type: ignore[return-value]
     return None
+
+
+def release_basis(row: GeneratorSourceRelease) -> ReleaseBasis | None:
+    """Which clock set the row's ``release_at``."""
+    return clock_basis(
+        release_at=row.release_at,
+        pinned_release_at=row.pinned_release_at,
+        paid_release_at=row.paid_release_at,
+        notice_release_at=row.notice_release_at,
+    )
 
 
 def paid_clock_held(sub: Any) -> bool:
@@ -414,7 +463,8 @@ async def sync_generator_source_releases(
 
     Idempotent; the caller commits. A released row keeps ``released_at``
     whatever later changes (policy, new pins, a hold): publication is a fact.
-    A recorded ``first_paid_at`` never moves later or disappears.
+    A recorded ``first_paid_at`` never moves later or disappears. A new row's
+    ``created_at`` is ``now``: its notice clock starts on this tick.
     """
     policy = await artifact_release_policy(session)
     seasons = list(
@@ -482,7 +532,8 @@ async def sync_generator_source_releases(
         if reason is None:
             continue
         if row is None:
-            row = GeneratorSourceRelease(submission_id=submission_id)
+            # The public countdown starts now: the notice clock's anchor.
+            row = GeneratorSourceRelease(submission_id=submission_id, created_at=now)
             session.add(row)
         row.miner_hotkey = sub.miner_hotkey
         row.owner_key = sub.owner_key
@@ -530,7 +581,14 @@ async def sync_generator_source_releases(
         if row.released_at is None:
             row.pinned_release_at = pinned_release_at
             row.paid_release_at = paid_release_at
-            release_at = earliest_release(pinned_release_at, paid_release_at)
+            row.notice_release_at = notice_release_time(
+                row.created_at, embargo_hours=policy.embargo_hours
+            )
+            release_at = effective_release(
+                pinned_release_at=pinned_release_at,
+                paid_release_at=paid_release_at,
+                notice_release_at=row.notice_release_at,
+            )
             row.release_at = release_at
             if (
                 release_at is not None

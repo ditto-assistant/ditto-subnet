@@ -15811,7 +15811,10 @@ class GeneratorSourceRelease(Base):
     * ``pinned_release_at = max(revealed_at of the first season that pinned
       it, closed_at of the first season that pinned it + embargo_hours)``
     * ``paid_release_at = first_paid_at + embargo_hours``
-    * ``release_at`` = the earlier of the two that exist.
+    * ``notice_release_at = created_at + embargo_hours`` (the notice clock)
+    * ``release_at = max(the earlier of the pinned and paid clocks that exist,
+      notice_release_at)``: no source goes public less than the embargo after
+      its row (its public countdown) first existed.
 
     ``release_reason`` records why the row exists (``pinned``, ``paid`` or
     ``pinned_and_paid``); a paid-only row has no season fields. ``release_at``
@@ -15849,6 +15852,8 @@ class GeneratorSourceRelease(Base):
     """The generator round whose column score that first payment used."""
     pinned_release_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     paid_release_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    notice_release_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """``created_at + embargo_hours``: the earliest the source may go public."""
     embargo_hours: Mapped[int] = mapped_column(Integer, nullable=False)
     disclosure: Mapped[str] = mapped_column(Text, nullable=False)
     """The source release policy's disclosure when last computed."""
