@@ -21,6 +21,7 @@ import ditto.api_server.generator_source_releases as releases_mod
 from ditto.api_models.generator import GeneratorCompetitionSettings
 from ditto.api_models.source_disclosure import SourceDisclosure
 from ditto.api_server.endpoints.admin_dueling import release_status
+from ditto.api_server.generator_rounds import SKIPPED_UNCHANGED
 from ditto.api_server.generator_source_releases import (
     earliest_release,
     first_paid_generators,
@@ -227,6 +228,11 @@ async def _reveal_pin(
     return season_id
 
 
+@pytest.fixture(autouse=True)
+def _fresh_replay_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(releases_mod, "_replay_cache", None)
+
+
 def test_clock_helpers() -> None:
     assert paid_release_time(None, embargo_hours=48) is None
     assert paid_release_time(_T0, embargo_hours=48) == _T0 + _EMBARGO
@@ -336,9 +342,82 @@ class TestFirstPaid:
         )
         async with session_maker() as session:
             paid = await first_paid_generators(session, now=_NOW)
-        # Paid only from the first pin after qualification (T0+25h).
-        assert set(paid) == {late_qual.submission_id}
+        # Paid only from the first pin after qualification (T0+25h). A
+        # generator rejected since was still paid then.
+        assert set(paid) == {late_qual.submission_id, rejected.submission_id}
         assert paid[late_qual.submission_id].paid_at == _T0 + timedelta(hours=25)
+        assert paid[rejected.submission_id].paid_at == _T0 + timedelta(hours=7)
+        # The rejection keeps the payment on record but runs no paid clock.
+        assert await _sync(session_maker, _NOW) == [
+            f"generator {late_qual.submission_id}: source released (paid)"
+        ]
+        row = await _row(session_maker, rejected)
+        assert row is not None and row.release_reason == "paid"
+        assert row.first_paid_at == _T0 + timedelta(hours=7)
+        assert row.release_at is None and row.released_at is None
+        assert release_status(row, now=_NOW) == "held"
+        assert await _row(session_maker, held) is None
+
+    async def test_unscored_newer_column_does_not_hide_the_paid_one(
+        self, session_maker: async_sessionmaker[AsyncSession]
+    ) -> None:
+        await _paid_lane(session_maker)
+        old = await _miner(session_maker, salt="scored-old")
+        new = await _miner(session_maker, salt="unscored-new")
+        await _round(
+            session_maker, index=500, scored_at=_T0 + timedelta(hours=2), subs=[old]
+        )
+        await _round(
+            session_maker,
+            index=501,
+            scored_at=_T0 + timedelta(hours=3),
+            subs=[new],
+            unscored=frozenset({new.submission_id}),
+        )
+        async with session_maker() as session:
+            paid = await first_paid_generators(session, now=_NOW)
+        assert set(paid) == {old.submission_id}
+        assert paid[old.submission_id].paid_at == _T0 + timedelta(hours=7)
+
+    async def test_skip_carry_keeps_an_old_round_payable(
+        self, session_maker: async_sessionmaker[AsyncSession]
+    ) -> None:
+        await _settings_revision(
+            session_maker, mode="enforce", at=_T0 - timedelta(days=60)
+        )
+        gen = await _miner(
+            session_maker, salt="carried", qualified_at=_T0 - timedelta(days=60)
+        )
+        # Scored 40 days before the only paying pin: older than any window.
+        await _round(
+            session_maker, index=300, scored_at=_T0 - timedelta(days=40), subs=[gen]
+        )
+        await _pin(session_maker, epoch=1, at=_T0)
+        async with session_maker() as session:
+            assert await first_paid_generators(session, now=_NOW) == {}
+        # A skip one day before the pin carried round 300 forward.
+        async with session_maker() as session, session.begin():
+            session.add(
+                GeneratorRound(
+                    round_index=301,
+                    status="skipped",
+                    epochs_per_round=4,
+                    first_epoch_index=301 * 4,
+                    secret=b"\x01" * 32,
+                    commitment="ab" * 32,
+                    committed_at=_T0 - timedelta(days=2),
+                    committed_epoch_index=301 * 4 - 4,
+                    commitment_publication="disabled",
+                    seed="cd" * 32,
+                    generation={SKIPPED_UNCHANGED: {"carried_from_round": 300}},
+                    closed_at=_T0 - timedelta(days=1),
+                    lease_attempts=0,
+                )
+            )
+        async with session_maker() as session:
+            paid = await first_paid_generators(session, now=_NOW)
+        assert paid[gen.submission_id].paid_at == _T0
+        assert paid[gen.submission_id].round_index == 300
 
     async def test_window_expiry_stops_pay(
         self, session_maker: async_sessionmaker[AsyncSession]

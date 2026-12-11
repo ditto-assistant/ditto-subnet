@@ -52,7 +52,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, literal_column, select, update
 from sqlalchemy.orm import defer
 
 from ditto.api_server.ledger_pin import pin_generator_fraction
@@ -70,7 +70,9 @@ from ditto.db.queries.artifact_release_settings import artifact_release_policy
 from ditto_screening_protocol.dueling import DUELING_MIN_BENCH_VERSION, slice_seed
 
 if TYPE_CHECKING:
+    from sqlalchemy import Select
     from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.sql.elements import ColumnClause
 
     from ditto.api_models.generator import GeneratorCompetitionSettings
 
@@ -80,6 +82,11 @@ PINNING_STATUSES = ("open", "closed", "revealed")
 """Season statuses whose frozen columns were served to agent runs."""
 
 ReleaseReason = Literal["pinned", "paid", "pinned_and_paid"]
+
+_SCORED_COLUMN_IDS: ColumnClause[Any] = literal_column(
+    "'$.columns[*] ? (exists(@.pack)).column_id'::jsonpath"
+)
+"""The column ids a round's score carries a pack for (never the cases)."""
 
 MAX_LEDGER_WINDOW = timedelta(days=30)
 """The generator ledger's widest freshness window (``window_days`` le 30): a
@@ -160,9 +167,6 @@ class FirstPaid:
 class _Column:
     scored_at: datetime
     round_index: int
-    scored: bool
-    """Whether the round's score carries this column (the ledger skips the
-    owner otherwise)."""
 
 
 async def _paying_pins(session: AsyncSession) -> list[datetime]:
@@ -204,6 +208,42 @@ async def _settings_history(
     ]
 
 
+async def _replay_fingerprint(session: AsyncSession) -> tuple[Any, ...]:
+    """Every input the payment replay reads, summarized in one cheap read.
+
+    Pins arrive once per chain epoch and rounds every few, while the season
+    tick runs every minute: an unchanged fingerprint reuses the last replay
+    instead of re-reading the whole ledger history.
+    """
+    live_rounds = GeneratorRound.status.in_(("scored", "skipped"))
+    aggregates: list[Select[Any]] = [
+        select(func.count(LedgerEpochSnapshot.snapshot_id)),
+        select(func.max(LedgerEpochSnapshot.pinned_at)),
+        select(func.count(GeneratorRound.round_index)).where(live_rounds),
+        select(func.max(GeneratorRound.scored_at)).where(live_rounds),
+        select(func.max(GeneratorRound.closed_at)).where(live_rounds),
+        select(func.max(GeneratorCompetitionSettingsRevision.revision)),
+        select(func.count(GeneratorSubmission.submission_id)),
+        select(func.max(GeneratorSubmission.qualified_at)),
+        select(func.max(GeneratorSubmission.copy_held_at)),
+        select(func.count(GeneratorSubmission.copy_held_at)),
+    ]
+    row = (
+        await session.execute(
+            select(
+                func.current_database(),
+                *(query.scalar_subquery() for query in aggregates),
+            )
+        )
+    ).one()
+    return tuple(row)
+
+
+_replay_cache: tuple[tuple[Any, ...], dict[UUID, FirstPaid]] | None = None
+"""The last replay and the fingerprint it was computed from (process-local;
+a pure cache, so losing it only costs one replay)."""
+
+
 async def first_paid_generators(
     session: AsyncSession, *, now: datetime
 ) -> dict[UUID, FirstPaid]:
@@ -219,17 +259,31 @@ async def first_paid_generators(
     non-copy-held generator. The first such pin that carried a submission's
     entry is when it was first paid.
 
-    Two parts of the live fold cannot be replayed from stored state and are
-    read from the submission as it is now: a generator rejected now is
-    skipped (rejection removes it from the ledger), and a superseded
-    generator counts as its owner's entry for its latest column (the live
-    ledger also drops one whose newer upload has since resolved, which leaves
-    no timestamp). Payment needs a served share and an ``enforce`` policy, so
-    eligibility in ``shadow`` never counts.
+    A generator rejected since is still found: it was paid then (the sync
+    keeps the payment but runs no paid clock for it). The live ledger's
+    superseded grace -- it stops paying a superseded generator once the newer
+    upload resolves -- leaves no timestamp, so a superseded generator counts
+    while it is its owner's latest scored column. Payment needs a served
+    share and an ``enforce`` policy, so eligibility in ``shadow`` never
+    counts. The result is memoized on :func:`_replay_fingerprint`.
     """
+    global _replay_cache
+    fingerprint = await _replay_fingerprint(session)
+    pins = [t for t in await _paying_pins(session) if t <= now]
+    # The pins at or before ``now`` are part of the input too.
+    key = (*fingerprint, len(pins), pins[-1] if pins else None)
+    if _replay_cache is not None and _replay_cache[0] == key:
+        return dict(_replay_cache[1])
+    paid = await _replay_first_paid(session, pins)
+    _replay_cache = (key, dict(paid))
+    return paid
+
+
+async def _replay_first_paid(
+    session: AsyncSession, pins: list[datetime]
+) -> dict[UUID, FirstPaid]:
     from ditto.api_server.generator_rounds import skipped_round_source
 
-    pins = [t for t in await _paying_pins(session) if t <= now]
     if not pins:
         return {}
     history = await _settings_history(session)
@@ -237,49 +291,15 @@ async def first_paid_generators(
         return {}
     revision_times = [created_at for created_at, _ in history]
     floor = pins[0] - MAX_LEDGER_WINDOW
-    # Only the seated columns and the scored column ids: a round's score
-    # carries every case verdict, which this never needs.
-    rounds = (
-        await session.execute(
-            select(
-                GeneratorRound.round_index,
-                GeneratorRound.columns,
-                func.jsonb_path_query_array(
-                    GeneratorRound.score, "$.columns[*] ? (exists(@.pack)).column_id"
-                ),
-                GeneratorRound.scored_at,
-            ).where(
-                GeneratorRound.status == "scored",
-                GeneratorRound.scored_at.is_not(None),
-                GeneratorRound.scored_at >= floor,
-                GeneratorRound.scored_at <= pins[-1],
-            )
-        )
-    ).all()
-    columns: dict[UUID, list[_Column]] = {}
-    for round_index, seated, scored_columns, scored_at in rounds:
-        scored_ids = {c for c in scored_columns or () if isinstance(c, str)}
-        for column in seated or ():
-            if column.get("public_default"):
-                continue
-            columns.setdefault(UUID(str(column["submission_id"])), []).append(
-                _Column(
-                    scored_at=scored_at,
-                    round_index=int(round_index),
-                    scored=column.get("column_id") in scored_ids,
-                )
-            )
-    if not columns:
-        return {}
-    for seq in columns.values():
-        seq.sort(key=lambda c: (c.scored_at, c.round_index))
-    column_times = {sid: [c.scored_at for c in seq] for sid, seq in columns.items()}
+    # A skip carries its source round's scores forward, so an older round a
+    # recent skip refreshed is still payable: load those sources too.
     carries: dict[int, list[datetime]] = {}
     for generation, closed_at in await session.execute(
         select(GeneratorRound.generation, GeneratorRound.closed_at).where(
             GeneratorRound.status == "skipped",
             GeneratorRound.closed_at.is_not(None),
             GeneratorRound.closed_at >= floor,
+            GeneratorRound.closed_at <= pins[-1],
         )
     ):
         source = skipped_round_source(generation)
@@ -287,6 +307,46 @@ async def first_paid_generators(
             carries.setdefault(source, []).append(closed_at)
     for stamps in carries.values():
         stamps.sort()
+    in_scope = GeneratorRound.scored_at >= floor
+    if carries:
+        in_scope = in_scope | GeneratorRound.round_index.in_(list(carries))
+    # Only the seated columns and the scored column ids: a round's score
+    # carries every case verdict, which this never needs.
+    rounds = (
+        await session.execute(
+            select(
+                GeneratorRound.round_index,
+                GeneratorRound.columns,
+                func.jsonb_path_query_array(GeneratorRound.score, _SCORED_COLUMN_IDS),
+                GeneratorRound.scored_at,
+            ).where(
+                GeneratorRound.status == "scored",
+                GeneratorRound.scored_at.is_not(None),
+                GeneratorRound.scored_at <= pins[-1],
+                in_scope,
+            )
+        )
+    ).all()
+    # Only scored columns count, as in the live ledger (whose latest round per
+    # generator comes from its case verdicts): an unscored newer column never
+    # hides the owner's last scored one.
+    columns: dict[UUID, list[_Column]] = {}
+    for round_index, seated, scored_columns, scored_at in rounds:
+        scored_ids = {c for c in scored_columns or () if isinstance(c, str)}
+        for column in seated or ():
+            if (
+                column.get("public_default")
+                or column.get("column_id") not in scored_ids
+            ):
+                continue
+            columns.setdefault(UUID(str(column["submission_id"])), []).append(
+                _Column(scored_at=scored_at, round_index=int(round_index))
+            )
+    if not columns:
+        return {}
+    for seq in columns.values():
+        seq.sort(key=lambda c: (c.scored_at, c.round_index))
+    column_times = {sid: [c.scored_at for c in seq] for sid, seq in columns.items()}
     subs = {
         row.submission_id: row
         for row in (
@@ -294,13 +354,11 @@ async def first_paid_generators(
                 select(
                     GeneratorSubmission.submission_id,
                     GeneratorSubmission.owner_key,
-                    GeneratorSubmission.status,
                     GeneratorSubmission.qualified_at,
                     GeneratorSubmission.copy_held_at,
                 ).where(
                     GeneratorSubmission.submission_id.in_(list(columns)),
                     GeneratorSubmission.public_default.is_(False),
-                    GeneratorSubmission.status != "rejected",
                 )
             )
         ).all()
@@ -338,7 +396,7 @@ async def first_paid_generators(
             if best is None:
                 continue
             sid, column = best[2], best[3]
-            if sid in paid or not column.scored:
+            if sid in paid:
                 continue
             sub = subs[sid]
             if sub.qualified_at is None or sub.qualified_at > at:
