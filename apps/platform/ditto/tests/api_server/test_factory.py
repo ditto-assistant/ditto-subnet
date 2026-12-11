@@ -79,11 +79,14 @@ class TestCreateApiServer:
         gate = classes.index(PublicReadAdmissionMiddleware)
         assert gate > classes.index(PublicCacheMiddleware)
         assert gate > classes.index(PublicRateLimitMiddleware)
-        admission = app.user_middleware[gate].kwargs["admission"]
+        options = app.user_middleware[gate].kwargs
+        admission = options["admission"]
         assert admission is app.state.public_read_admission
-        # Test config pool is the code default (10): held to half of it.
+        # Test config pool is the code default (10): held to half of it, and
+        # the controller's lane to an eighth.
         assert admission.snapshot().limit == 5
         assert admission.snapshot().queue_timeout_seconds == 2.0
+        assert options["control_plane"].snapshot().limit == 1
 
     def test_public_read_admission_can_be_disabled(self):
         app = create_api_server(make_api_server_config(public_read_max_in_flight=0))

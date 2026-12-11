@@ -167,13 +167,16 @@ PUBLIC_RATE_LIMITED = Counter(
 # authenticated control plane is still served.
 PUBLIC_READ_SHED = Counter(
     "ditto_public_read_shed_total",
-    "Anonymous public reads answered 503 because the admission gate was full.",
+    "Anonymous public reads answered 503 because their admission lane was full.",
+    ("lane",),
 )
 DB_POOL_CHECKOUT_TIMEOUTS = Counter(
     "ditto_db_pool_checkout_timeouts_total",
     "Requests that waited the full pool timeout without getting a DB connection.",
+    ("pool",),
 )
 PUBLIC_READ_IN_FLIGHT = Gauge(
     "ditto_public_read_in_flight",
-    "Anonymous public reads currently admitted past the admission gate.",
+    "Anonymous public reads currently admitted, by admission lane.",
+    ("lane",),
 )

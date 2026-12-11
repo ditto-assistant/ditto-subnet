@@ -14,13 +14,15 @@ from sqlalchemy.ext.asyncio import (
 
 from ditto.db.config import parse_postgres_config_from_env
 from ditto.db.errors import DatabaseConnectionError
-from ditto.db.pool_saturation import ObservedQueuePool
+from ditto.db.pool_saturation import observed_pool_class
 
 if TYPE_CHECKING:
     from ditto.db.config import PostgresConfig
 
 
-def create_db_engine(config: PostgresConfig | None = None) -> AsyncEngine:
+def create_db_engine(
+    config: PostgresConfig | None = None, *, pool_name: str = "main"
+) -> AsyncEngine:
     """Create an async SQLAlchemy engine over the asyncpg driver.
 
     Wraps lower-level driver errors in :class:`DatabaseConnectionError`.
@@ -38,9 +40,10 @@ def create_db_engine(config: PostgresConfig | None = None) -> AsyncEngine:
             config.async_dsn,
             pool_size=config.pool_min_size,
             max_overflow=max(config.pool_max_size - config.pool_min_size, 0),
-            # The default async queue pool, recording each checkout timeout
-            # for the Backroom saturation read (SN-531).
-            poolclass=ObservedQueuePool,
+            # The default async queue pool, recording each checkout timeout in
+            # this engine's own record (``pool_name``) for the Backroom
+            # saturation read (SN-531).
+            poolclass=observed_pool_class(pool_name),
             pool_pre_ping=True,
             # Private datasets and custody material must not become SQL bind
             # parameters in application diagnostics.

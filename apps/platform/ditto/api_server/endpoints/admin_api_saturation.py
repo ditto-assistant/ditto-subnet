@@ -25,26 +25,35 @@ from ditto.api_models.api_saturation import (
 )
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.middleware.public_read_admission import PublicReadAdmission
-from ditto.db.pool_saturation import POOL_TIMEOUTS
+from ditto.db.pool_saturation import pool_timeouts
 
 router = APIRouter(tags=["admin"])
 AdminDep = Annotated[None, Depends(require_admin)]
 
 
-def _pool_state(app_state: Any) -> DbPoolSaturation | None:
+def _pool_state(app_state: Any) -> tuple[DbPoolSaturation | None, datetime | None]:
+    """The main engine's pool, and when its timeout record started."""
     engine = getattr(app_state, "engine", None)
     if engine is None:
-        return None
+        return None, None
     pool = engine.pool
-    timeouts = POOL_TIMEOUTS.snapshot()
-    return DbPoolSaturation(
-        max_connections=app_state.config.postgres.pool_max_size,
-        checked_out=max(0, int(pool.checkedout())),
-        idle=max(0, int(pool.checkedin())),
-        checkout_timeout_seconds=float(pool.timeout()),
-        checkout_timeouts_total=timeouts.total,
-        first_checkout_timeout_at=timeouts.first_at,
-        last_checkout_timeout_at=timeouts.last_at,
+    # Only the main engine's own record: a timeout on a side engine (the
+    # private-preparation pool) is not saturation of this pool.
+    record = pool_timeouts(pool)
+    timeouts = record.snapshot() if record is not None else None
+    return (
+        DbPoolSaturation(
+            max_connections=app_state.config.postgres.pool_max_size,
+            checked_out=max(0, int(pool.checkedout())),
+            idle=max(0, int(pool.checkedin())),
+            # QueuePool.timeout() is public SQLAlchemy API (2.0: returns the
+            # configured pool_timeout).
+            checkout_timeout_seconds=float(pool.timeout()),
+            checkout_timeouts_total=timeouts.total if timeouts else 0,
+            first_checkout_timeout_at=timeouts.first_at if timeouts else None,
+            last_checkout_timeout_at=timeouts.last_at if timeouts else None,
+        ),
+        timeouts.tracking_since if timeouts else None,
     )
 
 
@@ -75,10 +84,12 @@ def _admission_state(admission: PublicReadAdmission | None) -> PublicReadAdmissi
 async def get_api_saturation(request: Request, _admin: AdminDep) -> ApiSaturation:
     """DB pool checkout state, pool timeouts, and the public-read gate."""
     state = request.app.state
+    observed_at = datetime.now(UTC)
+    db_pool, tracking_since = _pool_state(state)
     return ApiSaturation(
-        observed_at=datetime.now(UTC),
-        tracking_since=POOL_TIMEOUTS.snapshot().tracking_since,
-        db_pool=_pool_state(state),
+        observed_at=observed_at,
+        tracking_since=tracking_since or observed_at,
+        db_pool=db_pool,
         public_read_admission=_admission_state(
             getattr(state, "public_read_admission", None)
         ),

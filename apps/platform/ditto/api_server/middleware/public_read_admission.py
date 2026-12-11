@@ -27,10 +27,14 @@ Scope is deliberately narrow:
 - The gate sits inside :class:`PublicCacheMiddleware`. Cache hits and
   single-flight followers never take a slot; only real handler work does.
 - Waiting requests have not entered a handler, so they hold no connection.
-- Control-plane callers are never gated. Backroom calls several public routes
-  server-side with the admin bearer, which is compared in constant time. The
-  screener capacity controller polls two tokenless public reads, listed in
-  :data:`CONTROL_PLANE_PATHS`. Validators use no public route.
+- Control-plane callers keep their capacity. Backroom calls several public
+  routes server-side with the admin bearer, which is compared in constant
+  time and skips the gate. The screener capacity controller polls two
+  tokenless public reads, listed in :data:`CONTROL_PLANE_PATHS`. They cannot
+  be authenticated by URL, so they get their own small lane
+  (:func:`control_plane_read_limit`). A crawler on the public routes can never
+  shed them, and an anonymous caller hammering them is still bounded.
+  Validators use no public route.
 
 The limit is process-local, like the pool it protects. Its live state is on
 ``app.state.public_read_admission`` for the Backroom saturation read.
@@ -55,10 +59,15 @@ _GATED_METHODS = frozenset({"GET", "HEAD"})
 RETRY_AFTER_SECONDS = 5
 # Tokenless public reads that drive the control plane: the screener capacity
 # controller's demand poll and its post-update health check. Shedding them
-# would mis-scale the screener fleet, so they are served whatever the load.
+# behind crawler load would mis-scale the screener fleet, so they admit
+# through their own small lane, apart from the public one. URL identity is
+# not authentication, so the lane is still bounded.
 CONTROL_PLANE_PATHS = frozenset(
     {"/api/v1/public/activity", "/api/v1/public/screener-capacity-watchdog"}
 )
+# The controller polls one demand read per tick; two in flight is ample.
+CONTROL_PLANE_MAX_IN_FLIGHT = 2
+CONTROL_PLANE_QUEUE_SECONDS = 5.0
 
 
 def effective_public_read_limit(configured: int, pool_max_size: int) -> int:
@@ -69,17 +78,29 @@ def effective_public_read_limit(configured: int, pool_max_size: int) -> int:
     keeps half its connections for authenticated traffic. The configured value
     does not have to be retuned per process.
     """
-    if configured <= 0:
+    if configured <= 0 or pool_max_size < 2:
+        # A pool under two connections cannot reserve any of itself, so there
+        # is no share to bound; the gate stays off.
         return 0
-    return max(1, min(configured, pool_max_size // 2))
+    return min(configured, pool_max_size // 2)
+
+
+def control_plane_read_limit(pool_max_size: int) -> int:
+    """The control-plane lane's cap: two, and at most an eighth of the pool.
+
+    With the public lane at half the pool, the two lanes together leave at
+    least three-eighths of the pool to authenticated traffic.
+    """
+    return max(1, min(CONTROL_PLANE_MAX_IN_FLIGHT, pool_max_size // 8))
 
 
 def is_gated(method: str, path: str) -> bool:
-    return (
-        method in _GATED_METHODS
-        and path.startswith(GATED_PREFIXES)
-        and path not in CONTROL_PLANE_PATHS
-    )
+    """True for every anonymous read this middleware admits, in either lane."""
+    return method in _GATED_METHODS and path.startswith(GATED_PREFIXES)
+
+
+def is_control_plane(path: str) -> bool:
+    return path in CONTROL_PLANE_PATHS
 
 
 @dataclass(frozen=True)
@@ -97,11 +118,18 @@ class PublicReadAdmissionSnapshot:
 class PublicReadAdmission:
     """The slot pool the middleware admits against, with its counters."""
 
-    def __init__(self, *, max_in_flight: int, queue_timeout_seconds: float) -> None:
+    def __init__(
+        self,
+        *,
+        max_in_flight: int,
+        queue_timeout_seconds: float,
+        lane: str = "public",
+    ) -> None:
         if max_in_flight < 1:
             raise ValueError("max_in_flight must be positive")
         if queue_timeout_seconds < 0:
             raise ValueError("queue_timeout_seconds must be non-negative")
+        self._lane = lane
         self._limit = max_in_flight
         self._queue_timeout = queue_timeout_seconds
         self._slots = asyncio.Semaphore(max_in_flight)
@@ -137,17 +165,17 @@ class PublicReadAdmission:
                 self._waiting -= 1
         self._in_flight += 1
         self._admitted_total += 1
-        PUBLIC_READ_IN_FLIGHT.inc()
+        PUBLIC_READ_IN_FLIGHT.labels(lane=self._lane).inc()
         return True
 
     def release(self) -> None:
         self._in_flight -= 1
-        PUBLIC_READ_IN_FLIGHT.dec()
+        PUBLIC_READ_IN_FLIGHT.labels(lane=self._lane).dec()
         self._slots.release()
 
     def _shed(self) -> bool:
         self._shed_total += 1
-        PUBLIC_READ_SHED.inc()
+        PUBLIC_READ_SHED.labels(lane=self._lane).inc()
         return False
 
 
@@ -159,10 +187,12 @@ class PublicReadAdmissionMiddleware:
         app: ASGIApp,
         *,
         admission: PublicReadAdmission,
+        control_plane: PublicReadAdmission,
         admin_token: str | None = None,
     ) -> None:
         self.app = app
         self.admission = admission
+        self.control_plane = control_plane
         self._admin_authorization = (
             f"Bearer {admin_token}".encode() if admin_token else None
         )
@@ -183,7 +213,8 @@ class PublicReadAdmissionMiddleware:
         ):
             await self.app(scope, receive, send)
             return
-        if not await self.admission.acquire():
+        lane = self.control_plane if is_control_plane(scope["path"]) else self.admission
+        if not await lane.acquire():
             response = envelope_response(
                 503,
                 ERROR_CODE_OVERLOADED,
@@ -195,15 +226,18 @@ class PublicReadAdmissionMiddleware:
         try:
             await self.app(scope, receive, send)
         finally:
-            self.admission.release()
+            lane.release()
 
 
 __all__ = [
+    "CONTROL_PLANE_MAX_IN_FLIGHT",
     "CONTROL_PLANE_PATHS",
     "GATED_PREFIXES",
     "PublicReadAdmission",
     "PublicReadAdmissionMiddleware",
     "PublicReadAdmissionSnapshot",
+    "control_plane_read_limit",
     "effective_public_read_limit",
+    "is_control_plane",
     "is_gated",
 ]

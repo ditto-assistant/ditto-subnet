@@ -1,4 +1,4 @@
-"""PublicReadAdmissionMiddleware: bounded anonymous reads, unbounded control plane.
+"""PublicReadAdmissionMiddleware: bounded anonymous reads, protected control plane.
 
 SN-531: anonymous crawler reads held every pooled connection, so admin reads,
 validator polls and ``/health`` waited 30 seconds and timed out. These tests
@@ -20,13 +20,17 @@ from ditto.api_server.middleware.public_cache import PublicCacheMiddleware
 from ditto.api_server.middleware.public_read_admission import (
     PublicReadAdmission,
     PublicReadAdmissionMiddleware,
+    control_plane_read_limit,
     effective_public_read_limit,
+    is_control_plane,
     is_gated,
 )
 
 
-def _shed_total() -> float:
-    return REGISTRY.get_sample_value("ditto_public_read_shed_total") or 0.0
+def _shed_total(lane: str = "public") -> float:
+    return (
+        REGISTRY.get_sample_value("ditto_public_read_shed_total", {"lane": lane}) or 0.0
+    )
 
 
 class _Blocker:
@@ -48,6 +52,7 @@ def _build(
     queue_seconds: float = 0.05,
     cached: bool = False,
     admin_token: str | None = None,
+    control_limit: int = 1,
 ) -> tuple[FastAPI, PublicReadAdmission]:
     app = FastAPI()
 
@@ -87,9 +92,23 @@ def _build(
     async def health() -> dict:
         return {"status": "ok"}
 
+    @app.get("/api/v1/public/activity")
+    async def activity() -> dict:
+        await blocker.hold()
+        return {"status_counts": {}}
+
     gate = PublicReadAdmission(max_in_flight=limit, queue_timeout_seconds=queue_seconds)
+    control = PublicReadAdmission(
+        max_in_flight=control_limit,
+        queue_timeout_seconds=queue_seconds,
+        lane="control_plane",
+    )
+    app.state.control_plane = control
     app.add_middleware(
-        PublicReadAdmissionMiddleware, admission=gate, admin_token=admin_token
+        PublicReadAdmissionMiddleware,
+        admission=gate,
+        control_plane=control,
+        admin_token=admin_token,
     )
     if cached:
         app.add_middleware(PublicCacheMiddleware, disabled=False)
@@ -118,13 +137,18 @@ class TestEffectiveLimit:
             (8, 30, 8),  # prod primary: configured value fits
             (8, 8, 4),  # standby process: held to half its pool
             (8, 10, 5),  # code default pool
-            (8, 1, 1),  # never zero once enabled
+            (8, 2, 1),  # smallest pool that can reserve half of itself
+            (8, 1, 0),  # a one-connection pool reserves nothing: gate off
         ],
     )
     def test_never_more_than_half_the_pool(
         self, configured: int, pool: int, expected: int
     ) -> None:
         assert effective_public_read_limit(configured, pool) == expected
+
+    @pytest.mark.parametrize(("pool", "expected"), [(30, 2), (16, 2), (10, 1), (8, 1)])
+    def test_control_plane_lane_is_small(self, pool: int, expected: int) -> None:
+        assert control_plane_read_limit(pool) == expected
 
 
 class TestScope:
@@ -141,16 +165,23 @@ class TestScope:
             ("POST", "/api/v1/validator/job", False),
             ("GET", "/health", False),
             ("GET", "/generators", False),
-            # The screener capacity controller's tokenless control reads.
-            ("GET", "/api/v1/public/activity", False),
-            ("GET", "/api/v1/public/screener-capacity-watchdog", False),
-            ("GET", "/api/v1/public/activityx", True),
+            # The screener controller's tokenless reads are still bounded:
+            # URL identity is not authentication. They admit through their
+            # own lane (below).
+            ("GET", "/api/v1/public/activity", True),
+            ("GET", "/api/v1/public/screener-capacity-watchdog", True),
         ],
     )
     def test_only_anonymous_read_prefixes_are_gated(
         self, method: str, path: str, gated: bool
     ) -> None:
         assert is_gated(method, path) is gated
+
+    def test_controller_reads_take_the_control_plane_lane(self) -> None:
+        assert is_control_plane("/api/v1/public/activity")
+        assert is_control_plane("/api/v1/public/screener-capacity-watchdog")
+        assert not is_control_plane("/api/v1/public/activityx")
+        assert not is_control_plane("/api/v1/public/leaderboard")
 
 
 class TestPublicReadAdmission:
@@ -212,7 +243,13 @@ class TestPublicReadAdmission:
             raise RuntimeError("handler failed")
 
         gate = PublicReadAdmission(max_in_flight=1, queue_timeout_seconds=0)
-        app.add_middleware(PublicReadAdmissionMiddleware, admission=gate)
+        app.add_middleware(
+            PublicReadAdmissionMiddleware,
+            admission=gate,
+            control_plane=PublicReadAdmission(
+                max_in_flight=1, queue_timeout_seconds=0, lane="control_plane"
+            ),
+        )
         transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             for _ in range(3):
@@ -263,3 +300,32 @@ class TestPublicReadAdmission:
             assert (await admin).status_code == 200
             assert (await held).status_code == 200
         assert gate.snapshot().shed_total == 1
+
+    async def test_crawler_load_never_sheds_the_controller_and_its_lane_is_bounded(
+        self,
+    ) -> None:
+        """A saturated public lane leaves the controller's demand poll served;
+        an anonymous flood on the controller's path is bounded by its own lane."""
+        blocker = _Blocker()
+        app, gate = _build(blocker, limit=1, queue_seconds=0, control_limit=1)
+        control: PublicReadAdmission = app.state.control_plane
+        async with _client(app) as client:
+            crawler = asyncio.create_task(client.get("/api/v1/public/agent/a/pipeline"))
+            await _until(lambda: gate.snapshot().in_flight == 1)
+            assert (await client.get("/api/v1/generator/rounds/1")).status_code == 503
+
+            # The public lane is full, yet the controller's poll is admitted.
+            poll = asyncio.create_task(client.get("/api/v1/public/activity"))
+            await _until(lambda: control.snapshot().in_flight == 1)
+            assert gate.snapshot().in_flight == 1
+
+            # A second, anonymous hit on the same path is bounded by the lane.
+            before = _shed_total("control_plane")
+            flood = await client.get("/api/v1/public/activity")
+            assert flood.status_code == 503
+            assert _shed_total("control_plane") == before + 1
+
+            blocker.release.set()
+            assert (await poll).status_code == 200
+            assert (await crawler).status_code == 200
+        assert control.snapshot().in_flight == 0

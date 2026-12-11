@@ -226,6 +226,10 @@ from ditto.api_server.middleware import (
     register_exception_handlers,
 )
 from ditto.api_server.middleware.public_cache import compute_etag, if_none_match
+from ditto.api_server.middleware.public_read_admission import (
+    CONTROL_PLANE_QUEUE_SECONDS,
+    control_plane_read_limit,
+)
 from ditto.api_server.miner_avatar import MAX_AVATAR_BYTES
 from ditto.api_server.model_context_competition import ModelContextLoop
 from ditto.api_server.no_store import NoStoreMiddleware
@@ -407,7 +411,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.private_preparation_sessions = None
             if config.private_preparation.profile_sha256 is not None:
                 preparation_engine = create_db_engine(
-                    replace(config.postgres, pool_min_size=1, pool_max_size=2)
+                    replace(config.postgres, pool_min_size=1, pool_max_size=2),
+                    pool_name="preparation",
                 )
                 stack.push_async_callback(preparation_engine.dispose)
                 app.state.private_preparation_sessions = create_session_maker(
@@ -860,6 +865,11 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
         app.add_middleware(
             PublicReadAdmissionMiddleware,
             admission=app.state.public_read_admission,
+            control_plane=PublicReadAdmission(
+                max_in_flight=control_plane_read_limit(config.postgres.pool_max_size),
+                queue_timeout_seconds=CONTROL_PLANE_QUEUE_SECONDS,
+                lane="control_plane",
+            ),
             admin_token=config.admin_api_token,
         )
     # Opt-in per-client-IP limit on the unauthenticated expensive routes. Inside
