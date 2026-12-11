@@ -1,5 +1,7 @@
 # robots.txt for the Ditto SN118 public dashboard
-# Allow all crawlers (including AI bots) — wildcard covers everything.
+# All crawlers (including AI bots) are welcome on every page in the
+# sitemap and on the public read API. Query-string variants of
+# dashboard pages are UI state; crawl the canonical path instead.
 #
 # The platform serves a generated copy of this file (with the request
 # origin) when the dashboard is hosted same-origin. This static file is
@@ -7,5 +9,8 @@
 
 User-agent: *
 Allow: /
+Allow: /api/
+Disallow: /*?
+Crawl-delay: 5
 
 Sitemap: https://platform-api.heyditto.ai/sitemap.xml

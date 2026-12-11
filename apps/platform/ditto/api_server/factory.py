@@ -63,6 +63,7 @@ from ditto.api_server.emission_allocation import EmissionAllocationResolver
 from ditto.api_server.emission_eligibility import EmissionEligibilityResolver
 from ditto.api_server.endpoints import (
     admin_airdrops_router,
+    admin_api_saturation_router,
     admin_artifact_release_settings_router,
     admin_ath_review_queue_slo_router,
     admin_ath_rulings_router,
@@ -216,12 +217,19 @@ from ditto.api_server.ledger_pin import LedgerPinLoop, LedgerPinMaterializer
 from ditto.api_server.middleware import (
     PublicCacheMiddleware,
     PublicRateLimitMiddleware,
+    PublicReadAdmission,
+    PublicReadAdmissionMiddleware,
     RequestBodyLimitMiddleware,
     RequestIDMiddleware,
     SizedGZipMiddleware,
+    effective_public_read_limit,
     register_exception_handlers,
 )
 from ditto.api_server.middleware.public_cache import compute_etag, if_none_match
+from ditto.api_server.middleware.public_read_admission import (
+    CONTROL_PLANE_QUEUE_SECONDS,
+    control_plane_read_limit,
+)
 from ditto.api_server.miner_avatar import MAX_AVATAR_BYTES
 from ditto.api_server.model_context_competition import ModelContextLoop
 from ditto.api_server.no_store import NoStoreMiddleware
@@ -403,7 +411,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.private_preparation_sessions = None
             if config.private_preparation.profile_sha256 is not None:
                 preparation_engine = create_db_engine(
-                    replace(config.postgres, pool_min_size=1, pool_max_size=2)
+                    replace(config.postgres, pool_min_size=1, pool_max_size=2),
+                    pool_name="preparation",
                 )
                 stack.push_async_callback(preparation_engine.dispose)
                 app.state.private_preparation_sessions = create_session_maker(
@@ -838,6 +847,31 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     # Innermost: a private route's no-store reaches gzip and the public cache.
     app.add_middleware(NoStoreMiddleware)
     app.add_middleware(SizedGZipMiddleware, minimum_size=1000, compresslevel=6)
+    # Anonymous public reads may hold at most a bounded share of the database
+    # pool (SN-531). Innermost of the two public guards, so a read refused by
+    # the per-client limit never queues for a slot. Inside the public cache, so
+    # hits and single-flight followers never take a slot.
+    public_read_limit = effective_public_read_limit(
+        config.public_read_max_in_flight, config.postgres.pool_max_size
+    )
+    app.state.public_read_admission = None
+    if public_read_limit > 0:
+        # On app.state so the session-free Backroom saturation read can report
+        # it even while the database pool is exhausted.
+        app.state.public_read_admission = PublicReadAdmission(
+            max_in_flight=public_read_limit,
+            queue_timeout_seconds=config.public_read_queue_seconds,
+        )
+        app.add_middleware(
+            PublicReadAdmissionMiddleware,
+            admission=app.state.public_read_admission,
+            control_plane=PublicReadAdmission(
+                max_in_flight=control_plane_read_limit(config.postgres.pool_max_size),
+                queue_timeout_seconds=CONTROL_PLANE_QUEUE_SECONDS,
+                lane="control_plane",
+            ),
+            admin_token=config.admin_api_token,
+        )
     # Opt-in per-client-IP limit on the unauthenticated expensive routes. Inside
     # the public cache so cache hits never spend a client's budget; absent
     # entirely at the default of 0.
@@ -974,6 +1008,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_harness_memory_router, prefix="/api/v1")
     app.include_router(admin_validator_capacity_router, prefix="/api/v1")
     app.include_router(admin_validator_request_outcomes_router, prefix="/api/v1")
+    app.include_router(admin_api_saturation_router, prefix="/api/v1")
     app.include_router(admin_scoring_readiness_router, prefix="/api/v1")
     app.include_router(admin_screener_review_settings_router, prefix="/api/v1")
     app.include_router(admin_screener_fanout_shadow_router, prefix="/api/v1")

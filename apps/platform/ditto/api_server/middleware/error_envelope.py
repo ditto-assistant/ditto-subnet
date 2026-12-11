@@ -85,6 +85,10 @@ ERROR_CODE_RATE_LIMITED = 3003
 # answered before the endpoint parses or authenticates the request. Endpoint
 # caps tighter than the transport cap keep answering 413 with 3002.
 ERROR_CODE_REQUEST_TOO_LARGE = 3004
+# 503 + Retry-After from the anonymous public-read admission gate
+# (middleware/public_read_admission.py): public reads are at their share of the
+# database pool. Retryable; authenticated routes are never gated.
+ERROR_CODE_OVERLOADED = 3005
 ERROR_CODE_PRICING = 3100
 ERROR_CODE_ORACLE_UNREACHABLE = 3101
 ERROR_CODE_MALFORMED_PRICE = 3102

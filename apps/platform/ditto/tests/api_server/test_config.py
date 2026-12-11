@@ -100,6 +100,37 @@ class TestParseApiServerConfigFromEnv:
         with pytest.raises(ApiServerConfigError):
             parse_api_server_config_from_env(commit_hash="abc")
 
+    def test_public_read_admission_defaults_on(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_minimum_env(monkeypatch)
+        monkeypatch.delenv("DITTO_PUBLIC_READ_MAX_IN_FLIGHT", raising=False)
+        monkeypatch.delenv("DITTO_PUBLIC_READ_QUEUE_SECONDS", raising=False)
+
+        config = parse_api_server_config_from_env(commit_hash="abc")
+
+        assert config.public_read_max_in_flight == 8
+        assert config.public_read_queue_seconds == 2.0
+
+    @pytest.mark.parametrize(
+        ("name", "raw"),
+        [
+            ("DITTO_PUBLIC_READ_MAX_IN_FLIGHT", "-1"),
+            ("DITTO_PUBLIC_READ_MAX_IN_FLIGHT", "many"),
+            ("DITTO_PUBLIC_READ_QUEUE_SECONDS", "-0.5"),
+            ("DITTO_PUBLIC_READ_QUEUE_SECONDS", "31"),
+            ("DITTO_PUBLIC_READ_QUEUE_SECONDS", "soon"),
+        ],
+    )
+    def test_public_read_admission_rejects_invalid_values(
+        self, monkeypatch: pytest.MonkeyPatch, name: str, raw: str
+    ) -> None:
+        _set_minimum_env(monkeypatch)
+        monkeypatch.setenv(name, raw)
+
+        with pytest.raises(ApiServerConfigError):
+            parse_api_server_config_from_env(commit_hash="abc")
+
     @pytest.mark.parametrize(
         "raw",
         [

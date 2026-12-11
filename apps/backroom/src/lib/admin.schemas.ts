@@ -11485,6 +11485,41 @@ export const validatorRequestOutcomeSummarySchema = z.object({
   allocator: dispatchFenceSnapshotSchema.nullable().default(null),
 } satisfies PlatformResponseShape<GeneratedValidatorRequestOutcomeSummary>)
 
+type GeneratedApiSaturation = PlatformComponents['schemas']['ApiSaturation']
+type GeneratedDbPoolSaturation = PlatformComponents['schemas']['DbPoolSaturation']
+type GeneratedPublicReadAdmissionState =
+  PlatformComponents['schemas']['PublicReadAdmissionState']
+
+// Platform API saturation (SN-531): the DB pool's checkout state, pool
+// checkout timeouts since the process started, and the anonymous public-read
+// admission gate. Platform answers it without a DB session, so it still
+// responds while the pool is exhausted.
+export const apiSaturationSchema = z.object({
+  observed_at: z.string(),
+  tracking_since: z.string(),
+  db_pool: z
+    .object({
+      max_connections: z.number().int().nonnegative(),
+      checked_out: z.number().int().nonnegative(),
+      idle: z.number().int().nonnegative(),
+      checkout_timeout_seconds: z.number().nonnegative(),
+      checkout_timeouts_total: z.number().int().nonnegative(),
+      first_checkout_timeout_at: z.string().nullable().default(null),
+      last_checkout_timeout_at: z.string().nullable().default(null),
+    } satisfies PlatformResponseShape<GeneratedDbPoolSaturation>)
+    .nullable()
+    .default(null),
+  public_read_admission: z.object({
+    enabled: z.boolean(),
+    limit: z.number().int().nonnegative(),
+    queue_timeout_seconds: z.number().nonnegative(),
+    in_flight: z.number().int().nonnegative(),
+    waiting: z.number().int().nonnegative(),
+    admitted_total: z.number().int().nonnegative(),
+    shed_total: z.number().int().nonnegative(),
+  } satisfies PlatformResponseShape<GeneratedPublicReadAdmissionState>),
+} satisfies PlatformResponseShape<GeneratedApiSaturation>)
+
 // Per-agent harness memory (SN-500 step 1). Operator-only: peak and
 // time-weighted P50/P95 of the harness cgroup per run and per agent version.
 // Never shown to miners; there is no data from before the telemetry shipped.
