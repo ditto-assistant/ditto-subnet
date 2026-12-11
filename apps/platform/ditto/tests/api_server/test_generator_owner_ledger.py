@@ -33,7 +33,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 import ditto.api_server.generator_competition as competition
 from ditto.api_models.generator import GeneratorCompetitionSettings
 from ditto.api_server.generator_competition import ResolvedSettings
-from ditto.api_server.generator_rounds import build_round_ledger, select_round_columns
+from ditto.api_server.generator_rounds import (
+    SKIPPED_UNCHANGED,
+    build_round_ledger,
+    select_round_columns,
+)
 from ditto.db.models import (
     GeneratorRound,
     GeneratorRoundCaseVerdict,
@@ -434,3 +438,694 @@ async def test_restore_never_reactivates_a_superseded_public_default(
     async with session_maker() as session:
         stale_row = await session.get(GeneratorSubmission, default_id)
         assert stale_row is not None and stale_row.status == "superseded"
+
+
+def _skipped_round(
+    index: int, *, closed_at: datetime, carried_from: int
+) -> GeneratorRound:
+    secret = hashlib.sha256(f"skip:{index}".encode()).digest()
+    return GeneratorRound(
+        round_index=index,
+        status="skipped",
+        epochs_per_round=1,
+        first_epoch_index=index,
+        secret=secret,
+        commitment=hashlib.sha256(secret).hexdigest(),
+        committed_at=closed_at - timedelta(hours=1),
+        committed_epoch_index=index - 1,
+        commitment_publication="disabled",
+        seed="cd" * 32,
+        closed_at=closed_at,
+        generation={
+            SKIPPED_UNCHANGED: {
+                "reason": SKIPPED_UNCHANGED,
+                "carried_from_round": carried_from,
+                "signature": "0" * 64,
+                "skipped_at": closed_at.isoformat(),
+            }
+        },
+    )
+
+
+def _void_round(index: int, *, closed_at: datetime) -> GeneratorRound:
+    secret = hashlib.sha256(f"void:{index}".encode()).digest()
+    return GeneratorRound(
+        round_index=index,
+        status="void",
+        void_reason="infra: test void",
+        epochs_per_round=1,
+        first_epoch_index=index,
+        secret=secret,
+        commitment=hashlib.sha256(secret).hexdigest(),
+        committed_at=closed_at - timedelta(hours=1),
+        committed_epoch_index=index - 1,
+        commitment_publication="disabled",
+        closed_at=closed_at,
+    )
+
+
+async def test_chained_unscored_uploads_revoke_superseded_grace_immediately(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """S -> M -> A chaining revokes S's superseded grace immediately."""
+    s_id, m_id, a_id, other_id = uuid4(), uuid4(), uuid4(), uuid4()
+    s_sub = _Sub(
+        "crown-s",
+        "coldkey:crown",
+        "5Crown",
+        status="superseded",
+        submitted_hours_ago=24,
+        status_reason=f"superseded by {m_id}",
+    )
+    m_sub = _Sub(
+        "chain-m",
+        "coldkey:crown",
+        "5Crown",
+        status="superseded",
+        submitted_hours_ago=12,
+        status_reason=f"superseded by {a_id}",
+    )
+    a_sub = _Sub(
+        "chain-a",
+        "coldkey:crown",
+        "5Crown",
+        status="active",
+        submitted_hours_ago=1,
+    )
+    other = _Sub("other", "coldkey:other", "5Other", submitted_hours_ago=30)
+    async with session_maker() as session, session.begin():
+        session.add_all(
+            [
+                _row(s_sub, s_id),
+                _row(m_sub, m_id),
+                _row(a_sub, a_id),
+                _row(other, other_id),
+            ]
+        )
+        await session.flush()
+        rnd, verdicts = _round(
+            100,
+            _NOW - timedelta(hours=2),
+            [
+                ("c0", s_id, s_sub, 0.99, True),
+                ("c1", other_id, other, 0.40, True),
+            ],
+        )
+        session.add(rnd)
+        await session.flush()
+        session.add_all(verdicts)
+
+    entries = await _ledger(session_maker)
+    assert [e.submission_id for e in entries] == [other_id]
+
+
+async def test_rejected_intermediate_or_trailing_upload_does_not_restore_grace(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Neither S -> M(rejected) -> A nor S -> A -> N(rejected) grants grace to S."""
+    # Case 1: S -> M(rejected) -> A (even if S.status_reason was overwritten to A)
+    s1_id, m1_id, a1_id = uuid4(), uuid4(), uuid4()
+    s1 = _Sub(
+        "s1",
+        "coldkey:midrej",
+        "5MidRej",
+        status="superseded",
+        submitted_hours_ago=24,
+        status_reason=f"superseded by {a1_id}",
+    )
+    m1 = _Sub(
+        "m1",
+        "coldkey:midrej",
+        "5MidRej",
+        status="rejected",
+        submitted_hours_ago=12,
+        status_reason="build_failed: synthetic",
+    )
+    a1 = _Sub(
+        "a1",
+        "coldkey:midrej",
+        "5MidRej",
+        status="active",
+        submitted_hours_ago=1,
+    )
+    # Case 2: S -> A(restored active) -> N(rejected)
+    s2_id, a2_id, n2_id = uuid4(), uuid4(), uuid4()
+    s2 = _Sub(
+        "s2",
+        "coldkey:trailrej",
+        "5TrailRej",
+        status="superseded",
+        submitted_hours_ago=24,
+        status_reason=f"superseded by {a2_id}",
+    )
+    a2 = _Sub(
+        "a2",
+        "coldkey:trailrej",
+        "5TrailRej",
+        status="active",
+        qualified=False,
+        submitted_hours_ago=12,
+        status_reason=f"restored: replacement {n2_id} was rejected",
+    )
+    n2 = _Sub(
+        "n2",
+        "coldkey:trailrej",
+        "5TrailRej",
+        status="rejected",
+        submitted_hours_ago=1,
+        status_reason="build_failed: synthetic",
+    )
+    # Case 3: S -> A(copy-held)
+    s3_id, a3_id = uuid4(), uuid4()
+    s3 = _Sub(
+        "s3",
+        "coldkey:copyheld",
+        "5CopyHeld",
+        status="superseded",
+        submitted_hours_ago=24,
+        status_reason=f"superseded by {a3_id}",
+    )
+    a3 = _Sub(
+        "a3",
+        "coldkey:copyheld",
+        "5CopyHeld",
+        status="active",
+        qualified=False,
+        submitted_hours_ago=1,
+    )
+    # Case 4: S -> A where S.status_reason names a different submission
+    s4_id, a4_id = uuid4(), uuid4()
+    s4 = _Sub(
+        "s4",
+        "coldkey:badreason",
+        "5BadReason",
+        status="superseded",
+        submitted_hours_ago=24,
+        status_reason=f"superseded by {uuid4()}",
+    )
+    a4 = _Sub(
+        "a4",
+        "coldkey:badreason",
+        "5BadReason",
+        status="active",
+        submitted_hours_ago=1,
+    )
+    async with session_maker() as session, session.begin():
+        a3_row = _row(a3, a3_id)
+        a3_row.copy_held_at = _NOW - timedelta(minutes=30)
+        session.add_all(
+            [
+                _row(s1, s1_id),
+                _row(m1, m1_id),
+                _row(a1, a1_id),
+                _row(s2, s2_id),
+                _row(a2, a2_id),
+                _row(n2, n2_id),
+                _row(s3, s3_id),
+                a3_row,
+                _row(s4, s4_id),
+                _row(a4, a4_id),
+            ]
+        )
+        await session.flush()
+        rnd, verdicts = _round(
+            200,
+            _NOW - timedelta(hours=2),
+            [
+                ("c0", s1_id, s1, 0.95, True),
+                ("c1", s2_id, s2, 0.90, True),
+                ("c2", s3_id, s3, 0.85, True),
+                ("c3", s4_id, s4, 0.80, True),
+            ],
+        )
+        session.add(rnd)
+        await session.flush()
+        session.add_all(verdicts)
+
+    assert await _ledger(session_maker) == []
+
+
+async def test_single_hop_grace_lasts_one_round_and_expires_after_two(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A direct S -> A upgrade retains S across at most 1 scored round (void
+    rounds excluded), then expires once a second scored round completes without
+    measuring A."""
+    s_id, a_id, peer_id = uuid4(), uuid4(), uuid4()
+    s_sub = _Sub(
+        "incumbent-s",
+        "coldkey:incumbent",
+        "5Incumbent",
+        status="superseded",
+        submitted_hours_ago=48,
+        status_reason=f"superseded by {a_id}",
+    )
+    a_sub = _Sub(
+        "upgrade-a",
+        "coldkey:incumbent",
+        "5Incumbent",
+        status="active",
+        submitted_hours_ago=5,
+    )
+    peer = _Sub("peer", "coldkey:peer", "5Peer", submitted_hours_ago=48)
+    async with session_maker() as session, session.begin():
+        session.add_all([_row(s_sub, s_id), _row(a_sub, a_id), _row(peer, peer_id)])
+        await session.flush()
+        # Round 300 scores S and peer BEFORE A was uploaded (6h ago vs 5h ago).
+        r300, v300 = _round(
+            300,
+            _NOW - timedelta(hours=6),
+            [
+                ("c0", s_id, s_sub, 0.92, True),
+                ("c1", peer_id, peer, 0.50, True),
+            ],
+        )
+        session.add(r300)
+        await session.flush()
+        session.add_all(v300)
+
+    # 0 scored rounds after Round 300: S keeps grace.
+    entries = await _ledger(session_maker)
+    assert [(e.submission_id, e.score) for e in entries] == [
+        (s_id, pytest.approx(0.92)),
+        (peer_id, pytest.approx(0.50)),
+    ]
+
+    # A void round (Round 301) and 1 scored round without A (Round 302):
+    # S STILL retains grace for the single intervening round.
+    async with session_maker() as session, session.begin():
+        session.add(_void_round(301, closed_at=_NOW - timedelta(hours=4)))
+        r302, v302 = _round(
+            302,
+            _NOW - timedelta(hours=3),
+            [("c0", peer_id, peer, 0.52, True)],
+        )
+        session.add(r302)
+        await session.flush()
+        session.add_all(v302)
+
+    entries = await _ledger(session_maker)
+    assert [(e.submission_id, e.score) for e in entries] == [
+        (s_id, pytest.approx(0.92)),
+        (peer_id, pytest.approx(0.52)),
+    ]
+
+    # A second scored round completes without measuring A (Round 303):
+    # S's grace expires and S drops off the ledger immediately.
+    async with session_maker() as session, session.begin():
+        r303, v303 = _round(
+            303,
+            _NOW - timedelta(hours=1),
+            [("c0", peer_id, peer, 0.55, True)],
+        )
+        session.add(r303)
+        await session.flush()
+        session.add_all(v303)
+
+    entries = await _ledger(session_maker)
+    assert [(e.submission_id, e.score) for e in entries] == [
+        (peer_id, pytest.approx(0.55)),
+    ]
+
+
+async def test_stale_submission_cannot_gain_fresh_superseded_grace(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A submission last scored more than 1 completed round ago gets zero
+    superseded grace even on a brand-new direct S -> A upload."""
+    s_id, a_id, peer_id = uuid4(), uuid4(), uuid4()
+    s_sub = _Sub(
+        "stale-s",
+        "coldkey:stale",
+        "5Stale",
+        status="superseded",
+        submitted_hours_ago=96,
+        status_reason=f"superseded by {a_id}",
+    )
+    a_sub = _Sub("stale-a", "coldkey:stale", "5Stale", submitted_hours_ago=0.1)
+    peer = _Sub("stale-peer", "coldkey:speer", "5SPeer", submitted_hours_ago=96)
+    async with session_maker() as session, session.begin():
+        session.add_all([_row(s_sub, s_id), _row(a_sub, a_id), _row(peer, peer_id)])
+        await session.flush()
+        for r_idx, hours_ago, cols in (
+            (
+                310,
+                48,
+                [("c0", s_id, s_sub, 0.90, True), ("c1", peer_id, peer, 0.50, True)],
+            ),
+            (311, 24, [("c0", peer_id, peer, 0.52, True)]),
+            (312, 2, [("c0", peer_id, peer, 0.55, True)]),
+        ):
+            rnd, verdicts = _round(r_idx, _NOW - timedelta(hours=hours_ago), cols)
+            session.add(rnd)
+            await session.flush()
+            session.add_all(verdicts)
+
+    entries = await _ledger(session_maker)
+    assert [e.submission_id for e in entries] == [peer_id]
+
+
+async def test_skipped_rounds_and_in_flight_upload_respect_one_round_grace(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Skipped rounds carrying another round expire grace; skips carrying S's
+    own round refresh S's effective round; an upload submitted while S was
+    in-flight cannot stretch grace across a second post-upload round."""
+    # 1) S1 scored in R400, superseded by A1, R401 scored without A1,
+    #    R402 skipped carrying R401 -> 2 completed rounds after R400 -> S1 expires.
+    s1_id, a1_id, peer_id = uuid4(), uuid4(), uuid4()
+    s1 = _Sub(
+        "skip-s1",
+        "coldkey:skip1",
+        "5Skip1",
+        status="superseded",
+        submitted_hours_ago=48,
+        status_reason=f"superseded by {a1_id}",
+    )
+    a1 = _Sub("skip-a1", "coldkey:skip1", "5Skip1", submitted_hours_ago=5)
+    peer = _Sub("skip-peer", "coldkey:skippeer", "5SkipPeer", submitted_hours_ago=48)
+    async with session_maker() as session, session.begin():
+        session.add_all([_row(s1, s1_id), _row(a1, a1_id), _row(peer, peer_id)])
+        await session.flush()
+        r400, v400 = _round(
+            400,
+            _NOW - timedelta(hours=6),
+            [("c0", s1_id, s1, 0.90, True), ("c1", peer_id, peer, 0.40, True)],
+        )
+        r401, v401 = _round(
+            401,
+            _NOW - timedelta(hours=3),
+            [("c0", peer_id, peer, 0.42, True)],
+        )
+        r402 = _skipped_round(
+            402, closed_at=_NOW - timedelta(hours=1), carried_from=401
+        )
+        session.add_all([r400, r401, r402])
+        await session.flush()
+        session.add_all(v400 + v401)
+
+    entries = await _ledger(session_maker)
+    assert [e.submission_id for e in entries] == [peer_id]
+
+    # 2) Upload A2 submitted BEFORE R401 scored S2 (in-flight S2 scored in R401,
+    #    then R402 skipped carrying R401): 2 completed rounds finished after A2
+    #    was uploaded -> S2's grace expires even though only 1 round is > R401.
+    s2_id, a2_id = uuid4(), uuid4()
+    s2 = _Sub(
+        "inflight-s2",
+        "coldkey:inflight",
+        "5Inflight",
+        status="superseded",
+        submitted_hours_ago=48,
+        status_reason=f"superseded by {a2_id}",
+    )
+    a2 = _Sub("inflight-a2", "coldkey:inflight", "5Inflight", submitted_hours_ago=4)
+    async with session_maker() as session, session.begin():
+        session.add_all([_row(s2, s2_id), _row(a2, a2_id)])
+        await session.flush()
+        r401_row = await session.get(GeneratorRound, 401)
+        assert r401_row is not None
+        r401_row.columns = [
+            *(r401_row.columns or ()),
+            {
+                "column_id": "c1",
+                "submission_id": str(s2_id),
+                "miner_hotkey": s2.hotkey,
+                "owner_key": s2.owner,
+                "source_sha256": "0" * 64,
+                "counted": True,
+                "public_default": False,
+            },
+        ]
+        r401_row.score = {
+            "columns": [
+                *(r401_row.score or {}).get("columns", ()),
+                {"column_id": "c1", "pack": {"score": 0.91, "discriminating": 3}},
+            ]
+        }
+        session.add(
+            GeneratorRoundCaseVerdict(
+                round_index=401,
+                column_id="c1",
+                case_id="c1/case-0",
+                submission_id=s2_id,
+                position=0,
+                fingerprint="fp:401:c1",
+                status="discriminating",
+                panel_size=3,
+                solvers=1,
+                solver_owners=1,
+                mean_score=0.5,
+                champion_failed=True,
+                credit=1.0,
+            )
+        )
+
+    # S2 had R401 (3h ago) and R402 (1h ago) complete AFTER A2 was uploaded (4h ago).
+    entries = await _ledger(session_maker)
+    assert [e.submission_id for e in entries] == [peer_id]
+
+    # 3) If A2 was uploaded AFTER R402 (which carried R401), S2's effective round
+    #    is 402 (0 rounds after 402 and 0 rounds after upload) -> S2 keeps grace.
+    async with session_maker() as session, session.begin():
+        a2_row = await session.get(GeneratorSubmission, a2_id)
+        assert a2_row is not None
+        a2_row.submitted_at = _NOW - timedelta(minutes=30)
+
+    entries = await _ledger(session_maker)
+    assert [e.submission_id for e in entries] == [s2_id, peer_id]
+
+
+async def test_legitimate_upgrade_gets_seated_and_replaces_incumbent_cleanly(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A top-5 incumbent's direct active qualified replacement A is seated ahead
+    of crowded new challengers, keeps S's score during the intervening round,
+    and replaces S on the ledger once A is scored; a chained upgrade does not
+    jump the queue."""
+    top_ids = [uuid4() for _ in range(5)]
+    top_subs = [
+        _Sub(f"top-{i}", f"coldkey:top{i}", f"5Top{i}", submitted_hours_ago=72)
+        for i in range(5)
+    ]
+    # Top #1 (top-0) legitimately upgrades S -> A.
+    upgrade_id = uuid4()
+    top_subs[0].status = "superseded"
+    top_subs[0].status_reason = f"superseded by {upgrade_id}"
+    upgrade_sub = _Sub(
+        "top0-upgrade",
+        "coldkey:top0",
+        "5Top0",
+        status="active",
+        submitted_hours_ago=1,
+    )
+    # Top #2 (top-1) tries a chained upload S -> M -> A: loses grace AND priority.
+    chain_m_id, chain_a_id = uuid4(), uuid4()
+    top_subs[1].status = "superseded"
+    top_subs[1].status_reason = f"superseded by {chain_m_id}"
+    chain_m_sub = _Sub(
+        "top1-m",
+        "coldkey:top1",
+        "5Top1",
+        status="superseded",
+        submitted_hours_ago=2,
+        status_reason=f"superseded by {chain_a_id}",
+    )
+    chain_a_sub = _Sub(
+        "top1-a",
+        "coldkey:top1",
+        "5Top1",
+        status="active",
+        submitted_hours_ago=1,
+    )
+    # Extra scored peers so all 5 counted columns + 1 exploration column are filled.
+    extra_scored_ids = [uuid4() for _ in range(4)]
+    extra_scored_subs = [
+        _Sub(f"extra-{i}", f"coldkey:extra{i}", f"5Extra{i}", submitted_hours_ago=72)
+        for i in range(4)
+    ]
+    # 4 earlier-qualified brand-new challengers that would otherwise fill all
+    # remaining slots below MAX_COLUMNS=8 and starve top-0's upgrade.
+    crowd_ids = [uuid4() for _ in range(4)]
+    crowd_subs = [
+        _Sub(f"crowd-{i}", f"coldkey:crowd{i}", f"5Crowd{i}", submitted_hours_ago=10)
+        for i in range(4)
+    ]
+
+    async with session_maker() as session, session.begin():
+        rows: list[GeneratorSubmission] = []
+        for idx, (sid, sub) in enumerate(zip(top_ids, top_subs, strict=True)):
+            row = _row(sub, sid)
+            row.round_score = 0.95 - idx * 0.05
+            row.round_scored_index = 500
+            rows.append(row)
+        for idx, (sid, sub) in enumerate(
+            zip(extra_scored_ids, extra_scored_subs, strict=True)
+        ):
+            row = _row(sub, sid)
+            row.round_score = 0.50 - idx * 0.05
+            row.round_scored_index = 500
+            rows.append(row)
+        up_row = _row(upgrade_sub, upgrade_id)
+        up_row.qualified_at = _NOW - timedelta(minutes=5)
+        rows.append(up_row)
+        rows.append(_row(chain_m_sub, chain_m_id))
+        chain_a_row = _row(chain_a_sub, chain_a_id)
+        chain_a_row.qualified_at = _NOW - timedelta(minutes=6)
+        rows.append(chain_a_row)
+        for idx, (sid, sub) in enumerate(zip(crowd_ids, crowd_subs, strict=True)):
+            row = _row(sub, sid)
+            row.qualified_at = _NOW - timedelta(hours=5 - idx)
+            rows.append(row)
+        session.add_all(rows)
+        await session.flush()
+        r500, v500 = _round(
+            500,
+            _NOW - timedelta(hours=2),
+            [
+                (f"c{i}", top_ids[i], top_subs[i], 0.95 - i * 0.05, True)
+                for i in range(5)
+            ]
+            + [
+                (
+                    f"c{5 + i}",
+                    extra_scored_ids[i],
+                    extra_scored_subs[i],
+                    0.50 - i * 0.05,
+                    False,
+                )
+                for i in range(3)
+            ],
+        )
+        session.add(r500)
+        await session.flush()
+        session.add_all(v500)
+
+    # Before Round 501 scores: top-0 (direct upgrade) stays on the ledger with
+    # grace, while top-1 (chained upload) is dropped immediately.
+    before_entries = await _ledger(session_maker)
+    before_ids = {e.submission_id for e in before_entries}
+    assert top_ids[0] in before_ids
+    assert top_ids[1] not in before_ids
+
+    # Round 501 column selection seats top-0's direct upgrade A immediately
+    # despite 4 earlier-qualified challengers, and does NOT prioritize top-1's
+    # chained upload.
+    async with session_maker() as session:
+        selection = await select_round_columns(session, _SETTINGS)
+    seated_ids = [UUID(c["submission_id"]) for c in selection.columns]
+    assert len(seated_ids) == 8
+    assert upgrade_id in seated_ids
+    assert chain_a_id not in seated_ids
+
+    # Score Round 501 with A scoring 0.88: A seamlessly replaces S on the ledger.
+    async with session_maker() as session, session.begin():
+        r501, v501 = _round(
+            501,
+            _NOW - timedelta(minutes=1),
+            [("c0", upgrade_id, upgrade_sub, 0.88, False)],
+        )
+        session.add(r501)
+        await session.flush()
+        session.add_all(v501)
+        up_row_db = await session.get(GeneratorSubmission, upgrade_id)
+        assert up_row_db is not None
+        up_row_db.round_score = 0.88
+        up_row_db.round_scored_index = 501
+
+    after_entries = await _ledger(session_maker)
+    top0_entries = [e for e in after_entries if e.miner_hotkey == "5Top0"]
+    assert [(e.submission_id, e.round_index, e.score) for e in top0_entries] == [
+        (upgrade_id, 501, pytest.approx(0.88))
+    ]
+
+
+async def test_multi_hotkey_owner_cannot_roll_back_to_older_hotkey_score(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """When an owner's latest scored hotkey loses superseded grace (or is
+    rejected), the owner cannot roll back to an older hotkey's higher score."""
+    # Owner A: H1 has active S1 (0.99 in R600), H2 has M2 (0.05 in R601)
+    # whose grace is killed by chaining M2 -> M3 -> M4.
+    s1_id, m2_id, m3_id, m4_id = uuid4(), uuid4(), uuid4(), uuid4()
+    s1 = _Sub("mh-s1", "coldkey:multiA", "5MultiA1", submitted_hours_ago=48)
+    m2 = _Sub(
+        "mh-m2",
+        "coldkey:multiA",
+        "5MultiA2",
+        status="superseded",
+        submitted_hours_ago=24,
+        status_reason=f"superseded by {m3_id}",
+    )
+    m3 = _Sub(
+        "mh-m3",
+        "coldkey:multiA",
+        "5MultiA2",
+        status="superseded",
+        submitted_hours_ago=12,
+        status_reason=f"superseded by {m4_id}",
+    )
+    m4 = _Sub("mh-m4", "coldkey:multiA", "5MultiA2", submitted_hours_ago=1)
+
+    # Owner B: H1 has superseded B1 (0.98 in R600, direct upgrade B1 -> B1a),
+    # H2 had B2 scored in R601 (0.04) and then operator-rejected.
+    b1_id, b1a_id, b2_id = uuid4(), uuid4(), uuid4()
+    b1 = _Sub(
+        "mh-b1",
+        "coldkey:multiB",
+        "5MultiB1",
+        status="superseded",
+        submitted_hours_ago=48,
+        status_reason=f"superseded by {b1a_id}",
+    )
+    b1a = _Sub("mh-b1a", "coldkey:multiB", "5MultiB1", submitted_hours_ago=2)
+    b2 = _Sub(
+        "mh-b2",
+        "coldkey:multiB",
+        "5MultiB2",
+        status="rejected",
+        submitted_hours_ago=24,
+        status_reason="operator_rejected: cheating",
+    )
+
+    peer_id = uuid4()
+    peer = _Sub("mh-peer", "coldkey:peerM", "5PeerM", submitted_hours_ago=48)
+
+    async with session_maker() as session, session.begin():
+        session.add_all(
+            [
+                _row(s1, s1_id),
+                _row(m2, m2_id),
+                _row(m3, m3_id),
+                _row(m4, m4_id),
+                _row(b1, b1_id),
+                _row(b1a, b1a_id),
+                _row(b2, b2_id),
+                _row(peer, peer_id),
+            ]
+        )
+        await session.flush()
+        r600, v600 = _round(
+            600,
+            _NOW - timedelta(hours=4),
+            [
+                ("c0", s1_id, s1, 0.99, True),
+                ("c1", b1_id, b1, 0.98, True),
+                ("c2", peer_id, peer, 0.50, True),
+            ],
+        )
+        r601, v601 = _round(
+            601,
+            _NOW - timedelta(hours=1),
+            [
+                ("c0", m2_id, m2, 0.05, True),
+                ("c1", b2_id, b2, 0.04, True),
+                ("c2", peer_id, peer, 0.51, True),
+            ],
+        )
+        session.add_all([r600, r601])
+        await session.flush()
+        session.add_all(v600 + v601)
+
+    entries = await _ledger(session_maker)
+    assert [e.submission_id for e in entries] == [peer_id]
