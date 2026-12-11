@@ -2958,6 +2958,7 @@ def _oracle_heartbeat(*, full_memory: bool, oracle: bool = True) -> Any:
     from ditto.tests.db.queries.test_benchmark_rollout import _heartbeat
 
     heartbeat = _heartbeat("5Oracle", datetime.now(UTC), versions=[13, 18])
+    assert heartbeat.capabilities is not None
     scorer = heartbeat.capabilities["scorer_benchmarks"]
     scorer["generator_rounds"] = True
     if oracle:
