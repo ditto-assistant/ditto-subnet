@@ -397,6 +397,13 @@ opens, once it is scored or void.
     counts. The secret and season seed appear only once a season is revealed.
   - `list_dueling_slices` lists slice preparations (one per season and run
     seed) with status, attempts, latency and digests, never the bytes.
+  - `list_generator_source_releases` lists one row per paid or pinned miner
+    generator (neither: no row, the source stays private) with
+    `release_reason` (`pinned`, `paid`, `pinned_and_paid`), `first_paid_at`,
+    both clocks (`pinned_release_at`, `paid_release_at`), `release_at` (the
+    earlier) and its `release_basis`, and status (`held` = paid but rejected or
+    copy-held, so no paid clock runs). Miners read the same clocks at public
+    `GET /public/dueling/generator-sources`.
   - `list_generator_promotion_candidates` returns discriminating round cases.
   - `get_generator_board` returns the ledger validators fold.
 - **Writes (`backroom:write`, actor recorded):**

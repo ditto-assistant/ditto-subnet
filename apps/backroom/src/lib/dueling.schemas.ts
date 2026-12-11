@@ -185,11 +185,12 @@ export const duelingSlicesSchema = z.object({
   latency_p95_seconds: z.number().nullable(),
 })
 
-// Each pinned generator's source release (bench v16+): release_at =
-// max(reveal of the first season that pinned it, close of the first season that
-// pinned it + embargo_hours); released once due while the policy publishes.
+// Each paid or pinned generator's source release: pinned_release_at =
+// max(reveal of the first season that pinned it, its close + embargo_hours),
+// paid_release_at = first_paid_at + embargo_hours, release_at = the earlier;
+// released once due while the policy publishes. Neither paid nor pinned: no row.
 export const generatorSourceReleaseStatus = z.enum([
-  'waiting_close', 'waiting_reveal', 'embargoed', 'due', 'withheld', 'released',
+  'waiting_close', 'waiting_reveal', 'held', 'embargoed', 'due', 'withheld', 'released',
 ])
 
 export const generatorSourceReleasesSchema = z.object({
@@ -199,13 +200,19 @@ export const generatorSourceReleasesSchema = z.object({
     owner_key: z.string(),
     tree_sha256: z.string(),
     source_sha256: z.string(),
-    bench_version: z.number().int(),
-    first_season_id: uuid,
-    last_season_id: uuid,
+    release_reason: z.enum(['pinned', 'paid', 'pinned_and_paid']).optional().default('pinned'),
+    release_basis: z.enum(['pinned', 'paid']).nullable().optional().default(null),
+    bench_version: z.number().int().nullable(),
+    first_season_id: uuid.nullable(),
+    last_season_id: uuid.nullable(),
     seasons: z.number().int(),
     first_closed_at: nullableString,
     first_revealed_at: nullableString.optional().default(null),
     last_revealed_at: nullableString,
+    first_paid_at: nullableString.optional().default(null),
+    first_paid_round_index: z.number().int().nullable().optional().default(null),
+    pinned_release_at: nullableString.optional().default(null),
+    paid_release_at: nullableString.optional().default(null),
     embargo_hours: z.number().int(),
     disclosure: z.string(),
     release_at: nullableString,
