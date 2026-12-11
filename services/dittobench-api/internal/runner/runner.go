@@ -129,6 +129,14 @@ func clientFor(ctx context.Context) *http.Client {
 // scored, and dueling runs always ignore it.
 const MemoryOnlyOracleCapability = "memory_only_oracle_v1"
 
+// FullMemoryReadCapability is advertised on GET /health by a memory-only
+// frontier oracle harness whose model reads every seeded record, with no
+// question-ranked window deciding what it sees (oracle contract v2). The
+// earlier reference harness answered over-budget memory from a BM25-over-
+// question window a generator could predict; a memory-only oracle harness
+// without this capability is refused (see generator_round.go).
+const FullMemoryReadCapability = "full_memory_read_v1"
+
 // Health probes <harnessURL>/health and returns nil on a 2xx response.
 func Health(ctx context.Context, harnessURL string) error {
 	_, err := HealthCapabilities(ctx, harnessURL)

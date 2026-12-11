@@ -2,6 +2,25 @@
 
 <!-- version list -->
 
+## v0.533.0 (2026-12-11)
+
+### Bug Fixes
+
+- **backroom**: Page get_generator_round_dataset by byte offset
+  ([#3735](https://github.com/ditto-assistant/ditto-subnet/pull/3735),
+  [`7fa05e9`](https://github.com/ditto-assistant/ditto-subnet/commit/7fa05e9a7fdf62a6b40e4a9836961b6519b534d7))
+
+- **generator-frontier**: Give the frontier oracle the panel's full memory
+  ([#3736](https://github.com/ditto-assistant/ditto-subnet/pull/3736),
+  [`534344f`](https://github.com/ditto-assistant/ditto-subnet/commit/534344fc7b0e3ae3786f79882bc38263d9c3a0d5))
+
+### Features
+
+- **platform**: Release paid generators' source after the embargo, not only pinned ones
+  ([#3745](https://github.com/ditto-assistant/ditto-subnet/pull/3745),
+  [`a1eebb6`](https://github.com/ditto-assistant/ditto-subnet/commit/a1eebb695d933e27403525ba8c8ae88a6999c45a))
+
+
 ## v0.532.0 (2026-12-10)
 
 ### Bug Fixes

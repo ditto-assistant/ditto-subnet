@@ -23,7 +23,9 @@ The full design is in
    `GenerateRequest` (a secret seed, your hotkey, and a case count) on stdin
    and writes a **challenge pack** to stdout. A pack is a memory haystack
    (conversation pairs across seeding waves) plus questions with deterministic
-   gold answers. You upload the module source, and Platform keeps it private.
+   gold answers. You upload the module source, and Platform keeps it private
+   unless the generator is paid or pinned (see "When your source becomes
+   public" below).
 2. **The scorer qualifies it, offline.** The scorer builds your module with a
    pinned Go toolchain and runs it with:
    - no network and no model
@@ -269,8 +271,31 @@ go run ./cmd/challenge rehearse -dir ../../miners/dittobench-generator-starter-k
 Every starter kit is improved continuously. An improvement learned from a
 miner's submission ships here only after that submission's source has been
 made public under the subnet's source-disclosure policy (Backroom
-`get_source_release_policy`). Generator source has no public release path yet,
-so nothing derived from a miner generator ships in this kit until it does.
+`get_source_release_policy`). For a generator that means it was paid or pinned
+and its embargo has run out (below).
+
+### When your source becomes public
+
+If your generator is **paid or pinned**, its exact uploaded archive is
+published after the source release embargo (48 hours by default). If it is
+neither, it stays private.
+
+- **Paid:** a ledger epoch paid it generator weight. The generator ledger pays
+  each owner for its most recently scored round column, so this includes a
+  version you have since superseded.
+- **Pinned:** it held a column in a dueling season.
+- `release_at` is the earlier of `first_paid_at + embargo_hours` and
+  `max(first pinning season's reveal, its close + embargo_hours)`, but never
+  less than `embargo_hours` after your countdown first appeared: every
+  release gets at least a 48-hour public notice (`release_basis` reads
+  `notice` when that is what sets `release_at`).
+
+See your countdown at `GET https://dittobench.ai/api/v1/public/dueling/generator-sources?miner_hotkey=<hotkey>`
+(`release_reason`, `first_paid_at`, `release_at`, `released_at`). A rejected or
+copy-held generator gets no paid clock while it stays so. Published source is
+never recalled. The full rule is in
+[dueling-bench.md](../../research/dittobench-datagen/docs/dueling-bench.md),
+"Delayed reproducibility (decided)".
 
 ## Rehearse against agents locally
 
@@ -337,9 +362,11 @@ The four starter families are:
 - **Go past the panel, not past the evidence.** A case every agent fails
   still pays if it is valid. Make it hard through retrieval and resolution
   (supersession, joins, interference), keep the cited evidence complete, and
-  declare your real competitors in `distractor_answers` so the oracle sees
-  them. `challenge.OracleContext(pack, caseID)` shows you exactly what the
-  oracle will read.
+  declare your real competitors in `distractor_answers`. The frontier oracle
+  reads the same memory the panel does (`challenge.OraclePack`), so the only
+  way to earn frontier credit is a case a strong harness can solve from that
+  memory. Modelling the oracle's retrieval to steer what it sees is grounds
+  for an operator reject.
 - **Fill a wide space.** A family that can only produce a few distinct cases
   repeats itself across seeds and rounds, and repeats are duplicates.
 - **Measure, then keep what splits.** Rehearse against agents, read the

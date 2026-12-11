@@ -387,8 +387,11 @@ opens, once it is scored or void.
     - the scored matrix;
     - what a round opened now would freeze, and every blocker;
     - the round driver's last tick.
-  - `get_generator_round_dataset` (`backroom:artifact:read`) downloads a
-    closed round's exact dataset to reproduce it.
+  - `get_generator_round_dataset` (`backroom:artifact:read`) pages a closed
+    round's exact dataset bytes to reproduce it. A whole dataset (5.4 MB for
+    an 8-column round) exceeds one MCP tool result (1 MiB), so each call
+    returns at most 512 KiB from `offset` with `next_offset`; concatenate the
+    decoded chunks until `next_offset` is null and check `dataset_sha256`.
   - `get_dueling_season` reads the dueling bench (bench v16+) seasons: the
     target version (shadow while only rolling out) and why no season can
     open; the open, committed and recent seasons; or one season by id with
@@ -397,6 +400,16 @@ opens, once it is scored or void.
     counts. The secret and season seed appear only once a season is revealed.
   - `list_dueling_slices` lists slice preparations (one per season and run
     seed) with status, attempts, latency and digests, never the bytes.
+  - `list_generator_source_releases` lists one row per paid or pinned miner
+    generator (neither: no row, the source stays private) with
+    `release_reason` (`pinned`, `paid`, `pinned_and_paid`), `first_paid_at`,
+    both clocks (`pinned_release_at`, `paid_release_at`), the notice clock
+    (`notice_release_at` = `created_at` + embargo), `release_at` (the earlier
+    of pinned and paid, never before the notice clock: no source goes public
+    less than the embargo after its countdown first appeared) and its
+    `release_basis` (`pinned`, `paid` or `notice`), and status (`held` = paid
+    but rejected or copy-held, so no paid clock runs). Miners read the same clocks at public
+    `GET /public/dueling/generator-sources`.
   - `list_generator_promotion_candidates` returns discriminating round cases.
   - `get_generator_board` returns the ledger validators fold.
 - **Writes (`backroom:write`, actor recorded):**
@@ -422,9 +435,10 @@ opens, once it is scored or void.
     `unsolved`, but every agent failing a case does not prove it broken.
     With `frontier_weight > 0` and `frontier_oracle_agent_id` set, a scored
     round's unsolved miner-column cases go to the frontier oracle (that
-    reference agent, answering each case from a bounded context derived from
-    its answer key) on a validator whose scorer runs
-    `generator-frontier-oracle-v1`. Cases it passes are attested, and each
+    reference agent, seeded with the column's whole memory exactly as the
+    panel was) on a validator whose scorer runs
+    `generator-frontier-oracle-v1` with the full-memory oracle contract
+    (`generator_frontier_oracle_full_memory`). Cases it passes are attested, and each
     column's secret-seed audit sample waits for a ruling.
     `list_generator_frontier_audits` is the queue and
     `get_generator_round_frontier` the round's lane (candidates, oracle
