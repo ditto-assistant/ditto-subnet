@@ -156,6 +156,9 @@ func withHiddenDecoy(t *testing.T, p Pack, caseIdx int, pairID, response string)
 		if w.UserID != c.UserID || wi > c.RunAfterWave {
 			continue
 		}
+		if len(w.Pairs) == 0 {
+			t.Fatalf("case %q visible wave %d has no pairs", c.ID, wi)
+		}
 		decoy := protocol.MemoryPair{
 			PairID:    pairID,
 			SessionID: "decoy",

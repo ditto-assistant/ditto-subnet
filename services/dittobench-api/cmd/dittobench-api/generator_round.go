@@ -294,13 +294,19 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 	}
 	memoryOnlyOracle := false
 	if oracle {
-		if caps, capErr := runner.HealthCapabilities(ctx, handle.BaseURL); capErr == nil {
-			memoryOnlyOracle = slices.Contains(caps, runner.MemoryOnlyOracleCapability)
-			if windowedOracleHarness(caps) {
-				s.store.Fail(runID, "frontier oracle harness is memory-only but does not advertise "+
-					runner.FullMemoryReadCapability+": it may answer from a question-ranked memory window a generator can steer; upload the current reference oracle")
-				return
-			}
+		caps, capErr := runner.HealthCapabilities(ctx, handle.BaseURL)
+		if capErr != nil {
+			// Fail closed: without the capability list nothing proves the
+			// harness reads the full memory.
+			s.store.Fail(runID, "frontier oracle harness health probe failed: cannot confirm "+
+				runner.FullMemoryReadCapability+": "+capErr.Error())
+			return
+		}
+		memoryOnlyOracle = slices.Contains(caps, runner.MemoryOnlyOracleCapability)
+		if windowedOracleHarness(caps) {
+			s.store.Fail(runID, "frontier oracle harness is memory-only but does not advertise "+
+				runner.FullMemoryReadCapability+": it may answer from a question-ranked memory window a generator can steer; upload the current reference oracle")
+			return
 		}
 	}
 

@@ -901,10 +901,10 @@ func TestFailedChunkReadFailsTheRun(t *testing.T) {
 	}
 }
 
-func TestSweepRereadsExcerptsUntilTheyFit(t *testing.T) {
-	// Every record is "relevant", so the first pass's excerpts are as large
-	// as the memory; later passes must still bring the answer prompt inside
-	// the budget.
+func TestSweepFailsWhenExcerptsNeverFit(t *testing.T) {
+	// Every record is "relevant", so no pass shrinks the excerpts. After
+	// maxSweepPasses the run must fail rather than answer from a trimmed,
+	// partial view of the memory.
 	pairs := overBudgetHaystack()
 	for i := range pairs {
 		pairs[i].Prompt = "KEEP " + pairs[i].Prompt
@@ -916,16 +916,12 @@ func TestSweepRereadsExcerptsUntilTheyFit(t *testing.T) {
 	if _, err := oracle.Seed(SeedRequest{UserID: "u", Pairs: pairs}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := oracle.Run(t.Context(), RunRequest{CaseID: "c", BenchVersion: 18, UserID: "u", UserInput: "q"}); err != nil {
-		t.Fatal(err)
+	_, err := oracle.Run(t.Context(), RunRequest{CaseID: "c", BenchVersion: 18, UserID: "u", UserInput: "q"})
+	if err == nil || !strings.Contains(err.Error(), "did not shrink") {
+		t.Fatalf("Run error = %v, want a sweep that never fits to fail", err)
 	}
-	ans := llm.answers[0]
-	block := ans[len("Memory records (chronological order):\n"):strings.LastIndex(ans, "\n\nQuestion:\n")]
-	if len(block) > 4_000 || !utf8.ValidString(block) {
-		t.Fatalf("answer memory block is %d chars (valid utf8=%t), want <= 4,000", len(block), utf8.ValidString(block))
-	}
-	if !strings.Contains(block, "p-399") && !strings.Contains(block, "entry 399") {
-		t.Fatalf("final-pass trim should keep the newest excerpts:\n%s", block[len(block)-200:])
+	if len(llm.answers) != 0 {
+		t.Fatalf("answering call made %d times from a partial memory view", len(llm.answers))
 	}
 }
 

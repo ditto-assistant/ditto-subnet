@@ -583,7 +583,7 @@ func extractionReply(text string) string {
 	if word == "none" {
 		return ""
 	}
-	if rest, ok := strings.CutPrefix(word, "none"); ok && rest != "" && !isLetterOrDigit(rest[0]) {
+	if rest, ok := strings.CutPrefix(word, "none"); ok && rest != "" && !isLetterOrDigit(rest[0]) && !strings.Contains(rest, "[") {
 		return ""
 	}
 	return text
@@ -962,7 +962,7 @@ func (o *Oracle) Run(ctx context.Context, req RunRequest) (RunResponse, error) {
 	meter := &runMeter{}
 	defer func() {
 		if meter.wasDispatched() {
-			o.limiter.Reconcile(estimated, meter.total())
+			o.limiter.Reconcile(estimated, meter.settled(estimated))
 		} else {
 			o.limiter.RefundPreDispatch(estimated)
 		}
@@ -996,19 +996,15 @@ func (o *Oracle) Run(ctx context.Context, req RunRequest) (RunResponse, error) {
 // chronological chunks of at most MaxContextChars, has the model copy the
 // records relevant to the question out of every chunk, and keeps the excerpts
 // in chunk order. Passes repeat over the excerpts until they fit; after
-// maxSweepPasses the newest excerpts that fit are kept.
+// maxSweepPasses the run fails rather than answer from a partial view.
 func (o *Oracle) sweep(ctx context.Context, endpoint, caseID, question string, records []string, meter *runMeter) (string, error) {
 	maxChars := o.cfg.MaxContextChars
 	items := records
 	for pass := 0; joinedLen(items) > maxChars; pass++ {
 		if pass == maxSweepPasses {
-			for len(items) > 1 && joinedLen(items) > maxChars {
-				items = items[1:]
-			}
-			if len(items) == 1 {
-				items = []string{truncateUTF8(items[0], maxChars)}
-			}
-			break
+			// Answering from a trimmed view would leave part of the memory
+			// unseen: fail the run like an unread chunk does.
+			return "", fmt.Errorf("memory sweep did not shrink below %d chars after %d passes", maxChars, maxSweepPasses)
 		}
 		chunks := chunkRecords(items, maxChars)
 		replies, err := o.readChunks(ctx, endpoint, caseID, question, chunks, meter)
@@ -1088,6 +1084,11 @@ func (o *Oracle) chat(ctx context.Context, endpoint, caseID, system, user string
 	}
 	completion, dispatched, err := o.callChatWithRetry(ctx, endpoint, caseID, payload)
 	meter.record(dispatched, completion.Usage.PromptTokens, completion.Usage.CompletionTokens)
+	if dispatched && err != nil && completion.Usage.PromptTokens == 0 && completion.Usage.CompletionTokens == 0 {
+		// The provider may have billed a call whose usage we never saw:
+		// keep the run's reservation rather than reconciling it as free.
+		meter.markUsageUnknown()
+	}
 	if err != nil {
 		return "", err
 	}
@@ -1104,10 +1105,30 @@ func estimateTokens(system string, memoryChars int, question string) int64 {
 
 // runMeter accumulates one /run's provider usage across its calls.
 type runMeter struct {
-	mu         sync.Mutex
-	dispatched bool
-	prompt     int64
-	output     int64
+	mu           sync.Mutex
+	dispatched   bool
+	usageUnknown bool
+	prompt       int64
+	output       int64
+}
+
+func (m *runMeter) markUsageUnknown() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.usageUnknown = true
+}
+
+// settled is the usage to reconcile a run's reservation against: the metered
+// total, or at least the whole reservation when a dispatched call's usage is
+// unknown.
+func (m *runMeter) settled(reserved int64) int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	total := m.prompt + m.output
+	if m.usageUnknown && total < reserved {
+		return reserved
+	}
+	return total
 }
 
 func (m *runMeter) record(dispatched bool, prompt, output int64) {

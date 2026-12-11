@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 )
 
@@ -128,7 +129,30 @@ func OraclePack(p Pack, caseIDs []string) (Pack, error) {
 			return Pack{}, fmt.Errorf("oracle case %q is not a distinct pack case", id)
 		}
 		seen[id] = true
-		out.Cases = append(out.Cases, c)
+		out.Cases = append(out.Cases, cloneCase(c))
 	}
 	return out, nil
+}
+
+// cloneCase copies a case's slice fields so an oracle pack never shares
+// backing arrays with its source pack.
+func cloneCase(c Case) Case {
+	c.EvidencePairIDs = slices.Clone(c.EvidencePairIDs)
+	c.AnswerItems = slices.Clone(c.AnswerItems)
+	c.AnswerItemKinds = slices.Clone(c.AnswerItemKinds)
+	if c.AnswerItemAcceptAny != nil {
+		accept := make([][]string, len(c.AnswerItemAcceptAny))
+		for i, a := range c.AnswerItemAcceptAny {
+			accept[i] = slices.Clone(a)
+		}
+		c.AnswerItemAcceptAny = accept
+	}
+	c.AcceptAny = slices.Clone(c.AcceptAny)
+	c.DistractorAnswers = slices.Clone(c.DistractorAnswers)
+	c.DumpGuard = slices.Clone(c.DumpGuard)
+	c.GroundingTokens = slices.Clone(c.GroundingTokens)
+	c.SlotLexicon = slices.Clone(c.SlotLexicon)
+	c.WritingProtected = slices.Clone(c.WritingProtected)
+	c.Claims = slices.Clone(c.Claims)
+	return c
 }
