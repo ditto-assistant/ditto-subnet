@@ -55,7 +55,6 @@ from ditto.api_server.payment_verifier import (
     PaymentSignerMismatch,
     PaymentVerifierError,
 )
-from ditto.api_server.pool_saturation import POOL_TIMEOUTS
 from ditto.api_server.pricing import (
     MalformedPriceError,
     OracleUnreachableError,
@@ -595,7 +594,6 @@ def register_exception_handlers(app: FastAPI) -> None:
             getattr(_request.state, "request_id", request_id_var.get())
         )
         try:
-            POOL_TIMEOUTS.observe(_exc)
             logger.exception("unhandled exception in request handler")
             return envelope_response(500, ERROR_CODE_UNHANDLED, "internal server error")
         finally:

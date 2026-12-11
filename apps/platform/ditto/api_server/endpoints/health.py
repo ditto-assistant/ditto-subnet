@@ -21,7 +21,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ditto.api_models import HealthResponse
 from ditto.api_server import revision
 from ditto.api_server.dependencies import get_chain_client, get_session
-from ditto.api_server.pool_saturation import POOL_TIMEOUTS
 from ditto.chain import ChainClient, ChainError
 
 DepStatus = Literal["ok", "down"]
@@ -52,7 +51,6 @@ async def health(
     try:
         await session.execute(text("SELECT 1"))
     except SQLAlchemyError as e:
-        POOL_TIMEOUTS.observe(e)
         # Plain string, no exc_info: Prometheus scrape rate would flood
         # logs with full tracebacks if a dep flickers.
         logger.warning(f"health probe: db unreachable: {e}")

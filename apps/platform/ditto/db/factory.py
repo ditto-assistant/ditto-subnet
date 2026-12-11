@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import (
 
 from ditto.db.config import parse_postgres_config_from_env
 from ditto.db.errors import DatabaseConnectionError
+from ditto.db.pool_saturation import ObservedQueuePool
 
 if TYPE_CHECKING:
     from ditto.db.config import PostgresConfig
@@ -37,6 +38,9 @@ def create_db_engine(config: PostgresConfig | None = None) -> AsyncEngine:
             config.async_dsn,
             pool_size=config.pool_min_size,
             max_overflow=max(config.pool_max_size - config.pool_min_size, 0),
+            # The default async queue pool, recording each checkout timeout
+            # for the Backroom saturation read (SN-531).
+            poolclass=ObservedQueuePool,
             pool_pre_ping=True,
             # Private datasets and custody material must not become SQL bind
             # parameters in application diagnostics.

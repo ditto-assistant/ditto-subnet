@@ -50,6 +50,9 @@ if [[ "${1:-}" == "--file" ]]; then
         image-cleanup) log_path="$LOG_DIR/ditto-image-cleanup.err.log" ;;
         # Caddy's JSON access log: client IP, user agent, host, status and
         # duration per request. Rolled at 50 MiB, so the live file is bounded.
+        # Owned by caddy, and the managed %ditto sudoers policy grants no
+        # command as caddy, so this mode needs an OS Login admin account and
+        # runs one fixed `tail` as caddy (no shell). tail only.
         caddy)
             log_path="/opt/ditto/logs/caddy/platform.log"
             log_user="caddy"
@@ -65,9 +68,17 @@ tail)
     lines="${2:-200}"
     [[ "$lines" =~ ^[0-9]+$ ]] && (( lines >= 1 && lines <= 2000 )) || {
         echo "error: tail lines must be 1-2000" >&2; exit 2; }
-    remote_command="sudo -n -u $log_user bash -c 'tail -n $lines $log_path'"
+    if [[ "$log_user" == "caddy" ]]; then
+        remote_command="sudo -n -u caddy /usr/bin/tail -n $lines $log_path || { echo 'error: --file caddy needs sudo as caddy (an OS Login admin account); the managed %ditto policy does not grant it' >&2; exit 1; }"
+    else
+        remote_command="sudo -n -u $log_user bash -c 'tail -n $lines $log_path'"
+    fi
     ;;
 grep)
+    if [[ "$log_user" == "caddy" ]]; then
+        echo "error: --file caddy supports tail only (the access log is bounded); aggregate locally" >&2
+        exit 2
+    fi
     pattern="${2:-}"
     [[ -n "$pattern" ]] || { usage; exit 2; }
     if [[ "$pattern" == *$'\n'* ]]; then

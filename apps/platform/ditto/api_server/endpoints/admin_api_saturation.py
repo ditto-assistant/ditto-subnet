@@ -25,7 +25,7 @@ from ditto.api_models.api_saturation import (
 )
 from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.api_server.middleware.public_read_admission import PublicReadAdmission
-from ditto.api_server.pool_saturation import POOL_TIMEOUTS
+from ditto.db.pool_saturation import POOL_TIMEOUTS
 
 router = APIRouter(tags=["admin"])
 AdminDep = Annotated[None, Depends(require_admin)]

@@ -4,15 +4,18 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import httpx
+import pytest
 from fastapi import FastAPI
 from prometheus_client import REGISTRY
-from sqlalchemy.exc import OperationalError
-from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.util import greenlet_spawn
 
 from ditto.api_server import create_api_server
-from ditto.api_server.pool_saturation import PoolTimeoutRecord
+from ditto.db.factory import create_db_engine
+from ditto.db.pool_saturation import POOL_TIMEOUTS, ObservedQueuePool, PoolTimeoutRecord
 from ditto.tests.api_server.conftest import make_api_server_config
 
 TOKEN = "admin-test-token"
@@ -77,32 +80,53 @@ class TestApiSaturationRead:
         assert response.status_code == 401
 
 
+class TestObservedQueuePool:
+    """Checkout timeouts are recorded at the pool, so a handler or background
+    loop that catches ``SQLAlchemyError`` and degrades still counts."""
+
+    async def test_a_checkout_timeout_is_recorded_once_even_when_caught(
+        self,
+    ) -> None:
+        before_total = POOL_TIMEOUTS.snapshot().total
+        before_metric = (
+            REGISTRY.get_sample_value("ditto_db_pool_checkout_timeouts_total") or 0.0
+        )
+        pool = ObservedQueuePool(
+            creator=MagicMock, pool_size=1, max_overflow=0, timeout=0.01
+        )
+        held = await greenlet_spawn(pool.connect)
+        try:
+            # A route that swallows SQLAlchemyError, like a degraded public read.
+            with pytest.raises(SQLAlchemyError):
+                await greenlet_spawn(pool.connect)
+        finally:
+            await greenlet_spawn(held.close)
+        assert POOL_TIMEOUTS.snapshot().total == before_total + 1
+        assert POOL_TIMEOUTS.snapshot().last_at is not None
+        assert REGISTRY.get_sample_value(
+            "ditto_db_pool_checkout_timeouts_total"
+        ) == pytest.approx(before_metric + 1)
+
+        # A free slot is an ordinary checkout and records nothing.
+        again = await greenlet_spawn(pool.connect)
+        await greenlet_spawn(again.close)
+        assert POOL_TIMEOUTS.snapshot().total == before_total + 1
+
+    def test_the_engine_uses_the_observed_pool(self) -> None:
+        engine = create_db_engine(make_api_server_config().postgres)
+        assert isinstance(engine.pool, ObservedQueuePool)
+
+
 class TestPoolTimeoutRecord:
-    def test_records_pool_timeouts_directly_or_wrapped(self) -> None:
+    def test_record_keeps_first_and_last(self) -> None:
         moments = iter(
             datetime(2026, 12, 10, 23, 30, tzinfo=UTC) + timedelta(seconds=s)
             for s in range(10)
         )
         record = PoolTimeoutRecord(clock=lambda: next(moments))
-        before = (
-            REGISTRY.get_sample_value("ditto_db_pool_checkout_timeouts_total") or 0.0
-        )
-
-        assert record.observe(PoolTimeoutError("QueuePool limit of size 5 overflow 25"))
-        try:
-            try:
-                raise PoolTimeoutError("QueuePool limit reached")
-            except PoolTimeoutError as inner:
-                raise RuntimeError("handler failed") from inner
-        except RuntimeError as wrapped:
-            assert record.observe(wrapped)
-        assert not record.observe(
-            OperationalError("SELECT 1", {}, Exception("connection refused"))
-        )
-
+        record.record()
+        record.record()
         snapshot = record.snapshot()
         assert snapshot.total == 2
         assert snapshot.first_at == datetime(2026, 12, 10, 23, 30, 1, tzinfo=UTC)
         assert snapshot.last_at == datetime(2026, 12, 10, 23, 30, 2, tzinfo=UTC)
-        after = REGISTRY.get_sample_value("ditto_db_pool_checkout_timeouts_total")
-        assert after == before + 2

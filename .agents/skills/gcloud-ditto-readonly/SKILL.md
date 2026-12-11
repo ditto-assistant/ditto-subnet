@@ -70,9 +70,12 @@ unrotated — never cat it; use the bounded script.
 .agents/skills/gcloud-ditto-readonly/scripts/read_platform_logs.sh --file caddy tail 2000
 ```
 
-`--file caddy` reads Caddy's JSON access log (as the `caddy` user), which is
-the only place that records the client IP (`Cf-Connecting-Ip` behind
-Cloudflare), user agent, host and duration of each request. Use it to
+`--file caddy` (tail only, at most 2000 lines) reads Caddy's JSON access log,
+which is the only place that records the client IP (`Cf-Connecting-Ip` behind
+Cloudflare), user agent, host and duration of each request. It runs one fixed
+`tail` as the `caddy` user. The managed `%ditto` sudoers policy does not grant
+that, so the mode needs an OS Login admin account and otherwise exits with a
+clear error. Use it to
 attribute load: SN-531's outage was a crawler identified only from this file.
 Aggregate locally; never paste raw lines, which carry client IPs.
 
