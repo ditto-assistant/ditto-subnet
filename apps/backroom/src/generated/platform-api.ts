@@ -68244,6 +68244,7 @@ export interface operations {
             query?: {
                 limit?: number;
                 offset?: number;
+                event_id?: string | null;
                 run_id?: string | null;
                 kind?: ("observation" | "decision" | "miner_reply" | "issue_filed" | "job_dispatched" | "review_requested" | "skipped" | "error") | null;
                 agent_id?: string | null;
