@@ -1879,7 +1879,7 @@ class TestDuelingReveal:
                 *(season.columns or [])[1:],
             ]
             notes = await sync_generator_source_releases(session, now=now)
-        assert notes == [f"generator {miner.submission_id}: source released"]
+        assert notes == [f"generator {miner.submission_id}: source released (pinned)"]
 
         base = "/api/v1/public/dueling"
         # An unrevealed season is not public at all.
@@ -2215,7 +2215,9 @@ class TestDuelingReveal:
             await session.flush()
             notes = await sync_generator_source_releases(session, now=later)
 
-        assert notes == [f"generator {repinned.submission_id}: source released"]
+        assert notes == [
+            f"generator {repinned.submission_id}: source released (pinned)"
+        ]
 
         # Admin status is now `released`, even though last_revealed_at is still None.
         board_after = (

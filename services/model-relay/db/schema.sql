@@ -5404,9 +5404,9 @@ CREATE TABLE public.generator_source_releases (
     owner_key text NOT NULL,
     tree_sha256 text NOT NULL,
     source_sha256 text NOT NULL,
-    bench_version integer NOT NULL,
-    first_season_id uuid NOT NULL,
-    last_season_id uuid NOT NULL,
+    bench_version integer,
+    first_season_id uuid,
+    last_season_id uuid,
     seasons integer NOT NULL,
     first_closed_at timestamp with time zone,
     last_revealed_at timestamp with time zone,
@@ -5417,9 +5417,17 @@ CREATE TABLE public.generator_source_releases (
     scorer_version text,
     updated_at timestamp with time zone NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_generator_source_releases_generator_source_releases__2ae6 CHECK ((bench_version >= 16)),
-    CONSTRAINT ck_generator_source_releases_generator_source_releases__507b CHECK (((seasons >= 1) AND (embargo_hours >= 0))),
-    CONSTRAINT ck_generator_source_releases_generator_source_releases__5544 CHECK (((released_at IS NULL) OR (release_at IS NOT NULL)))
+    release_reason text DEFAULT 'pinned'::text NOT NULL,
+    first_paid_at timestamp with time zone,
+    first_paid_round_index bigint,
+    pinned_release_at timestamp with time zone,
+    paid_release_at timestamp with time zone,
+    CONSTRAINT ck_generator_source_releases_bench_floor CHECK (((bench_version IS NULL) OR (bench_version >= 16))),
+    CONSTRAINT ck_generator_source_releases_counts_check CHECK (((seasons >= 0) AND (embargo_hours >= 0))),
+    CONSTRAINT ck_generator_source_releases_generator_source_releases__5544 CHECK (((released_at IS NULL) OR (release_at IS NOT NULL))),
+    CONSTRAINT ck_generator_source_releases_paid_round_check CHECK (((first_paid_round_index IS NULL) OR (first_paid_round_index >= 0))),
+    CONSTRAINT ck_generator_source_releases_reason_check CHECK ((release_reason = ANY (ARRAY['pinned'::text, 'paid'::text, 'pinned_and_paid'::text]))),
+    CONSTRAINT ck_generator_source_releases_reason_shape CHECK ((((release_reason = 'paid'::text) AND (first_season_id IS NULL) AND (last_season_id IS NULL) AND (bench_version IS NULL) AND (seasons = 0) AND (first_paid_at IS NOT NULL)) OR ((release_reason = 'pinned'::text) AND (first_season_id IS NOT NULL) AND (last_season_id IS NOT NULL) AND (bench_version IS NOT NULL) AND (seasons >= 1)) OR ((release_reason = 'pinned_and_paid'::text) AND (first_season_id IS NOT NULL) AND (last_season_id IS NOT NULL) AND (bench_version IS NOT NULL) AND (seasons >= 1) AND (first_paid_at IS NOT NULL))))
 );
 
 

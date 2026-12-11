@@ -11,11 +11,16 @@ revealed, anyone can rebuild any of its slices byte for byte with
 - ``GET /public/dueling/seasons/{season_id}/slices``: its slices, each with
   ``run_seed``, ``slice_sha256`` and the exact ``-pins`` JSON (substitution
   and slice seeds included).
+- ``GET /public/dueling/generator-sources``: every paid or pinned generator
+  with a public release clock -- why it is released, both clocks and
+  ``release_at`` -- soonest first, so a miner can see its countdown.
 - ``GET /public/dueling/generator-sources/{submission_id}``: release status.
 - ``GET /public/dueling/generator-sources/{submission_id}/archive``: the exact
-  pinned archive once released (the public default generator always).
+  archive once released (the public default generator always).
 
-Nothing here serves an unrevealed season: 404 until reveal.
+Nothing here serves an unrevealed season: 404 until reveal. A generator pinned
+only in an unrevealed season has no public source status unless it was also
+paid, and then it reads as ``paid`` until the pin's season reveals.
 """
 
 from __future__ import annotations
@@ -36,10 +41,15 @@ from ditto.api_models.dueling import (
     PublicDuelingSlice,
     PublicDuelingSlicePage,
     PublicGeneratorSource,
+    PublicGeneratorSourceList,
 )
 from ditto.api_server.artifact_audit import client_ip, request_detail
 from ditto.api_server.dependencies import get_session
-from ditto.api_server.generator_source_releases import season_pins, slice_pins
+from ditto.api_server.generator_source_releases import (
+    release_reason,
+    season_pins,
+    slice_pins,
+)
 from ditto.db.models import (
     DuelingSeason,
     DuelingSlicePreparation,
@@ -58,6 +68,7 @@ SessionDep = Annotated[AsyncSession, Depends(get_session)]
 _CACHE = "public, max-age=60"
 _MAX_SEASONS = 50
 _MAX_SLICES = 500
+_MAX_SOURCES = 200
 _MAX_RUN_SEED = (1 << 63) - 1
 
 
@@ -72,6 +83,17 @@ def _source_view(
     publishes: bool,
 ) -> PublicGeneratorSource:
     released = release is not None and release.released_at is not None
+    # A pin is public once its first season revealed (its clock is known);
+    # before that the row reads as paid only.
+    pinned_public = release is not None and release.pinned_release_at is not None
+    paid = release is not None and release.first_paid_at is not None
+    reason = release_reason(pinned=pinned_public, paid=paid)
+    basis = None
+    if release is not None and release.release_at is not None:
+        if pinned_public and release.pinned_release_at == release.release_at:
+            basis = "pinned"
+        elif paid and release.paid_release_at == release.release_at:
+            basis = "paid"
     return PublicGeneratorSource(
         submission_id=sub.submission_id,
         miner_hotkey=sub.miner_hotkey,
@@ -79,6 +101,13 @@ def _source_view(
         tree_sha256=sub.tree_sha256,
         source_sha256=sub.source_sha256,
         public_default=bool(sub.public_default),
+        release_reason=reason,
+        release_basis=basis,  # type: ignore[arg-type]
+        first_paid_at=None if release is None else release.first_paid_at,
+        pinned_release_at=(
+            None if release is None or not pinned_public else release.pinned_release_at
+        ),
+        paid_release_at=None if release is None else release.paid_release_at,
         release_at=None if release is None else release.release_at,
         released_at=None if release is None else release.released_at,
         available=bool(sub.public_default) or (released and publishes),
@@ -287,13 +316,75 @@ async def _source(
             or (release.release_at is None and release.released_at is None)
         )
     ):
-        # Only a generator whose first pinning season has revealed (or the
-        # public default) has a public source status; an unrevealed first pin
-        # stays private, while a re-pinned generator whose first season already
+        # Only a generator with a known release clock (its first pinning
+        # season revealed, or it was paid and is not held) or the public
+        # default has a public source status; an unrevealed first pin stays
+        # private, while a re-pinned generator whose first season already
         # revealed remains readable and downloadable once released even while
         # pinned in a later open season.
         raise HTTPException(status_code=404, detail="no dueling source release")
     return sub, release
+
+
+@router.get("/generator-sources", response_model=PublicGeneratorSourceList)
+async def public_generator_sources(
+    response: Response,
+    session: SessionDep,
+    miner_hotkey: Annotated[str | None, Query(max_length=64)] = None,
+    limit: Annotated[int, Query(ge=1, le=_MAX_SOURCES)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> PublicGeneratorSourceList:
+    """Every paid or pinned generator with a public release clock.
+
+    A generator's source goes public after the embargo when it was paid or
+    pinned; one that was neither never appears. Each row says why
+    (``release_reason``), which clock set ``release_at`` and both clocks.
+    Unreleased rows come first, soonest ``release_at`` first; released rows
+    follow, newest release first. Filter by ``miner_hotkey``.
+    """
+    response.headers["Cache-Control"] = _CACHE
+    visible = (
+        GeneratorSourceRelease.release_at.is_not(None)
+        | GeneratorSourceRelease.released_at.is_not(None)
+    ) & (GeneratorSubmission.public_default.is_(False))
+    if miner_hotkey is not None:
+        visible = visible & (GeneratorSourceRelease.miner_hotkey == miner_hotkey)
+    base = select(GeneratorSourceRelease, GeneratorSubmission).join(
+        GeneratorSubmission,
+        GeneratorSubmission.submission_id == GeneratorSourceRelease.submission_id,
+    )
+    total = await session.scalar(
+        select(func.count())
+        .select_from(GeneratorSourceRelease)
+        .join(
+            GeneratorSubmission,
+            GeneratorSubmission.submission_id == GeneratorSourceRelease.submission_id,
+        )
+        .where(visible)
+    )
+    rows = (
+        await session.execute(
+            base.options(defer(GeneratorSubmission.source_bytes))
+            .where(visible)
+            .order_by(
+                GeneratorSourceRelease.released_at.is_not(None),
+                GeneratorSourceRelease.released_at.desc(),
+                GeneratorSourceRelease.release_at.asc(),
+                GeneratorSourceRelease.submission_id,
+            )
+            .offset(offset)
+            .limit(limit)
+        )
+    ).all()
+    publishes = (await artifact_release_policy(session)).releases_publicly
+    return PublicGeneratorSourceList(
+        total=int(total or 0),
+        offset=offset,
+        limit=limit,
+        sources=[
+            _source_view(sub, release, publishes=publishes) for release, sub in rows
+        ],
+    )
 
 
 @router.get("/generator-sources/{submission_id}", response_model=PublicGeneratorSource)

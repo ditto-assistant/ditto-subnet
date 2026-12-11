@@ -15799,21 +15799,28 @@ class DuelingSlicePreparation(Base):
 
 
 class GeneratorSourceRelease(Base):
-    """When one pinned generator's exact source becomes public (bench v16+).
+    """When one paid or pinned generator's exact source becomes public.
 
-    Every generator that held a column in a dueling season must have its
-    pinned archive published, so anyone can reproduce a revealed slice
-    (``dueling-bench.md`` section 2, "Delayed reproducibility"). One row per
-    pinned submission, recomputed on every season tick:
+    A miner generator's source goes public after the embargo when it was
+    **paid** (earned generator weight in a ledger epoch) or **pinned** (held a
+    column in a bench v16+ dueling season); one that was neither stays
+    private (``dueling-bench.md`` section 2, "Delayed reproducibility";
+    ``generator-competition.md``, "Privacy"). One row per paid or pinned
+    submission, recomputed on every season tick:
 
-    ``release_at = max(revealed_at of the first season that pinned it,
-    closed_at of the first season that pinned it + embargo_hours)``
+    * ``pinned_release_at = max(revealed_at of the first season that pinned
+      it, closed_at of the first season that pinned it + embargo_hours)``
+    * ``paid_release_at = first_paid_at + embargo_hours``
+    * ``release_at`` = the earlier of the two that exist.
 
-    Null while either input is unknown (the first pinning season is still open
-    or not yet revealed). ``released_at`` is set once, the first tick at or
-    after ``release_at`` while the source release policy discloses; a released
-    row never un-releases. The public default generator is already public and
-    never gets a row.
+    ``release_reason`` records why the row exists (``pinned``, ``paid`` or
+    ``pinned_and_paid``); a paid-only row has no season fields. ``release_at``
+    is null while neither clock is known (the first pinning season is still
+    open or unrevealed, and the generator was never paid or is held).
+    ``released_at`` is set once, the first tick at or after ``release_at``
+    while the source release policy discloses; a released row never
+    un-releases. The public default generator is already public and never
+    gets a row.
     """
 
     __tablename__ = "generator_source_releases"
@@ -15823,14 +15830,25 @@ class GeneratorSourceRelease(Base):
     owner_key: Mapped[str] = mapped_column(Text, nullable=False)
     tree_sha256: Mapped[str] = mapped_column(Text, nullable=False)
     source_sha256: Mapped[str] = mapped_column(Text, nullable=False)
-    bench_version: Mapped[int] = mapped_column(Integer, nullable=False)
-    """Bench version of the first season that pinned it."""
-    first_season_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
-    last_season_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    release_reason: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="pinned"
+    )
+    """Why the row exists: ``pinned``, ``paid`` or ``pinned_and_paid``."""
+    bench_version: Mapped[int | None] = mapped_column(Integer)
+    """Bench version of the first season that pinned it; null when only paid."""
+    first_season_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True))
+    last_season_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True))
     seasons: Mapped[int] = mapped_column(Integer, nullable=False)
-    """How many opened seasons pinned it."""
+    """How many opened seasons pinned it (0 when only paid)."""
     first_closed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     last_revealed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    first_paid_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """The first ledger epoch pin that paid it generator weight; once known,
+    never moved later (a payment is a fact)."""
+    first_paid_round_index: Mapped[int | None] = mapped_column(BigInteger)
+    """The generator round whose column score that first payment used."""
+    pinned_release_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    paid_release_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     embargo_hours: Mapped[int] = mapped_column(Integer, nullable=False)
     disclosure: Mapped[str] = mapped_column(Text, nullable=False)
     """The source release policy's disclosure when last computed."""
@@ -15852,15 +15870,35 @@ class GeneratorSourceRelease(Base):
             ondelete="CASCADE",
         ),
         CheckConstraint(
-            "bench_version >= 16", name="generator_source_releases_bench_floor"
+            "bench_version IS NULL OR bench_version >= 16", name="bench_floor"
         ),
         CheckConstraint(
-            "seasons >= 1 AND embargo_hours >= 0",
-            name="generator_source_releases_counts_check",
+            "seasons >= 0 AND embargo_hours >= 0",
+            name="counts_check",
         ),
         CheckConstraint(
             "released_at IS NULL OR release_at IS NOT NULL",
             name="generator_source_releases_released_check",
+        ),
+        CheckConstraint(
+            "release_reason IN ('pinned', 'paid', 'pinned_and_paid')",
+            name="reason_check",
+        ),
+        CheckConstraint(
+            "(release_reason = 'paid' AND first_season_id IS NULL "
+            "AND last_season_id IS NULL AND bench_version IS NULL AND seasons = 0 "
+            "AND first_paid_at IS NOT NULL) "
+            "OR (release_reason = 'pinned' AND first_season_id IS NOT NULL "
+            "AND last_season_id IS NOT NULL AND bench_version IS NOT NULL "
+            "AND seasons >= 1) "
+            "OR (release_reason = 'pinned_and_paid' AND first_season_id IS NOT NULL "
+            "AND last_season_id IS NOT NULL AND bench_version IS NOT NULL "
+            "AND seasons >= 1 AND first_paid_at IS NOT NULL)",
+            name="reason_shape",
+        ),
+        CheckConstraint(
+            "first_paid_round_index IS NULL OR first_paid_round_index >= 0",
+            name="paid_round_check",
         ),
         Index("generator_source_releases_release_idx", "released_at", "release_at"),
     )
