@@ -215,6 +215,9 @@ from ditto.api_server.endpoints.admin_validator_slot_settings import (
 from ditto.api_server.endpoints.admin_validator_weights import (
     router as admin_validator_weights_router,
 )
+from ditto.api_server.endpoints.admin_watcher_events import (
+    router as admin_watcher_events_router,
+)
 from ditto.api_server.endpoints.attestation import router as attestation_router
 from ditto.api_server.endpoints.ditto_callback_challenge import (
     router as ditto_callback_challenge_router,
@@ -308,6 +311,7 @@ __all__ = [
     "admin_efficiency_bonus_settings_router",
     "admin_inference_routes_router",
     "admin_hotkey_bans_router",
+    "admin_watcher_events_router",
     "admin_leaderboard_router",
     "admin_validator_weights_router",
     "admin_lease_revocations_router",

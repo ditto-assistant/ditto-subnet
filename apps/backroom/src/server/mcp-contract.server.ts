@@ -183,12 +183,24 @@ export const WRITE_TOOL_NAMES = new Set([
   'authorize_confirmation_bundle_retest',
 ])
 
+/**
+ * Append-only telemetry a least-privilege client may write with only
+ * backroom:read. record_watcher_event adds one self-reported row to Platform's
+ * watcher log: it changes no subnet state, cannot edit or delete a row, and
+ * still records the signed-in operator as actor. Requiring backroom:write
+ * would force an automated watcher to hold a grant that can move TAO just to
+ * keep its audit trail. Nothing else belongs here; a tool that changes
+ * production state goes in WRITE_TOOL_NAMES.
+ */
+export const TELEMETRY_APPEND_TOOL_NAMES = new Set(['record_watcher_event'])
+
 export const TOOL_SCOPE_REQUIREMENTS = new Map<string, string>([
   ['get_agent_source_release_evidence', BACKROOM_READ_SCOPE],
   ['get_artifact_fetch_audit', BACKROOM_READ_SCOPE],
   ['get_validator_artifact_fetch_summary', BACKROOM_READ_SCOPE],
   ['get_first_seen_proof', BACKROOM_READ_SCOPE],
   ['get_ditto_account_links', BACKROOM_READ_SCOPE],
+  ...[...TELEMETRY_APPEND_TOOL_NAMES].map((name) => [name, BACKROOM_READ_SCOPE] as const),
   ...[...WRITE_TOOL_NAMES].map((name) => [name, BACKROOM_WRITE_SCOPE] as const),
   ['get_screening_artifact', BACKROOM_ARTIFACT_SCOPE],
   // A closed round's dataset is every column's generated cases: private

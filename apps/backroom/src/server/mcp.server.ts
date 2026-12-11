@@ -12,6 +12,14 @@ import {
 } from './artifact-fetch-audit.service'
 import { fetchFirstSeenProof } from './first-seen-proof.service'
 import { fetchDittoAccountLinks } from './ditto-account-links.service'
+import {
+  fetchMinerStatusBrief, fetchWatcherEvents, prepareGithubIssue, prepareMinerReply,
+  preparePrReviewRequest, recordWatcherEvent,
+} from './watcher.service'
+import {
+  listWatcherEventsCatalogInput, minerStatusBriefInputSchema, prepareGithubIssueCatalogInput,
+  prepareMinerReplyInputSchema, preparePrReviewRequestCatalogInput, recordWatcherEventCatalogInput,
+} from '../lib/watcher.schemas'
 import { fetchUploadPaymentProof } from './upload-payment-proof.service'
 import { uploadPaymentProofInputSchema } from '../lib/upload-payment-proof.schemas'
 import { fetchInfraVoids, fetchProviderOutages, voidInfraScores } from './infra-voids.service'
@@ -907,6 +915,12 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   peek_inference_trace: 'Peek trace records; artifact scope.',
   get_miner_github_link: 'Read active verified GitHub/hotkey proof. See help.',
   get_github_link_revocation_preflight: 'Read exact-link revoke guard, audit and confirmation. See help.',
+  get_miner_status_brief: 'Miner-safe public status of a hotkey\'s newest agents.',
+  prepare_miner_reply: 'Leak/promise scan of a miner reply draft; sends nothing.',
+  prepare_github_issue: 'Deduped, leak-scanned issue body and gh argv; files nothing.',
+  prepare_pr_review_request: 'Verified miner reviewers and comment; never merge; posts nothing.',
+  record_watcher_event: 'Append one self-reported watcher event; idempotent eventId.',
+  list_watcher_events: 'Page watcher events; filter run, kind, subject, dedupeKey.',
   revoke_miner_github_link: 'Revoke exact link; actor, reason and confirmation. Write; see help.',
   get_github_contributor_status: 'Numeric GitHub ID to hotkey and CLA; never payee authority. See help.',
   get_miner_cla_status: 'Read effective CLA and hotkey consent receipt. See help.',
@@ -1313,6 +1327,10 @@ export function createBackroomMcpServer(props: McpGrantProps) {
         scopes: effectiveScopes(props),
         grantedScopes: props.scopes,
         expires_at: props.accessExpiresAt ?? null,
+        // The operator session is the hard deadline for unattended clients
+        // (a watcher through the Ditto Router): token refresh cannot outlive
+        // it, so the operator must authorize again before this time.
+        session_expires_at: new Date(props.session.expiresAt).toISOString(),
         accessLevel: hasWriteAccess(props)
           ? hasArtifactAccess(props)
             ? 'full'
@@ -1898,6 +1916,47 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     description: 'Resolve an authenticated GitHub PR author numeric id to its active linked hotkey and current CLA status. Always use the numeric author id, never a login string: logins can be renamed or reused. is_current reports effective-version consent, not a bounty award or payee authorization. An unlinked account returns link=null and cla=null. If only the CLA read fails, the identity is still returned with cla=null and cla_error naming the failure; never read that as unsigned. Requires backroom:read.',
     inputSchema: githubAccountInputSchema, annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchGithubContributor(input)))
+
+  // Subnet-watcher support. A watcher (a Ditto workflow or Ditto Code job on
+  // this connection) watches SN118, answers miners, files issues, dispatches
+  // coding jobs and asks miners for PR review. These tools only read and
+  // prepare; the watcher acts through its own channel and GitHub tools, and
+  // record_watcher_event keeps the audit trail. See docs/backroom-gaps.md.
+  registerTool('get_miner_status_brief', {
+    title: 'Get miner-safe status brief',
+    description: 'Read the public miner profile and the newest agents\' public summaries for one hotkey (limit 1-10, default 5): status, score count against quorum, composite, screening and review reasons, review conclusion, scoring wait, season expiry and era change. Every field is the same public projection the miner sees on dittobench.ai, so it is safe to quote back to the miner; private review evidence, source, seeds and other miners\' data are never fetched. found=false means no public profile or upload for the hotkey. Requires backroom:read and changes nothing.',
+    inputSchema: minerStatusBriefInputSchema, annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchMinerStatusBrief(input)))
+
+  registerTool('prepare_miner_reply', {
+    title: 'Preflight a miner reply',
+    description: 'Check a draft reply to one miner before it is posted (channel discord, discord_dm, github or email). Blockers: credentials, bearer values, presigned URLs, any SS58 address other than this miner\'s, or a draft over the channel limit (2000 characters on Discord). Warnings: emails, long decimal numbers that may be dataset seeds, private-review vocabulary, internal addresses, and promises of refunds, credits, payouts, reinstatement, unbans or merges that only an operator can make. Returns the miner\'s public status brief for grounding. ready=false means do not post. The scan is a guard rail, not proof of safety. Backroom sends nothing; post through the channel tool, then record_watcher_event kind=miner_reply. Requires backroom:read.',
+    inputSchema: prepareMinerReplyInputSchema, annotations: toolAnnotations('read'),
+  }, async (input) => result(await prepareMinerReply(input)))
+
+  registerTool('prepare_github_issue', {
+    title: 'Prepare a GitHub issue',
+    description: 'Build a GitHub issue for a watcher finding without filing it. repo defaults to ditto-assistant/ditto-subnet, which is public. Returns the Markdown body (summary, evidence, expected, actual, affected agent ids, footer) with a hidden backroom-watcher:<fingerprint> marker derived from repo and dedupeKey; a dedupe check through list_watcher_events and a gh issue list search for the marker; and gh issue create argv that reads the body on stdin. Title and body are scanned as for a public repository: credentials and presigned URLs block; emails, SS58 addresses, long numbers and private-review vocabulary warn. Labels must already exist in the repository. ready=false means do not file. After filing, record_watcher_event kind=issue_filed with issueNumber, externalUrl and the same dedupeKey. Requires backroom:read.',
+    inputSchema: prepareGithubIssueCatalogInput, annotations: toolAnnotations('read'),
+  }, async (input) => result(await prepareGithubIssue(input)))
+
+  registerTool('prepare_pr_review_request', {
+    title: 'Prepare a PR review request to miners',
+    description: 'Resolve 1-10 reviewers (each exactly one of hotkey or numeric githubUserId) through their active signed GitHub links and current CLA status, drop unlinked, revoked and duplicate reviewers and the PR author (pass prAuthorGithubUserId), and return a comment mentioning the verified logins with gh commands to resolve each current login by numeric id and to post the comment. GitHub only accepts formal review requests from collaborators, so miners are mentioned in a comment. merge_policy is fixed: the requester never merges, approves or enables auto-merge; a maintainer merges after review. Backroom posts nothing; after posting, record_watcher_event kind=review_requested with githubRepo and prNumber. Requires backroom:read.',
+    inputSchema: preparePrReviewRequestCatalogInput, annotations: toolAnnotations('read'),
+  }, async (input) => result(await preparePrReviewRequest(input)))
+
+  registerTool('record_watcher_event', {
+    title: 'Record a watcher event',
+    description: 'Append one event to Platform\'s append-only watcher log: what an automated watcher observed (observation), decided (decision, skipped), did outside the subnet (miner_reply, issue_filed, job_dispatched, review_requested) or failed at (error). runId groups one watcher pass; dedupeKey lets a later pass see that it already acted; subject fields (agentId, hotkey, githubRepo, prNumber, issueNumber, jobId, externalUrl) are exact filters for list_watcher_events; details is a JSON object of at most 16 KiB for pointers and counts, never transcripts, source or secrets. eventId is the idempotency key: omitted, one is generated and returned; an identical replay returns the recorded event and a different payload under the same id is refused. The signed-in operator is recorded as actor and the MCP client name as client_name. Events are self-reported telemetry: they change no subnet state and prove only that the watcher reported them. Requires backroom:read, so a least-privilege watcher can log without a write grant.',
+    inputSchema: recordWatcherEventCatalogInput, annotations: toolAnnotations('write'),
+  }, async (input) => result(await recordWatcherEvent(props.session.email, props.clientName, input)))
+
+  registerTool('list_watcher_events', {
+    title: 'List watcher events',
+    description: 'Page the append-only watcher log newest first (limit 1-200, default 50; offset). Filter by runId, kind, agentId, hotkey, dedupeKey, githubRepo, prNumber, issueNumber, jobId or since (recorded at or after). counts_by_kind covers every filter except kind, so one call summarizes a run. Every row is self-reported by the watcher (self_reported=true); verify an external action (an issue, a job, a comment) at its own source before relying on it. Requires backroom:read and changes nothing.',
+    inputSchema: listWatcherEventsCatalogInput, annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchWatcherEvents(input)))
 
   registerTool('get_miner_cla_status', {
     title: 'Get miner CLA consent',

@@ -881,6 +881,37 @@ the platform's whole listing rather than a page, because a row silently missing
 from page one is evidence the reviewer never learns to ask for.
 `mcp.server.test.ts` pins each tool's bound.
 
+## Subnet watcher support
+
+An automated watcher (a Ditto workflow or Ditto Code job) watches SN118,
+replies to miners, files GitHub issues, dispatches coding jobs, and asks
+miners to review pull requests. Backroom never performs those external
+actions. It gives the watcher read and prepare tools, and an audit log:
+
+- `get_miner_status_brief` reads only public projections: the public miner
+  profile and agent summaries. Everything it returns is safe to quote to that
+  miner.
+- `prepare_miner_reply`, `prepare_github_issue` and
+  `prepare_pr_review_request` scan text bound for Discord or a public
+  repository (`src/lib/public-text-guard.ts`). They build the body and the
+  `gh` argv and return `ready`. They send, file and post nothing.
+  `merge_policy` on a review request is fixed: the requester never merges,
+  approves or enables auto-merge.
+- `record_watcher_event` / `list_watcher_events` read and append Platform's
+  append-only `watcher_events` log (`/api/v1/admin/watcher-events`). The
+  append needs only `backroom:read`, which makes it the single entry in
+  `TELEMETRY_APPEND_TOOL_NAMES`. It records self-reported telemetry with the
+  operator as actor and changes no subnet state. `eventId` makes it
+  idempotent.
+- `get_backroom_access` reports `session_expires_at`. An unattended client
+  stops working at that time, because tokens never outlive the operator
+  session.
+
+How a Ditto Code job reaches this server (the job owner's personal
+`sn118_backroom` connection through the Router, at read level), the 7-day
+re-authorization, and the full gap list are in
+[`docs/backroom-gaps.md`](../../../docs/backroom-gaps.md).
+
 ## Independent V13 replay process identity
 
 `get_screener_replay_process_readiness` reads the exact node-2 public-key

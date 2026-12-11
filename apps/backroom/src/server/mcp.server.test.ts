@@ -891,6 +891,12 @@ describe('Backroom MCP tools', () => {
         'get_first_seen_proof',
         'get_ditto_account_links',
         'get_miner_github_link',
+        'get_miner_status_brief',
+        'prepare_miner_reply',
+        'prepare_github_issue',
+        'prepare_pr_review_request',
+        'record_watcher_event',
+        'list_watcher_events',
         'get_github_contributor_status',
         'get_github_link_revocation_preflight',
         'get_miner_cla_status',
@@ -1274,7 +1280,11 @@ describe('Backroom MCP tools', () => {
     // The SN-531 Platform API saturation read (get_platform_api_saturation;
     // one-line summary, detail in tool help) brings it to a measured 269,720
     // bytes; keep ~0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(270_200)
+    // The six subnet-watcher tools (get_miner_status_brief, prepare_miner_reply,
+    // prepare_github_issue, prepare_pr_review_request, record_watcher_event,
+    // list_watcher_events; one-line summaries, format-hint inputs, detail in
+    // tool help) add ~5,100 bytes; keep ~0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(275_300)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
@@ -1351,7 +1361,8 @@ describe('Backroom MCP tools', () => {
       // SN-520 two generator unreleased-copy reads bring it to ~32,165; keep ~200 chars.
       // The two one-line SN117 gamma-route summaries measure 32,474; keep ~200 chars.
       // The one-line SN-531 API saturation summary measures 32,684; keep ~200 chars.
-      32_885,
+      // The six one-line subnet-watcher summaries add ~530 chars; keep ~200 chars.
+      33_450,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
     expect(
