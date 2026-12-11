@@ -292,8 +292,9 @@ class GeneratorCompetitionSettings(BaseModel):
     existed reads as 1.0."""
     frontier_oracle_agent_id: Annotated[UUID | None, Field(strict=False)] = None
     """The subnet-run reference agent that runs as the frontier oracle on a
-    scored round's unsolved cases, each from only its bounded
-    ``challenge.OracleContext``. Unset (the default) runs no oracle, so no
+    scored round's unsolved cases, seeded with the column's whole memory
+    exactly as the panel was (oracle contract v2, ``challenge.OraclePack``).
+    Unset (the default) runs no oracle, so no
     case is ever attested and frontier scoring stays inert."""
     frontier_audit_cases: Annotated[int, Field(ge=0, le=16)] = 3
     """Oracle-attested cases per column an operator audits, drawn with

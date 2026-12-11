@@ -2952,3 +2952,31 @@ class TestBrokenOracleAffectedDatasets:
                 )
             )
             assert actions == []
+
+
+def _oracle_heartbeat(*, full_memory: bool, oracle: bool = True) -> Any:
+    from ditto.tests.db.queries.test_benchmark_rollout import _heartbeat
+
+    heartbeat = _heartbeat("5Oracle", datetime.now(UTC), versions=[13, 18])
+    assert heartbeat.capabilities is not None
+    scorer = heartbeat.capabilities["scorer_benchmarks"]
+    scorer["generator_rounds"] = True
+    if oracle:
+        scorer["generator_frontier_oracle"] = True
+    if full_memory:
+        scorer["generator_frontier_oracle_full_memory"] = True
+    return heartbeat
+
+
+def test_oracle_capable_requires_full_memory_oracle_contract() -> None:
+    """Round 26244: a scorer still on the retired v1 oracle window (a per-case
+    context a generator could reimplement and steer) is never leased an
+    oracle job. Only a scorer whose oracle seeds the panel's whole memory
+    (oracle contract v2) is."""
+    from ditto.api_server.generator_frontier import oracle_capable
+
+    assert oracle_capable(_oracle_heartbeat(full_memory=True))
+    assert not oracle_capable(_oracle_heartbeat(full_memory=False))
+    # The full-memory flag without the oracle mode is an invalid capability.
+    assert not oracle_capable(_oracle_heartbeat(full_memory=True, oracle=False))
+    assert not oracle_capable(None)

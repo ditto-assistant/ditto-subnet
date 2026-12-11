@@ -1267,7 +1267,10 @@ describe('Backroom MCP tools', () => {
     // bounded settings write schema: measured 267,969 bytes; keep about 0.5 KB.
     // The Ditto account-link read (get_ditto_account_links; one-line summary,
     // detail in tool help) adds 785 bytes: measured 268,754 bytes; keep ~0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(269_300)
+    // Byte-offset dataset paging (#3735), paid-generator release fields (#3745)
+    // and the frontier oracle full-memory wording (#3736) together measured
+    // 269,301 bytes; keep ~0.5 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(269_800)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener

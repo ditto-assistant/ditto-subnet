@@ -435,9 +435,10 @@ opens, once it is scored or void.
     `unsolved`, but every agent failing a case does not prove it broken.
     With `frontier_weight > 0` and `frontier_oracle_agent_id` set, a scored
     round's unsolved miner-column cases go to the frontier oracle (that
-    reference agent, answering each case from a bounded context derived from
-    its answer key) on a validator whose scorer runs
-    `generator-frontier-oracle-v1`. Cases it passes are attested, and each
+    reference agent, seeded with the column's whole memory exactly as the
+    panel was) on a validator whose scorer runs
+    `generator-frontier-oracle-v1` with the full-memory oracle contract
+    (`generator_frontier_oracle_full_memory`). Cases it passes are attested, and each
     column's secret-seed audit sample waits for a ruling.
     `list_generator_frontier_audits` is the queue and
     `get_generator_round_frontier` the round's lane (candidates, oracle
