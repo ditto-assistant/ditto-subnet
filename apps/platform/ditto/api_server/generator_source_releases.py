@@ -273,6 +273,8 @@ async def _replay_fingerprint(session: AsyncSession) -> tuple[Any, ...]:
         select(func.max(GeneratorRound.closed_at)).where(live_rounds),
         select(func.max(GeneratorCompetitionSettingsRevision.revision)),
         select(func.count(GeneratorSubmission.submission_id)),
+        # Clearing a non-maximum qualification changes only the count.
+        select(func.count(GeneratorSubmission.qualified_at)),
         select(func.max(GeneratorSubmission.qualified_at)),
         select(func.max(GeneratorSubmission.copy_held_at)),
         select(func.count(GeneratorSubmission.copy_held_at)),

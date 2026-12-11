@@ -446,6 +446,36 @@ class TestFirstPaid:
         assert paid[gen.submission_id].paid_at == _T0
         assert paid[gen.submission_id].round_index == 300
 
+    async def test_clearing_an_older_qualification_invalidates_the_memo(
+        self, session_maker: async_sessionmaker[AsyncSession]
+    ) -> None:
+        await _paid_lane(session_maker)
+        older = await _miner(session_maker, salt="older-qual")
+        newer = await _miner(
+            session_maker,
+            hotkey=_WEAK_KEY,
+            owner="coldkey:ferdie",
+            salt="newer-qual",
+            qualified_at=_T0 + timedelta(hours=1),
+        )
+        await _round(
+            session_maker,
+            index=500,
+            scored_at=_T0 + timedelta(hours=2),
+            subs=[older, newer],
+        )
+        async with session_maker() as session:
+            paid = await first_paid_generators(session, now=_NOW)
+        assert set(paid) == {older.submission_id, newer.submission_id}
+        # Not the maximum qualified_at: only the count notices it.
+        async with session_maker() as session, session.begin():
+            row = await session.get(GeneratorSubmission, older.submission_id)
+            assert row is not None
+            row.qualified_at = None
+        async with session_maker() as session:
+            paid = await first_paid_generators(session, now=_NOW)
+        assert set(paid) == {newer.submission_id}
+
     async def test_window_expiry_stops_pay(
         self, session_maker: async_sessionmaker[AsyncSession]
     ) -> None:
