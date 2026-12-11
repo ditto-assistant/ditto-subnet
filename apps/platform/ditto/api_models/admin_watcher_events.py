@@ -75,7 +75,9 @@ class AdminWatcherEventRecordRequest(BaseModel):
     @field_validator("details")
     @classmethod
     def _bounded_details(cls, value: dict[str, Any]) -> dict[str, Any]:
-        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"))
+        encoded = json.dumps(
+            value, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
         if len(encoded.encode("utf-8")) > WATCHER_EVENT_DETAILS_MAX_BYTES:
             limit = WATCHER_EVENT_DETAILS_MAX_BYTES
             raise ValueError(f"details must serialize to at most {limit} bytes")

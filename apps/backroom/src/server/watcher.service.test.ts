@@ -349,6 +349,23 @@ describe('subnet-watcher tools', () => {
         arguments: { runId: 'watch-1', kind: 'decision', summary: 'x', externalUrl: 'http://insecure.example' },
       })
       expect(response.isError).toBe(true)
+      for (const badRepo of ['foo/..', 'foo/.', './bar', '../..', '--flag/x', 'org/-repo']) {
+        const badEvent = await client.callTool({
+          name: 'record_watcher_event',
+          arguments: { runId: 'watch-1', kind: 'decision', summary: 'x', githubRepo: badRepo },
+        })
+        expect(badEvent.isError, badRepo).toBe(true)
+        const badIssue = await client.callTool({
+          name: 'prepare_github_issue',
+          arguments: {
+            repo: badRepo,
+            title: 'Malformed repo test',
+            summary: 'Should fail validation.',
+            dedupeKey: 'bad-repo',
+          },
+        })
+        expect(badIssue.isError, badRepo).toBe(true)
+      }
       expect(calls).toHaveLength(0)
     } finally {
       await client.close()

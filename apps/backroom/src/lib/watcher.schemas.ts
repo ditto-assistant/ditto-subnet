@@ -18,7 +18,7 @@ export const WATCHER_EVENT_KINDS = [
 export const watcherEventKindSchema = z.enum(WATCHER_EVENT_KINDS)
 
 const text200 = z.string().trim().min(1).max(200)
-const githubRepo = z.string().trim().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).max(200)
+const githubRepo = z.string().trim().regex(/^(?!\.{1,2}\/)(?!-)[A-Za-z0-9_.-]+\/(?!-)(?!\.{1,2}$)[A-Za-z0-9_.-]+$/).max(200)
 const positiveInt = z.number().int().positive().max(2_147_483_647)
 const httpsUrl = z.string().trim().max(2048).regex(/^https:\/\/\S+$/)
 const DETAILS_MAX_BYTES = 16 * 1024

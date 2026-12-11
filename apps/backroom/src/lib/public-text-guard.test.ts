@@ -53,8 +53,13 @@ describe('scanPublicText', () => {
     expect(scan.warnings.filter((finding) => finding.rule === 'commitment')).toHaveLength(2)
   })
 
-  it('does not read Discord mention snowflakes as seeds', () => {
-    const scan = scanPublicText('Thanks <@123456789012345678>, see <#987654321098765432>.', 'miner', [MINER])
+  it('does not read Discord mention snowflakes or message links as seeds', () => {
+    const scan = scanPublicText(
+      'Thanks <@123456789012345678>, see <#987654321098765432> and ' +
+        'https://discord.com/channels/123456789012345678/234567890123456789/345678901234567890.',
+      'miner',
+      [MINER],
+    )
     expect(scan).toEqual({ blockers: [], warnings: [] })
   })
 

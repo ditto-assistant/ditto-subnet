@@ -7,8 +7,9 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import Select, func, select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import Select, cast, func, literal, select, true
+from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.orm import aliased
 
 from ditto.db.models import WatcherEvent
 
@@ -74,10 +75,19 @@ async def get_watcher_event(
     )
 
 
+async def lock_watcher_event_actor(session: AsyncSession, actor: str) -> None:
+    """Serialize new watcher-event writes for ``actor`` in the current transaction."""
+    await session.execute(
+        select(func.pg_advisory_xact_lock(func.hashtext("watcher-events:" + actor)))
+    )
+
+
 async def count_actor_watcher_events_since(
-    session: AsyncSession, actor: str, *, since: datetime
+    session: AsyncSession, actor: str, *, since: datetime, lock: bool = True
 ) -> int:
     """Count rows recorded by ``actor`` at or after ``since``."""
+    if lock:
+        await lock_watcher_event_actor(session, actor)
     count = await session.scalar(
         select(func.count())
         .select_from(WatcherEvent)
@@ -93,22 +103,48 @@ async def list_watcher_events(
     limit: int,
     offset: int,
 ) -> tuple[int, dict[str, int], list[WatcherEvent]]:
-    """Return the filtered total, per-kind counts (kind filter ignored), and a page."""
-    total = await session.scalar(
-        _where(select(func.count()).select_from(WatcherEvent), filters, with_kind=True)
-    )
-    counts_rows = await session.execute(
-        _where(
-            select(WatcherEvent.kind, func.count()).group_by(WatcherEvent.kind),
-            filters,
-            with_kind=False,
+    """Return the filtered total, per-kind counts (kind filter ignored), and a page.
+
+    All three projections run inside one SQL statement so PostgreSQL evaluates
+    them against a single MVCC snapshot even under ``READ COMMITTED``.
+    """
+    counts_agg = _where(
+        select(WatcherEvent.kind, func.count().label("cnt")).group_by(
+            WatcherEvent.kind
+        ),
+        filters,
+        with_kind=False,
+    ).cte("counts_agg")
+    counts_subquery = select(
+        func.jsonb_object_agg(counts_agg.c.kind, counts_agg.c.cnt)
+    ).scalar_subquery()
+    summary = select(
+        func.coalesce(counts_subquery, cast(literal("{}"), JSONB)).label(
+            "counts_by_kind"
         )
-    )
-    rows = await session.scalars(
+    ).cte("summary")
+    page_cte = (
         _where(select(WatcherEvent), filters, with_kind=True)
         .order_by(WatcherEvent.seq.desc())
         .limit(limit)
         .offset(offset)
+        .cte("page")
     )
-    counts = {kind: int(count) for kind, count in counts_rows.all()}
-    return int(total or 0), counts, list(rows)
+    page_event = aliased(WatcherEvent, page_cte)
+    stmt = (
+        select(summary.c.counts_by_kind, page_event)
+        .select_from(summary.outerjoin(page_cte, true()))
+        .order_by(page_cte.c.seq.desc())
+    )
+    result = (await session.execute(stmt)).all()
+    if not result:  # pragma: no cover - summary always emits one row
+        return 0, {}, []
+    raw_counts = result[0][0] or {}
+    counts = {str(kind): int(count) for kind, count in raw_counts.items()}
+    total = (
+        counts.get(filters.kind, 0)
+        if filters.kind is not None
+        else sum(counts.values())
+    )
+    rows = [event for _, event in result if event is not None]
+    return total, counts, rows
