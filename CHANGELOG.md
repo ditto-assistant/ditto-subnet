@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.534.0 (2026-12-11)
+
+### Bug Fixes
+
+- **generator**: Bound superseded generator ledger grace to direct single-round upgrades
+  ([#3747](https://github.com/ditto-assistant/ditto-subnet/pull/3747),
+  [`97ae432`](https://github.com/ditto-assistant/ditto-subnet/commit/97ae43285ff7e2361a995500dbd943d8ef931912))
+
+### Features
+
+- **backroom**: Add subnet watcher helpers and event log
+  ([#3737](https://github.com/ditto-assistant/ditto-subnet/pull/3737),
+  [`f1447d6`](https://github.com/ditto-assistant/ditto-subnet/commit/f1447d697e93e909f455eb83522c2de5a4bf3996))
+
+
 ## v0.533.2 (2026-12-11)
 
 ### Bug Fixes
