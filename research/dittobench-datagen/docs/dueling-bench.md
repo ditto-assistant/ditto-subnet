@@ -240,11 +240,24 @@ replaces the "source is never public" rule in generator-competition.md
 - **What is published.** The exact archive pinned by `tree_sha256` for every
   paid or pinned generator, plus (for a pinned one) the challenge-scorer
   revision that built it. The public default generator is already public.
-- **When.** Two clocks, and the earlier one wins:
+- **When.** Two clocks, and the earlier one wins, behind a notice clock:
   - `pinned_release_at = max(reveal of the first season that pinned it, close of
     the first season that pinned it + embargo_hours)`;
   - `paid_release_at = first_paid_at + embargo_hours`;
-  - `release_at = min` of the ones that exist.
+  - `notice_release_at = created_at + embargo_hours`, where `created_at` is
+    when the generator's release row (its public countdown) first existed;
+  - `release_at = max(min of the pinned and paid clocks that exist,
+    notice_release_at)`.
+
+  The notice rule (owner decision, 2026-12-11): **no generator source goes
+  public less than `embargo_hours` after its countdown first became
+  visible.** It applies to every row, paid or pinned. A generator paid long
+  before paid release shipped gets its row on the first tick at T and
+  releases at T + embargo, not at T. A pinned row is created when its first
+  season opens, before that season closes, so the notice clock never binds
+  for it; rows that existed before the rule keep their creation time and
+  their release. The notice clock only delays a release: without a pinned or
+  paid clock there is no release.
 
   `embargo_hours` comes from the existing source release policy
   (`apps/platform/ditto/api_models/artifact_release_settings.py`, read with
@@ -260,7 +273,8 @@ replaces the "source is never public" rule in generator-competition.md
   source is never recalled.
 - **Where to see it.** `GET /api/v1/public/dueling/generator-sources` lists every
   paid or pinned generator with a public clock (`release_reason`,
-  `release_basis`, `first_paid_at`, both clocks, `release_at`), soonest first;
+  `release_basis` = `pinned`, `paid` or `notice`, `first_paid_at`, both
+  clocks, `notice_release_at` when it binds, `release_at`), soonest first;
   `.../generator-sources/{submission_id}` is one; `.../archive` serves it once
   released. A pin in a season that has not revealed is not disclosed (the row
   reads `paid` until then). Operators use Backroom `list_generator_source_releases`.

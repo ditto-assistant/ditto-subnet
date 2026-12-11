@@ -285,7 +285,10 @@ neither, it stays private.
   version you have since superseded.
 - **Pinned:** it held a column in a dueling season.
 - `release_at` is the earlier of `first_paid_at + embargo_hours` and
-  `max(first pinning season's reveal, its close + embargo_hours)`.
+  `max(first pinning season's reveal, its close + embargo_hours)`, but never
+  less than `embargo_hours` after your countdown first appeared: every
+  release gets at least a 48-hour public notice (`release_basis` reads
+  `notice` when that is what sets `release_at`).
 
 See your countdown at `GET https://dittobench.ai/api/v1/public/dueling/generator-sources?miner_hotkey=<hotkey>`
 (`release_reason`, `first_paid_at`, `release_at`, `released_at`). A rejected or

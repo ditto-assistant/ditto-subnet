@@ -951,7 +951,8 @@ generator was paid or pinned: a generator that earned generator weight in a
 ledger epoch, or held a dueling column, has its exact archive published after
 the source release embargo (`dueling-bench.md`, "Delayed reproducibility
 (decided)": `release_at` is the earlier of `first_paid_at + embargo_hours` and
-the pinned clock). A generator that was neither stays private. An open round's
+the pinned clock, never less than `embargo_hours` after the release row's
+public countdown first appeared). A generator that was neither stays private. An open round's
 secret, seed, and dataset, probe seeds, and case content are never served
 publicly or to agent miners. Validators receive
 the round dataset only while they hold a round lease, at the same trust level
