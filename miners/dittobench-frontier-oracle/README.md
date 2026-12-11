@@ -17,16 +17,20 @@ v2 the oracle seeds the round column's whole memory, exactly as the panel did
 it has to retrieve like any panel agent. This harness:
 
 - **Sends zero tool definitions** (`tools` and `tool_choice` are completely
-  omitted from chat completion requests), cutting prompt sizes from ~156K
-  tokens/call to **~2K–5K tokens/call** (>95% prompt-token savings, ~$0.02–$0.06
-  per round on GLM-5.3-Flash, and well below any 100K long-context cliff).
+  omitted from chat completion requests). Every call's memory block stays
+  within 96,000 chars (~24K tokens), well below any 100K long-context cliff.
 - **Makes zero embedding calls and writes nothing to disk**: seeded pairs live
   in RAM per `user_id` with idempotent upsert semantics and chronological
   ordering.
-- **Bounded retrieval over the full column memory**: a user's memory that fits
-  the default 96,000-character budget is included verbatim in one single-turn
-  completion; a larger one goes through a pure-Go BM25 index over the question
-  that bounds the prompt within 96,000 chars (~24K tokens).
+- **Reads the whole column memory, ranks nothing**: a user's memory that fits
+  the default 96,000-character budget is included verbatim in one completion.
+  A larger one is swept whole. It is cut into chronological chunks of that
+  size, the model reads every chunk (4 at a time) and copies out the records
+  relevant to the question, and the answering call sees those excerpts. No
+  record is dropped by a question-ranked window a generator could predict (the
+  retired BM25-over-question fallback did that). A failed chunk read fails the
+  `/run`, which the scorer records as a fault. Cost is about the user's memory
+  size in prompt tokens per case (~45K for a typical ~170 KB column user).
 - **Advertises `memory_only_oracle_v1` on `GET /health`**: updated
   `dittobench-api` scorers skip tool-catalog generation and tool-endpoint setup
   on `generator-frontier-oracle-v1` runs for harnesses advertising this
@@ -83,11 +87,14 @@ docker build -t dittobench-frontier-oracle .
      competes for emissions), release it in Backroom as a subnet-owned frontier
      oracle reference agent.
    - Wait for validators to score the submission so its `Agent.status` reaches
-     `SCORED` (required by `issue_generator_round_ticket`; the BM25 fallback
-     ensures canonical scoring completes cleanly without overflowing context).
+     `SCORED` (required by `issue_generator_round_ticket`; the chunked
+     full-memory sweep keeps every call inside the context budget, so
+     canonical scoring completes without overflowing context).
 4. Cut over `frontier_oracle_agent_id` in Backroom:
    - Call `set_generator_competition_settings` (with current `expected_revision`
      and exact mode confirmation phrase) setting `frontier_oracle_agent_id` to
      the new agent UUID while keeping `frontier_oracle_model: "z-ai/glm-5.3-flash"`.
-   - Verify the next round's oracle run prompt tokens drop to ~2K–5K/call and
-     attestation accuracy holds or improves.
+   - Verify the next round's oracle runs stay under ~24K prompt tokens per
+     call (about the user's memory size per case in total) and that no run
+     hits the 20M lifetime token cap. Expect fewer attestations than the
+     retired windowed oracle gave.

@@ -431,6 +431,15 @@ evidence text) never answers an oracle job. Round 26244 showed that window
 could be reimplemented by a generator and steered. See `research/dittobench-datagen/docs/generator-competition.md`,
 "Frontier cases".
 
+The scorer also checks the oracle *harness*. A harness that advertises
+`memory_only_oracle_v1` on `GET /health` must also advertise
+`full_memory_read_v1`: a promise that its model reads every seeded record,
+with no question-ranked window choosing what it sees. The earlier reference
+oracle answered over-budget memory from BM25 over the question, which a
+generator could predict, so the scorer fails such a run. The round's oracle
+attempts then run out and it settles without frontier credit. General
+(scored-path) oracle harnesses are unaffected.
+
 Alongside it the scorer advertises `generator-round-max-cases-<n>`, the
 largest column (cases per pack) it runs: the pack contract's
 `challenge.MaxCases`, currently 80. The validator forwards it as

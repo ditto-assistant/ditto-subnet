@@ -31,8 +31,20 @@ import (
 // agent has. A generator could reimplement it, place its decoys just outside
 // every case's window and inside what panel agents must search, and collect
 // frontier credit for cases only the oracle's curated context made easy
-// (round 26244). v2 leaves the generator nothing to predict: the oracle's
-// memory is the pack itself.
+// (round 26244). Under v2 the oracle's seeded memory is the pack itself, so a
+// generator cannot change it without changing the panel's.
+//
+// The contract fixes what the oracle seeds, not how its harness reads it. The
+// reference harness (miners/dittobench-frontier-oracle) reads all of it: a
+// memory over its prompt budget is cut into chronological chunks and the model
+// reads every chunk, so no record is ranked or dropped before a model has seen
+// it. An oracle harness that answered from a deterministic question-ranked
+// window (BM25 over the question, say) would hand a generator a predictable
+// view again: decoys worded to share no term with the question would reach
+// the panel and never the oracle. Operators must not configure one. What
+// remains is the oracle's model, which is the panel's locked model too; tuning
+// pack wording against it is covered by the "modelling the oracle" rule in
+// generator-competition.md.
 const (
 	// OracleContractV2 names the oracle memory contract: the full source
 	// pack memory, unchanged.
@@ -105,6 +117,9 @@ func OraclePack(p Pack, caseIDs []string) (Pack, error) {
 	}
 	out := p
 	out.MemoryWaves = append(p.MemoryWaves[:0:0], p.MemoryWaves...)
+	for i := range out.MemoryWaves {
+		out.MemoryWaves[i].Pairs = append(p.MemoryWaves[i].Pairs[:0:0], p.MemoryWaves[i].Pairs...)
+	}
 	out.Cases = make([]Case, 0, len(caseIDs))
 	seen := make(map[string]bool, len(caseIDs))
 	for _, id := range caseIDs {

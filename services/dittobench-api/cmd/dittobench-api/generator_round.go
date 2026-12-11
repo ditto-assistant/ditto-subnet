@@ -296,6 +296,11 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 	if oracle {
 		if caps, capErr := runner.HealthCapabilities(ctx, handle.BaseURL); capErr == nil {
 			memoryOnlyOracle = slices.Contains(caps, runner.MemoryOnlyOracleCapability)
+			if windowedOracleHarness(caps) {
+				s.store.Fail(runID, "frontier oracle harness is memory-only but does not advertise "+
+					runner.FullMemoryReadCapability+": it may answer from a question-ranked memory window a generator can steer; upload the current reference oracle")
+				return
+			}
 		}
 	}
 
@@ -440,6 +445,19 @@ func mintHarnessAuthToken() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(tokBytes[:]), nil
+}
+
+// windowedOracleHarness reports a memory-only frontier oracle harness that
+// does not promise to read the whole seeded memory. The reference harness
+// before full_memory_read_v1 answered over-budget memory from a BM25 window
+// over the question: a decoy sharing no term with the question never reached
+// its model while panel agents still found it, so a generator could steer
+// frontier credit. Such a run fails closed: the round's oracle attempts run
+// out and it settles without frontier credit. General (scored-path) oracle
+// harnesses retrieve like panel agents and are not affected.
+func windowedOracleHarness(caps []string) bool {
+	return slices.Contains(caps, runner.MemoryOnlyOracleCapability) &&
+		!slices.Contains(caps, runner.FullMemoryReadCapability)
 }
 
 // oracleChallengeOptions enables frontier-oracle-only prompt discipline while

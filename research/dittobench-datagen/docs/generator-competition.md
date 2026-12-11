@@ -641,7 +641,8 @@ after its wave, so it has to retrieve the answer from the question alone,
 among every fact the panel agents saw, decoys included. A pass therefore means
 what frontier credit claims: a reference harness solved the case from the
 memory the panel had. Since a generator cannot change what the oracle sees
-without changing what the panel sees, it has no oracle view to steer. Citing
+without changing what the panel sees, it has no oracle memory to steer
+(see below for what the oracle harness must do with it). Citing
 a decoy as evidence earns nothing either: the oracle never reads the answer
 key.
 
@@ -654,7 +655,7 @@ has. A generator reimplemented it, dry-ran each case's window, and placed its
 lure decoys just outside every window and inside what panel agents must
 search. The oracle then answered from a curated context (62 of 63 cases at
 1.0) while the panel failed, and the cases scored as frontier. v2 removes the
-window, and with it everything there was to predict. A scorer advertises v2 as
+window and the answer-key ranking. A scorer advertises v2 as
 the feature `generator-frontier-oracle-full-memory-v1`. The validator forwards
 it as `scorer_benchmarks.generator_frontier_oracle_full_memory`, and Platform
 leases oracle and escalation jobs only to validators that forward it. So no
@@ -663,22 +664,41 @@ rollout. Until enough validators advertise it, oracle lanes wait and settle
 without credit at `frontier_oracle_timeout_hours`, as a lane with no capable
 validator always has.
 
-The panel's memory is at most `MaxPairs` (2,000) pairs per pack, and the
-oracle harness bounds its own prompt by retrieving from it, as any panel
-harness does. The reference memory-only oracle
-(`miners/dittobench-frontier-oracle`) uses a BM25 index over the question.
+The contract fixes what the oracle *seeds*. What its model is *shown* is up
+to the oracle harness, and that has to be unpredictable too. A harness that
+answered from a deterministic, question-ranked window would rebuild the v1
+hole: with BM25 over the question, a decoy worded to share no term with the
+question scores 0. It never reaches the oracle's prompt, while a panel agent
+with semantic search still finds it and is misled. So the reference
+memory-only oracle (`miners/dittobench-frontier-oracle`) ranks nothing. A
+user's memory that fits its 96,000-character prompt budget is answered in one
+call. A larger one (the usual case: a column user holds ~170 KB) is cut into
+chronological chunks of that size. The model reads **every** chunk and copies
+out the relevant records, and the answering call sees those excerpts. No
+record is dropped before a model has read it. Operators must not point
+`frontier_oracle_agent_id` at a harness that answers from a question-ranked
+window.
+
+The one thing left to model is the oracle's model. That is the panel's locked
+scoring model too, so wording that misleads it misleads the panel, unless the
+wording is tuned to the oracle's prompts. That is what the next rule forbids.
 Frontier credit is now harder to earn than under v1: a valid case that only a
 curated window made easy stays unsolved. That is the intended meaning.
+
+A full-memory read costs about the user's memory size in prompt tokens per
+case. A /run that would pass the reference harness's 20M-token lifetime cap
+is refused with 429. The scorer records that as a fault (no attestation, no
+frontier credit), never as a wrong answer.
 
 **Modelling the oracle is not allowed.** A generator must not reimplement,
 dry-run, or otherwise model the frontier oracle's (or escalation agent's)
 context, retrieval, prompt or model in order to decide what to place in
 memory or how to word it. Examples: computing which pairs a reference harness
 would retrieve and moving decoys relative to that set, or tuning wording
-against the oracle harness's ranking. Under v2 this buys nothing against the
-oracle's view, since the oracle sees what the panel sees. It is still steering
-a witness, and source that does it is grounds for an operator reject, like a
-copy. Generators that model *panel* retrieval to make cases hard are fair game:
+against the oracle harness's ranking. Under v2 this buys little: the oracle
+seeds what the panel seeds, and its reference harness reads all of it. It is
+still steering a witness, and source that does it is grounds for an operator
+reject, like a copy. Generators that model *panel* retrieval to make cases hard are fair game:
 that is the competition.
 
 The oracle is not a panel member. It never counts toward `solvers`, the mean,

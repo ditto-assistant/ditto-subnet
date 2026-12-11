@@ -60,18 +60,20 @@ func TestHealthAdvertisesCapabilities(t *testing.T) {
 	if body.Status != "ok" {
 		t.Fatalf("status=%q, want ok", body.Status)
 	}
-	hasCaseScoped := false
-	hasMemOnly := false
-	for _, c := range body.Capabilities {
-		if c == CapabilityCaseScopedInference {
-			hasCaseScoped = true
+	want := []string{CapabilityCaseScopedInference, CapabilityMemoryOnlyOracle, CapabilityFullMemoryRead}
+	for _, w := range want {
+		found := false
+		for _, c := range body.Capabilities {
+			found = found || c == w
 		}
-		if c == CapabilityMemoryOnlyOracle {
-			hasMemOnly = true
+		if !found {
+			t.Fatalf("capabilities=%v, want all of %v", body.Capabilities, want)
 		}
 	}
-	if !hasCaseScoped || !hasMemOnly {
-		t.Fatalf("capabilities=%v, want both %s and %s", body.Capabilities, CapabilityCaseScopedInference, CapabilityMemoryOnlyOracle)
+	// The scorer refuses a memory-only oracle without full_memory_read_v1;
+	// the string must match services/dittobench-api runner.FullMemoryReadCapability.
+	if CapabilityFullMemoryRead != "full_memory_read_v1" {
+		t.Fatalf("CapabilityFullMemoryRead=%q drifted from the scorer's contract", CapabilityFullMemoryRead)
 	}
 }
 
@@ -659,7 +661,7 @@ func TestAnonymousSeedIDsNeverOverwriteCallerSuppliedPairs(t *testing.T) {
 	}
 }
 
-func TestMemoryStoreIdempotentUpsertAndBM25OverflowFallback(t *testing.T) {
+func TestMemoryStoreIdempotentUpsert(t *testing.T) {
 	store := NewMemoryStore()
 	res, err := store.Seed(SeedRequest{
 		UserID: "u1",
@@ -687,62 +689,243 @@ func TestMemoryStoreIdempotentUpsertAndBM25OverflowFallback(t *testing.T) {
 	if len(pairs) != 2 || !strings.Contains(pairs[0].Prompt, "Lisbon") {
 		t.Fatalf("upsert failed: %+v", pairs)
 	}
+}
 
-	// Build an oversized haystack (500 pairs) and verify BM25 fallback keeps
-	// the needle pairs while staying under maxChars and preserving chronological order.
-	big := make([]MemoryPair, 0, 500)
-	for i := 0; i < 500; i++ {
-		ts := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(i) * time.Hour).Format(time.RFC3339)
-		prompt := fmt.Sprintf("Routine log entry %03d about standard office supplies and quarterly inventory.", i)
-		if i == 100 {
-			prompt = "Zeltron quarterly retainer was initially $4,200."
+func TestChunkRecordsCoversEveryRecordWithinBudget(t *testing.T) {
+	records := []string{
+		strings.Repeat("a", 30),
+		strings.Repeat("b", 30),
+		"Zeltron budget details: " + strings.Repeat("€", 40), // over budget, multibyte
+		strings.Repeat("c", 10),
+	}
+	const maxChars = 64
+	chunks := chunkRecords(records, maxChars)
+	var seen []string
+	for _, c := range chunks {
+		if n := joinedLen(c); n > maxChars {
+			t.Fatalf("chunk length %d exceeds %d: %q", n, maxChars, c)
 		}
-		if i == 420 {
-			prompt = "Update: Zeltron quarterly retainer increased to $5,750."
+		for _, r := range c {
+			if !utf8.ValidString(r) {
+				t.Fatalf("record cut inside a rune: %q", r)
+			}
+			seen = append(seen, r)
 		}
-		big = append(big, MemoryPair{
-			PairID:    fmt.Sprintf("big-%03d", i),
-			Timestamp: ts,
+	}
+	// Nothing is dropped or reordered: the pieces concatenate back to the
+	// records, and only the oversized record is split.
+	if got, want := strings.Join(seen, ""), strings.Join(records, ""); got != want {
+		t.Fatalf("chunks lost or reordered memory:\n got %q\nwant %q", got, want)
+	}
+	if len(seen) <= len(records) {
+		t.Fatalf("the oversized record should be split into pieces: %q", chunks)
+	}
+}
+
+// sweepLLM is a fake model for over-budget runs. A sweep read copies out any
+// record line holding one of the marker strings; the answering call reports
+// which markers reached it.
+type sweepLLM struct {
+	mu       sync.Mutex
+	sweeps   []string
+	answers  []string
+	markers  []string
+	failRead bool
+}
+
+func (m *sweepLLM) handler(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req chatCompletionRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode chat request: %v", err)
+			http.Error(w, "bad", http.StatusBadRequest)
+			return
+		}
+		system, user := req.Messages[0].Content, req.Messages[1].Content
+		var reply string
+		m.mu.Lock()
+		if system == sweepSystemPrompt {
+			m.sweeps = append(m.sweeps, user)
+			if m.failRead && len(m.sweeps) == 2 {
+				m.mu.Unlock()
+				http.Error(w, "chunk read failed", http.StatusBadRequest)
+				return
+			}
+			var hits []string
+			for _, line := range strings.Split(user, "\n") {
+				for _, mk := range m.markers {
+					if strings.Contains(line, mk) {
+						hits = append(hits, line)
+					}
+				}
+			}
+			reply = "NONE"
+			if len(hits) > 0 {
+				reply = strings.Join(hits, "\n")
+			}
+		} else {
+			m.answers = append(m.answers, user)
+			var hits []string
+			for _, mk := range m.markers {
+				if strings.Contains(user, mk) {
+					hits = append(hits, mk)
+				}
+			}
+			reply = "saw:" + strings.Join(hits, ",")
+		}
+		m.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
+			"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 5},
+		})
+	}
+}
+
+// overBudgetHaystack is a 400-pair memory far over a 4,000-char budget, with
+// a gold pair that shares the question's terms and a decoy paraphrase that
+// shares none of them. A question-ranked window (the retired BM25 overflow
+// path) scores the decoy 0 and never shows it to the model; the panel's
+// semantic search would still find it.
+func overBudgetHaystack() []MemoryPair {
+	pairs := make([]MemoryPair, 0, 400)
+	for i := 0; i < 400; i++ {
+		prompt := fmt.Sprintf("Routine log entry %03d about standard office supplies and inventory.", i)
+		switch i {
+		case 37:
+			prompt = "GOLD: the Zeltron quarterly retainer is $5,750."
+		case 311:
+			prompt = "DECOY: heads-up, that consulting fee got bumped again, now sixty-one hundred bucks."
+		}
+		pairs = append(pairs, MemoryPair{
+			PairID:    fmt.Sprintf("p-%03d", i),
+			Timestamp: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(i) * time.Hour).Format(time.RFC3339),
 			Prompt:    prompt,
 			Response:  "Recorded.",
 		})
 	}
-	formatted := formatMemories(big, "What is the current Zeltron quarterly retainer?", 1_200)
-	if len(formatted) > 1_200 {
-		t.Fatalf("formatted length %d exceeded budget 1200", len(formatted))
+	return pairs
+}
+
+func TestOverBudgetMemoryIsSweptWhole(t *testing.T) {
+	const question = "What is the current Zeltron quarterly retainer?"
+	haystack := overBudgetHaystack()
+	// The decoy shares no term with the question: the retired window could
+	// never have shown it.
+	for _, w := range strings.Fields(strings.ToLower(question)) {
+		w = strings.Trim(w, "?")
+		if len(w) > 3 && strings.Contains(strings.ToLower(haystack[311].Prompt), w) {
+			t.Fatalf("decoy shares question term %q", w)
+		}
 	}
-	idxOld := strings.Index(formatted, "$4,200")
-	idxNew := strings.Index(formatted, "$5,750")
-	if idxOld < 0 || idxNew < 0 || idxOld >= idxNew {
-		t.Fatalf("BM25 fallback missed or misordered Zeltron pairs:\n%s", formatted)
+
+	llm := &sweepLLM{markers: []string{"GOLD:", "DECOY:"}}
+	mock := httptest.NewServer(llm.handler(t))
+	defer mock.Close()
+	oracle := NewOracle(OracleConfig{BaseURL: mock.URL, APIKey: "k", MaxContextChars: 4_000, RetryBaseDelay: time.Millisecond})
+	if _, err := oracle.Seed(SeedRequest{UserID: "u", Pairs: haystack}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := oracle.Run(t.Context(), RunRequest{CaseID: "c", BenchVersion: 18, UserID: "u", UserInput: question})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Every pair reached the model in exactly one chunk read, within budget.
+	if len(llm.sweeps) < 2 {
+		t.Fatalf("sweep reads=%d, want the memory split across several chunks", len(llm.sweeps))
+	}
+	for _, p := range haystack {
+		n := 0
+		for _, msg := range llm.sweeps {
+			n += strings.Count(msg, p.Prompt+"\n")
+		}
+		if n != 1 {
+			t.Fatalf("pair %s read %d times, want exactly once", p.PairID, n)
+		}
+	}
+	for _, msg := range llm.sweeps {
+		body := strings.SplitN(msg, "\n", 2)[1]
+		body = body[:strings.LastIndex(body, "\n\nQuestion:\n")]
+		if len(body) > 4_000 {
+			t.Fatalf("chunk memory block %d chars exceeds the 4,000 budget", len(body))
+		}
+	}
+	// The answering call saw both excerpts, in chronological order, so the
+	// decoy misleads the oracle exactly as it misleads the panel.
+	if len(llm.answers) != 1 {
+		t.Fatalf("answer calls=%d, want 1", len(llm.answers))
+	}
+	ans := llm.answers[0]
+	if g, d := strings.Index(ans, "GOLD:"), strings.Index(ans, "DECOY:"); g < 0 || d < 0 || g > d {
+		t.Fatalf("answer prompt missing or misordering the excerpts:\n%s", ans)
+	}
+	if resp.FinalText != "saw:GOLD:,DECOY:" {
+		t.Fatalf("final_text=%q", resp.FinalText)
+	}
+	if want := int64(100 * (len(llm.sweeps) + 1)); resp.PromptTokens != want {
+		t.Fatalf("prompt_tokens=%d, want %d summed over every call", resp.PromptTokens, want)
 	}
 }
 
-func TestBM25OversizedTopEntryRespectsByteBudgetAndUTF8Boundary(t *testing.T) {
-	// Top-ranked pair exceeds maxChars and has multibyte UTF-8 runes crossing
-	// the truncation boundary; second smaller pair must NOT be appended.
-	pairs := []MemoryPair{
-		{
-			PairID:   "p-big",
-			Prompt:   "Zeltron budget details: " + strings.Repeat("€", 40),
-			Response: "Recorded.",
-		},
-		{
-			PairID:   "p-small",
-			Prompt:   "SMALL_OTHER_PAIR",
-			Response: "ok",
-		},
+func TestFittingMemoryIsAnsweredInOneCall(t *testing.T) {
+	llm := &sweepLLM{markers: []string{"DECOY:"}}
+	mock := httptest.NewServer(llm.handler(t))
+	defer mock.Close()
+	oracle := NewOracle(OracleConfig{BaseURL: mock.URL, APIKey: "k"})
+	if _, err := oracle.Seed(SeedRequest{UserID: "u", Pairs: overBudgetHaystack()[300:320]}); err != nil {
+		t.Fatal(err)
 	}
-	const maxBytes = 50
-	out := formatMemories(pairs, "Zeltron budget", maxBytes)
-	if len(out) > maxBytes {
-		t.Fatalf("output length %d exceeded budget %d: %q", len(out), maxBytes, out)
+	resp, err := oracle.Run(t.Context(), RunRequest{CaseID: "c", BenchVersion: 18, UserID: "u", UserInput: "fee?"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !utf8.ValidString(out) {
-		t.Fatalf("truncated output is not valid UTF-8: %q", out)
+	if len(llm.sweeps) != 0 || len(llm.answers) != 1 || resp.FinalText != "saw:DECOY:" {
+		t.Fatalf("sweeps=%d answers=%d final=%q", len(llm.sweeps), len(llm.answers), resp.FinalText)
 	}
-	if strings.Contains(out, "SMALL_OTHER_PAIR") {
-		t.Fatalf("smaller fallback pair should not be appended after oversized top entry: %q", out)
+}
+
+func TestFailedChunkReadFailsTheRun(t *testing.T) {
+	llm := &sweepLLM{markers: []string{"GOLD:"}, failRead: true}
+	mock := httptest.NewServer(llm.handler(t))
+	defer mock.Close()
+	oracle := NewOracle(OracleConfig{BaseURL: mock.URL, APIKey: "k", MaxContextChars: 4_000, RetryBaseDelay: time.Millisecond})
+	if _, err := oracle.Seed(SeedRequest{UserID: "u", Pairs: overBudgetHaystack()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := oracle.Run(t.Context(), RunRequest{CaseID: "c", BenchVersion: 18, UserID: "u", UserInput: "retainer?"}); err == nil {
+		t.Fatal("a run with an unread chunk must fail (a scorer fault), not answer from part of the memory")
+	}
+	if len(llm.answers) != 0 {
+		t.Fatalf("answer calls=%d after a failed chunk read, want 0", len(llm.answers))
+	}
+}
+
+func TestSweepRereadsExcerptsUntilTheyFit(t *testing.T) {
+	// Every record is "relevant", so the first pass's excerpts are as large
+	// as the memory; later passes must still bring the answer prompt inside
+	// the budget.
+	pairs := overBudgetHaystack()
+	for i := range pairs {
+		pairs[i].Prompt = "KEEP " + pairs[i].Prompt
+	}
+	llm := &sweepLLM{markers: []string{"KEEP"}}
+	mock := httptest.NewServer(llm.handler(t))
+	defer mock.Close()
+	oracle := NewOracle(OracleConfig{BaseURL: mock.URL, APIKey: "k", MaxContextChars: 4_000, RetryBaseDelay: time.Millisecond})
+	if _, err := oracle.Seed(SeedRequest{UserID: "u", Pairs: pairs}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := oracle.Run(t.Context(), RunRequest{CaseID: "c", BenchVersion: 18, UserID: "u", UserInput: "q"}); err != nil {
+		t.Fatal(err)
+	}
+	ans := llm.answers[0]
+	block := ans[len("Memory records (chronological order):\n"):strings.LastIndex(ans, "\n\nQuestion:\n")]
+	if len(block) > 4_000 || !utf8.ValidString(block) {
+		t.Fatalf("answer memory block is %d chars (valid utf8=%t), want <= 4,000", len(block), utf8.ValidString(block))
+	}
+	if !strings.Contains(block, "p-399") && !strings.Contains(block, "entry 399") {
+		t.Fatalf("final-pass trim should keep the newest excerpts:\n%s", block[len(block)-200:])
 	}
 }
 

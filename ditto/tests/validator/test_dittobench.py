@@ -437,7 +437,6 @@ async def test_scorer_frontier_oracle_mode_is_forwarded(features, oracle) -> Non
     assert ("generator_frontier_oracle" in observed.model_dump(mode="json")) is oracle
 
 
-
 _FULL_MEMORY = "generator-frontier-oracle-full-memory-v1"
 
 
@@ -479,6 +478,7 @@ async def test_scorer_full_memory_oracle_is_forwarded(features, full_memory) -> 
     assert observed.generator_frontier_oracle_full_memory is full_memory
     dumped = observed.model_dump(mode="json")
     assert ("generator_frontier_oracle_full_memory" in dumped) is full_memory
+
 
 _ORACLE_MODEL = "generator-frontier-oracle-model:z-ai/glm-5.3-flash"
 

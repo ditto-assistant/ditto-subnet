@@ -2954,7 +2954,6 @@ class TestBrokenOracleAffectedDatasets:
             assert actions == []
 
 
-
 def _oracle_heartbeat(*, full_memory: bool, oracle: bool = True) -> Any:
     from ditto.tests.db.queries.test_benchmark_rollout import _heartbeat
 

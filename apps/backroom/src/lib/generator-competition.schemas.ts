@@ -141,8 +141,8 @@ export const generatorCompetitionSettingsSchema = z.object({
   season_catchup_budget_usd: z.number().min(0).max(200).default(10),
   season_catchup_run_cost_usd: z.number().gt(0).max(20).default(0.5),
   // Frontier cases: a case no two panel owners solved that the frontier
-  // oracle (frontier_oracle_agent_id, a subnet-run reference agent answering
-  // from a bounded context) passed and no failed sampled audit voided earns
+  // oracle (frontier_oracle_agent_id, a subnet-run reference agent reading
+  // the panel's full memory) passed and no failed sampled audit voided earns
   // frontier_weight of full credit instead of the unsolved penalty. Off while
   // frontier_oracle_agent_id is null (the default); a write that omits these
   // keeps the shipped defaults.

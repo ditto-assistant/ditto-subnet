@@ -322,16 +322,20 @@ func TestExecuteOracleSeedsThePanelsWholeMemory(t *testing.T) {
 	}
 }
 
-// TestExecuteOracleNoFreeFrontierFromHiddenDecoy is the round 26244
-// regression end to end. The generator plants an undeclared decoy for a case,
-// worded to share no term with the question or the cited evidence, so the
-// retired v1 oracle window (evidence, declared competitors, BM25 against the
-// question plus evidence) never contained it. A harness that is misled by the
-// decoy whenever it can see it fails the panel; under v1 the same harness, as
-// oracle, saw only the curated window and passed, attesting the case
-// frontier. Under v2 the oracle seeds the decoy too and fails like the panel,
-// so the case stays unsolved.
-func TestExecuteOracleNoFreeFrontierFromHiddenDecoy(t *testing.T) {
+// TestExecuteOracleSeedsTheDecoyTheRetiredWindowHid is the round 26244
+// regression at the scorer layer. The generator plants an undeclared decoy for
+// a case, worded to share no term with the question or the cited evidence, so
+// the retired v1 oracle window (evidence, declared competitors, BM25 against
+// the question plus evidence) never contained it. The fake harness is misled
+// whenever the decoy is seeded, so this proves one thing: ExecuteOracle seeds
+// the decoy, and the oracle's memory no longer omits what the panel saw.
+//
+// It does not prove what an oracle harness shows its model. A harness that
+// answered from a BM25-over-question window would still drop this
+// zero-overlap decoy. The reference harness reads the whole memory instead;
+// miners/dittobench-frontier-oracle TestOverBudgetMemoryIsSweptWhole is the
+// test that covers that half.
+func TestExecuteOracleSeedsTheDecoyTheRetiredWindowHid(t *testing.T) {
 	p := challenge.ReferencePack(7, testHotkey)
 	c := p.Cases[0]
 	const decoyAnswer = "Zzdecoyville"

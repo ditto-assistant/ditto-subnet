@@ -66,6 +66,11 @@ func TestOraclePackKeepsThePanelsMemory(t *testing.T) {
 	if p.MemoryWaves[0].UserID == "mutated" {
 		t.Fatal("the oracle pack must not alias the source memory waves")
 	}
+	srcPrompt := p.MemoryWaves[0].Pairs[0].Prompt
+	op.MemoryWaves[0].Pairs[0].Prompt = "mutated"
+	if p.MemoryWaves[0].Pairs[0].Prompt != srcPrompt {
+		t.Fatal("the oracle pack must not alias the source memory pairs")
+	}
 	if _, err := OraclePack(p, []string{ids[0], ids[0]}); err == nil {
 		t.Fatal("a repeated case must be refused")
 	}
