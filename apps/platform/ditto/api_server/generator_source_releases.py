@@ -319,11 +319,12 @@ async def first_paid_generators(
 
     A generator rejected since is still found: it was paid then (the sync
     keeps the payment but runs no paid clock for it). The live ledger's
-    superseded grace -- it stops paying a superseded generator once the newer
-    upload resolves -- leaves no timestamp, so a superseded generator counts
-    while it is its owner's latest scored column. Payment needs a served
-    share and an ``enforce`` policy, so eligibility in ``shadow`` never
-    counts.
+    superseded grace -- it stops paying a superseded generator once its direct
+    single-hop replacement resolves, is chained past one hop, or goes
+    unmeasured past one completed round -- leaves no timestamp, so a
+    superseded generator counts while it is its owner's latest scored column.
+    Payment needs a served share and an ``enforce`` policy, so eligibility in
+    ``shadow`` never counts.
 
     The season tick does not call this: :func:`new_first_payments` replays
     only the pins it has not processed yet.

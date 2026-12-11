@@ -170,6 +170,10 @@ ROUND_SEED_DOMAIN = b"dittobench-generator-round-seed/v1"
 COLUMN_SEED_DOMAIN = b"dittobench-generator-round-column-seed/v1"
 PUBLIC_DEFAULT_OWNER = "public-default"
 MAX_COLUMNS = 8
+# Maximum completed (scored or skipped) rounds a superseded generator may keep
+# its last round score on the ledger while its hotkey's direct active
+# replacement awaits measurement.
+SUPERSEDED_GRACE_MAX_ROUNDS = 1
 # A generation or scoring lease the scorer never answers is re-leased after
 # this long; a round whose generation keeps failing is voided.
 ROUND_LEASE_TTL = timedelta(minutes=30)
@@ -445,6 +449,12 @@ async def select_round_columns(
       sits inside :data:`MAX_COLUMNS`, the remaining slots go to waiting
       never-scored template families (at least two under the default 5+1
       policy).
+    * When ``challenger_columns > 0``, direct single-hop active qualified
+      replacements of recently scored top-``counted_columns`` incumbents whose
+      superseded submission still holds ledger grace are seated ahead of other
+      waiting challengers (ordered by the incumbent's score descending, still
+      one column per owner) so a legitimate upgrade is measured before its
+      bounded grace expires.
     * Remaining challenger columns go to qualified generators that have never
       been scored, in challenger queue order (:mod:`generator_challenger_queue`:
       template families interleaved, the most novel probe cases first within a
@@ -535,6 +545,14 @@ async def select_round_columns(
     if challengers >= 2 or (challengers >= 1 and MAX_COLUMNS - before >= 2):
         take(exploration_pool, 1, counted=False)
     if challengers:
+        incumbent_upgrades = await _incumbent_upgrade_challengers(
+            session,
+            waiting=waiting,
+            used_owners=used_owners,
+            in_flight_owners=in_flight_owners,
+            counted_columns=settings.counted_columns,
+        )
+        take(incumbent_upgrades, MAX_COLUMNS, counted=False)
         # The next-round guarantee: every template family with a generator
         # waiting for its first measurement gets one challenger column, past
         # challenger_columns if need be, up to MAX_COLUMNS. Spare challenger
@@ -2794,11 +2812,26 @@ async def build_round_ledger(
     (SN-487). Round selection seats an owner's best active generator first,
     so that is normally its best one.
 
-    A superseded generator's last round score counts only while the hotkey's
-    newer upload is still active, the grace until that upload is scored.
-    Once the newer upload is rejected (or withdrawn by making it fail), the
-    superseded score is not paid: it could never be re-scored. A rejection on
-    the upload's own evaluation restores the superseded generator instead
+    A superseded generator's last round score counts only during a bounded
+    single-hop upgrade grace while its hotkey's direct active replacement
+    awaits measurement:
+
+    * the hotkey's newest non-default submission ``A`` is ``active`` and not
+      copy-held, ``S`` is its immediate predecessor in upload order with
+      ``A.submitted_at > S.submitted_at`` (no intermediate upload of any
+      status between ``S`` and ``A`` and no trailing upload after ``A``), and
+      ``S.status_reason`` (when set) names ``A``;
+    * the owner has not already been scored in a later round; and
+    * at most :data:`SUPERSEDED_GRACE_MAX_ROUNDS` completed (``scored`` or
+      ``skipped``) round has finished after ``S``'s effective scored round
+      (counting skips that carried it) and after ``A`` was uploaded.
+
+    Each owner's latest scored submission is selected before superseded grace
+    is checked, so losing grace on the latest column never rolls an owner back
+    to an older hotkey's score. Once the newer upload is rejected (or chained
+    past a single hop, or unmeasured past the 1-round grace), the superseded
+    score is not paid: it could never be re-scored. A rejection on the
+    upload's own evaluation restores the superseded generator instead
     (:func:`~ditto.db.queries.generator.restore_superseded`), which then
     qualifies and is re-measured like any active generator.
 
@@ -2896,21 +2929,12 @@ async def build_round_ledger(
         if latest
         else []
     )
-    pending = await _active_upload_times(
-        session, {sub.miner_hotkey for sub in subs if sub.status == "superseded"}
-    )
-    subs = [
-        sub
-        for sub in subs
-        if sub.status != "superseded"
-        or (
-            (replaced_at := pending.get(sub.miner_hotkey)) is not None
-            and _aware(replaced_at) > _aware(sub.submitted_at)
-        )
-    ]
     # One entry per owner: the column round selection last seated it in. A
     # round seats an owner once, so the latest round index is unambiguous;
-    # the rest of the key only makes the choice total.
+    # the rest of the key only makes the choice total. Select the owner's
+    # latest scored submission before checking superseded grace so losing
+    # grace on a newer column never rolls an owner back to an older hotkey's
+    # score.
     best: dict[str, tuple[Any, Any]] = {}
     for sub in subs:
         rnd = rounds[latest[sub.submission_id]]
@@ -2920,6 +2944,52 @@ async def build_round_ledger(
             str(prior[0].submission_id),
         ):
             best[sub.owner_key] = (sub, rnd)
+    superseded_hotkeys = {
+        sub.miner_hotkey for sub, _rnd in best.values() if sub.status == "superseded"
+    }
+    if superseded_hotkeys:
+        direct = await _direct_superseded_replacements(session, superseded_hotkeys)
+        skipped_rows = (
+            await session.execute(
+                select(
+                    GeneratorRound.round_index,
+                    GeneratorRound.generation,
+                    GeneratorRound.closed_at,
+                ).where(
+                    GeneratorRound.status == "skipped",
+                    GeneratorRound.round_index >= first,
+                )
+            )
+        ).all()
+        carried_round_index: dict[int, int] = {}
+        completed_rounds: list[tuple[int, datetime | None]] = [
+            (r_idx, r.scored_at) for r_idx, r in rounds.items()
+        ]
+        for s_row in skipped_rows:
+            s_idx = int(s_row.round_index)
+            completed_rounds.append((s_idx, s_row.closed_at))
+            src = skipped_round_source(s_row.generation)
+            if src is not None:
+                prior_carry = carried_round_index.get(src)
+                carried_round_index[src] = (
+                    s_idx if prior_carry is None else max(prior_carry, s_idx)
+                )
+        owner_latest_scored_round = _owner_latest_scored_rounds(rounds.values())
+        best = {
+            owner_key: (sub, rnd)
+            for owner_key, (sub, rnd) in best.items()
+            if sub.status != "superseded"
+            or _has_superseded_grace(
+                submission_id=sub.submission_id,
+                miner_hotkey=sub.miner_hotkey,
+                owner_key=sub.owner_key,
+                scored_round_index=int(rnd.round_index),
+                direct=direct,
+                completed_rounds=completed_rounds,
+                carried_round_index=carried_round_index,
+                owner_latest_scored_round=owner_latest_scored_round,
+            )
+        }
     entries: list[GeneratorLedgerEntry] = []
     for sub, rnd in best.values():
         column = next(
@@ -2955,28 +3025,293 @@ async def build_round_ledger(
     return _ledger_response(entries, settings=settings, now=now)
 
 
-async def _active_upload_times(
-    session: AsyncSession, hotkeys: set[str]
-) -> dict[str, datetime]:
-    """When each hotkey's active miner submission was uploaded.
+@dataclass(frozen=True)
+class _DirectReplacement:
+    """One hotkey's direct single-hop ``superseded -> active`` upload pair."""
 
-    Uploads and reinstates keep at most one active submission per hotkey; the
-    newest wins if that were ever violated.
+    superseded_id: UUID
+    replacement_id: UUID
+    replacement_submitted_at: datetime
+
+
+async def _direct_superseded_replacements(
+    session: AsyncSession, hotkeys: set[str]
+) -> dict[str, _DirectReplacement]:
+    """Each hotkey's direct single-hop ``superseded -> active`` pair, if any.
+
+    A superseded submission ``S`` qualifies only when the hotkey's newest
+    non-default submission ``A`` is ``active`` and not copy-held, ``S`` is its
+    immediately preceding non-default submission in ``(submitted_at DESC,
+    submission_id DESC)`` order with ``A.submitted_at > S.submitted_at``, and
+    ``S.status_reason`` (when set) names ``A``. Any intermediate upload
+    ``S -> M -> A`` (regardless of ``M``'s status) or trailing upload
+    ``S -> A -> N`` breaks the pair immediately.
     """
     if not hotkeys:
         return {}
-    out: dict[str, datetime] = {}
-    for hotkey, submitted_at in await session.execute(
-        select(GeneratorSubmission.miner_hotkey, GeneratorSubmission.submitted_at)
+    ranked = (
+        select(
+            GeneratorSubmission.miner_hotkey,
+            GeneratorSubmission.submission_id,
+            GeneratorSubmission.status,
+            GeneratorSubmission.status_reason,
+            GeneratorSubmission.submitted_at,
+            GeneratorSubmission.copy_held_at,
+            func.row_number()
+            .over(
+                partition_by=GeneratorSubmission.miner_hotkey,
+                order_by=(
+                    GeneratorSubmission.submitted_at.desc(),
+                    GeneratorSubmission.submission_id.desc(),
+                ),
+            )
+            .label("rn"),
+        )
         .where(
             GeneratorSubmission.miner_hotkey.in_(hotkeys),
-            GeneratorSubmission.status == "active",
             GeneratorSubmission.public_default.is_(False),
         )
-        .order_by(GeneratorSubmission.submitted_at)
-    ):
-        out[hotkey] = submitted_at
+        .subquery()
+    )
+    rows = (
+        await session.execute(
+            select(
+                ranked.c.miner_hotkey,
+                ranked.c.submission_id,
+                ranked.c.status,
+                ranked.c.status_reason,
+                ranked.c.submitted_at,
+                ranked.c.copy_held_at,
+                ranked.c.rn,
+            )
+            .where(ranked.c.rn <= 2)
+            .order_by(ranked.c.miner_hotkey, ranked.c.rn)
+        )
+    ).all()
+    by_hotkey: dict[str, list[Any]] = {}
+    for row in rows:
+        by_hotkey.setdefault(row.miner_hotkey, []).append(row)
+    out: dict[str, _DirectReplacement] = {}
+    for hotkey, pair in by_hotkey.items():
+        if len(pair) < 2:
+            continue
+        newest, prior = pair[0], pair[1]
+        if (
+            newest.status != "active"
+            or newest.copy_held_at is not None
+            or prior.status != "superseded"
+        ):
+            continue
+        if _aware(newest.submitted_at) <= _aware(prior.submitted_at):
+            continue
+        if (
+            prior.status_reason is not None
+            and prior.status_reason != f"superseded by {newest.submission_id}"
+        ):
+            continue
+        out[hotkey] = _DirectReplacement(
+            superseded_id=prior.submission_id,
+            replacement_id=newest.submission_id,
+            replacement_submitted_at=newest.submitted_at,
+        )
     return out
+
+
+def _owner_latest_scored_rounds(scored_rounds: Iterable[Any]) -> dict[str, int]:
+    """Per owner, the highest scored round index with a scored miner column."""
+    latest_by_owner: dict[str, int] = {}
+    for rnd in scored_rounds:
+        r_idx = int(rnd.round_index)
+        scored_col_ids = {c["column_id"] for c in (rnd.score or {}).get("columns", ())}
+        for col in rnd.columns or ():
+            if col.get("public_default") or col["column_id"] not in scored_col_ids:
+                continue
+            owner_key = col.get("owner_key")
+            if not owner_key:
+                continue
+            prior = latest_by_owner.get(owner_key)
+            if prior is None or r_idx > prior:
+                latest_by_owner[owner_key] = r_idx
+    return latest_by_owner
+
+
+def _has_superseded_grace(
+    *,
+    submission_id: UUID,
+    miner_hotkey: str,
+    owner_key: str,
+    scored_round_index: int,
+    direct: Mapping[str, _DirectReplacement],
+    completed_rounds: Sequence[tuple[int, datetime | None]],
+    carried_round_index: Mapping[int, int],
+    owner_latest_scored_round: Mapping[str, int],
+) -> bool:
+    """Whether a superseded submission retains bounded single-hop grace."""
+    pair = direct.get(miner_hotkey)
+    if pair is None or pair.superseded_id != submission_id:
+        return False
+    if (
+        owner_latest_scored_round.get(owner_key, scored_round_index)
+        > scored_round_index
+    ):
+        return False
+    effective_round = max(
+        scored_round_index,
+        carried_round_index.get(scored_round_index, scored_round_index),
+    )
+    rounds_after_scored = sum(
+        1 for round_index, _ in completed_rounds if round_index > effective_round
+    )
+    if rounds_after_scored > SUPERSEDED_GRACE_MAX_ROUNDS:
+        return False
+    uploaded_at = _aware(pair.replacement_submitted_at)
+    rounds_after_upload = sum(
+        1
+        for _, completed_at in completed_rounds
+        if completed_at is not None and _aware(completed_at) > uploaded_at
+    )
+    return rounds_after_upload <= SUPERSEDED_GRACE_MAX_ROUNDS
+
+
+async def _incumbent_upgrade_challengers(
+    session: AsyncSession,
+    *,
+    waiting: Sequence[QueueEntry],
+    used_owners: set[str],
+    in_flight_owners: set[str],
+    counted_columns: int,
+) -> list[GeneratorSubmission]:
+    """Direct single-hop active replacements of recently scored top-N incumbents."""
+    candidates = [
+        entry.row
+        for entry in waiting
+        if entry.row.owner_key not in used_owners
+        and entry.row.owner_key not in in_flight_owners
+    ]
+    if not candidates or counted_columns <= 0:
+        return []
+    direct = await _direct_superseded_replacements(
+        session, {row.miner_hotkey for row in candidates}
+    )
+    matching = [
+        (row, pair)
+        for row in candidates
+        if (pair := direct.get(row.miner_hotkey)) is not None
+        and pair.replacement_id == row.submission_id
+    ]
+    if not matching:
+        return []
+    recent_completed = (
+        await session.execute(
+            select(
+                GeneratorRound.round_index,
+                GeneratorRound.status,
+                GeneratorRound.columns,
+                GeneratorRound.score,
+                GeneratorRound.scored_at,
+                GeneratorRound.generation,
+                GeneratorRound.closed_at,
+            )
+            .where(GeneratorRound.status.in_(("scored", "skipped")))
+            .order_by(GeneratorRound.round_index.desc())
+            .limit(SUPERSEDED_GRACE_MAX_ROUNDS + 2)
+        )
+    ).all()
+    if not recent_completed:
+        return []
+    completed_rounds: list[tuple[int, datetime | None]] = []
+    carried_round_index: dict[int, int] = {}
+    scored_rows: dict[int, Any] = {}
+    carry_sources: set[int] = set()
+    for round_row in recent_completed:
+        r_idx = int(round_row.round_index)
+        if round_row.status == "scored":
+            scored_rows[r_idx] = round_row
+            completed_rounds.append((r_idx, round_row.scored_at))
+        else:
+            completed_rounds.append((r_idx, round_row.closed_at))
+            src = skipped_round_source(round_row.generation)
+            if src is not None:
+                prior_carry = carried_round_index.get(src)
+                carried_round_index[src] = (
+                    r_idx if prior_carry is None else max(prior_carry, r_idx)
+                )
+                carry_sources.add(src)
+    missing_sources = carry_sources - set(scored_rows)
+    if missing_sources:
+        for round_row in (
+            await session.execute(
+                select(
+                    GeneratorRound.round_index,
+                    GeneratorRound.status,
+                    GeneratorRound.columns,
+                    GeneratorRound.score,
+                    GeneratorRound.scored_at,
+                    GeneratorRound.generation,
+                    GeneratorRound.closed_at,
+                ).where(
+                    GeneratorRound.status == "scored",
+                    GeneratorRound.round_index.in_(missing_sources),
+                )
+            )
+        ).all():
+            r_idx = int(round_row.round_index)
+            scored_rows[r_idx] = round_row
+            completed_rounds.append((r_idx, round_row.scored_at))
+    owner_latest_scored_round = _owner_latest_scored_rounds(scored_rows.values())
+    incumbent_best: dict[UUID, tuple[int, float]] = {}
+    for r_idx, rnd in scored_rows.items():
+        packs = {
+            c["column_id"]: c["pack"] for c in (rnd.score or {}).get("columns", ())
+        }
+        ranked_cols: list[tuple[float, bool, str, UUID]] = []
+        for col in rnd.columns or ():
+            if col.get("public_default"):
+                continue
+            pack = packs.get(col["column_id"])
+            if pack is None:
+                continue
+            ranked_cols.append(
+                (
+                    float(pack["score"]),
+                    bool(col.get("counted")),
+                    str(col["column_id"]),
+                    UUID(col["submission_id"]),
+                )
+            )
+        ranked_cols.sort(key=lambda item: (not item[1], -item[0], item[2]))
+        for score, _counted, _cid, sid in ranked_cols[:counted_columns]:
+            prior = incumbent_best.get(sid)
+            if prior is None or r_idx > prior[0]:
+                incumbent_best[sid] = (r_idx, score)
+    upgraded: list[tuple[float, int, GeneratorSubmission]] = []
+    for sub, pair in matching:
+        hit = incumbent_best.get(pair.superseded_id)
+        if hit is None:
+            continue
+        r_idx, score = hit
+        if not _has_superseded_grace(
+            submission_id=pair.superseded_id,
+            miner_hotkey=sub.miner_hotkey,
+            owner_key=sub.owner_key,
+            scored_round_index=r_idx,
+            direct=direct,
+            completed_rounds=completed_rounds,
+            carried_round_index=carried_round_index,
+            owner_latest_scored_round=owner_latest_scored_round,
+        ):
+            continue
+        upgraded.append((score, r_idx, sub))
+    upgraded.sort(
+        key=lambda item: (
+            -item[0],
+            -item[1],
+            item[2].qualified_at or item[2].submitted_at,
+            item[2].submitted_at,
+            str(item[2].submission_id),
+        )
+    )
+    return [sub for _, _, sub in upgraded]
 
 
 def _ledger_response(
