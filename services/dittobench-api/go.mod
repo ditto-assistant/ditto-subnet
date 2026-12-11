@@ -6,7 +6,7 @@ require (
 	github.com/ChainSafe/go-schnorrkel v1.1.0
 	github.com/ditto-assistant/dittobench-datagen v0.13.2
 	github.com/google/uuid v1.6.0
-	github.com/mr-tron/base58 v1.3.0
+	github.com/mr-tron/base58 v1.3.1
 	github.com/smacker/go-tree-sitter v0.0.0-20240827094217-dd81d9e9be82
 	golang.org/x/crypto v0.59.0
 	golang.org/x/sys v0.50.0
