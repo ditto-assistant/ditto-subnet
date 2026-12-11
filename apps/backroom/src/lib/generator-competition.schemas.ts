@@ -938,12 +938,30 @@ export const generatorRoundTickSchema = z.object({
   error: z.string().nullable().optional(),
 })
 
-export const generatorRoundDatasetSchema = z.object({
+// One page of a closed round's dataset (Platform
+// GeneratorRoundDatasetChunkResponse). A whole dataset (5.4 MB for an
+// 8-column round, 7.2 MB as base64) exceeds the 1 MiB one MCP tool result may
+// carry and did not reliably arrive inside the 20 s Platform budget, so the
+// tool pages it by byte offset; 512 KiB encodes to ~683 KiB.
+export const GENERATOR_ROUND_DATASET_CHUNK_MAX_BYTES = 512 * 1024
+
+export const generatorRoundDatasetInputSchema = z.object({
+  roundIndex: z.number().int().nonnegative(),
+  offset: z.number().int().min(0).default(0),
+  limit: z.number().int().min(1).max(GENERATOR_ROUND_DATASET_CHUNK_MAX_BYTES)
+    .default(GENERATOR_ROUND_DATASET_CHUNK_MAX_BYTES),
+})
+
+export const generatorRoundDatasetChunkSchema = z.object({
   round_index: z.number().int(),
   dataset_sha256: sha256,
   seed: sha256,
   size_bytes: z.number().int(),
-  dataset_base64: z.string(),
+  offset: z.number().int(),
+  chunk_bytes: z.number().int(),
+  chunk_sha256: sha256,
+  next_offset: z.number().int().nullable(),
+  chunk_base64: z.string(),
 })
 
 export const defaultGeneratorResponseSchema = z.object({

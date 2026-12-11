@@ -128,6 +128,7 @@ import {
 import {
   closeGeneratorRoundInputSchema,
   tickGeneratorRoundsInputSchema,
+  generatorRoundDatasetInputSchema,
   generatorRoundIndexInputSchema,
   listGeneratorRoundsInputSchema,
   listGeneratorPrescreensInputSchema,
@@ -951,7 +952,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   republish_dueling_season_commitment: 'Re-elect validators to publish a committed season\'s dds1 commitment. Write.',
   retry_dueling_slice_preparation: 'Re-queue one failed dueling slice; RETRY DUELING SLICE {id}. Write.',
   tick_generator_rounds: 'Run one idempotent round-driver tick now.',
-  get_generator_round_dataset: 'Download a closed round\'s exact dataset to reproduce it. Artifact scope.',
+  get_generator_round_dataset: 'Page a closed round\'s exact dataset bytes by offset to reproduce it. Artifact scope.',
   void_generator_round: 'Void a round with VOID GENERATOR ROUND {n}; expires its live leases.',
   close_generator_round: 'Close a running round now with CLOSE GENERATOR ROUND {n}; scores what it has.',
   republish_generator_round_commitment: 'Re-elect validators to publish a committed round\'s commitment.',
@@ -2181,8 +2182,8 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('get_generator_round_dataset', {
     title: 'Get generator round dataset',
-    description: 'Download a closed (scoring, scored or void) round\'s exact dataset bytes as base64 with its SHA-256 and seed, to reproduce the round: decode it with challenge.DecodeRoundDataset or rerun each column generator on challenge.RoundColumnSeed(seed, column). Refused while the round runs. Requires the dedicated backroom:artifact:read scope because the cases are private benchmark content.',
-    inputSchema: generatorRoundIndexInputSchema, annotations: toolAnnotations('read'),
+    description: 'Page a closed (scoring, scored or void) round\'s exact dataset bytes, since a whole dataset (megabytes) does not fit one tool result. Each call returns limit bytes (at most and by default 524288) from offset (default 0) as chunk_base64 with chunk_bytes, chunk_sha256, size_bytes, the whole dataset_sha256 and seed, and next_offset (null on the last page). Call from offset 0 and pass next_offset until it is null, concatenate the decoded chunks and check dataset_sha256, then decode with challenge.DecodeRoundDataset or rerun each column generator on challenge.RoundColumnSeed(seed, column). An offset at or past size_bytes is refused. Refused while the round runs. Requires the dedicated backroom:artifact:read scope because the cases are private benchmark content.',
+    inputSchema: generatorRoundDatasetInputSchema, annotations: toolAnnotations('read'),
   }, async (input) => artifact(() => fetchGeneratorRoundDataset(input)))
 
   registerTool('get_dueling_season', {
