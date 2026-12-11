@@ -1870,6 +1870,10 @@ class TestDuelingReveal:
                     ],
                 )
             )
+        # The miner's release row appeared while its season was open (the
+        # notice clock: 48h after the row first existed).
+        async with session_maker() as session, session.begin():
+            await sync_generator_source_releases(session, now=now - timedelta(days=61))
         current = await _open_season(session_maker, default, season_index=51)
         async with session_maker() as session, session.begin():
             season = await session.get(DuelingSeason, current)
@@ -1879,7 +1883,7 @@ class TestDuelingReveal:
                 *(season.columns or [])[1:],
             ]
             notes = await sync_generator_source_releases(session, now=now)
-        assert notes == [f"generator {miner.submission_id}: source released"]
+        assert notes == [f"generator {miner.submission_id}: source released (pinned)"]
 
         base = "/api/v1/public/dueling"
         # An unrevealed season is not public at all.
@@ -1999,6 +2003,8 @@ class TestDuelingReveal:
         # The pinned miner source is not released: the bytes stay.
         assert await _prune(now) == []
         async with session_maker() as session, session.begin():
+            # Its row appeared while the season was open (the notice clock).
+            await sync_generator_source_releases(session, now=now - timedelta(days=31))
             await sync_generator_source_releases(session, now=now)
         # Released just now: still inside the score dispute window.
         assert await _prune(now) == []
@@ -2146,6 +2152,10 @@ class TestDuelingReveal:
                     ready_at=now,
                 )
             )
+            # The rows appeared before s1 closed (the notice clock).
+            await sync_generator_source_releases(
+                session, now=s1_closed - timedelta(hours=1)
+            )
             notes = await sync_generator_source_releases(session, now=now)
 
         assert notes == []
@@ -2215,7 +2225,9 @@ class TestDuelingReveal:
             await session.flush()
             notes = await sync_generator_source_releases(session, now=later)
 
-        assert notes == [f"generator {repinned.submission_id}: source released"]
+        assert notes == [
+            f"generator {repinned.submission_id}: source released (pinned)"
+        ]
 
         # Admin status is now `released`, even though last_revealed_at is still None.
         board_after = (
@@ -2393,6 +2405,8 @@ class TestDuelingReveal:
                     )
                 )
         async with session_maker() as session, session.begin():
+            # Its row appeared while season 80 was open (the notice clock).
+            await sync_generator_source_releases(session, now=now - timedelta(days=21))
             # Release the generator 10 days ago (past the 7-day dispute window).
             await sync_generator_source_releases(session, now=now - timedelta(days=10))
             notes = await prune_released_slice_bytes(session, now=now)

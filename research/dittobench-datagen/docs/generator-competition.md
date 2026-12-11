@@ -946,8 +946,15 @@ submission contract only; build bounties have their own terms.
 
 ## Privacy
 
-Generator source, an open round's secret, seed, and dataset, probe seeds, and
-case content are never served publicly or to agent miners. Validators receive
+Generator source is never served publicly or to agent miners, unless the
+generator was paid or pinned: a generator that earned generator weight in a
+ledger epoch, or held a dueling column, has its exact archive published after
+the source release embargo (`dueling-bench.md`, "Delayed reproducibility
+(decided)": `release_at` is the earlier of `first_paid_at + embargo_hours` and
+the pinned clock, never less than `embargo_hours` after the release row's
+public countdown first appeared). A generator that was neither stays private. An open round's
+secret, seed, and dataset, probe seeds, and case content are never served
+publicly or to agent miners. Validators receive
 the round dataset only while they hold a round lease, at the same trust level
 as today's private datasets. A round's secret, seed, and dataset digest become
 public after `privacy_window_rounds`. Operators can download a closed round's

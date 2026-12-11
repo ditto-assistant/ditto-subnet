@@ -947,7 +947,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_generator_scorer: 'Read generator scorers\' version, case bounds, grading versions and last poll.',
   get_dueling_season: 'Read dueling seasons: target, current, next, by id; columns, batteries, column means, rotation re-tests.',
   list_dueling_slices: 'List dueling slice preparations: status, attempts, latency, digests.',
-  list_generator_source_releases: 'List pinned dueling generators\' source releases: due time, status.',
+  list_generator_source_releases: 'List paid or pinned generators\' source releases: reason, clocks, status.',
   rotate_dueling_season: 'Rotate the open dueling season with ROTATE DUELING SEASON; audited. Write.',
   republish_dueling_season_commitment: 'Re-elect validators to publish a committed season\'s dds1 commitment. Write.',
   retry_dueling_slice_preparation: 'Re-queue one failed dueling slice; RETRY DUELING SLICE {id}. Write.',
@@ -2200,7 +2200,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('list_generator_source_releases', {
     title: 'List generator source releases',
-    description: 'Pinned dueling generators\' source releases (bench v16+), one per submission: tree/source SHA-256, first and last pinning season, release_at = max(first pinning season reveal, first pinning season close + embargo_hours), released_at, embargo, disclosure, scorer revision. status: waiting_close, waiting_reveal, embargoed, due (releases next tick), withheld (due but policy does not publish), released (public archive). counts covers every row. Requires backroom:read.',
+    description: 'Generator source releases, one per paid or pinned miner generator (neither: no row, source stays private): tree/source SHA-256; release_reason (pinned = held a dueling column, paid = earned generator weight in a ledger epoch, pinned_and_paid); first and last pinning season (null when only paid); first_paid_at and first_paid_round_index; pinned_release_at = max(first pinning season reveal, its close + embargo_hours); paid_release_at = first_paid_at + embargo_hours (null while the generator is rejected or copy-held); notice_release_at = created_at (when the row, its public countdown, first existed) + embargo_hours; release_at = max(the earlier of pinned and paid, notice), so no source goes public less than the embargo after its countdown first appeared; release_basis = which clock set it (pinned, paid or notice); released_at, embargo, disclosure, scorer revision. status: waiting_close, waiting_reveal, held (paid but the paid clock is held and no pinned clock runs), embargoed, due (releases next tick), withheld (due but policy does not publish), released (public archive). counts covers every row. Requires backroom:read.',
     inputSchema: listGeneratorSourceReleasesInputSchema, annotations: toolAnnotations('read'),
   }, async (input) => result(await listGeneratorSourceReleases(input)))
 

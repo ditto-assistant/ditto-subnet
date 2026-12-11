@@ -1,22 +1,52 @@
-"""Publish every pinned dueling generator's exact source after its embargo.
+"""Publish every paid or pinned generator's exact source after its embargo.
 
+The rule: **a generator whose source was paid or pinned goes public after the
+embargo; one that was neither stays private.** Generator pay itself does not
+change.
+
+*Pinned* means it held a column in a bench v16+ dueling season.
 ``dueling-bench.md`` section 2 ("Delayed reproducibility"): a v16 slice is
 reproducible once the season is revealed and every generator that held one of
 its columns has its exact pinned archive published. Publishing is part of the
-contract (season open refuses ``disclosure = never``). For one pinned
-submission:
+contract (season open refuses ``disclosure = never``).
 
-``release_at = max(revealed_at of the first season that pinned it,
-closed_at of the first season that pinned it + embargo_hours)``
+*Paid* means a ledger epoch paid it generator weight: the epoch's pin served
+a generator track share, the generator competition was in ``enforce`` mode,
+and the generator ledger's entry for its owner was this submission, qualified
+and not copy-held (:func:`first_paid_generators`). The ledger pays each owner
+its most recently scored round column, so a generator can be paid without
+ever holding a dueling column -- a superseded version is the usual case --
+and its source would otherwise never become auditable
+(``generator-competition.md``, "Privacy").
 
-so a generator that holds a column for a long time still becomes auditable
-once the embargo runs out after its first season, even while it remains pinned
-in later open seasons (whose own ``secret_s`` and slice seeds stay private
-until those seasons reveal). :func:`sync_generator_source_releases`
-recomputes every row on each season tick and marks a row released the first
-tick at or after ``release_at`` while the source release policy publishes.
-The public default generator is already public and never gets a row; it is
-always downloadable for reproducing substituted columns.
+For one submission:
+
+* ``pinned_release_at = max(revealed_at of the first season that pinned it,
+  closed_at of the first season that pinned it + embargo_hours)``
+* ``paid_release_at = first_paid_at + embargo_hours``
+* ``notice_release_at = created_at + embargo_hours``, where ``created_at`` is
+  when the row (the public countdown) first existed
+* ``release_at = max(the earlier of the pinned and paid clocks that exist,
+  notice_release_at)``.
+
+The notice clock is one general rule: **no source goes public less than the
+embargo after its countdown first became visible.** A generator paid long
+before its row existed (the backfill when paid release shipped) gets a row at
+T and releases at T + embargo, not at T. A pinned row is created when its first
+season opens, before that season closes, so its notice clock never binds.
+
+A generator that holds a column for a long time still becomes auditable once
+the embargo runs out after its first season (or its first payment), even
+while it remains pinned in later open seasons (whose own ``secret_s`` and
+slice seeds stay private until those seasons reveal).
+:func:`sync_generator_source_releases` recomputes every row on each season
+tick and marks a row released the first tick at or after ``release_at`` while
+the source release policy publishes; a released row never un-releases. A paid
+generator that is now rejected or copy-held keeps its row and its
+``first_paid_at`` but gets no paid clock while it stays so: publishing a
+suspected copy would leak the source it copied. The public default generator
+is already public and never gets a row; it is always downloadable for
+reproducing substituted columns.
 
 Also here: the reproduce pins a revealed slice needs (the
 ``challenge-scorer reproduce-slice -pins`` JSON shape).
@@ -24,31 +54,53 @@ Also here: the reproduce pins a revealed slice needs (the
 
 from __future__ import annotations
 
+import bisect
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import func, literal_column, select, update
 from sqlalchemy.orm import defer
 
+from ditto.api_server.ledger_pin import pin_generator_fraction
 from ditto.db.models import (
     DuelingSeason,
     DuelingSeasonBattery,
     DuelingSlicePreparation,
+    GeneratorCompetitionSettingsRevision,
+    GeneratorRound,
     GeneratorSourceRelease,
     GeneratorSubmission,
+    LedgerEpochSnapshot,
 )
 from ditto.db.queries.artifact_release_settings import artifact_release_policy
 from ditto_screening_protocol.dueling import DUELING_MIN_BENCH_VERSION, slice_seed
 
 if TYPE_CHECKING:
+    from sqlalchemy import Select
     from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.sql.elements import ColumnClause
+
+    from ditto.api_models.generator import GeneratorCompetitionSettings
 
 logger = logging.getLogger(__name__)
 
 PINNING_STATUSES = ("open", "closed", "revealed")
 """Season statuses whose frozen columns were served to agent runs."""
+
+ReleaseReason = Literal["pinned", "paid", "pinned_and_paid"]
+ReleaseBasis = Literal["pinned", "paid", "notice"]
+
+_SCORED_COLUMN_IDS: ColumnClause[Any] = literal_column(
+    "'$.columns[*] ? (exists(@.pack)).column_id'::jsonpath"
+)
+"""The column ids a round's score carries a pack for (never the cases)."""
+
+MAX_LEDGER_WINDOW = timedelta(days=30)
+"""The generator ledger's widest freshness window (``window_days`` le 30): a
+round scored earlier than this before a pin can never be paid by it."""
 
 SLICE_SCORE_DISPUTE_WINDOW = timedelta(days=7)
 """How long a revealed season keeps its slice bytes after the last of its
@@ -64,20 +116,357 @@ def release_time(
     first_revealed_at: datetime | None,
     embargo_hours: int,
 ) -> datetime | None:
-    """``max(first reveal, first close + embargo)``, or None while either is
-    unknown."""
+    """The pinned clock: ``max(first reveal, first close + embargo)``, or None
+    while either is unknown."""
     if first_closed_at is None or first_revealed_at is None:
         return None
     return max(first_revealed_at, first_closed_at + timedelta(hours=embargo_hours))
 
 
+def paid_release_time(
+    first_paid_at: datetime | None, *, embargo_hours: int
+) -> datetime | None:
+    """The paid clock: ``first_paid_at + embargo``, or None if never paid."""
+    if first_paid_at is None:
+        return None
+    return first_paid_at + timedelta(hours=embargo_hours)
+
+
+def earliest_release(*candidates: datetime | None) -> datetime | None:
+    """The earliest known release time, or None when none is known."""
+    known = [c for c in candidates if c is not None]
+    return min(known) if known else None
+
+
+def notice_release_time(created_at: datetime, *, embargo_hours: int) -> datetime:
+    """The notice clock: ``created_at + embargo``, when the public countdown
+    has run for a full embargo."""
+    return created_at + timedelta(hours=embargo_hours)
+
+
+def effective_release(
+    *,
+    pinned_release_at: datetime | None,
+    paid_release_at: datetime | None,
+    notice_release_at: datetime | None,
+) -> datetime | None:
+    """``max(earliest of the pinned and paid clocks, notice clock)``; None
+    while neither the pinned nor the paid clock is known."""
+    earliest = earliest_release(pinned_release_at, paid_release_at)
+    if earliest is None or notice_release_at is None:
+        return earliest
+    return max(earliest, notice_release_at)
+
+
+def release_reason(*, pinned: bool, paid: bool) -> ReleaseReason | None:
+    if pinned and paid:
+        return "pinned_and_paid"
+    if pinned:
+        return "pinned"
+    if paid:
+        return "paid"
+    return None
+
+
+def clock_basis(
+    *,
+    release_at: datetime | None,
+    pinned_release_at: datetime | None,
+    paid_release_at: datetime | None,
+    notice_release_at: datetime | None,
+) -> ReleaseBasis | None:
+    """Which clock set ``release_at`` (pinned, then paid, wins a tie)."""
+    if release_at is None:
+        return None
+    for basis, clock in (
+        ("pinned", pinned_release_at),
+        ("paid", paid_release_at),
+        ("notice", notice_release_at),
+    ):
+        if clock is not None and clock == release_at:
+            return basis  # type: ignore[return-value]
+    return None
+
+
+def release_basis(row: GeneratorSourceRelease) -> ReleaseBasis | None:
+    """Which clock set the row's ``release_at``."""
+    return clock_basis(
+        release_at=row.release_at,
+        pinned_release_at=row.pinned_release_at,
+        paid_release_at=row.paid_release_at,
+        notice_release_at=row.notice_release_at,
+    )
+
+
+def paid_clock_held(sub: Any) -> bool:
+    """A rejected or copy-held generator gets no paid clock: its source may be
+    someone else's unreleased work."""
+    return sub.status == "rejected" or sub.copy_held_at is not None
+
+
+@dataclass(frozen=True)
+class FirstPaid:
+    """The first ledger epoch pin that paid one generator."""
+
+    paid_at: datetime
+    round_index: int
+
+
+@dataclass(frozen=True)
+class _Column:
+    scored_at: datetime
+    round_index: int
+
+
+async def _paying_pins(session: AsyncSession) -> list[datetime]:
+    """When each ledger epoch pin served validators a generator track share.
+
+    Only the share is read (a JSON path), never the frozen entries. A pin
+    validators would fold without a generator slice (an absent, zero or
+    malformed split) pays no generator.
+    """
+    shares = LedgerEpochSnapshot.context[("served", "track_shares_bps")]
+    rows = await session.execute(
+        select(LedgerEpochSnapshot.pinned_at, shares)
+        .where(
+            LedgerEpochSnapshot.context[("served", "track_shares_bps", "generator")]
+            .as_string()
+            .is_not(None)
+        )
+        .order_by(LedgerEpochSnapshot.pinned_at)
+    )
+    return [
+        pinned_at
+        for pinned_at, split in rows
+        if pin_generator_fraction({"track_shares_bps": split}) > 0.0
+    ]
+
+
+async def _settings_history(
+    session: AsyncSession,
+) -> list[tuple[datetime, GeneratorCompetitionSettings]]:
+    from ditto.api_server.generator_competition import settings_from_row
+
+    return [
+        (row.created_at, settings_from_row(row)[0])
+        for row in await session.scalars(
+            select(GeneratorCompetitionSettingsRevision).order_by(
+                GeneratorCompetitionSettingsRevision.revision
+            )
+        )
+    ]
+
+
+async def _replay_fingerprint(session: AsyncSession) -> tuple[Any, ...]:
+    """Every input the payment replay reads, summarized in one cheap read.
+
+    Pins arrive once per chain epoch and rounds every few, while the season
+    tick runs every minute: an unchanged fingerprint reuses the last replay
+    instead of re-reading the whole ledger history.
+    """
+    live_rounds = GeneratorRound.status.in_(("scored", "skipped"))
+    aggregates: list[Select[Any]] = [
+        select(func.count(LedgerEpochSnapshot.snapshot_id)),
+        select(func.max(LedgerEpochSnapshot.pinned_at)),
+        select(func.count(GeneratorRound.round_index)).where(live_rounds),
+        select(func.max(GeneratorRound.scored_at)).where(live_rounds),
+        select(func.max(GeneratorRound.closed_at)).where(live_rounds),
+        select(func.max(GeneratorCompetitionSettingsRevision.revision)),
+        select(func.count(GeneratorSubmission.submission_id)),
+        # Clearing a non-maximum qualification changes only the count.
+        select(func.count(GeneratorSubmission.qualified_at)),
+        select(func.max(GeneratorSubmission.qualified_at)),
+        select(func.max(GeneratorSubmission.copy_held_at)),
+        select(func.count(GeneratorSubmission.copy_held_at)),
+    ]
+    row = (
+        await session.execute(
+            select(
+                func.current_database(),
+                *(query.scalar_subquery() for query in aggregates),
+            )
+        )
+    ).one()
+    return tuple(row)
+
+
+_replay_cache: tuple[tuple[Any, ...], dict[UUID, FirstPaid]] | None = None
+"""The last replay and the fingerprint it was computed from (process-local;
+a pure cache, so losing it only costs one replay)."""
+
+
+async def first_paid_generators(
+    session: AsyncSession, *, now: datetime
+) -> dict[UUID, FirstPaid]:
+    """When each miner generator was first paid generator weight.
+
+    Platform does not freeze the generator ledger with a pin, so this replays
+    it: for every ledger epoch pin that served a generator track share, in
+    order, the generator ledger as :func:`~ditto.api_server.generator_rounds.
+    build_round_ledger` would have served it at ``pinned_at`` under the
+    settings revision then in force -- each owner's most recently scored
+    round column within ``window_days`` (a skipped round's carry refreshes
+    it), ``weight_eligible`` only in ``enforce`` mode for a qualified,
+    non-copy-held generator. The first such pin that carried a submission's
+    entry is when it was first paid.
+
+    A generator rejected since is still found: it was paid then (the sync
+    keeps the payment but runs no paid clock for it). The live ledger's
+    superseded grace -- it stops paying a superseded generator once the newer
+    upload resolves -- leaves no timestamp, so a superseded generator counts
+    while it is its owner's latest scored column. Payment needs a served
+    share and an ``enforce`` policy, so eligibility in ``shadow`` never
+    counts. The result is memoized on :func:`_replay_fingerprint`.
+    """
+    global _replay_cache
+    fingerprint = await _replay_fingerprint(session)
+    pins = [t for t in await _paying_pins(session) if t <= now]
+    # The pins at or before ``now`` are part of the input too.
+    key = (*fingerprint, len(pins), pins[-1] if pins else None)
+    if _replay_cache is not None and _replay_cache[0] == key:
+        return dict(_replay_cache[1])
+    paid = await _replay_first_paid(session, pins)
+    _replay_cache = (key, dict(paid))
+    return paid
+
+
+async def _replay_first_paid(
+    session: AsyncSession, pins: list[datetime]
+) -> dict[UUID, FirstPaid]:
+    from ditto.api_server.generator_rounds import skipped_round_source
+
+    if not pins:
+        return {}
+    history = await _settings_history(session)
+    if not any(s.mode == "enforce" for _, s in history):
+        return {}
+    revision_times = [created_at for created_at, _ in history]
+    floor = pins[0] - MAX_LEDGER_WINDOW
+    # A skip carries its source round's scores forward, so an older round a
+    # recent skip refreshed is still payable: load those sources too.
+    carries: dict[int, list[datetime]] = {}
+    for generation, closed_at in await session.execute(
+        select(GeneratorRound.generation, GeneratorRound.closed_at).where(
+            GeneratorRound.status == "skipped",
+            GeneratorRound.closed_at.is_not(None),
+            GeneratorRound.closed_at >= floor,
+            GeneratorRound.closed_at <= pins[-1],
+        )
+    ):
+        source = skipped_round_source(generation)
+        if source is not None:
+            carries.setdefault(source, []).append(closed_at)
+    for stamps in carries.values():
+        stamps.sort()
+    in_scope = GeneratorRound.scored_at >= floor
+    if carries:
+        in_scope = in_scope | GeneratorRound.round_index.in_(list(carries))
+    # Only the seated columns and the scored column ids: a round's score
+    # carries every case verdict, which this never needs.
+    rounds = (
+        await session.execute(
+            select(
+                GeneratorRound.round_index,
+                GeneratorRound.columns,
+                func.jsonb_path_query_array(GeneratorRound.score, _SCORED_COLUMN_IDS),
+                GeneratorRound.scored_at,
+            ).where(
+                GeneratorRound.status == "scored",
+                GeneratorRound.scored_at.is_not(None),
+                GeneratorRound.scored_at <= pins[-1],
+                in_scope,
+            )
+        )
+    ).all()
+    # Only scored columns count, as in the live ledger (whose latest round per
+    # generator comes from its case verdicts): an unscored newer column never
+    # hides the owner's last scored one.
+    columns: dict[UUID, list[_Column]] = {}
+    for round_index, seated, scored_columns, scored_at in rounds:
+        scored_ids = {c for c in scored_columns or () if isinstance(c, str)}
+        for column in seated or ():
+            if (
+                column.get("public_default")
+                or column.get("column_id") not in scored_ids
+            ):
+                continue
+            columns.setdefault(UUID(str(column["submission_id"])), []).append(
+                _Column(scored_at=scored_at, round_index=int(round_index))
+            )
+    if not columns:
+        return {}
+    for seq in columns.values():
+        seq.sort(key=lambda c: (c.scored_at, c.round_index))
+    column_times = {sid: [c.scored_at for c in seq] for sid, seq in columns.items()}
+    subs = {
+        row.submission_id: row
+        for row in (
+            await session.execute(
+                select(
+                    GeneratorSubmission.submission_id,
+                    GeneratorSubmission.owner_key,
+                    GeneratorSubmission.qualified_at,
+                    GeneratorSubmission.copy_held_at,
+                ).where(
+                    GeneratorSubmission.submission_id.in_(list(columns)),
+                    GeneratorSubmission.public_default.is_(False),
+                )
+            )
+        ).all()
+    }
+    by_owner: dict[str, list[UUID]] = {}
+    for sid, sub in subs.items():
+        by_owner.setdefault(sub.owner_key, []).append(sid)
+
+    def fresh_at(column: _Column, at: datetime) -> datetime:
+        stamps = carries.get(column.round_index, ())
+        i = bisect.bisect_right(stamps, at)
+        return max(column.scored_at, stamps[i - 1]) if i else column.scored_at
+
+    paid: dict[UUID, FirstPaid] = {}
+    for at in pins:
+        i = bisect.bisect_right(revision_times, at)
+        if not i:
+            continue
+        settings = history[i - 1][1]
+        if settings.mode != "enforce":
+            continue
+        since = at - timedelta(days=settings.window_days)
+        for owner_ids in by_owner.values():
+            best: tuple[int, str, UUID, _Column] | None = None
+            for sid in owner_ids:
+                j = bisect.bisect_right(column_times[sid], at)
+                if not j:
+                    continue
+                latest = columns[sid][j - 1]
+                if fresh_at(latest, at) < since:
+                    continue
+                key = (latest.round_index, str(sid))
+                if best is None or key > best[:2]:
+                    best = (*key, sid, latest)
+            if best is None:
+                continue
+            sid, column = best[2], best[3]
+            if sid in paid:
+                continue
+            sub = subs[sid]
+            if sub.qualified_at is None or sub.qualified_at > at:
+                continue
+            if sub.copy_held_at is not None and sub.copy_held_at <= at:
+                continue
+            paid[sid] = FirstPaid(paid_at=at, round_index=column.round_index)
+    return paid
+
+
 async def sync_generator_source_releases(
     session: AsyncSession, *, now: datetime
 ) -> list[str]:
-    """Upsert one row per pinned miner generator and release the due ones.
+    """Upsert one row per paid or pinned miner generator; release due ones.
 
     Idempotent; the caller commits. A released row keeps ``released_at``
-    whatever later changes (policy, new pins): publication is a fact.
+    whatever later changes (policy, new pins, a hold): publication is a fact.
+    A recorded ``first_paid_at`` never moves later or disappears. A new row's
+    ``created_at`` is ``now``: its notice clock starts on this tick.
     """
     policy = await artifact_release_policy(session)
     seasons = list(
@@ -101,60 +490,107 @@ async def sync_generator_source_releases(
         }
         for submission_id in ids:
             pinned.setdefault(submission_id, []).append(season)
-    if not pinned:
-        return []
+    paid = await first_paid_generators(session, now=now)
     existing = {
         row.submission_id: row
         for row in await session.scalars(
             select(GeneratorSourceRelease).where(
-                GeneratorSourceRelease.submission_id.in_(pinned)
+                GeneratorSourceRelease.submission_id.in_(set(pinned) | set(paid))
+                | GeneratorSourceRelease.first_paid_at.is_not(None)
             )
         )
     }
+    candidates = set(pinned) | set(paid) | set(existing)
+    if not candidates:
+        return []
     subs = {
         row.submission_id: row
         for row in await session.scalars(
             select(GeneratorSubmission)
             .options(defer(GeneratorSubmission.source_bytes))
-            .where(GeneratorSubmission.submission_id.in_(pinned))
+            .where(
+                GeneratorSubmission.submission_id.in_(candidates),
+                GeneratorSubmission.public_default.is_(False),
+            )
         )
     }
     notes: list[str] = []
-    for submission_id, history in sorted(pinned.items(), key=lambda kv: str(kv[0])):
+    for submission_id in sorted(candidates, key=str):
         sub = subs.get(submission_id)
         if sub is None:
             continue
-        first, last = history[0], history[-1]
-        release_at = release_time(
-            first_closed_at=first.closed_at,
-            first_revealed_at=first.revealed_at,
-            embargo_hours=policy.embargo_hours,
-        )
         row = existing.get(submission_id)
+        history = pinned.get(submission_id, [])
+        # A payment is a fact: keep the earliest one ever recorded.
+        first_paid = paid.get(submission_id)
+        first_paid_at = row.first_paid_at if row is not None else None
+        first_paid_round = row.first_paid_round_index if row is not None else None
+        if first_paid is not None and (
+            first_paid_at is None or first_paid.paid_at < first_paid_at
+        ):
+            first_paid_at = first_paid.paid_at
+            first_paid_round = first_paid.round_index
+        reason = release_reason(pinned=bool(history), paid=first_paid_at is not None)
+        if reason is None:
+            continue
         if row is None:
-            row = GeneratorSourceRelease(submission_id=submission_id)
+            # The public countdown starts now: the notice clock's anchor.
+            row = GeneratorSourceRelease(submission_id=submission_id, created_at=now)
             session.add(row)
         row.miner_hotkey = sub.miner_hotkey
         row.owner_key = sub.owner_key
         row.tree_sha256 = sub.tree_sha256
         row.source_sha256 = sub.source_sha256
-        row.bench_version = first.bench_version
-        row.first_season_id = first.id
-        row.last_season_id = last.id
-        row.seasons = len(history)
-        row.first_closed_at = first.closed_at
-        row.last_revealed_at = last.revealed_at
+        row.release_reason = reason
+        row.first_paid_at = first_paid_at
+        row.first_paid_round_index = first_paid_round
         row.embargo_hours = policy.embargo_hours
         row.disclosure = policy.disclosure.value
         row.updated_at = now
-        if row.scorer_version is None:
-            row.scorer_version = await session.scalar(
-                select(DuelingSeasonBattery.scorer_version).where(
-                    DuelingSeasonBattery.season_id == first.id,
-                    DuelingSeasonBattery.submission_id == submission_id,
-                )
+        pinned_release_at: datetime | None = None
+        if history:
+            first, last = history[0], history[-1]
+            row.bench_version = first.bench_version
+            row.first_season_id = first.id
+            row.last_season_id = last.id
+            row.seasons = len(history)
+            row.first_closed_at = first.closed_at
+            row.last_revealed_at = last.revealed_at
+            pinned_release_at = release_time(
+                first_closed_at=first.closed_at,
+                first_revealed_at=first.revealed_at,
+                embargo_hours=policy.embargo_hours,
             )
+            if row.scorer_version is None:
+                row.scorer_version = await session.scalar(
+                    select(DuelingSeasonBattery.scorer_version).where(
+                        DuelingSeasonBattery.season_id == first.id,
+                        DuelingSeasonBattery.submission_id == submission_id,
+                    )
+                )
+        else:
+            row.bench_version = None
+            row.first_season_id = None
+            row.last_season_id = None
+            row.seasons = 0
+            row.first_closed_at = None
+            row.last_revealed_at = None
+        paid_release_at = (
+            None
+            if paid_clock_held(sub)
+            else paid_release_time(first_paid_at, embargo_hours=policy.embargo_hours)
+        )
         if row.released_at is None:
+            row.pinned_release_at = pinned_release_at
+            row.paid_release_at = paid_release_at
+            row.notice_release_at = notice_release_time(
+                row.created_at, embargo_hours=policy.embargo_hours
+            )
+            release_at = effective_release(
+                pinned_release_at=pinned_release_at,
+                paid_release_at=paid_release_at,
+                notice_release_at=row.notice_release_at,
+            )
             row.release_at = release_at
             if (
                 release_at is not None
@@ -162,7 +598,7 @@ async def sync_generator_source_releases(
                 and policy.releases_publicly
             ):
                 row.released_at = now
-                notes.append(f"generator {submission_id}: source released")
+                notes.append(f"generator {submission_id}: source released ({reason})")
     await session.flush()
     for note in notes:
         logger.info("generator source releases: %s", note)
