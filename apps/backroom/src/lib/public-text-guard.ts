@@ -67,7 +67,7 @@ const RULES: ReadonlyArray<Rule> = [
     rule: 'possible_dataset_seed',
     detail: 'A long decimal number; pending confirmation and probe seeds must stay private.',
     // Discord mention snowflakes (<@id>, <@!id>, <@&id>, <#id>) are excluded.
-    pattern: /(?<![\w.@#!&])\d{16,20}(?![\w.])/g,
+    pattern: /(?<![\w.@#!&])\d{16,20}(?![\w]|\.\d)/g,
     blocks: [],
   },
   {

@@ -19701,7 +19701,7 @@ export interface components {
             /** Details */
             details: {
                 [key: string]: unknown;
-            };
+            } | null;
             /**
              * Event Id
              * Format: uuid
@@ -19731,12 +19731,14 @@ export interface components {
              * Format: date-time
              */
             recorded_at: string;
+            /** Redacted At */
+            redacted_at?: string | null;
             /** Run Id */
             run_id: string;
             /** Seq */
             seq: number;
             /** Summary */
-            summary: string;
+            summary: string | null;
         };
         /**
          * AdminWatcherEventPage

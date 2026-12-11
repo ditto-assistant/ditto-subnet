@@ -31,6 +31,7 @@ WatcherEventKind = Literal[
 # (ids, counts, URLs), not for transcripts, source or logs.
 WATCHER_EVENT_DETAILS_MAX_BYTES = 16 * 1024
 WATCHER_EVENT_SUMMARY_MAX_CHARS = 4000
+WATCHER_EVENT_MAX_PER_ACTOR_PER_DAY = 2000
 
 _Text200 = Annotated[str, Field(min_length=1, max_length=200)]
 
@@ -88,7 +89,7 @@ class AdminWatcherEvent(BaseModel):
     event_id: UUID
     run_id: str
     kind: WatcherEventKind
-    summary: str
+    summary: str | None
     agent_id: UUID | None
     hotkey: str | None
     github_repo: str | None
@@ -97,11 +98,12 @@ class AdminWatcherEvent(BaseModel):
     job_id: str | None
     external_url: str | None
     dedupe_key: str | None
-    details: dict[str, Any]
+    details: dict[str, Any] | None
     actor: str
     client_name: str | None
     occurred_at: datetime | None
     recorded_at: datetime
+    redacted_at: datetime | None = None
 
 
 class AdminWatcherEventRecordResponse(BaseModel):

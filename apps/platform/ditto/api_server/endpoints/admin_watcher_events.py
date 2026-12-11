@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.admin_watcher_events import (
+    WATCHER_EVENT_MAX_PER_ACTOR_PER_DAY,
     AdminWatcherEvent,
     AdminWatcherEventPage,
     AdminWatcherEventRecordRequest,
@@ -29,6 +30,7 @@ from ditto.api_server.endpoints.admin_quarantine import require_admin
 from ditto.db.models import WatcherEvent
 from ditto.db.queries.watcher_events import (
     WatcherEventFilter,
+    count_actor_watcher_events_since,
     get_watcher_event,
     insert_watcher_event,
     list_watcher_events,
@@ -70,6 +72,7 @@ def _event(row: WatcherEvent) -> AdminWatcherEvent:
         client_name=row.client_name,
         occurred_at=row.occurred_at,
         recorded_at=row.recorded_at,
+        redacted_at=row.redacted_at,
     )
 
 
@@ -91,17 +94,34 @@ async def record_watcher_event(
         "payload_sha256": digest,
     }
     async with session.begin():
-        row = await insert_watcher_event(session, values)
-        created = row is not None
-        if row is None:
-            row = await get_watcher_event(session, body.event_id)
+        existing = await get_watcher_event(session, body.event_id)
+        if existing is not None:
+            row: WatcherEvent | None = existing
+            created = False
+        else:
+            since = datetime.now(UTC) - timedelta(days=1)
+            recent_count = await count_actor_watcher_events_since(
+                session, actor, since=since
+            )
+            if recent_count >= WATCHER_EVENT_MAX_PER_ACTOR_PER_DAY:
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        "actor exceeded daily watcher event limit "
+                        f"({WATCHER_EVENT_MAX_PER_ACTOR_PER_DAY} events per 24h)"
+                    ),
+                )
+            row = await insert_watcher_event(session, values)
+            created = row is not None
+            if row is None:
+                row = await get_watcher_event(session, body.event_id)
     if row is None:  # pragma: no cover - the conflicting row cannot vanish
         raise HTTPException(status_code=409, detail="event_id conflict; retry")
-    if not created and row.payload_sha256 != digest:
+    if not created and (row.payload_sha256 != digest or row.actor != actor):
         raise HTTPException(
             status_code=409,
             detail=(
-                "event_id was already recorded with different content; "
+                "event_id was already recorded with different content or actor; "
                 "use a new event_id for a new event"
             ),
         )

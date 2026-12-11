@@ -74,6 +74,18 @@ async def get_watcher_event(
     )
 
 
+async def count_actor_watcher_events_since(
+    session: AsyncSession, actor: str, *, since: datetime
+) -> int:
+    """Count rows recorded by ``actor`` at or after ``since``."""
+    count = await session.scalar(
+        select(func.count())
+        .select_from(WatcherEvent)
+        .where(WatcherEvent.actor == actor, WatcherEvent.recorded_at >= since)
+    )
+    return int(count or 0)
+
+
 async def list_watcher_events(
     session: AsyncSession,
     filters: WatcherEventFilter,

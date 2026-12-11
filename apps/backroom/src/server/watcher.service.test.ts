@@ -5,6 +5,7 @@ import { BACKROOM_READ_SCOPE, createBackroomMcpServer, type McpGrantProps } from
 import {
   TELEMETRY_APPEND_TOOL_NAMES, TOOL_SCOPE_REQUIREMENTS, WRITE_TOOL_NAMES,
 } from './mcp-contract.server'
+import { sameWatcherEvent } from './watcher.service'
 
 const session = {
   version: 2 as const,
@@ -59,7 +60,7 @@ const watcherEvent = {
   agent_id: null, hotkey: null, github_repo: 'ditto-assistant/ditto-subnet', pr_number: null,
   issue_number: 4100, job_id: null, external_url: 'https://github.com/ditto-assistant/ditto-subnet/issues/4100',
   dedupe_key: 'stuck:1', details: {}, actor: 'staff@omniaura.ai', client_name: 'Ditto Code',
-  occurred_at: null, recorded_at: '2026-12-10T12:00:00Z',
+  occurred_at: null, recorded_at: '2026-12-10T12:00:00Z', redacted_at: null,
 }
 
 type Call = { method: string; path: string; query: URLSearchParams; body: unknown; actor: string | null }
@@ -202,6 +203,137 @@ describe('subnet-watcher tools', () => {
       })
       const conflict = await client.callTool({ name: 'record_watcher_event', arguments: arguments_ })
       expect(conflict.isError).toBe(true)
+
+      // The same id recorded by another actor is also a conflict, never settled as applied.
+      stubPlatform({
+        'POST /api/v1/admin/watcher-events': () => [409, { detail: 'event_id was already recorded with different content or actor' }],
+        'GET /api/v1/admin/watcher-events': () => [200, {
+          total: 1, limit: 1, offset: 0, has_more: false, counts_by_kind: {},
+          events: [{ ...stored, actor: 'other-staff@omniaura.ai' }], self_reported: true,
+        }],
+      })
+      const actorConflict = await client.callTool({ name: 'record_watcher_event', arguments: arguments_ })
+      expect(actorConflict.isError).toBe(true)
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
+  it('settles an uncertain append when Platform canonicalizes UUID case and strips whitespace', async () => {
+    const upperAgent = '11111111-1111-4111-8111-AAAAAAAAAAAA'
+    const lowerAgent = upperAgent.toLowerCase()
+    const stored = {
+      ...watcherEvent,
+      kind: 'observation' as const,
+      summary: 'Observed agent delay',
+      agent_id: lowerAgent,
+      github_repo: null,
+      issue_number: null,
+      external_url: null,
+      dedupe_key: null,
+    }
+    stubPlatform({
+      'POST /api/v1/admin/watcher-events': () => [502, { detail: 'bad gateway' }],
+      'GET /api/v1/admin/watcher-events': () => [200, {
+        total: 1, limit: 1, offset: 0, has_more: false, counts_by_kind: {}, events: [stored], self_reported: true,
+      }],
+    })
+    const { client, server } = await connect()
+    try {
+      const response = await client.callTool({
+        name: 'record_watcher_event',
+        arguments: {
+          eventId: EVENT_ID.toUpperCase(),
+          runId: 'watch-1',
+          kind: 'observation',
+          summary: '  Observed agent delay  ',
+          agentId: upperAgent,
+        },
+      })
+      expect(response.isError).not.toBe(true)
+      expect(json(response)).toMatchObject({ created: false, event: { event_id: EVENT_ID, agent_id: lowerAgent } })
+      expect(
+        sameWatcherEvent(
+          {
+            run_id: ' watch-1 ', kind: 'observation', summary: '  Observed agent delay  ',
+            agent_id: upperAgent, hotkey: null, github_repo: null, pr_number: null,
+            issue_number: null, job_id: null, external_url: null, dedupe_key: null,
+            details: {}, occurred_at: null, client_name: ' Ditto Code ',
+          },
+          stored,
+          'staff@omniaura.ai',
+        ),
+      ).toBe(true)
+      expect(
+        sameWatcherEvent(
+          {
+            run_id: 'watch-1', kind: 'observation', summary: 'Observed agent delay',
+            agent_id: upperAgent, hotkey: null, github_repo: null, pr_number: null,
+            issue_number: null, job_id: null, external_url: null, dedupe_key: null,
+            details: {}, occurred_at: null, client_name: 'Ditto Code',
+          },
+          { ...stored, summary: null, details: null, redacted_at: '2026-12-10T13:00:00Z' },
+          'staff@omniaura.ai',
+        ),
+      ).toBe(false)
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
+  it('refuses oversized ASCII-escaped details and scanPublicText blockers before Platform is called', async () => {
+    const calls = stubPlatform({})
+    const { client, server } = await connect()
+    try {
+      // 6000 'é' chars are ~12 KiB in UTF-8 JSON, but ~36 KiB when Python json.dumps escapes non-ASCII.
+      const nonAscii = await client.callTool({
+        name: 'record_watcher_event',
+        arguments: { runId: 'watch-1', kind: 'decision', summary: 'non-ascii details', details: { note: 'é'.repeat(6000) } },
+      })
+      expect(nonAscii.isError).toBe(true)
+
+      const secretInSummary = await client.callTool({
+        name: 'record_watcher_event',
+        arguments: {
+          runId: 'watch-1',
+          kind: 'observation',
+          summary: 'Miner pasted ghp_abcdefghijklmnopqrstuvwxyz0123456789 in Discord',
+        },
+      })
+      expect(secretInSummary.isError).toBe(true)
+      const summaryErr = (secretInSummary.content as Array<{ text: string }>)[0]!.text
+      expect(summaryErr).toContain('credential')
+      expect(summaryErr).not.toContain('abcdefghijklmnopqrstuvwxyz0123456789')
+
+      const secretInDetails = await client.callTool({
+        name: 'record_watcher_event',
+        arguments: {
+          runId: 'watch-1',
+          kind: 'observation',
+          summary: 'Captured auth failure',
+          details: { header: 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz.0123456789' },
+        },
+      })
+      expect(secretInDetails.isError).toBe(true)
+      const detailsErr = (secretInDetails.content as Array<{ text: string }>)[0]!.text
+      expect(detailsErr).toContain('bearer_header')
+      expect(detailsErr).not.toContain('abcdefghijklmnopqrstuvwxyz.0123456789')
+
+      const presignedUrl = await client.callTool({
+        name: 'record_watcher_event',
+        arguments: {
+          runId: 'watch-1',
+          kind: 'observation',
+          summary: 'Captured artifact URL',
+          externalUrl: 'https://bucket.s3.amazonaws.com/a.tar.gz?X-Amz-Signature=deadbeef&X-Amz-Expires=300',
+        },
+      })
+      expect(presignedUrl.isError).toBe(true)
+      expect((presignedUrl.content as Array<{ text: string }>)[0]!.text).toContain('signed_url')
+
+      expect(calls).toHaveLength(0)
     } finally {
       await client.close()
       await server.close()

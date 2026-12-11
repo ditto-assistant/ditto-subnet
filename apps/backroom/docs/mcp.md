@@ -902,7 +902,12 @@ actions. It gives the watcher read and prepare tools, and an audit log:
   append needs only `backroom:read`, which makes it the single entry in
   `TELEMETRY_APPEND_TOOL_NAMES`. It records self-reported telemetry with the
   operator as actor and changes no subnet state. `eventId` makes it
-  idempotent.
+  idempotent (same content and actor). Before calling Platform, Backroom runs
+  `scanPublicText(..., 'public_repo')` over `summary`, `details`, and
+  `externalUrl` and refuses on blockers (credentials, bearer tokens, presigned
+  URLs). Platform enforces a per-actor 24-hour event cap, and the table trigger
+  permits only one-time redaction (`redacted_at`, nulling `summary`/`details`)
+  and deletion of rows older than 90 days.
 - `get_backroom_access` reports `session_expires_at`. An unattended client
   stops working at that time, because tokens never outlive the operator
   session.

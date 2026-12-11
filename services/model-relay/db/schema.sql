@@ -1045,6 +1045,47 @@ CREATE FUNCTION public.guard_watcher_events_append_only() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
         BEGIN
+            IF TG_OP = 'UPDATE' THEN
+                IF OLD.redacted_at IS NULL
+                   AND NEW.redacted_at IS NOT NULL
+                   AND NEW.summary IS NULL
+                   AND NEW.details IS NULL
+                   AND NEW.seq = OLD.seq
+                   AND NEW.event_id = OLD.event_id
+                   AND NEW.run_id = OLD.run_id
+                   AND NEW.kind = OLD.kind
+                   AND NEW.agent_id IS NOT DISTINCT FROM OLD.agent_id
+                   AND NEW.hotkey IS NOT DISTINCT FROM OLD.hotkey
+                   AND NEW.github_repo IS NOT DISTINCT FROM OLD.github_repo
+                   AND NEW.pr_number IS NOT DISTINCT FROM OLD.pr_number
+                   AND NEW.issue_number IS NOT DISTINCT FROM OLD.issue_number
+                   AND NEW.job_id IS NOT DISTINCT FROM OLD.job_id
+                   AND NEW.external_url IS NOT DISTINCT FROM OLD.external_url
+                   AND NEW.dedupe_key IS NOT DISTINCT FROM OLD.dedupe_key
+                   AND NEW.actor = OLD.actor
+                   AND NEW.client_name IS NOT DISTINCT FROM OLD.client_name
+                   AND NEW.payload_sha256 = OLD.payload_sha256
+                   AND NEW.occurred_at IS NOT DISTINCT FROM OLD.occurred_at
+                   AND NEW.recorded_at = OLD.recorded_at
+                THEN
+                    RETURN NEW;
+                END IF;
+                RAISE EXCEPTION
+                    '% is append-only (only one-time redaction setting '
+                    'redacted_at and nulling summary/details is permitted)',
+                    TG_TABLE_NAME
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            IF TG_OP = 'DELETE' THEN
+                IF OLD.recorded_at < now() - INTERVAL '90 days' THEN
+                    RETURN OLD;
+                END IF;
+                RAISE EXCEPTION
+                    '% is append-only (rows under 90 days old cannot be '
+                    'deleted; redact with redacted_at instead)',
+                    TG_TABLE_NAME
+                    USING ERRCODE = 'check_violation';
+            END IF;
             RAISE EXCEPTION '% is append-only', TG_TABLE_NAME
                 USING ERRCODE = 'check_violation';
         END;
@@ -9232,7 +9273,7 @@ CREATE TABLE public.watcher_events (
     event_id uuid NOT NULL,
     run_id text NOT NULL,
     kind text NOT NULL,
-    summary text NOT NULL,
+    summary text,
     agent_id uuid,
     hotkey text,
     github_repo text,
@@ -9241,20 +9282,22 @@ CREATE TABLE public.watcher_events (
     job_id text,
     external_url text,
     dedupe_key text,
-    details jsonb NOT NULL,
+    details jsonb,
     actor text NOT NULL,
     client_name text,
     payload_sha256 text NOT NULL,
     occurred_at timestamp with time zone,
     recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    redacted_at timestamp with time zone,
     CONSTRAINT ck_watcher_events_actor CHECK ((length(TRIM(BOTH FROM actor)) >= 1)),
+    CONSTRAINT ck_watcher_events_details CHECK ((((redacted_at IS NULL) AND (details IS NOT NULL)) OR ((redacted_at IS NOT NULL) AND (details IS NULL)))),
     CONSTRAINT ck_watcher_events_external_url CHECK (((external_url IS NULL) OR (external_url ~~ 'https://%'::text))),
     CONSTRAINT ck_watcher_events_issue_number CHECK (((issue_number IS NULL) OR (issue_number > 0))),
     CONSTRAINT ck_watcher_events_kind CHECK ((kind = ANY (ARRAY['observation'::text, 'decision'::text, 'miner_reply'::text, 'issue_filed'::text, 'job_dispatched'::text, 'review_requested'::text, 'skipped'::text, 'error'::text]))),
     CONSTRAINT ck_watcher_events_payload_sha256 CHECK ((payload_sha256 ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT ck_watcher_events_pr_number CHECK (((pr_number IS NULL) OR (pr_number > 0))),
     CONSTRAINT ck_watcher_events_run_id CHECK (((length(TRIM(BOTH FROM run_id)) >= 1) AND (length(TRIM(BOTH FROM run_id)) <= 200))),
-    CONSTRAINT ck_watcher_events_summary CHECK ((length(TRIM(BOTH FROM summary)) >= 1))
+    CONSTRAINT ck_watcher_events_summary CHECK ((((redacted_at IS NULL) AND (summary IS NOT NULL) AND ((length(TRIM(BOTH FROM summary)) >= 1) AND (length(TRIM(BOTH FROM summary)) <= 4000))) OR ((redacted_at IS NOT NULL) AND (summary IS NULL))))
 );
 
 
@@ -14546,6 +14589,13 @@ CREATE INDEX ix_private_benchmark_preparation_claim ON public.private_benchmark_
 
 
 --
+-- Name: ix_watcher_events_actor_recorded_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_watcher_events_actor_recorded_at ON public.watcher_events USING btree (actor, recorded_at);
+
+
+--
 -- Name: ix_watcher_events_agent_id; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -14571,6 +14621,13 @@ CREATE INDEX ix_watcher_events_hotkey ON public.watcher_events USING btree (hotk
 --
 
 CREATE INDEX ix_watcher_events_kind ON public.watcher_events USING btree (kind, seq);
+
+
+--
+-- Name: ix_watcher_events_recorded_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_watcher_events_recorded_at ON public.watcher_events USING btree (recorded_at);
 
 
 --

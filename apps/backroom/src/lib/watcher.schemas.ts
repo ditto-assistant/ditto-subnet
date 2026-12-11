@@ -39,7 +39,13 @@ export const recordWatcherEventInputSchema = z.object({
   externalUrl: httpsUrl.optional(),
   dedupeKey: text200.optional(),
   details: z.record(z.string(), z.unknown()).default({}).refine(
-    (value) => new TextEncoder().encode(JSON.stringify(value)).length <= DETAILS_MAX_BYTES,
+    (value) => {
+      const json = JSON.stringify(value)
+      const asciiJson = json.replace(/[\u007f-\uffff]/g, (ch) =>
+        `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`,
+      )
+      return new TextEncoder().encode(asciiJson).length <= DETAILS_MAX_BYTES
+    },
     `details must serialize to at most ${DETAILS_MAX_BYTES} bytes`,
   ),
   occurredAt: z.string().datetime({ offset: true }).optional(),
@@ -65,7 +71,7 @@ export const watcherEventSchema = z.object({
   event_id: z.string().uuid(),
   run_id: z.string(),
   kind: watcherEventKindSchema,
-  summary: z.string(),
+  summary: z.string().nullable(),
   agent_id: z.string().uuid().nullable(),
   hotkey: z.string().nullable(),
   github_repo: z.string().nullable(),
@@ -74,11 +80,12 @@ export const watcherEventSchema = z.object({
   job_id: z.string().nullable(),
   external_url: z.string().nullable(),
   dedupe_key: z.string().nullable(),
-  details: z.record(z.string(), z.unknown()),
+  details: z.record(z.string(), z.unknown()).nullable(),
   actor: z.string(),
   client_name: z.string().nullable(),
   occurred_at: z.string().nullable(),
   recorded_at: z.string(),
+  redacted_at: z.string().nullable().default(null),
 })
 
 export const watcherEventRecordResponseSchema = z.object({

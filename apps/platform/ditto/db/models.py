@@ -17341,7 +17341,7 @@ class WatcherEvent(Base):
     event_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
     run_id: Mapped[str] = mapped_column(Text, nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
-    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     agent_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True), nullable=True)
     hotkey: Mapped[str | None] = mapped_column(Text, nullable=True)
     github_repo: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -17350,7 +17350,7 @@ class WatcherEvent(Base):
     job_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     external_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     dedupe_key: Mapped[str | None] = mapped_column(Text, nullable=True)
-    details: Mapped[dict] = mapped_column(_JSON_VARIANT, nullable=False)
+    details: Mapped[dict | None] = mapped_column(_JSON_VARIANT, nullable=True)
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     client_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     payload_sha256: Mapped[str] = mapped_column(Text, nullable=False)
@@ -17360,6 +17360,9 @@ class WatcherEvent(Base):
     recorded_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
+    redacted_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
 
     __table_args__ = (
         CheckConstraint(
@@ -17367,7 +17370,17 @@ class WatcherEvent(Base):
             name="kind",
         ),
         CheckConstraint("length(trim(run_id)) BETWEEN 1 AND 200", name="run_id"),
-        CheckConstraint("length(trim(summary)) >= 1", name="summary"),
+        CheckConstraint(
+            "(redacted_at IS NULL AND summary IS NOT NULL "
+            "AND length(trim(summary)) BETWEEN 1 AND 4000) "
+            "OR (redacted_at IS NOT NULL AND summary IS NULL)",
+            name="summary",
+        ),
+        CheckConstraint(
+            "(redacted_at IS NULL AND details IS NOT NULL) "
+            "OR (redacted_at IS NOT NULL AND details IS NULL)",
+            name="details",
+        ),
         CheckConstraint("length(trim(actor)) >= 1", name="actor"),
         CheckConstraint("pr_number IS NULL OR pr_number > 0", name="pr_number"),
         CheckConstraint(
@@ -17381,6 +17394,8 @@ class WatcherEvent(Base):
         UniqueConstraint("event_id"),
         Index("ix_watcher_events_run_id", "run_id", "seq"),
         Index("ix_watcher_events_kind", "kind", "seq"),
+        Index("ix_watcher_events_recorded_at", "recorded_at"),
+        Index("ix_watcher_events_actor_recorded_at", "actor", "recorded_at"),
         Index(
             "ix_watcher_events_dedupe_key",
             "dedupe_key",

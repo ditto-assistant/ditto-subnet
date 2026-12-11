@@ -58,12 +58,28 @@ type WatcherEventBody = {
  * after an uncertain write, a different payload under the same eventId must
  * read as a conflict, never as this write having applied.
  */
-export function sameWatcherEvent(body: WatcherEventBody, event: z.infer<typeof watcherEventSchema>) {
+export function sameWatcherEvent(
+  body: WatcherEventBody,
+  event: z.infer<typeof watcherEventSchema>,
+  actor?: string,
+) {
+  if (actor !== undefined && event.actor.trim() !== actor.trim()) return false
+  if (event.redacted_at !== null || event.summary === null || event.details === null) return false
   const fields = [
     'run_id', 'kind', 'summary', 'agent_id', 'hotkey', 'github_repo', 'pr_number',
     'issue_number', 'job_id', 'external_url', 'dedupe_key', 'client_name',
   ] as const
-  if (fields.some((field) => body[field] !== event[field])) return false
+  if (
+    fields.some((field) => {
+      const requested = body[field]
+      const stored = event[field]
+      if (typeof requested === 'string' && typeof stored === 'string') {
+        if (field === 'agent_id') return requested.trim().toLowerCase() !== stored.trim().toLowerCase()
+        return requested.trim() !== stored.trim()
+      }
+      return requested !== stored
+    })
+  ) return false
   if (canonicalJson(body.details) !== canonicalJson(event.details)) return false
   const instant = (value: string | null) => (value === null ? null : Date.parse(value))
   return instant(body.occurred_at) === instant(event.occurred_at)
@@ -84,9 +100,21 @@ export async function fetchWatcherEvents(rawInput: unknown) {
 
 export async function recordWatcherEvent(actor: string, clientName: string, rawInput: unknown) {
   const input = recordWatcherEventInputSchema.parse(rawInput)
+  const scan = scanPublicText(
+    [input.summary, JSON.stringify(input.details), input.externalUrl ?? ''].join('\n'),
+    'public_repo',
+  )
+  if (scan.blockers.length > 0) {
+    const reasons = scan.blockers
+      .map((finding) => `${finding.rule} (${finding.excerpt}): ${finding.detail}`)
+      .join('; ')
+    throw new Error(
+      `Refused to record watcher event because summary, details, or externalUrl matched sensitive-text blockers: ${reasons}`,
+    )
+  }
   // A generated id is returned on every outcome so an uncertain write can be
   // retried under the same id instead of recording the event twice.
-  const eventId = input.eventId ?? crypto.randomUUID()
+  const eventId = (input.eventId ?? crypto.randomUUID()).toLowerCase()
   const client = clientName.trim().slice(0, 200)
   const body: WatcherEventBody & { event_id: string } = {
     event_id: eventId,
@@ -113,7 +141,7 @@ export async function recordWatcherEvent(actor: string, clientName: string, rawI
       const page = watcherEventPageSchema.parse(await platformAdminRequest(`${WATCHER_EVENTS_PATH}?${query}`))
       const event = page.events[0]
       if (!event) return { state: 'absent' }
-      if (sameWatcherEvent(body, event)) return { state: 'applied', value: { created: false, event } }
+      if (sameWatcherEvent(body, event, actor)) return { state: 'applied', value: { created: false, event } }
       return { state: 'superseded', detail: `eventId ${eventId} already holds a different event` }
     },
     retryHint: `retry with eventId ${eventId}.`,

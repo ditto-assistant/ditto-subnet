@@ -12,6 +12,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_server.dependencies import get_session
+from ditto.api_server.endpoints import admin_watcher_events
 
 pytestmark = pytest.mark.asyncio
 
@@ -140,10 +141,46 @@ async def test_replay_is_idempotent_and_conflicting_replay_is_refused(
     changed = dict(body, summary="A different decision under the same id.")
     conflict = await client.post(_URL, headers=_HEADERS, json=changed)
     assert conflict.status_code == 409
-    assert "different content" in conflict.text
+    assert "different content or actor" in conflict.text
+
+    other_actor = {**_HEADERS, "X-Admin-Actor": "other-operator@example.com"}
+    actor_conflict = await client.post(_URL, headers=other_actor, json=body)
+    assert actor_conflict.status_code == 409
+    assert "different content or actor" in actor_conflict.text
 
     listing = await client.get(_URL, headers=_HEADERS)
     assert listing.json()["total"] == 1
+
+
+async def test_enforces_per_actor_daily_limit_without_blocking_replays(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(app, session_maker)
+    monkeypatch.setattr(admin_watcher_events, "WATCHER_EVENT_MAX_PER_ACTOR_PER_DAY", 2)
+
+    first = _event()
+    second = _event()
+    for body in (first, second):
+        response = await client.post(_URL, headers=_HEADERS, json=body)
+        assert response.status_code == 200, response.text
+
+    # A new event past the actor's daily limit is refused.
+    over_limit = await client.post(_URL, headers=_HEADERS, json=_event())
+    assert over_limit.status_code == 429
+    assert "daily watcher event limit" in over_limit.text
+
+    # Replaying an already recorded event_id remains idempotent even at the cap.
+    replay = await client.post(_URL, headers=_HEADERS, json=first)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["created"] is False
+
+    # Another actor has an independent daily quota.
+    other_actor = {**_HEADERS, "X-Admin-Actor": "second-operator@example.com"}
+    other = await client.post(_URL, headers=other_actor, json=_event())
+    assert other.status_code == 200, other.text
 
 
 async def test_rejects_missing_actor_and_unsafe_fields(
@@ -173,20 +210,81 @@ async def test_rejects_missing_actor_and_unsafe_fields(
     assert unauthenticated.status_code in {401, 403}
 
 
-async def test_watcher_events_are_append_only(
+async def test_watcher_events_guard_allows_redaction_and_aged_retention_only(
     app: FastAPI,
     client: httpx.AsyncClient,
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
     _install(app, session_maker)
-    response = await client.post(_URL, headers=_HEADERS, json=_event())
+    body = _event()
+    response = await client.post(_URL, headers=_HEADERS, json=body)
     assert response.status_code == 200, response.text
+    event_id = str(body["event_id"])
 
     for statement in (
         "UPDATE watcher_events SET summary = 'rewritten'",
+        (
+            "UPDATE watcher_events "
+            "SET redacted_at = now(), summary = NULL, details = NULL, actor = 'forged'"
+        ),
         "DELETE FROM watcher_events",
     ):
         async with session_maker() as session:
             with pytest.raises(DBAPIError, match="append-only"):
                 async with session.begin():
                     await session.execute(text(statement))
+
+    # One-time redaction clears summary and details while preserving audit metadata.
+    async with session_maker() as session, session.begin():
+        await session.execute(
+            text(
+                "UPDATE watcher_events "
+                "SET redacted_at = now(), summary = NULL, details = NULL "
+                "WHERE event_id = :event_id"
+            ),
+            {"event_id": event_id},
+        )
+
+    listed = await client.get(_URL, headers=_HEADERS, params={"event_id": event_id})
+    assert listed.status_code == 200, listed.text
+    redacted_row = listed.json()["events"][0]
+    assert redacted_row["summary"] is None
+    assert redacted_row["details"] is None
+    assert redacted_row["redacted_at"] is not None
+    assert redacted_row["actor"] == "operator@example.com"
+
+    # A redacted row cannot be modified again.
+    async with session_maker() as session:
+        with pytest.raises(DBAPIError, match="append-only"):
+            async with session.begin():
+                await session.execute(
+                    text(
+                        "UPDATE watcher_events SET redacted_at = now() "
+                        "WHERE event_id = :event_id"
+                    ),
+                    {"event_id": event_id},
+                )
+
+    # Rows older than 90 days can be deleted for retention sweeps.
+    old_event_id = str(uuid4())
+    async with session_maker() as session, session.begin():
+        await session.execute(
+            text(
+                "INSERT INTO watcher_events "
+                "(event_id, run_id, kind, summary, details, actor, "
+                "payload_sha256, recorded_at) "
+                "VALUES (:event_id, 'old-run', 'observation', 'aged event', "
+                "'{}'::jsonb, 'operator@example.com', :sha, "
+                "now() - INTERVAL '91 days')"
+            ),
+            {"event_id": old_event_id, "sha": "a" * 64},
+        )
+    async with session_maker() as session, session.begin():
+        deleted = await session.execute(
+            text(
+                "DELETE FROM watcher_events WHERE event_id = :event_id "
+                "RETURNING event_id"
+            ),
+            {"event_id": old_event_id},
+        )
+        assert str(deleted.scalar_one()) == old_event_id

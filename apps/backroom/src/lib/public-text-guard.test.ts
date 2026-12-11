@@ -57,4 +57,16 @@ describe('scanPublicText', () => {
     const scan = scanPublicText('Thanks <@123456789012345678>, see <#987654321098765432>.', 'miner', [MINER])
     expect(scan).toEqual({ blockers: [], warnings: [] })
   })
+
+  it('flags a 16-20 digit seed followed by sentence punctuation while ignoring decimal fractions', () => {
+    const period = scanPublicText('Seed 12345678901234567890.', 'miner', [MINER])
+    expect(rules(period.warnings)).toEqual(['possible_dataset_seed'])
+
+    const decimals = scanPublicText(
+      'Score delta 12345678901234567890.5 and 0.12345678901234567890.',
+      'miner',
+      [MINER],
+    )
+    expect(decimals).toEqual({ blockers: [], warnings: [] })
+  })
 })
