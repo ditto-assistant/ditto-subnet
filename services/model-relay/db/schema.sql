@@ -5057,6 +5057,50 @@ ALTER SEQUENCE public.generator_operator_actions_id_seq OWNED BY public.generato
 
 
 --
+-- Name: generator_payment_replay_state; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.generator_payment_replay_state (
+    id smallint NOT NULL,
+    processed_through timestamp with time zone,
+    history_fingerprint text,
+    paying_pins integer DEFAULT 0 NOT NULL,
+    full_replays integer DEFAULT 0 NOT NULL,
+    last_full_replay_at timestamp with time zone,
+    last_full_replay_reason text,
+    last_full_replay_pins integer,
+    last_full_replay_ms integer,
+    last_advanced_at timestamp with time zone,
+    last_advance_pins integer,
+    last_advance_ms integer,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_generator_payment_replay_state_counts CHECK (((paying_pins >= 0) AND (full_replays >= 0))),
+    CONSTRAINT ck_generator_payment_replay_state_reason CHECK (((last_full_replay_reason IS NULL) OR (last_full_replay_reason = ANY (ARRAY['initial'::text, 'history_changed'::text])))),
+    CONSTRAINT ck_generator_payment_replay_state_singleton CHECK ((id = 1))
+);
+
+
+--
+-- Name: generator_payment_replay_state_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.generator_payment_replay_state_id_seq
+    AS smallint
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: generator_payment_replay_state_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.generator_payment_replay_state_id_seq OWNED BY public.generator_payment_replay_state.id;
+
+
+--
 -- Name: generator_prescreen_attempts; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -9299,6 +9343,13 @@ ALTER TABLE ONLY public.generator_operator_actions ALTER COLUMN id SET DEFAULT n
 
 
 --
+-- Name: generator_payment_replay_state id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_payment_replay_state ALTER COLUMN id SET DEFAULT nextval('public.generator_payment_replay_state_id_seq'::regclass);
+
+
+--
 -- Name: generator_prescreens prescreen_index; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -11517,6 +11568,14 @@ ALTER TABLE ONLY public.generator_competition_settings_revisions
 
 ALTER TABLE ONLY public.generator_operator_actions
     ADD CONSTRAINT pk_generator_operator_actions PRIMARY KEY (id);
+
+
+--
+-- Name: generator_payment_replay_state pk_generator_payment_replay_state; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.generator_payment_replay_state
+    ADD CONSTRAINT pk_generator_payment_replay_state PRIMARY KEY (id);
 
 
 --

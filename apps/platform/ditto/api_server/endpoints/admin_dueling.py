@@ -54,6 +54,7 @@ from ditto.api_models.dueling import (
     DuelingSliceStatus,
     DuelingSliceView,
     DuelingTargetView,
+    GeneratorPaymentReplayView,
     GeneratorSourceReleaseStatus,
     GeneratorSourceReleaseView,
     retry_dueling_slice_confirmation,
@@ -81,6 +82,7 @@ from ditto.db.models import (
     DuelingSeasonBattery,
     DuelingSeasonCommitmentPublication,
     DuelingSlicePreparation,
+    GeneratorPaymentReplayState,
     GeneratorSourceRelease,
     Score,
     ScoreAuditEntry,
@@ -599,7 +601,27 @@ async def admin_generator_source_releases(
         )
         for row, row_status in selected
     ]
-    return AdminGeneratorSourceReleasesResponse(items=items, counts=counts)
+    replay = await session.get(GeneratorPaymentReplayState, 1)
+    return AdminGeneratorSourceReleasesResponse(
+        items=items,
+        counts=counts,
+        payment_replay=(
+            None
+            if replay is None
+            else GeneratorPaymentReplayView(
+                processed_through=replay.processed_through,
+                paying_pins=replay.paying_pins,
+                full_replays=replay.full_replays,
+                last_full_replay_at=replay.last_full_replay_at,
+                last_full_replay_reason=replay.last_full_replay_reason,  # type: ignore[arg-type]
+                last_full_replay_pins=replay.last_full_replay_pins,
+                last_full_replay_ms=replay.last_full_replay_ms,
+                last_advanced_at=replay.last_advanced_at,
+                last_advance_pins=replay.last_advance_pins,
+                last_advance_ms=replay.last_advance_ms,
+            )
+        ),
+    )
 
 
 @router.get("/slices", response_model=AdminDuelingSlicesResponse)

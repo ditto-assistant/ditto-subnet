@@ -14993,6 +14993,7 @@ export interface components {
             };
             /** Items */
             items: components["schemas"]["GeneratorSourceReleaseView"][];
+            payment_replay?: components["schemas"]["GeneratorPaymentReplayView"] | null;
         };
         /**
          * AdminGeneratorSourceSearchResult
@@ -29836,6 +29837,43 @@ export interface components {
             champion: boolean;
             /** Owner Key */
             owner_key: string;
+        };
+        /**
+         * GeneratorPaymentReplayView
+         * @description How far the generator payment replay (``first_paid_at``) has got.
+         *
+         *     Each season tick replays only the ledger epoch pins after
+         *     ``processed_through``; the whole history is replayed once at first run
+         *     (``initial``) and again only when data at or before the watermark changes
+         *     (``history_changed``).
+         */
+        GeneratorPaymentReplayView: {
+            /**
+             * Full Replays
+             * @default 0
+             */
+            full_replays: number;
+            /** Last Advance Ms */
+            last_advance_ms?: number | null;
+            /** Last Advance Pins */
+            last_advance_pins?: number | null;
+            /** Last Advanced At */
+            last_advanced_at?: string | null;
+            /** Last Full Replay At */
+            last_full_replay_at?: string | null;
+            /** Last Full Replay Ms */
+            last_full_replay_ms?: number | null;
+            /** Last Full Replay Pins */
+            last_full_replay_pins?: number | null;
+            /** Last Full Replay Reason */
+            last_full_replay_reason?: ("initial" | "history_changed") | null;
+            /**
+             * Paying Pins
+             * @default 0
+             */
+            paying_pins: number;
+            /** Processed Through */
+            processed_through?: string | null;
         };
         /**
          * GeneratorPrescreenView

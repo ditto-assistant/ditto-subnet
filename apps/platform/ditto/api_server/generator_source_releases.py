@@ -56,12 +56,14 @@ from __future__ import annotations
 
 import bisect
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from sqlalchemy import func, literal_column, select, update
+from sqlalchemy import func, literal_column, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import defer
 
 from ditto.api_server.ledger_pin import pin_generator_fraction
@@ -70,6 +72,7 @@ from ditto.db.models import (
     DuelingSeasonBattery,
     DuelingSlicePreparation,
     GeneratorCompetitionSettingsRevision,
+    GeneratorPaymentReplayState,
     GeneratorRound,
     GeneratorSourceRelease,
     GeneratorSubmission,
@@ -79,7 +82,6 @@ from ditto.db.queries.artifact_release_settings import artifact_release_policy
 from ditto_screening_protocol.dueling import DUELING_MIN_BENCH_VERSION, slice_seed
 
 if TYPE_CHECKING:
-    from sqlalchemy import Select
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.sql.elements import ColumnClause
 
@@ -218,28 +220,31 @@ class _Column:
     round_index: int
 
 
-async def _paying_pins(session: AsyncSession) -> list[datetime]:
-    """When each ledger epoch pin served validators a generator track share.
+async def _paying_pins(
+    session: AsyncSession, *, now: datetime, after: datetime | None = None
+) -> tuple[list[datetime], datetime | None]:
+    """When each ledger epoch pin in ``(after, now]`` served validators a
+    generator track share, and the latest pin examined (paying or not).
 
     Only the share is read (a JSON path), never the frozen entries. A pin
     validators would fold without a generator slice (an absent, zero or
     malformed split) pays no generator.
     """
     shares = LedgerEpochSnapshot.context[("served", "track_shares_bps")]
-    rows = await session.execute(
-        select(LedgerEpochSnapshot.pinned_at, shares)
-        .where(
-            LedgerEpochSnapshot.context[("served", "track_shares_bps", "generator")]
-            .as_string()
-            .is_not(None)
-        )
-        .order_by(LedgerEpochSnapshot.pinned_at)
+    query = select(LedgerEpochSnapshot.pinned_at, shares).where(
+        LedgerEpochSnapshot.pinned_at <= now
     )
-    return [
-        pinned_at
-        for pinned_at, split in rows
-        if pin_generator_fraction({"track_shares_bps": split}) > 0.0
-    ]
+    if after is not None:
+        query = query.where(LedgerEpochSnapshot.pinned_at > after)
+    paying: list[datetime] = []
+    latest: datetime | None = None
+    for pinned_at, split in await session.execute(
+        query.order_by(LedgerEpochSnapshot.pinned_at)
+    ):
+        latest = pinned_at
+        if pin_generator_fraction({"track_shares_bps": split}) > 0.0:
+            paying.append(pinned_at)
+    return paying, latest
 
 
 async def _settings_history(
@@ -257,48 +262,50 @@ async def _settings_history(
     ]
 
 
-async def _replay_fingerprint(session: AsyncSession) -> tuple[Any, ...]:
-    """Every input the payment replay reads, summarized in one cheap read.
-
-    Pins arrive once per chain epoch and rounds every few, while the season
-    tick runs every minute: an unchanged fingerprint reuses the last replay
-    instead of re-reading the whole ledger history.
+_HISTORY_FINGERPRINT = text(
     """
-    live_rounds = GeneratorRound.status.in_(("scored", "skipped"))
-    aggregates: list[Select[Any]] = [
-        select(func.count(LedgerEpochSnapshot.snapshot_id)),
-        select(func.max(LedgerEpochSnapshot.pinned_at)),
-        select(func.count(GeneratorRound.round_index)).where(live_rounds),
-        select(func.max(GeneratorRound.scored_at)).where(live_rounds),
-        select(func.max(GeneratorRound.closed_at)).where(live_rounds),
-        select(func.max(GeneratorCompetitionSettingsRevision.revision)),
-        select(func.count(GeneratorSubmission.submission_id)),
-        # Clearing a non-maximum qualification changes only the count.
-        select(func.count(GeneratorSubmission.qualified_at)),
-        select(func.max(GeneratorSubmission.qualified_at)),
-        select(func.max(GeneratorSubmission.copy_held_at)),
-        select(func.count(GeneratorSubmission.copy_held_at)),
-    ]
-    row = (
-        await session.execute(
-            select(
-                func.current_database(),
-                *(query.scalar_subquery() for query in aggregates),
-            )
-        )
-    ).one()
-    return tuple(row)
+    SELECT
+      (SELECT count(*) FROM ledger_epoch_snapshots WHERE pinned_at <= :w),
+      (SELECT count(*) || ':' || coalesce(md5(string_agg(
+           round_index::text || '|' || extract(epoch FROM scored_at)::text,
+           ',' ORDER BY round_index)), '')
+         FROM generator_rounds WHERE status = 'scored' AND scored_at <= :w),
+      (SELECT count(*) || ':' || coalesce(md5(string_agg(
+           round_index::text || '|' || extract(epoch FROM closed_at)::text,
+           ',' ORDER BY round_index)), '')
+         FROM generator_rounds WHERE status = 'skipped' AND closed_at <= :w),
+      (SELECT count(*) || ':' || coalesce(max(revision), 0)
+         FROM generator_competition_settings_revisions WHERE created_at <= :w),
+      (SELECT count(*) || ':' || coalesce(md5(string_agg(
+           submission_id::text || '|' || owner_key || '|' || public_default::text
+           || '|' || extract(epoch FROM qualified_at)::text || '|'
+           || coalesce(extract(epoch FROM
+                CASE WHEN copy_held_at <= :w THEN copy_held_at END)::text, ''),
+           ',' ORDER BY submission_id)), '')
+         FROM generator_submissions WHERE qualified_at <= :w)
+    """
+)
 
 
-_replay_cache: tuple[tuple[Any, ...], dict[UUID, FirstPaid]] | None = None
-"""The last replay and the fingerprint it was computed from (process-local;
-a pure cache, so losing it only costs one replay)."""
+async def _history_fingerprint(session: AsyncSession, through: datetime) -> str:
+    """Every replay input that could change a pin at or before ``through``.
+
+    Pins and settings revisions are appended at their own timestamps, so a
+    count per kind notices a late or backdated one; rounds are digested with
+    their timestamps, so a round re-dated in place is noticed too. A submission can pay
+    at such a pin only if it qualified by then, and only its qualification and
+    any copy hold dated by then decide that, so a hold placed later does not
+    change this. One row of aggregates; nothing is detoasted.
+    """
+    row = (await session.execute(_HISTORY_FINGERPRINT, {"w": through})).one()
+    return "/".join(str(value) for value in row)
 
 
 async def first_paid_generators(
     session: AsyncSession, *, now: datetime
 ) -> dict[UUID, FirstPaid]:
-    """When each miner generator was first paid generator weight.
+    """When each miner generator was first paid generator weight: the full
+    replay of every paying pin at or before ``now``.
 
     Platform does not freeze the generator ledger with a pin, so this replays
     it: for every ledger epoch pin that served a generator track share, in
@@ -316,17 +323,101 @@ async def first_paid_generators(
     upload resolves -- leaves no timestamp, so a superseded generator counts
     while it is its owner's latest scored column. Payment needs a served
     share and an ``enforce`` policy, so eligibility in ``shadow`` never
-    counts. The result is memoized on :func:`_replay_fingerprint`.
+    counts.
+
+    The season tick does not call this: :func:`new_first_payments` replays
+    only the pins it has not processed yet.
     """
-    global _replay_cache
-    fingerprint = await _replay_fingerprint(session)
-    pins = [t for t in await _paying_pins(session) if t <= now]
-    # The pins at or before ``now`` are part of the input too.
-    key = (*fingerprint, len(pins), pins[-1] if pins else None)
-    if _replay_cache is not None and _replay_cache[0] == key:
-        return dict(_replay_cache[1])
+    pins, _ = await _paying_pins(session, now=now)
+    return await _replay_first_paid(session, pins)
+
+
+async def _replay_state(session: AsyncSession) -> GeneratorPaymentReplayState:
+    """The replay watermark row, locked for this transaction (created empty
+    on first use)."""
+    await session.execute(
+        pg_insert(GeneratorPaymentReplayState)
+        .values(id=1)
+        .on_conflict_do_nothing(index_elements=["id"])
+    )
+    state = await session.scalar(
+        select(GeneratorPaymentReplayState)
+        .where(GeneratorPaymentReplayState.id == 1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    assert state is not None
+    return state
+
+
+async def new_first_payments(
+    session: AsyncSession, *, now: datetime
+) -> dict[UUID, FirstPaid]:
+    """Payments from the pins the durable watermark has not processed yet.
+
+    Each pin's ledger depends only on data dated at or before it, so the
+    first payment of a submission is the earliest pin that paid it, and pins
+    can be replayed in batches: the sync records each payment on the
+    submission's release row (``first_paid_at``, never moved later) in the
+    same transaction that advances ``processed_through``. A tick therefore
+    reads only the pins after the watermark and the rounds that can pay them.
+
+    The full replay (:func:`first_paid_generators`) runs only when there is no
+    watermark yet (the one-time backfill) or when :func:`_history_fingerprint`
+    shows that data at or before the watermark changed since it was recorded
+    -- a late-committed pin or round, a backdated qualification, a cleared copy
+    hold -- so the recorded payments always match the full replay's.
+    """
+    state = await _replay_state(session)
+    started = time.perf_counter()
+    reason: str | None = None
+    if state.processed_through is None:
+        reason = "initial"
+    elif state.history_fingerprint != await _history_fingerprint(
+        session, state.processed_through
+    ):
+        reason = "history_changed"
+    after = None if reason is not None else state.processed_through
+    _, latest = await _paying_pins(session, now=now, after=after)
+    if latest is None and (reason is None or state.processed_through is None):
+        # Nothing new (or no pin at all yet): no work and no write.
+        return {}
+    # Fingerprint before reading any replay input, the pins included: a row
+    # committed after this is either read below (a pin up to ``latest``) or
+    # differs from the stored fingerprint, so the next tick replays the whole
+    # history instead of treating that row as already processed.
+    through = latest if latest is not None else state.processed_through
+    fingerprint = (
+        None if through is None else await _history_fingerprint(session, through)
+    )
+    pins: list[datetime] = []
+    if latest is not None:
+        pins, _ = await _paying_pins(session, now=latest, after=after)
     paid = await _replay_first_paid(session, pins)
-    _replay_cache = (key, dict(paid))
+    if latest is not None:
+        state.processed_through = latest
+    if fingerprint is not None:
+        state.history_fingerprint = fingerprint
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    if reason is not None:
+        state.full_replays += 1
+        state.last_full_replay_at = now
+        state.last_full_replay_reason = reason
+        state.last_full_replay_pins = len(pins)
+        state.last_full_replay_ms = elapsed_ms
+        state.paying_pins = len(pins)
+        logger.info(
+            "generator payment replay: full (%s) over %d paying pin(s), %d ms",
+            reason,
+            len(pins),
+            elapsed_ms,
+        )
+    else:
+        state.paying_pins += len(pins)
+    state.last_advanced_at = now
+    state.last_advance_pins = len(pins)
+    state.last_advance_ms = elapsed_ms
+    state.updated_at = now
     return paid
 
 
@@ -490,7 +581,7 @@ async def sync_generator_source_releases(
         }
         for submission_id in ids:
             pinned.setdefault(submission_id, []).append(season)
-    paid = await first_paid_generators(session, now=now)
+    paid = await new_first_payments(session, now=now)
     existing = {
         row.submission_id: row
         for row in await session.scalars(

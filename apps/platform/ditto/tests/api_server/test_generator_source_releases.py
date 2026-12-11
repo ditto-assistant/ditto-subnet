@@ -35,6 +35,7 @@ from ditto.api_server.generator_source_releases import (
 from ditto.db.models import (
     DuelingSeason,
     GeneratorCompetitionSettingsRevision,
+    GeneratorPaymentReplayState,
     GeneratorRound,
     GeneratorSourceRelease,
     GeneratorSubmission,
@@ -230,11 +231,6 @@ async def _reveal_pin(
         season.closed_at = closed_at
         season.revealed_at = revealed_at
     return season_id
-
-
-@pytest.fixture(autouse=True)
-def _fresh_replay_cache(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(releases_mod, "_replay_cache", None)
 
 
 def test_clock_helpers() -> None:
@@ -446,7 +442,7 @@ class TestFirstPaid:
         assert paid[gen.submission_id].paid_at == _T0
         assert paid[gen.submission_id].round_index == 300
 
-    async def test_clearing_an_older_qualification_invalidates_the_memo(
+    async def test_clearing_an_older_qualification_drops_its_replayed_payment(
         self, session_maker: async_sessionmaker[AsyncSession]
     ) -> None:
         await _paid_lane(session_maker)
@@ -467,7 +463,6 @@ class TestFirstPaid:
         async with session_maker() as session:
             paid = await first_paid_generators(session, now=_NOW)
         assert set(paid) == {older.submission_id, newer.submission_id}
-        # Not the maximum qualified_at: only the count notices it.
         async with session_maker() as session, session.begin():
             row = await session.get(GeneratorSubmission, older.submission_id)
             assert row is not None
@@ -853,3 +848,381 @@ class TestNoticeClock:
         ]
         row = await _row(session_maker, gen)
         assert row is not None and row.released_at == _NOW + _EMBARGO
+
+
+async def _skip(
+    maker: async_sessionmaker[AsyncSession],
+    *,
+    index: int,
+    carried_from: int,
+    closed_at: datetime,
+) -> None:
+    async with maker() as session, session.begin():
+        session.add(
+            GeneratorRound(
+                round_index=index,
+                status="skipped",
+                epochs_per_round=4,
+                first_epoch_index=index * 4,
+                secret=b"\x01" * 32,
+                commitment="ab" * 32,
+                committed_at=closed_at - timedelta(hours=4),
+                committed_epoch_index=index * 4 - 4,
+                commitment_publication="disabled",
+                seed="cd" * 32,
+                generation={SKIPPED_UNCHANGED: {"carried_from_round": carried_from}},
+                closed_at=closed_at,
+                lease_attempts=0,
+            )
+        )
+
+
+async def _recorded(
+    maker: async_sessionmaker[AsyncSession],
+) -> dict[UUID, tuple[datetime | None, int | None]]:
+    async with maker() as session:
+        return {
+            row.submission_id: (row.first_paid_at, row.first_paid_round_index)
+            for row in await session.scalars(
+                select(GeneratorSourceRelease).where(
+                    GeneratorSourceRelease.first_paid_at.is_not(None)
+                )
+            )
+        }
+
+
+async def _full_replay(
+    maker: async_sessionmaker[AsyncSession], now: datetime
+) -> dict[UUID, tuple[datetime | None, int | None]]:
+    async with maker() as session:
+        return {
+            sid: (first.paid_at, first.round_index)
+            for sid, first in (await first_paid_generators(session, now=now)).items()
+        }
+
+
+async def _state(
+    maker: async_sessionmaker[AsyncSession],
+) -> GeneratorPaymentReplayState | None:
+    async with maker() as session:
+        return await session.get(GeneratorPaymentReplayState, 1)
+
+
+@pytest.fixture
+def replayed(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """How many paying pins each replay call was handed."""
+    calls: list[int] = []
+    real = releases_mod._replay_first_paid
+
+    async def spy(
+        session: AsyncSession, pins: list[datetime]
+    ) -> dict[UUID, releases_mod.FirstPaid]:
+        calls.append(len(pins))
+        return await real(session, pins)
+
+    monkeypatch.setattr(releases_mod, "_replay_first_paid", spy)
+    return calls
+
+
+class TestIncrementalReplay:
+    """The season tick replays only new pins and matches the full replay."""
+
+    async def test_ticks_record_exactly_what_the_full_replay_finds(
+        self, session_maker: async_sessionmaker[AsyncSession], replayed: list[int]
+    ) -> None:
+        """Data arrives as time passes; after every tick, the recorded first
+        payments equal a from-scratch replay of the same history."""
+        await _paid_lane(session_maker)
+        v1 = await _miner(session_maker, salt="eve-v1")
+        v2 = await _miner(
+            session_maker, salt="eve-v2", qualified_at=_T0 + timedelta(hours=30)
+        )
+        v3 = await _miner(session_maker, salt="eve-v3")
+        held = await _miner(
+            session_maker,
+            hotkey=_WEAK_KEY,
+            owner="coldkey:ferdie",
+            salt="ferdie",
+            copy_held_at=_T0 + timedelta(hours=40),
+        )
+        rejected = await _miner(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="coldkey:dave",
+            salt="dave",
+            status="rejected",
+        )
+        late = await _miner(
+            session_maker,
+            owner="coldkey:bob",
+            salt="bob",
+            qualified_at=_T0 + timedelta(hours=50),
+        )
+        stale = await _miner(session_maker, owner="coldkey:carol", salt="carol")
+        # (scored_at offset in hours, round index, seated, unscored)
+        schedule: list[tuple[int, int, list[GeneratorSubmission], frozenset[UUID]]] = [
+            (2, 500, [v1, held, rejected], frozenset()),
+            (3, 501, [stale], frozenset()),
+            (20, 502, [v2, late], frozenset()),
+            (44, 503, [v3, held], frozenset({v3.submission_id})),
+            (70, 504, [late, rejected], frozenset()),
+            (130, 505, [v2, held], frozenset()),
+            (190, 506, [stale], frozenset()),
+        ]
+        skip = (150, 507, 505)  # closed_at offset, index, carried round
+        inserted: set[int] = set()
+        skipped = False
+        synced_pins = 0
+        for tick in range(0, 240, 6):
+            now = _T0 + timedelta(hours=tick)
+            for offset, index, seated, unscored in schedule:
+                if index not in inserted and _T0 + timedelta(hours=offset) <= now:
+                    await _round(
+                        session_maker,
+                        index=index,
+                        scored_at=_T0 + timedelta(hours=offset),
+                        subs=seated,
+                        unscored=unscored,
+                    )
+                    inserted.add(index)
+            if not skipped and _T0 + timedelta(hours=skip[0]) <= now:
+                await _skip(
+                    session_maker,
+                    index=skip[1],
+                    carried_from=skip[2],
+                    closed_at=_T0 + timedelta(hours=skip[0]),
+                )
+                skipped = True
+            before = len(replayed)
+            await _sync(session_maker, now)
+            synced_pins += sum(replayed[before:])
+            assert await _recorded(session_maker) == await _full_replay(
+                session_maker, now
+            ), f"tick at T0+{tick}h"
+        recorded = await _recorded(session_maker)
+        # ferdie was paid before its hold (T0+40h) was placed.
+        assert set(recorded) == {
+            v1.submission_id,
+            v2.submission_id,
+            held.submission_id,
+            rejected.submission_id,
+            late.submission_id,
+            stale.submission_id,
+        }
+        # One initial full replay, then only new pins: never the whole lane.
+        state = await _state(session_maker)
+        assert state is not None and state.full_replays == 1
+        assert state.last_full_replay_reason == "initial"
+        assert state.paying_pins == 36
+        assert synced_pins == 36
+
+    async def test_an_unchanged_tick_replays_nothing_even_after_a_restart(
+        self, session_maker: async_sessionmaker[AsyncSession], replayed: list[int]
+    ) -> None:
+        await _paid_lane(session_maker)
+        gen = await _miner(session_maker, salt="steady")
+        await _round(
+            session_maker, index=500, scored_at=_T0 + timedelta(hours=2), subs=[gen]
+        )
+        await _sync(session_maker, _NOW)
+        assert replayed == [36]
+        # The watermark is in the database, so a new process (nothing in
+        # memory) starts from it: no replay at all.
+        await _sync(session_maker, _NOW)
+        await _sync(session_maker, _NOW + timedelta(minutes=1))
+        assert replayed == [36]
+        await _pin(session_maker, epoch=2000, at=_NOW + timedelta(minutes=2))
+        await _sync(session_maker, _NOW + timedelta(minutes=3))
+        assert replayed == [36, 1]
+        state = await _state(session_maker)
+        assert state is not None
+        assert state.processed_through == _NOW + timedelta(minutes=2)
+        assert state.full_replays == 1 and state.paying_pins == 37
+        assert state.last_advance_pins == 1
+        row = await _row(session_maker, gen)
+        assert row is not None and row.first_paid_at == _T0 + timedelta(hours=7)
+
+    async def test_a_late_round_before_the_watermark_replays_history(
+        self, session_maker: async_sessionmaker[AsyncSession], replayed: list[int]
+    ) -> None:
+        """A round committed after a tick processed later pins (its scored_at
+        predates them) changes their ledgers: replay the history again."""
+        await _paid_lane(session_maker)
+        gen = await _miner(session_maker, salt="late-round")
+        await _sync(session_maker, _NOW)
+        assert await _recorded(session_maker) == {}
+        await _round(
+            session_maker, index=500, scored_at=_T0 + timedelta(hours=2), subs=[gen]
+        )
+        await _sync(session_maker, _NOW)
+        assert replayed == [36, 36]
+        assert await _recorded(session_maker) == await _full_replay(session_maker, _NOW)
+        assert (await _recorded(session_maker))[gen.submission_id] == (
+            _T0 + timedelta(hours=7),
+            500,
+        )
+        state = await _state(session_maker)
+        assert state is not None and state.full_replays == 2
+        assert state.last_full_replay_reason == "history_changed"
+
+    async def test_a_round_committed_during_a_replay_is_not_skipped(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The fingerprint is taken before the replay reads: a backdated round
+        that commits mid-replay forces the next tick's full replay."""
+        await _paid_lane(session_maker)
+        gen = await _miner(session_maker, salt="mid-replay")
+        await _sync(session_maker, _NOW)
+        await _pin(session_maker, epoch=2000, at=_NOW + timedelta(minutes=1))
+        real = releases_mod._replay_first_paid
+        calls: list[int] = []
+
+        async def racing(
+            session: AsyncSession, pins: list[datetime]
+        ) -> dict[UUID, releases_mod.FirstPaid]:
+            calls.append(len(pins))
+            if len(calls) == 1:
+                await _round(
+                    session_maker,
+                    index=500,
+                    scored_at=_T0 + timedelta(hours=2),
+                    subs=[gen],
+                )
+            return await real(session, pins)
+
+        monkeypatch.setattr(releases_mod, "_replay_first_paid", racing)
+        await _sync(session_maker, _NOW + timedelta(minutes=2))
+        assert await _recorded(session_maker) == {}
+        await _sync(session_maker, _NOW + timedelta(minutes=3))
+        assert calls == [1, 37]
+        assert (await _recorded(session_maker))[gen.submission_id] == (
+            _T0 + timedelta(hours=7),
+            500,
+        )
+        state = await _state(session_maker)
+        assert state is not None
+        assert state.last_full_replay_reason == "history_changed"
+
+    async def test_a_pin_committed_after_the_pin_scan_is_replayed(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A backdated pin that commits right after the first pin scan, before
+        the fingerprint, is read by the second scan and replayed."""
+        await _settings_revision(
+            session_maker, mode="enforce", at=_T0 - timedelta(days=1)
+        )
+        gen = await _miner(session_maker, salt="late-pin")
+        await _round(
+            session_maker, index=500, scored_at=_T0 + timedelta(hours=2), subs=[gen]
+        )
+        await _pin(session_maker, epoch=1, at=_T0)
+        await _sync(session_maker, _T0 + timedelta(hours=1))
+        await _pin(session_maker, epoch=3, at=_T0 + timedelta(hours=5))
+        real = releases_mod._paying_pins
+        scans: list[int] = []
+
+        async def racing(
+            session: AsyncSession, *, now: datetime, after: datetime | None = None
+        ) -> tuple[list[datetime], datetime | None]:
+            result = await real(session, now=now, after=after)
+            scans.append(len(result[0]))
+            if len(scans) == 1:
+                await _pin(session_maker, epoch=2, at=_T0 + timedelta(hours=3))
+            return result
+
+        monkeypatch.setattr(releases_mod, "_paying_pins", racing)
+        await _sync(session_maker, _T0 + timedelta(hours=6))
+        assert scans == [1, 2]
+        assert (await _recorded(session_maker))[gen.submission_id] == (
+            _T0 + timedelta(hours=3),
+            500,
+        )
+
+    async def test_a_round_re_dated_in_place_replays_history(
+        self, session_maker: async_sessionmaker[AsyncSession], replayed: list[int]
+    ) -> None:
+        await _paid_lane(session_maker)
+        gen = await _miner(session_maker, salt="re-dated")
+        await _round(
+            session_maker, index=500, scored_at=_T0 + timedelta(hours=20), subs=[gen]
+        )
+        await _sync(session_maker, _NOW)
+        assert (await _recorded(session_maker))[gen.submission_id][0] == (
+            _T0 + timedelta(hours=25)
+        )
+        # Same count and round index; only the timestamp moves.
+        async with session_maker() as session, session.begin():
+            rnd = await session.get(GeneratorRound, 500)
+            assert rnd is not None
+            rnd.scored_at = _T0 + timedelta(hours=2)
+        await _sync(session_maker, _NOW)
+        assert replayed == [36, 36]
+        assert await _recorded(session_maker) == await _full_replay(session_maker, _NOW)
+        assert (await _recorded(session_maker))[gen.submission_id][0] == (
+            _T0 + timedelta(hours=7)
+        )
+
+    async def test_a_cleared_copy_hold_moves_first_paid_earlier(
+        self, session_maker: async_sessionmaker[AsyncSession], replayed: list[int]
+    ) -> None:
+        await _paid_lane(session_maker)
+        gen = await _miner(
+            session_maker, salt="cleared", copy_held_at=_T0 + timedelta(hours=1)
+        )
+        await _round(
+            session_maker, index=500, scored_at=_T0 + timedelta(hours=2), subs=[gen]
+        )
+        await _sync(session_maker, _NOW)
+        assert await _recorded(session_maker) == {}
+        async with session_maker() as session, session.begin():
+            sub = await session.get(GeneratorSubmission, gen.submission_id)
+            assert sub is not None
+            sub.copy_held_at = None
+        await _sync(session_maker, _NOW)
+        assert replayed == [36, 36]
+        assert (await _recorded(session_maker))[gen.submission_id] == (
+            _T0 + timedelta(hours=7),
+            500,
+        )
+
+    async def test_a_hold_placed_after_the_watermark_needs_no_replay(
+        self, session_maker: async_sessionmaker[AsyncSession], replayed: list[int]
+    ) -> None:
+        """A hold dated after every processed pin changes no past ledger."""
+        await _paid_lane(session_maker)
+        gen = await _miner(session_maker, salt="held-later")
+        await _round(
+            session_maker, index=500, scored_at=_T0 + timedelta(hours=2), subs=[gen]
+        )
+        await _sync(session_maker, _NOW)
+        async with session_maker() as session, session.begin():
+            sub = await session.get(GeneratorSubmission, gen.submission_id)
+            assert sub is not None
+            sub.copy_held_at = _NOW
+        await _sync(session_maker, _NOW)
+        assert replayed == [36]
+        row = await _row(session_maker, gen)
+        assert row is not None and row.first_paid_at == _T0 + timedelta(hours=7)
+        assert row.paid_release_at is None  # the hold still stops its clock
+
+    async def test_admin_view_shows_the_watermark(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        _install(app, session_maker)
+        assert (await client.get(_RELEASES, headers=_ADMIN)).json()[
+            "payment_replay"
+        ] is None
+        await _paid_lane(session_maker)
+        await _sync(session_maker, _NOW)
+        replay = (await client.get(_RELEASES, headers=_ADMIN)).json()["payment_replay"]
+        assert replay["full_replays"] == 1
+        assert replay["last_full_replay_reason"] == "initial"
+        assert replay["last_full_replay_pins"] == 36 == replay["paying_pins"]
+        assert replay["processed_through"] is not None
