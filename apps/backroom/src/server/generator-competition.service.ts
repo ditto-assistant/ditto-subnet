@@ -2,7 +2,8 @@ import { ARCHIVE_CHUNK_TIMEOUT_MS, archiveChunkSchema } from '../lib/admin.schem
 import {
   closeGeneratorRoundInputSchema,
   defaultGeneratorResponseSchema,
-  generatorRoundDatasetSchema,
+  generatorRoundDatasetChunkSchema,
+  generatorRoundDatasetInputSchema,
   generatorRoundDetailSchema,
   generatorRoundIndexInputSchema,
   generatorRoundListSchema,
@@ -411,9 +412,13 @@ export async function tickGeneratorRounds(rawInput: unknown, actor: string) {
 }
 
 export async function fetchGeneratorRoundDataset(rawInput: unknown) {
-  const { roundIndex } = generatorRoundIndexInputSchema.parse(rawInput)
-  return generatorRoundDatasetSchema.parse(
-    await platformAdminRequest(`${BASE}/rounds/${roundIndex}/dataset`),
+  const { roundIndex, offset, limit } = generatorRoundDatasetInputSchema.parse(rawInput)
+  // A bounded idempotent read: one retry absorbs a slow Platform moment.
+  return generatorRoundDatasetChunkSchema.parse(
+    await platformAdminRequest(
+      `${BASE}/rounds/${roundIndex}/dataset/chunk?offset=${offset}&limit=${limit}`,
+      { retries: 1 },
+    ),
   )
 }
 

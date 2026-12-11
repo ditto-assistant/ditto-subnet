@@ -2286,7 +2286,8 @@ export interface paths {
         };
         /**
          * Admin Generator Source Releases
-         * @description Every pinned generator's source release: due time and status.
+         * @description Every paid or pinned generator's source release: why it exists, both
+         *     clocks, due time and status.
          */
         get: operations["admin_generator_source_releases_api_v1_admin_generator_competition_dueling_source_releases_get"];
         put?: never;
@@ -2592,8 +2593,33 @@ export interface paths {
         /**
          * Admin Round Dataset
          * @description The exact round dataset bytes, for reproducing a closed round.
+         *
+         *     Whole-dataset callers outside Backroom only: a round dataset can exceed
+         *     one MCP tool result, so Backroom reads ``/dataset/chunk`` instead.
          */
         get: operations["admin_round_dataset_api_v1_admin_generator_competition_rounds__round_index__dataset_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/generator-competition/rounds/{round_index}/dataset/chunk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Admin Round Dataset Chunk
+         * @description One byte range of a closed round's exact dataset. Postgres slices the
+         *     bytes, so neither the whole dataset nor the round's other large columns
+         *     leave the database; read from offset 0 and follow ``next_offset``.
+         */
+        get: operations["admin_round_dataset_chunk_api_v1_admin_generator_competition_rounds__round_index__dataset_chunk_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -9004,6 +9030,32 @@ export interface paths {
         };
         /** Public Text */
         get: operations["public_text_api_v1_public_cla_versions__version__text_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/dueling/generator-sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Public Generator Sources
+         * @description Every paid or pinned generator with a public release clock.
+         *
+         *     A generator's source goes public after the embargo when it was paid or
+         *     pinned; one that was neither never appears. Each row says why
+         *     (``release_reason``), which clock set ``release_at`` and both clocks.
+         *     Unreleased rows come first, soonest ``release_at`` first; released rows
+         *     follow, newest release first. Filter by ``miner_hotkey``.
+         */
+        get: operations["public_generator_sources_api_v1_public_dueling_generator_sources_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -30228,6 +30280,32 @@ export interface components {
              */
             target: number;
         };
+        /**
+         * GeneratorRoundDatasetChunkResponse
+         * @description ``limit`` bytes of a round dataset from ``offset``. Concatenating the
+         *     decoded chunks from offset 0 until ``next_offset`` is null rebuilds the
+         *     exact dataset, whose SHA-256 is ``dataset_sha256``.
+         */
+        GeneratorRoundDatasetChunkResponse: {
+            /** Chunk Base64 */
+            chunk_base64: string;
+            /** Chunk Bytes */
+            chunk_bytes: number;
+            /** Chunk Sha256 */
+            chunk_sha256: string;
+            /** Dataset Sha256 */
+            dataset_sha256: string;
+            /** Next Offset */
+            next_offset: number | null;
+            /** Offset */
+            offset: number;
+            /** Round Index */
+            round_index: number;
+            /** Seed */
+            seed: string;
+            /** Size Bytes */
+            size_bytes: number;
+        };
         /** GeneratorRoundDatasetResponse */
         GeneratorRoundDatasetResponse: {
             /** Dataset Base64 */
@@ -30976,33 +31054,47 @@ export interface components {
         /** GeneratorSourceReleaseView */
         GeneratorSourceReleaseView: {
             /** Bench Version */
-            bench_version: number;
+            bench_version: number | null;
+            /** Created At */
+            created_at?: string | null;
             /** Disclosure */
             disclosure: string;
             /** Embargo Hours */
             embargo_hours: number;
             /** First Closed At */
             first_closed_at: string | null;
+            /** First Paid At */
+            first_paid_at?: string | null;
+            /** First Paid Round Index */
+            first_paid_round_index?: number | null;
             /** First Revealed At */
             first_revealed_at?: string | null;
-            /**
-             * First Season Id
-             * Format: uuid
-             */
-            first_season_id: string;
+            /** First Season Id */
+            first_season_id: string | null;
             /** Last Revealed At */
             last_revealed_at: string | null;
-            /**
-             * Last Season Id
-             * Format: uuid
-             */
-            last_season_id: string;
+            /** Last Season Id */
+            last_season_id: string | null;
             /** Miner Hotkey */
             miner_hotkey: string;
+            /** Notice Release At */
+            notice_release_at?: string | null;
             /** Owner Key */
             owner_key: string;
+            /** Paid Release At */
+            paid_release_at?: string | null;
+            /** Pinned Release At */
+            pinned_release_at?: string | null;
             /** Release At */
             release_at: string | null;
+            /** Release Basis */
+            release_basis?: ("pinned" | "paid" | "notice") | null;
+            /**
+             * Release Reason
+             * @default pinned
+             * @enum {string}
+             */
+            release_reason: "pinned" | "paid" | "pinned_and_paid";
             /** Released At */
             released_at: string | null;
             /** Scorer Version */
@@ -31015,7 +31107,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "waiting_close" | "waiting_reveal" | "embargoed" | "due" | "withheld" | "released";
+            status: "waiting_close" | "waiting_reveal" | "held" | "embargoed" | "due" | "withheld" | "released";
             /**
              * Submission Id
              * Format: uuid
@@ -40129,21 +40221,33 @@ export interface components {
         };
         /**
          * PublicGeneratorSource
-         * @description Where one pinned generator's exact source stands.
+         * @description Where one paid or pinned generator's exact source stands.
          */
         PublicGeneratorSource: {
             /** Archive Path */
             archive_path: string;
             /** Available */
             available: boolean;
+            /** First Paid At */
+            first_paid_at?: string | null;
             /** Miner Hotkey */
             miner_hotkey: string;
+            /** Notice Release At */
+            notice_release_at?: string | null;
             /** Owner Key */
             owner_key: string;
+            /** Paid Release At */
+            paid_release_at?: string | null;
+            /** Pinned Release At */
+            pinned_release_at?: string | null;
             /** Public Default */
             public_default: boolean;
             /** Release At */
             release_at?: string | null;
+            /** Release Basis */
+            release_basis?: ("pinned" | "paid" | "notice") | null;
+            /** Release Reason */
+            release_reason?: ("pinned" | "paid" | "pinned_and_paid") | null;
             /** Released At */
             released_at?: string | null;
             /** Scorer Version */
@@ -40157,6 +40261,21 @@ export interface components {
             submission_id: string;
             /** Tree Sha256 */
             tree_sha256: string;
+        };
+        /**
+         * PublicGeneratorSourceList
+         * @description Every paid or pinned generator with a public release clock, soonest
+         *     release first (released ones last, newest release first).
+         */
+        PublicGeneratorSourceList: {
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Sources */
+            sources: components["schemas"]["PublicGeneratorSource"][];
+            /** Total */
+            total: number;
         };
         /**
          * PublicGeneratorSubmissionDetail
@@ -59312,7 +59431,7 @@ export interface operations {
     admin_generator_source_releases_api_v1_admin_generator_competition_dueling_source_releases_get: {
         parameters: {
             query?: {
-                status?: ("waiting_close" | "waiting_reveal" | "embargoed" | "due" | "withheld" | "released") | null;
+                status?: ("waiting_close" | "waiting_reveal" | "held" | "embargoed" | "due" | "withheld" | "released") | null;
                 submission_id?: string | null;
                 limit?: number;
                 offset?: number;
@@ -59802,6 +59921,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GeneratorRoundDatasetResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_round_dataset_chunk_api_v1_admin_generator_competition_rounds__round_index__dataset_chunk_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+                limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                round_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GeneratorRoundDatasetChunkResponse"];
                 };
             };
             /** @description Validation Error */
@@ -71848,6 +72003,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HttpErrorEnvelope"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_generator_sources_api_v1_public_dueling_generator_sources_get: {
+        parameters: {
+            query?: {
+                miner_hotkey?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicGeneratorSourceList"];
                 };
             };
             /** @description Validation Error */
