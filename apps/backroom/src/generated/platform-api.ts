@@ -27048,8 +27048,12 @@ export interface components {
             last_retry_reason?: string | null;
             /** Latency Seconds */
             latency_seconds: number | null;
+            /** Lease Expires At */
+            lease_expires_at?: string | null;
             /** Ready At */
             ready_at: string | null;
+            /** Requested By */
+            requested_by?: string | null;
             /**
              * Retries
              * @default 0

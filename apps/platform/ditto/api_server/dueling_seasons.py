@@ -2413,15 +2413,17 @@ async def lease_slice_work(
 ) -> DuelingWork | None:
     """Lease the highest-priority pending slice preparation for an open season.
 
-    Live validator demand (rotation/catchup ``lease_priority`` first, then
-    ordinary ``lease``) always preempts speculative background ``prewarm``
-    rows so actively waiting validators are never queued behind speculative
-    work.
+    Shared season duel seeds (``season_duel``) preempt live rotation/catchup
+    demand (``lease_priority``), which preempts ordinary ``lease`` demand,
+    which preempts speculative background ``prewarm`` rows so fleet-wide
+    shared duel seeds and actively waiting validators are never queued behind
+    obsolete or speculative work.
     """
     priority_rank = case(
-        (DuelingSlicePreparation.requested_by == "lease_priority", 0),
-        (DuelingSlicePreparation.requested_by == "lease", 1),
-        else_=2,
+        (DuelingSlicePreparation.requested_by == "season_duel", 0),
+        (DuelingSlicePreparation.requested_by == "lease_priority", 1),
+        (DuelingSlicePreparation.requested_by == "lease", 2),
+        else_=3,
     )
     row = await session.scalar(
         select(DuelingSlicePreparation)
@@ -2993,14 +2995,16 @@ async def prewarm_dueling_slices(
     await _lock_slice_admission(session)
     await _prune_closed_season_pending_slices(session, now=now)
     pending_count = await _open_pending_slice_count(session)
-    remaining = min(max_new, PREWARM_DUELING_PENDING_CAP - pending_count)
-    if remaining <= 0:
-        return 0
+    remaining = max(0, min(max_new, PREWARM_DUELING_PENDING_CAP - pending_count))
 
     from ditto.api_models.ticket_status import TicketStatus
     from ditto.api_server.confirmation_seed_anchor import anchor_season_key
     from ditto.api_server.continual_retest_settings import settings_from_row
     from ditto.api_server.onchain_seed import derive_validator_seed
+    from ditto.api_server.rotation_duel_seeds import (
+        ROTATION_ANCHOR_GRACE,
+        rotation_seeds_active,
+    )
     from ditto.api_server.season_duel import season_duel_seed_count, season_duel_seeds
     from ditto.db.models import (
         BenchmarkDataset,
@@ -3011,32 +3015,29 @@ async def prewarm_dueling_slices(
         ValidatorHeartbeat,
         ValidatorTicket,
     )
+    from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED
     from ditto.db.queries.benchmark_rollout import heartbeat_supports_version
     from ditto.db.queries.continual_retest_settings import (
         latest_continual_retest_settings_revision,
     )
-    from ditto.db.queries.tickets import SCORING_QUORUM
-
-    heartbeats = list(await session.scalars(select(ValidatorHeartbeat)))
-    from ditto.api_server.rotation_duel_seeds import rotation_seeds_active
-    from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED
     from ditto.db.queries.score_retests import (
         DUELING_ROTATION_RETEST_BASIS,
         latest_retest_events_for_validator,
     )
+    from ditto.db.queries.tickets import SCORING_QUORUM
 
     retest_settings = settings_from_row(
         await latest_continual_retest_settings_revision(session)
     )
+    heartbeats: list[ValidatorHeartbeat] | None = None
     retest_events_cache: dict[str, dict[UUID, Any]] = {}
     inserted_total = 0
 
     for season in seasons:
-        if remaining <= 0:
-            break
         bench_version = int(season.bench_version)
         candidate_seeds: list[int] = []
         seen_seeds: set[int] = set()
+        duel_seed_set: set[int] = set()
 
         # 1. Shared season duel seeds (covers rotation re-scores and duels).
         duel_count = season_duel_seed_count(
@@ -3068,12 +3069,35 @@ async def prewarm_dueling_slices(
                     allow_fresh_seeds=True,
                 ):
                     seed_int = int(seed_value)
+                    duel_seed_set.add(seed_int)
                     if seed_int not in seen_seeds:
                         seen_seeds.add(seed_int)
                         candidate_seeds.append(seed_int)
+                if duel_seed_set:
+                    # Promote any already-pending shared duel seed rows so they
+                    # immediately preempt older canonical/prewarm slices even if
+                    # the prewarm pending cap is currently full.
+                    await session.execute(
+                        update(DuelingSlicePreparation)
+                        .where(
+                            DuelingSlicePreparation.season_id == season.id,
+                            DuelingSlicePreparation.run_seed.in_(duel_seed_set),
+                            DuelingSlicePreparation.status == "pending",
+                            or_(
+                                DuelingSlicePreparation.requested_by.is_(None),
+                                DuelingSlicePreparation.requested_by != "season_duel",
+                            ),
+                        )
+                        .values(requested_by="season_duel")
+                    )
+
+        if remaining <= 0:
+            continue
 
         # 2. Queued dueling-rotation/catchup retests, then waiting canonical
         # EVALUATING agents and open rollout members.
+        if heartbeats is None:
+            heartbeats = list(await session.scalars(select(ValidatorHeartbeat)))
         capable_hotkeys = sorted(
             hb.validator_hotkey
             for hb in heartbeats
@@ -3081,13 +3105,25 @@ async def prewarm_dueling_slices(
         )
         if capable_hotkeys:
             # Canonical rotation seeds are only needed when season-anchor duel
-            # seeds are not serving this season's rotation retests.
+            # seeds are not serving this season's rotation retests. While a
+            # non-shadow season is still within ROTATION_ANCHOR_GRACE waiting
+            # for its anchor to pin, do not fill the prewarm cap with soon-to-be
+            # obsolete per-(agent, validator) canonical rotation slices.
+            within_anchor_grace = False
+            if season.opened_at is not None:
+                opened = season.opened_at
+                now_cmp = now
+                if opened.tzinfo is None:
+                    opened = opened.replace(tzinfo=now_cmp.tzinfo)
+                elif now_cmp.tzinfo is None:
+                    now_cmp = now_cmp.replace(tzinfo=opened.tzinfo)
+                within_anchor_grace = now_cmp - opened < ROTATION_ANCHOR_GRACE
             prewarm_canonical_rotations = (
                 season.shadow
-                or not season_anchor_pinned
                 or not rotation_seeds_active(
                     retest_settings, bench_version=bench_version
                 )
+                or (not season_anchor_pinned and not within_anchor_grace)
             )
             rotation_pairs: list[tuple[UUID, str]] = []
             if prewarm_canonical_rotations:
@@ -3276,7 +3312,11 @@ async def prewarm_dueling_slices(
                             "run_seed": run_seed,
                             "status": "pending",
                             "attempts": 0,
-                            "requested_by": "prewarm",
+                            "requested_by": (
+                                "season_duel"
+                                if run_seed in duel_seed_set
+                                else "prewarm"
+                            ),
                             "created_at": now,
                         }
                         for run_seed in to_insert
@@ -3316,28 +3356,26 @@ class DuelingSliceUnavailable(Exception):
         self.retry_after = retry_after
 
 
+_SLICE_PRIORITY_AT_OR_ABOVE: dict[str, tuple[str, ...]] = {
+    "season_duel": ("season_duel",),
+    "lease_priority": ("lease_priority", "season_duel"),
+    "lease": ("lease", "lease_priority", "season_duel"),
+}
+
+
 async def _promote_slice_request(
     session: AsyncSession, row: DuelingSlicePreparation, target: str
 ) -> None:
     """Atomically upgrade a pending slice's ``requested_by`` priority."""
     if row.status != "pending":
         return
-    if target == "lease_priority":
-        if row.requested_by == "lease_priority":
-            return
-        guard = or_(
-            DuelingSlicePreparation.requested_by.is_(None),
-            DuelingSlicePreparation.requested_by != "lease_priority",
-        )
-    elif target == "lease":
-        if row.requested_by in ("lease", "lease_priority"):
-            return
-        guard = or_(
-            DuelingSlicePreparation.requested_by.is_(None),
-            DuelingSlicePreparation.requested_by.not_in(("lease", "lease_priority")),
-        )
-    else:
+    at_or_above = _SLICE_PRIORITY_AT_OR_ABOVE.get(target)
+    if at_or_above is None or row.requested_by in at_or_above:
         return
+    guard = or_(
+        DuelingSlicePreparation.requested_by.is_(None),
+        DuelingSlicePreparation.requested_by.not_in(at_or_above),
+    )
     await session.execute(
         update(DuelingSlicePreparation)
         .where(
@@ -3358,6 +3396,7 @@ async def resolve_dueling_slice(
     pinned_slice_sha256: str | None,
     now: datetime,
     priority: bool = False,
+    season_duel: bool = False,
 ) -> DuelingLeaseSlice:
     """The ready slice for ``(season, run_seed)``, or reserve one and refuse.
 
@@ -3368,7 +3407,9 @@ async def resolve_dueling_slice(
     otherwise the open season of ``bench_version`` serves. Concurrent leases
     of one seed share one preparation row; existing pinned bytes win.
     """
-    target_requested_by = "lease_priority" if priority else "lease"
+    target_requested_by = (
+        "season_duel" if season_duel else ("lease_priority" if priority else "lease")
+    )
     async with sessions() as session, session.begin():
         if pinned_season_id is not None and pinned_slice_sha256 is not None:
             # The ticket already ran this seed in a season: it keeps those
