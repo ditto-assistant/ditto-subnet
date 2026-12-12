@@ -1561,7 +1561,7 @@ class ValidatorWorker:
                 finally:
                     async with budget_lock:
                         round_dispatching = False
-                        if round_claimed:
+                        if round_claimed and round_succeeded:
                             idle_since = time.monotonic()
                         else:
                             round_lane_quiet_until = (
@@ -1857,11 +1857,14 @@ class ValidatorWorker:
                             # maintenance lease on one slot must not strand the
                             # rest of the host until its three-hour deadline.
                             if dispatch_retests or dispatch_round:
-                                claimed_alt_work, _ = await run_elected_maintenance(
+                                (
+                                    claimed_alt_work,
+                                    succeeded_alt_work,
+                                ) = await run_elected_maintenance(
                                     dispatch_retests=dispatch_retests,
                                     dispatch_round=dispatch_round,
                                 )
-                                if claimed_alt_work:
+                                if claimed_alt_work and succeeded_alt_work:
                                     # The dispatcher itself becomes free only
                                     # after its maintenance work settles. Ask
                                     # for ordinary work immediately before this
@@ -4493,7 +4496,9 @@ class ValidatorWorker:
                 deadline=job.deadline,
                 slot=slot,
             )
-            self._last_generator_round_succeeded = bool(accepted.accepted)
+            self._last_generator_round_succeeded = bool(
+                accepted.accepted or accepted.duplicate
+            )
             logger.info(
                 "generator round %s agent %s submitted (%d cases, accepted=%s)",
                 job.round_index,
