@@ -499,6 +499,30 @@ class ValidatorConfig:
     coding_canary_poll_seconds: float = 10.0
     """Idle polling interval for the public certification canary worker."""
 
+    # --- Cathedral Dedicated SEV-SNP enclave attestation verifier (Phase 1) ---
+    cathedral_attestation_mode: str = "off"
+    """``off`` (default), ``shadow`` (verify and log verdict without blocking),
+    or ``enforce`` (fail closed on missing or invalid SEV-SNP attestation)."""
+
+    cathedral_cert_bundle_path: str = ""
+    """Absolute path to PEM bundle containing AMD ARK, ASK, and VCEK certs."""
+
+    cathedral_approved_measurements_path: str = ""
+    """Absolute path to signed ``cathedral_sealed_hotels_v1`` JSON release."""
+
+    cathedral_measurements_pubkey_hex: str = (
+        "fce2eb94433c0d0766be0c9c186de252e7fa99d6956ff1850f3159af6002e358"
+    )
+    """Pinned Ed25519 public key (hex) for Cathedral signed measurement releases."""
+
+    cathedral_ark_sha256: str = (
+        "4c6598d19c18719c5dfd4a7d335f674e5bfe1d8f800cea2cf270c10d103db2f1"
+    )
+    """Pinned SHA-256 fingerprint (DER) of the AMD Genoa ARK certificate."""
+
+    cathedral_egress_policy_sha256: str = ""
+    """Expected SHA-256 of the Dedicated Hotel egress policy bound in REPORT_DATA."""
+
     liveness_watchdog_seconds: float = 600.0
     """Exit the worker (code 70) after this long without a heartbeat attempt.
 
@@ -976,6 +1000,34 @@ def parse_validator_config_from_env() -> ValidatorConfig:
         coding_executor_timeout_seconds=coding_executor_timeout_seconds,
         coding_canary_enabled=coding_canary_enabled,
         coding_canary_poll_seconds=coding_canary_poll_seconds,
+        cathedral_attestation_mode=os.environ.get(
+            "VALIDATOR_CATHEDRAL_ATTESTATION_MODE", "off"
+        )
+        .strip()
+        .lower(),
+        cathedral_cert_bundle_path=os.environ.get(
+            "VALIDATOR_CATHEDRAL_CERT_BUNDLE_PATH", ""
+        ).strip(),
+        cathedral_approved_measurements_path=os.environ.get(
+            "VALIDATOR_CATHEDRAL_APPROVED_MEASUREMENTS_PATH", ""
+        ).strip(),
+        cathedral_measurements_pubkey_hex=os.environ.get(
+            "VALIDATOR_CATHEDRAL_MEASUREMENTS_PUBKEY_HEX",
+            "fce2eb94433c0d0766be0c9c186de252e7fa99d6956ff1850f3159af6002e358",
+        )
+        .strip()
+        .lower(),
+        cathedral_ark_sha256=os.environ.get(
+            "VALIDATOR_CATHEDRAL_ARK_SHA256",
+            "4c6598d19c18719c5dfd4a7d335f674e5bfe1d8f800cea2cf270c10d103db2f1",
+        )
+        .strip()
+        .lower(),
+        cathedral_egress_policy_sha256=os.environ.get(
+            "VALIDATOR_CATHEDRAL_EGRESS_POLICY_SHA256", ""
+        )
+        .strip()
+        .lower(),
         router_ledger_read_enabled=(
             os.environ.get("VALIDATOR_ROUTER_LEDGER_READ_ENABLED", "false").lower()
             in _truthy
@@ -1079,5 +1131,26 @@ def parse_validator_config_from_env() -> ValidatorConfig:
     ):
         raise ValidatorConfigError(
             "enabled coding canary requires a control token and poll in [1, 300]"
+        )
+    if config.cathedral_attestation_mode not in {"off", "shadow", "enforce"}:
+        raise ValidatorConfigError(
+            "VALIDATOR_CATHEDRAL_ATTESTATION_MODE must be off, shadow, or enforce"
+        )
+    if config.cathedral_attestation_mode != "off" and (
+        not config.cathedral_cert_bundle_path
+        or not os.path.isabs(config.cathedral_cert_bundle_path)
+        or not config.cathedral_approved_measurements_path
+        or not os.path.isabs(config.cathedral_approved_measurements_path)
+        or len(config.cathedral_egress_policy_sha256) != 64
+        or any(
+            character not in "0123456789abcdef"
+            for character in config.cathedral_egress_policy_sha256
+        )
+    ):
+        raise ValidatorConfigError(
+            "cathedral attestation verification requires absolute "
+            "VALIDATOR_CATHEDRAL_CERT_BUNDLE_PATH and "
+            "VALIDATOR_CATHEDRAL_APPROVED_MEASUREMENTS_PATH, and a "
+            "64-hex VALIDATOR_CATHEDRAL_EGRESS_POLICY_SHA256"
         )
     return config
