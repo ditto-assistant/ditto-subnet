@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.534.2 (2026-12-12)
+
+### Bug Fixes
+
+- **platform,backroom**: Prioritize season duel slices and fix allocator lock storm
+  ([#3750](https://github.com/ditto-assistant/ditto-subnet/pull/3750),
+  [`b8be629`](https://github.com/ditto-assistant/ditto-subnet/commit/b8be629e02add91e069e812fa60f542eab5a68b8))
+
+
 ## v0.534.1 (2026-12-12)
 
 ### Bug Fixes
