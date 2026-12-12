@@ -1240,6 +1240,7 @@ class ValidatorWorker:
         self._healthy_slots = set(self._slots)
         self._scorer_narrowing_logged: tuple[int, int] | None = None
         self._scorer_runs_generator_rounds = False
+        self._last_generator_round_succeeded = True
         self._scorer_runs_frontier_oracle = False
         self._scorer_round_bench_versions = LEGACY_SCORER_ROUND_BENCH_VERSIONS
         # Re-zeroed at the top of every sweep; seeded here so a hand-back from
@@ -1542,9 +1543,11 @@ class ValidatorWorker:
             # ``_IDLE_SWEEP_MAX_SECONDS``.
             idle_since = started
 
-            async def run_round_dispatch() -> bool:
+            async def run_round_dispatch() -> tuple[bool, bool]:
                 nonlocal round_dispatching, idle_since, round_lane_quiet_until
                 round_claimed = False
+                round_succeeded = False
+                self._last_generator_round_succeeded = True
                 try:
                     round_claimed = (
                         await self._run_generator_round_lane(
@@ -1552,6 +1555,9 @@ class ValidatorWorker:
                             drain_requested=drain_requested,
                         )
                     ) is True
+                    round_succeeded = bool(
+                        round_claimed and self._last_generator_round_succeeded
+                    )
                 finally:
                     async with budget_lock:
                         round_dispatching = False
@@ -1567,11 +1573,11 @@ class ValidatorWorker:
                             running or pending_claims or retest_dispatching
                         ):
                             lease_state_changed.set()
-                return round_claimed
+                return round_claimed, round_succeeded
 
             async def run_elected_maintenance(
                 *, dispatch_retests: bool, dispatch_round: bool
-            ) -> bool:
+            ) -> tuple[bool, bool]:
                 nonlocal retest_work_claimed, retest_dispatching
                 nonlocal round_dispatching, idle_since
                 if dispatch_retests:
@@ -1599,11 +1605,11 @@ class ValidatorWorker:
                             ):
                                 lease_state_changed.set()
                     if retest_claimed:
-                        return True
+                        return True, True
                     # No retest: this slot may still ask for round work, so a
                     # single-slot host is not left without a round dispatcher.
                     if self._new_work_blocked(stop_requested, drain_requested):
-                        return False
+                        return False, False
                     async with budget_lock:
                         take_round = (
                             self._scorer_runs_generator_rounds
@@ -1614,10 +1620,10 @@ class ValidatorWorker:
                             round_dispatching = True
                     if take_round:
                         return await run_round_dispatch()
-                    return False
+                    return False, False
                 if dispatch_round:
                     return await run_round_dispatch()
-                return False
+                return False, False
 
             async def run_slot(slot_id: str) -> tuple[list[ScoredAgentStat], int, int]:
                 nonlocal claimed, pending_claims, retest_dispatching
@@ -1682,17 +1688,40 @@ class ValidatorWorker:
                             if blocked:
                                 break
                             claimed_alt_work = False
+                            succeeded_alt_work = False
                             if dispatch_retests or dispatch_round:
-                                claimed_alt_work = await run_elected_maintenance(
+                                (
+                                    claimed_alt_work,
+                                    succeeded_alt_work,
+                                ) = await run_elected_maintenance(
                                     dispatch_retests=dispatch_retests,
                                     dispatch_round=dispatch_round,
                                 )
                             if claimed_alt_work:
                                 # Maintenance work executed and settled; re-poll
-                                # canonical work immediately without burning the
-                                # deferral counter or sleeping Retry-After.
-                                retry_laters = 0
+                                # canonical work immediately. Only reset the
+                                # deferral streak when maintenance actually
+                                # succeeded so repeatedly failing round leases
+                                # cannot bypass the isolation cap indefinitely.
                                 allocator_busy_streak = 0
+                                if succeeded_alt_work:
+                                    retry_laters = 0
+                                    continue
+                                if self._new_work_blocked(
+                                    stop_requested, drain_requested
+                                ):
+                                    break
+                                retry_laters += 1
+                                if retry_laters > _JOB_RETRY_LATER_MAX_CONSECUTIVE:
+                                    logger.warning(
+                                        "job request for %s deferred %d times "
+                                        "in a row; slot is isolated: %s",
+                                        slot_id,
+                                        retry_laters,
+                                        error,
+                                    )
+                                    slot_failed += 1
+                                    break
                                 continue
                             if self._new_work_blocked(stop_requested, drain_requested):
                                 break
@@ -1828,10 +1857,11 @@ class ValidatorWorker:
                             # maintenance lease on one slot must not strand the
                             # rest of the host until its three-hour deadline.
                             if dispatch_retests or dispatch_round:
-                                if await run_elected_maintenance(
+                                claimed_alt_work, _ = await run_elected_maintenance(
                                     dispatch_retests=dispatch_retests,
                                     dispatch_round=dispatch_round,
-                                ):
+                                )
+                                if claimed_alt_work:
                                     # The dispatcher itself becomes free only
                                     # after its maintenance work settles. Ask
                                     # for ordinary work immediately before this
@@ -4387,6 +4417,7 @@ class ValidatorWorker:
                 and not self._scorer_runs_frontier_oracle
             )
         ):
+            self._last_generator_round_succeeded = False
             await self._platform.fail_generator_round_job(
                 job, reason="infrastructure", detail="round_job_not_executable"
             )
@@ -4462,6 +4493,7 @@ class ValidatorWorker:
                 deadline=job.deadline,
                 slot=slot,
             )
+            self._last_generator_round_succeeded = bool(accepted.accepted)
             logger.info(
                 "generator round %s agent %s submitted (%d cases, accepted=%s)",
                 job.round_index,
@@ -4470,6 +4502,7 @@ class ValidatorWorker:
                 accepted.accepted,
             )
         except ScoreSubmissionUnresolvedError as exc:
+            self._last_generator_round_succeeded = False
             logger.warning(
                 "generator round submission for agent %s did not resolve; "
                 "leaving it to Platform: %s",
@@ -4477,10 +4510,12 @@ class ValidatorWorker:
                 exc,
             )
         except LeaseRevokedError as exc:
+            self._last_generator_round_succeeded = False
             logger.warning(
                 "generator round lease for agent %s was revoked: %s", job.agent_id, exc
             )
         except (ValidatorInfrastructureError, PlatformInfrastructureError) as exc:
+            self._last_generator_round_succeeded = False
             logger.warning(
                 "generator round infrastructure failed agent=%s: %s", job.agent_id, exc
             )
@@ -4495,6 +4530,7 @@ class ValidatorWorker:
             DittobenchError,
             ValueError,
         ) as exc:
+            self._last_generator_round_succeeded = False
             logger.warning("generator round run failed agent=%s: %s", job.agent_id, exc)
             await self._platform.fail_generator_round_job(
                 job, reason="scoring_error", detail=failure_detail(exc)

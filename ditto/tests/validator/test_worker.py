@@ -4218,6 +4218,47 @@ class TestJobRetryLater:
         round_mock.assert_not_awaited()
         assert waits == []
 
+    async def test_deferral_failed_round_lease_does_not_reset_retry_later_cap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Claimed-but-failed round leases must not reset retry_laters past the cap."""
+        from ditto.api_models.generator_round_validator import GeneratorRoundJobResponse
+
+        cap = worker_mod._JOB_RETRY_LATER_MAX_CONSECUTIVE
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(side_effect=lambda **_: _raise_retry_later())
+        platform.request_generator_round_job = AsyncMock(
+            side_effect=lambda **_: GeneratorRoundJobResponse.model_validate(
+                {
+                    "round_index": 12,
+                    "agent_id": uuid4(),
+                    "slot_id": "slot-mismatch",
+                    "miner_hotkey": "5PanelMiner0",
+                    "sha256": "ab" * 32,
+                    "deadline": datetime.now(UTC) + timedelta(minutes=90),
+                    "bench_version": 13,
+                    "dataset_sha256": "cd" * 32,
+                    "seed": 99,
+                    "case_count": 2,
+                }
+            )
+        )
+        platform.fail_generator_round_job = AsyncMock(return_value=None)
+        worker = _heartbeat_worker(platform, slots=1)
+        worker._scorer_runs_generator_rounds = True
+        monkeypatch.setattr(worker, "_report_heartbeat", AsyncMock())
+        monkeypatch.setattr(worker_mod, "_IDLE_SLOT_REPOLL_SECONDS", 0.0, raising=False)
+        monkeypatch.setattr(
+            worker, "_run_top5_confirmation_lane", AsyncMock(return_value=False)
+        )
+        waits = self._recording_sleep(worker, monkeypatch)
+
+        await asyncio.wait_for(worker.run_once(set_weights=False), timeout=5)
+
+        assert platform.request_job.await_count == cap + 1
+        assert platform.fail_generator_round_job.await_count == cap + 1
+        assert waits == []
+
 
 def _raise_retry_later() -> None:
     raise _retry_later(15.0)
