@@ -1542,6 +1542,83 @@ class ValidatorWorker:
             # ``_IDLE_SWEEP_MAX_SECONDS``.
             idle_since = started
 
+            async def run_round_dispatch() -> bool:
+                nonlocal round_dispatching, idle_since, round_lane_quiet_until
+                round_claimed = False
+                try:
+                    round_claimed = (
+                        await self._run_generator_round_lane(
+                            stop_requested=stop_requested,
+                            drain_requested=drain_requested,
+                        )
+                    ) is True
+                finally:
+                    async with budget_lock:
+                        round_dispatching = False
+                        if round_claimed:
+                            idle_since = time.monotonic()
+                        else:
+                            round_lane_quiet_until = (
+                                time.monotonic() + _IDLE_SLOT_REPOLL_SECONDS
+                            )
+                        # Same rule as the retest lane: an empty round poll
+                        # wakes nobody unless it was the last thing in flight.
+                        if round_claimed or not (
+                            running or pending_claims or retest_dispatching
+                        ):
+                            lease_state_changed.set()
+                return round_claimed
+
+            async def run_elected_maintenance(
+                *, dispatch_retests: bool, dispatch_round: bool
+            ) -> bool:
+                nonlocal retest_work_claimed, retest_dispatching
+                nonlocal round_dispatching, idle_since
+                if dispatch_retests:
+                    retest_claimed = False
+                    try:
+                        retest_claimed = (
+                            await self._run_top5_confirmation_lane(
+                                stop_requested=stop_requested,
+                                drain_requested=drain_requested,
+                            )
+                        ) is True
+                    finally:
+                        async with budget_lock:
+                            retest_work_claimed = retest_claimed
+                            retest_dispatching = False
+                            if retest_claimed:
+                                idle_since = time.monotonic()
+                            # An empty lane changed nothing a waiting sibling
+                            # could claim; waking them all only sends them into
+                            # the dispatch fence together. Wake them when work
+                            # settled or when this was the last thing keeping
+                            # them waiting.
+                            if retest_claimed or not (
+                                running or pending_claims or round_dispatching
+                            ):
+                                lease_state_changed.set()
+                    if retest_claimed:
+                        return True
+                    # No retest: this slot may still ask for round work, so a
+                    # single-slot host is not left without a round dispatcher.
+                    if self._new_work_blocked(stop_requested, drain_requested):
+                        return False
+                    async with budget_lock:
+                        take_round = (
+                            self._scorer_runs_generator_rounds
+                            and not round_dispatching
+                            and time.monotonic() >= round_lane_quiet_until
+                        )
+                        if take_round:
+                            round_dispatching = True
+                    if take_round:
+                        return await run_round_dispatch()
+                    return False
+                if dispatch_round:
+                    return await run_round_dispatch()
+                return False
+
             async def run_slot(slot_id: str) -> tuple[list[ScoredAgentStat], int, int]:
                 nonlocal claimed, pending_claims, retest_dispatching
                 nonlocal retest_work_claimed, round_dispatching
@@ -1563,10 +1640,62 @@ class ValidatorWorker:
                         try:
                             job = await self._request_job_with_fresh_heartbeat(slot_id)
                         except PlatformRetryLaterError as error:
+                            blocked = self._new_work_blocked(
+                                stop_requested, drain_requested
+                            )
                             async with budget_lock:
                                 claimed -= 1
                                 pending_claims -= 1
-                                lease_state_changed.set()
+                                # Canonical /validator/job deferral (e.g. 503
+                                # dueling slice preparation pending) must not
+                                # starve host-level confirmation or generator
+                                # round lanes. Allow one bounded confirmation
+                                # dispatch per sweep (even while sibling slots
+                                # are also deferred) so confirmation can pin a
+                                # season anchor or serve a ready duel seed, and
+                                # allow a single concurrent round dispatch under
+                                # the same quiet-window guard as ``job is None``.
+                                dispatch_retests = bool(
+                                    not blocked
+                                    and not retests_dispatched
+                                    and not retest_dispatching
+                                )
+                                if dispatch_retests:
+                                    retest_dispatching = True
+                                    retests_dispatched = True
+                                dispatch_round = bool(
+                                    not blocked
+                                    and not dispatch_retests
+                                    and not round_dispatching
+                                    and self._scorer_runs_generator_rounds
+                                    and time.monotonic() >= round_lane_quiet_until
+                                )
+                                if dispatch_round:
+                                    round_dispatching = True
+                                if blocked or not (
+                                    running
+                                    or pending_claims
+                                    or retest_dispatching
+                                    or round_dispatching
+                                ):
+                                    lease_state_changed.set()
+                            if blocked:
+                                break
+                            claimed_alt_work = False
+                            if dispatch_retests or dispatch_round:
+                                claimed_alt_work = await run_elected_maintenance(
+                                    dispatch_retests=dispatch_retests,
+                                    dispatch_round=dispatch_round,
+                                )
+                            if claimed_alt_work:
+                                # Maintenance work executed and settled; re-poll
+                                # canonical work immediately without burning the
+                                # deferral counter or sleeping Retry-After.
+                                retry_laters = 0
+                                allocator_busy_streak = 0
+                                continue
+                            if self._new_work_blocked(stop_requested, drain_requested):
+                                break
                             retry_laters += 1
                             if retry_laters > _JOB_RETRY_LATER_MAX_CONSECUTIVE:
                                 logger.warning(
@@ -1698,106 +1827,15 @@ class ValidatorWorker:
                             # canonical-eligible after this empty poll, and a
                             # maintenance lease on one slot must not strand the
                             # rest of the host until its three-hour deadline.
-                            if dispatch_retests:
-                                retest_claimed = False
-                                try:
-                                    retest_claimed = (
-                                        await self._run_top5_confirmation_lane(
-                                            stop_requested=stop_requested,
-                                            drain_requested=drain_requested,
-                                        )
-                                    ) is True
-                                finally:
-                                    async with budget_lock:
-                                        retest_work_claimed = retest_claimed
-                                        retest_dispatching = False
-                                        if retest_claimed:
-                                            idle_since = time.monotonic()
-                                        # An empty lane changed nothing a
-                                        # waiting sibling could claim; waking
-                                        # them all only sends them into the
-                                        # dispatch fence together. Wake them
-                                        # when work settled or when this was
-                                        # the last thing keeping them waiting.
-                                        if retest_claimed or not (
-                                            running
-                                            or pending_claims
-                                            or round_dispatching
-                                        ):
-                                            lease_state_changed.set()
-                                if not retest_claimed:
-                                    # No retest: this slot may still ask for
-                                    # round work, so a single-slot host is not
-                                    # left without a round dispatcher.
-                                    async with budget_lock:
-                                        take_round = (
-                                            not round_dispatching
-                                            and time.monotonic()
-                                            >= round_lane_quiet_until
-                                        )
-                                        if take_round:
-                                            round_dispatching = True
-                                    if take_round:
-                                        try:
-                                            retest_claimed = (
-                                                await self._run_generator_round_lane(
-                                                    stop_requested=stop_requested,
-                                                    drain_requested=drain_requested,
-                                                )
-                                            )
-                                        finally:
-                                            async with budget_lock:
-                                                round_dispatching = False
-                                                if not retest_claimed:
-                                                    round_lane_quiet_until = (
-                                                        time.monotonic()
-                                                        + _IDLE_SLOT_REPOLL_SECONDS
-                                                    )
-                                                if retest_claimed or not (
-                                                    running or pending_claims
-                                                ):
-                                                    lease_state_changed.set()
-                                if retest_claimed:
+                            if dispatch_retests or dispatch_round:
+                                if await run_elected_maintenance(
+                                    dispatch_retests=dispatch_retests,
+                                    dispatch_round=dispatch_round,
+                                ):
                                     # The dispatcher itself becomes free only
-                                    # after its retest work settles. Ask for
-                                    # ordinary work immediately before this
+                                    # after its maintenance work settles. Ask
+                                    # for ordinary work immediately before this
                                     # sweep is allowed to end.
-                                    continue
-                                async with budget_lock:
-                                    sibling_work_possible = bool(
-                                        running or pending_claims or round_dispatching
-                                    )
-                            elif dispatch_round:
-                                round_claimed = False
-                                try:
-                                    round_claimed = (
-                                        await self._run_generator_round_lane(
-                                            stop_requested=stop_requested,
-                                            drain_requested=drain_requested,
-                                        )
-                                    )
-                                finally:
-                                    async with budget_lock:
-                                        round_dispatching = False
-                                        if round_claimed:
-                                            idle_since = time.monotonic()
-                                        else:
-                                            round_lane_quiet_until = (
-                                                time.monotonic()
-                                                + _IDLE_SLOT_REPOLL_SECONDS
-                                            )
-                                        # Same rule as the retest lane: an
-                                        # empty round poll wakes nobody unless
-                                        # it was the last thing in flight.
-                                        if round_claimed or not (
-                                            running
-                                            or pending_claims
-                                            or retest_dispatching
-                                        ):
-                                            lease_state_changed.set()
-                                if round_claimed:
-                                    # The round run has settled; ask for
-                                    # ordinary work before anything else.
                                     continue
                                 async with budget_lock:
                                     # A sibling may have started the next round
