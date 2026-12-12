@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.534.1 (2026-12-12)
+
+### Bug Fixes
+
+- **platform,backroom**: Support seed_chat request_kind in inference observability and failure
+  taxonomy ([#3748](https://github.com/ditto-assistant/ditto-subnet/pull/3748),
+  [`7dac1ed`](https://github.com/ditto-assistant/ditto-subnet/commit/7dac1edcf3403b59bc224f6b5d9b6312457c1328))
+
+
 ## v0.534.0 (2026-12-11)
 
 ### Bug Fixes
