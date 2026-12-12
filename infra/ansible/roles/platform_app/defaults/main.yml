@@ -357,3 +357,22 @@ secret_ditto_router_api_key: ""
 # band, then update every copy; infra/ansible/tests/test_docker_apt_key_pin.py
 # keeps them identical.
 docker_apt_key_sha256: "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570"
+
+# --- Bounded pm2 log rotation (ditto-api.out.log, relay-*.out.log) -----------
+# pm2 writes stdout/stderr of fork-mode processes directly to logs/*.log with no
+# built-in rotation, which let ditto-api.out.log grow to 37 GB on
+# ditto-platform-prod. OS logrotate with `copytruncate` rotates in place without
+# restarting uvicorn or Go relays, and an hourly timer enforces `maxsize` before
+# an intra-day burst can exhaust the boot disk.
+platform_logrotate_enabled: true
+platform_logrotate_config_path: /etc/logrotate.d/ditto-platform-api
+platform_logrotate_unit: ditto-platform-logrotate
+platform_logrotate_frequency: daily
+platform_logrotate_maxsize: 250M
+platform_logrotate_rotate: 14
+platform_logrotate_maxage: 14
+platform_logrotate_compress: true
+platform_logrotate_delaycompress: true
+platform_logrotate_paths:
+  - "{{ platform_root }}/logs/*.log"
+  - /opt/ditto-platform/logs/*.log

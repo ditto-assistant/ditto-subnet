@@ -617,3 +617,7 @@
   ansible.builtin.command: "pm2 startup systemd -u {{ platform_owner }} --hp /home/{{ platform_owner }}"
   register: platform_pm2_startup
   changed_when: "'already' not in platform_pm2_startup.stdout | lower"
+
+- name: Configure bounded logrotate policy for Platform pm2 logs
+  ansible.builtin.import_tasks: logrotate.yml
+  tags: [platform-logrotate]
