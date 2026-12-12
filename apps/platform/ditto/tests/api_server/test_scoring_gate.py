@@ -2880,8 +2880,8 @@ class TestPublicReleaseOverlapExemption:
         unreleased = _entry(
             agent_id=_id("9d772755"),
             composite=0.85,
-            miner="5PrivateOwner",
-            coldkey="5PrivateCold",
+            miner="5OwnerB",
+            coldkey="5ColdB",
             sha256="a0" * 32,
             size_bytes=460000,
             content_fingerprint=_sk(u_shingles),
@@ -2891,8 +2891,8 @@ class TestPublicReleaseOverlapExemption:
 
         decision = evaluate_duplicate_signals(
             agent_id=_id("1abcc42d"),
-            miner_hotkey="5DualCopier",
-            miner_coldkey="5DualCopierCold",
+            miner_hotkey="5OwnerC",
+            miner_coldkey="5ColdC",
             sha256="1d" * 32,
             composite=0.86,
             size_bytes=820000,
