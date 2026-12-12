@@ -1,0 +1,41 @@
+# Example Ansible inventory for Hippius FR confidential compute workers.
+# Copy to infra/ansible/inventory/hippius-workers.yml (gitignored) and fill in
+# the private Tailscale/NetBird overlay IPs after pinning each host's SSH key
+# into infra/ansible/inventory/hippius-workers.known_hosts (NEVER disable
+# StrictHostKeyChecking; see DITTO-3211).
+#
+# Dedicated `hippius_*` groups avoid inheriting GCP IAP ProxyCommand and
+# `StrictHostKeyChecking=accept-new` from `group_vars/role_*.yml`.
+all:
+  vars:
+    ansible_user: debian
+    ansible_ssh_common_args: >-
+      -o StrictHostKeyChecking=yes
+      -o UserKnownHostsFile={{ inventory_dir }}/hippius-workers.known_hosts
+      -o IdentitiesOnly=yes
+    base_ssh_set_allow_users: false
+    base_install_caddy: false
+    base_install_postgres_packages: false
+    base_install_ops_agent: false
+    base_ufw_open_ports: []
+  children:
+    hippius_generator_scorer:
+      vars:
+        base_install_go: true
+      hosts:
+        hippius-generator-scorer-fr-1:
+          # Replace with the VM's Tailscale (100.64.0.0/10) or NetBird overlay IP.
+          ansible_host: "100.64.0.10"
+          hippius_region: FR
+          hippius_flavor: large
+          hippius_os_disk_tier: ssd
+    hippius_validator_prod:
+      vars:
+        base_install_go: false
+        base_team_members: []
+      hosts:
+        hippius-validator-prod-fr-1:
+          ansible_host: "100.64.0.11"
+          hippius_region: FR
+          hippius_flavor: xlarge
+          hippius_os_disk_tier: nvme
