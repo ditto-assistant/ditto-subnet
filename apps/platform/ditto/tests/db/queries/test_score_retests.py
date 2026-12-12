@@ -30,10 +30,12 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.agent_status import AgentStatus
@@ -49,15 +51,20 @@ from ditto.db.models import (
 )
 from ditto.db.queries.audit import (
     EVENT_SCORE,
+    EVENT_SCORE_INVALIDATED,
     EVENT_SCORE_RETEST_QUEUED,
     EVENT_SCORE_RETEST_RELEASED,
     EVENT_SCORE_RETEST_REQUESTED,
     append_audit_entry,
+    score_retest_event_filter,
 )
 from ditto.db.queries.score_retests import (
+    DUELING_ROTATION_RETEST_BASIS,
+    OUTAGE_VOID_RETEST_BASIS,
     REPLACEMENT_TICKET_TTL,
     V9_CONTRACT_RETEST_BASIS,
     activate_next_score_retest,
+    latest_retest_events_for_validator,
     score_retest_queue_positions,
 )
 from ditto.db.queries.tickets import expire_overdue_tickets, issue_confirmation_ticket
@@ -804,3 +811,342 @@ class TestLapsedOrdinaryReplacementCloses:
             reason="replacement ticket expired before completion",
             at=later,
         )
+
+
+def _walk_plan_nodes(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    nodes = [plan]
+    for child in plan.get("Plans", ()):
+        nodes.extend(_walk_plan_nodes(child))
+    return nodes
+
+
+class TestIdleRetestFastExitAndIndex:
+    """Historical terminal retests must never acquire locks or re-scan."""
+
+    async def test_terminal_history_returns_none_without_lock_or_ticket_query(
+        self,
+        session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Terminal ``score_invalidated`` / ``score_retest_released`` rows
+        from past dueling rotations must take the unlocked fast-return without
+        calling ``try_lock_validator``, querying ``validator_tickets``, or
+        re-scanning ``score_audit_log``.
+        """
+        import ditto.db.queries.score_retests as sr
+
+        completed_agent = uuid4()
+        released_agent = uuid4()
+        async with session.begin():
+            await append_audit_entry(
+                session,
+                agent_id=completed_agent,
+                validator_hotkey=_HOTKEY,
+                event=EVENT_SCORE_RETEST_QUEUED,
+                payload={
+                    "request_id": str(uuid4()),
+                    "basis": DUELING_ROTATION_RETEST_BASIS,
+                    "bench_version": 16,
+                },
+                recorded_at=_NOW - timedelta(hours=3),
+            )
+            await append_audit_entry(
+                session,
+                agent_id=completed_agent,
+                validator_hotkey=_HOTKEY,
+                event=EVENT_SCORE_INVALIDATED,
+                payload={
+                    "request_id": str(uuid4()),
+                    "basis": DUELING_ROTATION_RETEST_BASIS,
+                    "bench_version": 16,
+                },
+                recorded_at=_NOW - timedelta(hours=2),
+            )
+            await append_audit_entry(
+                session,
+                agent_id=released_agent,
+                validator_hotkey=_HOTKEY,
+                event=EVENT_SCORE_RETEST_RELEASED,
+                payload={
+                    "request_id": str(uuid4()),
+                    "basis": DUELING_ROTATION_RETEST_BASIS,
+                    "bench_version": 16,
+                },
+                recorded_at=_NOW - timedelta(hours=1),
+            )
+
+        lock_spy = AsyncMock(wraps=sr.try_lock_validator)
+        probe_spy = AsyncMock(wraps=sr.latest_retest_events_for_validator)
+        monkeypatch.setattr(sr, "try_lock_validator", lock_spy)
+        monkeypatch.setattr(sr, "latest_retest_events_for_validator", probe_spy)
+
+        executed_sql: list[str] = []
+
+        def _capture_sql(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            _parameters: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            executed_sql.append(statement)
+
+        sync_engine = session.get_bind()
+        event.listen(sync_engine, "before_cursor_execute", _capture_sql)
+        try:
+            async with session.begin():
+                result = await activate_next_score_retest(
+                    session,
+                    validator_hotkey=_HOTKEY,
+                    now=_NOW,
+                    supports_version=lambda _version: True,
+                    slot_id=_SLOT,
+                )
+                assert result is None
+                rot_result = await activate_next_score_retest(
+                    session,
+                    validator_hotkey=_HOTKEY,
+                    now=_NOW,
+                    supports_version=lambda _version: True,
+                    slot_id=_SLOT,
+                    required_basis=DUELING_ROTATION_RETEST_BASIS,
+                    allow_parallel_ordinary=True,
+                    allow_parallel_contract_retests=True,
+                )
+                assert rot_result is None
+        finally:
+            event.remove(sync_engine, "before_cursor_execute", _capture_sql)
+
+        assert lock_spy.await_count == 0
+        assert probe_spy.await_count == 2
+        assert not any("validator_tickets" in sql for sql in executed_sql)
+        assert not any("pg_try_advisory_xact_lock" in sql for sql in executed_sql)
+
+        # With prefetched_latest supplied, zero DB queries are issued at all.
+        async with session.begin():
+            prefetched = await latest_retest_events_for_validator(
+                session, validator_hotkey=_HOTKEY
+            )
+            assert set(prefetched) == {completed_agent, released_agent}
+            probe_spy.reset_mock()
+            executed_sql.clear()
+            event.listen(sync_engine, "before_cursor_execute", _capture_sql)
+            try:
+                assert (
+                    await activate_next_score_retest(
+                        session,
+                        validator_hotkey=_HOTKEY,
+                        now=_NOW,
+                        supports_version=lambda _version: True,
+                        slot_id=_SLOT,
+                        prefetched_latest=prefetched,
+                    )
+                    is None
+                )
+            finally:
+                event.remove(sync_engine, "before_cursor_execute", _capture_sql)
+            assert probe_spy.await_count == 0
+            assert lock_spy.await_count == 0
+            assert executed_sql == []
+
+    async def test_active_queue_skips_third_scan_when_cleanups_make_no_writes(
+        self,
+        session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When neither cleanup helper mutates, ``activate_next_score_retest``
+        must skip its post-cleanup ``latest_retest_events_for_validator`` scan,
+        while still running it when a lapsed replacement is settled.
+        """
+        import ditto.db.queries.score_retests as sr
+
+        queued_agent = uuid4()
+        async with session.begin():
+            await _seed_contract_retest(
+                session,
+                agent_id=queued_agent,
+                run_id="queued-run",
+                event=EVENT_SCORE_RETEST_QUEUED,
+                request_id=str(uuid4()),
+                name="queued-agent",
+            )
+
+        probe_spy = AsyncMock(wraps=sr.latest_retest_events_for_validator)
+        monkeypatch.setattr(sr, "latest_retest_events_for_validator", probe_spy)
+
+        async with session.begin():
+            promoted = await activate_next_score_retest(
+                session,
+                validator_hotkey=_HOTKEY,
+                now=_NOW,
+                supports_version=lambda version: version == 9,
+                slot_id=_SLOT,
+                required_basis=V9_CONTRACT_RETEST_BASIS,
+                allow_parallel_ordinary=True,
+                allow_parallel_contract_retests=True,
+            )
+            assert promoted is not None
+            assert promoted.agent_id == queued_agent
+        # Unlocked probe + locked read only; no 3rd scan after cleanups.
+        assert probe_spy.await_count == 2
+
+        # Now expire that replacement ticket and verify a DIFFERENT basis lane
+        # still detects the lapse, settles it, and re-reads ``latest`` (3 calls).
+        async with session.begin():
+            ticket = await session.get(ValidatorTicket, (queued_agent, 9, _HOTKEY))
+            assert ticket is not None
+            ticket.status = TicketStatus.EXPIRED
+            ticket.deadline = _NOW + timedelta(minutes=5)
+            ticket.retry_after = _NOW + timedelta(minutes=10)
+
+        probe_spy.reset_mock()
+        async with session.begin():
+            other_lane = await activate_next_score_retest(
+                session,
+                validator_hotkey=_HOTKEY,
+                now=_NOW + timedelta(minutes=6),
+                supports_version=lambda version: version == 9,
+                slot_id="slot-1",
+                required_basis=OUTAGE_VOID_RETEST_BASIS,
+                allow_parallel_ordinary=True,
+                allow_parallel_contract_retests=True,
+            )
+            assert other_lane is None
+        # Unlocked probe + locked read + post-cleanup refresh because cleanup mutated.
+        assert probe_spy.await_count == 3
+        async with session.begin():
+            restored = await session.get(ValidatorTicket, (queued_agent, 9, _HOTKEY))
+            assert restored is not None
+            assert restored.status == TicketStatus.SCORED
+            latest = await latest_retest_events_for_validator(
+                session, validator_hotkey=_HOTKEY
+            )
+            assert latest[queued_agent].event == EVENT_SCORE_RETEST_RELEASED
+
+    async def test_latest_retest_events_uses_partial_index_without_sort(
+        self, session: AsyncSession
+    ) -> None:
+        """PostgreSQL must satisfy ``latest_retest_events_for_validator`` via
+        ``score_audit_log_validator_retest_latest_idx`` with no ``Sort`` node,
+        including under ``force_generic_plan`` (asyncpg prepared statements).
+        """
+        async with session.begin():
+            # Seed enough noise rows across multiple validators and non-retest
+            # events so the planner has realistic table statistics.
+            for idx in range(250):
+                await append_audit_entry(
+                    session,
+                    agent_id=uuid4(),
+                    validator_hotkey=f"5OtherVal{idx % 10}",
+                    event=EVENT_SCORE,
+                    payload={"bench_version": 16},
+                    recorded_at=_NOW - timedelta(minutes=idx),
+                )
+            for idx in range(20):
+                agent_id = uuid4()
+                await append_audit_entry(
+                    session,
+                    agent_id=agent_id,
+                    validator_hotkey=_HOTKEY,
+                    event=EVENT_SCORE_RETEST_QUEUED,
+                    payload={"bench_version": 16, "request_id": str(uuid4())},
+                    recorded_at=_NOW - timedelta(minutes=idx + 1),
+                )
+                await append_audit_entry(
+                    session,
+                    agent_id=agent_id,
+                    validator_hotkey=_HOTKEY,
+                    event=EVENT_SCORE_INVALIDATED,
+                    payload={"bench_version": 16, "request_id": str(uuid4())},
+                    recorded_at=_NOW - timedelta(minutes=idx),
+                )
+
+        async with session.begin():
+            await session.execute(text("ANALYZE score_audit_log"))
+            stmt = (
+                select(ScoreAuditEntry)
+                .where(
+                    ScoreAuditEntry.validator_hotkey == _HOTKEY,
+                    score_retest_event_filter(),
+                )
+                .distinct(ScoreAuditEntry.agent_id)
+                .order_by(ScoreAuditEntry.agent_id, ScoreAuditEntry.seq.desc())
+            )
+            compiled = stmt.compile(
+                dialect=session.get_bind().dialect,
+                compile_kwargs={"literal_binds": True},
+            )
+            # Check custom plan with ANALYZE: Postgres selects our partial index
+            # (never a Seq Scan).
+            plan_rows = (
+                await session.execute(
+                    text(f"EXPLAIN (ANALYZE, FORMAT JSON) {compiled}")
+                )
+            ).scalar_one()
+            nodes = _walk_plan_nodes(plan_rows[0]["Plan"])
+            index_names = {node.get("Index Name") for node in nodes}
+            node_types = {node.get("Node Type") for node in nodes}
+            assert "score_audit_log_validator_retest_latest_idx" in index_names, nodes
+            assert "Seq Scan" not in node_types, nodes
+
+            # On tiny test tables Postgres can prefer Bitmap Index Scan +
+            # in-memory Sort or Seq Scan over Index Scan; disable those to prove
+            # the index's (validator_hotkey, agent_id, seq DESC) key order
+            # directly satisfies DISTINCT ON (agent_id) ORDER BY agent_id,
+            # seq DESC with zero Sort node.
+            await session.execute(text("SET LOCAL enable_seqscan = off"))
+            await session.execute(text("SET LOCAL enable_bitmapscan = off"))
+            ordered_plan = (
+                await session.execute(
+                    text(f"EXPLAIN (ANALYZE, FORMAT JSON) {compiled}")
+                )
+            ).scalar_one()
+            ordered_nodes = _walk_plan_nodes(ordered_plan[0]["Plan"])
+            ordered_indexes = {node.get("Index Name") for node in ordered_nodes}
+            ordered_types = {node.get("Node Type") for node in ordered_nodes}
+            assert "score_audit_log_validator_retest_latest_idx" in ordered_indexes, (
+                ordered_nodes
+            )
+            assert "Index Scan" in ordered_types, ordered_nodes
+            assert "Sort" not in ordered_types, ordered_nodes
+
+            # Also verify asyncpg's generic prepared-statement plan uses the
+            # same partial index without falling back to a Seq Scan or Sort.
+            await session.execute(
+                text("SET LOCAL plan_cache_mode = force_generic_plan")
+            )
+            await session.execute(
+                text(
+                    "PREPARE probe_latest_retest (text) AS "
+                    "SELECT DISTINCT ON (agent_id) * "
+                    "FROM score_audit_log "
+                    "WHERE validator_hotkey = $1 "
+                    "AND event IN ("
+                    "'score_retest_queued', "
+                    "'score_retest_requested', "
+                    "'score_invalidated', "
+                    "'score_retest_released'"
+                    ") "
+                    "ORDER BY agent_id, seq DESC"
+                )
+            )
+            try:
+                generic_plan = (
+                    await session.execute(
+                        text(
+                            f"EXPLAIN (FORMAT JSON) "
+                            f"EXECUTE probe_latest_retest('{_HOTKEY}')"
+                        )
+                    )
+                ).scalar_one()
+            finally:
+                await session.execute(text("DEALLOCATE probe_latest_retest"))
+            generic_nodes = _walk_plan_nodes(generic_plan[0]["Plan"])
+            generic_indexes = {node.get("Index Name") for node in generic_nodes}
+            generic_types = {node.get("Node Type") for node in generic_nodes}
+            assert "score_audit_log_validator_retest_latest_idx" in generic_indexes, (
+                generic_nodes
+            )
+            assert "Index Scan" in generic_types, generic_nodes
+            assert "Sort" not in generic_types, generic_nodes

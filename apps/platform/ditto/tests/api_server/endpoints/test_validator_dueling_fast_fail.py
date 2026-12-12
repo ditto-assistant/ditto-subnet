@@ -1450,3 +1450,255 @@ async def test_deferred_pending_rotation_slices_keyed_by_season_and_seed(
         (other_season_id, expected_shared),
         (season_id, expected_shared),
     ]
+
+
+async def test_empty_v16_request_job_probes_retest_audit_once_with_terminal_history(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty ``POST /api/v1/validator/job`` poll on an activated dueling era
+    must invoke ``latest_retest_events_for_validator`` exactly ONCE and never
+    acquire ``try_lock_validator`` even when the validator has historical
+    terminal retest entries (``score_invalidated`` / ``score_retest_released``).
+    """
+    import ditto.api_server.endpoints.validator as validator_ep
+    import ditto.db.queries.score_retests as sr
+    from ditto.db.queries.audit import (
+        EVENT_SCORE_INVALIDATED,
+        EVENT_SCORE_RETEST_QUEUED,
+        EVENT_SCORE_RETEST_RELEASED,
+        append_audit_entry,
+    )
+    from ditto.db.queries.score_retests import DUELING_ROTATION_RETEST_BASIS
+
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain_with_block(app, block_number=100)
+    _install_storage(app)
+    _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    await _seed_activated_era(
+        session_maker, version=_V16, activated_at=now - timedelta(hours=1)
+    )
+    await _open_v16_season(session_maker, now=now)
+    await _seed_validator_heartbeat(
+        session_maker,
+        protocol_version=35,
+        capabilities=_v16_capabilities(now=now),
+        stack=_V7_STACK,
+        benchmark_capacity=_ACCEPTING_CAPACITY,
+    )
+
+    # Seed historical completed and released rotation retests for this validator.
+    async with session_maker() as session, session.begin():
+        for idx in range(5):
+            aid = uuid4()
+            await append_audit_entry(
+                session,
+                agent_id=aid,
+                validator_hotkey=_VALIDATOR_HOTKEY,
+                event=EVENT_SCORE_RETEST_QUEUED,
+                payload={
+                    "request_id": str(uuid4()),
+                    "basis": DUELING_ROTATION_RETEST_BASIS,
+                    "bench_version": _V16,
+                },
+                recorded_at=now - timedelta(hours=4, minutes=idx),
+            )
+            await append_audit_entry(
+                session,
+                agent_id=aid,
+                validator_hotkey=_VALIDATOR_HOTKEY,
+                event=(
+                    EVENT_SCORE_INVALIDATED
+                    if idx % 2 == 0
+                    else EVENT_SCORE_RETEST_RELEASED
+                ),
+                payload={
+                    "request_id": str(uuid4()),
+                    "basis": DUELING_ROTATION_RETEST_BASIS,
+                    "bench_version": _V16,
+                },
+                recorded_at=now - timedelta(hours=2, minutes=idx),
+            )
+
+    probe_spy = AsyncMock(wraps=sr.latest_retest_events_for_validator)
+    lock_spy = AsyncMock(wraps=sr.try_lock_validator)
+    monkeypatch.setattr(sr, "latest_retest_events_for_validator", probe_spy)
+    monkeypatch.setattr(validator_ep, "latest_retest_events_for_validator", probe_spy)
+    monkeypatch.setattr(sr, "try_lock_validator", lock_spy)
+
+    resp = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+
+    assert resp.status_code == 204, resp.text
+    assert probe_spy.await_count == 1
+    assert lock_spy.await_count == 0
+
+
+async def test_request_job_invalidates_shared_retest_cache_after_lapsed_cleanup(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """When an earlier retest lane settles a lapsed replacement in-transaction,
+    the shared probe cache must invalidate so a downstream lane sees the fresh
+    audit state and still promotes its queued work.
+    """
+    from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+    from ditto.db.models import ValidatorTicket
+    from ditto.db.queries.audit import (
+        EVENT_SCORE_RETEST_QUEUED,
+        EVENT_SCORE_RETEST_RELEASED,
+        EVENT_SCORE_RETEST_REQUESTED,
+        append_audit_entry,
+    )
+    from ditto.db.queries.score_retests import latest_retest_events_for_validator
+
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain_with_block(app, block_number=100)
+    _install_storage(app)
+    _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    await _seed_activated_era(
+        session_maker, version=_V16, activated_at=now - timedelta(hours=1)
+    )
+    season_id = await _open_v16_season(session_maker, now=now)
+    await _seed_validator_heartbeat(
+        session_maker,
+        protocol_version=35,
+        capabilities=_v16_capabilities(now=now),
+        stack=_V7_STACK,
+        benchmark_capacity=_ACCEPTING_CAPACITY,
+    )
+
+    raw_slice = b'{"suite":"duel"}'
+    slice_sha = hashlib.sha256(raw_slice).hexdigest()
+
+    async with session_maker() as session, session.begin():
+        lapsed_agent = await _seed_evaluating_v16_agent(
+            session,
+            name="cache-agent-0",
+            miner_hotkey="5CacheAgent0111111111111111111111111111111111111",
+            created_at=now - timedelta(hours=3),
+        )
+        queued_agent = await _seed_evaluating_v16_agent(
+            session,
+            name="cache-agent-1",
+            miner_hotkey="5CacheAgent1222222222222222222222222222222222222",
+            created_at=now - timedelta(hours=2, minutes=50),
+        )
+        queued_seed = derive_validator_seed(
+            _BLOCK_HASH, queued_agent, _VALIDATOR_HOTKEY
+        )
+        for idx, aid in enumerate((lapsed_agent, queued_agent)):
+            row = await session.get(Agent, aid)
+            assert row is not None
+            row.status = AgentStatus.SCORED
+            session.add(
+                ValidatorTicket(
+                    agent_id=aid,
+                    validator_hotkey=_VALIDATOR_HOTKEY,
+                    bench_version=_V16,
+                    status=(
+                        TicketStatus.EXPIRED
+                        if aid == lapsed_agent
+                        else TicketStatus.SCORED
+                    ),
+                    purpose=TicketPurpose.CANONICAL_QUORUM,
+                    purpose_revision=1,
+                    issued_at=now - timedelta(hours=2),
+                    deadline=now - timedelta(minutes=30),
+                    attempt_count=1,
+                    seed=queued_seed if aid == queued_agent else 12345,
+                    seed_block=100,
+                    seed_block_hash=_BLOCK_HASH,
+                    dueling_season_id=season_id,
+                    slice_sha256=slice_sha if aid == queued_agent else None,
+                )
+            )
+            session.add(
+                Score(
+                    agent_id=aid,
+                    validator_hotkey=_VALIDATOR_HOTKEY,
+                    bench_version=_V16,
+                    run_id=f"run-cache-{idx}",
+                    composite=0.75,
+                    memory_mean=0.75,
+                    tool_mean=0.75,
+                    median_ms=100,
+                    n=100,
+                    seed=queued_seed if aid == queued_agent else 12345,
+                    signature="0x" + "00" * 64,
+                    dueling_season_id=season_id,
+                    generated_at=now - timedelta(hours=1),
+                )
+            )
+        session.add(
+            DuelingSlicePreparation(
+                id=uuid4(),
+                season_id=season_id,
+                run_seed=queued_seed,
+                status="ready",
+                requested_by="lease_priority",
+                slice_sha256=slice_sha,
+                slice_bytes=raw_slice,
+                attempts=1,
+                created_at=now - timedelta(minutes=5),
+                ready_at=now - timedelta(minutes=1),
+            )
+        )
+        await session.flush()
+        # Lapsed ordinary replacement (expired ticket) -> rotation lane must
+        # settle it and invalidate the shared probe cache.
+        await append_audit_entry(
+            session,
+            agent_id=lapsed_agent,
+            validator_hotkey=_VALIDATOR_HOTKEY,
+            event=EVENT_SCORE_RETEST_REQUESTED,
+            payload={
+                "request_id": str(uuid4()),
+                "basis": "statistical_outlier",
+                "bench_version": _V16,
+                "run_id": "run-cache-0",
+                "replacement_deadline": (now - timedelta(minutes=30)).isoformat(),
+            },
+            recorded_at=now - timedelta(hours=1),
+        )
+        # Queued ordinary operator retest -> promoted by the final backfill lane.
+        await append_audit_entry(
+            session,
+            agent_id=queued_agent,
+            validator_hotkey=_VALIDATOR_HOTKEY,
+            event=EVENT_SCORE_RETEST_QUEUED,
+            payload={
+                "request_id": str(uuid4()),
+                "basis": "statistical_outlier",
+                "bench_version": _V16,
+                "run_id": "run-cache-1",
+            },
+            recorded_at=now - timedelta(minutes=5),
+        )
+
+    resp = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["agent_id"] == str(queued_agent)
+    async with session_maker() as session:
+        latest = await latest_retest_events_for_validator(
+            session, validator_hotkey=_VALIDATOR_HOTKEY
+        )
+        assert latest[lapsed_agent].event == EVENT_SCORE_RETEST_RELEASED
+        assert latest[queued_agent].event == EVENT_SCORE_RETEST_REQUESTED

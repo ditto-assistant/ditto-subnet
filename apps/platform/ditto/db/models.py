@@ -9735,6 +9735,25 @@ class ScoreAuditEntry(Base):
         # Admission probes filter one exact event string per agent; see the
         # 2026_10_06 migration of the same name.
         Index("score_audit_log_event_agent_idx", "event", "agent_id"),
+        # Latest retest lifecycle probe per validator (``DISTINCT ON (agent_id)
+        # ... ORDER BY agent_id, seq DESC``). Kept in step with
+        # ``ditto.db.queries.audit.SCORE_RETEST_EVENTS`` and
+        # ``2026_12_12_index_score_audit_validator_retest_latest.py``.
+        Index(
+            "score_audit_log_validator_retest_latest_idx",
+            "validator_hotkey",
+            "agent_id",
+            text("seq DESC"),
+            postgresql_where=text(
+                "validator_hotkey IS NOT NULL "
+                "AND event IN ("
+                "'score_retest_queued', "
+                "'score_retest_requested', "
+                "'score_invalidated', "
+                "'score_retest_released'"
+                ")"
+            ),
+        ),
     )
 
 
