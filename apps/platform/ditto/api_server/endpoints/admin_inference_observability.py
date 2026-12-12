@@ -14,6 +14,9 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ditto.api_models.inference_concurrency_settings import (
+    InferenceConcurrencySettings,
+)
 from ditto.api_models.inference_costs import (
     InferenceGrantCostGroup,
     InferenceGrantCostSnapshot,
@@ -28,6 +31,7 @@ from ditto.api_models.inference_failure_taxonomy import (
     InferenceGateway,
     InferenceRateLimitBurst,
     InferenceRateLimitedTicket,
+    InferenceRequestKind,
     InferenceRouteBasis,
 )
 from ditto.api_models.inference_observability import (
@@ -220,6 +224,49 @@ async def _relay_snapshot(
         )
 
 
+def _lane_limits(
+    settings: InferenceConcurrencySettings, kind: InferenceRequestKind
+) -> tuple[int, int, int, int, int, int]:
+    """Return concurrency and RPM limits (ticket, validator, global) for a lane."""
+    if kind == "chat":
+        return (
+            settings.chat_per_ticket_concurrency,
+            settings.chat_per_validator_concurrency,
+            settings.chat_global_concurrency,
+            settings.chat_per_ticket_requests_per_minute,
+            settings.chat_per_validator_requests_per_minute,
+            settings.chat_global_requests_per_minute,
+        )
+    if kind == "embedding":
+        return (
+            settings.embedding_per_ticket_concurrency,
+            settings.embedding_per_validator_concurrency,
+            settings.embedding_global_concurrency,
+            settings.embedding_per_ticket_requests_per_minute,
+            settings.embedding_per_validator_requests_per_minute,
+            settings.embedding_global_requests_per_minute,
+        )
+    if kind == "decision":
+        lane = settings.decision_lane
+        return (
+            lane.per_ticket_concurrency,
+            lane.per_validator_concurrency,
+            lane.global_concurrency,
+            lane.per_ticket_requests_per_minute,
+            lane.per_validator_requests_per_minute,
+            lane.global_requests_per_minute,
+        )
+    seed = settings.seed_lane
+    return (
+        seed.per_ticket_concurrency,
+        seed.per_validator_concurrency,
+        seed.global_concurrency,
+        seed.per_ticket_requests_per_minute,
+        seed.per_validator_requests_per_minute,
+        seed.global_requests_per_minute,
+    )
+
+
 @router.get(
     "/admin/inference-runtime-metrics",
     response_model=InferenceRuntimeMetrics,
@@ -251,9 +298,7 @@ async def get_inference_runtime_metrics(
     windows = [
         InferenceLaneWindow(
             window_seconds=int(row["window_seconds"]),
-            request_kind=cast(
-                Literal["chat", "embedding", "decision"], str(row["request_kind"])
-            ),
+            request_kind=cast(InferenceRequestKind, str(row["request_kind"])),
             calls=int(row["calls"]),
             calls_per_second=round(float(row["calls_per_second"]), 4),
             tokens=int(row["tokens"]),
@@ -284,21 +329,15 @@ async def get_inference_runtime_metrics(
     }
     lanes: list[InferenceLaneCurrent] = []
     for row in current_rows:
-        kind = cast(Literal["chat", "embedding", "decision"], str(row["request_kind"]))
-        if kind == "chat":
-            per_ticket = settings.chat_per_ticket_concurrency
-            per_validator = settings.chat_per_validator_concurrency
-            global_limit = settings.chat_global_concurrency
-            per_ticket_rpm = settings.chat_per_ticket_requests_per_minute
-            per_validator_rpm = settings.chat_per_validator_requests_per_minute
-            global_rpm = settings.chat_global_requests_per_minute
-        else:
-            per_ticket = settings.embedding_per_ticket_concurrency
-            per_validator = settings.embedding_per_validator_concurrency
-            global_limit = settings.embedding_global_concurrency
-            per_ticket_rpm = settings.embedding_per_ticket_requests_per_minute
-            per_validator_rpm = settings.embedding_per_validator_requests_per_minute
-            global_rpm = settings.embedding_global_requests_per_minute
+        kind = cast(InferenceRequestKind, str(row["request_kind"]))
+        (
+            per_ticket,
+            per_validator,
+            global_limit,
+            per_ticket_rpm,
+            per_validator_rpm,
+            global_rpm,
+        ) = _lane_limits(settings, kind)
         lanes.append(
             InferenceLaneCurrent(
                 request_kind=kind,
@@ -365,7 +404,7 @@ async def get_inference_failure_taxonomy(
         groups.append(
             InferenceFailureGroup(
                 window_seconds=key[0],
-                request_kind=cast(Literal["chat", "embedding", "decision"], key[1]),
+                request_kind=cast(InferenceRequestKind, key[1]),
                 model=str(row["model"]),
                 gateway=cast(InferenceGateway, str(row["gateway"])),
                 upstream_route=row["upstream_route"],
@@ -377,7 +416,7 @@ async def get_inference_failure_taxonomy(
                 failed=int(row["failed"]),
                 canceled=int(row["canceled"]),
                 timed_out=int(row["timed_out"]),
-                openrouter_attempts_max=int(row["openrouter_attempts_max"]),
+                openrouter_attempts_max=int(row["openrouter_attempts_max"] or 0),
                 share_of_settled_calls=(
                     round(calls / settled, 4) if settled > 0 else 0.0
                 ),
@@ -393,7 +432,7 @@ async def get_inference_failure_taxonomy(
         lanes.append(
             InferenceFailureLaneWindow(
                 window_seconds=key[0],
-                request_kind=cast(Literal["chat", "embedding", "decision"], key[1]),
+                request_kind=cast(InferenceRequestKind, key[1]),
                 calls=int(row["calls"]),
                 settled=settled,
                 completed=int(row["completed"]),
@@ -506,9 +545,11 @@ async def _rate_limit_bursts(
     settings = settings_from_row(
         await latest_inference_concurrency_settings_revision(session)
     )
-    limits = {
+    limits: dict[InferenceRequestKind, int] = {
         "chat": settings.chat_global_concurrency,
         "embedding": settings.embedding_global_concurrency,
+        "decision": settings.decision_lane.global_concurrency,
+        "seed_chat": settings.seed_lane.global_concurrency,
     }
     rate_limited = {
         lane.request_kind: lane.rate_limited_failures
@@ -533,7 +574,8 @@ async def _rate_limit_bursts(
         )
     bursts: list[InferenceRateLimitBurst] = []
     for row in peak_rows:
-        kind = cast(Literal["chat", "embedding", "decision"], str(row["request_kind"]))
+        kind = cast(InferenceRequestKind, str(row["request_kind"]))
+        limit = limits[kind]
         count = rate_limited.get(kind, 0)
         peak = int(row["peak_global_concurrency"])
         returned = tickets.get(kind, [])
@@ -544,8 +586,8 @@ async def _rate_limit_bursts(
                 rate_limited_failures=count,
                 threshold=RATE_LIMIT_BURST_THRESHOLD,
                 peak_global_concurrency=peak,
-                global_concurrency_limit=limits[kind],
-                active=count >= RATE_LIMIT_BURST_THRESHOLD and peak < limits[kind],
+                global_concurrency_limit=limit,
+                active=count >= RATE_LIMIT_BURST_THRESHOLD and peak < limit,
                 tickets_total=tickets_total.get(kind, 0),
                 tickets_truncated=tickets_total.get(kind, 0) > len(returned),
                 tickets=returned,

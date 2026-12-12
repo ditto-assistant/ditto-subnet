@@ -17,6 +17,8 @@ from ditto.db.models import InferenceGrant
 
 WINDOWS_SECONDS = (60, 300, 900, 3600)
 
+_SUPPORTED_REQUEST_KINDS_SQL = "('chat', 'embedding', 'decision', 'seed_chat')"
+
 # Every read here is priced against the live ledger, not a fixture. On
 # 2026-08-21 ``inference_requests`` held 15 million rows (5 GB) and turned over
 # ~80k rows an hour, and this module's three statements cost: the stale count
@@ -43,7 +45,10 @@ CURRENT_SQL = """
 SELECT lane.request_kind,
        CASE lane.request_kind
          WHEN 'chat' THEN COALESCE(sum(g.active_requests), 0)
-         ELSE COALESCE(sum(g.embedding_active_requests), 0)
+         WHEN 'embedding' THEN COALESCE(sum(g.embedding_active_requests), 0)
+         WHEN 'decision' THEN COALESCE(sum(g.decision_active_requests), 0)
+         WHEN 'seed_chat' THEN COALESCE(sum(g.seed_active_requests), 0)
+         ELSE 0
        END::bigint AS active_requests,
        count(g.grant_id)::bigint AS live_grants,
        (SELECT count(*)
@@ -52,14 +57,14 @@ SELECT lane.request_kind,
            AND r.status = 'started'
            AND r.started_at < now() - make_interval(secs => :stale_after_seconds)
        )::bigint AS stale_started_requests
-  FROM (VALUES ('chat'), ('embedding')) AS lane(request_kind)
+  FROM (VALUES ('chat'), ('embedding'), ('decision'), ('seed_chat')) AS lane(request_kind)
  LEFT JOIN inference_grants g
         ON g.status = 'active' AND g.expires_at > now()
  GROUP BY lane.request_kind
  ORDER BY lane.request_kind
 """
 
-WINDOWS_SQL = """
+WINDOWS_SQL = f"""
 WITH recent AS (
     SELECT r.request_kind,
            r.started_at,
@@ -70,6 +75,7 @@ WITH recent AS (
            r.prompt_tokens + r.completion_tokens AS tokens
       FROM inference_requests r
      WHERE r.started_at >= now() - interval '60 minutes'
+       AND r.request_kind IN {_SUPPORTED_REQUEST_KINDS_SQL}
 ),
 windows(window_seconds) AS (
     SELECT unnest(ARRAY[60, 300, 900, 3600]::integer[])
@@ -135,7 +141,7 @@ SELECT a.*, p.peak_global_concurrency::bigint AS peak_global_concurrency
  ORDER BY a.window_seconds, a.request_kind
 """
 
-PEAKS_SQL = """
+PEAKS_SQL = f"""
 WITH recent AS (
     SELECT r.grant_id,
            r.request_kind,
@@ -143,6 +149,7 @@ WITH recent AS (
            COALESCE(r.completed_at, now()) AS ended_at
       FROM inference_requests r
      WHERE r.started_at >= now() - interval '60 minutes'
+       AND r.request_kind IN {_SUPPORTED_REQUEST_KINDS_SQL}
 ),
 owners AS (
     -- The validator partition key as a small integer: ranking the few dozen
@@ -261,6 +268,7 @@ async def load_live_lease_inference_activity(
                 InferenceGrant.request_count,
                 InferenceGrant.embedding_request_count,
                 InferenceGrant.decision_request_count,
+                InferenceGrant.seed_request_count,
                 InferenceGrant.updated_at,
             ).where(
                 InferenceGrant.status == "active",
@@ -270,16 +278,30 @@ async def load_live_lease_inference_activity(
     ).all()
     activity: dict[LeaseSlotKey, LeaseInferenceActivity] = {}
     selected_updated_at: dict[LeaseSlotKey, datetime | None] = {}
-    for hotkey, slot_id, agent_id, chat, embedding, decision, updated_at in rows:
+    for (
+        hotkey,
+        slot_id,
+        agent_id,
+        chat,
+        embedding,
+        decision,
+        seed_chat,
+        updated_at,
+    ) in rows:
         touched = (
             updated_at.replace(tzinfo=UTC)
             if updated_at is not None and updated_at.tzinfo is None
             else updated_at
         )
         # Activation also bumps ``updated_at``; only a grant that has served
-        # a request (chat, embedding or decision lane) is evidence of a
-        # running harness.
-        served = int(chat or 0) + int(embedding or 0) + int(decision or 0)
+        # a request (chat, embedding, decision or seed_chat lane) is evidence of
+        # a running harness.
+        served = (
+            int(chat or 0)
+            + int(embedding or 0)
+            + int(decision or 0)
+            + int(seed_chat or 0)
+        )
         entry = LeaseInferenceActivity(
             chat_requests=int(chat or 0),
             embedding_requests=int(embedding or 0),

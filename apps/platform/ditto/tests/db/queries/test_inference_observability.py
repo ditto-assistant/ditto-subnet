@@ -216,11 +216,13 @@ async def test_lease_activity_counts_any_served_lane_and_ignores_activation(
     async with session.begin():
         silent = await _grant(session, validator_hotkey="silent", now=now)
         decision_only = await _grant(session, validator_hotkey="decision", now=now)
+        seed_only = await _grant(session, validator_hotkey="seed-only", now=now)
         chatty = await _grant(session, validator_hotkey="chatty", now=now)
         decision_only.decision_request_count = 2
+        seed_only.seed_request_count = 3
         chatty.request_count = 40
         chatty.embedding_request_count = 3
-        for grant in (silent, decision_only, chatty):
+        for grant in (silent, decision_only, seed_only, chatty):
             grant.updated_at = now - timedelta(seconds=30)
         await session.flush()
 
@@ -230,6 +232,9 @@ async def test_lease_activity_counts_any_served_lane_and_ignores_activation(
     decision = activity[("decision", "slot-0", decision_only.agent_id)]
     assert decision.last_activity_at is not None
     assert decision.chat_requests == 0
+    seed = activity[("seed-only", "slot-0", seed_only.agent_id)]
+    assert seed.last_activity_at is not None
+    assert seed.chat_requests == 0
     busy = activity[("chatty", "slot-0", chatty.agent_id)]
     assert (busy.chat_requests, busy.embedding_requests) == (40, 3)
     assert busy.last_activity_at is not None
