@@ -4216,7 +4216,7 @@ async def request_job(
                                 "Cache-Control": "no-store",
                             },
                         )
-                    deferred_pending_seeds: set[int] = set()
+                    deferred_pending_slices: set[tuple[UUID | None, int, bool]] = set()
                     for _ in range(16):
                         try:
                             async with session.begin_nested():
@@ -4274,18 +4274,27 @@ async def request_job(
                                         if rot_dataset is not None
                                         else rot_agent.dataset_seed
                                     )
+                                rot_is_season_duel = (
+                                    await season_seed_binding(session, candidate_ticket)
+                                ) is not None
+                                rot_slice_key = (
+                                    (
+                                        candidate_ticket.dueling_season_id,
+                                        int(rot_run_seed),
+                                        rot_is_season_duel,
+                                    )
+                                    if rot_run_seed is not None
+                                    else None
+                                )
                                 if (
-                                    rot_run_seed is not None
-                                    and int(rot_run_seed) in deferred_pending_seeds
+                                    rot_slice_key is not None
+                                    and rot_slice_key in deferred_pending_slices
                                 ):
                                     skipped_rotation_agents.append(
                                         candidate_ticket.agent_id
                                     )
                                     assert deferred_rotation_503 is not None
                                     raise _DeferredRotationSlice(deferred_rotation_503)
-                                rot_is_season_duel = (
-                                    await season_seed_binding(session, candidate_ticket)
-                                ) is not None
                                 try:
                                     rot_dueling_fields = await _dueling_lease_fields(
                                         request,
@@ -4301,10 +4310,8 @@ async def request_job(
                                     if exc.status_code == 503 and "pending" in str(
                                         exc.detail
                                     ):
-                                        if rot_run_seed is not None:
-                                            deferred_pending_seeds.add(
-                                                int(rot_run_seed)
-                                            )
+                                        if rot_slice_key is not None:
+                                            deferred_pending_slices.add(rot_slice_key)
                                         skipped_rotation_agents.append(
                                             candidate_ticket.agent_id
                                         )

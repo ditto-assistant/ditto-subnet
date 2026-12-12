@@ -1263,3 +1263,190 @@ async def test_season_duel_rotation_partial_ready_and_deduped_pending_resolution
     assert second.status_code == 503, second.text
     assert "pending" in second.text
     assert resolve_calls == []
+
+
+@pytest.mark.asyncio
+async def test_deferred_pending_rotation_slices_keyed_by_season_and_seed(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred pending rotation slices must be keyed by season as well as seed
+    so a pending slice in one season does not suppress a candidate in another
+    season that shares the same run_seed."""
+    import base64
+
+    from fastapi import HTTPException
+
+    import ditto.api_server.endpoints.validator as validator_ep
+    from ditto.api_models.agent_status import AgentStatus
+    from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+    from ditto.db.models import Score, ValidatorTicket
+    from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED, append_audit_entry
+    from ditto.db.queries.score_retests import DUELING_ROTATION_RETEST_BASIS
+
+    now = datetime.now(UTC)
+    _install_db(app, session_maker)
+    app.state.session_maker = session_maker
+    _install_chain(app)
+    _install_storage(app)
+    _counting_generator(app)
+    await _install_v16_inference(app, session_maker)
+    await _seed_activated_era(
+        session_maker, version=_V16, activated_at=now - timedelta(hours=2)
+    )
+    caps = _v16_capabilities(now=now)
+    for kp in _KEYPAIRS:
+        await _seed_validator_heartbeat(
+            session_maker,
+            keypair=kp,
+            protocol_version=30,
+            capabilities=caps,
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+    season_id = await _open_v16_season(session_maker, now=now)
+    other_season_id = uuid4()
+    raw_slice = b'{"slice":"season-b-ready"}'
+    slice_sha = hashlib.sha256(raw_slice).hexdigest()
+
+    async with session_maker() as session, session.begin():
+        agent_a = await _seed_evaluating_v16_agent(
+            session,
+            name="rot-season-a",
+            miner_hotkey="5RotSeasonA1111111111111111111111111111111111111",
+            created_at=now - timedelta(hours=2),
+        )
+        agent_b = await _seed_evaluating_v16_agent(
+            session,
+            name="rot-season-b",
+            miner_hotkey="5RotSeasonB2222222222222222222222222222222222222",
+            created_at=now - timedelta(hours=1, minutes=50),
+        )
+        for idx, (aid, pinned_season) in enumerate(
+            ((agent_a, other_season_id), (agent_b, season_id))
+        ):
+            row = await session.get(Agent, aid)
+            assert row is not None
+            row.status = AgentStatus.SCORED
+            canon_seed = derive_validator_seed(_BLOCK_HASH, aid, _VALIDATOR_HOTKEY)
+            session.add(
+                ValidatorTicket(
+                    agent_id=aid,
+                    validator_hotkey=_VALIDATOR_HOTKEY,
+                    slot_id=_SLOT_ID,
+                    bench_version=_V16,
+                    status=TicketStatus.SCORED,
+                    purpose=TicketPurpose.CANONICAL_QUORUM,
+                    purpose_revision=1,
+                    issued_at=now - timedelta(hours=1),
+                    deadline=now - timedelta(minutes=30),
+                    seed=canon_seed,
+                    seed_block=100,
+                    seed_block_hash=_BLOCK_HASH,
+                    dataset_sha256="b" * 64,
+                    dueling_season_id=uuid4(),
+                    slice_sha256="c" * 64,
+                )
+            )
+            session.add(
+                Score(
+                    agent_id=aid,
+                    validator_hotkey=_VALIDATOR_HOTKEY,
+                    bench_version=_V16,
+                    run_id=f"run-season-key-{idx}",
+                    composite=0.75,
+                    memory_mean=0.75,
+                    tool_mean=0.75,
+                    median_ms=100,
+                    n=100,
+                    seed=canon_seed,
+                    signature="0x" + "00" * 64,
+                    dueling_season_id=uuid4(),
+                    generated_at=now - timedelta(minutes=45),
+                )
+            )
+            await append_audit_entry(
+                session,
+                agent_id=aid,
+                validator_hotkey=_VALIDATOR_HOTKEY,
+                event=EVENT_SCORE_RETEST_QUEUED,
+                payload={
+                    "request_id": str(uuid4()),
+                    "basis": DUELING_ROTATION_RETEST_BASIS,
+                    "bench_version": _V16,
+                    "run_id": f"run-season-key-{idx}",
+                    "dueling_season_id": str(season_id),
+                    "actor": "platform:dueling-season",
+                    "reason": "season open",
+                },
+                recorded_at=now - timedelta(minutes=10 - idx),
+            )
+            del pinned_season
+
+    seen_calls: list[tuple[UUID | None, int | None]] = []
+
+    async def _season_aware_dueling_fields(
+        _request: Any,
+        _session: Any,
+        *,
+        ticket: Any,
+        agent: Any,
+        run_seed: int | None,
+        now: Any,
+        priority: bool = False,
+        season_duel: bool = False,
+    ) -> dict[str, Any]:
+        del agent, now, priority, season_duel
+        seen_calls.append((ticket.dueling_season_id, run_seed))
+        if ticket.dueling_season_id == other_season_id:
+            raise HTTPException(
+                503,
+                "dueling slice preparation pending",
+                headers={"Retry-After": "15", "Cache-Control": "no-store"},
+            )
+        ticket.dueling_season_id = season_id
+        ticket.slice_sha256 = slice_sha
+        return {
+            "dueling_slice_mode": "dueling-slice-v1",
+            "dueling_slice_bytes": base64.b64encode(raw_slice).decode("ascii"),
+            "expected_slice_sha256": slice_sha,
+            "dueling_owner_key": "miner-b",
+            "dueling_season_id": str(season_id),
+        }
+
+    # Activate both candidates with their distinct ticket.dueling_season_id and
+    # the same shared_seed so the loop tests season-keyed deferral directly.
+    real_activate = validator_ep._activate_dueling_rotation_retest
+
+    async def _preserving_activate(
+        session: AsyncSession, *args: Any, **kwargs: Any
+    ) -> Any:
+        ticket = await real_activate(session, *args, **kwargs)
+        if ticket is not None:
+            ticket.seed = derive_validator_seed(_BLOCK_HASH, agent_b, _VALIDATOR_HOTKEY)
+            ticket.dueling_season_id = (
+                other_season_id if ticket.agent_id == agent_a else season_id
+            )
+        return ticket
+
+    monkeypatch.setattr(
+        validator_ep, "_activate_dueling_rotation_retest", _preserving_activate
+    )
+    monkeypatch.setattr(
+        validator_ep, "_dueling_lease_fields", _season_aware_dueling_fields
+    )
+
+    resp = await client.post(
+        "/api/v1/validator/job",
+        headers=_AUTH_HEADER,
+        json=_job_payload(slot_id=_SLOT_ID),
+    )
+    expected_shared = derive_validator_seed(_BLOCK_HASH, agent_b, _VALIDATOR_HOTKEY)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["agent_id"] == str(agent_b)
+    assert seen_calls == [
+        (other_season_id, expected_shared),
+        (season_id, expected_shared),
+    ]
