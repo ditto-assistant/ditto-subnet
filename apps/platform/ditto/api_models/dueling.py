@@ -347,8 +347,13 @@ class DuelingSliceView(DuelingModel):
     columns: list[dict] | None
     error: str | None
     scorer_version: str | None
+    requested_by: str | None = None
+    """Priority tier / origin of the slice reservation (e.g. ``season_duel``,
+    ``lease_priority``, ``lease``, ``prewarm``)."""
     created_at: datetime
     first_leased_at: datetime | None
+    lease_expires_at: datetime | None = None
+    """When an in-flight scorer lease expires, if currently leased."""
     ready_at: datetime | None
     failed_at: datetime | None
     latency_seconds: float | None

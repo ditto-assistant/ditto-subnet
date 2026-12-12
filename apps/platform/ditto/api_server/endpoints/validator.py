@@ -234,6 +234,7 @@ from ditto.api_server.rotation_duel_seeds import (
     assign_rotation_seed,
     defer_for_season_anchor,
     mirror_season_seeded_score,
+    rotation_seed_index,
     rotation_seeds_active,
     season_seed_binding,
 )
@@ -1859,6 +1860,7 @@ async def _dueling_lease_fields(
     run_seed: int | None,
     now: datetime,
     priority: bool = False,
+    season_duel: bool = False,
 ) -> dict[str, Any]:
     """The generator slice a bench v16+ lease carries, pinned on the ticket.
 
@@ -1884,6 +1886,7 @@ async def _dueling_lease_fields(
             pinned_slice_sha256=ticket.slice_sha256,
             now=now,
             priority=priority,
+            season_duel=season_duel,
         )
     except DuelingSliceUnavailable as exc:
         raise HTTPException(
@@ -2001,7 +2004,9 @@ async def _pre_skip_promoted_pending_rotation_agents(
     settings: ContinualRetestSettings | None,
 ) -> list[UUID]:
     """Return queued rotation-retest agent IDs whose open-season slice is
-    already ``leased`` or ``pending`` with ``lease_priority``.
+    already ``leased`` or ``pending`` at its target priority (``season_duel``
+    for season-seeded rotations, ``season_duel`` or ``lease_priority`` for
+    canonical rotations).
 
     Avoids repeating savepoint promotion + rollback + secondary DB round-trips
     inside the global allocator lock on every poll while ``challenge-scorer``
@@ -2085,17 +2090,36 @@ async def _pre_skip_promoted_pending_rotation_agents(
                         )
                     )
                 ).all()
-                by_seed = {int(s): (st, rb) for s, st, rb in rows}
-                if all(
-                    (info := by_seed.get(s)) is not None
-                    and (
-                        info[0] == "leased"
-                        or (info[0] == "pending" and info[1] == "lease_priority")
+                promoted_pending_duel_seeds = {
+                    int(run_seed)
+                    for run_seed, status, requested_by in rows
+                    if status == "leased"
+                    or (status == "pending" and requested_by == "season_duel")
+                }
+                if not promoted_pending_duel_seeds:
+                    return []
+                scorers_by_agent: dict[UUID, list[str]] = {}
+                for agent_id, scorer_hotkey in (
+                    await session.execute(
+                        select(Score.agent_id, Score.validator_hotkey).where(
+                            Score.agent_id.in_(queued_agent_ids),
+                            Score.bench_version == bench_version,
+                        )
                     )
-                    for s in duel_seeds
-                ):
-                    return queued_agent_ids
-                return []
+                ).all():
+                    scorers_by_agent.setdefault(agent_id, []).append(scorer_hotkey)
+                return [
+                    aid
+                    for aid in queued_agent_ids
+                    if duel_seeds[
+                        rotation_seed_index(
+                            validator_hotkey,
+                            scorers_by_agent.get(aid, ()),
+                            duel_count,
+                        )
+                    ]
+                    in promoted_pending_duel_seeds
+                ]
 
     seed_rows = (
         await session.execute(
@@ -2135,7 +2159,7 @@ async def _pre_skip_promoted_pending_rotation_agents(
         int(run_seed)
         for run_seed, status, requested_by in prep_rows
         if status == "leased"
-        or (status == "pending" and requested_by == "lease_priority")
+        or (status == "pending" and requested_by in ("season_duel", "lease_priority"))
     }
     return [
         aid
@@ -4192,6 +4216,7 @@ async def request_job(
                                 "Cache-Control": "no-store",
                             },
                         )
+                    deferred_pending_seeds: set[int] = set()
                     for _ in range(16):
                         try:
                             async with session.begin_nested():
@@ -4249,6 +4274,18 @@ async def request_job(
                                         if rot_dataset is not None
                                         else rot_agent.dataset_seed
                                     )
+                                if (
+                                    rot_run_seed is not None
+                                    and int(rot_run_seed) in deferred_pending_seeds
+                                ):
+                                    skipped_rotation_agents.append(
+                                        candidate_ticket.agent_id
+                                    )
+                                    assert deferred_rotation_503 is not None
+                                    raise _DeferredRotationSlice(deferred_rotation_503)
+                                rot_is_season_duel = (
+                                    await season_seed_binding(session, candidate_ticket)
+                                ) is not None
                                 try:
                                     rot_dueling_fields = await _dueling_lease_fields(
                                         request,
@@ -4258,11 +4295,16 @@ async def request_job(
                                         run_seed=rot_run_seed,
                                         now=now,
                                         priority=True,
+                                        season_duel=rot_is_season_duel,
                                     )
                                 except HTTPException as exc:
                                     if exc.status_code == 503 and "pending" in str(
                                         exc.detail
                                     ):
+                                        if rot_run_seed is not None:
+                                            deferred_pending_seeds.add(
+                                                int(rot_run_seed)
+                                            )
                                         skipped_rotation_agents.append(
                                             candidate_ticket.agent_id
                                         )
@@ -4494,6 +4536,7 @@ async def request_job(
                         )
                     ),
                     now=now,
+                    season_duel=season_binding is not None,
                 )
             )
             contract = benchmark_contract(ticket.bench_version)
@@ -6818,6 +6861,7 @@ async def _issue_continual_retest_job(
             else (dataset.seed if dataset is not None else agent.dataset_seed)
         ),
         now=now,
+        season_duel=seed_binding is not None and ticket.seed == selected_wave_seed,
     )
     contract = benchmark_contract(ticket.bench_version)
     inference_grant = await ensure_inference_grant(

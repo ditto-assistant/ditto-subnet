@@ -62,8 +62,9 @@ describe('dueling season tools', () => {
         return Response.json({
           id: PREP, season_id: SEASON, season_index: 26119, bench_version: 16, run_seed: '7',
           status: 'pending', attempts: 3, slice_sha256: null, size_bytes: null, bytes_pruned: false,
-          columns: null, error: null, scorer_version: null, created_at: '2026-11-03T00:00:00Z',
-          first_leased_at: null, ready_at: null, failed_at: null, latency_seconds: null,
+          columns: null, error: null, scorer_version: null, requested_by: 'season_duel',
+          created_at: '2026-11-03T00:00:00Z', first_leased_at: null, lease_expires_at: null,
+          ready_at: null, failed_at: null, latency_seconds: null,
           retries: 1, last_retry_at: '2026-11-03T03:00:00Z', last_retry_actor: session.email,
           last_retry_reason: 'builder host replaced', retryable: false, retry_refusal: null,
         })
@@ -144,7 +145,22 @@ describe('dueling season tools', () => {
         })
       }
       if (url.includes('/dueling/slices')) {
-        return Response.json({ slices: [], counts: { ready: 2 }, latency_p50_seconds: 12, latency_p95_seconds: 40 })
+        return Response.json({
+          slices: [
+            {
+              id: PREP, season_id: SEASON, season_index: 26119, bench_version: 16, run_seed: '7',
+              status: 'leased', attempts: 1, slice_sha256: null, size_bytes: null, bytes_pruned: false,
+              columns: null, error: null, scorer_version: null, requested_by: 'season_duel',
+              created_at: '2026-11-03T00:00:00Z', first_leased_at: '2026-11-03T00:01:00Z',
+              lease_expires_at: '2026-11-03T00:11:00Z', ready_at: null, failed_at: null,
+              latency_seconds: null, retries: 0, last_retry_at: null, last_retry_actor: null,
+              last_retry_reason: null, retryable: false, retry_refusal: null,
+            },
+          ],
+          counts: { ready: 2 },
+          latency_p50_seconds: 12,
+          latency_p95_seconds: 40,
+        })
       }
       if (url.endsWith('/dueling/rotate') && init?.method === 'POST') {
         return Response.json({ ...season, rotation_requested_at: '2026-11-03T02:00:00Z', rotation_actor: session.email, rotation_reason: 'column under the floor', rotation_immediate: false })
@@ -162,7 +178,14 @@ describe('dueling season tools', () => {
       expect(json(await client.callTool({ name: 'get_dueling_season', arguments: { seasonId: SEASON } })))
         .toMatchObject({ id: SEASON, slices: { ready: 2 } })
       expect(json(await client.callTool({ name: 'list_dueling_slices', arguments: { seasonId: SEASON, status: 'ready' } })))
-        .toMatchObject({ counts: { ready: 2 } })
+        .toMatchObject({
+          counts: { ready: 2 },
+          slices: [{
+            id: PREP,
+            requested_by: 'season_duel',
+            lease_expires_at: '2026-11-03T00:11:00Z',
+          }],
+        })
       expect(json(await client.callTool({ name: 'list_generator_source_releases', arguments: { status: 'embargoed' } })))
         .toMatchObject({
           counts: { released: 1, embargoed: 2 },
@@ -227,7 +250,12 @@ describe('dueling season tools', () => {
           reason: 'builder host replaced', confirmation: `RETRY DUELING SLICE ${PREP}`,
         },
       })) as { status: string, retries: number }
-      expect(retried).toMatchObject({ status: 'pending', retries: 1 })
+      expect(retried).toMatchObject({
+        status: 'pending',
+        retries: 1,
+        requested_by: 'season_duel',
+        lease_expires_at: null,
+      })
       const [retryUrl, retryInit] = fetchMock.mock.calls[0] as [string, RequestInit]
       expect(retryUrl).toContain(`/dueling/slices/${PREP}/retry`)
       expect(JSON.parse(String(retryInit.body))).toEqual({
