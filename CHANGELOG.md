@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.534.3 (2026-12-12)
+
+### Bug Fixes
+
+- **validator**: Keep round and confirmation lanes running during job 503 deferral
+  ([#3749](https://github.com/ditto-assistant/ditto-subnet/pull/3749),
+  [`5165984`](https://github.com/ditto-assistant/ditto-subnet/commit/516598400ee92bff21717bea18d8e7395d3a13c7))
+
+
 ## v0.534.2 (2026-12-12)
 
 ### Bug Fixes
