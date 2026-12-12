@@ -12,9 +12,17 @@ from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ditto.api_models.inference_observability import RuntimeProfileArtifact
+from ditto.api_models.ticket_status import TicketStatus
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_inference_observability import _danilabs_binding
-from ditto.db.models import ProviderOutageCircuit
+from ditto.db.models import (
+    Agent,
+    AgentStatus,
+    InferenceGrant,
+    InferenceRequest,
+    ProviderOutageCircuit,
+    ValidatorTicket,
+)
 
 pytestmark = pytest.mark.asyncio
 _ADMIN_TOKEN = "test-admin-token-at-least-32-characters"
@@ -278,3 +286,159 @@ async def test_grant_costs_require_admin_and_bound_window(
     assert data["groups"] == []
     assert data["total_cost_microusd"] == data["unclassified_cost_microusd"] == 0
     assert data["grants"] == data["unclassified_grants"] == 0
+
+
+async def test_runtime_metrics_handles_seed_chat_rows_without_500(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """``seed_chat`` rows in ``inference_requests`` appear in runtime windows
+    instead of triggering a Pydantic validation 500."""
+    _install(app)
+    _install_session(app, session_maker)
+    now = datetime.now(UTC)
+    recent = now - timedelta(seconds=15)
+    async with session_maker() as session, session.begin():
+        agent = Agent(
+            agent_id=uuid4(),
+            miner_hotkey=f"miner-{uuid4().hex[:8]}",
+            name="seed-runtime",
+            sha256=uuid4().hex * 2,
+            status=AgentStatus.EVALUATING,
+            created_at=now,
+        )
+        ticket = ValidatorTicket(
+            agent_id=agent.agent_id,
+            validator_hotkey="validator-seed-runtime",
+            slot_id="slot-0",
+            status=TicketStatus.ISSUED,
+            issued_at=now - timedelta(hours=1),
+            deadline=now + timedelta(minutes=30),
+            bench_version=18,
+            attempt_count=1,
+        )
+        session.add_all([agent, ticket])
+        await session.flush()
+        grant = InferenceGrant(
+            grant_id=uuid4(),
+            agent_id=agent.agent_id,
+            bench_version=18,
+            validator_hotkey=ticket.validator_hotkey,
+            slot_id=ticket.slot_id,
+            ticket_deadline=ticket.deadline,
+            status="active",
+            bearer_digest=None,
+            broker_public_key=None,
+            generation=1,
+            allowed_models=["openai/gpt-oss-20b"],
+            route_provider="Groq",
+            route_profile="openrouter-route-test-v1",
+            request_budget=1000,
+            token_budget=1_000_000,
+            embedding_model="test-embedding",
+            embedding_profile="openrouter-embedding-test-v1",
+            embedding_provider="perplexity",
+            embedding_dimensions=768,
+            embedding_request_budget=1000,
+            embedding_token_budget=1_000_000,
+            embedding_request_count=0,
+            embedding_tokens=0,
+            embedding_cost_microusd=0,
+            embedding_active_requests=0,
+            request_count=0,
+            prompt_tokens=0,
+            completion_tokens=0,
+            cost_microusd=0,
+            active_requests=0,
+            expires_at=ticket.deadline,
+        )
+        session.add(grant)
+        await session.flush()
+        session.add_all(
+            [
+                InferenceRequest(
+                    grant_id=grant.grant_id,
+                    nonce=uuid4(),
+                    generation=grant.generation,
+                    status="completed",
+                    request_kind="seed_chat",
+                    model="z-ai/glm-5.3-flash",
+                    reserved_tokens=64,
+                    max_chargeable_tokens=4096,
+                    prompt_tokens=120,
+                    completion_tokens=30,
+                    cost_microusd=10,
+                    upstream_provider="ditto-router",
+                    upstream_attempts=1,
+                    openrouter_attempts=0,
+                    fallback_phase=0,
+                    timed_out=False,
+                    latency_ms=400,
+                    started_at=recent,
+                    completed_at=recent + timedelta(milliseconds=400),
+                ),
+                InferenceRequest(
+                    grant_id=grant.grant_id,
+                    nonce=uuid4(),
+                    generation=grant.generation,
+                    status="failed",
+                    request_kind="seed_chat",
+                    model="z-ai/glm-5.3-flash",
+                    reserved_tokens=64,
+                    max_chargeable_tokens=4096,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    cost_microusd=0,
+                    upstream_provider="ditto-router",
+                    upstream_attempts=1,
+                    openrouter_attempts=0,
+                    fallback_phase=0,
+                    terminal_error_code="upstream_http_429",
+                    timed_out=False,
+                    latency_ms=200,
+                    started_at=recent,
+                    completed_at=recent + timedelta(milliseconds=200),
+                ),
+                InferenceRequest(
+                    grant_id=grant.grant_id,
+                    nonce=uuid4(),
+                    generation=grant.generation,
+                    status="completed",
+                    request_kind="chat",
+                    model="openai/gpt-oss-20b",
+                    reserved_tokens=64,
+                    max_chargeable_tokens=4096,
+                    prompt_tokens=50,
+                    completion_tokens=10,
+                    cost_microusd=5,
+                    upstream_provider="DeepInfra",
+                    upstream_attempts=1,
+                    openrouter_attempts=1,
+                    fallback_phase=0,
+                    timed_out=False,
+                    latency_ms=300,
+                    started_at=recent,
+                    completed_at=recent + timedelta(milliseconds=300),
+                ),
+            ]
+        )
+
+    response = await client.get(
+        "/api/v1/admin/inference-runtime-metrics", headers=_HEADERS
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    seed_windows = [
+        window for window in body["windows"] if window["request_kind"] == "seed_chat"
+    ]
+    assert [window["window_seconds"] for window in seed_windows] == [60, 300, 900, 3600]
+    win_60 = seed_windows[0]
+    assert win_60["calls"] == 2
+    assert win_60["completed"] == 1
+    assert win_60["failed"] == 1
+    assert win_60["tokens"] == 150
+    assert win_60["latency_p50_ms"] == 300
+    assert win_60["latency_max_ms"] == 400
+    assert win_60["peak_global_concurrency"] == 2
+    assert any(window["request_kind"] == "chat" for window in body["windows"])

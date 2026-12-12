@@ -32652,7 +32652,7 @@ export interface components {
              * Request Kind
              * @enum {string}
              */
-            request_kind: "chat" | "embedding" | "decision";
+            request_kind: "chat" | "embedding" | "decision" | "seed_chat";
             /**
              * Route Basis
              * @enum {string}
@@ -32700,7 +32700,7 @@ export interface components {
              * Request Kind
              * @enum {string}
              */
-            request_kind: "chat" | "embedding" | "decision";
+            request_kind: "chat" | "embedding" | "decision" | "seed_chat";
             /** Settled */
             settled: number;
             /** Timed Out */
@@ -32861,7 +32861,7 @@ export interface components {
              * Request Kind
              * @enum {string}
              */
-            request_kind: "chat" | "embedding" | "decision";
+            request_kind: "chat" | "embedding" | "decision" | "seed_chat";
             /** Stale Started Requests */
             stale_started_requests: number;
         };
@@ -32889,7 +32889,7 @@ export interface components {
              * Request Kind
              * @enum {string}
              */
-            request_kind: "chat" | "embedding" | "decision";
+            request_kind: "chat" | "embedding" | "decision" | "seed_chat";
             /** Timed Out */
             timed_out: number;
             /** Tokens */
@@ -32921,7 +32921,7 @@ export interface components {
              * Request Kind
              * @enum {string}
              */
-            request_kind: "chat" | "embedding" | "decision";
+            request_kind: "chat" | "embedding" | "decision" | "seed_chat";
             /** Threshold */
             threshold: number;
             /** Tickets */
@@ -44601,7 +44601,7 @@ export interface components {
              * Request Kind
              * @enum {string}
              */
-            request_kind: "chat" | "embedding" | "decision";
+            request_kind: "chat" | "embedding" | "decision" | "seed_chat";
             /**
              * Saturation
              * @description `active_requests / global_limit`.
@@ -65928,7 +65928,7 @@ export interface operations {
             query?: {
                 scope?: "traces" | "ledger";
                 lane?: ("inference" | "confirmation" | "screening") | null;
-                kind?: ("chat" | "embedding" | "decision" | "kaniko" | "smoke" | "review") | null;
+                kind?: ("chat" | "embedding" | "decision" | "seed_chat" | "kaniko" | "smoke" | "review") | null;
                 dt?: string | null;
                 hour?: string | null;
                 prefix?: string | null;

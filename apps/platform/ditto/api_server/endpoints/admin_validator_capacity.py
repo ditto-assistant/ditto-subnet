@@ -21,6 +21,7 @@ from typing import Annotated, Literal, cast
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ditto.api_models.inference_failure_taxonomy import InferenceRequestKind
 from ditto.api_models.public import PublicBenchmarkProgress, PublicValidatorHeartbeat
 from ditto.api_models.validator_capacity import (
     RelayLaneSaturation,
@@ -331,23 +332,26 @@ async def get_validator_capacity(
             session, bench_version=fleet.active_bench_version
         ),
     )
-    global_limits = {
+    global_limits: dict[InferenceRequestKind, int] = {
         "chat": settings.chat_global_concurrency,
         "embedding": settings.embedding_global_concurrency,
+        "decision": settings.decision_lane.global_concurrency,
+        "seed_chat": settings.seed_lane.global_concurrency,
     }
     inference_config = request.app.state.config.inference_proxy
     relay = []
     for row in await load_inference_current_rows(
         session, stale_after_seconds=inference_config.timeout_seconds * 2
     ):
-        kind = cast(Literal["chat", "embedding", "decision"], str(row["request_kind"]))
+        kind = cast(InferenceRequestKind, str(row["request_kind"]))
         active = int(row["active_requests"])
+        limit = global_limits[kind]
         relay.append(
             RelayLaneSaturation(
                 request_kind=kind,
                 active_requests=active,
-                global_limit=global_limits[kind],
-                saturation=round(active / global_limits[kind], 4),
+                global_limit=limit,
+                saturation=round(active / limit, 4),
             )
         )
     return ValidatorCapacitySummary(

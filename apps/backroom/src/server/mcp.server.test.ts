@@ -5668,6 +5668,87 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
+  it('accepts seed_chat lanes and windows in inference runtime metrics', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        observed_at: '2026-12-11T19:00:00Z',
+        settings_revision: 22,
+        settings_checksum: 'cd'.repeat(32),
+        lanes: [
+          {
+            request_kind: 'chat',
+            active_requests: 2,
+            live_grants: 4,
+            stale_started_requests: 0,
+            per_ticket_limit: 16,
+            per_validator_limit: 48,
+            global_limit: 96,
+            per_ticket_rpm_limit: 1920,
+            per_validator_rpm_limit: 7680,
+            global_rpm_limit: 23040,
+            peak_per_ticket_concurrency_60m: 2,
+            peak_per_validator_concurrency_60m: 4,
+            peak_global_concurrency_60m: 6,
+          },
+          {
+            request_kind: 'seed_chat',
+            active_requests: 1,
+            live_grants: 4,
+            stale_started_requests: 0,
+            per_ticket_limit: 16,
+            per_validator_limit: 64,
+            global_limit: 256,
+            per_ticket_rpm_limit: 960,
+            per_validator_rpm_limit: 3840,
+            global_rpm_limit: 15360,
+            peak_per_ticket_concurrency_60m: 1,
+            peak_per_validator_concurrency_60m: 2,
+            peak_global_concurrency_60m: 3,
+          },
+        ],
+        windows: [
+          {
+            window_seconds: 60,
+            request_kind: 'seed_chat',
+            calls: 12,
+            calls_per_second: 0.2,
+            tokens: 48_000,
+            tokens_per_second: 800,
+            completed: 11,
+            failed: 1,
+            canceled: 0,
+            timed_out: 0,
+            latency_p50_ms: 420,
+            latency_p95_ms: 890,
+            latency_max_ms: 950,
+            peak_global_concurrency: 3,
+          },
+        ],
+        relays: [],
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const response = await client.callTool({
+      name: 'get_inference_runtime_metrics',
+      arguments: {},
+    })
+
+    expect(response.isError).not.toBe(true)
+    expect(readJsonResult(response)).toMatchObject({
+      lanes: [
+        { request_kind: 'chat' },
+        { request_kind: 'seed_chat', global_limit: 256 },
+      ],
+      windows: [{ request_kind: 'seed_chat', calls: 12, failed: 1 }],
+    })
+
+    await client.close()
+    await server.close()
+  })
+
   it('reads fleet validator capacity with unknown estimates kept null', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const fetchMock = vi.fn().mockResolvedValueOnce(
@@ -6614,6 +6695,114 @@ describe('Backroom MCP tools', () => {
     expect(taxonomy.rate_limit_bursts[0]).toMatchObject({
       active: true,
       tickets: [{ slot_id: 'slot-0' }],
+    })
+
+    await client.close()
+    await server.close()
+  })
+
+  it('accepts seed_chat lanes, groups, and rate_limit_bursts in failure taxonomy', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        observed_at: '2026-12-11T19:00:00Z',
+        window_seconds: [60, 300, 900, 3600],
+        group_limit: 40,
+        lanes: [
+          {
+            window_seconds: 300,
+            request_kind: 'seed_chat',
+            calls: 15,
+            settled: 14,
+            completed: 12,
+            failed: 2,
+            canceled: 0,
+            in_flight: 1,
+            timed_out: 0,
+            rate_limited_failures: 1,
+            failure_share: 0.1429,
+            groups_total: 2,
+            groups_returned: 2,
+            groups_truncated: false,
+          },
+        ],
+        groups: [
+          {
+            window_seconds: 300,
+            request_kind: 'seed_chat',
+            model: 'z-ai/glm-5.3-flash',
+            gateway: 'ditto-router',
+            upstream_route: null,
+            route_basis: 'router_internal',
+            terminal_error_code: 'upstream_http_429',
+            upstream_http_status: 429,
+            calls: 1,
+            completed: 0,
+            failed: 1,
+            canceled: 0,
+            timed_out: 0,
+            openrouter_attempts_max: 0,
+            share_of_settled_calls: 0.0714,
+          },
+          {
+            window_seconds: 300,
+            request_kind: 'seed_chat',
+            model: 'z-ai/glm-5.3-flash',
+            gateway: 'openrouter',
+            upstream_route: 'DeepInfra',
+            route_basis: 'confirmed_selected',
+            terminal_error_code: null,
+            upstream_http_status: null,
+            calls: 12,
+            completed: 12,
+            failed: 0,
+            canceled: 0,
+            timed_out: 0,
+            openrouter_attempts_max: 1,
+            share_of_settled_calls: 0.8571,
+          },
+        ],
+        rate_limit_bursts: [
+          {
+            request_kind: 'seed_chat',
+            window_seconds: 300,
+            rate_limited_failures: 1,
+            threshold: 100,
+            peak_global_concurrency: 3,
+            global_concurrency_limit: 256,
+            active: false,
+            tickets_total: 1,
+            tickets_truncated: false,
+            tickets: [
+              {
+                agent_id: '33333333-3333-4333-8333-333333333333',
+                bench_version: 18,
+                validator_hotkey: '5validator',
+                slot_id: 'slot-0',
+                ticket_deadline: '2026-12-11T20:00:00Z',
+                rate_limited_failures: 1,
+              },
+            ],
+          },
+        ],
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const response = await client.callTool({
+      name: 'get_inference_failure_taxonomy',
+      arguments: {},
+    })
+
+    expect(response.isError).not.toBe(true)
+    expect(readJsonResult(response)).toMatchObject({
+      lanes: [{ request_kind: 'seed_chat', rate_limited_failures: 1 }],
+      groups: [
+        { request_kind: 'seed_chat', gateway: 'ditto-router', route_basis: 'router_internal' },
+        { request_kind: 'seed_chat', gateway: 'openrouter', route_basis: 'confirmed_selected' },
+      ],
+      rate_limit_bursts: [{ request_kind: 'seed_chat', global_concurrency_limit: 256 }],
     })
 
     await client.close()

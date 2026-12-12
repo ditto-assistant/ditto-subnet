@@ -64,11 +64,11 @@ _CLASSIFIED_SQL = f"""
            r.openrouter_attempts,
            left(r.terminal_error_code, 120) AS terminal_error_code,
            CASE
-             WHEN r.upstream_provider = 'ditto-router'             THEN 'ditto-router'
-             WHEN r.request_kind = 'decision'                      THEN 'openrouter'
-             WHEN r.request_kind = 'chat' AND r.fallback_phase = 0 THEN 'openrouter'
-             WHEN r.request_kind = 'chat'                          THEN 'reliable'
-             WHEN r.fallback_phase = 0                             THEN 'direct'
+             WHEN r.upstream_provider = 'ditto-router'                             THEN 'ditto-router'
+             WHEN r.request_kind = 'decision'                                      THEN 'openrouter'
+             WHEN r.request_kind IN ('chat', 'seed_chat') AND r.fallback_phase = 0 THEN 'openrouter'
+             WHEN r.request_kind IN ('chat', 'seed_chat')                          THEN 'reliable'
+             WHEN r.fallback_phase = 0                                             THEN 'direct'
              ELSE 'openrouter'
            END AS gateway,
            CASE
@@ -147,6 +147,11 @@ WITH recent AS (
       FROM inference_requests r
      WHERE r.started_at >= now() - interval '60 minutes'
 ),
+lanes(request_kind) AS (
+    SELECT request_kind FROM (VALUES ('chat'), ('embedding')) AS core(request_kind)
+    UNION
+    SELECT DISTINCT request_kind FROM recent
+),
 windows(window_seconds) AS (
     SELECT unnest(ARRAY[60, 300, 900, 3600]::integer[])
 )
@@ -161,7 +166,7 @@ SELECT w.window_seconds,
        count(*) FILTER (WHERE r.timed_out)::bigint AS timed_out,
        count(*) FILTER (WHERE r.terminal_error_code = 'upstream_http_429')::bigint AS rate_limited_failures
   FROM windows w
- CROSS JOIN (VALUES ('chat'), ('embedding')) AS lane(request_kind)
+ CROSS JOIN lanes lane
   LEFT JOIN recent r
          ON r.request_kind = lane.request_kind
         AND r.started_at >= now() - make_interval(secs => w.window_seconds)
@@ -197,6 +202,11 @@ WITH recent AS (
       FROM inference_requests r
      WHERE r.started_at >= now() - make_interval(secs => :window_seconds)
 ),
+lanes(request_kind) AS (
+    SELECT request_kind FROM (VALUES ('chat'), ('embedding')) AS core(request_kind)
+    UNION
+    SELECT DISTINCT request_kind FROM recent
+),
 events AS (
     SELECT request_kind, started_at AS at, 1 AS delta FROM recent
     UNION ALL
@@ -208,7 +218,7 @@ running AS (
 )
 SELECT lane.request_kind,
        COALESCE(max(running.active), 0)::bigint AS peak_global_concurrency
-  FROM (VALUES ('chat'), ('embedding')) AS lane(request_kind)
+  FROM lanes lane
   LEFT JOIN running ON running.request_kind = lane.request_kind
  GROUP BY lane.request_kind
  ORDER BY lane.request_kind
