@@ -17,6 +17,8 @@ from ditto.db.models import InferenceGrant
 
 WINDOWS_SECONDS = (60, 300, 900, 3600)
 
+_SUPPORTED_REQUEST_KINDS_SQL = "('chat', 'embedding', 'decision', 'seed_chat')"
+
 # Every read here is priced against the live ledger, not a fixture. On
 # 2026-08-21 ``inference_requests`` held 15 million rows (5 GB) and turned over
 # ~80k rows an hour, and this module's three statements cost: the stale count
@@ -55,14 +57,14 @@ SELECT lane.request_kind,
            AND r.status = 'started'
            AND r.started_at < now() - make_interval(secs => :stale_after_seconds)
        )::bigint AS stale_started_requests
-  FROM (VALUES ('chat'), ('embedding')) AS lane(request_kind)
+  FROM (VALUES ('chat'), ('embedding'), ('decision'), ('seed_chat')) AS lane(request_kind)
  LEFT JOIN inference_grants g
         ON g.status = 'active' AND g.expires_at > now()
  GROUP BY lane.request_kind
  ORDER BY lane.request_kind
 """
 
-WINDOWS_SQL = """
+WINDOWS_SQL = f"""
 WITH recent AS (
     SELECT r.request_kind,
            r.started_at,
@@ -73,6 +75,7 @@ WITH recent AS (
            r.prompt_tokens + r.completion_tokens AS tokens
       FROM inference_requests r
      WHERE r.started_at >= now() - interval '60 minutes'
+       AND r.request_kind IN {_SUPPORTED_REQUEST_KINDS_SQL}
 ),
 windows(window_seconds) AS (
     SELECT unnest(ARRAY[60, 300, 900, 3600]::integer[])
@@ -138,7 +141,7 @@ SELECT a.*, p.peak_global_concurrency::bigint AS peak_global_concurrency
  ORDER BY a.window_seconds, a.request_kind
 """
 
-PEAKS_SQL = """
+PEAKS_SQL = f"""
 WITH recent AS (
     SELECT r.grant_id,
            r.request_kind,
@@ -146,6 +149,7 @@ WITH recent AS (
            COALESCE(r.completed_at, now()) AS ended_at
       FROM inference_requests r
      WHERE r.started_at >= now() - interval '60 minutes'
+       AND r.request_kind IN {_SUPPORTED_REQUEST_KINDS_SQL}
 ),
 owners AS (
     -- The validator partition key as a small integer: ranking the few dozen

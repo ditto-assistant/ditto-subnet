@@ -238,7 +238,12 @@ async def test_runtime_metrics_reads_the_ledger_and_keeps_its_shape(
         .isoformat()
         .replace("+00:00", "Z"),
     }
-    assert [lane["request_kind"] for lane in body["lanes"]] == ["chat", "embedding"]
+    assert [lane["request_kind"] for lane in body["lanes"]] == [
+        "chat",
+        "decision",
+        "embedding",
+        "seed_chat",
+    ]
     for lane in body["lanes"]:
         assert set(lane) >= {
             "active_requests",
@@ -351,6 +356,8 @@ async def test_runtime_metrics_handles_seed_chat_rows_without_500(
             completion_tokens=0,
             cost_microusd=0,
             active_requests=0,
+            decision_active_requests=2,
+            seed_active_requests=3,
             expires_at=ticket.deadline,
         )
         session.add(grant)
@@ -442,3 +449,6 @@ async def test_runtime_metrics_handles_seed_chat_rows_without_500(
     assert win_60["latency_max_ms"] == 400
     assert win_60["peak_global_concurrency"] == 2
     assert any(window["request_kind"] == "chat" for window in body["windows"])
+    lanes_by_kind = {lane["request_kind"]: lane for lane in body["lanes"]}
+    assert lanes_by_kind["decision"]["active_requests"] == 2
+    assert lanes_by_kind["seed_chat"]["active_requests"] == 3

@@ -55,6 +55,8 @@ FAILURE_GROUP_LIMIT = 40
 # provider response and must never reach an operator surface as free text.
 _SAFE_PROVIDER_RE = "^[A-Za-z0-9][A-Za-z0-9 ._/-]{0,119}$"
 
+_SUPPORTED_REQUEST_KINDS_SQL = "('chat', 'embedding', 'decision', 'seed_chat')"
+
 _CLASSIFIED_SQL = f"""
     SELECT r.request_kind,
            left(r.model, 120) AS model,
@@ -91,6 +93,7 @@ _CLASSIFIED_SQL = f"""
            END AS upstream_http_status
       FROM inference_requests r
      WHERE r.started_at >= now() - interval '60 minutes'
+       AND r.request_kind IN {_SUPPORTED_REQUEST_KINDS_SQL}
        AND r.status IN ('completed', 'failed', 'canceled')
 """
 
@@ -141,11 +144,12 @@ SELECT * FROM ranked
 # the taxonomy deliberately excludes: a 'started' row has no route and no error
 # code yet, and grouping it would manufacture an 'unknown' route. Both lanes are
 # emitted for every window so a silent lane reads as zero, not as a missing row.
-FAILURE_LANE_TOTALS_SQL = """
+FAILURE_LANE_TOTALS_SQL = f"""
 WITH recent AS (
     SELECT r.request_kind, r.started_at, r.status, r.timed_out, r.terminal_error_code
       FROM inference_requests r
      WHERE r.started_at >= now() - interval '60 minutes'
+       AND r.request_kind IN {_SUPPORTED_REQUEST_KINDS_SQL}
 ),
 lanes(request_kind) AS (
     SELECT request_kind FROM (VALUES ('chat'), ('embedding')) AS core(request_kind)
@@ -196,11 +200,12 @@ RATE_LIMIT_BURST_TICKET_LIMIT = 20
 # running sum over the start/end events of requests that STARTED inside the
 # window, so the two reads agree for the same window. It sweeps five minutes of
 # the ledger rather than replaying the whole hour-wide runtime read.
-RATE_LIMIT_BURST_PEAKS_SQL = """
+RATE_LIMIT_BURST_PEAKS_SQL = f"""
 WITH recent AS (
     SELECT r.request_kind, r.started_at, COALESCE(r.completed_at, now()) AS ended_at
       FROM inference_requests r
      WHERE r.started_at >= now() - make_interval(secs => :window_seconds)
+       AND r.request_kind IN {_SUPPORTED_REQUEST_KINDS_SQL}
 ),
 lanes(request_kind) AS (
     SELECT request_kind FROM (VALUES ('chat'), ('embedding')) AS core(request_kind)
@@ -226,11 +231,12 @@ SELECT lane.request_kind,
 
 # Tickets are the grant's stamped ticket identity, so a ticket that minted more
 # than one grant inside the window still reports once.
-RATE_LIMIT_BURST_TICKETS_SQL = """
+RATE_LIMIT_BURST_TICKETS_SQL = f"""
 WITH limited AS (
     SELECT r.request_kind, r.grant_id, count(*)::bigint AS rate_limited_failures
       FROM inference_requests r
      WHERE r.started_at >= now() - make_interval(secs => :window_seconds)
+       AND r.request_kind IN {_SUPPORTED_REQUEST_KINDS_SQL}
        AND r.terminal_error_code = 'upstream_http_429'
   GROUP BY r.request_kind, r.grant_id
 ),
