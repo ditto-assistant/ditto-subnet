@@ -45,6 +45,10 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from alembic import context
 from ditto.db import Base
 from ditto.db.audit_index_recovery import run_with_audit_index_recovery
+from ditto.db.config import (
+    build_asyncpg_ssl_connect_args,
+    parse_postgres_config_from_env,
+)
 from ditto.db.migration_lock import LOCK_TIMEOUT, backoff_delay, is_retryable, sqlstate
 
 if TYPE_CHECKING:
@@ -162,11 +166,15 @@ async def _run_async_migrations() -> None:
     A fresh engine per attempt, because the connection that hit the error is in
     an aborted transaction and its session state is no longer trustworthy.
     """
+    ssl_connect_args = build_asyncpg_ssl_connect_args(parse_postgres_config_from_env())
     for attempt in range(1, RUN_MAX_ATTEMPTS + 1):
         engine = create_async_engine(
             _db_url(),
             poolclass=pool.NullPool,
-            connect_args={"server_settings": {"lock_timeout": LOCK_TIMEOUT}},
+            connect_args={
+                "server_settings": {"lock_timeout": LOCK_TIMEOUT},
+                **ssl_connect_args,
+            },
         )
         try:
             async with engine.connect() as connection:
