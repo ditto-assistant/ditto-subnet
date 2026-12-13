@@ -501,3 +501,57 @@ def _manual_consumer_script():
     return runpy.run_path(
         str(Path(__file__).resolve().parents[2] / "scripts/treasury_manual_worker.py")
     )
+
+
+def test_drain_reconciles_redelivery_without_fresh_admission(tmp_path, monkeypatch):
+    from scripts import treasury_manual_worker as worker
+
+    p, c, j, env, mailbox = setup(tmp_path)
+    marker = tmp_path / "drain"
+    marker.touch()
+    monkeypatch.setattr(worker, "DRAIN", marker)
+    items = iter([None, ("first", env.model_dump()), ("retry", env.model_dump())])
+    mailbox.pull = lambda: next(items)
+    assert worker.journal_idle(j, p)
+    before = list(j.db.iterdump())
+    worker.consume_iteration(mailbox, j, p, c)
+    assert list(j.db.iterdump()) == before
+    worker.consume_iteration(mailbox, j, p, c)
+    assert not worker.journal_idle(j, p)
+    assert mailbox.released == ["first"]
+    worker.consume_iteration(mailbox, j, p, c)
+    assert worker.journal_idle(j, p)
+    assert len(c.sent) == 2 and mailbox.acks == ["retry"]
+    assert [r["status"] for r in mailbox.reports] == ["pending", "finalized"]
+    marker.unlink()
+    worker.publish_current_readiness(mailbox, j, p, c)
+    assert mailbox.reports[-1]["status"] == "readiness"
+    j.close()
+
+
+def test_drain_refuses_unsigned_intent_across_restart(tmp_path):
+    from scripts import treasury_manual_worker as worker
+
+    p, c, j, env, _ = setup(tmp_path)
+    arm_manual_transfer(j, p, c, ManualTransfer(**env.request.model_dump()))
+    assert not worker.journal_idle(j, p)
+    j.close()
+    j = open_journal(tmp_path, p, "transfer")
+    assert not worker.journal_idle(j, p)
+    j.close()
+
+
+def test_drain_requires_matching_terminal_settlement(tmp_path):
+    from scripts import treasury_manual_worker as worker
+
+    p, _, j, _, _ = setup(tmp_path)
+    j.db.execute("UPDATE operations SET state='expired'")
+    assert not worker.journal_idle(j, p)
+    j.db.execute(
+        "UPDATE operations SET settlement_json="
+        "json_set(settlement_json,'$.status','expired')"
+    )
+    assert worker.journal_idle(j, p)
+    j.db.execute("UPDATE operations SET settlement_json=NULL")
+    assert not worker.journal_idle(j, p)
+    j.close()
