@@ -25,6 +25,12 @@ func TestBackfilledLedgerCost(t *testing.T) {
 		{"in-flight row books nothing yet", traces.KindChat, "started", true, 0, nil},
 		// Without list prices a 0 is a pre-ledger default or an unpriced grant.
 		{"pre-ledger default is not a booked zero", traces.KindChat, "completed", false, 0, nil},
+		// The stamp is evidence of minting under the ledger, so it answers for
+		// every kind: a pre-ledger decision row holds the same default 0 even
+		// when it receipted input tokens, and must not read as a booked zero.
+		{"booked decision zero on a priced grant", traces.KindDecision, "completed", true, 0, ptr(0)},
+		{"pre-ledger decision default is not a booked zero", traces.KindDecision, "completed", false, 0, nil},
+		{"pre-ledger embedding default is not a booked zero", traces.KindEmbedding, "completed", false, 0, nil},
 		// The seed lane keeps its spend in the row's ledger column but books it
 		// to seed_cost_microusd, never the run ledger (SN-508).
 		{"seed spend is not run ledger", traces.KindSeedChat, "completed", true, 19, nil},

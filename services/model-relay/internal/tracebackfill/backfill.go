@@ -407,7 +407,9 @@ func inferenceRecord(r postgres.ListInferenceRequestsForBackfillRow) *traces.Rec
 // minted under it, so once such a row has left "started" its 0 is what the
 // settle (or a reclamation) booked, and it is exported like the live trace
 // exports it. Any other 0 is either a pre-ledger default or a grant minted with
-// no list price; the two cannot be told apart, so it is left out. A seed_chat
+// no list price; the two cannot be told apart, so it is left out. The stamp is
+// read off the chat prices but answers for every kind: a pre-ledger decision or
+// embedding row holds the same default 0, whatever it receipted. A seed_chat
 // row keeps its seed spend in the same column but books it to
 // seed_cost_microusd, never the run ledger (SN-508), so it exports nothing. The
 // grant's running total at the time (grant.ledger_cost_after) was never
