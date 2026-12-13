@@ -17,62 +17,86 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const openclawDir = path.join(root, "node_modules", "openclaw");
+const openclawAiDir = path.join(root, "node_modules", "@openclaw", "ai");
 
-const floors = {
+const openclawFloors = {
+  "@hono/node-server": "2.1.6",
   "@modelcontextprotocol/sdk": "1.32.0",
-  "brace-expansion": "5.0.11",
   "body-parser": "2.4.0",
+  "brace-expansion": "5.0.12",
+  "cross-spawn": "7.1.1",
+  "css-what": "8.1.0",
+  "fast-uri": "3.1.9",
+  glob: "14.0.6",
+  hono: "4.13.16",
+  "ip-address": "10.7.4",
+  minimatch: "11.0.8",
+  protobufjs: "7.6.6",
+  qs: "6.16.1",
+  tar: "8.0.2",
   undici: "8.12.2",
+  ws: "8.23.0",
   zod: "4.6.6",
 };
 
-if (!fs.existsSync(openclawDir)) {
-  console.log("force-patched-transitives: openclaw not installed; skipping");
-  process.exit(0);
-}
+const openclawAiFloors = {
+  protobufjs: "7.6.6",
+  ws: "8.23.0",
+  zod: "4.6.6",
+};
 
-const specs = Object.entries(floors).map(([name, version]) => `${name}@${version}`);
-const result = spawnSync(
-  "npm",
-  [
-    "install",
-    ...specs,
-    "--prefix",
-    // Windows shell mode joins args; quote so spaces in the checkout path stay one token.
-    process.platform === "win32" ? `"${openclawDir}"` : openclawDir,
-    "--no-save",
-    "--no-package-lock",
-    "--no-fund",
-    "--no-audit",
-    "--ignore-scripts",
-  ],
-  { cwd: root, encoding: "utf8", shell: process.platform === "win32" },
-);
-
-if (result.error) {
-  process.stderr.write(
-    `force-patched-transitives: failed to run npm: ${result.error.message}\n`,
-  );
-  process.exit(1);
-}
-if (result.status !== 0) {
-  process.stderr.write(result.stdout || "");
-  process.stderr.write(result.stderr || "");
-  process.exit(result.status ?? 1);
-}
-
-for (const [name, version] of Object.entries(floors)) {
-  const pkgPath = path.join(openclawDir, "node_modules", ...name.split("/"), "package.json");
-  if (!fs.existsSync(pkgPath)) {
-    console.error(`force-patched-transitives: missing ${pkgPath}`);
-    process.exit(1);
+function patchDir(label, targetDir, floors) {
+  if (!fs.existsSync(targetDir)) {
+    console.log(`force-patched-transitives: ${label} not installed; skipping`);
+    return;
   }
-  const actual = JSON.parse(fs.readFileSync(pkgPath, "utf8")).version;
-  if (actual !== version) {
-    console.error(
-      `force-patched-transitives: ${name} expected ${version}, found ${actual}`,
+
+  const specs = Object.entries(floors).map(([name, version]) => `${name}@${version}`);
+  const result = spawnSync(
+    "npm",
+    [
+      "install",
+      ...specs,
+      "--prefix",
+      // Windows shell mode joins args; quote so spaces in the checkout path stay one token.
+      process.platform === "win32" ? `"${targetDir}"` : targetDir,
+      "--no-save",
+      "--no-package-lock",
+      "--no-fund",
+      "--no-audit",
+      "--ignore-scripts",
+    ],
+    { cwd: root, encoding: "utf8", shell: process.platform === "win32" },
+  );
+
+  if (result.error) {
+    process.stderr.write(
+      `force-patched-transitives: failed to run npm for ${label}: ${result.error.message}\n`,
     );
     process.exit(1);
   }
-  console.log(`force-patched-transitives: ${name}@${actual}`);
+  if (result.status !== 0) {
+    process.stderr.write(result.stdout || "");
+    process.stderr.write(result.stderr || "");
+    process.exit(result.status ?? 1);
+  }
+
+  for (const [name, version] of Object.entries(floors)) {
+    const pkgPath = path.join(targetDir, "node_modules", ...name.split("/"), "package.json");
+    if (!fs.existsSync(pkgPath)) {
+      console.error(`force-patched-transitives: missing ${pkgPath}`);
+      process.exit(1);
+    }
+    const actual = JSON.parse(fs.readFileSync(pkgPath, "utf8")).version;
+    if (actual !== version) {
+      console.error(
+        `force-patched-transitives: ${label} ${name} expected ${version}, found ${actual}`,
+      );
+      process.exit(1);
+    }
+    console.log(`force-patched-transitives: ${label} ${name}@${actual}`);
+  }
 }
+
+patchDir("openclaw", openclawDir, openclawFloors);
+patchDir("@openclaw/ai", openclawAiDir, openclawAiFloors);
