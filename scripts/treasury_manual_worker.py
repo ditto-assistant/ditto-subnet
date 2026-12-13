@@ -5,9 +5,11 @@ import argparse
 import contextlib
 import json
 import time
+from pathlib import Path
 
 from ditto.treasury.collector import (
     CollectorJournal,
+    manual_transfer_history,
     observe_earning_source,
     observe_earnings,
 )
@@ -18,6 +20,34 @@ from ditto.treasury.manual_worker import (
     publish_readiness,
 )
 from ditto_screening_protocol.treasury_pubsub import TreasuryMailbox
+
+# Only a host operator can create this volatile marker. It grants no authority.
+DRAIN = Path("/run/sn118-treasury-manual.drain")
+
+
+def draining():
+    try:
+        DRAIN.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def journal_idle(journal, policy):
+    """Local evidence only. Platform and both subscriptions must drain separately."""
+    history = manual_transfer_history(journal, policy)
+    if journal.db.execute(
+        "SELECT 1 FROM operations WHERE role IS NOT 'transfer' OR state IS NULL "
+        "OR state NOT IN ('finalized','failed') "
+        "OR json_extract(settlement_json,'$.status') IS NOT state LIMIT 1"
+    ).fetchone():
+        return False
+    # An armed request can exist before the first signed operation is persisted.
+    return not history or bool(
+        journal.db.execute(
+            "SELECT 1 FROM operations WHERE id>?", (history[-1].after_operation,)
+        ).fetchone()
+    )
 
 
 def consume_queued(mailbox, journal, policy, chain):
@@ -68,6 +98,17 @@ def consume_iteration(mailbox, journal, policy, chain):
     # A confirmed request has a finite signing window. Check between bounded
     # archive chunks too, so a new arrival does not wait for the whole sweep.
     if consume_queued(mailbox, journal, policy, chain):
+        return
+    if draining():
+        print(
+            json.dumps(
+                {
+                    "status": "manual_draining",
+                    "journal_idle": journal_idle(journal, policy),
+                }
+            ),
+            flush=True,
+        )
         return
     recent = 0
     if getattr(chain, "manual_approval", None) is not None:
@@ -138,6 +179,8 @@ def consume_iteration(mailbox, journal, policy, chain):
 
 
 def publish_current_readiness(mailbox, journal, policy, chain):
+    if draining():
+        return
     try:
         publish_readiness(mailbox, journal, policy, chain)
     except Exception as error:
@@ -171,7 +214,6 @@ def main():
     if not args.enabled:
         print(json.dumps({"status": "disabled"}))
         return
-    from pathlib import Path
 
     import bittensor as bt
 

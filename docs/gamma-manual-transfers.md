@@ -175,3 +175,107 @@ That case still needs an audit and a new offline bundle; see
 can queue a transfer through `preview_treasury_manual_transfer` followed by
 `queue_treasury_manual_transfer`. The second tool is destructive and requires
 the exact typed confirmation, which mirrors the button.
+
+### Operator-managed standby (SN-534)
+
+Use one operator and an exclusive maintenance window. Keep recurring collection
+masked. The worker never changes VM power or IAM. Only use the drain marker on
+a verified deployment containing this change. On older workers keep the host
+online unless custody is independently refusing all admissions (see below).
+
+1. **Wake before preview.** Check the approved instance ID, retained persistent
+   disk, boot pin, policy and versioned journal against the maintenance record.
+   From the authenticated operator workstation run
+
+   ```sh
+   gcloud compute instances start sn118-collector-transfer-signer \
+     --project=sn118-gamma-custody --zone=us-central1-a
+   ```
+
+   On the host verify both recurring units remain masked and inactive, the
+   enabled manual service is running without restart, and its actual journal
+   and policy match the recorded pins. Never fall back to the default journal.
+   From the workstation inspect the private result of
+   `heyditto tools call sn118_backroom get_treasury_manual_transfers --endpoint ditto-dev --output json '{}'`.
+   Require a transition from stale to a new, policy-matched observation before
+   preview. Platform enforces 180 seconds of freshness on both preview and
+   confirmation. Require manual enabled, recurring disabled, no bridge error,
+   no blocker and usable readiness. If still stale after 180 seconds, or if
+   custody reports a runtime refusal, stop the attempt. Leave the host up for
+   diagnosis. Never queue to wake. Recent source proofs and bounded archive
+   chunks run separately. A lagging cursor grants no spending authority.
+
+2. **Drain on the host.** Run `sudo touch /run/sn118-treasury-manual.drain`.
+   This suppresses new readiness while continuing to consume existing messages.
+   An in-flight publication can still land. Wait for Backroom to report
+   “Waiting for a fresh custody observation” and null readiness. The marker
+   survives service restart and disappears on reboot. Restart the procedure
+   after any unexpected restart or loss of the marker.
+
+3. **Prove idle.** Keep admissions closed for at least the full subscription
+   ack deadline (currently 600 seconds). Require repeated fresh
+   `manual_draining` logs with `journal_idle=true`, a healthy bridge, no
+   queued/dispatched/pending claims or missing receipts, and no changes to
+   request identities or settlements. Platform checks all rows, beyond the
+   recent list. An audit-pending row must have verified finalized movement
+   and a published receipt. Never resubmit it to repair attribution.
+   Require continuous zero undelivered messages and oldest unacked age for
+   both requests and reports over that interval in Cloud Monitoring. Wait for
+   samples covering the end of the interval. Gaps, errors or other operators
+   mean stay online. Never pull messages as a probe.
+
+4. **Park.** With the above evidence, stop only the manual service
+   (`sudo systemctl stop sn118-treasury-manual`). Check no signer process
+   remains, SQLite quick_check passes read-only on the active journal, and
+   record the journal and policy checksums privately. Recheck stale admissions,
+   both subscriptions and settlement history. If any check fails, restore
+   the same service with the marker intact for reconciliation. Otherwise run
+
+   ```sh
+   gcloud compute instances stop sn118-collector-transfer-signer \
+     --project=sn118-gamma-custody --zone=us-central1-a
+   ```
+
+   Verify TERMINATED and continued stale admission. To cancel a drain after
+   reconciliation, remove only the marker and repeat wake checks. Never
+   disable the service, clear the journal or discard a lease.
+
+For a legacy worker already continuously blocked by a verified incompatible
+runtime, require the same full request drain and independently verify all
+journal intents and operations are settled before stopping the idle service.
+Only blocker reports may still be flowing. Then wait for stale admission and
+both subscriptions to empty before parking. Restore the service on uncertainty.
+This exception ends as soon as the runtime or approval changes.
+
+### Finney v502 triage, 2026-12-13 (no admission)
+
+At finalized block 9715707
+(`0x295639d6d69a41c2d5b9816f35a742ff109c85da61a2ebe1650de09ca1bc9584`),
+the archive RPC returned code hash
+`0x75c89480832a120dff0163a2abca837efd5b6ed6ea9da3e23ddb8efefff949d3`.
+Compare exact post-state metadata to the v483 reference at 9346596 using
+`runtime_interface(metadata, COLLECTOR_SIGNER_SURFACE)`. Transaction version
+changed from 1 to 3. The changed entries are `call:Proxy.proxy`,
+`storage:Proxy.Proxies` and `extrinsic:signed_extensions` (now includes
+`CheckPqBinding`). Platform also rejected the treasury receipt surface at
+9715711 because `Proxy.proxy` changed. Source emission remained readable.
+
+A separate finalized `ProxyFilterRuntimeApi_get_proxy_filters(None)` read
+at `0xbcb5e016bf817eb54da1d58ed6b59d543958b539c317295ee9bce86fbdabf3df`
+returned eleven Transfer entries. In addition to the five expected calls
+it included EVM deposit, transfer_gamma, three HashedAccounts checks and
+Utility.batch_all. Registration also includes the checks and batch wrapper.
+Review [upstream filters](https://github.com/RaoFoundation/subtensor/blob/91ecc5cc1ee943ff2c783c0cca64ef49795f0ad8/runtime/src/proxy_filters/mod.rs)
+as a source lead only. A runtime-interface match alone cannot prove scope.
+
+Before reopening, remeasure the current finalized hash, verify matching build
+and source provenance, audit both proxy filters including nested calls and
+ownership implications, and obtain explicit custody review of any wider grant.
+Check SDK encoding against offline signed-extension fixtures and exercise
+receipt verification including rejected inner calls. Review the historical
+read path across intervening upgrades independently. Ship verified Platform
+decoding before enabling signing. Prepare a new offline collector policy and
+matching manual approval, migrate the existing journal with
+`scripts/treasury_migrate_collector_journal.py` under the approved ceremony,
+and verify the Platform pin and wake gates above. Do not add the live hash
+as a shortcut, reset the cursor, or submit a test payment.
