@@ -20,6 +20,7 @@ import math
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -344,11 +345,151 @@ def chat_openrouter(
     }
 
 
+def chat_vllm(
+    model: str, messages: list[dict], tools: list[dict] | None, num_predict: int
+) -> dict:
+    """A vLLM OpenAI-compatible server, called the way the backend calls the
+    Fast Code Mode executor: temperature 0, thinking off, server-side tool
+    parsing. Base URL from VLLM_BASE_URL (default http://127.0.0.1:8000)."""
+    import os
+
+    base = os.environ.get("VLLM_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+    body = {
+        "model": model,
+        "messages": to_openai(messages),
+        "temperature": 0,
+        "max_tokens": num_predict,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    if tools:
+        body["tools"] = tools
+    t0 = time.time()
+    for attempt in range(4):
+        try:
+            data = post(base + "/v1/chat/completions", body, timeout=300)
+            break
+        except Exception:
+            if attempt == 3:
+                raise
+            time.sleep(2**attempt * 2)
+            t0 = time.time()
+    choice = data["choices"][0]
+    msg = choice["message"]
+    calls = []
+    for c in msg.get("tool_calls") or []:
+        a = c["function"].get("arguments") or "{}"
+        try:
+            a = json.loads(a)
+        except json.JSONDecodeError:
+            a = {"code": a}
+        calls.append({"function": {"name": c["function"]["name"], "arguments": a}})
+    u = data.get("usage") or {}
+    return {
+        "message": {"content": msg.get("content") or "", "tool_calls": calls},
+        "prompt_eval_count": u.get("prompt_tokens", 0),
+        "eval_count": u.get("completion_tokens", 0),
+        "finish_reason": choice.get("finish_reason"),
+        "_wall": time.time() - t0,
+    }
+
+
+DITTO_ROUTER = "https://router.heyditto.ai/v1"
+
+
+def _ditto_router_key() -> str:
+    """DITTO_API_KEY, else the heyditto CLI's saved key. Never printed."""
+    import os
+
+    k = os.environ.get("DITTO_API_KEY")
+    if k:
+        return k
+    with open(os.path.expanduser("~/.config/heyditto/cli/config.json")) as f:
+        return json.load(f)["apiKey"]
+
+
+def chat_ditto_router(
+    endpoint: str,
+    messages: list[dict],
+    tools: list[dict] | None,
+    think,
+    num_predict: int,
+) -> dict:
+    """Ditto Router, `dr:<endpoint slug>`. The slug selects the endpoint and
+    its model. Use a memory-off endpoint (recall and record disabled, no
+    system prompt or tools): a bare model id runs the default profile, which
+    recalls the account's memories into the prompt and records the bench
+    prompts. A reply that reports injected memories stops the run."""
+    body = {
+        "model": endpoint,
+        "messages": to_openai(messages),
+        "temperature": 0,
+        "max_tokens": max(num_predict, 4096) if think else num_predict,
+        "reasoning": {"effort": think} if think else {"enabled": False},
+    }
+    if tools:
+        body["tools"] = tools
+    hdr = {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + _ditto_router_key(),
+    }
+    t0 = time.time()
+    for attempt in range(5):
+        try:
+            req = urllib.request.Request(
+                DITTO_ROUTER + "/chat/completions",
+                data=json.dumps(body).encode(),
+                headers=hdr,
+            )
+            with urllib.request.urlopen(req, timeout=300) as r:
+                data = json.load(r)
+                injected = r.headers.get("X-Ditto-Memory-Injected") or "0"
+            if "choices" not in data:
+                raise RuntimeError(str(data.get("error"))[:300])
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 401, 403, 404, 413) or attempt == 4:
+                raise RuntimeError(
+                    f"Ditto Router HTTP {e.code}: {e.read()[:300]!r}"
+                ) from e
+            time.sleep(2**attempt * 3)
+        except Exception:
+            if attempt == 4:
+                raise
+            time.sleep(2**attempt * 3)
+    if injected.strip() not in ("", "0"):
+        raise SystemExit(
+            f"Ditto Router endpoint {endpoint!r} injected {injected} memories; use a memory-off endpoint"
+        )
+    choice = data["choices"][0]
+    msg = choice["message"]
+    calls = []
+    for c in msg.get("tool_calls") or []:
+        a = c["function"].get("arguments") or "{}"
+        try:
+            a = json.loads(a)
+        except json.JSONDecodeError:
+            a = {"code": a}
+        calls.append({"function": {"name": c["function"]["name"], "arguments": a}})
+    u = data.get("usage") or {}
+    return {
+        "message": {"content": msg.get("content") or "", "tool_calls": calls},
+        "prompt_eval_count": u.get("prompt_tokens", 0),
+        "eval_count": u.get("completion_tokens", 0),
+        "cost": u.get("cost", 0.0) or 0.0,
+        "finish_reason": choice.get("finish_reason"),
+        "_wall": time.time() - t0,
+    }
+
+
 def chat(
     model: str, messages: list[dict], tools: list[dict] | None, think, num_predict: int
 ) -> dict:
     if MLX_BACKEND is not None and model == "mlx":
         return MLX_BACKEND.chat(messages, tools, num_predict)
+    if model.startswith("vllm:"):
+        return chat_vllm(model[5:], messages, tools, num_predict)
+    if model.startswith("dr:"):
+        return chat_ditto_router(model[3:], messages, tools, think, num_predict)
     if model.startswith("or:"):
         return chat_openrouter(model[3:], messages, tools, think, num_predict)
     if model.startswith("vg:"):
@@ -384,9 +525,20 @@ def think_for(model: str):
 
 
 def episode(args, seed: int, case: dict, short: Shortlist) -> dict:
-    if args.shortlists is not None:
+    listed = (args.shortlists or {}).get(str(seed), {}).get(case["id"])
+    shortlist_source = (
+        "file"
+        if listed is not None
+        else "idf"
+        if args.shortlists is not None or args.no_gold
+        else "idf+gold"
+    )
+    if listed is not None:
         # a learned selector's shortlist (tools_head/tools_eval.py), gold-free
-        tools = [short.by_name[n] for n in args.shortlists[str(seed)][case["id"]]]
+        tools = [short.by_name[n] for n in listed]
+    elif args.shortlists is not None:
+        # a case the file does not list (a v19 -memory case): IDF, gold-free
+        tools = short.pick(case["prompt"], [], args.k, gold=False)
     else:
         tools = short.pick(
             case["prompt"], case["expected"], args.k, gold=not args.no_gold
@@ -401,6 +553,9 @@ def episode(args, seed: int, case: dict, short: Shortlist) -> dict:
         "seed": seed,
         "case_id": case["id"],
         "category": case["category"],
+        "kind": case.get("kind") or "tool",
+        "bench": args.bench,
+        "shortlist": shortlist_source,
         "model": args.model
         if args.model != "mlx"
         else f"mlx:{args.mlx_path}+{args.adapter or 'base'}",
@@ -437,6 +592,8 @@ def episode(args, seed: int, case: dict, short: Shortlist) -> dict:
         rec["output_tokens"] += r.get("eval_count", 0)
         rec["model_wall"] += r["_wall"]
         rec["cost_usd"] = rec.get("cost_usd", 0.0) + r.get("cost", 0.0)
+        if r.get("finish_reason") == "length":
+            rec["length_stops"] = rec.get("length_stops", 0) + 1
         msg = r.get("message", {})
         calls = msg.get("tool_calls") or []
         content = msg.get("content") or ""
@@ -595,6 +752,22 @@ def main() -> None:
         choices=["auto", "off", "low", "medium", "high"],
         help="OpenRouter reasoning effort (auto: low for gpt-oss, else off)",
     )
+    ap.add_argument(
+        "--bench",
+        type=int,
+        default=18,
+        help="bench_version cmsim must be serving (checked against GET /info; a binary without it is v18)",
+    )
+    ap.add_argument(
+        "--kinds",
+        default="tool,memory",
+        help="case kinds to run: tool, memory (memory needs cmsim -memory)",
+    )
+    ap.add_argument(
+        "--case-ids",
+        default="",
+        help="run only these case ids (comma-separated; for smoke runs)",
+    )
     args = ap.parse_args()
     THINK = args.think
     args.shortlists = (
@@ -603,6 +776,17 @@ def main() -> None:
     if args.shortlists is not None:
         args.no_gold = True
     SIM = args.sim
+    try:
+        info = get(f"{SIM}/info")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        info = {"bench": 18, "memory": False}
+    if info.get("bench") != args.bench:
+        sys.exit(
+            f"cmsim at {SIM} serves bench {info.get('bench')}, not --bench {args.bench}"
+        )
+    kinds = {k.strip() for k in args.kinds.split(",") if k.strip()}
     if args.mlx_path:
         args.model = "mlx"
         MLX_BACKEND = MLX(args.mlx_path, args.adapter or None)
@@ -618,6 +802,10 @@ def main() -> None:
             cases = get(f"{SIM}/cases?seed={seed}")
             for c in cases:
                 c["expected"] = c.get("expected") or []
+            cases = [c for c in cases if (c.get("kind") or "tool") in kinds]
+            if args.case_ids:
+                want = set(args.case_ids.split(","))
+                cases = [c for c in cases if c["id"] in want]
             if args.limit:
                 cases = cases[: args.limit]
             for case in cases:
