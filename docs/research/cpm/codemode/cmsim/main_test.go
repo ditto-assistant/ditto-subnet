@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ditto-assistant/dittobench-datagen/gen"
+	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
 
 // testEpisode serves one memory tool that answers without touching the
@@ -177,6 +180,34 @@ func TestLocalOnlyRefusesBrowserRequests(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		if rec.Code != tc.want {
 			t.Errorf("%s: got %d, want %d", tc.name, rec.Code, tc.want)
+		}
+	}
+}
+
+func TestScopedMemStoreKeepsUserAndWave(t *testing.T) {
+	pair := func(id string) protocol.MemoryPair { return protocol.MemoryPair{PairID: id, Prompt: id, Response: id} }
+	art := gen.DatasetArtifact{MemoryWaves: []protocol.SeedRequest{
+		{UserID: "miner", Wave: 0, Pairs: []protocol.MemoryPair{pair("m0")}},
+		{UserID: "miner", Wave: 1, Pairs: []protocol.MemoryPair{pair("m1")}},
+		{UserID: "miner", Wave: 2, Pairs: []protocol.MemoryPair{pair("m2")}},
+		{UserID: "colleague", Wave: 0, Pairs: []protocol.MemoryPair{pair("c0")}},
+	}}
+	for _, tc := range []struct {
+		user string
+		wave int
+		want []string
+	}{
+		{"miner", 0, []string{"m0"}},
+		{"miner", 1, []string{"m0", "m1"}},
+		{"colleague", 2, []string{"c0"}},
+	} {
+		m := newScopedMemStore(art, tc.user, tc.wave)
+		var got []string
+		for _, p := range m.pairs {
+			got = append(got, p.PairID)
+		}
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Errorf("%s/%d: got %v, want %v", tc.user, tc.wave, got, tc.want)
 		}
 	}
 }
