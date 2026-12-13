@@ -13,7 +13,7 @@ ARG DITTOBENCH_SOFTWARE_VERSION=unknown
 ARG DITTOBENCH_SOURCE_SHA=unknown
 
 # ---- build stage ----
-FROM golang:1.27.3-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c AS build
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 WORKDIR /src/services/dittobench-api
 
 # The AST structural fingerprint (internal/astfp) uses go-tree-sitter, which wraps
@@ -63,7 +63,7 @@ RUN CGO_ENABLED=1 GOOS=linux go build \
 # fetch inside a deterministic RUN layer instead of remote ADD: remote ADD asks
 # the origin to revalidate on every build, while this layer can be restored from
 # the architecture-specific release cache after its first verified download.
-FROM alpine:3.22@sha256:2e0b81d60597f449baa56dc25d355367869d2dca4cd57e866f1e2b52af3eb55f AS confirmation-assets
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS confirmation-assets
 RUN wget -q -O /longmemeval_s_cleaned.json \
       https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json && \
     echo "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442  /longmemeval_s_cleaned.json" \
@@ -74,7 +74,7 @@ RUN wget -q -O /longmemeval_s_cleaned.json \
 # This opt-in target runs the API beside a host Docker daemon. The binary shells
 # out to both git and docker when it materializes and runs miner submissions.
 # Keep the ordinary runtime below as the default target for hosted practice.
-FROM docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d AS sandbox
+FROM docker:29.9.3-cli@sha256:5a7af0dcb0e46c803efe9b45371dd21cb500e5b4453250394ac6f06d49b6e6f1 AS sandbox
 RUN apk upgrade --no-cache ca-certificates ca-certificates-bundle
 ARG DITTOBENCH_SOFTWARE_VERSION
 ARG DITTOBENCH_SOURCE_SHA
@@ -103,7 +103,7 @@ EXPOSE 8000
 ENTRYPOINT ["/updater-bootstrap"]
 
 # ---- runtime stage ----
-FROM gcr.io/distroless/static:nonroot@sha256:d62067879de890a1def9da0e7766b7d20810a5e5555cef8506b752437d7a3e88 AS runtime
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS runtime
 ARG DITTOBENCH_SOFTWARE_VERSION
 ARG DITTOBENCH_SOURCE_SHA
 COPY --from=build /out/dittobench-api /dittobench-api
@@ -119,7 +119,7 @@ ENTRYPOINT ["/dittobench-api", "-port", "8000"]
 # policy required by its candidate-capability router. A later reviewed service
 # profile must still supply the socket, token, private state, host network, and
 # narrowed firewall before it can receive work.
-FROM docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d AS coding-executor-scorer
+FROM docker:29.9.3-cli@sha256:5a7af0dcb0e46c803efe9b45371dd21cb500e5b4453250394ac6f06d49b6e6f1 AS coding-executor-scorer
 RUN apk upgrade --no-cache ca-certificates ca-certificates-bundle
 ARG DITTOBENCH_SOFTWARE_VERSION
 ARG DITTOBENCH_SOURCE_SHA

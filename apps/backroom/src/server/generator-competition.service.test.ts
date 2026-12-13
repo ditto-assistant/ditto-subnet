@@ -806,8 +806,18 @@ describe('generator competition MCP tools', () => {
         return Response.json({ available: true, status: { last_tick_at: null, last_success_at: null, last_error: null, last_actions: ['round 8: committed'], ticks: 3 }, schedule })
       }
       if (path.endsWith('/rounds/tick')) return Response.json({ actions: ['round 8: committed'], schedule })
-      if (path.endsWith('/rounds/7/dataset')) {
-        return Response.json({ round_index: 7, dataset_sha256: 'bb'.repeat(32), seed: 'cc'.repeat(32), size_bytes: 3, dataset_base64: 'e30=' })
+      if (path.startsWith('/api/v1/admin/generator-competition/rounds/7/dataset/chunk?')) {
+        // A 3-byte dataset '{}\n' served one byte per page when asked.
+        const query = new URL(`https://x${path}`).searchParams
+        const offset = Number(query.get('offset'))
+        const limit = Number(query.get('limit'))
+        const bytes = new TextEncoder().encode('{}\n').slice(offset, offset + limit)
+        const end = offset + bytes.length
+        return Response.json({
+          round_index: 7, dataset_sha256: 'bb'.repeat(32), seed: 'cc'.repeat(32), size_bytes: 3,
+          offset, chunk_bytes: bytes.length, chunk_sha256: 'dd'.repeat(32), next_offset: end < 3 ? end : null,
+          chunk_base64: Buffer.from(bytes).toString('base64'),
+        })
       }
       if (path.endsWith('/default-generator/upload-url')) {
         return Response.json({ bucket: 'traces', key: 'generator-default/v1/op/k.tar.gz', url: 'https://s3.example/put', method: 'PUT', content_type: 'application/gzip', expires_in: 300, max_bytes: 4194304 })
@@ -891,8 +901,28 @@ describe('generator competition MCP tools', () => {
 
     const artifactReader = await connect([BACKROOM_READ_SCOPE, BACKROOM_ARTIFACT_SCOPE])
     try {
+      // One default page carries the whole small dataset.
       expect(json(await artifactReader.client.callTool({ name: 'get_generator_round_dataset', arguments: { roundIndex: 7 } })))
-        .toMatchObject({ dataset_sha256: 'bb'.repeat(32), size_bytes: 3 })
+        .toMatchObject({ dataset_sha256: 'bb'.repeat(32), size_bytes: 3, offset: 0, chunk_bytes: 3, next_offset: null, chunk_base64: 'e30K' })
+      expect(calls.at(-1)?.[1]).toBe('/api/v1/admin/generator-competition/rounds/7/dataset/chunk?offset=0&limit=524288')
+      // Paging by next_offset rebuilds the exact bytes.
+      let offset: number | null = 0
+      let rebuilt = ''
+      while (offset !== null) {
+        const page = json(await artifactReader.client.callTool({
+          name: 'get_generator_round_dataset', arguments: { roundIndex: 7, offset, limit: 1 },
+        })) as { chunk_base64: string, next_offset: number | null }
+        rebuilt += Buffer.from(page.chunk_base64, 'base64').toString()
+        offset = page.next_offset
+      }
+      expect(rebuilt).toBe('{}\n')
+      // A page larger than one MCP result can carry is refused before Platform.
+      const before = calls.length
+      const tooLarge = await artifactReader.client.callTool({
+        name: 'get_generator_round_dataset', arguments: { roundIndex: 7, limit: 524289 },
+      })
+      expect(tooLarge.isError).toBe(true)
+      expect(calls.length).toBe(before)
     } finally {
       await artifactReader.client.close()
       await artifactReader.server.close()

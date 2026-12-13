@@ -272,6 +272,15 @@ class ScorerBenchmarkCapability(BaseModel):
     generator_frontier_oracle: bool = Field(
         default=False, exclude_if=lambda value: not value
     )
+    # The scorer's oracle runs seed the round column's whole memory, exactly
+    # what the panel saw (its ``generator-frontier-oracle-full-memory-v1``
+    # feature, oracle contract v2). Absent unless true, so validators without
+    # it sign exactly the bytes they always did; Platform leases an oracle job
+    # only to a validator that forwards it, so no oracle answers on the retired
+    # v1 window a generator could steer.
+    generator_frontier_oracle_full_memory: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
     # The models the scorer lets a frontier oracle run answer on instead of the
     # bench contract's harness model, read from its
     # ``generator-frontier-oracle-model:<model>`` features. Absent unless
@@ -322,6 +331,13 @@ class ScorerBenchmarkCapability(BaseModel):
         versions = self.supported_bench_versions
         if self.generator_frontier_oracle and not self.generator_rounds:
             raise ValueError("the frontier oracle mode requires the round mode")
+        if (
+            self.generator_frontier_oracle_full_memory
+            and not self.generator_frontier_oracle
+        ):
+            raise ValueError(
+                "the full-memory frontier oracle requires the frontier oracle mode"
+            )
         if (
             self.generator_frontier_oracle_models is not None
             and not self.generator_frontier_oracle

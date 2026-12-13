@@ -232,6 +232,12 @@ class TestSeoRoutes:
         assert robots.status_code == 200
         assert robots.headers["Cache-Control"] == STATIC_DOC_CACHE_CONTROL
         assert "Sitemap: http://test/sitemap.xml" in robots.text
+        # SN-531: query-string permutations of dashboard pages are UI state; the
+        # public read API (with its query parameters) stays crawlable.
+        lines = robots.text.splitlines()
+        assert "Disallow: /*?" in lines
+        assert "Allow: /api/" in lines
+        assert "Disallow: /" not in lines
 
         llms = await _get(app, "/llms.txt")
         assert llms.status_code == 200

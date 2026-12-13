@@ -22,7 +22,7 @@ from typing import Any
 from uuid import UUID
 
 from ditto.chain.errors import ChainConnectionError
-from ditto.chain.models import ChainMinerEmissionReceipt
+from ditto.chain.models import ChainMinerEmissionReceipt, ChainWeightVector
 from ditto.chain.runtime_interface import (
     metadata_at,
     require_audited_interface,
@@ -209,6 +209,9 @@ class WinnerPayoutDecision:
     support_lower: int
     other_upper: int
     blocked_reason: str | None
+    attributed_lower: int = 0
+    attributed_other_upper: int = 0
+    corroborated_hotkeys: tuple[str, ...] = ()
 
 
 def vector_digest(vector: list[tuple[int, int]] | tuple[tuple[int, int], ...]) -> str:
@@ -218,23 +221,96 @@ def vector_digest(vector: list[tuple[int, int]] | tuple[tuple[int, int], ...]) -
     ).hexdigest()
 
 
+def _vector_corroborates_winner(
+    vector: ChainWeightVector | None,
+    *,
+    voter: VotingStake,
+    miner_hotkey: str,
+    owner_hotkey: str,
+    earnings: dict[str, int],
+    maximum: int,
+) -> bool:
+    """True when an unattributed voter's consumed on-chain vector unambiguously
+    places maximal non-owner weight on ``miner_hotkey``.
+
+    Only non-zero weights outside ``owner_hotkey`` (subnet burn) are compared.
+    Exact top-weight ties are accepted only when every tied destination also
+    received the maximal miner payout, rejecting uniform or padded vectors.
+    """
+    if vector is None or vector.validator_uid != voter.uid:
+        return False
+    seen: set[str] = set()
+    non_owner: list[tuple[str, int]] = []
+    for weight in vector.weights:
+        if (
+            weight.hotkey in seen
+            or type(weight.value) is not int
+            or not 0 <= weight.value <= 65535
+        ):
+            return False
+        seen.add(weight.hotkey)
+        if weight.value > 0 and weight.hotkey != owner_hotkey:
+            non_owner.append((weight.hotkey, weight.value))
+    if not non_owner:
+        return False
+    top_weight = max(value for _, value in non_owner)
+    top_hotkeys = {hotkey for hotkey, value in non_owner if value == top_weight}
+    return miner_hotkey in top_hotkeys and all(
+        earnings.get(hotkey, 0) == maximum for hotkey in top_hotkeys
+    )
+
+
 def evaluate_winner_payout(
     *,
     receipt: ChainMinerEmissionReceipt,
     stake: tuple[VotingStake, ...],
     backings: tuple[WinnerBacking, ...],
 ) -> WinnerPayoutDecision:
-    """Prove strictly >2/3 effective stake with conservative quantization bounds.
+    """Prove exact-submission winner payout with conservative stake bounds.
 
     Runtime StakeWeight stores floor(stake * 65535). q +/- 1 conservatively
-    contains each runtime I32F32 stake value. Compare supporting LOWER stake
-    with twice ALL OTHER UPPER stake. Unknown evidence and even q=0 validators
-    remain in the denominator. No count-based or self-selected quorum exists.
-    Exact payout ties are allowed; a merely positive tail payout is not.
+    contains each runtime I32F32 stake value, and every active, permitted
+    validator (including q=0 and unattributed validators) remains in the
+    denominator. No count-based or self-selected quorum exists.
+
+    A candidate ``(agent_id, artifact_sha256, miner_hotkey)`` qualifies only
+    when ALL of the following hold:
+    1. Its ``miner_hotkey`` received positive on-chain earnings equal to the
+       maximal miner payout in ``receipt.earnings`` (exact ties allowed; a
+       merely positive tail payout is not).
+    2. Direct supermajority: cryptographically attributed receipts for this
+       exact identity hold strictly >2/3 of effective electorate stake
+       (``attributed_lower > 2 * attributed_other_upper``); OR
+    3. Majority attribution + on-chain supermajority: cryptographically
+       attributed receipts for this exact identity hold strictly >1/2 of
+       effective electorate stake (``attributed_lower > attributed_other_upper``
+       — uniquely identifying at most one submission and controlling Bittensor
+       Yuma consensus at ``kappa = 0.5``), AND adding unattributed electorate
+       voters (with ``stake_u16 > 0`` and no verified backing of their own;
+       explicit dissenting receipts never corroborate) whose consumed on-chain
+       vector in ``receipt.vectors`` places maximal non-owner weight on
+       ``miner_hotkey`` raises combined support strictly >2/3 of effective
+       electorate stake (``combined_lower > 2 * combined_other_upper``).
     """
 
-    def blocked(reason: str, lower: int = 0, upper: int = 0) -> WinnerPayoutDecision:
-        return WinnerPayoutDecision(None, None, None, lower, upper, reason)
+    def blocked(
+        reason: str,
+        lower: int = 0,
+        upper: int = 0,
+        *,
+        attributed_lower: int = 0,
+        attributed_other_upper: int = 0,
+    ) -> WinnerPayoutDecision:
+        return WinnerPayoutDecision(
+            None,
+            None,
+            None,
+            lower,
+            upper,
+            reason,
+            attributed_lower=attributed_lower,
+            attributed_other_upper=attributed_other_upper,
+        )
 
     if not stake or len({s.hotkey for s in stake}) != len(stake):
         return blocked("missing_or_duplicate_voting_stake")
@@ -247,16 +323,23 @@ def evaluate_winner_payout(
         return blocked("no_effective_validator_stake")
     if len({b.validator_hotkey for b in backings}) != len(backings):
         return blocked("ambiguous_validator_backing")
+    vectors_by_hotkey: dict[str, ChainWeightVector] = {}
+    for vector in receipt.vectors:
+        if vector.validator_hotkey in vectors_by_hotkey:
+            return blocked("ambiguous_validator_vector")
+        vectors_by_hotkey[vector.validator_hotkey] = vector
     by_hotkey = {b.validator_hotkey: b for b in backings}
     candidates = {(b.agent_id, b.artifact_sha256, b.miner_hotkey) for b in backings}
     earnings = {e.hotkey: e.amount_rao for e in receipt.earnings}
     if not earnings or len(earnings) != len(receipt.earnings):
         return blocked("missing_or_duplicate_miner_payout")
     maximum = max(earnings.values())
-    best_lower, best_upper = 0, sum(s.stake_u16 + 1 for s in electorate)
+    total_upper = sum(s.stake_u16 + 1 for s in electorate)
+    best_lower, best_upper = 0, total_upper
+    best_attr_lower, best_attr_upper = 0, total_upper
     qualified: list[WinnerPayoutDecision] = []
     for identity in sorted(candidates, key=lambda c: (str(c[0]), c[1], c[2])):
-        lower = upper = 0
+        attr_lower = attr_upper = 0
         for voter in electorate:
             backing = by_hotkey.get(voter.hotkey)
             if (
@@ -264,21 +347,97 @@ def evaluate_winner_payout(
                 and (backing.agent_id, backing.artifact_sha256, backing.miner_hotkey)
                 == identity
             ):
-                lower += max(0, voter.stake_u16 - 1)
+                attr_lower += max(0, voter.stake_u16 - 1)
             else:
-                upper += voter.stake_u16 + 1
-        if lower > best_lower:
-            best_lower, best_upper = lower, upper
-        if lower <= 2 * upper:
+                attr_upper += voter.stake_u16 + 1
+        if attr_lower > best_attr_lower:
+            best_attr_lower, best_attr_upper = attr_lower, attr_upper
+        if attr_lower > best_lower:
+            best_lower, best_upper = attr_lower, attr_upper
+        # Cryptographic attribution must at minimum hold a strict majority of
+        # all active, permitted stake (>1/2) so at most one submission identity
+        # can ever qualify and no minority can piggyback on weight copiers.
+        if attr_lower <= attr_upper:
             continue
         agent_id, sha, hotkey = identity
         if earnings.get(hotkey, 0) <= 0 or earnings[hotkey] != maximum:
-            return blocked("winner_did_not_receive_maximal_miner_payout", lower, upper)
+            return blocked(
+                "winner_did_not_receive_maximal_miner_payout",
+                attr_lower,
+                attr_upper,
+                attributed_lower=attr_lower,
+                attributed_other_upper=attr_upper,
+            )
+        if attr_lower > 2 * attr_upper:
+            qualified.append(
+                WinnerPayoutDecision(
+                    agent_id,
+                    sha,
+                    hotkey,
+                    attr_lower,
+                    attr_upper,
+                    None,
+                    attributed_lower=attr_lower,
+                    attributed_other_upper=attr_upper,
+                )
+            )
+            continue
+        # Direct receipts hold >1/2 (Yuma consensus majority) but <=2/3, e.g.
+        # when external weight-copying validators do not submit Platform
+        # receipts. Count unattributed active voters (never dissenting receipts)
+        # whose consumed on-chain vector places maximal non-owner weight on the
+        # same winning hotkey, and still require >2/3 combined effective stake.
+        combined_lower = combined_upper = 0
+        corroborated: list[str] = []
+        for voter in electorate:
+            backing = by_hotkey.get(voter.hotkey)
+            if (
+                backing is not None
+                and (backing.agent_id, backing.artifact_sha256, backing.miner_hotkey)
+                == identity
+            ):
+                combined_lower += max(0, voter.stake_u16 - 1)
+            elif (
+                backing is None
+                and voter.stake_u16 > 0
+                and _vector_corroborates_winner(
+                    vectors_by_hotkey.get(voter.hotkey),
+                    voter=voter,
+                    miner_hotkey=hotkey,
+                    owner_hotkey=receipt.owner_hotkey,
+                    earnings=earnings,
+                    maximum=maximum,
+                )
+            ):
+                combined_lower += max(0, voter.stake_u16 - 1)
+                corroborated.append(voter.hotkey)
+            else:
+                combined_upper += voter.stake_u16 + 1
+        if combined_lower > best_lower:
+            best_lower, best_upper = combined_lower, combined_upper
+        if combined_lower <= 2 * combined_upper:
+            continue
         qualified.append(
-            WinnerPayoutDecision(agent_id, sha, hotkey, lower, upper, None)
+            WinnerPayoutDecision(
+                agent_id,
+                sha,
+                hotkey,
+                combined_lower,
+                combined_upper,
+                None,
+                attributed_lower=attr_lower,
+                attributed_other_upper=attr_upper,
+                corroborated_hotkeys=tuple(sorted(corroborated)),
+            )
         )
     if len(qualified) != 1:
-        return blocked("insufficient_attributed_stake", best_lower, best_upper)
+        return blocked(
+            "insufficient_attributed_stake",
+            best_lower,
+            best_upper,
+            attributed_lower=best_attr_lower,
+            attributed_other_upper=best_attr_upper,
+        )
     return qualified[0]
 
 

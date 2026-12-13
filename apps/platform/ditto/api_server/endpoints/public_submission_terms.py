@@ -32,6 +32,28 @@ from ditto.api_models.model_context import (
     SIGNATURE_DOMAIN,
     ModelContextSettings,
 )
+from ditto.api_models.model_training import (
+    COMMITMENT_PREFIX as MT_COMMITMENT_PREFIX,
+)
+from ditto.api_models.model_training import (
+    MANIFEST_FILENAME as MT_MANIFEST_FILENAME,
+)
+from ditto.api_models.model_training import (
+    MANIFEST_SCHEMA as MT_MANIFEST_SCHEMA,
+)
+from ditto.api_models.model_training import (
+    MAX_MANIFEST_BYTES as MT_MAX_MANIFEST_BYTES,
+)
+from ditto.api_models.model_training import (
+    RECIPE_FILENAME as MT_RECIPE_FILENAME,
+)
+from ditto.api_models.model_training import (
+    SIGNATURE_DOMAIN as MT_SIGNATURE_DOMAIN,
+)
+from ditto.api_models.model_training import (
+    TRAINING_SCORE_VERSION,
+    ModelTrainingSettings,
+)
 from ditto.api_models.submission_terms import (
     ArtifactContract,
     ArtifactLimit,
@@ -49,6 +71,9 @@ from ditto.api_server.endpoints.upload import (
 from ditto.api_server.generator_competition import load_settings
 from ditto.api_server.model_context_competition import (
     load_settings as load_model_context_settings,
+)
+from ditto.api_server.model_training_competition import (
+    load_settings as load_model_training_settings,
 )
 from ditto.api_server.readmission import readmission_terms
 from ditto.api_server.readmission_cost_basis import readmission_cost_basis
@@ -80,7 +105,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/public/submission-terms", tags=["public"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
-COMPETITIONS: tuple[CompetitionId, ...] = ("memory", "generator", "model_context")
+COMPETITIONS: tuple[CompetitionId, ...] = (
+    "memory",
+    "generator",
+    "model_context",
+    "model_training",
+)
 _SOURCE_LIMITS = "ditto_screening_protocol.source_limits"
 
 
@@ -289,6 +319,70 @@ def _model_context_deliverable(settings: ModelContextSettings) -> ArtifactContra
     )
 
 
+def _model_training_deliverable(settings: ModelTrainingSettings) -> ArtifactContract:
+    bases = ", ".join(
+        f"{b.base_id} ({b.hf_repo}@{b.revision})" for b in settings.base_allowlist
+    )
+    return ArtifactContract(
+        kind="model_training_bundle",
+        format=(
+            "a public Hugging Face repo pinned at a 40-hex commit containing "
+            f"{MT_MANIFEST_FILENAME}, a declarative {MT_RECIPE_FILENAME}, "
+            "JSONL training datasets, and optional LoRA adapter safetensors"
+        ),
+        contract_version=(
+            f"{MT_MANIFEST_SCHEMA}; training_score_version {TRAINING_SCORE_VERSION}"
+        ),
+        required_files=[MT_MANIFEST_FILENAME, MT_RECIPE_FILENAME],
+        limits=[
+            ArtifactLimit(
+                name="max_total_bytes",
+                value=settings.max_total_bytes,
+                unit="bytes",
+                source="setting",
+                reference="model_training.max_total_bytes",
+                description="total size of all files listed in the manifest",
+            ),
+            ArtifactLimit(
+                name="max_dataset_bytes",
+                value=settings.max_dataset_bytes,
+                unit="bytes",
+                source="setting",
+                reference="model_training.max_dataset_bytes",
+                description="total size of JSONL dataset files in the bundle",
+            ),
+            ArtifactLimit(
+                name="max_lora_rank",
+                value=settings.max_lora_rank,
+                unit="rank",
+                source="setting",
+                reference="model_training.max_lora_rank",
+                description="the largest LoRA rank (r) a recipe stage may request",
+            ),
+            ArtifactLimit(
+                name="max_manifest_bytes",
+                value=MT_MAX_MANIFEST_BYTES,
+                unit="bytes",
+                source="code",
+                reference="ditto.api_models.model_training.MAX_MANIFEST_BYTES",
+                description=f"the {MT_MANIFEST_FILENAME} file",
+            ),
+        ],
+        upload_endpoint="/api/v1/model-training/submissions",
+        signature_payload=(
+            f"{MT_SIGNATURE_DOMAIN}:{{hotkey}}:{{hf_repo}}:{{revision}}:"
+            "{manifest_sha256}:{ts}:{nonce}"
+        ),
+        notes=[
+            f"commit {MT_COMMITMENT_PREFIX}<manifest_sha256> on chain first; "
+            "the earlier commitment block owns duplicate bundles",
+            "declarative JSON recipes + JSONL datasets + optional safetensors only: "
+            "no pickle, no *.py, no shell hooks",
+            f"bases: {bases}",
+        ],
+    )
+
+
 def _fee(
     effective: EffectiveSubmissionSettings,
     competition: CompetitionId,
@@ -317,6 +411,7 @@ async def _all_terms(
     )
     generator = (await load_settings(session)).settings
     model_context = (await load_model_context_settings(session)).settings
+    model_training = (await load_model_training_settings(session)).settings
     activation = await current_readmission_activation(session, settings=effective)
     # The cost basis is published once readmission is announced; before that
     # the public terms skip the aggregation entirely. It is informational, so
@@ -383,6 +478,23 @@ async def _all_terms(
                 competition_requires_fee=model_context.upload_fee_required,
             ),
             terms_endpoint="/api/v1/model-context/upload-terms",
+        ),
+        CompetitionSubmissionTerms(
+            competition="model_training",
+            accepting=model_training.mode != "off",
+            deliverable=_model_training_deliverable(model_training),
+            cooldown=SubmissionCooldownTerms(
+                seconds=model_training.upload_cooldown_seconds,
+                scope="hotkey",
+                source="setting",
+                reference="model_training.upload_cooldown_seconds",
+            ),
+            fee=_fee(
+                effective,
+                "model_training",
+                competition_requires_fee=(model_training.admission_fee_mode != "off"),
+            ),
+            terms_endpoint="/api/v1/model-training/upload-terms",
         ),
     ]
 

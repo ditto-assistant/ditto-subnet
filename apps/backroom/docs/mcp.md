@@ -21,6 +21,16 @@ feed (`GET /api/v1/public/first-seen/checkpoints`) without trusting Backroom.
 Only hashes and a keyed `owner_commitment` are returned — never source bytes,
 raw coldkeys, or raw hotkeys.
 
+`get_ditto_account_links` (`backroom:read`) reads
+`GET /api/v1/admin/ditto-account-links` to inspect live `DITTO_LINK_*`
+activation/config flags (`enabled`, `issuer`, `redirect_url`, `return_url`,
+`allow_spend_scope`, `client_id_configured`, `client_secret_configured`,
+`callback_challenge_configured` — never secrets or challenge tokens), aggregate
+active link counts (`miner_hotkey_links_active`, `coldkey_links_active`,
+`credits_spend_enabled_count`, `pending_attempts`), and optional exact-filtered
+active `miner_ditto_links` and `coldkey_ditto_links` rows (by `hotkey`,
+`coldkey`, or `dittoUserId`; bounded `limit` 1–100, default 25; no email PII).
+
 `get_screening_verification_readiness` also reports the existing source-review
 job for that exact agent and attempt, when present. It checks the current
 artifact binding, completion state, canonical finding digest, policy suffix and
@@ -377,8 +387,11 @@ opens, once it is scored or void.
     - the scored matrix;
     - what a round opened now would freeze, and every blocker;
     - the round driver's last tick.
-  - `get_generator_round_dataset` (`backroom:artifact:read`) downloads a
-    closed round's exact dataset to reproduce it.
+  - `get_generator_round_dataset` (`backroom:artifact:read`) pages a closed
+    round's exact dataset bytes to reproduce it. A whole dataset (5.4 MB for
+    an 8-column round) exceeds one MCP tool result (1 MiB), so each call
+    returns at most 512 KiB from `offset` with `next_offset`; concatenate the
+    decoded chunks until `next_offset` is null and check `dataset_sha256`.
   - `get_dueling_season` reads the dueling bench (bench v16+) seasons: the
     target version (shadow while only rolling out) and why no season can
     open; the open, committed and recent seasons; or one season by id with
@@ -387,6 +400,20 @@ opens, once it is scored or void.
     counts. The secret and season seed appear only once a season is revealed.
   - `list_dueling_slices` lists slice preparations (one per season and run
     seed) with status, attempts, latency and digests, never the bytes.
+  - `list_generator_source_releases` lists one row per paid or pinned miner
+    generator (neither: no row, the source stays private) with
+    `release_reason` (`pinned`, `paid`, `pinned_and_paid`), `first_paid_at`,
+    both clocks (`pinned_release_at`, `paid_release_at`), the notice clock
+    (`notice_release_at` = `created_at` + embargo), `release_at` (the earlier
+    of pinned and paid, never before the notice clock: no source goes public
+    less than the embargo after its countdown first appeared) and its
+    `release_basis` (`pinned`, `paid` or `notice`), and status (`held` = paid
+    but rejected or copy-held, so no paid clock runs). Miners read the same clocks at public
+    `GET /public/dueling/generator-sources`. `payment_replay` shows the
+    `first_paid_at` replay watermark: each season tick replays only the ledger
+    epoch pins after `processed_through`; `full_replays` counts whole-history
+    replays (`initial` once, then `history_changed` when a late pin or round,
+    a backdated qualification or a cleared copy hold changes data before it).
   - `list_generator_promotion_candidates` returns discriminating round cases.
   - `get_generator_board` returns the ledger validators fold.
 - **Writes (`backroom:write`, actor recorded):**
@@ -412,9 +439,10 @@ opens, once it is scored or void.
     `unsolved`, but every agent failing a case does not prove it broken.
     With `frontier_weight > 0` and `frontier_oracle_agent_id` set, a scored
     round's unsolved miner-column cases go to the frontier oracle (that
-    reference agent, answering each case from a bounded context derived from
-    its answer key) on a validator whose scorer runs
-    `generator-frontier-oracle-v1`. Cases it passes are attested, and each
+    reference agent, seeded with the column's whole memory exactly as the
+    panel was) on a validator whose scorer runs
+    `generator-frontier-oracle-v1` with the full-memory oracle contract
+    (`generator_frontier_oracle_full_memory`). Cases it passes are attested, and each
     column's secret-seed audit sample waits for a ruling.
     `list_generator_frontier_audits` is the queue and
     `get_generator_round_frontier` the round's lane (candidates, oracle
@@ -852,6 +880,42 @@ manifest an operator reads to decide *what exists* — today
 the platform's whole listing rather than a page, because a row silently missing
 from page one is evidence the reviewer never learns to ask for.
 `mcp.server.test.ts` pins each tool's bound.
+
+## Subnet watcher support
+
+An automated watcher (a Ditto workflow or Ditto Code job) watches SN118,
+replies to miners, files GitHub issues, dispatches coding jobs, and asks
+miners to review pull requests. Backroom never performs those external
+actions. It gives the watcher read and prepare tools, and an audit log:
+
+- `get_miner_status_brief` reads only public projections: the public miner
+  profile and agent summaries. Everything it returns is safe to quote to that
+  miner.
+- `prepare_miner_reply`, `prepare_github_issue` and
+  `prepare_pr_review_request` scan text bound for Discord or a public
+  repository (`src/lib/public-text-guard.ts`). They build the body and the
+  `gh` argv and return `ready`. They send, file and post nothing.
+  `merge_policy` on a review request is fixed: the requester never merges,
+  approves or enables auto-merge.
+- `record_watcher_event` / `list_watcher_events` read and append Platform's
+  append-only `watcher_events` log (`/api/v1/admin/watcher-events`). The
+  append needs only `backroom:read`, which makes it the single entry in
+  `TELEMETRY_APPEND_TOOL_NAMES`. It records self-reported telemetry with the
+  operator as actor and changes no subnet state. `eventId` makes it
+  idempotent (same content and actor). Before calling Platform, Backroom runs
+  `scanPublicText(..., 'public_repo')` over `summary`, `details`, and
+  `externalUrl` and refuses on blockers (credentials, bearer tokens, presigned
+  URLs). Platform enforces a per-actor 24-hour event cap, and the table trigger
+  permits only one-time redaction (`redacted_at`, nulling `summary`/`details`)
+  and deletion of rows older than 90 days.
+- `get_backroom_access` reports `session_expires_at`. An unattended client
+  stops working at that time, because tokens never outlive the operator
+  session.
+
+How a Ditto Code job reaches this server (the job owner's personal
+`sn118_backroom` connection through the Router, at read level), the 7-day
+re-authorization, and the full gap list are in
+[`docs/backroom-gaps.md`](../../../docs/backroom-gaps.md).
 
 ## Independent V13 replay process identity
 
@@ -1447,11 +1511,11 @@ rehearsal funding only: fees and transfers are simulated, and no funds move.
 | `reassign_bounty_reviewer` | a new reviewer; overdue reviews get one more window |
 | `control_bounty_slot` | cancel (refunds a paid fee) or reopen (retains a final one; a rejected or expired slot after its 3-day appeal window) |
 | `decide_bounty_appeal` | uphold (fresh delivery window) or deny; never by its reviewer |
-| `award_bounty_claim` | an award on accepted work, within the pool its claim signed |
-| `set_bounty_payout_policy` | a new revision of the approval thresholds |
-| `approve_bounty_obligation` | one approval binding payee, amount and policy revision |
-| `dispatch_bounty_obligation` | one dispatch of an approved round |
-| `reconcile_bounty_transfer` | the settled outcome of a dispatched or uncertain transfer |
+| `award_bounty_claim` | an award on accepted work (`amountAlphaRao` or `amountCredits`), within the pool its claim signed |
+| `set_bounty_payout_policy` | a new revision of the approval thresholds (alpha rao + optional Ditto credits limits) |
+| `approve_bounty_obligation` | one approval binding payee, amount (`amountAlphaRao` or `amountCredits`), and policy revision |
+| `dispatch_bounty_obligation` | one dispatch of an approved round (holds cleanly on `payee_ditto_account_unlinked` for `ditto_credits`) |
+| `reconcile_bounty_transfer` | the settled outcome of a dispatched or uncertain transfer (chain receipt, Ditto credit lookup, or different-operator abandon) |
 | `record_bounty_fact` | a public merge, deployment or adoption fact |
 | `record_bounty_evaluation` | an estimate or actual of one evaluation metric, superseding the entry `expectedEntryId` names |
 | `decide_bounty_evaluation` | expand, revise or stop the pilot, with integration status and reasons, superseding `expectedDecisionId` |

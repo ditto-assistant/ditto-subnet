@@ -1,4 +1,15 @@
 import { fetchTreasuryFundingHistory, previewTreasuryFunding, recordTreasuryFunding } from './treasury-funding.service'
+import {
+  getSubmissionFeeBuybackInputSchema,
+  recordSubmissionFeeBuybackReceiptInputSchema,
+  setSubmissionFeeBuybackInputSchema,
+} from '../lib/submission-fee-buyback.schemas'
+import {
+  fetchSubmissionFeeBuyback,
+  fetchSubmissionFeeBuybackSweepPreview,
+  submitSubmissionFeeBuybackReceipt,
+  updateSubmissionFeeBuyback,
+} from './submission-fee-buyback.service'
 import { listReadmissionsInputSchema } from '../lib/readmission.schemas'
 import {
   contributorHotkeyInputSchema, githubAccountInputSchema, claPolicyReadInputSchema,
@@ -11,6 +22,15 @@ import {
   fetchValidatorArtifactFetchSummary,
 } from './artifact-fetch-audit.service'
 import { fetchFirstSeenProof } from './first-seen-proof.service'
+import { fetchDittoAccountLinks } from './ditto-account-links.service'
+import {
+  fetchMinerStatusBrief, fetchWatcherEvents, prepareGithubIssue, prepareMinerReply,
+  preparePrReviewRequest, recordWatcherEvent,
+} from './watcher.service'
+import {
+  listWatcherEventsCatalogInput, minerStatusBriefInputSchema, prepareGithubIssueCatalogInput,
+  prepareMinerReplyInputSchema, preparePrReviewRequestCatalogInput, recordWatcherEventCatalogInput,
+} from '../lib/watcher.schemas'
 import { fetchUploadPaymentProof } from './upload-payment-proof.service'
 import { uploadPaymentProofInputSchema } from '../lib/upload-payment-proof.schemas'
 import { fetchInfraVoids, fetchProviderOutages, voidInfraScores } from './infra-voids.service'
@@ -127,6 +147,7 @@ import {
 import {
   closeGeneratorRoundInputSchema,
   tickGeneratorRoundsInputSchema,
+  generatorRoundDatasetInputSchema,
   generatorRoundIndexInputSchema,
   listGeneratorRoundsInputSchema,
   listGeneratorPrescreensInputSchema,
@@ -174,6 +195,27 @@ import {
   rotateModelContextSeasonInputSchema,
   setModelContextSettingsInputSchema,
 } from '../lib/model-context.schemas'
+import {
+  fetchModelTrainingBoard,
+  fetchModelTrainingRun,
+  fetchModelTrainingScorer,
+  fetchModelTrainingSettings,
+  fetchModelTrainingSubmission,
+  listModelTrainingSubmissions,
+  rejectModelTrainingSubmission,
+  rescoreModelTrainingSubmission,
+  rotateModelTrainingSeason,
+  setModelTrainingSettings,
+} from './model-training.service'
+import {
+  listModelTrainingSubmissionsInputSchema,
+  modelTrainingRunIdInputSchema,
+  modelTrainingSubmissionIdInputSchema,
+  rejectModelTrainingInputSchema,
+  rescoreModelTrainingInputSchema,
+  rotateModelTrainingSeasonInputSchema,
+  setModelTrainingSettingsInputSchema,
+} from '../lib/model-training.schemas'
 import { fetchV13ScorerCohort, fetchV13ScorerCohortPreflight, fetchV13ScorerCohortHistory, fetchV13ReportOnlyCurrentPacket, activateV13ScorerCohort, rotateV13ScorerCohort } from './admin.service'
 import '@tanstack/react-start/server-only'
 import { observerGrant } from './treasury-observer-access.server'
@@ -495,6 +537,7 @@ import {
   fetchValidatorFleetObservability,
   fetchValidatorCapacity,
   fetchValidatorRequestOutcomes,
+  fetchApiSaturation,
   fetchHarnessMemoryList,
   fetchAgentHarnessMemory,
   fetchValidatorWeightDiagnostics,
@@ -904,6 +947,12 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   peek_inference_trace: 'Peek trace records; artifact scope.',
   get_miner_github_link: 'Read active verified GitHub/hotkey proof. See help.',
   get_github_link_revocation_preflight: 'Read exact-link revoke guard, audit and confirmation. See help.',
+  get_miner_status_brief: 'Miner-safe public status of a hotkey\'s newest agents.',
+  prepare_miner_reply: 'Leak/promise scan of a miner reply draft; sends nothing.',
+  prepare_github_issue: 'Deduped, leak-scanned issue body and gh argv; files nothing.',
+  prepare_pr_review_request: 'Verified miner reviewers and comment; never merge; posts nothing.',
+  record_watcher_event: 'Append one self-reported watcher event; idempotent eventId.',
+  list_watcher_events: 'Page watcher events; filter run, kind, subject, dedupeKey.',
   revoke_miner_github_link: 'Revoke exact link; actor, reason and confirmation. Write; see help.',
   get_github_contributor_status: 'Numeric GitHub ID to hotkey and CLA; never payee authority. See help.',
   get_miner_cla_status: 'Read effective CLA and hotkey consent receipt. See help.',
@@ -937,6 +986,16 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_model_context_board: 'Read the CPM board and its open season: seeds, floors, eligibility.',
   get_model_context_scorer: 'Read CPM scorer heartbeats, run backlog and season loop.',
   rotate_model_context_season: 'Open the next CPM season now; ROTATE MODEL CONTEXT SEASON. Write.',
+  get_model_training_settings: 'Read model_training (Data + Methodology + Weights) policy, mode and history.',
+  set_model_training_settings: 'Write complete model_training policy with CAS and APPLY MODEL TRAINING COMPETITION {MODE}.',
+  list_model_training_submissions: 'Page model_training submissions with latest run; filter hotkey/status.',
+  get_model_training_submission: 'Read one model_training submission: manifest, recipe, credits, screening, runs, audit.',
+  get_model_training_run: 'Read one model_training run: score, KL, recitation, paired_z, per-seed, fault.',
+  rescore_model_training_submission: 'Queue another run of an active model_training submission; RESCORE MODEL TRAINING SUBMISSION.',
+  reject_model_training_submission: 'Reject a model_training submission by ruling; REJECT MODEL TRAINING SUBMISSION.',
+  get_model_training_board: 'Read the model_training shadow board and open season: King, paired deltas, eligibility.',
+  get_model_training_scorer: 'Read model_training GPU trainer/scorer heartbeats, backlog, credit refunds and loop.',
+  rotate_model_training_season: 'Close current season, crown leader, open next season; ROTATE MODEL TRAINING SEASON.',
   list_generator_rounds: 'Page chain-epoch generator rounds with schedule and counts by status.',
   list_generator_prescreens: 'Page pre-screen batches (never paid; order the challenger queue).',
   get_generator_round: 'Read one round: columns, panel and drops, generation, leases, results, pending agents, matrix.',
@@ -945,12 +1004,12 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_generator_scorer: 'Read generator scorers\' version, case bounds, grading versions and last poll.',
   get_dueling_season: 'Read dueling seasons: target, current, next, by id; columns, batteries, column means, rotation re-tests.',
   list_dueling_slices: 'List dueling slice preparations: status, attempts, latency, digests.',
-  list_generator_source_releases: 'List pinned dueling generators\' source releases: due time, status.',
+  list_generator_source_releases: 'List paid or pinned generators\' source releases: reason, clocks, status.',
   rotate_dueling_season: 'Rotate the open dueling season with ROTATE DUELING SEASON; audited. Write.',
   republish_dueling_season_commitment: 'Re-elect validators to publish a committed season\'s dds1 commitment. Write.',
   retry_dueling_slice_preparation: 'Re-queue one failed dueling slice; RETRY DUELING SLICE {id}. Write.',
   tick_generator_rounds: 'Run one idempotent round-driver tick now.',
-  get_generator_round_dataset: 'Download a closed round\'s exact dataset to reproduce it. Artifact scope.',
+  get_generator_round_dataset: 'Page a closed round\'s exact dataset bytes by offset to reproduce it. Artifact scope.',
   void_generator_round: 'Void a round with VOID GENERATOR ROUND {n}; expires its live leases.',
   close_generator_round: 'Close a running round now with CLOSE GENERATOR ROUND {n}; scores what it has.',
   republish_generator_round_commitment: 'Re-elect validators to publish a committed round\'s commitment.',
@@ -1049,6 +1108,8 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
     'Read per-slot state and unusable reason, serviceable/claimed slots, queue age, relay load, run health vs peers.',
   get_validator_request_outcomes:
     'Per-validator/slot job-poll outcomes (204 gates, 428/426/409) and allocator fence holder.',
+  get_platform_api_saturation:
+    'Platform API DB pool checkout state, pool timeouts, and public-read gate shedding.',
   list_harness_memory:
     'Operator-only harness memory per agent: peak, P50/P95 medians, OOM runs.',
   get_agent_harness_memory:
@@ -1089,8 +1150,18 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
     'Fleet-wide validator served_source/screened-image fetch counts over a bounded window (default 30d, max 90d). See help.',
   get_first_seen_proof:
     'Signed first-seen leaf, RFC-6962 Merkle path and signed checkpoint for an artifactId, sourceSha256 or treeSha256; hashes only, verifiable offline.',
+  get_ditto_account_links:
+    'Read DITTO_LINK_* config posture, active hotkey/coldkey link counts, and filtered active links; no secrets.',
   set_burn_settings:
     'Set burn/payout curve; an allocation owns burn once set. MOVES TAO. See tool help.',
+  get_submission_fee_buyback:
+    'Read submission-fee buyback-and-burn policy (% in bps), cumulative obligation and burn receipts.',
+  preview_submission_fee_buyback_sweep:
+    'Dry-run next SN118 submission-fee buyback-and-burn sweep; moves zero funds.',
+  set_submission_fee_buyback:
+    'Set SN118 submission-fee buyback-and-burn mode/bps/burn_action with CAS + confirmation. See help.',
+  record_submission_fee_buyback_receipt:
+    'Record an immutable on-chain submission-fee buyback-and-burn receipt (replay-protected). See help.',
   get_gamma_route:
     'SN118->SN117 gamma route: dry-run reserve, spend, share and unsigned signing requests.',
   set_gamma_route_settings:
@@ -1306,6 +1377,10 @@ export function createBackroomMcpServer(props: McpGrantProps) {
         scopes: effectiveScopes(props),
         grantedScopes: props.scopes,
         expires_at: props.accessExpiresAt ?? null,
+        // The operator session is the hard deadline for unattended clients
+        // (a watcher through the Ditto Router): token refresh cannot outlive
+        // it, so the operator must authorize again before this time.
+        session_expires_at: new Date(props.session.expiresAt).toISOString(),
         accessLevel: hasWriteAccess(props)
           ? hasArtifactAccess(props)
             ? 'full'
@@ -1892,6 +1967,47 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     inputSchema: githubAccountInputSchema, annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchGithubContributor(input)))
 
+  // Subnet-watcher support. A watcher (a Ditto workflow or Ditto Code job on
+  // this connection) watches SN118, answers miners, files issues, dispatches
+  // coding jobs and asks miners for PR review. These tools only read and
+  // prepare; the watcher acts through its own channel and GitHub tools, and
+  // record_watcher_event keeps the audit trail. See docs/backroom-gaps.md.
+  registerTool('get_miner_status_brief', {
+    title: 'Get miner-safe status brief',
+    description: 'Read the public miner profile and the newest agents\' public summaries for one hotkey (limit 1-10, default 5): status, score count against quorum, composite, screening and review reasons, review conclusion, scoring wait, season expiry and era change. Every field is the same public projection the miner sees on dittobench.ai, so it is safe to quote back to the miner; private review evidence, source, seeds and other miners\' data are never fetched. found=false means no public profile or upload for the hotkey. Requires backroom:read and changes nothing.',
+    inputSchema: minerStatusBriefInputSchema, annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchMinerStatusBrief(input)))
+
+  registerTool('prepare_miner_reply', {
+    title: 'Preflight a miner reply',
+    description: 'Check a draft reply to one miner before it is posted (channel discord, discord_dm, github or email). Blockers: credentials, bearer values, presigned URLs, any SS58 address other than this miner\'s, or a draft over the channel limit (2000 characters on Discord). Warnings: emails, long decimal numbers that may be dataset seeds, private-review vocabulary, internal addresses, and promises of refunds, credits, payouts, reinstatement, unbans or merges that only an operator can make. Returns the miner\'s public status brief for grounding. ready=false means do not post. The scan is a guard rail, not proof of safety. Backroom sends nothing; post through the channel tool, then record_watcher_event kind=miner_reply. Requires backroom:read.',
+    inputSchema: prepareMinerReplyInputSchema, annotations: toolAnnotations('read'),
+  }, async (input) => result(await prepareMinerReply(input)))
+
+  registerTool('prepare_github_issue', {
+    title: 'Prepare a GitHub issue',
+    description: 'Build a GitHub issue for a watcher finding without filing it. repo defaults to ditto-assistant/ditto-subnet, which is public. Returns the Markdown body (summary, evidence, expected, actual, affected agent ids, footer) with a hidden backroom-watcher:<fingerprint> marker derived from repo and dedupeKey; a dedupe check through list_watcher_events and a gh issue list search for the marker; and gh issue create argv that reads the body on stdin. Title and body are scanned as for a public repository: credentials and presigned URLs block; emails, SS58 addresses, long numbers and private-review vocabulary warn. Labels must already exist in the repository. ready=false means do not file. After filing, record_watcher_event kind=issue_filed with issueNumber, externalUrl and the same dedupeKey. Requires backroom:read.',
+    inputSchema: prepareGithubIssueCatalogInput, annotations: toolAnnotations('read'),
+  }, async (input) => result(await prepareGithubIssue(input)))
+
+  registerTool('prepare_pr_review_request', {
+    title: 'Prepare a PR review request to miners',
+    description: 'Resolve 1-10 reviewers (each exactly one of hotkey or numeric githubUserId) through their active signed GitHub links and current CLA status, drop unlinked, revoked and duplicate reviewers and the PR author (pass prAuthorGithubUserId), and return a comment mentioning the verified logins with gh commands to resolve each current login by numeric id and to post the comment. GitHub only accepts formal review requests from collaborators, so miners are mentioned in a comment. merge_policy is fixed: the requester never merges, approves or enables auto-merge; a maintainer merges after review. Backroom posts nothing; after posting, record_watcher_event kind=review_requested with githubRepo and prNumber. Requires backroom:read.',
+    inputSchema: preparePrReviewRequestCatalogInput, annotations: toolAnnotations('read'),
+  }, async (input) => result(await preparePrReviewRequest(input)))
+
+  registerTool('record_watcher_event', {
+    title: 'Record a watcher event',
+    description: 'Append one event to Platform\'s append-only watcher log: what an automated watcher observed (observation), decided (decision, skipped), did outside the subnet (miner_reply, issue_filed, job_dispatched, review_requested) or failed at (error). runId groups one watcher pass; dedupeKey lets a later pass see that it already acted; subject fields (agentId, hotkey, githubRepo, prNumber, issueNumber, jobId, externalUrl) are exact filters for list_watcher_events; details is a JSON object of at most 16 KiB for pointers and counts, never transcripts, source or secrets. eventId is the idempotency key: omitted, one is generated and returned; an identical replay returns the recorded event and a different payload under the same id is refused. The signed-in operator is recorded as actor and the MCP client name as client_name. Events are self-reported telemetry: they change no subnet state and prove only that the watcher reported them. Requires backroom:read, so a least-privilege watcher can log without a write grant.',
+    inputSchema: recordWatcherEventCatalogInput, annotations: toolAnnotations('write'),
+  }, async (input) => result(await recordWatcherEvent(props.session.email, props.clientName, input)))
+
+  registerTool('list_watcher_events', {
+    title: 'List watcher events',
+    description: 'Page the append-only watcher log newest first (limit 1-200, default 50; offset). Filter by runId, kind, agentId, hotkey, dedupeKey, githubRepo, prNumber, issueNumber, jobId or since (recorded at or after). counts_by_kind covers every filter except kind, so one call summarizes a run. Every row is self-reported by the watcher (self_reported=true); verify an external action (an issue, a job, a comment) at its own source before relying on it. Requires backroom:read and changes nothing.',
+    inputSchema: listWatcherEventsCatalogInput, annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchWatcherEvents(input)))
+
   registerTool('get_miner_cla_status', {
     title: 'Get miner CLA consent',
     description: 'Read the currently effective immutable CLA version and this hotkey signature receipt. is_current means a matching version/digest receipt exists; a historical signature alone does not meet a newly effective version. A pending future version does not supersede the current one. The signature is consent only and cannot redirect payment. Requires backroom:read.',
@@ -2134,6 +2250,68 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     inputSchema: rotateModelContextSeasonInputSchema, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => rotateModelContextSeason(input, props.session.email)))
 
+  // model_training (Data + Methodology + Verified Weights) competition (shadow).
+  registerTool('get_model_training_settings', {
+    title: 'Get model_training settings',
+    description: 'Read the model_training competition policy: mode (off/shadow/enforce), base_allowlist, recipe bounds (max_lora_rank, max_total_steps, max_stages, max_seq_len), dataset limits, Ditto account link & Ditto Credits admission settings, KL/recitation/paired-z crown gates, crowned-winner embargo_hours, and scorer lease settings. Requires backroom:read.',
+    inputSchema: MCP_SETTINGS_HISTORY_INPUT, annotations: toolAnnotations('read'),
+  }, async ({ historyLimit, historyOffset }) =>
+    result(compacted(pageRevisionHistory(await fetchModelTrainingSettings(), historyLimit, historyOffset), REVISION_LISTS)))
+
+  registerTool('set_model_training_settings', {
+    title: 'Set model_training settings',
+    description: 'Append one whole-object revision of the model_training competition policy with expectedRevision CAS and confirmation "APPLY MODEL TRAINING COMPETITION <MODE>". Requires backroom:write.',
+    inputSchema: setModelTrainingSettingsInputSchema, annotations: toolAnnotations('write', true),
+  }, async (input) => write(() => setModelTrainingSettings(input, props.session.email)))
+
+  registerTool('list_model_training_submissions', {
+    title: 'List model_training submissions',
+    description: 'Newest-first model_training recipe+data submissions with status counts and latest run. Filter by hotkey or status. Requires backroom:read.',
+    inputSchema: listModelTrainingSubmissionsInputSchema, annotations: toolAnnotations('read'),
+  }, async (input) => result(await listModelTrainingSubmissions(input)))
+
+  registerTool('get_model_training_submission', {
+    title: 'Get model_training submission',
+    description: 'Read one model_training submission in full: manifest, declarative recipe, canonical digests, linked Ditto account, credit charges, screening status, runs (without lease_id), and operator audit actions. Requires backroom:read.',
+    inputSchema: modelTrainingSubmissionIdInputSchema.extend({ submissionId: sourceAgentId() }), annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchModelTrainingSubmission(input)))
+
+  registerTool('get_model_training_run', {
+    title: 'Get model_training run',
+    description: 'Read one model_training run: composite/public/holdout scores, paired_z vs King, kl_tok, recitation_share, merged_weights_sha256, per-seed scores, GPU SKU, attempts, and fault. Requires backroom:read.',
+    inputSchema: modelTrainingRunIdInputSchema.extend({ runId: sourceAgentId() }), annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchModelTrainingRun(input)))
+
+  registerTool('rescore_model_training_submission', {
+    title: 'Rescore model_training submission',
+    description: 'Queue one more run of an active model_training submission in the open season. Confirmation: RESCORE MODEL TRAINING SUBMISSION. Requires backroom:write.',
+    inputSchema: rescoreModelTrainingInputSchema.extend({ submissionId: sourceAgentId() }), annotations: toolAnnotations('write', false),
+  }, async (input) => write(() => rescoreModelTrainingSubmission(input, props.session.email)))
+
+  registerTool('reject_model_training_submission', {
+    title: 'Reject model_training submission',
+    description: 'Reject one model_training submission by operator ruling and abandon open runs. Confirmation: REJECT MODEL TRAINING SUBMISSION. Requires backroom:write.',
+    inputSchema: rejectModelTrainingInputSchema.extend({ submissionId: sourceAgentId() }), annotations: toolAnnotations('write', true),
+  }, async (input) => write(() => rejectModelTrainingSubmission(input, props.session.email)))
+
+  registerTool('get_model_training_board', {
+    title: 'Get model_training board',
+    description: 'Read the open model_training season board: ranked submissions, King baseline, paired_z, kl_tok, recitation_share, and eligibility. Requires backroom:read.',
+    inputSchema: {}, annotations: toolAnnotations('read'),
+  }, async () => result(await fetchModelTrainingBoard()))
+
+  registerTool('get_model_training_scorer', {
+    title: 'Get model_training scorer',
+    description: 'Read model_training GPU trainer/scorer heartbeats, queued/leased backlog, screening backlog, pending Ditto Credit refunds, open season, and loop health. Requires backroom:read.',
+    inputSchema: {}, annotations: toolAnnotations('read'),
+  }, async () => result(await fetchModelTrainingScorer()))
+
+  registerTool('rotate_model_training_season', {
+    title: 'Rotate model_training season',
+    description: 'Close the open model_training season, crown its eligible leader as the next King (scheduling public data+recipe release after embargo_hours), and open the next season on the finalized head. Confirmation: ROTATE MODEL TRAINING SEASON. Requires backroom:write.',
+    inputSchema: rotateModelTrainingSeasonInputSchema, annotations: toolAnnotations('write', true),
+  }, async (input) => write(() => rotateModelTrainingSeason(input, props.session.email)))
+
   registerTool('list_generator_rounds', {
     title: 'List generator rounds',
     description: 'Newest-first generator rounds and the chain schedule. A round is keyed on the chain epoch counter: it opens at a subnet epoch and spans epochs_per_round epochs, and indexes keep increasing across a cadence change. Each round reports status (committed: secret drawn and commitment published one round ahead; generating: columns and panel frozen, seed derived from the committed secret and the block the round opened at, waiting for the scorer to build the dataset; running: validators are running panel agents on it; scoring; scored; skipped (skip_reason skipped_unchanged: its frozen columns, i.e. generator submissions and source digests, its panel agents and champion, bench version, column size and score params all matched the last scored round, so it ran no generation and no panel inference; carried_from_round names that scored round, whose column scores the ledger keeps paying, dated from the latest skip); void with void_reason, which starts insufficient_panel or insufficient_answered_results when too few seated panel agents reported or answered at least one case), commitment and its on-chain publication state (published by elected validators; commitment_confirmations counts them), open epoch and block, column count, panel size, panel_dropped (agents dropped mid-round as ineligible), results received, answered_results (results from seated agents that answered at least one case; a run that faulted every case counts as not reported), and once privacy_window_rounds subnet epochs have passed since it opened (and it is scored, skipped or void) the revealed secret and seed. schedule shows the observed SubnetEpochIndex, current round, and the epoch the next round opens at. Requires backroom:read.',
@@ -2178,8 +2356,8 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('get_generator_round_dataset', {
     title: 'Get generator round dataset',
-    description: 'Download a closed (scoring, scored or void) round\'s exact dataset bytes as base64 with its SHA-256 and seed, to reproduce the round: decode it with challenge.DecodeRoundDataset or rerun each column generator on challenge.RoundColumnSeed(seed, column). Refused while the round runs. Requires the dedicated backroom:artifact:read scope because the cases are private benchmark content.',
-    inputSchema: generatorRoundIndexInputSchema, annotations: toolAnnotations('read'),
+    description: 'Page a closed (scoring, scored or void) round\'s exact dataset bytes, since a whole dataset (megabytes) does not fit one tool result. Each call returns limit bytes (at most and by default 524288) from offset (default 0) as chunk_base64 with chunk_bytes, chunk_sha256, size_bytes, the whole dataset_sha256 and seed, and next_offset (null on the last page). Call from offset 0 and pass next_offset until it is null, concatenate the decoded chunks and check dataset_sha256, then decode with challenge.DecodeRoundDataset or rerun each column generator on challenge.RoundColumnSeed(seed, column). An offset at or past size_bytes is refused. Refused while the round runs. Requires the dedicated backroom:artifact:read scope because the cases are private benchmark content.',
+    inputSchema: generatorRoundDatasetInputSchema, annotations: toolAnnotations('read'),
   }, async (input) => artifact(() => fetchGeneratorRoundDataset(input)))
 
   registerTool('get_dueling_season', {
@@ -2190,13 +2368,13 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('list_dueling_slices', {
     title: 'List dueling slices',
-    description: 'Dueling slice preparations, newest first: one per (season, run_seed), reserved when a bench v16+ lease finds no ready slice (the lease answers 503 with Retry-After meanwhile) and built by the trusted generator scorer. Each row has status (pending, leased, ready, failed), attempts, error, scorer version, slice_sha256 and size (never the bytes; bytes_pruned once retention dropped them), per-column results (substituted when a pinned generator failed on that seed and the public default filled it), and latency from reservation to ready or failed; latency_p50/p95 summarize the page and counts covers the whole filter. For a failed preparation it also shows retries, the last retry actor, time and reason, retryable and retry_refusal (see retry_dueling_slice_preparation). Filter by seasonId, status, or one preparationId. Requires backroom:read.',
+    description: 'Dueling slice preparations, newest first: one per (season, run_seed), reserved when a bench v16+ lease finds no ready slice (the lease answers 503 with Retry-After meanwhile) and built by the trusted generator scorer. Each row has status (pending, leased, ready, failed), requested_by (priority tier: season_duel, lease_priority, lease, prewarm), lease_expires_at (in-flight scorer lease deadline), attempts, error, scorer version, slice_sha256 and size (never the bytes; bytes_pruned once retention dropped them), per-column results (substituted when a pinned generator failed on that seed and the public default filled it), and latency from reservation to ready or failed; latency_p50/p95 summarize the page and counts covers the whole filter. For a failed preparation it also shows retries, the last retry actor, time and reason, retryable and retry_refusal (see retry_dueling_slice_preparation). Filter by seasonId, status, or one preparationId. Requires backroom:read.',
     inputSchema: listDuelingSlicesInputSchema, annotations: toolAnnotations('read'),
   }, async (input) => result(await listDuelingSlices(input)))
 
   registerTool('list_generator_source_releases', {
     title: 'List generator source releases',
-    description: 'Pinned dueling generators\' source releases (bench v16+), one per submission: tree/source SHA-256, first and last pinning season, release_at = max(first pinning season reveal, first pinning season close + embargo_hours), released_at, embargo, disclosure, scorer revision. status: waiting_close, waiting_reveal, embargoed, due (releases next tick), withheld (due but policy does not publish), released (public archive). counts covers every row. Requires backroom:read.',
+    description: 'Generator source releases, one per paid or pinned miner generator (neither: no row, source stays private): tree/source SHA-256; release_reason (pinned = held a dueling column, paid = earned generator weight in a ledger epoch, pinned_and_paid); first and last pinning season (null when only paid); first_paid_at and first_paid_round_index; pinned_release_at = max(first pinning season reveal, its close + embargo_hours); paid_release_at = first_paid_at + embargo_hours (null while the generator is rejected or copy-held); notice_release_at = created_at (when the row, its public countdown, first existed) + embargo_hours; release_at = max(the earlier of pinned and paid, notice), so no source goes public less than the embargo after its countdown first appeared; release_basis = which clock set it (pinned, paid or notice); released_at, embargo, disclosure, scorer revision. status: waiting_close, waiting_reveal, held (paid but the paid clock is held and no pinned clock runs), embargoed, due (releases next tick), withheld (due but policy does not publish), released (public archive). counts covers every row. payment_replay: the first_paid_at replay watermark and full replays. Requires backroom:read.',
     inputSchema: listGeneratorSourceReleasesInputSchema, annotations: toolAnnotations('read'),
   }, async (input) => result(await listGeneratorSourceReleases(input)))
 
@@ -2244,7 +2422,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('list_generator_frontier_audits', {
     title: 'List generator frontier audits',
-    description: 'The frontier audit queue, oldest round first. Frontier cases: a round case no two independent panel owners solved is unsolved (zero credit plus the squared unsolved penalty), but failing every agent does not prove a case broken. When frontier scoring is on (frontier_weight > 0 and frontier_oracle_agent_id set in get_generator_competition_settings), a scored round\'s unsolved miner-column cases go to the frontier oracle: the configured subnet-run reference agent answers each from only a bounded context (its cited evidence, the pairs stating its declared distractors, and its closest BM25 competitors, with nothing marking which is which). Cases the oracle passes are attested, and each column\'s audit sample (frontier_audit_cases, drawn from the secret round seed so the miner cannot predict it) waits here for a ruling. Each entry: round, column, submission, hotkey, status, sample case ids, attested case count, audit_deadline (after which the attestations apply anyway). includeRuled also lists ruled audits of rounds not yet settled. Requires backroom:read.',
+    description: 'The frontier audit queue, oldest round first. Frontier cases: a round case no two independent panel owners solved is unsolved (zero credit plus the squared unsolved penalty), but failing every agent does not prove a case broken. When frontier scoring is on (frontier_weight > 0 and frontier_oracle_agent_id set in get_generator_competition_settings), a scored round\'s unsolved miner-column cases go to the frontier oracle: the configured subnet-run reference agent answers each after seeding the column\'s full memory, as the panel did (oracle contract v2). Cases the oracle passes are attested, and each column\'s audit sample (frontier_audit_cases, drawn from the secret round seed so the miner cannot predict it) waits here for a ruling. Each entry: round, column, submission, hotkey, status, sample case ids, attested case count, audit_deadline (after which the attestations apply anyway). includeRuled also lists ruled audits of rounds not yet settled. Requires backroom:read.',
     inputSchema: listGeneratorFrontierAuditsInputSchema, annotations: toolAnnotations('read'),
   }, async (input) => result(await listGeneratorFrontierAudits(input)))
 
@@ -2256,7 +2434,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('get_generator_frontier_audit', {
     title: 'Get generator frontier audit',
-    description: 'Read one column\'s frontier audit sample to rule it: per sampled case the question, gold answer (expected_answer, answer_items, accept_any), the declared competitors (distractor_answers, forbidden_answer, dump_guard), user and run_after_wave, the cited evidence pairs, visible_pairs (the count of the user\'s memory pairs at that point, not their contents), memory_matches (the visible pairs containing q, or the first 200 without q; memory_truncated is true when the list was cut, so it is then a partial view of the memory) to look for a contradicting fact the oracle\'s bounded context could have missed, and the panel\'s and oracle\'s scores. A case is valid when it is a fair memory question whose gold answer is the only right answer given the whole visible memory; invalid when the gold is wrong or superseded, the question is ambiguous, or it only beats agents through tricks such as instructions planted in memory. Requires backroom:artifact:read because the cases are private benchmark content.',
+    description: 'Read one column\'s frontier audit sample to rule it: per sampled case the question, gold answer (expected_answer, answer_items, accept_any), the declared competitors (distractor_answers, forbidden_answer, dump_guard), user and run_after_wave, the cited evidence pairs, visible_pairs (the count of the user\'s memory pairs at that point, not their contents), memory_matches (the visible pairs containing q, or the first 200 without q; memory_truncated is true when the list was cut, so it is then a partial view of the memory) to look for a contradicting fact that makes the gold wrong, and the panel\'s and oracle\'s scores. A case is valid when it is a fair memory question whose gold answer is the only right answer given the whole visible memory; invalid when the gold is wrong or superseded, the question is ambiguous, or it only beats agents through tricks such as instructions planted in memory. Requires backroom:artifact:read because the cases are private benchmark content.',
     inputSchema: generatorFrontierAuditInputSchema, annotations: toolAnnotations('read'),
   }, async (input) => artifact(() => fetchGeneratorFrontierAudit(input)))
 
@@ -2328,13 +2506,13 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('get_bounty_payout_policy', {
     title: 'Get bounty payout policy',
-    description: 'Read the payout policy revision in force: amounts up to single_approver_max_alpha_rao need one approver, up to dual_approver_max_alpha_rao two distinct approvers, and nobody may approve more. Returns null before the first revision, when no obligation can be approved. Pass revision to read that exact revision instead, or null when it does not exist. Requires backroom:read.',
+    description: 'Read the payout policy revision in force: alpha amounts up to single_approver_max_alpha_rao need one approver, up to dual_approver_max_alpha_rao two distinct approvers, and nobody may approve more. Optional single_approver_max_credits / dual_approver_max_credits govern ditto_credits awards (null blocks credit approvals fail-closed). Returns null before the first revision, when no obligation can be approved. Pass revision to read that exact revision instead, or null when it does not exist. Requires backroom:read.',
     inputSchema: bountyCatalogInputs.policyRead, annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchBountyPayoutPolicy(input)))
 
   registerTool('preview_bounty_revision', {
     title: 'Preview bounty revision',
-    description: 'Return the exact spec digest, the confirmation phrase PUBLISH BOUNTY {repo}#{issue} REVISION {n} {digest}, and every refusal for these terms. Writes nothing. Repos are lowercase owner/name; v1 requires rehearsal funding, three slots and distinct escrow keys. Requires backroom:read.',
+    description: 'Return the exact spec digest (ditto-bounty-spec:v1 for alpha, ditto-bounty-spec:v2 for ditto_credits), the confirmation phrase PUBLISH BOUNTY {repo}#{issue} REVISION {n} {digest}, and every refusal for these terms. Writes nothing. Repos are lowercase owner/name; set payout_asset=ditto_credits with reward_pool_credits>0 and reward_pool_alpha_rao=0 to pay awards in Ditto credits (live ditto_credits requires DITTO_BOUNTY_LIVE_FUNDING_ENABLED and DITTO_BOUNTY_CREDITS_ENABLED). Requires backroom:read.',
     inputSchema: bountyCatalogInputs.preview, annotations: toolAnnotations('read'),
   }, async (input) => result(await previewBountyRevision(props.session.email, input)))
 
@@ -2376,31 +2554,31 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('award_bounty_claim', {
     title: 'Award bounty claim',
-    description: 'Award accepted work amountAlphaRao with public attribution and a private reason (AWARD BOUNTY CLAIM {claimId} {amount} ALPHA RAO). Awards never exceed the pool of the revision the claim signed; a shared award awards each accepted claim. Recording an award moves no money. Requires backroom:write.',
+    description: 'Award accepted work with public attribution and a private reason: pass amountAlphaRao (AWARD BOUNTY CLAIM {claimId} {amount} ALPHA RAO) for alpha revisions, or amountCredits (AWARD BOUNTY CLAIM {claimId} {amount} DITTO CREDITS) for ditto_credits revisions. Awards never exceed the pool of the revision the claim signed; a shared award awards each accepted claim. Recording an award moves no money. Requires backroom:write.',
     inputSchema: bountyCatalogInputs.award, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => awardBountyClaim(props.session.email, input)))
 
   registerTool('set_bounty_payout_policy', {
     title: 'Set bounty payout policy',
-    description: 'Append payout policy revision expectedRevision+1 (SET BOUNTY PAYOUT POLICY {revision}) with single- and dual-approver limits in alpha rao. Approvals under an older revision stop counting. Requires backroom:write.',
+    description: 'Append payout policy revision expectedRevision+1 (SET BOUNTY PAYOUT POLICY {revision}) with single- and dual-approver limits in alpha rao and optional paired Ditto credits limits (singleApproverMaxCredits, dualApproverMaxCredits). Approvals under an older revision stop counting. Requires backroom:write.',
     inputSchema: bountyCatalogInputs.policy, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => setBountyPayoutPolicy(props.session.email, input)))
 
   registerTool('approve_bounty_obligation', {
     title: 'Approve bounty obligation',
-    description: 'Approve one obligation round binding its exact payee, amount and the policy revision in force (APPROVE BOUNTY OBLIGATION {obligationId} ROUND {r} {amount} ALPHA RAO TO {payee}). Whoever decided the award or accepted the work may not approve it; amounts above the single limit need a second, distinct approver. An award is held while its hotkey owner is not its payee. Requires backroom:write.',
+    description: 'Approve one obligation round binding its exact payee, amount and the policy revision in force: pass amountAlphaRao (APPROVE BOUNTY OBLIGATION {obligationId} ROUND {r} {amount} ALPHA RAO TO {payee}) for alpha obligations, or amountCredits (... {amount} DITTO CREDITS TO {payee}) for ditto_credits obligations. Whoever decided the award or accepted the work may not approve it; amounts above the single limit need a second, distinct approver. An award is held while its hotkey owner is not its payee. Requires backroom:write.',
     inputSchema: bountyCatalogInputs.approve, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => approveBountyObligation(props.session.email, input)))
 
   registerTool('dispatch_bounty_obligation', {
     title: 'Dispatch bounty obligation',
-    description: 'Dispatch an approved round once (DISPATCH BOUNTY OBLIGATION {obligationId} ROUND {r}). The dispatch is recorded before sending; a held award is refused. A failed or expired transfer needs fresh approvals for the next round; an unknown outcome is uncertain and must be reconciled first. v1 is simulated: rehearsalOutcome names the outcome (confirmed, failed or unknown) and is required; no funds move. Requires backroom:write.',
+    description: 'Dispatch an approved round once (DISPATCH BOUNTY OBLIGATION {obligationId} ROUND {r}). The dispatch is recorded before sending; a held award (including payee_ditto_account_unlinked for ditto_credits obligations without a verified linked Ditto account) is refused cleanly without failing the obligation. A failed or expired transfer needs fresh approvals for the next round; an unknown outcome is uncertain and must be reconciled first. Rehearsal obligations require rehearsalOutcome (confirmed, failed or unknown); live alpha or ditto_credits obligations omit it. Requires backroom:write.',
     inputSchema: bountyCatalogInputs.dispatch, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => dispatchBountyObligation(props.session.email, input)))
 
   registerTool('reconcile_bounty_transfer', {
     title: 'Reconcile bounty transfer',
-    description: 'Settle a dispatched or uncertain transfer from what the executor (chain) shows (RECONCILE BOUNTY TRANSFER {transferId}). Never resend an uncertain transfer; reconcile it. Pass rehearsalOutcome for rehearsal transfers, or a finalized chain receipt ({block_hash, block_number, extrinsic_index}) for live manual-chain transfers. To abandon an unsent live transfer with manualOutcome (failed|expired), a different operator than the dispatcher must pass reason and confirmation ABANDON BOUNTY TRANSFER {transferId} NOT SENT. Each reconciliation is audited with its operator. Requires backroom:write.',
+    description: 'Settle a dispatched or uncertain transfer from what the executor shows (RECONCILE BOUNTY TRANSFER {transferId}). Never resend an uncertain transfer; reconcile it. Pass rehearsalOutcome for rehearsal transfers, a finalized chain receipt ({block_hash, block_number, extrinsic_index}) for live alpha manual-chain transfers, or omit receipt/manualOutcome for live ditto_credits transfers to query Ditto by idempotency_key. To abandon an unsent live transfer with manualOutcome (failed|expired), a different operator than the dispatcher must pass reason and confirmation ABANDON BOUNTY TRANSFER {transferId} NOT SENT. Each reconciliation is audited with its operator. Requires backroom:write.',
     inputSchema: bountyCatalogInputs.reconcile, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => reconcileBountyTransfer(props.session.email, input)))
 
@@ -2930,6 +3108,19 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     },
     annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchFirstSeenProof(input)))
+
+  registerTool('get_ditto_account_links', {
+    title: 'Get Ditto account link posture and active links',
+    description:
+      'Read live DITTO_LINK_* config flags (never secrets or challenge tokens), aggregate active hotkey/coldkey link counts and live pending attempts, and optional exact-filtered active miner_ditto_links / coldkey_ditto_links rows (by hotkey, coldkey, or dittoUserId; limit 1-100, default 25). Requires backroom:read and changes nothing.',
+    inputSchema: {
+      hotkey: z.string().trim().min(1).max(128).optional(),
+      coldkey: z.string().trim().min(1).max(128).optional(),
+      dittoUserId: z.string().trim().min(1).max(128).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    },
+    annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchDittoAccountLinks(input)))
 
   registerTool(
     'set_source_release_policy',
@@ -3782,6 +3973,18 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('read'),
     },
     async ({ validatorHotkey }) => result(await fetchValidatorRequestOutcomes(validatorHotkey)),
+  )
+
+  registerTool(
+    'get_platform_api_saturation',
+    {
+      title: 'Get Platform API saturation',
+      description:
+        'Read why Platform API reads may be stalling, from the API process\'s memory (resets on deploy; see tracking_since). Answered without a database session, so it responds while the pool is exhausted. db_pool: max_connections, checked_out (connections held by in-flight requests), idle, checkout_timeout_seconds, and checkout_timeouts_total with first/last_checkout_timeout_at (requests that waited the full timeout for a connection: QueuePool limit reached, the SN-531 failure mode where admin reads, validator polls and /health all time out). public_read_admission: the gate on uncached anonymous GETs under /api/v1/public and /api/v1/generator, which keeps public and crawler load to at most limit connections (never more than half the pool); in_flight, waiting, admitted_total and shed_total (answered 503 + Retry-After). checked_out near max_connections with a rising checkout_timeouts_total means the control plane is starved; a rising shed_total with healthy pool headroom means the gate is absorbing public load as designed. If this read itself times out, the API event loop is stalled. Requires backroom:read and changes nothing.',
+      inputSchema: {},
+      annotations: toolAnnotations('read'),
+    },
+    async () => result(await fetchApiSaturation()),
   )
 
   registerTool(
@@ -4686,6 +4889,56 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('write', true),
     },
     async (input) => write(() => setBurnSettings(input, props.session.email)),
+  )
+
+  registerTool(
+    'get_submission_fee_buyback',
+    {
+      title: 'Get submission-fee buyback & burn policy',
+      description:
+        'Read the SN118 submission-fee buyback-and-burn policy (mode off|shadow|enforce, buyback_burn_bps 0..10000, burn_action burn_alpha|recycle_alpha, sweep bounds), live cumulative obligation accounting derived from verified miner upload & readmission fees, and recent on-chain burn receipts. History is opt-in via historyLimit (default 0). Requires backroom:read.',
+      inputSchema: getSubmissionFeeBuybackInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) => result(await fetchSubmissionFeeBuyback(input)),
+  )
+
+  registerTool(
+    'preview_submission_fee_buyback_sweep',
+    {
+      title: 'Preview submission-fee buyback & burn sweep',
+      description:
+        'Dry-run the next SN118 submission-fee buyback-and-burn sweep: returns pending obligation, bounded sweep_amount_rao, remaining obligation, and any blocker (mode off/shadow, zero bps, below min_sweep_rao). Moves zero funds. Requires backroom:read.',
+      inputSchema: z.object({}),
+      annotations: toolAnnotations('read'),
+    },
+    async () => result(await fetchSubmissionFeeBuybackSweepPreview()),
+  )
+
+  registerTool(
+    'set_submission_fee_buyback',
+    {
+      title: 'Set submission-fee buyback & burn policy',
+      description:
+        'Append one CAS-guarded revision of the SN118 submission-fee buyback-and-burn policy (mode off|shadow|enforce, buyback_burn_bps 0..10000 where 5000 = 50%, burn_action burn_alpha|recycle_alpha, include_readmissions, sweep bounds, slippage cap). Requires expectedRevision from get_submission_fee_buyback, an operator reason (>=8 chars), and exact confirmation "SET SUBMISSION FEE BUYBACK <MODE> <BPS>BPS <BURN_ACTION> READMISSIONS:<ON|OFF>". Custody signing remains separate. Requires backroom:write.',
+      inputSchema: setSubmissionFeeBuybackInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) =>
+      write(() => updateSubmissionFeeBuyback(props.session.email, input)),
+  )
+
+  registerTool(
+    'record_submission_fee_buyback_receipt',
+    {
+      title: 'Record submission-fee buyback & burn receipt',
+      description:
+        'Record one immutable on-chain receipt after executing an SN118 submission-fee buyback and burn_alpha/recycle_alpha extrinsic. Replay-protected by (block_hash, extrinsic_index). Requires exact confirmation "RECORD SUBMISSION FEE BUYBACK RECEIPT <taoSpentRao> <alphaBurnedRao> <blockNumber>". Requires backroom:write.',
+      inputSchema: recordSubmissionFeeBuybackReceiptInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) =>
+      write(() => submitSubmissionFeeBuybackReceipt(props.session.email, input)),
   )
 
   registerTool(

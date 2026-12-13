@@ -1221,11 +1221,17 @@ class TestDuelingSliceRetry:
             public_default=True,
         )
         season_id = await _open_season(session_maker, default)
-        prep_id, refused_id = uuid4(), uuid4()
+        prep_id, refused_id, leased_id = uuid4(), uuid4(), uuid4()
+        lease_expiry = datetime.now(UTC) + timedelta(minutes=8)
         async with session_maker() as session, session.begin():
-            for pid, seed, error in (
-                (prep_id, 7, "c0: build failed"),
-                (refused_id, 8, "infra: unsupported_request: tree digest mismatch"),
+            for pid, seed, error, requested_by in (
+                (prep_id, 7, "c0: build failed", "season_duel"),
+                (
+                    refused_id,
+                    8,
+                    "infra: unsupported_request: tree digest mismatch",
+                    "lease_priority",
+                ),
             ):
                 session.add(
                     DuelingSlicePreparation(
@@ -1234,15 +1240,34 @@ class TestDuelingSliceRetry:
                         run_seed=seed,
                         status="failed",
                         attempts=3,
+                        requested_by=requested_by,
                         error=error,
                         failed_at=datetime.now(UTC),
                     )
                 )
+            session.add(
+                DuelingSlicePreparation(
+                    id=leased_id,
+                    season_id=season_id,
+                    run_seed=9,
+                    status="leased",
+                    attempts=1,
+                    requested_by="lease_priority",
+                    lease_id=uuid4(),
+                    lease_expires_at=lease_expiry,
+                    first_leased_at=datetime.now(UTC) - timedelta(minutes=2),
+                )
+            )
         base = "/api/v1/admin/generator-competition/dueling/slices"
         listing = (await client.get(base, headers=_ADMIN)).json()["slices"]
         views = {view["id"]: view for view in listing}
         assert views[str(prep_id)]["retryable"] is True
+        assert views[str(prep_id)]["requested_by"] == "season_duel"
+        assert views[str(prep_id)]["lease_expires_at"] is None
         assert views[str(refused_id)]["retryable"] is False
+        assert views[str(refused_id)]["requested_by"] == "lease_priority"
+        assert views[str(leased_id)]["requested_by"] == "lease_priority"
+        assert views[str(leased_id)]["lease_expires_at"] is not None
         assert "rotate the season" in views[str(refused_id)]["retry_refusal"]
         assert (
             await client.get(
@@ -1282,6 +1307,8 @@ class TestDuelingSliceRetry:
         assert ok.status_code == 200, ok.text
         view = ok.json()
         assert (view["status"], view["error"], view["attempts"]) == ("pending", None, 3)
+        assert view["requested_by"] == "season_duel"
+        assert view["lease_expires_at"] is None
         assert view["retries"] == 1 and view["last_retry_reason"] == good["reason"]
         again = await client.post(url, headers=_ADMIN, json=good)
         assert again.status_code == 409  # no longer failed
@@ -1870,6 +1897,10 @@ class TestDuelingReveal:
                     ],
                 )
             )
+        # The miner's release row appeared while its season was open (the
+        # notice clock: 48h after the row first existed).
+        async with session_maker() as session, session.begin():
+            await sync_generator_source_releases(session, now=now - timedelta(days=61))
         current = await _open_season(session_maker, default, season_index=51)
         async with session_maker() as session, session.begin():
             season = await session.get(DuelingSeason, current)
@@ -1879,7 +1910,7 @@ class TestDuelingReveal:
                 *(season.columns or [])[1:],
             ]
             notes = await sync_generator_source_releases(session, now=now)
-        assert notes == [f"generator {miner.submission_id}: source released"]
+        assert notes == [f"generator {miner.submission_id}: source released (pinned)"]
 
         base = "/api/v1/public/dueling"
         # An unrevealed season is not public at all.
@@ -1999,6 +2030,8 @@ class TestDuelingReveal:
         # The pinned miner source is not released: the bytes stay.
         assert await _prune(now) == []
         async with session_maker() as session, session.begin():
+            # Its row appeared while the season was open (the notice clock).
+            await sync_generator_source_releases(session, now=now - timedelta(days=31))
             await sync_generator_source_releases(session, now=now)
         # Released just now: still inside the score dispute window.
         assert await _prune(now) == []
@@ -2146,6 +2179,10 @@ class TestDuelingReveal:
                     ready_at=now,
                 )
             )
+            # The rows appeared before s1 closed (the notice clock).
+            await sync_generator_source_releases(
+                session, now=s1_closed - timedelta(hours=1)
+            )
             notes = await sync_generator_source_releases(session, now=now)
 
         assert notes == []
@@ -2215,7 +2252,9 @@ class TestDuelingReveal:
             await session.flush()
             notes = await sync_generator_source_releases(session, now=later)
 
-        assert notes == [f"generator {repinned.submission_id}: source released"]
+        assert notes == [
+            f"generator {repinned.submission_id}: source released (pinned)"
+        ]
 
         # Admin status is now `released`, even though last_revealed_at is still None.
         board_after = (
@@ -2393,6 +2432,8 @@ class TestDuelingReveal:
                     )
                 )
         async with session_maker() as session, session.begin():
+            # Its row appeared while season 80 was open (the notice clock).
+            await sync_generator_source_releases(session, now=now - timedelta(days=21))
             # Release the generator 10 days ago (past the 7-day dispute window).
             await sync_generator_source_releases(session, now=now - timedelta(days=10))
             notes = await prune_released_slice_bytes(session, now=now)
@@ -4459,8 +4500,8 @@ class TestDuelingWorkKindFilterAndSlicePrewarm:
                         requested_by="lease",
                         created_at=now - timedelta(hours=4),
                     ),
-                    # Open season: oldest is prewarm, middle becomes lease, newest
-                    # becomes lease_priority.
+                    # Open season: oldest is prewarm, then lease, then
+                    # lease_priority, newest becomes season_duel (preempts all).
                     DuelingSlicePreparation(
                         id=uuid4(),
                         season_id=season_id,
@@ -4487,6 +4528,15 @@ class TestDuelingWorkKindFilterAndSlicePrewarm:
                         attempts=0,
                         requested_by="prewarm",
                         created_at=now - timedelta(minutes=10),
+                    ),
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=season_id,
+                        run_seed=400,
+                        status="pending",
+                        attempts=0,
+                        requested_by=None,
+                        created_at=now - timedelta(minutes=5),
                     ),
                 ]
             )
@@ -4522,6 +4572,77 @@ class TestDuelingWorkKindFilterAndSlicePrewarm:
                 now=now,
                 priority=False,
             )
+        # Monotonic upgrade: NULL -> lease -> lease_priority -> season_duel,
+        # and neither lease_priority nor lease may demote season_duel.
+        with pytest.raises(DuelingSliceUnavailable):
+            await resolve_dueling_slice(
+                session_maker,
+                bench_version=16,
+                run_seed=400,
+                pinned_season_id=None,
+                pinned_slice_sha256=None,
+                now=now,
+                priority=False,
+            )
+        with pytest.raises(DuelingSliceUnavailable):
+            await resolve_dueling_slice(
+                session_maker,
+                bench_version=16,
+                run_seed=400,
+                pinned_season_id=None,
+                pinned_slice_sha256=None,
+                now=now,
+                priority=True,
+            )
+        with pytest.raises(DuelingSliceUnavailable):
+            await resolve_dueling_slice(
+                session_maker,
+                bench_version=16,
+                run_seed=400,
+                pinned_season_id=None,
+                pinned_slice_sha256=None,
+                now=now,
+                priority=True,
+                season_duel=True,
+            )
+        with pytest.raises(DuelingSliceUnavailable):
+            await resolve_dueling_slice(
+                session_maker,
+                bench_version=16,
+                run_seed=400,
+                pinned_season_id=None,
+                pinned_slice_sha256=None,
+                now=now,
+                priority=True,
+                season_duel=False,
+            )
+        with pytest.raises(DuelingSliceUnavailable):
+            await resolve_dueling_slice(
+                session_maker,
+                bench_version=16,
+                run_seed=400,
+                pinned_season_id=None,
+                pinned_slice_sha256=None,
+                now=now,
+                priority=False,
+                season_duel=False,
+            )
+
+        async with session_maker() as session:
+            requested_by_by_seed = {
+                int(row.run_seed): row.requested_by
+                for row in await session.scalars(
+                    select(DuelingSlicePreparation).where(
+                        DuelingSlicePreparation.season_id == season_id
+                    )
+                )
+            }
+        assert requested_by_by_seed == {
+            100: "prewarm",
+            200: "lease",
+            300: "lease_priority",
+            400: "season_duel",
+        }
 
         async with session_maker() as session, session.begin():
             pruned = await _prune_closed_season_pending_slices(session, now=now)
@@ -4529,9 +4650,288 @@ class TestDuelingWorkKindFilterAndSlicePrewarm:
             first = await lease_slice_work(session, now=now)
             second = await lease_slice_work(session, now=now)
             third = await lease_slice_work(session, now=now)
-            assert first is not None and first.run_seed == 300
-            assert second is not None and second.run_seed == 200
-            assert third is not None and third.run_seed == 100
+            fourth = await lease_slice_work(session, now=now)
+            assert first is not None and first.run_seed == 400
+            assert second is not None and second.run_seed == 300
+            assert third is not None and third.run_seed == 200
+            assert fourth is not None and fourth.run_seed == 100
+
+    async def test_prewarm_dueling_slices_grace_guard_and_season_duel_promotion(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """During ROTATION_ANCHOR_GRACE on a non-shadow season with
+        rotation_seeds_active, prewarm_dueling_slices must NOT insert canonical
+        rotation seeds (leaving headroom for ordinary EVALUATING agents). Once
+        the anchor pins, shared duel seeds are inserted and promoted as
+        ``season_duel``."""
+        from ditto.api_models.continual_retest_settings import ContinualRetestSettings
+        from ditto.api_models.screener import SCREENING_POLICY_VERSION
+        from ditto.api_server.dueling_seasons import (
+            PREWARM_DUELING_PENDING_CAP,
+            prewarm_dueling_slices,
+        )
+        from ditto.api_server.onchain_seed import derive_validator_seed
+        from ditto.api_server.rotation_duel_seeds import ROTATION_ANCHOR_GRACE
+        from ditto.api_server.season_duel import season_duel_seeds
+        from ditto.db.models import (
+            BenchmarkDataset,
+            ConfirmationSeedAnchor,
+        )
+        from ditto.db.queries.audit import (
+            EVENT_SCORE_RETEST_QUEUED,
+            append_audit_entry,
+        )
+        from ditto.db.queries.continual_retest_settings import (
+            GLOBAL_SCOPE,
+            insert_continual_retest_settings_revision,
+        )
+        from ditto.tests.api_server.endpoints.test_validator import (
+            _ACCEPTING_CAPACITY,
+            _KEYPAIRS,
+            _V7_STACK,
+            _seed_validator_heartbeat,
+        )
+        from ditto.tests.api_server.endpoints.test_validator_dueling_fast_fail import (
+            _v16_capabilities,
+        )
+
+        now = datetime.now(UTC)
+        opened_at = now - timedelta(minutes=5)
+        season_id = uuid4()
+        rot_agent_id = uuid4()
+        eval_agent_id = uuid4()
+        champion_id = rot_agent_id
+        val_hotkey = _KEYPAIRS[0].ss58_address
+
+        await _seed_validator_heartbeat(
+            session_maker,
+            keypair=_KEYPAIRS[0],
+            protocol_version=35,
+            capabilities=_v16_capabilities(now=now),
+            stack=_V7_STACK,
+            benchmark_capacity=_ACCEPTING_CAPACITY,
+        )
+
+        retest_cfg = ContinualRetestSettings(
+            retest_mode="season_duel",
+            season_duel_rotation_seeds=True,
+            season_duel_seeds=3,
+        )
+        async with session_maker() as session, session.begin():
+            await insert_continual_retest_settings_revision(
+                session,
+                parent_revision=0,
+                scope=GLOBAL_SCOPE,
+                settings=retest_cfg.model_dump(mode="json"),
+                checksum="a" * 64,
+                reason="enable season duel rotation seeds",
+                actor="test",
+            )
+            session.add(
+                DuelingSeason(
+                    id=season_id,
+                    bench_version=16,
+                    season_index=70,
+                    shadow=False,
+                    status="open",
+                    commitment="a" * 64,
+                    secret=b"\x01" * 32,
+                    anchor_block=200,
+                    anchor_block_hash=_BLOCK,
+                    season_seed="b" * 64,
+                    columns=[{"column_id": "c0"}],
+                    committed_at=opened_at - timedelta(hours=1),
+                    opened_at=opened_at,
+                    rounds_per_season=1,
+                    closes_at_round=71,
+                    settings_revision=1,
+                    commitment_publication="disabled",
+                )
+            )
+            for aid, name, status, hotkey in (
+                (rot_agent_id, "rot-agent", AgentStatus.SCORED, _MINER_KEY),
+                (eval_agent_id, "eval-agent", AgentStatus.EVALUATING, _WEAK_KEY),
+            ):
+                session.add(
+                    Agent(
+                        agent_id=aid,
+                        miner_hotkey=hotkey,
+                        name=name,
+                        sha256="c" * 64,
+                        status=status,
+                        created_at=opened_at - timedelta(minutes=10),
+                        screening_policy_version=SCREENING_POLICY_VERSION,
+                        screened_image_sha256="1" * 64,
+                        screened_image_size_bytes=1024,
+                        screened_image_id="sha256:" + "1" * 64,
+                        screened_image_ref="registry.example/ditto:v16",
+                        screened_image_upload_id=uuid4(),
+                        screened_image_verified_at=opened_at - timedelta(minutes=9),
+                        dataset_seed=42,
+                        dataset_sha256="2" * 64,
+                        dataset_run_size="full",
+                        dataset_seed_block=1000,
+                        dataset_seed_block_hash=_BLOCK,
+                    )
+                )
+                await session.flush()
+                session.add(
+                    BenchmarkDataset(
+                        agent_id=aid,
+                        bench_version=16,
+                        seed=42,
+                        sha256="2" * 64,
+                        run_size="full",
+                        seed_block=1000,
+                        seed_block_hash=_BLOCK,
+                    )
+                )
+            await append_audit_entry(
+                session,
+                agent_id=rot_agent_id,
+                validator_hotkey=val_hotkey,
+                event=EVENT_SCORE_RETEST_QUEUED,
+                payload={
+                    "request_id": str(uuid4()),
+                    "basis": DUELING_ROTATION_RETEST_BASIS,
+                    "bench_version": 16,
+                    "run_id": "run-prev",
+                    "dueling_season_id": str(season_id),
+                    "actor": "platform:dueling-season",
+                    "reason": "season open",
+                },
+                recorded_at=opened_at,
+            )
+
+        rot_canonical_seed = derive_validator_seed(_BLOCK, rot_agent_id, val_hotkey)
+        eval_canonical_seed = derive_validator_seed(_BLOCK, eval_agent_id, val_hotkey)
+
+        # 1. Within ROTATION_ANCHOR_GRACE with unpinned anchor: skip canonical
+        # rotation seed, but still prewarm ordinary EVALUATING agent.
+        async with session_maker() as session, session.begin():
+            queued_grace = await prewarm_dueling_slices(session, now=now)
+        assert queued_grace == 1
+        async with session_maker() as session:
+            rows = {
+                int(row.run_seed): row.requested_by
+                for row in await session.scalars(
+                    select(DuelingSlicePreparation).where(
+                        DuelingSlicePreparation.season_id == season_id
+                    )
+                )
+            }
+        assert rows == {eval_canonical_seed: "prewarm"}
+        assert rot_canonical_seed not in rows
+
+        # 2. Past ROTATION_ANCHOR_GRACE with still-unpinned anchor: canonical
+        # rotation fallback seed IS prewarmed.
+        async with session_maker() as session, session.begin():
+            season_row = await session.get(DuelingSeason, season_id)
+            assert season_row is not None
+            season_row.opened_at = now - ROTATION_ANCHOR_GRACE - timedelta(seconds=1)
+        async with session_maker() as session, session.begin():
+            queued_post_grace = await prewarm_dueling_slices(session, now=now)
+        assert queued_post_grace == 1
+        async with session_maker() as session:
+            rows_post = {
+                int(row.run_seed): row.requested_by
+                for row in await session.scalars(
+                    select(DuelingSlicePreparation).where(
+                        DuelingSlicePreparation.season_id == season_id
+                    )
+                )
+            }
+        assert rows_post[rot_canonical_seed] == "prewarm"
+
+        # 3. Once the season anchor pins: prewarm inserts missing shared duel
+        # seeds with requested_by="season_duel" AND promotes any pre-existing
+        # pending shared duel seed row to "season_duel".
+        anchor_hash = "0x" + "5e" * 32
+        duel_seeds = [
+            int(s)
+            for s in season_duel_seeds(
+                champion_id,
+                version=16,
+                count=3,
+                block_hash=anchor_hash,
+                allow_fresh_seeds=True,
+            )
+        ]
+        async with session_maker() as session, session.begin():
+            session.add(
+                ConfirmationSeedAnchor(
+                    champion_agent_id=champion_id,
+                    bench_version=16,
+                    season_key=season_id,
+                    ready_block=190,
+                    anchor_block=200,
+                    anchor_block_hash=anchor_hash,
+                    pinned_at=now,
+                )
+            )
+            # Pre-seed duel_seeds[0] at a lower priority to verify promotion.
+            session.add(
+                DuelingSlicePreparation(
+                    id=uuid4(),
+                    season_id=season_id,
+                    run_seed=duel_seeds[0],
+                    status="pending",
+                    attempts=0,
+                    requested_by="lease_priority",
+                    created_at=now - timedelta(minutes=1),
+                )
+            )
+
+        async with session_maker() as session, session.begin():
+            queued_pinned = await prewarm_dueling_slices(session, now=now)
+        assert queued_pinned == 2
+        async with session_maker() as session:
+            duel_rows = {
+                int(row.run_seed): row.requested_by
+                for row in await session.scalars(
+                    select(DuelingSlicePreparation).where(
+                        DuelingSlicePreparation.season_id == season_id,
+                        DuelingSlicePreparation.run_seed.in_(duel_seeds),
+                    )
+                )
+            }
+        assert duel_rows == dict.fromkeys(duel_seeds, "season_duel")
+
+        # 4. Even when the prewarm pending cap is full, prewarm still promotes
+        # an existing lower-priority pending duel seed without inserting more.
+        async with session_maker() as session, session.begin():
+            row0 = await session.scalar(
+                select(DuelingSlicePreparation).where(
+                    DuelingSlicePreparation.season_id == season_id,
+                    DuelingSlicePreparation.run_seed == duel_seeds[0],
+                )
+            )
+            assert row0 is not None
+            row0.requested_by = "prewarm"
+            for idx in range(PREWARM_DUELING_PENDING_CAP):
+                session.add(
+                    DuelingSlicePreparation(
+                        id=uuid4(),
+                        season_id=season_id,
+                        run_seed=800_000 + idx,
+                        status="pending",
+                        attempts=0,
+                        requested_by="lease",
+                        created_at=now,
+                    )
+                )
+        async with session_maker() as session, session.begin():
+            queued_full = await prewarm_dueling_slices(session, now=now)
+        assert queued_full == 0
+        async with session_maker() as session:
+            promoted_row0 = await session.scalar(
+                select(DuelingSlicePreparation).where(
+                    DuelingSlicePreparation.season_id == season_id,
+                    DuelingSlicePreparation.run_seed == duel_seeds[0],
+                )
+            )
+        assert promoted_row0 is not None and promoted_row0.requested_by == "season_duel"
 
     async def test_queue_stale_quorum_retests_refreshes_only_expired_season_scores(
         self,

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
 import ditto
 from ditto.api_server.bounty_claims import SimulatedBountyFeeVerifier
@@ -45,6 +45,7 @@ from ditto.api_server.dashboard_seo import (
     llms_txt,
     load_seo_snapshot,
     public_origin,
+    public_page_redirect_location,
     robots_txt,
     sitemap_xml,
 )
@@ -62,6 +63,7 @@ from ditto.api_server.emission_allocation import EmissionAllocationResolver
 from ditto.api_server.emission_eligibility import EmissionEligibilityResolver
 from ditto.api_server.endpoints import (
     admin_airdrops_router,
+    admin_api_saturation_router,
     admin_artifact_release_settings_router,
     admin_ath_review_queue_slo_router,
     admin_ath_rulings_router,
@@ -78,6 +80,7 @@ from ditto.api_server.endpoints import (
     admin_copy_court_router,
     admin_copy_review_router,
     admin_database_backup_router,
+    admin_ditto_links_router,
     admin_dueling_router,
     admin_edge_lane_settings_router,
     admin_efficiency_bonus_settings_router,
@@ -98,6 +101,7 @@ from ditto.api_server.endpoints import (
     admin_lease_revocations_router,
     admin_miner_fees_router,
     admin_model_context_router,
+    admin_model_training_router,
     admin_outlier_escalation_router,
     admin_owner_router,
     admin_provider_outages_router,
@@ -115,6 +119,7 @@ from ditto.api_server.endpoints import (
     admin_screening_review_cost_router,
     admin_source_review_queue_slo_router,
     admin_submission_deposit_address_router,
+    admin_submission_fee_buyback_router,
     admin_submission_settings_router,
     admin_traces_router,
     admin_track_share_settings_router,
@@ -131,6 +136,7 @@ from ditto.api_server.endpoints import (
     admin_validator_request_outcomes_router,
     admin_validator_slot_settings_router,
     admin_validator_weights_router,
+    admin_watcher_events_router,
     attestation_router,
     bounties_admin_router,
     bounties_claims_router,
@@ -152,10 +158,13 @@ from ditto.api_server.endpoints import (
     miner_seed_billing_router,
     model_context_router,
     model_context_scorer_router,
+    model_training_router,
+    model_training_scorer_router,
     name_claims_router,
     public_dueling_router,
     public_first_seen_router,
     public_router,
+    public_submission_fee_buyback_router,
     retrieval_router,
     scoring_router,
     screener_l2_report_canary_router,
@@ -214,14 +223,25 @@ from ditto.api_server.ledger_pin import LedgerPinLoop, LedgerPinMaterializer
 from ditto.api_server.middleware import (
     PublicCacheMiddleware,
     PublicRateLimitMiddleware,
+    PublicReadAdmission,
+    PublicReadAdmissionMiddleware,
     RequestBodyLimitMiddleware,
     RequestIDMiddleware,
     SizedGZipMiddleware,
+    effective_public_read_limit,
     register_exception_handlers,
 )
 from ditto.api_server.middleware.public_cache import compute_etag, if_none_match
+from ditto.api_server.middleware.public_read_admission import (
+    CONTROL_PLANE_QUEUE_SECONDS,
+    control_plane_read_limit,
+)
 from ditto.api_server.miner_avatar import MAX_AVATAR_BYTES
 from ditto.api_server.model_context_competition import ModelContextLoop
+from ditto.api_server.model_training_competition import (
+    LiveCreditChargeExecutor,
+    ModelTrainingLoop,
+)
 from ditto.api_server.no_store import NoStoreMiddleware
 from ditto.api_server.outage_sweep import OutageVoidSweeper
 from ditto.api_server.payment_verifier import create_payment_verifier
@@ -401,7 +421,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.private_preparation_sessions = None
             if config.private_preparation.profile_sha256 is not None:
                 preparation_engine = create_db_engine(
-                    replace(config.postgres, pool_min_size=1, pool_max_size=2)
+                    replace(config.postgres, pool_min_size=1, pool_max_size=2),
+                    pool_name="preparation",
                 )
                 stack.push_async_callback(preparation_engine.dispose)
                 app.state.private_preparation_sessions = create_session_maker(
@@ -632,6 +653,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             if run_background_tasks:
                 await model_context_loop.start()
                 app.state.model_context_loop = model_context_loop
+            if app.state.config.model_training_credits.configured:
+                mt_credit_executor = LiveCreditChargeExecutor(
+                    app.state.config.model_training_credits
+                )
+                stack.push_async_callback(mt_credit_executor.aclose)
+                app.state.model_training_credit_executor = mt_credit_executor
+            else:
+                app.state.model_training_credit_executor = None
+            model_training_loop = ModelTrainingLoop(
+                session_factory=app.state.session_maker,
+                get_finalized_head=lambda: app.state.chain.get_finalized_block(),
+            )
+            stack.push_async_callback(model_training_loop.aclose)
+            if run_background_tasks:
+                await model_training_loop.start()
+                app.state.model_training_loop = model_training_loop
             emission_collector = SourceEmissionCollector(
                 app_state=app.state,
                 session_maker=app.state.session_maker,
@@ -674,6 +711,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             # Built with the app (tests swap it); its pooled public lookup
             # client closes with the process.
             stack.push_async_callback(app.state.github_link.aclose)
+            bounty_executor = getattr(app.state, "bounty_transfer_executor", None)
+            bounty_executor_aclose = getattr(bounty_executor, "aclose", None)
+            if callable(bounty_executor_aclose):
+                stack.push_async_callback(bounty_executor_aclose)
             if run_background_tasks:
                 await validator_names.start(app.state.session_maker)
             elif _process_role() == PLATFORM_ROLE:
@@ -783,6 +824,9 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     # DITTO_BOUNTY_LIVE_FUNDING_ENABLED=true wires the Finney chain fee verifier
     # and off-VM manual-reconciled transfer executor alongside rehearsal.
     if config.bounty_live_funding_enabled:
+        from ditto.api_server.bounty_credits import (
+            DittoCreditsBountyTransferExecutor,
+        )
         from ditto.api_server.bounty_live import (
             FinneyBountyFeeVerifier,
             HybridBountyFeeVerifier,
@@ -796,6 +840,11 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
                 lambda: app.state.chain, netuid=config.chain.netuid
             ),
         )
+        live_credits = (
+            DittoCreditsBountyTransferExecutor(config.bounty_credits)
+            if config.bounty_credits.enabled
+            else None
+        )
         app.state.bounty_transfer_executor = HybridBountyTransferExecutor(
             simulated=SimulatedTransferExecutor(),
             live=ManualBountyTransferExecutor(
@@ -803,6 +852,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
                 netuid=config.chain.netuid,
                 award_funding_coldkey=config.bounty_award_funding_coldkey,
             ),
+            live_credits=live_credits,
         )
     else:
         app.state.bounty_fee_verifier = SimulatedBountyFeeVerifier()
@@ -823,6 +873,31 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     # Innermost: a private route's no-store reaches gzip and the public cache.
     app.add_middleware(NoStoreMiddleware)
     app.add_middleware(SizedGZipMiddleware, minimum_size=1000, compresslevel=6)
+    # Anonymous public reads may hold at most a bounded share of the database
+    # pool (SN-531). Innermost of the two public guards, so a read refused by
+    # the per-client limit never queues for a slot. Inside the public cache, so
+    # hits and single-flight followers never take a slot.
+    public_read_limit = effective_public_read_limit(
+        config.public_read_max_in_flight, config.postgres.pool_max_size
+    )
+    app.state.public_read_admission = None
+    if public_read_limit > 0:
+        # On app.state so the session-free Backroom saturation read can report
+        # it even while the database pool is exhausted.
+        app.state.public_read_admission = PublicReadAdmission(
+            max_in_flight=public_read_limit,
+            queue_timeout_seconds=config.public_read_queue_seconds,
+        )
+        app.add_middleware(
+            PublicReadAdmissionMiddleware,
+            admission=app.state.public_read_admission,
+            control_plane=PublicReadAdmission(
+                max_in_flight=control_plane_read_limit(config.postgres.pool_max_size),
+                queue_timeout_seconds=CONTROL_PLANE_QUEUE_SECONDS,
+                lane="control_plane",
+            ),
+            admin_token=config.admin_api_token,
+        )
     # Opt-in per-client-IP limit on the unauthenticated expensive routes. Inside
     # the public cache so cache hits never spend a client's budget; absent
     # entirely at the default of 0.
@@ -909,6 +984,8 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(generator_scorer_router, prefix="/api/v1")
     app.include_router(model_context_router, prefix="/api/v1")
     app.include_router(model_context_scorer_router, prefix="/api/v1")
+    app.include_router(model_training_router, prefix="/api/v1")
+    app.include_router(model_training_scorer_router, prefix="/api/v1")
     app.include_router(retrieval_router, prefix="/api/v1")
     app.include_router(validator_router, prefix="/api/v1")
     app.include_router(validator_private_dataset.router, prefix="/api/v1")
@@ -935,8 +1012,10 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_scoring_lease_settings_router, prefix="/api/v1")
     app.include_router(admin_generator_competition_router, prefix="/api/v1")
     app.include_router(admin_model_context_router, prefix="/api/v1")
+    app.include_router(admin_model_training_router, prefix="/api/v1")
     app.include_router(admin_generator_rounds_router, prefix="/api/v1")
     app.include_router(admin_dueling_router, prefix="/api/v1")
+    app.include_router(admin_ditto_links_router, prefix="/api/v1")
     app.include_router(public_dueling_router, prefix="/api/v1")
     app.include_router(public_first_seen_router, prefix="/api/v1")
     app.include_router(admin_first_seen_router, prefix="/api/v1")
@@ -945,6 +1024,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_efficiency_bonus_settings_router, prefix="/api/v1")
     app.include_router(admin_inference_routes_router, prefix="/api/v1")
     app.include_router(admin_hotkey_bans_router, prefix="/api/v1")
+    app.include_router(admin_watcher_events_router, prefix="/api/v1")
     app.include_router(admin_leaderboard_router, prefix="/api/v1")
     app.include_router(admin_validator_weights_router, prefix="/api/v1")
     app.include_router(admin_lease_revocations_router, prefix="/api/v1")
@@ -958,6 +1038,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_harness_memory_router, prefix="/api/v1")
     app.include_router(admin_validator_capacity_router, prefix="/api/v1")
     app.include_router(admin_validator_request_outcomes_router, prefix="/api/v1")
+    app.include_router(admin_api_saturation_router, prefix="/api/v1")
     app.include_router(admin_scoring_readiness_router, prefix="/api/v1")
     app.include_router(admin_screener_review_settings_router, prefix="/api/v1")
     app.include_router(admin_screener_fanout_shadow_router, prefix="/api/v1")
@@ -971,6 +1052,8 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_outlier_escalation_router, prefix="/api/v1")
     app.include_router(admin_submission_settings_router, prefix="/api/v1")
     app.include_router(admin_submission_deposit_address_router, prefix="/api/v1")
+    app.include_router(admin_submission_fee_buyback_router, prefix="/api/v1")
+    app.include_router(public_submission_fee_buyback_router, prefix="/api/v1")
     app.include_router(admin_copy_review_router, prefix="/api/v1")
     app.include_router(admin_ath_rulings_router, prefix="/api/v1")
     app.include_router(admin_airdrops_router, prefix="/api/v1")
@@ -1061,8 +1144,19 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
                     )
                 return HTMLResponse(content=body, headers=headers)
 
-            @app.get("/", include_in_schema=False, response_class=HTMLResponse)
-            async def dashboard(request: Request) -> Response:
+            @app.api_route(
+                "/",
+                methods=["GET", "HEAD"],
+                include_in_schema=False,
+                response_class=HTMLResponse,
+                name="dashboard",
+            )
+            async def public_dashboard_response(request: Request) -> Response:
+                # This handler is registered only for public HTML pages. API
+                # routes, health, assets, and the miner sign-in use other handlers.
+                location = public_page_redirect_location(request)
+                if location is not None:
+                    return RedirectResponse(location, status_code=301)
                 return await dashboard_response(request)
 
             @app.get("/robots.txt", include_in_schema=False)
@@ -1103,8 +1197,8 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
             for page_path in CRAWLABLE_PAGE_PATHS:
                 app.add_api_route(
                     page_path,
-                    dashboard_response,
-                    methods=["GET"],
+                    public_dashboard_response,
+                    methods=["GET", "HEAD"],
                     include_in_schema=False,
                     response_class=HTMLResponse,
                     name=f"dashboard_{page_path.strip('/').replace('/', '_')}",
@@ -1123,8 +1217,8 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
             for entity_kind in ("agents", "miners", "validators", "screeners"):
                 app.add_api_route(
                     f"/{entity_kind}/{{entity_id}}",
-                    dashboard_response,
-                    methods=["GET"],
+                    public_dashboard_response,
+                    methods=["GET", "HEAD"],
                     include_in_schema=False,
                     response_class=HTMLResponse,
                     name=f"dashboard_{entity_kind}",
@@ -1132,16 +1226,16 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
             for entity_kind in ("agent", "miner"):
                 app.add_api_route(
                     f"/{entity_kind}/{{entity_id}}",
-                    dashboard_response,
-                    methods=["GET"],
+                    public_dashboard_response,
+                    methods=["GET", "HEAD"],
                     include_in_schema=False,
                     response_class=HTMLResponse,
                     name=f"dashboard_{entity_kind}",
                 )
             app.add_api_route(
                 "/h/{handle}",
-                dashboard_response,
-                methods=["GET"],
+                public_dashboard_response,
+                methods=["GET", "HEAD"],
                 include_in_schema=False,
                 response_class=HTMLResponse,
                 name="dashboard_miner_handle",

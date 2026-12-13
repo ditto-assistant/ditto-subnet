@@ -14,7 +14,7 @@ dependencies = [
     # Patched floors apply to pip consumers as well as the uv lock.
     "aiohttp>=3.14.4",
     "anyio>=4.14.2",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "msgpack>=1.2.3",
     "urllib3>=2.8.0",
     "bittensor>=10.2.1",
@@ -39,7 +39,7 @@ constraint-dependencies = [
     "aiohttp>=3.14.4",
     "anyio>=4.14.2",
     "cryptography>=50.0.0",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "msgpack>=1.2.3",
     "urllib3>=2.8.0",
 ]

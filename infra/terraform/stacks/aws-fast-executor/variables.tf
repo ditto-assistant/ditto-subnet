@@ -45,13 +45,13 @@ variable "enable_executor" {
 }
 
 variable "enable_docpointer_v2" {
-  description = "Serve DocPointer v2 (symmetric 4B) and Tools Head v2 (0.6B) inside the docpointer server alongside the v1 encoders. Requires enable_executor = false on one L4."
+  description = "Serve DocPointer v2 (symmetric 4B) and Tools Head v2 (0.6B) inside the docpointer server alongside the v1 encoders. Requires enable_executor = false on one L4 (gpu-l4), or size = gpu-l40s (48 GB L40S) to run all four servers together."
   type        = bool
   default     = false
 
   validation {
-    condition     = !(var.enable_docpointer_v2 && var.enable_executor)
-    error_message = "enable_docpointer_v2 requires enable_executor = false so the 4B doc pointer fits on one L4 (22 GiB usable)."
+    condition     = !(var.enable_docpointer_v2 && var.enable_executor && var.size != "gpu-l40s")
+    error_message = "enable_docpointer_v2 with enable_executor requires size = gpu-l40s (48 GiB L40S); on gpu-l4 (22 GiB usable), set enable_executor = false."
   }
 }
 
@@ -67,7 +67,7 @@ variable "instance_profile_name" {
 # are aws-bootstrap's (fast-executor-network.tf); this root reads them.
 
 variable "size" {
-  description = "Logical compute size (modules/compute/aws/locals.tf). gpu-l4 is g6.xlarge: one NVIDIA L4 24 GB, 4 vCPU, 16 GiB."
+  description = "Logical compute size (modules/compute/aws/locals.tf). gpu-l4 is g6.xlarge (L4 24 GB, 16 GiB RAM); gpu-l40s is g6e.xlarge (L40S 48 GB, 32 GiB RAM)."
   type        = string
   default     = "gpu-l4"
 }
@@ -131,9 +131,9 @@ variable "executor_model_repository" {
 }
 
 variable "executor_model_revision" {
-  description = "Hippius Hub tag of the executor. v3: v1's data plus 977 passing open-teacher episodes on tools-head shortlists. A change on a running host needs a replacement (README)."
+  description = "Hippius Hub tag of the executor. v5.1: Qwen3.5-2B merged SFT on multi-user real & grounded Code Mode episodes with mcp.search_tools discovery and anti-loop discipline. A change on a running host needs a replacement (README)."
   type        = string
-  default     = "v3"
+  default     = "v5.1"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$", var.executor_model_revision))
@@ -148,7 +148,7 @@ variable "executor_model_sha256" {
     "chat_template.jinja"                          = "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"
     "config.json"                                  = "ed1c1723241f23f7f4e23430759cbd7dcfb4103cbdfe052bfe7626b57c2615b4"
     "merges.txt"                                   = "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"
-    "model.safetensors-00001-of-00001.safetensors" = "1064b4e33db4db924a9d70fe3c9b70b4f12086df1454a04fafb7b58c1d681491"
+    "model.safetensors-00001-of-00001.safetensors" = "b5f2b91c8fa1d7c4c3c850f8d9bdb1004ef3b0c5c8d8bac77cd099e44df245a2"
     "model.safetensors.index.json"                 = "aca8afed9da75b0f050b408d270766fd77627f1af401e240f61c3b47d0db02f9"
     "preprocessor_config.json"                     = "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516"
     "tokenizer.json"                               = "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
@@ -488,21 +488,20 @@ variable "docpointer_host_memory_gib" {
   default     = 2.5
 
   validation {
-    condition     = var.docpointer_host_memory_gib >= 1.5 && var.docpointer_host_memory_gib <= (var.enable_executor ? 3 : 6)
-    error_message = "docpointer_host_memory_gib must be from 1.5 to 3 when enable_executor is true (or up to 6 when enable_executor is false)."
+    condition     = var.docpointer_host_memory_gib >= 1.5 && var.docpointer_host_memory_gib <= (var.enable_executor && var.size != "gpu-l40s" ? 3 : 6)
+    error_message = "docpointer_host_memory_gib must be from 1.5 to 3 when enable_executor is true on gpu-l4 (or up to 6 when enable_executor is false or size is gpu-l40s)."
   }
 }
 
 # --- GPU memory split -------------------------------------------------------------
-# The L4 has about 22 GiB usable. The KV caches are fixed sizes
-# (--kv-cache-memory-bytes) rather than fractions, so the split does not depend
-# on which process starts first. cpm_gpu_memory_gib's last validation checks
-# the four settings together against the smoke-test peaks (README, Serving
-# and GPU memory).
+# L4 has ~22 GiB usable; L40S (gpu-l40s) has ~44 GiB usable. The KV caches are
+# fixed sizes (--kv-cache-memory-bytes) rather than fractions, so the split does
+# not depend on which process starts first. cpm_gpu_memory_gib's last validation
+# checks the four settings together against the smoke-test peaks.
 
 locals {
   gpu_budget = {
-    usable_gib = 22
+    usable_gib = var.size == "gpu-l40s" ? 44 : 22
     # Smoke-test peak minus its KV cache: weights, activations, CUDA graphs
     # and the CUDA context. Executor 9.1 - 4, tools head 3.1 - 0.5.
     executor_fixed_gib = 5.1
@@ -547,8 +546,8 @@ variable "docpointer_gpu_memory_gib" {
   default     = 2.5
 
   validation {
-    condition     = var.docpointer_gpu_memory_gib >= 2 && var.docpointer_gpu_memory_gib <= (var.enable_executor ? 6 : 14)
-    error_message = "docpointer_gpu_memory_gib must be from 2 to 6 when enable_executor is true (or up to 14 when enable_executor is false)."
+    condition     = var.docpointer_gpu_memory_gib >= 2 && var.docpointer_gpu_memory_gib <= (var.enable_executor && var.size != "gpu-l40s" ? 6 : 14)
+    error_message = "docpointer_gpu_memory_gib must be from 2 to 6 when enable_executor is true on gpu-l4 (or up to 14 when enable_executor is false or size is gpu-l40s)."
   }
 }
 

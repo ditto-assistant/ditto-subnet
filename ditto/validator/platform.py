@@ -96,6 +96,7 @@ from ditto.api_models.inference import (
     InferenceExchangeResponse,
 )
 from ditto.api_models.model_context_ledger import ModelContextLedgerResponse
+from ditto.api_models.model_training_ledger import ModelTrainingLedgerResponse
 from ditto.api_models.private_dataset import PrivateDatasetRequest
 from ditto.api_models.receipt_diagnostics import (
     ReceiptDiagnosticObservation,
@@ -2595,6 +2596,36 @@ class PlatformClient:
             return ModelContextLedgerResponse.model_validate(resp.json())
         except (ValidationError, ValueError) as e:
             raise PlatformError("model_context ledger response was invalid") from e
+
+    async def get_model_training_ledger(self) -> ModelTrainingLedgerResponse:
+        """Pull the model_training shadow ledger (best-effort)."""
+        url = f"{self._base}{_SCORING_PREFIX}/model-training-ledger"
+        requested_at = datetime.now(UTC)
+        nonce = uuid4()
+        proof_headers = {
+            **self._headers,
+            "X-Validator-Ledger-Nonce": str(nonce),
+            "X-Validator-Ledger-Requested-At": requested_at.isoformat(),
+            "X-Validator-Ledger-Signature": sign_ledger_request(
+                self._keypair,
+                validator_hotkey=self._config.validator_hotkey,
+                nonce=nonce,
+                requested_at=requested_at,
+            ),
+        }
+        try:
+            resp = await self._client.get(url, headers=proof_headers)
+        except httpx.HTTPError as e:
+            raise PlatformError(f"model_training ledger fetch failed: {e}") from e
+        if resp.status_code != 200:
+            raise PlatformError(
+                f"model_training ledger rejected ({resp.status_code}): "
+                f"{resp.text[:200]}"
+            )
+        try:
+            return ModelTrainingLedgerResponse.model_validate(resp.json())
+        except (ValidationError, ValueError) as e:
+            raise PlatformError("model_training ledger response was invalid") from e
 
     async def get_private_dataset(
         self, agent_id: UUID, *, dataset_sha256: str, deadline: datetime

@@ -7,7 +7,8 @@ from typing import Annotated, Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import func, select
+from sqlalchemy import case, cast, column, func, literal, select, true
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,9 +29,6 @@ from ditto.api_models.receipt_diagnostics import ReceiptDiagnosticReport
 from ditto.api_models.source_disclosure import SourceDisclosure, release_confirmation
 from ditto.api_server.dependencies import get_session
 from ditto.api_server.endpoints.admin_quarantine import require_admin
-from ditto.api_server.source_emission_collector import (
-    SOURCE_EMISSION_CURSOR_STALL_SECONDS,
-)
 from ditto.db.models import (
     Agent,
     AgentKingship,
@@ -47,6 +45,10 @@ from ditto.db.queries.artifact_release_settings import (
     latest_artifact_release_settings,
 )
 from ditto.db.queries.king_reign import SOURCE_RELEASE_GATE_VERSION
+from ditto.db.queries.source_emission_collector import (
+    SOURCE_EMISSION_CURSOR_STALL_SECONDS,
+    source_emission_cursor_stalled,
+)
 
 router = APIRouter(prefix="/admin/artifact-release-settings", tags=["admin"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
@@ -104,15 +106,62 @@ def _catch_up(cursor: Any) -> CatchUpStatus | None:
 def _cursor_stalled(cursor: Any, now: datetime) -> bool | None:
     """Whether the collector cursor has gone the stall window without moving.
 
-    Only a committed block moves ``updated_at``; a blocked sweep records its
-    reason and leaves it alone, so the age holds whatever the reason says, or
-    when there is none. It is age alone and reads no chain state: a paused
-    finalization reads as a stall too, which is still worth an operator's look.
+    The same predicate the public release read uses for ``pipeline_paused``
+    (``source_emission_cursor_stalled``); None without a cursor.
     """
     if cursor is None:
         return None
-    age = (now - cursor.updated_at).total_seconds()
-    return age > SOURCE_EMISSION_CURSOR_STALL_SECONDS
+    return source_emission_cursor_stalled(cursor.updated_at, now)
+
+
+def _pending_receipt_count_statement(netuid: int) -> Any:
+    """Count weight receipts not referenced by any resolved payout proof.
+
+    Flattens ``proof->'validators'[*]->>'receipt_digest'`` once per resolved
+    payout and anti-joins ``validator_weight_receipts`` instead of running a
+    correlated JSONB containment (``@>``) scan per receipt row, which degrades
+    to O(receipts * resolutions) and times out once thousands of receipts
+    accumulate.
+    """
+    validators_json = case(
+        (
+            func.jsonb_typeof(
+                SourceEmissionPayoutResolution.proof.op("->")("validators")
+            )
+            == "array",
+            SourceEmissionPayoutResolution.proof.op("->")("validators"),
+        ),
+        else_=cast(literal("[]"), JSONB),
+    )
+    resolved_element = (
+        func.jsonb_array_elements(validators_json)
+        .table_valued(column("value", JSONB))
+        .lateral("resolved_validator")
+    )
+    resolved_digests = (
+        select(resolved_element.c.value.op("->>")("receipt_digest").label("digest"))
+        .select_from(SourceEmissionPayoutResolution)
+        .join(resolved_element, true())
+        .where(
+            SourceEmissionPayoutResolution.netuid == netuid,
+            func.jsonb_typeof(resolved_element.c.value.op("->")("receipt_digest"))
+            == "string",
+        )
+        .distinct()
+        .cte("resolved_receipt_digests")
+    )
+    return (
+        select(func.count())
+        .select_from(ValidatorWeightReceipt)
+        .outerjoin(
+            resolved_digests,
+            resolved_digests.c.digest == ValidatorWeightReceipt.receipt_digest,
+        )
+        .where(
+            ValidatorWeightReceipt.netuid == netuid,
+            resolved_digests.c.digest.is_(None),
+        )
+    )
 
 
 @router.get("", response_model=AdminArtifactReleaseSettingsResponse)
@@ -188,28 +237,7 @@ async def get_settings(
         )
     )
     # Claims not represented in any resolved payout remain pending evidence.
-    receipts = await session.scalar(
-        select(func.count())
-        .select_from(ValidatorWeightReceipt)
-        .where(
-            ValidatorWeightReceipt.netuid == netuid,
-            ~select(SourceEmissionPayoutResolution.netuid)
-            .where(
-                SourceEmissionPayoutResolution.netuid == netuid,
-                SourceEmissionPayoutResolution.proof.op("@>")(
-                    func.jsonb_build_object(
-                        "validators",
-                        func.jsonb_build_array(
-                            func.jsonb_build_object(
-                                "receipt_digest", ValidatorWeightReceipt.receipt_digest
-                            )
-                        ),
-                    )
-                ),
-            )
-            .exists(),
-        )
-    )
+    receipts = await session.scalar(_pending_receipt_count_statement(netuid))
     diagnostic_rows = list(
         await session.scalars(
             select(ValidatorReceiptDiagnostic)

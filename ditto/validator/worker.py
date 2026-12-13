@@ -49,6 +49,7 @@ from ditto.api_models.generator_round_validator import (
     GeneratorRoundJobResponse,
 )
 from ditto.api_models.model_context_ledger import ModelContextLedgerResponse
+from ditto.api_models.model_training_ledger import ModelTrainingLedgerResponse
 from ditto.api_models.router_ledger import RouterLedgerResponse
 from ditto.api_models.stack_health import ValidatorStackHealth
 from ditto.api_models.system_health import HostSpecs
@@ -146,6 +147,7 @@ from ditto.validator.tracks import (
     TRACK_GENERATOR,
     TRACK_MEMORY,
     TRACK_MODEL_CONTEXT,
+    TRACK_MODEL_TRAINING,
     MemoryFoldParams,
     TrackFoldInputs,
     TrackRegistry,
@@ -179,6 +181,7 @@ from ditto.validator.weights import (
     reign_seed_planning,
     resolve_miner_emission_share,
     resolve_model_context_rank_shares,
+    resolve_model_training_rank_shares,
     resolve_track_shares,
     select_champion,
     split_unpaid_share,
@@ -1135,6 +1138,26 @@ class PlatformModelContextLedgerSource:
             return None
 
 
+class PlatformModelTrainingLedgerSource:
+    """Read of the model_training shadow ledger Platform publishes."""
+
+    def __init__(
+        self, read: Callable[[], Awaitable[ModelTrainingLedgerResponse]]
+    ) -> None:
+        self._read = read
+
+    async def fetch(self) -> ModelTrainingLedgerResponse | None:
+        try:
+            return await self._read()
+        except Exception:
+            logger.warning(
+                "model_training ledger read failed this epoch; folding an empty "
+                "ledger (shadow track, no weight change)",
+                exc_info=True,
+            )
+            return None
+
+
 class ValidatorWorker:
     """Owns one scoring sweep and the long-lived loop around it."""
 
@@ -1154,6 +1177,7 @@ class ValidatorWorker:
         router_ledger_source: RouterLedgerSource | None = None,
         generator_ledger_source: PlatformGeneratorLedgerSource | None = None,
         model_context_ledger_source: PlatformModelContextLedgerSource | None = None,
+        model_training_ledger_source: PlatformModelTrainingLedgerSource | None = None,
     ) -> None:
         self._config = config
         self._platform = platform
@@ -1208,6 +1232,8 @@ class ValidatorWorker:
         self._generator_ledger_source = generator_ledger_source
         # None folds an empty model_context ledger (the track is shadow).
         self._model_context_ledger_source = model_context_ledger_source
+        # None folds an empty model_training ledger (the track is shadow).
+        self._model_training_ledger_source = model_training_ledger_source
         self._platform_accepted = False
         self._bootstrap_resume_ready = False
         # Cooperative updater drains are acknowledged only after both the
@@ -1241,6 +1267,7 @@ class ValidatorWorker:
         self._healthy_slots = set(self._slots)
         self._scorer_narrowing_logged: tuple[int, int] | None = None
         self._scorer_runs_generator_rounds = False
+        self._last_generator_round_succeeded = True
         self._scorer_runs_frontier_oracle = False
         self._scorer_round_bench_versions = LEGACY_SCORER_ROUND_BENCH_VERSIONS
         # Re-zeroed at the top of every sweep; seeded here so a hand-back from
@@ -1543,6 +1570,88 @@ class ValidatorWorker:
             # ``_IDLE_SWEEP_MAX_SECONDS``.
             idle_since = started
 
+            async def run_round_dispatch() -> tuple[bool, bool]:
+                nonlocal round_dispatching, idle_since, round_lane_quiet_until
+                round_claimed = False
+                round_succeeded = False
+                self._last_generator_round_succeeded = True
+                try:
+                    round_claimed = (
+                        await self._run_generator_round_lane(
+                            stop_requested=stop_requested,
+                            drain_requested=drain_requested,
+                        )
+                    ) is True
+                    round_succeeded = bool(
+                        round_claimed and self._last_generator_round_succeeded
+                    )
+                finally:
+                    async with budget_lock:
+                        round_dispatching = False
+                        if round_claimed and round_succeeded:
+                            idle_since = time.monotonic()
+                        else:
+                            round_lane_quiet_until = (
+                                time.monotonic() + _IDLE_SLOT_REPOLL_SECONDS
+                            )
+                        # Same rule as the retest lane: an empty round poll
+                        # wakes nobody unless it was the last thing in flight.
+                        if round_claimed or not (
+                            running or pending_claims or retest_dispatching
+                        ):
+                            lease_state_changed.set()
+                return round_claimed, round_succeeded
+
+            async def run_elected_maintenance(
+                *, dispatch_retests: bool, dispatch_round: bool
+            ) -> tuple[bool, bool]:
+                nonlocal retest_work_claimed, retest_dispatching
+                nonlocal round_dispatching, idle_since
+                if dispatch_retests:
+                    retest_claimed = False
+                    try:
+                        retest_claimed = (
+                            await self._run_top5_confirmation_lane(
+                                stop_requested=stop_requested,
+                                drain_requested=drain_requested,
+                            )
+                        ) is True
+                    finally:
+                        async with budget_lock:
+                            retest_work_claimed = retest_claimed
+                            retest_dispatching = False
+                            if retest_claimed:
+                                idle_since = time.monotonic()
+                            # An empty lane changed nothing a waiting sibling
+                            # could claim; waking them all only sends them into
+                            # the dispatch fence together. Wake them when work
+                            # settled or when this was the last thing keeping
+                            # them waiting.
+                            if retest_claimed or not (
+                                running or pending_claims or round_dispatching
+                            ):
+                                lease_state_changed.set()
+                    if retest_claimed:
+                        return True, True
+                    # No retest: this slot may still ask for round work, so a
+                    # single-slot host is not left without a round dispatcher.
+                    if self._new_work_blocked(stop_requested, drain_requested):
+                        return False, False
+                    async with budget_lock:
+                        take_round = (
+                            self._scorer_runs_generator_rounds
+                            and not round_dispatching
+                            and time.monotonic() >= round_lane_quiet_until
+                        )
+                        if take_round:
+                            round_dispatching = True
+                    if take_round:
+                        return await run_round_dispatch()
+                    return False, False
+                if dispatch_round:
+                    return await run_round_dispatch()
+                return False, False
+
             async def run_slot(slot_id: str) -> tuple[list[ScoredAgentStat], int, int]:
                 nonlocal claimed, pending_claims, retest_dispatching
                 nonlocal retest_work_claimed, round_dispatching
@@ -1564,10 +1673,85 @@ class ValidatorWorker:
                         try:
                             job = await self._request_job_with_fresh_heartbeat(slot_id)
                         except PlatformRetryLaterError as error:
+                            blocked = self._new_work_blocked(
+                                stop_requested, drain_requested
+                            )
                             async with budget_lock:
                                 claimed -= 1
                                 pending_claims -= 1
-                                lease_state_changed.set()
+                                # Canonical /validator/job deferral (e.g. 503
+                                # dueling slice preparation pending) must not
+                                # starve host-level confirmation or generator
+                                # round lanes. Allow one bounded confirmation
+                                # dispatch per sweep (even while sibling slots
+                                # are also deferred) so confirmation can pin a
+                                # season anchor or serve a ready duel seed, and
+                                # allow a single concurrent round dispatch under
+                                # the same quiet-window guard as ``job is None``.
+                                dispatch_retests = bool(
+                                    not blocked
+                                    and not retests_dispatched
+                                    and not retest_dispatching
+                                )
+                                if dispatch_retests:
+                                    retest_dispatching = True
+                                    retests_dispatched = True
+                                dispatch_round = bool(
+                                    not blocked
+                                    and not dispatch_retests
+                                    and not round_dispatching
+                                    and self._scorer_runs_generator_rounds
+                                    and time.monotonic() >= round_lane_quiet_until
+                                )
+                                if dispatch_round:
+                                    round_dispatching = True
+                                if blocked or not (
+                                    running
+                                    or pending_claims
+                                    or retest_dispatching
+                                    or round_dispatching
+                                ):
+                                    lease_state_changed.set()
+                            if blocked:
+                                break
+                            claimed_alt_work = False
+                            succeeded_alt_work = False
+                            if dispatch_retests or dispatch_round:
+                                (
+                                    claimed_alt_work,
+                                    succeeded_alt_work,
+                                ) = await run_elected_maintenance(
+                                    dispatch_retests=dispatch_retests,
+                                    dispatch_round=dispatch_round,
+                                )
+                            if claimed_alt_work:
+                                # Maintenance work executed and settled; re-poll
+                                # canonical work immediately. Only reset the
+                                # deferral streak when maintenance actually
+                                # succeeded so repeatedly failing round leases
+                                # cannot bypass the isolation cap indefinitely.
+                                allocator_busy_streak = 0
+                                if succeeded_alt_work:
+                                    retry_laters = 0
+                                    continue
+                                if self._new_work_blocked(
+                                    stop_requested, drain_requested
+                                ):
+                                    break
+                                retry_laters += 1
+                                if retry_laters > _JOB_RETRY_LATER_MAX_CONSECUTIVE:
+                                    logger.warning(
+                                        "job request for %s deferred %d times "
+                                        "in a row; slot is isolated: %s",
+                                        slot_id,
+                                        retry_laters,
+                                        error,
+                                    )
+                                    slot_failed += 1
+                                    break
+                                continue
+                            if self._new_work_blocked(stop_requested, drain_requested):
+                                break
                             retry_laters += 1
                             if retry_laters > _JOB_RETRY_LATER_MAX_CONSECUTIVE:
                                 logger.warning(
@@ -1699,106 +1883,19 @@ class ValidatorWorker:
                             # canonical-eligible after this empty poll, and a
                             # maintenance lease on one slot must not strand the
                             # rest of the host until its three-hour deadline.
-                            if dispatch_retests:
-                                retest_claimed = False
-                                try:
-                                    retest_claimed = (
-                                        await self._run_top5_confirmation_lane(
-                                            stop_requested=stop_requested,
-                                            drain_requested=drain_requested,
-                                        )
-                                    ) is True
-                                finally:
-                                    async with budget_lock:
-                                        retest_work_claimed = retest_claimed
-                                        retest_dispatching = False
-                                        if retest_claimed:
-                                            idle_since = time.monotonic()
-                                        # An empty lane changed nothing a
-                                        # waiting sibling could claim; waking
-                                        # them all only sends them into the
-                                        # dispatch fence together. Wake them
-                                        # when work settled or when this was
-                                        # the last thing keeping them waiting.
-                                        if retest_claimed or not (
-                                            running
-                                            or pending_claims
-                                            or round_dispatching
-                                        ):
-                                            lease_state_changed.set()
-                                if not retest_claimed:
-                                    # No retest: this slot may still ask for
-                                    # round work, so a single-slot host is not
-                                    # left without a round dispatcher.
-                                    async with budget_lock:
-                                        take_round = (
-                                            not round_dispatching
-                                            and time.monotonic()
-                                            >= round_lane_quiet_until
-                                        )
-                                        if take_round:
-                                            round_dispatching = True
-                                    if take_round:
-                                        try:
-                                            retest_claimed = (
-                                                await self._run_generator_round_lane(
-                                                    stop_requested=stop_requested,
-                                                    drain_requested=drain_requested,
-                                                )
-                                            )
-                                        finally:
-                                            async with budget_lock:
-                                                round_dispatching = False
-                                                if not retest_claimed:
-                                                    round_lane_quiet_until = (
-                                                        time.monotonic()
-                                                        + _IDLE_SLOT_REPOLL_SECONDS
-                                                    )
-                                                if retest_claimed or not (
-                                                    running or pending_claims
-                                                ):
-                                                    lease_state_changed.set()
-                                if retest_claimed:
+                            if dispatch_retests or dispatch_round:
+                                (
+                                    claimed_alt_work,
+                                    succeeded_alt_work,
+                                ) = await run_elected_maintenance(
+                                    dispatch_retests=dispatch_retests,
+                                    dispatch_round=dispatch_round,
+                                )
+                                if claimed_alt_work and succeeded_alt_work:
                                     # The dispatcher itself becomes free only
-                                    # after its retest work settles. Ask for
-                                    # ordinary work immediately before this
+                                    # after its maintenance work settles. Ask
+                                    # for ordinary work immediately before this
                                     # sweep is allowed to end.
-                                    continue
-                                async with budget_lock:
-                                    sibling_work_possible = bool(
-                                        running or pending_claims or round_dispatching
-                                    )
-                            elif dispatch_round:
-                                round_claimed = False
-                                try:
-                                    round_claimed = (
-                                        await self._run_generator_round_lane(
-                                            stop_requested=stop_requested,
-                                            drain_requested=drain_requested,
-                                        )
-                                    )
-                                finally:
-                                    async with budget_lock:
-                                        round_dispatching = False
-                                        if round_claimed:
-                                            idle_since = time.monotonic()
-                                        else:
-                                            round_lane_quiet_until = (
-                                                time.monotonic()
-                                                + _IDLE_SLOT_REPOLL_SECONDS
-                                            )
-                                        # Same rule as the retest lane: an
-                                        # empty round poll wakes nobody unless
-                                        # it was the last thing in flight.
-                                        if round_claimed or not (
-                                            running
-                                            or pending_claims
-                                            or retest_dispatching
-                                        ):
-                                            lease_state_changed.set()
-                                if round_claimed:
-                                    # The round run has settled; ask for
-                                    # ordinary work before anything else.
                                     continue
                                 async with budget_lock:
                                     # A sibling may have started the next round
@@ -3223,6 +3320,16 @@ class ValidatorWorker:
             generator_weight_eligible=self._config.generator_weight_eligible,
             model_context_state=TrackState(self._config.model_context_track_state),
             model_context_weight_eligible=self._config.model_context_weight_eligible,
+            model_training_state=(
+                TrackState(self._config.model_training_track_state)
+                if isinstance(self._config.model_training_track_state, str)
+                else TrackState.SHADOW
+            ),
+            model_training_weight_eligible=(
+                bool(self._config.model_training_weight_eligible)
+                if isinstance(self._config.model_training_weight_eligible, bool)
+                else False
+            ),
         )
         router_ledger = await self._get_router_ledger()
         # None only for chain fakes without a metagraph read; a live read
@@ -3269,6 +3376,19 @@ class ValidatorWorker:
             # Shadow / 0 bps: the track pays nothing, so the memory weight
             # update goes ahead exactly as if the ledger were empty.
             model_context_ledger = ModelContextLedgerResponse()
+        model_training_ledger = (
+            await self._model_training_ledger_source.fetch()
+            if self._model_training_ledger_source is not None
+            else ModelTrainingLedgerResponse()
+        )
+        if model_training_ledger is None:
+            if registry.shares_bps().get(TRACK_MODEL_TRAINING, 0) > 0:
+                logger.warning(
+                    "model_training ledger unavailable while the track holds a "
+                    "governed share; weights unchanged this epoch"
+                )
+                return _WeightOutcome(leaderboard=leaderboard)
+            model_training_ledger = ModelTrainingLedgerResponse()
         fold_inputs = TrackFoldInputs(
             memory_entries=registered_entries,
             memory_params=MemoryFoldParams(
@@ -3318,6 +3438,19 @@ class ValidatorWorker:
             model_context_rank_shares=resolve_model_context_rank_shares(
                 model_context_ledger.rank_shares,
                 default=self._config.model_context_rank_shares,
+            ),
+            model_training_entries=tuple(
+                e
+                for e in model_training_ledger.entries
+                if (registered_hotkeys is None or e.hotkey in registered_hotkeys)
+                and (
+                    not isinstance(treasury_pin, EnforcingTreasuryPin)
+                    or e.hotkey != treasury_pin.policy.collector_hotkey
+                )
+            ),
+            model_training_rank_shares=resolve_model_training_rank_shares(
+                model_training_ledger.rank_shares,
+                default=self._config.model_training_rank_shares,
             ),
         )
         track_vectors = {
@@ -4350,6 +4483,7 @@ class ValidatorWorker:
                 and not self._scorer_runs_frontier_oracle
             )
         ):
+            self._last_generator_round_succeeded = False
             await self._platform.fail_generator_round_job(
                 job, reason="infrastructure", detail="round_job_not_executable"
             )
@@ -4425,6 +4559,9 @@ class ValidatorWorker:
                 deadline=job.deadline,
                 slot=slot,
             )
+            self._last_generator_round_succeeded = bool(
+                accepted.accepted or accepted.duplicate
+            )
             logger.info(
                 "generator round %s agent %s submitted (%d cases, accepted=%s)",
                 job.round_index,
@@ -4433,6 +4570,7 @@ class ValidatorWorker:
                 accepted.accepted,
             )
         except ScoreSubmissionUnresolvedError as exc:
+            self._last_generator_round_succeeded = False
             logger.warning(
                 "generator round submission for agent %s did not resolve; "
                 "leaving it to Platform: %s",
@@ -4440,10 +4578,12 @@ class ValidatorWorker:
                 exc,
             )
         except LeaseRevokedError as exc:
+            self._last_generator_round_succeeded = False
             logger.warning(
                 "generator round lease for agent %s was revoked: %s", job.agent_id, exc
             )
         except (ValidatorInfrastructureError, PlatformInfrastructureError) as exc:
+            self._last_generator_round_succeeded = False
             logger.warning(
                 "generator round infrastructure failed agent=%s: %s", job.agent_id, exc
             )
@@ -4458,6 +4598,7 @@ class ValidatorWorker:
             DittobenchError,
             ValueError,
         ) as exc:
+            self._last_generator_round_succeeded = False
             logger.warning("generator round run failed agent=%s: %s", job.agent_id, exc)
             await self._platform.fail_generator_round_job(
                 job, reason="scoring_error", detail=failure_detail(exc)

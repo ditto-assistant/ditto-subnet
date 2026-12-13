@@ -197,6 +197,23 @@ func TestOracleChallengeOptionsEnablesSingleDateDirective(t *testing.T) {
 	}
 }
 
+func TestWindowedOracleHarnessIsRefused(t *testing.T) {
+	cases := []struct {
+		caps []string
+		want bool
+	}{
+		{[]string{"case_scoped_inference_v1", runner.MemoryOnlyOracleCapability}, true},
+		{[]string{runner.MemoryOnlyOracleCapability, runner.FullMemoryReadCapability}, false},
+		{[]string{"case_scoped_inference_v1"}, false}, // a general harness retrieves like the panel
+		{nil, false},
+	}
+	for _, c := range cases {
+		if got := windowedOracleHarness(c.caps); got != c.want {
+			t.Fatalf("windowedOracleHarness(%v)=%t, want %t", c.caps, got, c.want)
+		}
+	}
+}
+
 func TestExecuteOracleMemoryOnlySendsZeroToolsAndZeroToolEndpoint(t *testing.T) {
 	const hotkey = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
 	pack := challenge.ReferencePack(4, hotkey)

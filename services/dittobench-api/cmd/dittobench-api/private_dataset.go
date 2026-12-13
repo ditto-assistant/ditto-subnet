@@ -22,7 +22,7 @@ func (s *server) datasetFeatures() []string {
 	}
 	if s.allowGeneratorRounds {
 		features = append(features, generatorRoundMode, generatorFrontierOracleMode, generatorRoundMaxCasesFeature(),
-			generatorFrontierOracleModelFeature())
+			generatorFrontierOracleModelFeature(), generatorFrontierOracleFullMemoryFeature)
 		features = append(features, generatorRoundBenchFeatures()...)
 	}
 	if s.allowDuelingSlices {

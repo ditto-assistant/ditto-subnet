@@ -30,9 +30,9 @@ funds, and rehearsals may ask it for a failed or unknown outcome.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
@@ -42,6 +42,7 @@ from sqlalchemy import exists, func, select
 from sqlalchemy.exc import IntegrityError
 
 from ditto.api_models.bounty import (
+    PAYOUT_HOLD_DITTO_UNLINKED,
     BountyApprovalRequest,
     BountyAwardRequest,
     BountyClaimView,
@@ -55,14 +56,20 @@ from ditto.api_models.bounty import (
     bounty_abandon_transfer_confirmation,
     bounty_approval_confirmation,
     bounty_award_confirmation,
+    bounty_credit_idempotency_key,
     bounty_dispatch_confirmation,
     bounty_fact_confirmation,
     bounty_payout_policy_confirmation,
     bounty_reconcile_confirmation,
+    simulated_credit_receipt,
     simulated_transfer_block_hash,
 )
 from ditto.api_server import bounty_claims
 from ditto.api_server.bounty_claims import claim_view, locked_bounty
+from ditto.api_server.bounty_credits import (
+    TransferOutcome,
+    resolve_bounty_ditto_account,
+)
 from ditto.api_server.bounty_obligations import (
     current_policy,
     obligation_state,
@@ -103,17 +110,6 @@ _POLICY_LOCK = "bounty-payout-policy"
 RETAINED_OUTCOMES = ("rejected", "expired", "withdrawn")
 
 
-@dataclass(frozen=True)
-class TransferOutcome:
-    """What an executor reports: a settled state, or ``uncertain``."""
-
-    state: str
-    block_hash: str | None = None
-    block_number: int | None = None
-    extrinsic_index: int | None = None
-    scanned_through_block: int | None = None
-
-
 class BountyTransferExecutor(Protocol):
     """Sends a transfer and later reports what became of it.
 
@@ -138,6 +134,8 @@ class BountyTransferExecutor(Protocol):
         /,
         *,
         rehearsal: str | None,
+        payee_ditto_user_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> TransferOutcome: ...
 
     async def lookup(
@@ -153,6 +151,8 @@ class BountyTransferExecutor(Protocol):
         dispatched_block_number: int | None = None,
         scanned_through_block: int | None = None,
         used_receipts: frozenset[tuple[str, int]] = frozenset(),
+        payee_ditto_user_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> TransferOutcome: ...
 
 
@@ -175,17 +175,20 @@ class SimulatedTransferExecutor:
     async def execute(
         self,
         transfer_id: UUID,
-        _obligation: BountyObligation,
+        obligation: BountyObligation,
         /,
         *,
         rehearsal: str | None,
+        payee_ditto_user_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> TransferOutcome:
-        return self._outcome(transfer_id, rehearsal)
+        del payee_ditto_user_id, idempotency_key
+        return self._outcome(transfer_id, obligation.asset, rehearsal)
 
     async def lookup(
         self,
         transfer_id: UUID,
-        _obligation: BountyObligation,
+        obligation: BountyObligation,
         /,
         *,
         rehearsal: str | None,
@@ -195,6 +198,8 @@ class SimulatedTransferExecutor:
         dispatched_block_number: int | None = None,
         scanned_through_block: int | None = None,
         used_receipts: frozenset[tuple[str, int]] = frozenset(),
+        payee_ditto_user_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> TransferOutcome:
         del (
             receipt,
@@ -203,16 +208,24 @@ class SimulatedTransferExecutor:
             dispatched_block_number,
             scanned_through_block,
             used_receipts,
+            payee_ditto_user_id,
+            idempotency_key,
         )
-        return self._outcome(transfer_id, rehearsal)
+        return self._outcome(transfer_id, obligation.asset, rehearsal)
 
-    def _outcome(self, transfer_id: UUID, rehearsal: str | None) -> TransferOutcome:
+    def _outcome(
+        self, transfer_id: UUID, asset: str, rehearsal: str | None
+    ) -> TransferOutcome:
         # _check_outcome refuses a rehearsal transfer without its outcome.
         if rehearsal is None:
             raise ValueError("a rehearsal transfer needs a rehearsal outcome")
         state = self._STATES[rehearsal]
         if state != "confirmed":
             return TransferOutcome(state)
+        if asset == "ditto_credits":
+            return TransferOutcome(
+                "confirmed", external_receipt=simulated_credit_receipt(transfer_id)
+            )
         return TransferOutcome(
             "confirmed", simulated_transfer_block_hash(transfer_id), 0, 0
         )
@@ -326,12 +339,41 @@ async def award_claim(
         await locked_bounty(session, claim.bounty_id)
         # Read under the lock, so awards' times order them as they were made.
         now = _now(clock)
-        _confirm(
-            body.confirmation,
-            bounty_award_confirmation(
-                claim_id=claim_id, amount_alpha_rao=body.amount_alpha_rao
-            ),
-        )
+        # The pool and payout asset the claim signed: a later revision applies
+        # to new claims only.
+        signed = await session.get(BountyRevision, (claim.bounty_id, claim.revision))
+        assert signed is not None
+        asset = signed.payout_asset
+        if asset == "ditto_credits":
+            if body.amount_credits is None or body.amount_alpha_rao is not None:
+                raise HTTPException(
+                    409,
+                    "this claim's revision pays awards in ditto_credits; "
+                    "provide amount_credits",
+                )
+            _confirm(
+                body.confirmation,
+                bounty_award_confirmation(
+                    claim_id=claim_id, amount_credits=body.amount_credits
+                ),
+            )
+            amount_alpha_rao = 0
+            amount_credits: int | None = body.amount_credits
+        else:
+            if body.amount_alpha_rao is None or body.amount_credits is not None:
+                raise HTTPException(
+                    409,
+                    "this claim's revision pays awards in alpha; "
+                    "provide amount_alpha_rao",
+                )
+            _confirm(
+                body.confirmation,
+                bounty_award_confirmation(
+                    claim_id=claim_id, amount_alpha_rao=body.amount_alpha_rao
+                ),
+            )
+            amount_alpha_rao = body.amount_alpha_rao
+            amount_credits = None
         existing = await session.scalar(
             select(BountyObligation).where(
                 BountyObligation.claim_id == claim_id, BountyObligation.kind == "award"
@@ -339,11 +381,19 @@ async def award_claim(
         )
         if existing is not None:
             if (
+                existing.asset,
                 existing.amount_alpha_rao,
+                existing.amount_credits,
                 existing.attribution,
                 existing.decision_reason,
-            ) == (body.amount_alpha_rao, body.attribution, body.reason):
-                return await claim_view(session, claim, now=now)
+            ) == (
+                asset,
+                amount_alpha_rao,
+                amount_credits,
+                body.attribution,
+                body.reason,
+            ):
+                return await claim_view(session, claim, now=now, include_private=True)
             raise HTTPException(409, "this claim was already awarded")
         slot = await session.get(BountySlot, claim.slot_id)
         assert slot is not None
@@ -360,34 +410,56 @@ async def award_claim(
         )
         if slot.claim_id != claim_id or slot.status != "accepted" or accepted is None:
             raise HTTPException(409, "only accepted work can be awarded")
-        # The pool the claim signed: a later revision applies to new claims only.
-        signed = await session.get(BountyRevision, (claim.bounty_id, claim.revision))
-        assert signed is not None
-        pool = signed.reward_pool_alpha_rao
-        awarded = int(
-            await session.scalar(
-                select(
-                    func.coalesce(func.sum(BountyObligation.amount_alpha_rao), 0)
-                ).where(
-                    BountyObligation.bounty_id == claim.bounty_id,
-                    BountyObligation.kind == "award",
+        if asset == "ditto_credits":
+            assert signed.reward_pool_credits is not None
+            assert amount_credits is not None
+            pool = signed.reward_pool_credits
+            awarded = int(
+                await session.scalar(
+                    select(
+                        func.coalesce(func.sum(BountyObligation.amount_credits), 0)
+                    ).where(
+                        BountyObligation.bounty_id == claim.bounty_id,
+                        BountyObligation.kind == "award",
+                        BountyObligation.asset == "ditto_credits",
+                    )
                 )
             )
-        )
-        if awarded + body.amount_alpha_rao > pool:
-            raise HTTPException(
-                409,
-                f"awards would exceed the revision {claim.revision} reward pool: "
-                f"{max(pool - awarded, 0)} alpha rao remain",
+            if awarded + amount_credits > pool:
+                raise HTTPException(
+                    409,
+                    f"awards would exceed the revision {claim.revision} reward pool: "
+                    f"{max(pool - awarded, 0)} ditto credits remain",
+                )
+        else:
+            pool = signed.reward_pool_alpha_rao
+            awarded = int(
+                await session.scalar(
+                    select(
+                        func.coalesce(func.sum(BountyObligation.amount_alpha_rao), 0)
+                    ).where(
+                        BountyObligation.bounty_id == claim.bounty_id,
+                        BountyObligation.kind == "award",
+                        BountyObligation.asset == "alpha",
+                    )
+                )
             )
+            if awarded + amount_alpha_rao > pool:
+                raise HTTPException(
+                    409,
+                    f"awards would exceed the revision {claim.revision} reward pool: "
+                    f"{max(pool - awarded, 0)} alpha rao remain",
+                )
         obligation = BountyObligation(
             obligation_id=uuid4(),
             bounty_id=claim.bounty_id,
             claim_id=claim_id,
             kind="award",
             reason="accepted_work",
+            asset=asset,
             payee_coldkey=claim.payee_coldkey,
-            amount_alpha_rao=body.amount_alpha_rao,
+            amount_alpha_rao=amount_alpha_rao,
+            amount_credits=amount_credits,
             simulated=claim.funding_mode == "rehearsal",
             submission_id=accepted,
             attribution=body.attribution,
@@ -406,7 +478,7 @@ async def award_claim(
             slot=slot,
         )
         await session.flush()
-        return await claim_view(session, claim, now=now)
+        return await claim_view(session, claim, now=now, include_private=True)
 
 
 def policy_view(policy: BountyPayoutPolicy) -> BountyPayoutPolicyView:
@@ -414,6 +486,8 @@ def policy_view(policy: BountyPayoutPolicy) -> BountyPayoutPolicyView:
         revision=policy.revision,
         single_approver_max_alpha_rao=policy.single_approver_max_alpha_rao,
         dual_approver_max_alpha_rao=policy.dual_approver_max_alpha_rao,
+        single_approver_max_credits=policy.single_approver_max_credits,
+        dual_approver_max_credits=policy.dual_approver_max_credits,
         actor=policy.actor,
         reason=policy.reason,
         created_at=policy.created_at,
@@ -451,6 +525,15 @@ async def set_payout_policy(
         raise HTTPException(
             400, "the dual-approver limit cannot be below the single-approver limit"
         )
+    if (
+        body.single_approver_max_credits is not None
+        and body.dual_approver_max_credits is not None
+        and body.dual_approver_max_credits < body.single_approver_max_credits
+    ):
+        raise HTTPException(
+            400,
+            "the credits dual-approver limit cannot be below the single-approver limit",
+        )
     # The phrase names the revision this request writes, so a fresh write and
     # an exact retry of it are both checked against the same one.
     _confirm(
@@ -470,12 +553,16 @@ async def set_payout_policy(
                 and (
                     policy.single_approver_max_alpha_rao,
                     policy.dual_approver_max_alpha_rao,
+                    policy.single_approver_max_credits,
+                    policy.dual_approver_max_credits,
                     policy.actor,
                     policy.reason,
                 )
                 == (
                     body.single_approver_max_alpha_rao,
                     body.dual_approver_max_alpha_rao,
+                    body.single_approver_max_credits,
+                    body.dual_approver_max_credits,
                     actor,
                     body.reason,
                 )
@@ -488,6 +575,8 @@ async def set_payout_policy(
             revision=current + 1,
             single_approver_max_alpha_rao=body.single_approver_max_alpha_rao,
             dual_approver_max_alpha_rao=body.dual_approver_max_alpha_rao,
+            single_approver_max_credits=body.single_approver_max_credits,
+            dual_approver_max_credits=body.dual_approver_max_credits,
             actor=actor,
             reason=body.reason,
             created_at=now,
@@ -597,31 +686,53 @@ async def approve_obligation(
             raise HTTPException(409, f"this obligation is already {state.state}")
         if body.round != state.round:
             raise HTTPException(409, f"approve round {state.round} of this obligation")
-        if (body.payee_coldkey, body.amount_alpha_rao) != (
-            obligation.payee_coldkey,
-            obligation.amount_alpha_rao,
-        ):
-            raise HTTPException(
-                409, "an approval must bind the obligation's exact payee and amount"
+        if obligation.asset == "ditto_credits":
+            if (
+                body.amount_credits is None
+                or body.amount_alpha_rao is not None
+                or (body.payee_coldkey, body.amount_credits)
+                != (obligation.payee_coldkey, obligation.amount_credits)
+            ):
+                raise HTTPException(
+                    409, "an approval must bind the obligation's exact payee and amount"
+                )
+            amount_for_policy = int(body.amount_credits)
+            expected_confirmation = bounty_approval_confirmation(
+                obligation_id=obligation_id,
+                round_number=body.round,
+                amount_credits=body.amount_credits,
+                payee=body.payee_coldkey,
+            )
+        else:
+            if (
+                body.amount_alpha_rao is None
+                or body.amount_credits is not None
+                or (body.payee_coldkey, body.amount_alpha_rao)
+                != (obligation.payee_coldkey, obligation.amount_alpha_rao)
+            ):
+                raise HTTPException(
+                    409, "an approval must bind the obligation's exact payee and amount"
+                )
+            amount_for_policy = int(body.amount_alpha_rao)
+            expected_confirmation = bounty_approval_confirmation(
+                obligation_id=obligation_id,
+                round_number=body.round,
+                amount_alpha_rao=body.amount_alpha_rao,
+                payee=body.payee_coldkey,
             )
         if body.policy_revision != policy.revision:
             raise HTTPException(
                 409,
                 f"the payout policy changed; approve under revision {policy.revision}",
             )
-        if required_approvals(obligation.amount_alpha_rao, policy) is None:
+        if (
+            required_approvals(amount_for_policy, policy, asset=obligation.asset)
+            is None
+        ):
             raise HTTPException(
                 409, "the amount exceeds what the payout policy lets anyone approve"
             )
-        _confirm(
-            body.confirmation,
-            bounty_approval_confirmation(
-                obligation_id=obligation_id,
-                round_number=body.round,
-                amount_alpha_rao=body.amount_alpha_rao,
-                payee=body.payee_coldkey,
-            ),
-        )
+        _confirm(body.confirmation, expected_confirmation)
         if await _conflicted(session, obligation, actor):
             raise HTTPException(
                 403,
@@ -642,8 +753,10 @@ async def approve_obligation(
                     approval_id=uuid4(),
                     obligation_id=obligation_id,
                     round=body.round,
+                    asset=obligation.asset,
                     payee_coldkey=body.payee_coldkey,
-                    amount_alpha_rao=body.amount_alpha_rao,
+                    amount_alpha_rao=obligation.amount_alpha_rao,
+                    amount_credits=obligation.amount_credits,
                     policy_revision=policy.revision,
                     actor=actor,
                     approved_at=now,
@@ -653,15 +766,26 @@ async def approve_obligation(
                 session, claim, "obligation_approved", now, obligation_id=obligation_id
             )
             await session.flush()
-        return await obligation_view(session, obligation, policy)
+        return await obligation_view(session, obligation, policy, include_private=True)
 
 
-def _resolve_executor(executor: Any, *, simulated: bool) -> BountyTransferExecutor:
+def _resolve_executor(
+    executor: Any, *, simulated: bool, asset: str = "alpha"
+) -> BountyTransferExecutor:
     """Resolve a single-mode executor from either a direct or hybrid executor."""
     selector = getattr(executor, "for_mode", None)
     if callable(selector):
+        params = inspect.signature(selector).parameters
+        if "asset" in params:
+            return selector(simulated=simulated, asset=asset)
         return selector(simulated=simulated)
     return executor
+
+
+def _check_executor_configured(executor: Any) -> None:
+    checker = getattr(executor, "check_configured", None)
+    if callable(checker):
+        checker()
 
 
 def _check_outcome(executor: BountyTransferExecutor, outcome: str | None) -> None:
@@ -673,9 +797,12 @@ def _check_outcome(executor: BountyTransferExecutor, outcome: str | None) -> Non
 
 
 def _check_reconcile_inputs(
-    executor: BountyTransferExecutor, body: BountyReconcileRequest
+    executor: BountyTransferExecutor,
+    body: BountyReconcileRequest,
+    *,
+    asset: str = "alpha",
 ) -> None:
-    """Validate reconciliation inputs for rehearsal vs live manual-chain executors."""
+    """Validate reconciliation inputs for rehearsal vs live executors."""
     _check_outcome(executor, body.rehearsal_outcome)
     if executor.simulated and (
         body.receipt is not None or body.manual_outcome is not None
@@ -683,6 +810,10 @@ def _check_reconcile_inputs(
         raise HTTPException(
             400,
             "a rehearsal executor does not accept a chain receipt or manual_outcome",
+        )
+    if asset == "ditto_credits" and body.receipt is not None:
+        raise HTTPException(
+            400, "a ditto_credits transfer does not accept a chain receipt"
         )
     if body.receipt is not None and body.manual_outcome is not None:
         raise HTTPException(
@@ -703,23 +834,38 @@ def _rehearsal(executor: BountyTransferExecutor, outcome: str | None) -> str | N
     return outcome if executor.simulated else None
 
 
-def _recordable(outcome: TransferOutcome, transfer_id: UUID) -> TransferOutcome:
+def _recordable(
+    outcome: TransferOutcome, transfer_id: UUID, *, asset: str = "alpha"
+) -> TransferOutcome:
     """The executor's outcome if a transfer can record it, else ``uncertain``.
 
     An unknown state, or a confirmation without its receipt, says nothing
     reliable about the money, so the transfer waits for reconciliation.
     """
-    receipt = (outcome.block_hash, outcome.block_number, outcome.extrinsic_index)
-    if outcome.state in ("failed", "expired", "uncertain") or (
-        outcome.state == "confirmed" and None not in receipt
-    ):
-        return outcome
+    if asset == "ditto_credits":
+        if outcome.state in ("failed", "expired", "uncertain") or (
+            outcome.state == "confirmed"
+            and outcome.external_receipt is not None
+            and len(outcome.external_receipt.strip()) > 0
+            and outcome.block_hash is None
+            and outcome.block_number is None
+            and outcome.extrinsic_index is None
+        ):
+            return outcome
+    else:
+        receipt = (outcome.block_hash, outcome.block_number, outcome.extrinsic_index)
+        if outcome.state in ("failed", "expired", "uncertain") or (
+            outcome.state == "confirmed"
+            and None not in receipt
+            and outcome.external_receipt is None
+        ):
+            return outcome
     logger.error(
         "bounty transfer %s: executor reported unrecordable %r; uncertain",
         transfer_id,
         outcome,
     )
-    return TransferOutcome("uncertain")
+    return TransferOutcome("uncertain", error_detail=outcome.error_detail)
 
 
 async def _record_outcome(
@@ -732,7 +878,6 @@ async def _record_outcome(
     requested: str | None = None,
     reason: str | None = None,
 ) -> BountyObligationView:
-    outcome = _recordable(outcome, transfer_id)
     async with maker() as session, session.begin():
         transfer = await session.get(BountyTransfer, transfer_id)
         assert transfer is not None
@@ -744,6 +889,7 @@ async def _record_outcome(
             .execution_options(populate_existing=True)
         )
         assert transfer is not None
+        outcome = _recordable(outcome, transfer_id, asset=transfer.asset)
         # Another request may have settled it first; never move it twice.
         settled = transfer.state not in ("dispatched", "uncertain")
         if settled and outcome.state not in (transfer.state, "uncertain"):
@@ -757,14 +903,23 @@ async def _record_outcome(
             )
         if not settled and outcome.state != transfer.state:
             if outcome.state == "confirmed" and not transfer.simulated:
-                duplicate = await session.scalar(
-                    select(BountyTransfer.transfer_id).where(
-                        BountyTransfer.block_hash == outcome.block_hash,
-                        BountyTransfer.extrinsic_index == outcome.extrinsic_index,
-                        BountyTransfer.simulated.is_(False),
-                        BountyTransfer.transfer_id != transfer_id,
+                if transfer.asset == "ditto_credits":
+                    duplicate = await session.scalar(
+                        select(BountyTransfer.transfer_id).where(
+                            BountyTransfer.external_receipt == outcome.external_receipt,
+                            BountyTransfer.simulated.is_(False),
+                            BountyTransfer.transfer_id != transfer_id,
+                        )
                     )
-                )
+                else:
+                    duplicate = await session.scalar(
+                        select(BountyTransfer.transfer_id).where(
+                            BountyTransfer.block_hash == outcome.block_hash,
+                            BountyTransfer.extrinsic_index == outcome.extrinsic_index,
+                            BountyTransfer.simulated.is_(False),
+                            BountyTransfer.transfer_id != transfer_id,
+                        )
+                    )
                 if duplicate is not None:
                     raise HTTPException(
                         409,
@@ -774,9 +929,15 @@ async def _record_outcome(
             if outcome.state != "uncertain":
                 transfer.settled_at = now
             if outcome.state == "confirmed":
-                transfer.block_hash = outcome.block_hash
-                transfer.block_number = outcome.block_number
-                transfer.extrinsic_index = outcome.extrinsic_index
+                if transfer.asset == "ditto_credits":
+                    transfer.external_receipt = outcome.external_receipt
+                    transfer.error_detail = None
+                else:
+                    transfer.block_hash = outcome.block_hash
+                    transfer.block_number = outcome.block_number
+                    transfer.extrinsic_index = outcome.extrinsic_index
+            elif outcome.error_detail is not None:
+                transfer.error_detail = outcome.error_detail[:500]
             kind = {
                 "confirmed": "transfer_confirmed",
                 "failed": "transfer_failed",
@@ -784,6 +945,8 @@ async def _record_outcome(
                 "uncertain": "transfer_uncertain",
             }[outcome.state]
             _event(session, claim, kind, now, obligation_id=obligation.obligation_id)
+        elif not settled and outcome.error_detail is not None:
+            transfer.error_detail = outcome.error_detail[:500]
         if outcome.scanned_through_block is not None and not settled:
             previous = transfer.abandon_scan_through_block or 0
             if outcome.scanned_through_block > previous:
@@ -809,8 +972,13 @@ async def _record_outcome(
                 outcome.state == "confirmed"
                 and not transfer.simulated
                 and (
-                    constraint == "bounty_transfers_live_receipt_idx"
+                    constraint
+                    in (
+                        "bounty_transfers_live_receipt_idx",
+                        "bounty_transfers_live_external_receipt_idx",
+                    )
                     or "bounty_transfers_live_receipt_idx" in str(exc)
+                    or "bounty_transfers_live_external_receipt_idx" in str(exc)
                 )
             ):
                 raise HTTPException(
@@ -818,7 +986,9 @@ async def _record_outcome(
                     "this transfer receipt already settled another bounty transfer",
                 ) from None
             raise
-        return await obligation_view(session, obligation, await current_policy(session))
+        return await obligation_view(
+            session, obligation, await current_policy(session), include_private=True
+        )
 
 
 async def _dispatch_chain_context(
@@ -838,10 +1008,14 @@ async def _dispatch_chain_context(
         obligation = await session.get(BountyObligation, obligation_id)
         if obligation is None:
             raise HTTPException(404, "bounty obligation not found")
-        needs_chain_rpc = obligation.kind == "award" or not obligation.simulated
+        needs_chain_head = not obligation.simulated and obligation.asset == "alpha"
+        needs_chain_rpc = obligation.kind == "award" or needs_chain_head
         if not needs_chain_rpc:
             return None, None
-        active_executor = _resolve_executor(executor, simulated=obligation.simulated)
+        active_executor = _resolve_executor(
+            executor, simulated=obligation.simulated, asset=obligation.asset
+        )
+        _check_executor_configured(active_executor)
         _check_outcome(active_executor, body.rehearsal_outcome)
         if obligation.simulated != active_executor.simulated:
             raise HTTPException(
@@ -862,7 +1036,6 @@ async def _dispatch_chain_context(
                 obligation_id=obligation_id, round_number=body.round
             ),
         )
-        simulated = obligation.simulated
         hotkey: str | None = None
         if obligation.kind == "award":
             claim = await session.get(BountyClaim, obligation.claim_id)
@@ -878,7 +1051,7 @@ async def _dispatch_chain_context(
         except ChainError:
             raise HTTPException(503, "finalized ownership unavailable; retry") from None
     dispatched_block_number: int | None = None
-    if not simulated:
+    if needs_chain_head:
         try:
             head = await chain.get_finalized_block()
         except (ChainError, ExtrinsicNotFoundError):
@@ -906,9 +1079,15 @@ async def dispatch_obligation(
     owner, dispatched_block_number = await _dispatch_chain_context(
         maker, chain, executor, obligation_id, body
     )
+    payee_ditto_user_id: str | None = None
+    ditto_link_source: str | None = None
+    idempotency_key: str | None = None
     async with maker() as session, session.begin():
         obligation, claim = await _locked_obligation(session, obligation_id)
-        active_executor = _resolve_executor(executor, simulated=obligation.simulated)
+        active_executor = _resolve_executor(
+            executor, simulated=obligation.simulated, asset=obligation.asset
+        )
+        _check_executor_configured(active_executor)
         _check_outcome(active_executor, body.rehearsal_outcome)
         if obligation.simulated != active_executor.simulated:
             raise HTTPException(
@@ -933,13 +1112,34 @@ async def dispatch_obligation(
             ),
         )
         _hold_award(obligation, claim, owner)
+        if obligation.asset == "ditto_credits":
+            resolved = await resolve_bounty_ditto_account(
+                session,
+                payee_coldkey=obligation.payee_coldkey,
+                claim_hotkey=claim.hotkey,
+                finalized_owner_coldkey=owner,
+            )
+            if resolved is None:
+                raise HTTPException(
+                    409,
+                    f"payout held ({PAYOUT_HOLD_DITTO_UNLINKED}): payee coldkey "
+                    f"{obligation.payee_coldkey} has no verified linked Ditto "
+                    "account; link coldkey or claim hotkey to Ditto and retry dispatch",
+                )
+            payee_ditto_user_id = resolved.ditto_user_id
+            ditto_link_source = resolved.source
+            idempotency_key = bounty_credit_idempotency_key(obligation_id, body.round)
         transfer = BountyTransfer(
             transfer_id=uuid4(),
             obligation_id=obligation_id,
             round=body.round,
+            asset=obligation.asset,
             executor=active_executor.name,
             simulated=active_executor.simulated,
             state="dispatched",
+            payee_ditto_user_id=payee_ditto_user_id,
+            ditto_link_source=ditto_link_source,
+            idempotency_key=idempotency_key,
             dispatched_block_number=dispatched_block_number,
             actor=actor,
             dispatched_at=now,
@@ -952,16 +1152,32 @@ async def dispatch_obligation(
     # The dispatch is recorded before anything is sent, so a crash leaves a
     # transfer to reconcile, never one to send twice.
     try:
-        outcome = await active_executor.execute(
-            transfer_id,
-            obligation,
-            rehearsal=_rehearsal(active_executor, body.rehearsal_outcome),
-        )
-    except Exception:
+        if obligation.asset == "ditto_credits":
+            outcome = await active_executor.execute(
+                transfer_id,
+                obligation,
+                rehearsal=_rehearsal(active_executor, body.rehearsal_outcome),
+                payee_ditto_user_id=payee_ditto_user_id,
+                idempotency_key=idempotency_key,
+            )
+        else:
+            outcome = await active_executor.execute(
+                transfer_id,
+                obligation,
+                rehearsal=_rehearsal(active_executor, body.rehearsal_outcome),
+            )
+    except Exception as exc:
         # Whatever failed, the transfer may have been sent: record it uncertain
         # for reconciliation, and keep the failure for diagnosis.
         logger.exception("bounty transfer %s execute failed; uncertain", transfer_id)
-        outcome = TransferOutcome("uncertain")
+        outcome = TransferOutcome(
+            "uncertain",
+            error_detail=(
+                f"{type(exc).__name__}: {exc}"[:500]
+                if obligation.asset == "ditto_credits"
+                else None
+            ),
+        )
     return await _record_outcome(
         maker, transfer_id=transfer_id, outcome=outcome, now=_now(clock)
     )
@@ -976,15 +1192,22 @@ async def reconcile_transfer(
     actor: str,
     clock: Callable[[], datetime] | None = None,
 ) -> BountyObligationView:
-    """Settle a dispatched or uncertain transfer from what the chain shows."""
+    """Settle a dispatched or uncertain transfer from what the executor shows."""
     used_receipts: frozenset[tuple[str, int]] = frozenset()
+    payee_ditto_user_id: str | None = None
+    idempotency_key: str | None = None
+    transfer_asset = "alpha"
     async with maker() as session, session.begin():
         transfer = await session.get(BountyTransfer, transfer_id)
         if transfer is None:
             raise HTTPException(404, "bounty transfer not found")
         obligation, claim = await _locked_obligation(session, transfer.obligation_id)
-        active_executor = _resolve_executor(executor, simulated=transfer.simulated)
-        _check_reconcile_inputs(active_executor, body)
+        transfer_asset = transfer.asset
+        active_executor = _resolve_executor(
+            executor, simulated=transfer.simulated, asset=transfer.asset
+        )
+        _check_executor_configured(active_executor)
+        _check_reconcile_inputs(active_executor, body, asset=transfer.asset)
         expected_confirmation = (
             bounty_abandon_transfer_confirmation(transfer_id=transfer_id)
             if body.manual_outcome is not None
@@ -1015,7 +1238,13 @@ async def reconcile_transfer(
         fee_escrow_coldkey = revision.fee_escrow_coldkey
         dispatched_block_number = transfer.dispatched_block_number
         scanned_through_block = transfer.abandon_scan_through_block
-        if body.manual_outcome is not None and not transfer.simulated:
+        payee_ditto_user_id = transfer.payee_ditto_user_id
+        idempotency_key = transfer.idempotency_key
+        if (
+            body.manual_outcome is not None
+            and not transfer.simulated
+            and transfer.asset == "alpha"
+        ):
             rows = (
                 await session.execute(
                     select(
@@ -1034,22 +1263,44 @@ async def reconcile_transfer(
             )
         session.expunge(obligation)
     try:
-        outcome = await active_executor.lookup(
-            transfer_id,
-            obligation,
-            rehearsal=_rehearsal(active_executor, body.rehearsal_outcome),
-            receipt=body.receipt,
-            manual_outcome=body.manual_outcome,
-            fee_escrow_coldkey=fee_escrow_coldkey,
-            dispatched_block_number=dispatched_block_number,
-            scanned_through_block=scanned_through_block,
-            used_receipts=used_receipts,
-        )
+        if transfer_asset == "ditto_credits":
+            outcome = await active_executor.lookup(
+                transfer_id,
+                obligation,
+                rehearsal=_rehearsal(active_executor, body.rehearsal_outcome),
+                receipt=body.receipt,
+                manual_outcome=body.manual_outcome,
+                fee_escrow_coldkey=fee_escrow_coldkey,
+                dispatched_block_number=dispatched_block_number,
+                scanned_through_block=scanned_through_block,
+                used_receipts=used_receipts,
+                payee_ditto_user_id=payee_ditto_user_id,
+                idempotency_key=idempotency_key,
+            )
+        else:
+            outcome = await active_executor.lookup(
+                transfer_id,
+                obligation,
+                rehearsal=_rehearsal(active_executor, body.rehearsal_outcome),
+                receipt=body.receipt,
+                manual_outcome=body.manual_outcome,
+                fee_escrow_coldkey=fee_escrow_coldkey,
+                dispatched_block_number=dispatched_block_number,
+                scanned_through_block=scanned_through_block,
+                used_receipts=used_receipts,
+            )
     except HTTPException:
         raise
-    except Exception:
+    except Exception as exc:
         logger.exception("bounty transfer %s lookup failed; uncertain", transfer_id)
-        outcome = TransferOutcome("uncertain")
+        outcome = TransferOutcome(
+            "uncertain",
+            error_detail=(
+                f"{type(exc).__name__}: {exc}"[:500]
+                if transfer_asset == "ditto_credits"
+                else None
+            ),
+        )
     requested_label: str | None = (
         body.rehearsal_outcome if active_executor.simulated else body.manual_outcome
     )

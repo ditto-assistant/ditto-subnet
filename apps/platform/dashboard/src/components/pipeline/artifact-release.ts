@@ -3,7 +3,7 @@
 // note/card components render these. The only defaulted consensus-adjacent
 // literal in the dashboard lives here via lib/scoring.embargoHours (48h).
 import { embargoHours } from "../../lib/scoring";
-import { relTimeUntil } from "../../lib/format";
+import { relTime, relTimeUntil } from "../../lib/format";
 
 export interface ArtifactRelease {
   /** "available" | "embargoed" | "under_review" | "awaiting_quorum" | other. */
@@ -15,10 +15,13 @@ export interface ArtifactRelease {
   /** Historical telemetry only; never starts the disclosure clock. */
   weight_confirmed_at?: string | null;
   download_available?: boolean | null;
+  /** The subnet-wide emission-confirmation pipeline has paused (#2704). */
+  pipeline_paused?: boolean | null;
+  pipeline_paused_since?: string | null;
 }
 
 export interface ArtifactReleaseCopy {
-  state: "available" | "embargoed" | "under_review" | "awaiting_quorum" | "unavailable";
+  state: "available" | "embargoed" | "paused" | "under_review" | "awaiting_quorum" | "unavailable";
   label: string;
   detail: string;
 }
@@ -33,10 +36,20 @@ export function artifactReleaseCopy(
     release.emission_confirmed_at && Number.isFinite(Date.parse(release.emission_confirmed_at)),
   );
   if (["available", "embargoed"].includes(release.status ?? "") && !earned) {
+    const paused = release.pipeline_paused === true;
     return {
-      state: "unavailable",
-      label: "Awaiting winner earnings",
+      // Paused is its own state so the activity table's stage note shows the
+      // subnet-wide stall, not only the evidence card (#2704).
+      state: paused ? "paused" : "unavailable",
+      label: paused ? "Release pipeline paused" : "Awaiting winner earnings",
       detail:
+        (paused
+          ? "The subnet-wide pipeline that confirms winner emissions has paused" +
+            (release.pipeline_paused_since
+              ? " (last advanced " + relTime(release.pipeline_paused_since) + ")"
+              : "") +
+            ". Nothing is wrong with this submission: its privacy window starts once the pipeline resumes and confirms its earnings. "
+          : "") +
         "Source stays private until this exact submission earns winner emissions in a completed tempo. A crown or positive revealed weights alone does not start the " +
         hours +
         "-hour privacy window.",
@@ -99,13 +112,14 @@ export function artifactReleaseCopy(
   };
 }
 
-/** The stage-cell note renders only the three externally meaningful states
- * (artifactReleaseNote 3587–3592); null hides it. */
+/** The stage-cell note renders only the externally meaningful states
+ * (artifactReleaseNote 3587–3592, plus a paused pipeline); null hides it. */
 export function artifactReleaseNote(
   release: ArtifactRelease | null | undefined,
 ): { state: string; text: string } | null {
   const copy = artifactReleaseCopy(release);
-  if (!copy || ["available", "embargoed", "under_review"].indexOf(copy.state) < 0) return null;
+  if (!copy || ["available", "embargoed", "paused", "under_review"].indexOf(copy.state) < 0)
+    return null;
   return {
     state: copy.state,
     text:

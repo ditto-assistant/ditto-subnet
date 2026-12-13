@@ -116,6 +116,28 @@ func TestDittoRouterFallsBackToColdkeyLinkAndRespectsSpendConsent(t *testing.T) 
 	if !ok || user != "ditto-hot-1" {
 		t.Fatalf("expected direct hotkey link to take precedence: %q %v", user, ok)
 	}
+
+	// If the hotkey link recorded miner_coldkey='coldkey-1', it stays valid
+	// for agent 1 (paid by coldkey-1), but after a coldkey swap where agent 2
+	// was paid by coldkey-2, agent 2 must NEVER route to the previous owner's
+	// hotkey link ('ditto-hot-1') — it falls back to coldkey-2's link instead.
+	testutil.SeedSQL(t, f.pool,
+		`UPDATE miner_ditto_links SET miner_coldkey = 'coldkey-1' WHERE miner_hotkey = 'miner-hotkey'`)
+	user, ok = f.deps.dittoRouterOnBehalfOf(ctx, agent)
+	if !ok || user != "ditto-hot-1" {
+		t.Fatalf("matching bound coldkey must keep hotkey link precedence: %q %v", user, ok)
+	}
+	user, ok = f.deps.dittoRouterOnBehalfOf(ctx, agent2)
+	if !ok || user != "ditto-cold-2" {
+		t.Fatalf("mismatched bound coldkey must reject stale hotkey link and fall back to agent2 payer coldkey-2: %q %v", user, ok)
+	}
+	// If coldkey-2 revokes its coldkey link, agent 2 must fail closed (no
+	// routing back to coldkey-1's stale hotkey link).
+	testutil.SeedSQL(t, f.pool,
+		`UPDATE coldkey_ditto_links SET revoked_at = now() WHERE miner_coldkey = 'coldkey-2'`)
+	if user, ok = f.deps.dittoRouterOnBehalfOf(ctx, agent2); ok || user != "" {
+		t.Fatalf("coldkey-swapped agent without new coldkey link must fail closed: %q %v", user, ok)
+	}
 }
 
 // dittoRouterChatFixture enables the competition Router lane, links the

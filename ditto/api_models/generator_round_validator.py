@@ -33,14 +33,21 @@ from ditto.api_models.inference import InferenceGrantOffer
 
 GENERATOR_ROUND_DATASET_MODE: Literal["generator-round-v1"] = "generator-round-v1"
 # The frontier oracle job: a subnet-run reference harness answers a scored
-# round's unsolved cases (``oracle_case_ids``), each from only its bounded
-# ``challenge.OracleContext``. dittobench-api advertises the mode under the
-# same name; the validator forwards it as ``generator_frontier_oracle``, and
-# Platform leases an oracle job only to a validator that does.
+# round's unsolved cases (``oracle_case_ids``). dittobench-api advertises the
+# mode under the same name; the validator forwards it as
+# ``generator_frontier_oracle``.
 GENERATOR_FRONTIER_ORACLE_DATASET_MODE: Literal["generator-frontier-oracle-v1"] = (
     "generator-frontier-oracle-v1"
 )
 GENERATOR_FRONTIER_ORACLE_FEATURE = GENERATOR_FRONTIER_ORACLE_DATASET_MODE
+# Oracle contract v2 (``challenge.OracleContractV2``): the oracle seeds the
+# round column's whole memory, exactly what the panel saw, not the retired v1
+# per-case window a generator could reimplement and steer (round 26244). The
+# validator forwards it as ``generator_frontier_oracle_full_memory``; Platform
+# leases an oracle job only to a validator that forwards both.
+GENERATOR_FRONTIER_ORACLE_FULL_MEMORY_FEATURE = (
+    "generator-frontier-oracle-full-memory-v1"
+)
 GeneratorRoundDatasetMode = Literal[
     "generator-round-v1", "generator-frontier-oracle-v1"
 ]

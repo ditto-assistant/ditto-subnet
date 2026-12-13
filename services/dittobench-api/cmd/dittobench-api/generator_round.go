@@ -30,8 +30,9 @@ const generatorRoundMode = "generator-round-v1"
 
 // generatorFrontierOracleMode runs the frontier oracle (a subnet-run
 // reference harness) on a round dataset's frontier candidates: the cases the
-// panel left unsolved, named by OracleCaseIDs. Each case is answered from
-// only its challenge.OracleContext (challengerun.ExecuteOracle) and graded
+// panel left unsolved, named by OracleCaseIDs. The oracle seeds the column's
+// whole memory, exactly as a panel run does (challengerun.ExecuteOracle,
+// challenge.OracleContractV2), and each case is graded
 // like a panel case. It is advertised under its own name, so Platform leases
 // an oracle job only to a validator whose scorer runs it.
 const generatorFrontierOracleMode = "generator-frontier-oracle-v1"
@@ -50,6 +51,15 @@ func isGeneratorRoundMode(mode string) bool {
 func generatorRoundMaxCasesFeature() string {
 	return fmt.Sprintf("generator-round-max-cases-%d", challenge.MaxCases)
 }
+
+// generatorFrontierOracleFullMemoryFeature says this scorer runs oracle
+// contract v2 (challenge.OracleContractV2): a frontier oracle run seeds the
+// source pack's whole memory, exactly what the panel saw, instead of the
+// retired v1 per-case window a generator could predict and steer. The
+// validator forwards it as generator_frontier_oracle_full_memory, and Platform
+// leases oracle jobs only to validators that do, so an older scorer never
+// answers on the steerable window.
+const generatorFrontierOracleFullMemoryFeature = "generator-frontier-oracle-full-memory-v1"
 
 // generatorFrontierOracleModelFeaturePrefix names the model this scorer lets
 // a frontier oracle run answer on (llm.FrontierOracleModel). The validator
@@ -284,8 +294,19 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 	}
 	memoryOnlyOracle := false
 	if oracle {
-		if caps, capErr := runner.HealthCapabilities(ctx, handle.BaseURL); capErr == nil {
-			memoryOnlyOracle = slices.Contains(caps, runner.MemoryOnlyOracleCapability)
+		caps, capErr := runner.HealthCapabilities(ctx, handle.BaseURL)
+		if capErr != nil {
+			// Fail closed: without the capability list nothing proves the
+			// harness reads the full memory.
+			s.store.Fail(runID, "frontier oracle harness health probe failed: cannot confirm "+
+				runner.FullMemoryReadCapability+": "+capErr.Error())
+			return
+		}
+		memoryOnlyOracle = slices.Contains(caps, runner.MemoryOnlyOracleCapability)
+		if windowedOracleHarness(caps) {
+			s.store.Fail(runID, "frontier oracle harness is memory-only but does not advertise "+
+				runner.FullMemoryReadCapability+": it may answer from a question-ranked memory window a generator can steer; upload the current reference oracle")
+			return
 		}
 	}
 
@@ -430,6 +451,19 @@ func mintHarnessAuthToken() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(tokBytes[:]), nil
+}
+
+// windowedOracleHarness reports a memory-only frontier oracle harness that
+// does not promise to read the whole seeded memory. The reference harness
+// before full_memory_read_v1 answered over-budget memory from a BM25 window
+// over the question: a decoy sharing no term with the question never reached
+// its model while panel agents still found it, so a generator could steer
+// frontier credit. Such a run fails closed: the round's oracle attempts run
+// out and it settles without frontier credit. General (scored-path) oracle
+// harnesses retrieve like panel agents and are not affected.
+func windowedOracleHarness(caps []string) bool {
+	return slices.Contains(caps, runner.MemoryOnlyOracleCapability) &&
+		!slices.Contains(caps, runner.FullMemoryReadCapability)
 }
 
 // oracleChallengeOptions enables frontier-oracle-only prompt discipline while

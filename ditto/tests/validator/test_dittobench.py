@@ -437,6 +437,49 @@ async def test_scorer_frontier_oracle_mode_is_forwarded(features, oracle) -> Non
     assert ("generator_frontier_oracle" in observed.model_dump(mode="json")) is oracle
 
 
+_FULL_MEMORY = "generator-frontier-oracle-full-memory-v1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "features,full_memory",
+    [
+        # A scorer on the retired v1 oracle window forwards no full-memory flag,
+        # so Platform leases it no oracle job.
+        (["generator-round-v1", "generator-frontier-oracle-v1"], False),
+        (["generator-round-v1", "generator-frontier-oracle-v1", _FULL_MEMORY], True),
+        # The flag means nothing without the oracle mode and the round mode.
+        (["generator-round-v1", _FULL_MEMORY], False),
+        (["generator-frontier-oracle-v1", _FULL_MEMORY], False),
+    ],
+)
+async def test_scorer_full_memory_oracle_is_forwarded(features, full_memory) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "software_version": "0.22.0",
+                "source_revision": _REVISION,
+                "supported_bench_versions": list(SUPPORTED_BENCH_VERSIONS),
+                "full_run_capacity": 2,
+                "features": features,
+            },
+        )
+
+    config = SimpleNamespace(
+        dittobench_api_url="http://dittobench.test",
+        dittobench_mock=False,
+        dittobench_capabilities_timeout_seconds=1,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = DittobenchClient(config, http)  # type: ignore[arg-type]
+        observed = await client.scorer_benchmark_capability(_stack())
+
+    assert observed.generator_frontier_oracle_full_memory is full_memory
+    dumped = observed.model_dump(mode="json")
+    assert ("generator_frontier_oracle_full_memory" in dumped) is full_memory
+
+
 _ORACLE_MODEL = "generator-frontier-oracle-model:z-ai/glm-5.3-flash"
 
 

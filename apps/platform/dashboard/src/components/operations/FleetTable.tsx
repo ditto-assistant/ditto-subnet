@@ -778,11 +778,9 @@ function FleetChainWeights(props: {
           <span class="chain-weights-stale">stale</span>
         </Show>
         <Show when={vector()?.matchesPin && vector()?.matchesPin !== "unknown"}>
-          {(_) => (
-            <span class={"pin-badge chain-vector-pin " + vector()?.matchesPin}>
-              {matchesPinLabel(vector()?.matchesPin)}
-            </span>
-          )}
+          <span class={"pin-badge chain-vector-pin " + vector()?.matchesPin}>
+            {matchesPinLabel(vector()?.matchesPin)}
+          </span>
         </Show>
       </span>
       <Show when={vector()} fallback={<span class="fleet-chain-weights-none">none revealed</span>}>

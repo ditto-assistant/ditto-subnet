@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ditto.api_models.benchmark_capacity import BenchmarkAdmission
 from ditto.api_models.benchmark_progress import BenchmarkProgressStage
+from ditto.api_models.inference_failure_taxonomy import InferenceRequestKind
 from ditto.api_models.public import BenchServiceability
 from ditto.api_models.ticket_status import TicketPurpose
 
@@ -359,7 +360,7 @@ class RelayLaneSaturation(BaseModel):
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
-    request_kind: Literal["chat", "embedding", "decision"]
+    request_kind: InferenceRequestKind
     active_requests: Annotated[int, Field(ge=0)]
     global_limit: Annotated[int, Field(ge=1)]
     saturation: Annotated[

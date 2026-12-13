@@ -765,6 +765,16 @@ describe('Backroom MCP tools', () => {
         'get_model_context_board',
         'get_model_context_scorer',
         'rotate_model_context_season',
+        'get_model_training_settings',
+        'set_model_training_settings',
+        'list_model_training_submissions',
+        'get_model_training_submission',
+        'get_model_training_run',
+        'rescore_model_training_submission',
+        'reject_model_training_submission',
+        'get_model_training_board',
+        'get_model_training_scorer',
+        'rotate_model_training_season',
         'get_ath_review',
         'search_ath_precedents',
         'get_benchmark_contract_refresh',
@@ -844,6 +854,7 @@ describe('Backroom MCP tools', () => {
         'list_validator_assignments',
         'get_validator_capacity',
         'get_validator_request_outcomes',
+        'get_platform_api_saturation',
         'list_harness_memory',
         'get_agent_harness_memory',
         'list_confirmation_bundles',
@@ -888,7 +899,14 @@ describe('Backroom MCP tools', () => {
         'get_artifact_fetch_audit',
         'get_validator_artifact_fetch_summary',
         'get_first_seen_proof',
+        'get_ditto_account_links',
         'get_miner_github_link',
+        'get_miner_status_brief',
+        'prepare_miner_reply',
+        'prepare_github_issue',
+        'prepare_pr_review_request',
+        'record_watcher_event',
+        'list_watcher_events',
         'get_github_contributor_status',
         'get_github_link_revocation_preflight',
         'get_miner_cla_status',
@@ -1017,6 +1035,10 @@ describe('Backroom MCP tools', () => {
         'start_runtime_profile',
         'set_source_release_policy',
         'set_submission_cooldown',
+        'set_submission_fee_buyback',
+        'record_submission_fee_buyback_receipt',
+        'get_submission_fee_buyback',
+        'preview_submission_fee_buyback_sweep',
         'set_owner_submission_cooldown',
         'revoke_owner_submission_cooldown',
         'set_conversation_settings',
@@ -1264,7 +1286,22 @@ describe('Backroom MCP tools', () => {
     // The SN117 gamma-route pair (get_gamma_route, set_gamma_route_settings;
     // one-line summaries, detail in tool help) adds ~2,650 bytes, mostly the
     // bounded settings write schema: measured 267,969 bytes; keep about 0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(268_500)
+    // The Ditto account-link read (get_ditto_account_links; one-line summary,
+    // detail in tool help) adds 785 bytes: measured 268,754 bytes; keep ~0.5 KB.
+    // Byte-offset dataset paging (#3735), paid-generator release fields (#3745)
+    // and the frontier oracle full-memory wording (#3736) together measured
+    // 269,301 bytes; keep ~0.5 KB.
+    // The SN-531 Platform API saturation read (get_platform_api_saturation;
+    // one-line summary, detail in tool help) brings it to a measured 269,720
+    // bytes; keep ~0.5 KB.
+    // The six subnet-watcher tools (get_miner_status_brief, prepare_miner_reply,
+    // prepare_github_issue, prepare_pr_review_request, record_watcher_event,
+    // list_watcher_events; one-line summaries, format-hint inputs, detail in
+    // tool help) add ~5,100 bytes; keep ~0.5 KB.
+    // The ten model_training operator tools (Data + Methodology + Weights
+    // competition, shadow) plus the four submission-fee buyback-and-burn tools
+    // (get, preview, set, record receipt) stay under 289,000 bytes.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(289_000)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
@@ -1340,7 +1377,10 @@ describe('Backroom MCP tools', () => {
       // the SN-522 validator fetch summary, SN-521 first-seen proof summary, and
       // SN-520 two generator unreleased-copy reads bring it to ~32,165; keep ~200 chars.
       // The two one-line SN117 gamma-route summaries measure 32,474; keep ~200 chars.
-      32_675,
+      // The one-line SN-531 API saturation summary measures 32,684; keep ~200 chars.
+      // The six one-line subnet-watcher summaries add ~530 chars; keep ~200 chars.
+      // The ten one-line model_training summaries add ~780 chars; keep ~200 chars.
+      34_400,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
     expect(
@@ -5659,6 +5699,87 @@ describe('Backroom MCP tools', () => {
     await server.close()
   })
 
+  it('accepts seed_chat lanes and windows in inference runtime metrics', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        observed_at: '2026-12-11T19:00:00Z',
+        settings_revision: 22,
+        settings_checksum: 'cd'.repeat(32),
+        lanes: [
+          {
+            request_kind: 'chat',
+            active_requests: 2,
+            live_grants: 4,
+            stale_started_requests: 0,
+            per_ticket_limit: 16,
+            per_validator_limit: 48,
+            global_limit: 96,
+            per_ticket_rpm_limit: 1920,
+            per_validator_rpm_limit: 7680,
+            global_rpm_limit: 23040,
+            peak_per_ticket_concurrency_60m: 2,
+            peak_per_validator_concurrency_60m: 4,
+            peak_global_concurrency_60m: 6,
+          },
+          {
+            request_kind: 'seed_chat',
+            active_requests: 1,
+            live_grants: 4,
+            stale_started_requests: 0,
+            per_ticket_limit: 16,
+            per_validator_limit: 64,
+            global_limit: 256,
+            per_ticket_rpm_limit: 960,
+            per_validator_rpm_limit: 3840,
+            global_rpm_limit: 15360,
+            peak_per_ticket_concurrency_60m: 1,
+            peak_per_validator_concurrency_60m: 2,
+            peak_global_concurrency_60m: 3,
+          },
+        ],
+        windows: [
+          {
+            window_seconds: 60,
+            request_kind: 'seed_chat',
+            calls: 12,
+            calls_per_second: 0.2,
+            tokens: 48_000,
+            tokens_per_second: 800,
+            completed: 11,
+            failed: 1,
+            canceled: 0,
+            timed_out: 0,
+            latency_p50_ms: 420,
+            latency_p95_ms: 890,
+            latency_max_ms: 950,
+            peak_global_concurrency: 3,
+          },
+        ],
+        relays: [],
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const response = await client.callTool({
+      name: 'get_inference_runtime_metrics',
+      arguments: {},
+    })
+
+    expect(response.isError).not.toBe(true)
+    expect(readJsonResult(response)).toMatchObject({
+      lanes: [
+        { request_kind: 'chat' },
+        { request_kind: 'seed_chat', global_limit: 256 },
+      ],
+      windows: [{ request_kind: 'seed_chat', calls: 12, failed: 1 }],
+    })
+
+    await client.close()
+    await server.close()
+  })
+
   it('reads fleet validator capacity with unknown estimates kept null', async () => {
     process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
     const fetchMock = vi.fn().mockResolvedValueOnce(
@@ -5866,6 +5987,48 @@ describe('Backroom MCP tools', () => {
     )
     expect(readJsonResult(response)).toMatchObject({
       validators: [{ last_outcome: 'http_428', outcomes: [{ recent_15m: 9 }] }],
+    })
+
+    await client.close()
+    await server.close()
+  })
+
+  it('reads Platform API saturation through the session-free admin endpoint', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const fetchMock = vi.fn().mockResolvedValue(
+      Response.json({
+        observed_at: '2026-12-11T03:53:00Z',
+        tracking_since: '2026-12-10T23:59:20Z',
+        db_pool: {
+          max_connections: 30,
+          checked_out: 30,
+          idle: 0,
+          checkout_timeout_seconds: 30,
+          checkout_timeouts_total: 88,
+          first_checkout_timeout_at: '2026-12-11T03:51:40Z',
+          last_checkout_timeout_at: '2026-12-11T03:52:59Z',
+        },
+        public_read_admission: {
+          enabled: true,
+          limit: 8,
+          queue_timeout_seconds: 2,
+          in_flight: 8,
+          waiting: 3,
+          admitted_total: 41_220,
+          shed_total: 517,
+        },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const response = await client.callTool({ name: 'get_platform_api_saturation', arguments: {} })
+
+    expect(response.isError).not.toBe(true)
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/api/v1/admin/api-saturation')
+    expect(readJsonResult(response)).toMatchObject({
+      db_pool: { checked_out: 30, checkout_timeouts_total: 88 },
+      public_read_admission: { limit: 8, shed_total: 517 },
     })
 
     await client.close()
@@ -6563,6 +6726,114 @@ describe('Backroom MCP tools', () => {
     expect(taxonomy.rate_limit_bursts[0]).toMatchObject({
       active: true,
       tickets: [{ slot_id: 'slot-0' }],
+    })
+
+    await client.close()
+    await server.close()
+  })
+
+  it('accepts seed_chat lanes, groups, and rate_limit_bursts in failure taxonomy', async () => {
+    process.env.DITTO_ADMIN_API_TOKEN = 'platform-admin-token'
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        observed_at: '2026-12-11T19:00:00Z',
+        window_seconds: [60, 300, 900, 3600],
+        group_limit: 40,
+        lanes: [
+          {
+            window_seconds: 300,
+            request_kind: 'seed_chat',
+            calls: 15,
+            settled: 14,
+            completed: 12,
+            failed: 2,
+            canceled: 0,
+            in_flight: 1,
+            timed_out: 0,
+            rate_limited_failures: 1,
+            failure_share: 0.1429,
+            groups_total: 2,
+            groups_returned: 2,
+            groups_truncated: false,
+          },
+        ],
+        groups: [
+          {
+            window_seconds: 300,
+            request_kind: 'seed_chat',
+            model: 'z-ai/glm-5.3-flash',
+            gateway: 'ditto-router',
+            upstream_route: null,
+            route_basis: 'router_internal',
+            terminal_error_code: 'upstream_http_429',
+            upstream_http_status: 429,
+            calls: 1,
+            completed: 0,
+            failed: 1,
+            canceled: 0,
+            timed_out: 0,
+            openrouter_attempts_max: 0,
+            share_of_settled_calls: 0.0714,
+          },
+          {
+            window_seconds: 300,
+            request_kind: 'seed_chat',
+            model: 'z-ai/glm-5.3-flash',
+            gateway: 'openrouter',
+            upstream_route: 'DeepInfra',
+            route_basis: 'confirmed_selected',
+            terminal_error_code: null,
+            upstream_http_status: null,
+            calls: 12,
+            completed: 12,
+            failed: 0,
+            canceled: 0,
+            timed_out: 0,
+            openrouter_attempts_max: 1,
+            share_of_settled_calls: 0.8571,
+          },
+        ],
+        rate_limit_bursts: [
+          {
+            request_kind: 'seed_chat',
+            window_seconds: 300,
+            rate_limited_failures: 1,
+            threshold: 100,
+            peak_global_concurrency: 3,
+            global_concurrency_limit: 256,
+            active: false,
+            tickets_total: 1,
+            tickets_truncated: false,
+            tickets: [
+              {
+                agent_id: '33333333-3333-4333-8333-333333333333',
+                bench_version: 18,
+                validator_hotkey: '5validator',
+                slot_id: 'slot-0',
+                ticket_deadline: '2026-12-11T20:00:00Z',
+                rate_limited_failures: 1,
+              },
+            ],
+          },
+        ],
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { client, server } = await connect([BACKROOM_READ_SCOPE])
+
+    const response = await client.callTool({
+      name: 'get_inference_failure_taxonomy',
+      arguments: {},
+    })
+
+    expect(response.isError).not.toBe(true)
+    expect(readJsonResult(response)).toMatchObject({
+      lanes: [{ request_kind: 'seed_chat', rate_limited_failures: 1 }],
+      groups: [
+        { request_kind: 'seed_chat', gateway: 'ditto-router', route_basis: 'router_internal' },
+        { request_kind: 'seed_chat', gateway: 'openrouter', route_basis: 'confirmed_selected' },
+      ],
+      rate_limit_bursts: [{ request_kind: 'seed_chat', global_concurrency_limit: 256 }],
     })
 
     await client.close()

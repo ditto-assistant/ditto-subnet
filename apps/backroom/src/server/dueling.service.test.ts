@@ -62,8 +62,9 @@ describe('dueling season tools', () => {
         return Response.json({
           id: PREP, season_id: SEASON, season_index: 26119, bench_version: 16, run_seed: '7',
           status: 'pending', attempts: 3, slice_sha256: null, size_bytes: null, bytes_pruned: false,
-          columns: null, error: null, scorer_version: null, created_at: '2026-11-03T00:00:00Z',
-          first_leased_at: null, ready_at: null, failed_at: null, latency_seconds: null,
+          columns: null, error: null, scorer_version: null, requested_by: 'season_duel',
+          created_at: '2026-11-03T00:00:00Z', first_leased_at: null, lease_expires_at: null,
+          ready_at: null, failed_at: null, latency_seconds: null,
           retries: 1, last_retry_at: '2026-11-03T03:00:00Z', last_retry_actor: session.email,
           last_retry_reason: 'builder host replaced', retryable: false, retry_refusal: null,
         })
@@ -98,12 +99,68 @@ describe('dueling season tools', () => {
               status: 'embargoed',
               updated_at: '2026-12-06T00:00:00Z',
             },
+            {
+              submission_id: '00000000-0000-4000-8000-0000000000c2',
+              miner_hotkey: '5Paid',
+              owner_key: 'coldkey:paid',
+              tree_sha256: 'c'.repeat(64),
+              source_sha256: 'd'.repeat(64),
+              release_reason: 'paid',
+              release_basis: 'notice',
+              bench_version: null,
+              first_season_id: null,
+              last_season_id: null,
+              seasons: 0,
+              first_closed_at: null,
+              first_revealed_at: null,
+              last_revealed_at: null,
+              first_paid_at: '2026-12-04T09:00:00Z',
+              first_paid_round_index: 26227,
+              pinned_release_at: null,
+              paid_release_at: '2026-12-06T09:00:00Z',
+              notice_release_at: '2026-12-07T12:00:00Z',
+              created_at: '2026-12-05T12:00:00Z',
+              embargo_hours: 48,
+              disclosure: 'public',
+              release_at: '2026-12-07T12:00:00Z',
+              released_at: null,
+              scorer_version: null,
+              status: 'embargoed',
+              updated_at: '2026-12-06T00:00:00Z',
+            },
           ],
           counts: { released: 1, embargoed: 2 },
+          payment_replay: {
+            processed_through: '2026-12-06T00:00:00Z',
+            paying_pins: 1800,
+            full_replays: 1,
+            last_full_replay_at: '2026-12-05T12:00:00Z',
+            last_full_replay_reason: 'initial',
+            last_full_replay_pins: 1790,
+            last_full_replay_ms: 150,
+            last_advanced_at: '2026-12-06T00:00:00Z',
+            last_advance_pins: 1,
+            last_advance_ms: 16,
+          },
         })
       }
       if (url.includes('/dueling/slices')) {
-        return Response.json({ slices: [], counts: { ready: 2 }, latency_p50_seconds: 12, latency_p95_seconds: 40 })
+        return Response.json({
+          slices: [
+            {
+              id: PREP, season_id: SEASON, season_index: 26119, bench_version: 16, run_seed: '7',
+              status: 'leased', attempts: 1, slice_sha256: null, size_bytes: null, bytes_pruned: false,
+              columns: null, error: null, scorer_version: null, requested_by: 'season_duel',
+              created_at: '2026-11-03T00:00:00Z', first_leased_at: '2026-11-03T00:01:00Z',
+              lease_expires_at: '2026-11-03T00:11:00Z', ready_at: null, failed_at: null,
+              latency_seconds: null, retries: 0, last_retry_at: null, last_retry_actor: null,
+              last_retry_reason: null, retryable: false, retry_refusal: null,
+            },
+          ],
+          counts: { ready: 2 },
+          latency_p50_seconds: 12,
+          latency_p95_seconds: 40,
+        })
       }
       if (url.endsWith('/dueling/rotate') && init?.method === 'POST') {
         return Response.json({ ...season, rotation_requested_at: '2026-11-03T02:00:00Z', rotation_actor: session.email, rotation_reason: 'column under the floor', rotation_immediate: false })
@@ -121,14 +178,35 @@ describe('dueling season tools', () => {
       expect(json(await client.callTool({ name: 'get_dueling_season', arguments: { seasonId: SEASON } })))
         .toMatchObject({ id: SEASON, slices: { ready: 2 } })
       expect(json(await client.callTool({ name: 'list_dueling_slices', arguments: { seasonId: SEASON, status: 'ready' } })))
-        .toMatchObject({ counts: { ready: 2 } })
+        .toMatchObject({
+          counts: { ready: 2 },
+          slices: [{
+            id: PREP,
+            requested_by: 'season_duel',
+            lease_expires_at: '2026-11-03T00:11:00Z',
+          }],
+        })
       expect(json(await client.callTool({ name: 'list_generator_source_releases', arguments: { status: 'embargoed' } })))
         .toMatchObject({
           counts: { released: 1, embargoed: 2 },
+          payment_replay: { full_replays: 1, last_full_replay_reason: 'initial', paying_pins: 1800 },
           items: [{
             first_revealed_at: '2026-12-05T18:25:00Z',
             last_revealed_at: null,
+            release_reason: 'pinned',
+            first_paid_at: null,
             status: 'embargoed',
+          }, {
+            release_reason: 'paid',
+            // Paid before its row existed: the 48h notice clock binds.
+            release_basis: 'notice',
+            first_season_id: null,
+            bench_version: null,
+            first_paid_at: '2026-12-04T09:00:00Z',
+            paid_release_at: '2026-12-06T09:00:00Z',
+            notice_release_at: '2026-12-07T12:00:00Z',
+            created_at: '2026-12-05T12:00:00Z',
+            release_at: '2026-12-07T12:00:00Z',
           }],
         })
       const [releasesUrl] = fetchMock.mock.calls.find(([url]) => String(url).includes('/source-releases')) as [string]
@@ -172,7 +250,12 @@ describe('dueling season tools', () => {
           reason: 'builder host replaced', confirmation: `RETRY DUELING SLICE ${PREP}`,
         },
       })) as { status: string, retries: number }
-      expect(retried).toMatchObject({ status: 'pending', retries: 1 })
+      expect(retried).toMatchObject({
+        status: 'pending',
+        retries: 1,
+        requested_by: 'season_duel',
+        lease_expires_at: null,
+      })
       const [retryUrl, retryInit] = fetchMock.mock.calls[0] as [string, RequestInit]
       expect(retryUrl).toContain(`/dueling/slices/${PREP}/retry`)
       expect(JSON.parse(String(retryInit.body))).toEqual({

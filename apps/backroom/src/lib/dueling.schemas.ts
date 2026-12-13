@@ -168,8 +168,10 @@ export const duelingSlicesSchema = z.object({
     columns: z.array(z.record(z.string(), z.unknown())).nullable(),
     error: nullableString,
     scorer_version: nullableString,
+    requested_by: nullableString.optional().default(null),
     created_at: z.string(),
     first_leased_at: nullableString,
+    lease_expires_at: nullableString.optional().default(null),
     ready_at: nullableString,
     failed_at: nullableString,
     latency_seconds: z.number().nullable(),
@@ -185,11 +187,15 @@ export const duelingSlicesSchema = z.object({
   latency_p95_seconds: z.number().nullable(),
 })
 
-// Each pinned generator's source release (bench v16+): release_at =
-// max(reveal of the first season that pinned it, close of the first season that
-// pinned it + embargo_hours); released once due while the policy publishes.
+// Each paid or pinned generator's source release: pinned_release_at =
+// max(reveal of the first season that pinned it, its close + embargo_hours),
+// paid_release_at = first_paid_at + embargo_hours, notice_release_at =
+// created_at + embargo_hours, release_at = max(the earlier of pinned and paid,
+// notice): no source goes public less than the embargo after its countdown
+// first appeared. Released once due while the policy publishes. Neither paid
+// nor pinned: no row.
 export const generatorSourceReleaseStatus = z.enum([
-  'waiting_close', 'waiting_reveal', 'embargoed', 'due', 'withheld', 'released',
+  'waiting_close', 'waiting_reveal', 'held', 'embargoed', 'due', 'withheld', 'released',
 ])
 
 export const generatorSourceReleasesSchema = z.object({
@@ -199,13 +205,21 @@ export const generatorSourceReleasesSchema = z.object({
     owner_key: z.string(),
     tree_sha256: z.string(),
     source_sha256: z.string(),
-    bench_version: z.number().int(),
-    first_season_id: uuid,
-    last_season_id: uuid,
+    release_reason: z.enum(['pinned', 'paid', 'pinned_and_paid']).optional().default('pinned'),
+    release_basis: z.enum(['pinned', 'paid', 'notice']).nullable().optional().default(null),
+    bench_version: z.number().int().nullable(),
+    first_season_id: uuid.nullable(),
+    last_season_id: uuid.nullable(),
     seasons: z.number().int(),
     first_closed_at: nullableString,
     first_revealed_at: nullableString.optional().default(null),
     last_revealed_at: nullableString,
+    first_paid_at: nullableString.optional().default(null),
+    first_paid_round_index: z.number().int().nullable().optional().default(null),
+    pinned_release_at: nullableString.optional().default(null),
+    paid_release_at: nullableString.optional().default(null),
+    notice_release_at: nullableString.optional().default(null),
+    created_at: nullableString.optional().default(null),
     embargo_hours: z.number().int(),
     disclosure: z.string(),
     release_at: nullableString,
@@ -215,6 +229,21 @@ export const generatorSourceReleasesSchema = z.object({
     updated_at: z.string(),
   })),
   counts: z.record(z.string(), z.number().int()).default({}),
+  // The first_paid_at replay watermark: each season tick replays only ledger
+  // epoch pins after processed_through; a full replay runs once at first
+  // (initial) and again only when history before it changed.
+  payment_replay: z.object({
+    processed_through: nullableString.optional().default(null),
+    paying_pins: z.number().int().optional().default(0),
+    full_replays: z.number().int().optional().default(0),
+    last_full_replay_at: nullableString.optional().default(null),
+    last_full_replay_reason: z.enum(['initial', 'history_changed']).nullable().optional().default(null),
+    last_full_replay_pins: z.number().int().nullable().optional().default(null),
+    last_full_replay_ms: z.number().int().nullable().optional().default(null),
+    last_advanced_at: nullableString.optional().default(null),
+    last_advance_pins: z.number().int().nullable().optional().default(null),
+    last_advance_ms: z.number().int().nullable().optional().default(null),
+  }).nullable().optional().default(null),
 })
 
 export const listGeneratorSourceReleasesInputSchema = z.object({

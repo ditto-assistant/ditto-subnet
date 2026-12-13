@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ditto"
-version = "0.529.0"
+version = "0.536.1"
 description = "Ditto Bittensor Subnet 118 (SN118): miner CLI + validator for the language-neutral agent-memory-harness incentive layer."
 readme = "README.md"
 license = "MIT"
@@ -14,7 +14,7 @@ dependencies = [
     # Patched floors apply to pip consumers as well as the uv lock.
     "aiohttp>=3.14.4",
     "anyio>=4.14.2",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "msgpack>=1.2.3",
     "urllib3>=2.8.0",
     # 10.3.0 carries a breaking change the subnet requires — older releases no
@@ -43,7 +43,7 @@ constraint-dependencies = [
     "aiohttp>=3.14.4",
     "GitPython>=3.2.1",
     "anyio>=4.14.2",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "msgpack>=1.2.3",
     "urllib3>=2.8.0",
 ]

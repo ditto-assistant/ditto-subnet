@@ -334,11 +334,11 @@ the subnet writes itself ship whenever they are ready. The agent starter-kit REA
 (`starter-kit-provenance-v<N>.json`), so this note lands there with the next
 kit release rather than as a standalone edit.
 
-Generator source has no public release path yet (generator source is never
-served publicly, [generator-competition.md](generator-competition.md)
-"Privacy"; `generator_source_releases` is v15 work in
-[dueling-bench.md](dueling-bench.md) section 5). Until it exists, no
-improvement derived from a miner generator ships in the generator starter kit.
+Generator source is released when the generator was paid or pinned, after the
+embargo ([dueling-bench.md](dueling-bench.md), "Delayed reproducibility
+(decided)"; [generator-competition.md](generator-competition.md) "Privacy").
+Only an improvement derived from a released generator's source may ship in the
+generator starter kit; one that was neither paid nor pinned stays private.
 
 The v13 legacy retry stays for now (operator decision 7). With the window it
 only fires while a round still accepts v13 (rounds at 13 or 14); a v15 round

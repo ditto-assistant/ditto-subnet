@@ -114,7 +114,7 @@ type ScoreInput struct {
 	// credit for. Copies score zero for the later pack.
 	ClaimedFingerprints []string `json:"claimed_fingerprints,omitempty"`
 	// FrontierCases are cases an independent witness attested as valid: the
-	// oracle solved them on their bounded oracle context (OracleContext), and
+	// oracle solved them from the panel's own memory (OraclePack), and
 	// no operator audit of the column found an invalid case. An attestation
 	// names the case's id AND fingerprint, so it matches only the exact case
 	// content it was earned on: a different case that reuses the id (another

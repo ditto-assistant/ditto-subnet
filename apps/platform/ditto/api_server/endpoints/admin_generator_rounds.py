@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import LargeBinary, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -131,6 +131,7 @@ from ditto.api_server.storage.errors import (
 )
 from ditto.db.models import (
     GeneratorPrescreen,
+    GeneratorRound,
     GeneratorRoundAttempt,
     GeneratorRoundCommitmentPublication,
     GeneratorSubmission,
@@ -188,6 +189,32 @@ class GeneratorRoundDatasetResponse(BaseModel):
     seed: str
     size_bytes: int
     dataset_base64: str
+
+
+# One chunk of a round dataset stays well under the 1 MiB a single MCP tool
+# result may carry once base64 (4/3) and the JSON envelope are added: 512 KiB
+# encodes to ~683 KiB. A whole dataset (5.4 MB for an 8-column round) does not
+# fit one tool result and does not reliably finish inside Backroom's 20 s
+# Platform budget, so Backroom pages it by byte offset.
+DATASET_CHUNK_MAX_BYTES = 512 * 1024
+
+
+class GeneratorRoundDatasetChunkResponse(BaseModel):
+    """``limit`` bytes of a round dataset from ``offset``. Concatenating the
+    decoded chunks from offset 0 until ``next_offset`` is null rebuilds the
+    exact dataset, whose SHA-256 is ``dataset_sha256``."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    round_index: int
+    dataset_sha256: str
+    seed: str
+    size_bytes: int
+    offset: int
+    chunk_bytes: int
+    chunk_sha256: str
+    next_offset: int | None
+    chunk_base64: str
 
 
 def _loop(request: Request) -> GeneratorRoundLoop | None:
@@ -860,22 +887,93 @@ async def admin_reselect_frontier_affected_datasets(
 async def admin_round_dataset(
     round_index: int, _admin: AdminDep, session: SessionDep
 ) -> GeneratorRoundDatasetResponse:
-    """The exact round dataset bytes, for reproducing a closed round."""
-    row = await get_round(session, round_index)
-    if row is None or row.dataset_bytes is None or row.dataset_sha256 is None:
+    """The exact round dataset bytes, for reproducing a closed round.
+
+    Whole-dataset callers outside Backroom only: a round dataset can exceed
+    one MCP tool result, so Backroom reads ``/dataset/chunk`` instead."""
+    found = (
+        await session.execute(
+            select(
+                GeneratorRound.status,
+                GeneratorRound.seed,
+                GeneratorRound.dataset_sha256,
+                GeneratorRound.dataset_bytes,
+            ).where(GeneratorRound.round_index == round_index)
+        )
+    ).one_or_none()
+    seed, dataset_sha256, dataset = _released_dataset(found)
+    return GeneratorRoundDatasetResponse(
+        round_index=round_index,
+        dataset_sha256=dataset_sha256,
+        seed=seed,
+        size_bytes=len(dataset),
+        dataset_base64=base64.b64encode(dataset).decode("ascii"),
+    )
+
+
+@router.get(
+    "/rounds/{round_index}/dataset/chunk",
+    response_model=GeneratorRoundDatasetChunkResponse,
+)
+async def admin_round_dataset_chunk(
+    round_index: int,
+    _admin: AdminDep,
+    session: SessionDep,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[
+        int, Query(ge=1, le=DATASET_CHUNK_MAX_BYTES)
+    ] = DATASET_CHUNK_MAX_BYTES,
+) -> GeneratorRoundDatasetChunkResponse:
+    """One byte range of a closed round's exact dataset. Postgres slices the
+    bytes, so neither the whole dataset nor the round's other large columns
+    leave the database; read from offset 0 and follow ``next_offset``."""
+    found = (
+        await session.execute(
+            select(
+                GeneratorRound.status,
+                GeneratorRound.seed,
+                GeneratorRound.dataset_sha256,
+                func.octet_length(GeneratorRound.dataset_bytes),
+                func.substr(
+                    GeneratorRound.dataset_bytes, offset + 1, limit, type_=LargeBinary
+                ),
+            ).where(GeneratorRound.round_index == round_index)
+        )
+    ).one_or_none()
+    seed, dataset_sha256, size = _released_dataset(found)
+    assert found is not None
+    chunk = bytes(found[4] or b"")
+    if offset >= size:
+        raise HTTPException(
+            status_code=416,
+            detail=f"offset {offset} is past the end of the {size}-byte dataset",
+        )
+    end = offset + len(chunk)
+    return GeneratorRoundDatasetChunkResponse(
+        round_index=round_index,
+        dataset_sha256=dataset_sha256,
+        seed=seed,
+        size_bytes=size,
+        offset=offset,
+        chunk_bytes=len(chunk),
+        chunk_sha256=hashlib.sha256(chunk).hexdigest(),
+        next_offset=end if end < size else None,
+        chunk_base64=base64.b64encode(chunk).decode("ascii"),
+    )
+
+
+def _released_dataset(found: Any) -> tuple[str, str, Any]:
+    """(seed, sha256, dataset or its size) from a ``(status, seed, sha256,
+    dataset or size, ...)`` row: 404 without a dataset, 409 while the round
+    still runs."""
+    if found is None or found[2] is None or found[3] is None:
         raise HTTPException(status_code=404, detail="round has no dataset")
-    if row.status not in {"scoring", "scored", "void"}:
+    if found[0] not in {"scoring", "scored", "void"}:
         raise HTTPException(
             status_code=409, detail="the dataset is private while the round runs"
         )
-    assert row.seed is not None
-    return GeneratorRoundDatasetResponse(
-        round_index=row.round_index,
-        dataset_sha256=row.dataset_sha256,
-        seed=row.seed,
-        size_bytes=len(row.dataset_bytes),
-        dataset_base64=base64.b64encode(row.dataset_bytes).decode("ascii"),
-    )
+    assert found[1] is not None
+    return found[1], found[2], found[3]
 
 
 async def _locked_round(

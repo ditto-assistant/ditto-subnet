@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from prometheus_client import Counter, Histogram
+from prometheus_client import Counter, Gauge, Histogram
 
 # Fires whenever a *signed, authenticated* heartbeat kept its liveness columns
 # (``seen_at`` / ``reported_at``) but had its work payload dropped because the
@@ -161,4 +161,22 @@ PUBLIC_RATE_LIMITED = Counter(
     "ditto_public_rate_limited_total",
     "Unauthenticated requests refused by the per-client-IP rate limit, by router.",
     ("route",),
+)
+# The anonymous public-read admission gate (middleware/public_read_admission.py).
+# A sustained shed rate means public load is past its share of the DB pool; the
+# authenticated control plane is still served.
+PUBLIC_READ_SHED = Counter(
+    "ditto_public_read_shed_total",
+    "Anonymous public reads answered 503 because their admission lane was full.",
+    ("lane",),
+)
+DB_POOL_CHECKOUT_TIMEOUTS = Counter(
+    "ditto_db_pool_checkout_timeouts_total",
+    "Requests that waited the full pool timeout without getting a DB connection.",
+    ("pool",),
+)
+PUBLIC_READ_IN_FLIGHT = Gauge(
+    "ditto_public_read_in_flight",
+    "Anonymous public reads currently admitted, by admission lane.",
+    ("lane",),
 )

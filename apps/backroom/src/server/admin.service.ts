@@ -491,6 +491,7 @@ import {
   athReviewQueueSloSchema,
   validatorCapacitySummarySchema,
   validatorRequestOutcomeSummarySchema,
+  apiSaturationSchema,
   harnessMemoryListSchema,
   agentHarnessMemorySchema,
   outlierEscalationDryRunInputSchema,
@@ -2765,6 +2766,18 @@ export async function fetchValidatorRequestOutcomes(validatorHotkey?: string) {
     retries: 1,
   })
   return validatorRequestOutcomeSummarySchema.parse(payload)
+}
+
+const API_SATURATION_PATH = '/api/v1/admin/api-saturation'
+
+// Session-free on Platform, so a short timeout is honest: if this read stalls,
+// the API's event loop itself is stalled, not just its database pool.
+export async function fetchApiSaturation() {
+  const payload = await platformAdminRequest(API_SATURATION_PATH, {
+    timeoutMs: 8_000,
+    retries: 1,
+  })
+  return apiSaturationSchema.parse(payload)
 }
 
 const HARNESS_MEMORY_PATH = '/api/v1/admin/harness-memory'

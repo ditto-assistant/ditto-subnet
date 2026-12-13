@@ -1294,3 +1294,83 @@ async def test_enforcing_claim_with_paid_generator_share_backs_the_memory_champi
         assert reveal.emission_confirmed_at == datetime.fromtimestamp(
             payout.block_timestamp, UTC
         )
+
+
+@pytest.mark.parametrize("copier_agrees", [True, False])
+async def test_collector_resolves_pending_payout_with_external_weight_copier(
+    app, client, session_maker, monkeypatch, copier_agrees
+):
+    """Pending payouts blocked below 2/3 resolve when >1/2 signed receipts are
+    corroborated past 2/3 by external weight copiers, and stay blocked otherwise."""
+    from dataclasses import replace
+
+    from ditto.db.models import SourceEmissionPayout
+
+    monkeypatch.setattr(
+        "ditto.chain.source_emission_verifier.verify_finalized_weight_commit",
+        AsyncMock(),
+    )
+    a, _ = await _prepare(app, session_maker)
+    assert (await _post(client, _signed(a))).status_code == 200
+    collector = _collector(app, session_maker)
+    await collector.process_block(_observed(a, 200, reveal=True), None)
+
+    copier_weights = (
+        (ChainWeight(0, "owner", 6553), ChainWeight(1, "miner", 58982))
+        if copier_agrees
+        else (ChainWeight(0, "owner", 6553), ChainWeight(2, "other-miner", 58982))
+    )
+    base_payout = _payout(a, 201)
+    payout = replace(
+        base_payout,
+        vectors=(
+            *base_payout.vectors,
+            ChainWeightVector(28, "external-copier", copier_weights),
+        ),
+    )
+    payout_block = replace(
+        _observed(a, 201, payout=True),
+        voting_stake=(
+            VotingStake(2, a["validator_hotkey"], 40214, True, True),
+            VotingStake(28, "external-copier", 24991, True, True),
+        ),
+    )
+    await collector.process_block(payout_block, payout)
+    # Simulate a pre-existing blocked row from before this fix.
+    async with session_maker() as session, session.begin():
+        row = await session.get(SourceEmissionPayout, (a["netuid"], _hash(201)))
+        assert row is not None and row.terminal is False
+        row.blocked_reason = "insufficient_attributed_stake"
+
+    resolved_count = await collector.resolve_pending_payouts(SimpleNamespace())
+    aid = UUID(a["provenance"]["champion_agent_id"])
+    async with session_maker() as session:
+        payout_row = await session.get(SourceEmissionPayout, (a["netuid"], _hash(201)))
+        resolution = await session.get(
+            SourceEmissionPayoutResolution, (a["netuid"], _hash(201))
+        )
+        reveal = (await get_king_reveal(session, agent_ids=[aid])).get(aid)
+
+    if copier_agrees:
+        assert resolved_count == 1
+        assert payout_row.blocked_reason is None
+        assert resolution is not None
+        assert resolution.proof["decision"]["corroborated_hotkeys"] == [
+            "external-copier"
+        ]
+        # Only cryptographically signed receipts appear in proof["validators"].
+        assert len(resolution.proof["validators"]) == 1
+        assert (
+            resolution.proof["validators"][0]["validator_hotkey"]
+            == a["validator_hotkey"]
+        )
+        assert reveal is not None
+        assert reveal.emission_confirmed_at == datetime.fromtimestamp(
+            payout.block_timestamp, UTC
+        )
+    else:
+        assert resolved_count == 0
+        assert payout_row.terminal is False
+        assert payout_row.blocked_reason == "insufficient_attributed_stake"
+        assert resolution is None
+        assert reveal is None or reveal.emission_confirmed_at is None

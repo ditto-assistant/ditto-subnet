@@ -100,11 +100,13 @@ review. For v479 it is one call,
 
 An upgrade that changes payout semantics without changing any consumed type
 (for example epoch math inside the WASM) is admitted. The payout gate still
-requires strictly more than 2/3 of effective stake backing the exact
-submission's committed vector, and the backed hotkey must receive the maximal
-miner payout in the chain's own `IncentiveAlphaEmittedToMiners` event, so a
-semantic drift that changes who is paid fails the gate rather than releasing
-source.
+requires strictly more than 1/2 of effective stake cryptographically backing
+the exact submission's committed vector (and strictly more than 2/3 combined
+with unattributed on-chain corroborators placing maximal non-owner weight on
+the backed hotkey, never counting dissenting receipts), and the backed hotkey
+must receive the maximal miner payout in the chain's own
+`IncentiveAlphaEmittedToMiners` event, so a semantic drift that changes who is
+paid fails the gate rather than releasing source.
 
 ## Decoder isolation
 

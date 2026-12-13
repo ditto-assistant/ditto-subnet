@@ -445,6 +445,9 @@ def _config() -> MagicMock:
     cfg.model_context_track_state = "shadow"
     cfg.model_context_weight_eligible = False
     cfg.model_context_rank_shares = (0.50, 0.20, 0.13, 0.10, 0.07)
+    cfg.model_training_track_state = "shadow"
+    cfg.model_training_weight_eligible = False
+    cfg.model_training_rank_shares = (0.50, 0.20, 0.13, 0.10, 0.07)
     cfg.min_stake_tao = 0.0
     cfg.sweep_seconds = 120
     cfg.epoch_seconds = 3600
@@ -3958,6 +3961,369 @@ class TestJobRetryLater:
         assert waits == [15.0] * cap
         # Nothing was leased, so nothing is handed back against the agent.
         platform.report_ticket_failed.assert_not_awaited()
+
+    async def test_deferral_dispatches_generator_rounds_bounded_and_resets_counter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Repeated 503 deferrals keep generator rounds running without starving.
+
+        At most one sibling dispatches ``_run_generator_round_lane`` at a time,
+        claiming a round job resets ``retry_laters`` so the slot re-polls
+        immediately instead of isolating, and busy siblings still sleep
+        ``Retry-After``.
+        """
+        cap = worker_mod._JOB_RETRY_LATER_MAX_CONSECUTIVE
+        round_jobs_target = cap + 3
+        round_jobs_run = 0
+        in_flight = 0
+        max_in_flight = 0
+        sibling_slept = asyncio.Event()
+        first_round_started = asyncio.Event()
+        release_first_round = asyncio.Event()
+
+        async def request_job(*, slot_id: str) -> JobResponse | None:  # noqa: ARG001
+            if round_jobs_run < round_jobs_target:
+                raise _retry_later(15.0)
+            return None
+
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(side_effect=request_job)
+        worker = _heartbeat_worker(platform, slots=3)
+        worker._scorer_runs_generator_rounds = True
+        monkeypatch.setattr(worker, "_report_heartbeat", AsyncMock())
+        monkeypatch.setattr(worker_mod, "_IDLE_SLOT_REPOLL_SECONDS", 0.0, raising=False)
+
+        waits: list[float] = []
+
+        async def sleep(seconds: float, *_events: asyncio.Event | None) -> bool:
+            waits.append(seconds)
+            if first_round_started.is_set():
+                sibling_slept.set()
+                release_first_round.set()
+            await asyncio.sleep(0)
+            return False
+
+        monkeypatch.setattr(worker, "_sleep_or_interrupt", sleep)
+
+        retest_calls = 0
+
+        async def run_retests(**_kwargs: object) -> bool:
+            nonlocal retest_calls
+            retest_calls += 1
+            return False
+
+        async def run_round(**_kwargs: object) -> bool:
+            nonlocal round_jobs_run, in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                if round_jobs_run == 0:
+                    first_round_started.set()
+                    await asyncio.wait_for(release_first_round.wait(), timeout=2)
+                else:
+                    await asyncio.sleep(0)
+                if round_jobs_run < round_jobs_target:
+                    round_jobs_run += 1
+                    return True
+                return False
+            finally:
+                in_flight -= 1
+
+        monkeypatch.setattr(worker, "_run_top5_confirmation_lane", run_retests)
+        monkeypatch.setattr(worker, "_run_generator_round_lane", run_round)
+
+        await asyncio.wait_for(worker.run_once(set_weights=False), timeout=5)
+
+        assert round_jobs_run == round_jobs_target
+        assert max_in_flight == 1
+        assert retest_calls == 1
+        assert sibling_slept.is_set()
+        assert 15.0 in waits
+
+    async def test_deferral_round_claim_resets_retry_later_streak_before_cap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A single claimed round job clears an accumulated retry-later streak."""
+        cap = worker_mod._JOB_RETRY_LATER_MAX_CONSECUTIVE
+        polls = 0
+
+        async def request_job(*, slot_id: str) -> JobResponse | None:  # noqa: ARG001
+            nonlocal polls
+            polls += 1
+            raise _retry_later(15.0)
+
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(side_effect=request_job)
+        worker = _heartbeat_worker(platform, slots=1)
+        worker._scorer_runs_generator_rounds = True
+        monkeypatch.setattr(worker, "_report_heartbeat", AsyncMock())
+        monkeypatch.setattr(worker_mod, "_IDLE_SLOT_REPOLL_SECONDS", 0.0, raising=False)
+        waits = self._recording_sleep(worker, monkeypatch)
+
+        retest_calls = 0
+
+        async def run_retests(**_kwargs: object) -> bool:
+            nonlocal retest_calls
+            retest_calls += 1
+            return False
+
+        # Empty for the first ``cap`` deferrals (streak reaches ``cap``), then
+        # one round job on deferral ``cap + 1`` resets the streak to 0, after
+        # which ``cap + 1`` more empty deferrals isolate the slot.
+        round_calls = 0
+
+        async def run_round(**_kwargs: object) -> bool:
+            nonlocal round_calls
+            round_calls += 1
+            return round_calls == cap + 1
+
+        monkeypatch.setattr(worker, "_run_top5_confirmation_lane", run_retests)
+        monkeypatch.setattr(worker, "_run_generator_round_lane", run_round)
+
+        await asyncio.wait_for(worker.run_once(set_weights=False), timeout=5)
+
+        assert retest_calls == 1
+        # ``cap`` empty deferrals + 1 round-claiming deferral (no wait) +
+        # ``cap + 1`` empty deferrals to hit isolation.
+        assert polls == (cap + 1) + (cap + 1)
+        assert waits == [15.0] * (cap + cap)
+
+    async def test_deferral_dispatches_confirmation_once_and_breaks_circular_wait(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """503 deferrals still run confirmation once per sweep across sibling slots."""
+        anchor_pinned = False
+        retest_calls = 0
+        retest_started = asyncio.Event()
+        release_retest = asyncio.Event()
+        sibling_waited = asyncio.Event()
+        polls = 0
+
+        async def request_job(*, slot_id: str) -> JobResponse | None:  # noqa: ARG001
+            nonlocal polls
+            polls += 1
+            if not anchor_pinned:
+                raise _retry_later(15.0)
+            return None
+
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(side_effect=request_job)
+        worker = _heartbeat_worker(platform, slots=2)
+        monkeypatch.setattr(worker, "_report_heartbeat", AsyncMock())
+
+        waits: list[float] = []
+
+        async def sleep(seconds: float, *_events: asyncio.Event | None) -> bool:
+            waits.append(seconds)
+            if retest_started.is_set():
+                sibling_waited.set()
+                release_retest.set()
+            await asyncio.sleep(0)
+            return False
+
+        monkeypatch.setattr(worker, "_sleep_or_interrupt", sleep)
+
+        async def run_retests(**_kwargs: object) -> bool:
+            nonlocal retest_calls, anchor_pinned
+            retest_calls += 1
+            retest_started.set()
+            await asyncio.wait_for(release_retest.wait(), timeout=2)
+            anchor_pinned = True
+            return True
+
+        monkeypatch.setattr(worker, "_run_top5_confirmation_lane", run_retests)
+
+        await asyncio.wait_for(worker.run_once(set_weights=False), timeout=5)
+
+        assert retest_calls == 1
+        assert anchor_pinned is True
+        assert sibling_waited.is_set()
+        assert polls >= 3
+
+    async def test_deferral_falls_through_from_empty_confirmation_to_round(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When confirmation has no work on 503, the same slot checks rounds."""
+        events: list[str] = []
+        deferred = True
+
+        async def request_job(*, slot_id: str) -> JobResponse | None:  # noqa: ARG001
+            nonlocal deferred
+            if deferred:
+                deferred = False
+                events.append("job:503")
+                raise _retry_later(15.0)
+            events.append("job:None")
+            return None
+
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(side_effect=request_job)
+        worker = _heartbeat_worker(platform, slots=1)
+        worker._scorer_runs_generator_rounds = True
+        monkeypatch.setattr(worker, "_report_heartbeat", AsyncMock())
+        waits = self._recording_sleep(worker, monkeypatch)
+
+        async def run_retests(**_kwargs: object) -> bool:
+            events.append("retest")
+            return False
+
+        round_claimed = False
+
+        async def run_round(**_kwargs: object) -> bool:
+            nonlocal round_claimed
+            events.append("round")
+            if not round_claimed:
+                round_claimed = True
+                return True
+            return False
+
+        monkeypatch.setattr(worker, "_run_top5_confirmation_lane", run_retests)
+        monkeypatch.setattr(worker, "_run_generator_round_lane", run_round)
+
+        await asyncio.wait_for(worker.run_once(set_weights=False), timeout=5)
+
+        # After claiming round work on 503, the slot re-polls immediately
+        # without sleeping Retry-After; the follow-up None poll checks round
+        # work once more (or finishes cleanly) once the queue is empty.
+        assert events[:4] == ["job:503", "retest", "round", "job:None"]
+        assert waits == []
+
+    async def test_deferral_with_both_lanes_empty_preserves_backoff_and_isolation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Empty confirmation + empty round lanes keep Retry-After and quiet window."""
+        cap = worker_mod._JOB_RETRY_LATER_MAX_CONSECUTIVE
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(side_effect=lambda **_: _raise_retry_later())
+        worker = _heartbeat_worker(platform, slots=1)
+        worker._scorer_runs_generator_rounds = True
+        monkeypatch.setattr(worker, "_report_heartbeat", AsyncMock())
+        monkeypatch.setattr(
+            worker_mod, "_IDLE_SLOT_REPOLL_SECONDS", 60.0, raising=False
+        )
+        waits = self._recording_sleep(worker, monkeypatch)
+
+        retest_mock = AsyncMock(return_value=False)
+        round_mock = AsyncMock(return_value=False)
+        monkeypatch.setattr(worker, "_run_top5_confirmation_lane", retest_mock)
+        monkeypatch.setattr(worker, "_run_generator_round_lane", round_mock)
+
+        await asyncio.wait_for(worker.run_once(set_weights=False), timeout=5)
+
+        assert platform.request_job.await_count == cap + 1
+        assert waits == [15.0] * cap
+        assert retest_mock.await_count == 1
+        # Quiet window prevents hammering the round lane on every fast deferral.
+        assert round_mock.await_count == 1
+
+    @pytest.mark.parametrize("signal_kind", ["stop", "drain"])
+    async def test_deferral_skips_maintenance_when_stop_or_drain_is_set(
+        self, monkeypatch: pytest.MonkeyPatch, signal_kind: str
+    ) -> None:
+        """Stop or drain during /validator/job blocks round and retest launch."""
+        signal = asyncio.Event()
+
+        async def request_job(*, slot_id: str) -> JobResponse | None:  # noqa: ARG001
+            signal.set()
+            raise _retry_later(15.0)
+
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(side_effect=request_job)
+        worker = _heartbeat_worker(platform, slots=1)
+        worker._scorer_runs_generator_rounds = True
+        monkeypatch.setattr(worker, "_report_heartbeat", AsyncMock())
+        waits = self._recording_sleep(worker, monkeypatch)
+
+        retest_mock = AsyncMock(return_value=True)
+        round_mock = AsyncMock(return_value=True)
+        monkeypatch.setattr(worker, "_run_top5_confirmation_lane", retest_mock)
+        monkeypatch.setattr(worker, "_run_generator_round_lane", round_mock)
+
+        kwargs = (
+            {"stop_requested": signal}
+            if signal_kind == "stop"
+            else {"drain_requested": signal}
+        )
+        await asyncio.wait_for(worker.run_once(set_weights=False, **kwargs), timeout=5)
+
+        assert platform.request_job.await_count == 1
+        retest_mock.assert_not_awaited()
+        round_mock.assert_not_awaited()
+        assert waits == []
+
+    @pytest.mark.parametrize("signal_kind", ["stop", "drain"])
+    async def test_deferral_skips_round_fallthrough_on_mid_retest_signal(
+        self, monkeypatch: pytest.MonkeyPatch, signal_kind: str
+    ) -> None:
+        """Stop/drain during confirmation suppresses round fallthrough and sleep."""
+        signal = asyncio.Event()
+
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(side_effect=lambda **_: _raise_retry_later())
+        worker = _heartbeat_worker(platform, slots=1)
+        worker._scorer_runs_generator_rounds = True
+        monkeypatch.setattr(worker, "_report_heartbeat", AsyncMock())
+        waits = self._recording_sleep(worker, monkeypatch)
+
+        async def run_retests(**_kwargs: object) -> bool:
+            signal.set()
+            return False
+
+        round_mock = AsyncMock(return_value=True)
+        monkeypatch.setattr(worker, "_run_top5_confirmation_lane", run_retests)
+        monkeypatch.setattr(worker, "_run_generator_round_lane", round_mock)
+
+        kwargs = (
+            {"stop_requested": signal}
+            if signal_kind == "stop"
+            else {"drain_requested": signal}
+        )
+        await asyncio.wait_for(worker.run_once(set_weights=False, **kwargs), timeout=5)
+
+        assert platform.request_job.await_count == 1
+        round_mock.assert_not_awaited()
+        assert waits == []
+
+    async def test_deferral_failed_round_lease_does_not_reset_retry_later_cap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Claimed-but-failed round leases must not reset retry_laters past the cap."""
+        from ditto.api_models.generator_round_validator import GeneratorRoundJobResponse
+
+        cap = worker_mod._JOB_RETRY_LATER_MAX_CONSECUTIVE
+        platform = _platform_with_ledger(jobs=[], ledger=[])
+        platform.request_job = AsyncMock(side_effect=lambda **_: _raise_retry_later())
+        platform.request_generator_round_job = AsyncMock(
+            side_effect=lambda **_: GeneratorRoundJobResponse.model_validate(
+                {
+                    "round_index": 12,
+                    "agent_id": uuid4(),
+                    "slot_id": "slot-mismatch",
+                    "miner_hotkey": "5PanelMiner0",
+                    "sha256": "ab" * 32,
+                    "deadline": datetime.now(UTC) + timedelta(minutes=90),
+                    "bench_version": 13,
+                    "dataset_sha256": "cd" * 32,
+                    "seed": 99,
+                    "case_count": 2,
+                }
+            )
+        )
+        platform.fail_generator_round_job = AsyncMock(return_value=None)
+        worker = _heartbeat_worker(platform, slots=1)
+        worker._scorer_runs_generator_rounds = True
+        monkeypatch.setattr(worker, "_report_heartbeat", AsyncMock())
+        monkeypatch.setattr(worker_mod, "_IDLE_SLOT_REPOLL_SECONDS", 0.0, raising=False)
+        monkeypatch.setattr(
+            worker, "_run_top5_confirmation_lane", AsyncMock(return_value=False)
+        )
+        waits = self._recording_sleep(worker, monkeypatch)
+
+        await asyncio.wait_for(worker.run_once(set_weights=False), timeout=5)
+
+        assert platform.request_job.await_count == cap + 1
+        assert platform.fail_generator_round_job.await_count == cap + 1
+        assert waits == []
 
 
 def _raise_retry_later() -> None:
