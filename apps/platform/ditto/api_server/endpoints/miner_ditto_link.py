@@ -22,8 +22,9 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import bittensor
-from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.miner_ditto_link import (
@@ -74,6 +75,7 @@ from ditto.db.queries.miner_ditto_links import (
     get_active_link,
     get_attempt,
     get_attempt_by_state,
+    is_hotkey_link_coldkey_mismatch,
     record_coldkey_link_nonce,
     revoke_coldkey_link,
     revoke_link,
@@ -84,6 +86,14 @@ from ditto.db.queries.miner_ditto_links import (
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["miner-ditto-link"], dependencies=[Depends(no_store)])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
+_coldkey_poll_bearer = HTTPBearer(
+    scheme_name="ColdkeyPollBearer",
+    description=(
+        "Single-attempt Bearer poll_token returned by "
+        "POST /api/v1/coldkey/ditto-link/start."
+    ),
+    auto_error=False,
+)
 
 
 # How long the signed-in Ditto browser has to accept the key after the
@@ -254,11 +264,12 @@ async def current_link(request: Request, session: SessionDep) -> MinerDittoLinkR
         row, _token = await resolve_miner_session(request, session)
         require_scope(row, "read")
         link = await get_active_link(session, hotkey=row.miner_hotkey)
-        coldkey = (
-            link.miner_coldkey
-            if link and link.miner_coldkey
-            else await get_bound_coldkey_for_hotkey(session, hotkey=row.miner_hotkey)
+        bound_coldkey = await get_bound_coldkey_for_hotkey(
+            session, hotkey=row.miner_hotkey
         )
+        if link is not None and is_hotkey_link_coldkey_mismatch(link, bound_coldkey):
+            link = None
+        coldkey = bound_coldkey or (link.miner_coldkey if link is not None else None)
         ck_link = (
             await get_active_coldkey_link(session, coldkey=coldkey) if coldkey else None
         )
@@ -575,14 +586,18 @@ def _bearer_token(authorization: str | None) -> str:
 @router.get(
     "/coldkey/ditto-link/attempts/{attempt_id}",
     response_model=MinerDittoLinkAttemptResponse,
+    responses={401: {"description": "Missing or malformed Bearer poll_token"}},
 )
 async def coldkey_link_attempt(
     attempt_id: UUID,
+    request: Request,
     session: SessionDep,
-    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    _credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(_coldkey_poll_bearer)
+    ],
 ) -> MinerDittoLinkAttemptResponse:
     """Poll a coldkey link attempt using the poll_token returned by /start."""
-    token = _bearer_token(authorization)
+    token = _bearer_token(request.headers.get("authorization"))
     now = datetime.now(UTC)
     async with session.begin():
         attempt = await get_attempt(session, attempt_id=attempt_id)

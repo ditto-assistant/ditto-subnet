@@ -14,6 +14,46 @@ from ditto.db.models import (
     SourceEmissionVectorBinding,
 )
 
+# The cursor counts as stalled once it has not moved for this long (#2704).
+# The slowest sweep that still makes progress tries three providers, each with
+# the 600 s catch-up budget, so a healthy collector can go about half an hour
+# without committing a block; an hour cannot be that. The chain finalizes ~300
+# blocks in that time, so the cursor is falling behind.
+SOURCE_EMISSION_CURSOR_STALL_SECONDS = 3600
+
+
+def source_emission_cursor_stalled(updated_at: datetime, now: datetime) -> bool:
+    """Whether a cursor last advanced at ``updated_at`` has gone the stall window.
+
+    Only a committed block moves ``updated_at``; a blocked sweep records its
+    reason and leaves it alone, so the age holds whatever the reason says, or
+    when there is none. It is age alone and reads no chain state: a paused
+    finalization reads as a stall too.
+    """
+    return (now - updated_at).total_seconds() > SOURCE_EMISSION_CURSOR_STALL_SECONDS
+
+
+async def source_release_pipeline_paused_since(
+    session: AsyncSession,
+    *,
+    netuid: int,
+    now: datetime,
+) -> datetime | None:
+    """When the stalled collector cursor last advanced, or None when it is current.
+
+    Public release reads use this to say that the pipeline confirming winner
+    emissions has paused, without exposing why. A missing cursor is None: the
+    collector has not started, which is not a stall a miner can act on.
+    """
+    updated_at = await session.scalar(
+        select(SourceEmissionCollectorCursor.updated_at).where(
+            SourceEmissionCollectorCursor.netuid == netuid
+        )
+    )
+    if updated_at is None or not source_emission_cursor_stalled(updated_at, now):
+        return None
+    return updated_at
+
 
 async def get_source_emission_cursor(
     session: AsyncSession,

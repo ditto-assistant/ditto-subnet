@@ -5,6 +5,9 @@ from __future__ import annotations
 from ditto.api_server.endpoints.admin_airdrops import (
     router as admin_airdrops_router,
 )
+from ditto.api_server.endpoints.admin_api_saturation import (
+    router as admin_api_saturation_router,
+)
 from ditto.api_server.endpoints.admin_artifact_release_settings import (
     router as admin_artifact_release_settings_router,
 )
@@ -52,6 +55,9 @@ from ditto.api_server.endpoints.admin_copy_review import (
 )
 from ditto.api_server.endpoints.admin_database_backup import (
     router as admin_database_backup_router,
+)
+from ditto.api_server.endpoints.admin_ditto_links import (
+    router as admin_ditto_links_router,
 )
 from ditto.api_server.endpoints.admin_dueling import (
     router as admin_dueling_router,
@@ -110,6 +116,9 @@ from ditto.api_server.endpoints.admin_miner_fees import (
 from ditto.api_server.endpoints.admin_model_context import (
     router as admin_model_context_router,
 )
+from ditto.api_server.endpoints.admin_model_training import (
+    router as admin_model_training_router,
+)
 from ditto.api_server.endpoints.admin_outlier_escalation import (
     router as admin_outlier_escalation_router,
 )
@@ -161,6 +170,12 @@ from ditto.api_server.endpoints.admin_source_review_queue_slo import (
 from ditto.api_server.endpoints.admin_submission_deposit_address import (
     router as admin_submission_deposit_address_router,
 )
+from ditto.api_server.endpoints.admin_submission_fee_buyback import (
+    admin_router as admin_submission_fee_buyback_router,
+)
+from ditto.api_server.endpoints.admin_submission_fee_buyback import (
+    public_router as public_submission_fee_buyback_router,
+)
 from ditto.api_server.endpoints.admin_submission_settings import (
     router as admin_submission_settings_router,
 )
@@ -209,6 +224,9 @@ from ditto.api_server.endpoints.admin_validator_slot_settings import (
 from ditto.api_server.endpoints.admin_validator_weights import (
     router as admin_validator_weights_router,
 )
+from ditto.api_server.endpoints.admin_watcher_events import (
+    router as admin_watcher_events_router,
+)
 from ditto.api_server.endpoints.attestation import router as attestation_router
 from ditto.api_server.endpoints.ditto_callback_challenge import (
     router as ditto_callback_challenge_router,
@@ -241,6 +259,10 @@ from ditto.api_server.endpoints.model_context import router as model_context_rou
 from ditto.api_server.endpoints.model_context_scorer import (
     router as model_context_scorer_router,
 )
+from ditto.api_server.endpoints.model_training import router as model_training_router
+from ditto.api_server.endpoints.model_training_scorer import (
+    router as model_training_scorer_router,
+)
 from ditto.api_server.endpoints.name_claims import router as name_claims_router
 from ditto.api_server.endpoints.public import router as public_router
 from ditto.api_server.endpoints.public_dueling import (
@@ -259,6 +281,7 @@ from ditto.api_server.endpoints.validator_confirmation import (
 )
 
 __all__ = [
+    "admin_api_saturation_router",
     "admin_database_backup_router",
     "admin_registration_freshness_router",
     "health_router",
@@ -285,6 +308,7 @@ __all__ = [
     "admin_inference_concurrency_settings_router",
     "admin_inference_observability_router",
     "admin_generator_competition_router",
+    "admin_ditto_links_router",
     "admin_dueling_router",
     "public_dueling_router",
     "public_first_seen_router",
@@ -293,13 +317,17 @@ __all__ = [
     "generator_router",
     "generator_scorer_router",
     "admin_model_context_router",
+    "admin_model_training_router",
     "model_context_router",
     "model_context_scorer_router",
+    "model_training_router",
+    "model_training_scorer_router",
     "admin_traces_router",
     "admin_queue_policy_settings_router",
     "admin_efficiency_bonus_settings_router",
     "admin_inference_routes_router",
     "admin_hotkey_bans_router",
+    "admin_watcher_events_router",
     "admin_leaderboard_router",
     "admin_validator_weights_router",
     "admin_lease_revocations_router",
@@ -329,6 +357,8 @@ __all__ = [
     "admin_v13_private_generation_router",
     "admin_submission_settings_router",
     "admin_submission_deposit_address_router",
+    "admin_submission_fee_buyback_router",
+    "public_submission_fee_buyback_router",
     "admin_confirmation_score_voids_router",
     "admin_provider_outages_router",
     "admin_validation_retry_router",

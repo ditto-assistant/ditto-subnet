@@ -35,6 +35,7 @@ from ditto.api_models.benchmark_progress import (
 from ditto.api_models.generator_round_validator import (
     GENERATOR_FRONTIER_ORACLE_DATASET_MODE,
     GENERATOR_FRONTIER_ORACLE_FEATURE,
+    GENERATOR_FRONTIER_ORACLE_FULL_MEMORY_FEATURE,
     GENERATOR_ROUND_BENCH_FEATURE_PREFIX,
     GENERATOR_ROUND_BENCH_VERSIONS,
     GENERATOR_ROUND_MAX_CASES_FEATURE_PREFIX,
@@ -1653,6 +1654,12 @@ class DittobenchClient:
                 generator_frontier_oracle=(
                     generator_rounds
                     and GENERATOR_FRONTIER_ORACLE_FEATURE in payload["features"]
+                ),
+                generator_frontier_oracle_full_memory=(
+                    generator_rounds
+                    and GENERATOR_FRONTIER_ORACLE_FEATURE in payload["features"]
+                    and GENERATOR_FRONTIER_ORACLE_FULL_MEMORY_FEATURE
+                    in payload["features"]
                 ),
                 generator_frontier_oracle_models=(
                     scorer_frontier_oracle_models(payload.get("features"))

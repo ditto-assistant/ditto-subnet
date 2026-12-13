@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 )
 
 const (
@@ -34,24 +33,32 @@ const (
 	// Platform pins the model on the inference grant regardless.
 	DefaultModel = "z-ai/glm-5.3-flash"
 
-	// DefaultMaxContextChars bounds the formatted memory block sent to the
-	// model. Every challenge.OracleContext (<= 32 pairs, typically 4K-20K
-	// chars) fits completely inside this budget with zero retrieval loss, while
-	// larger haystacks (e.g. canonical scoring runs) stay safely inside the
-	// locked scoring model's 131K-token context window.
+	// DefaultMaxContextChars bounds the memory block of any single model call,
+	// safely inside the locked scoring model's context window. Under oracle
+	// contract v2 the oracle seeds the round column's whole memory
+	// (challenge.OraclePack, up to 2,000 pairs / 4 MiB per pack). A user's
+	// memory that fits is answered in one call. A larger one is swept whole:
+	// it is cut into chronological chunks of this size and every chunk is read
+	// by the model (see Oracle.sweep), so the oracle never answers from a
+	// question-ranked window a generator could predict and steer.
 	DefaultMaxContextChars = 96_000
 
-	// Retained-memory admission bounds for MemoryStore. A maximal 8x80 oracle
-	// round seeds at most 640 users x 32 pairs = 20,480 pairs; a single
-	// generator pack has at most 2,000 pairs per user.
+	// Retained-memory admission bounds for MemoryStore. A maximal oracle
+	// round (contract v2) seeds 8 column packs of at most 4 users, 2,000 pairs
+	// and 4 MiB each: 32 users, 16,000 pairs, 32 MiB.
 	DefaultMaxSeedUsers        = 1_024
 	DefaultMaxSeedPairsPerUser = 4_096
 	DefaultMaxSeedTotalPairs   = 32_768
 	DefaultMaxSeedTotalBytes   = 64 << 20 // 64 MiB retained text cap
 
 	// Paid-inference admission bounds enforced on every /run call.
-	// A maximal 8x80 oracle round has 640 cases (case_concurrency <= 64) and
-	// uses ~2-3M total tokens; a canonical v18 run has ~350-500 cases.
+	// A maximal 8x80 oracle round has 640 cases (case_concurrency <= 64); a
+	// canonical v18 run has ~350-500 cases. A full-memory sweep costs about
+	// the user's memory size in prompt tokens per case (~45K for a typical
+	// ~170 KB column user, up to ~1M for a single-user 4 MiB pack), so a large
+	// round can reach the token cap. A /run refused at the cap is a 429, which
+	// the scorer records as a fault: that case earns no attestation and no
+	// frontier credit, and is never graded as a wrong answer.
 	DefaultMaxRunsPerMinute = 120
 	DefaultRunBurst         = 64
 	DefaultMaxTotalRuns     = 2_000
@@ -63,9 +70,18 @@ const (
 	// that this harness answers memory-only oracle cases without needing the
 	// scored tool catalog or tool_endpoint on /run.
 	CapabilityMemoryOnlyOracle = "memory_only_oracle_v1"
+	// CapabilityFullMemoryRead promises that the model reads every seeded
+	// record (Oracle.sweep), with no question-ranked window. dittobench-api
+	// refuses a memory-only oracle harness that does not advertise it.
+	CapabilityFullMemoryRead = "full_memory_read_v1"
 
-	bm25K1 = 1.2
-	bm25B  = 0.75
+	// recordSeparator joins rendered memory records in a prompt.
+	recordSeparator = "\n\n"
+	// sweepConcurrency bounds the chunk reads one /run issues at once.
+	sweepConcurrency = 4
+	// maxSweepPasses bounds how often the sweep re-reads its own excerpts
+	// when they still exceed the context budget.
+	maxSweepPasses = 3
 
 	maxChatAttempts     = 4
 	maxRetryAfterDelay  = 10 * time.Second
@@ -97,6 +113,17 @@ Rules:
 - Answer directly and concisely with the exact requested value, preserving units, currency, formatting, and wording from the records.
 - Do not mention competing values, rejected candidates, superseded facts, or extraneous anchor/context dates from other records.
 - If the question asks for a list or ordered list, include every requested item in the requested order and nothing else.`
+
+// sweepSystemPrompt reads one chronological slice of an over-budget memory.
+// The excerpts it returns, from every slice, are what the answering call sees.
+const sweepSystemPrompt = `You are reading one chronological slice of a user's memory records to help answer a question later.
+Copy out, verbatim and with their timestamps, every record in this slice that could matter for answering the question: records that state, update, correct, contradict, or give the date or context of any relevant fact.
+
+Rules:
+- You have no tools; never request or emit tool calls.
+- Copy records exactly as written. Do not summarise, merge, or answer the question.
+- Keep the records in the order they appear.
+- If no record in this slice is relevant, reply with exactly: NONE`
 
 // SeedRequest matches the DittoBench POST /seed wire shape.
 type SeedRequest struct {
@@ -463,160 +490,107 @@ func formatPair(p MemoryPair) string {
 	return sb.String()
 }
 
-// formatMemories renders the user's seeded pairs chronologically.
-// When all pairs fit within maxChars (true for 100% of challenge.OracleContext
-// graphs, which hold at most 32 pairs), every pair is included verbatim.
-// If a larger haystack exceeds maxChars (e.g., canonical scoring), BM25 picks
-// the highest-scoring subset that fits and preserves chronological order.
-func formatMemories(pairs []MemoryPair, question string, maxChars int) string {
-	if len(pairs) == 0 {
-		return "(none)"
-	}
-	if maxChars <= 0 {
-		maxChars = DefaultMaxContextChars
-	}
-
-	rendered := make([]string, len(pairs))
-	totalChars := 0
+// renderPairs formats every seeded pair, in the store's chronological order.
+func renderPairs(pairs []MemoryPair) []string {
+	out := make([]string, len(pairs))
 	for i, p := range pairs {
-		rendered[i] = formatPair(p)
-		if i > 0 {
-			totalChars += 2 // "\n\n"
-		}
-		totalChars += len(rendered[i])
-	}
-	if totalChars <= maxChars {
-		return strings.Join(rendered, "\n\n")
-	}
-
-	// Overflow fallback: BM25 selection, then chronological re-ordering.
-	docs := make([][]string, len(pairs))
-	for i, p := range pairs {
-		docs[i] = tokenize(p.Prompt + "\n" + p.Response)
-	}
-	scores := bm25Scores(docs, tokenize(question))
-
-	order := make([]int, len(pairs))
-	for i := range order {
-		order[i] = i
-	}
-	sort.SliceStable(order, func(a, b int) bool {
-		ia, ib := order[a], order[b]
-		if scores[ia] != scores[ib] {
-			return scores[ia] > scores[ib]
-		}
-		// Tie-break toward newer memories so recent updates win on ties.
-		return ia > ib
-	})
-
-	var picked []int
-	used := 0
-	for _, idx := range order {
-		entryLen := len(rendered[idx])
-		sep := 0
-		if len(picked) > 0 {
-			sep = 2
-		}
-		if used+sep+entryLen > maxChars {
-			if len(picked) == 0 {
-				picked = append(picked, idx)
-				used = maxChars
-			}
-			continue
-		}
-		picked = append(picked, idx)
-		used += sep + entryLen
-	}
-	sort.Ints(picked)
-
-	var sb strings.Builder
-	for i, idx := range picked {
-		if i > 0 {
-			sb.WriteString("\n\n")
-		}
-		entry := rendered[idx]
-		if len(picked) == 1 && len(entry) > maxChars {
-			cut := maxChars
-			for cut > 0 && entry[cut]&0xC0 == 0x80 {
-				cut--
-			}
-			entry = entry[:cut]
-		}
-		sb.WriteString(entry)
-	}
-	return sb.String()
-}
-
-var stopwords = map[string]bool{
-	"a": true, "an": true, "and": true, "are": true, "as": true, "at": true, "be": true, "by": true,
-	"did": true, "do": true, "for": true, "from": true, "has": true, "have": true, "i": true, "in": true,
-	"is": true, "it": true, "my": true, "of": true, "on": true, "or": true, "that": true, "the": true,
-	"this": true, "to": true, "was": true, "what": true, "when": true, "which": true, "with": true,
-	"you": true, "your": true, "me": true, "we": true, "our": true, "how": true, "much": true, "now": true,
-}
-
-func tokenize(text string) []string {
-	fields := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	})
-	out := fields[:0]
-	for _, f := range fields {
-		if !stopwords[f] {
-			out = append(out, f)
-		}
+		out[i] = formatPair(p)
 	}
 	return out
 }
 
-func bm25Scores(docs [][]string, query []string) []float64 {
-	scores := make([]float64, len(docs))
-	if len(docs) == 0 || len(query) == 0 {
-		return scores
-	}
-	seen := make(map[string]bool, len(query))
-	terms := make([]string, 0, len(query))
-	for _, t := range query {
-		if !seen[t] {
-			seen[t] = true
-			terms = append(terms, t)
+// joinedLen is len(strings.Join(items, recordSeparator)).
+func joinedLen(items []string) int {
+	n := 0
+	for i, s := range items {
+		if i > 0 {
+			n += len(recordSeparator)
 		}
+		n += len(s)
 	}
-	sort.Strings(terms)
+	return n
+}
 
-	tf := make([]map[string]int, len(docs))
-	df := make(map[string]int, len(terms))
-	var total float64
-	for i, d := range docs {
-		tf[i] = make(map[string]int, len(d))
-		for _, t := range d {
-			tf[i][t]++
+// truncateUTF8 cuts s to at most maxBytes bytes on a rune boundary.
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && s[cut]&0xC0 == 0x80 {
+		cut--
+	}
+	return s[:cut]
+}
+
+// chunkRecords partitions items, in order, into contiguous chunks whose
+// joined length is at most maxChars. Every item lands, whole, in exactly one
+// chunk, except an item longer than maxChars, which is split on rune
+// boundaries into consecutive pieces of its own so none of it is dropped.
+// Chunking depends only on record lengths and order, never on the question,
+// so it selects nothing: every byte of memory reaches the model in some chunk.
+func chunkRecords(items []string, maxChars int) [][]string {
+	var chunks [][]string
+	var cur []string
+	used := 0
+	flush := func() {
+		if len(cur) > 0 {
+			chunks = append(chunks, cur)
 		}
-		for t := range tf[i] {
-			if seen[t] {
-				df[t]++
+		cur, used = nil, 0
+	}
+	for _, it := range items {
+		if len(it) > maxChars {
+			flush()
+			for len(it) > 0 {
+				piece := truncateUTF8(it, maxChars)
+				if piece == "" { // maxChars smaller than one rune
+					piece = it[:min(len(it), 4)]
+				}
+				chunks = append(chunks, []string{piece})
+				it = it[len(piece):]
 			}
-		}
-		total += float64(len(d))
-	}
-	avg := total / float64(len(docs))
-	if avg == 0 {
-		return scores
-	}
-	n := float64(len(docs))
-	for _, t := range terms {
-		if df[t] == 0 {
 			continue
 		}
-		idf := math.Log(1 + (n-float64(df[t])+0.5)/(float64(df[t])+0.5))
-		for i, d := range docs {
-			f := float64(tf[i][t])
-			if f == 0 {
-				continue
-			}
-			scores[i] += idf * f * (bm25K1 + 1) / (f + bm25K1*(1-bm25B+bm25B*float64(len(d))/avg))
+		add := len(it)
+		if len(cur) > 0 {
+			add += len(recordSeparator)
 		}
+		if len(cur) > 0 && used+add > maxChars {
+			flush()
+			add = len(it)
+		}
+		cur = append(cur, it)
+		used += add
 	}
-	return scores
+	flush()
+	return chunks
+}
+
+// extractionReply normalises one sweep reply: an empty reply, or a one-line
+// "NONE" (including chatty variants such as "NONE — nothing relevant") means
+// the chunk held nothing relevant. Multi-line replies are kept: they may
+// carry copied records after a preamble.
+func extractionReply(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if strings.Contains(text, "\n") {
+		return text
+	}
+	word := strings.ToLower(strings.Trim(text, " .\"'`*"))
+	if word == "none" {
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(word, "none"); ok && rest != "" && !isLetterOrDigit(rest[0]) && !strings.Contains(rest, "[") {
+		return ""
+	}
+	return text
+}
+
+func isLetterOrDigit(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
 }
 
 // RunLimits enforces rate and lifetime spend caps on paid inference dispatches.
@@ -939,7 +913,14 @@ func (o *Oracle) Seed(req SeedRequest) (SeedResponse, error) {
 	return o.store.Seed(req)
 }
 
-// Run answers one memory question in a single tool-free chat completion.
+// Run answers one memory question with tool-free chat completions.
+//
+// A user's memory that fits MaxContextChars is answered in one call. A larger
+// memory is swept whole first (Oracle.sweep): every chronological chunk is
+// read by the model and the relevant records it copies out are what the
+// answering call sees. Nothing is ranked or dropped before a model has read
+// it, so no part of the oracle's view is a deterministic function of the pack
+// and the question that a generator could compute and steer around.
 func (o *Oracle) Run(ctx context.Context, req RunRequest) (RunResponse, error) {
 	started := time.Now()
 	if !SupportsBenchVersion(req.BenchVersion) {
@@ -958,39 +939,46 @@ func (o *Oracle) Run(ctx context.Context, req RunRequest) (RunResponse, error) {
 		return RunResponse{}, err
 	}
 
-	pairs := o.store.PairsFor(req.UserID)
-	memoriesBlock := formatMemories(pairs, req.UserInput, o.cfg.MaxContextChars)
-	userMessage := fmt.Sprintf("Memory records (chronological order):\n%s\n\nQuestion:\n%s", memoriesBlock, req.UserInput)
+	records := renderPairs(o.store.PairsFor(req.UserID))
+	maxChars := o.cfg.MaxContextChars
+	overflow := joinedLen(records) > maxChars
 
-	estimatedPromptTokens := int64((len(oracleSystemPrompt)+len(userMessage))/4 + 16)
-	if err := o.limiter.Admit(estimatedPromptTokens); err != nil {
-		return RunResponse{}, err
-	}
-
-	payload := chatCompletionRequest{
-		Model: o.cfg.Model,
-		Messages: []chatMessage{
-			{Role: "system", Content: oracleSystemPrompt},
-			{Role: "user", Content: userMessage},
-		},
-		Temperature: 0.0,
-		Seed:        42,
-		Stream:      false,
-	}
-
-	completion, dispatched, err := o.callChatWithRetry(ctx, endpoint, req.CaseID, payload)
-	if err != nil {
-		if !dispatched {
-			o.limiter.RefundPreDispatch(estimatedPromptTokens)
+	// Reserve the whole run up front: the answering call at its largest, plus
+	// every sweep pass when the memory has to be swept. A later pass re-reads
+	// only the previous pass's excerpts, normally far smaller than its input,
+	// so maxSweepPasses times the first pass covers the sweep; Reconcile
+	// settles the actual usage afterwards.
+	estimated := estimateTokens(oracleSystemPrompt, min(joinedLen(records), maxChars), req.UserInput)
+	if overflow {
+		var firstPass int64
+		for _, chunk := range chunkRecords(records, maxChars) {
+			firstPass += estimateTokens(sweepSystemPrompt, joinedLen(chunk), req.UserInput)
 		}
+		estimated += firstPass * maxSweepPasses
+	}
+	if err := o.limiter.Admit(estimated); err != nil {
 		return RunResponse{}, err
 	}
-	o.limiter.Reconcile(estimatedPromptTokens, completion.Usage.PromptTokens+completion.Usage.CompletionTokens)
+	meter := &runMeter{}
+	defer func() {
+		if meter.wasDispatched() {
+			o.limiter.Reconcile(estimated, meter.settled(estimated))
+		} else {
+			o.limiter.RefundPreDispatch(estimated)
+		}
+	}()
 
-	if len(completion.Choices) == 0 {
-		return RunResponse{}, errors.New("chat completion returned no choices")
+	memoriesBlock := "(none)"
+	if overflow {
+		memoriesBlock, err = o.sweep(ctx, endpoint, req.CaseID, req.UserInput, records, meter)
+		if err != nil {
+			return RunResponse{}, err
+		}
+	} else if len(records) > 0 {
+		memoriesBlock = strings.Join(records, recordSeparator)
 	}
-	text, err := extractMessageContent(completion.Choices[0].Message.Content)
+	userMessage := fmt.Sprintf("Memory records (chronological order):\n%s\n\nQuestion:\n%s", memoriesBlock, req.UserInput)
+	text, err := o.chat(ctx, endpoint, req.CaseID, oracleSystemPrompt, userMessage, meter)
 	if err != nil {
 		return RunResponse{}, err
 	}
@@ -998,10 +986,181 @@ func (o *Oracle) Run(ctx context.Context, req RunRequest) (RunResponse, error) {
 	return RunResponse{
 		FinalText:    strings.TrimSpace(text),
 		ToolCalls:    []ObservedToolCall{},
-		PromptTokens: completion.Usage.PromptTokens,
-		OutputTokens: completion.Usage.CompletionTokens,
+		PromptTokens: meter.promptTokens(),
+		OutputTokens: meter.outputTokens(),
 		LatencyMs:    time.Since(started).Milliseconds(),
 	}, nil
+}
+
+// sweep reads an over-budget memory whole. Each pass cuts the records into
+// chronological chunks of at most MaxContextChars, has the model copy the
+// records relevant to the question out of every chunk, and keeps the excerpts
+// in chunk order. Passes repeat over the excerpts until they fit; after
+// maxSweepPasses the run fails rather than answer from a partial view.
+func (o *Oracle) sweep(ctx context.Context, endpoint, caseID, question string, records []string, meter *runMeter) (string, error) {
+	maxChars := o.cfg.MaxContextChars
+	items := records
+	for pass := 0; joinedLen(items) > maxChars; pass++ {
+		if pass == maxSweepPasses {
+			// Answering from a trimmed view would leave part of the memory
+			// unseen: fail the run like an unread chunk does.
+			return "", fmt.Errorf("memory sweep did not shrink below %d chars after %d passes", maxChars, maxSweepPasses)
+		}
+		chunks := chunkRecords(items, maxChars)
+		replies, err := o.readChunks(ctx, endpoint, caseID, question, chunks, meter)
+		if err != nil {
+			return "", err
+		}
+		items = items[:0:0]
+		for _, r := range replies {
+			if r != "" {
+				items = append(items, r)
+			}
+		}
+	}
+	if len(items) == 0 {
+		return "(no record in any part of the memory was found relevant)", nil
+	}
+	return strings.Join(items, recordSeparator), nil
+}
+
+// readChunks has the model read every chunk (at most sweepConcurrency at
+// once) and returns each chunk's excerpts in chunk order. The first failure
+// cancels the rest and fails the run: an unread chunk would leave part of the
+// memory unseen.
+func (o *Oracle) readChunks(ctx context.Context, endpoint, caseID, question string, chunks [][]string, meter *runMeter) ([]string, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	replies := make([]string, len(chunks))
+	sem := make(chan struct{}, sweepConcurrency)
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	for i, chunk := range chunks {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(i int, chunk []string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			msg := fmt.Sprintf("Memory records (chronological slice %d of %d):\n%s\n\nQuestion:\n%s",
+				i+1, len(chunks), strings.Join(chunk, recordSeparator), question)
+			text, err := o.chat(ctx, endpoint, caseID, sweepSystemPrompt, msg, meter)
+			if err != nil {
+				errOnce.Do(func() { firstErr = err; cancel() })
+				return
+			}
+			replies[i] = extractionReply(text)
+		}(i, chunk)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return replies, nil
+}
+
+// chat makes one tool-free completion and records its usage on meter.
+func (o *Oracle) chat(ctx context.Context, endpoint, caseID, system, user string, meter *runMeter) (string, error) {
+	payload := chatCompletionRequest{
+		Model: o.cfg.Model,
+		Messages: []chatMessage{
+			{Role: "system", Content: system},
+			{Role: "user", Content: user},
+		},
+		Temperature: 0.0,
+		Seed:        42,
+		Stream:      false,
+	}
+	completion, dispatched, err := o.callChatWithRetry(ctx, endpoint, caseID, payload)
+	meter.record(dispatched, completion.Usage.PromptTokens, completion.Usage.CompletionTokens)
+	if dispatched && err != nil && completion.Usage.PromptTokens == 0 && completion.Usage.CompletionTokens == 0 {
+		// The provider may have billed a call whose usage we never saw:
+		// keep the run's reservation rather than reconciling it as free.
+		meter.markUsageUnknown()
+	}
+	if err != nil {
+		return "", err
+	}
+	if len(completion.Choices) == 0 {
+		return "", errors.New("chat completion returned no choices")
+	}
+	return extractMessageContent(completion.Choices[0].Message.Content)
+}
+
+// estimateTokens is the pre-flight prompt estimate for one call.
+func estimateTokens(system string, memoryChars int, question string) int64 {
+	return int64((len(system)+memoryChars+len(question)+64)/4 + 16)
+}
+
+// runMeter accumulates one /run's provider usage across its calls.
+type runMeter struct {
+	mu           sync.Mutex
+	dispatched   bool
+	usageUnknown bool
+	prompt       int64
+	output       int64
+}
+
+func (m *runMeter) markUsageUnknown() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.usageUnknown = true
+}
+
+// settled is the usage to reconcile a run's reservation against: the metered
+// total, or at least the whole reservation when a dispatched call's usage is
+// unknown.
+func (m *runMeter) settled(reserved int64) int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	total := m.prompt + m.output
+	if m.usageUnknown && total < reserved {
+		return reserved
+	}
+	return total
+}
+
+func (m *runMeter) record(dispatched bool, prompt, output int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.dispatched = m.dispatched || dispatched
+	m.prompt += prompt
+	m.output += output
+}
+
+func (m *runMeter) wasDispatched() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.dispatched
+}
+
+func (m *runMeter) total() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.prompt + m.output
+}
+
+func (m *runMeter) promptTokens() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.prompt
+}
+
+func (m *runMeter) outputTokens() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.output
 }
 
 // resolveInferenceEndpoint resolves the chat completions endpoint and verifies

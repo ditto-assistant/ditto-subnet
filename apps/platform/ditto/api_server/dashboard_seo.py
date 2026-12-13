@@ -319,13 +319,35 @@ def public_origin(request: Request) -> str:
     return f"{proto}://{host}"
 
 
+def public_page_redirect_location(request: Request) -> str | None:
+    """Move public HTML pages off the legacy API origin."""
+    if request.url.hostname != "platform-api.heyditto.ai":
+        return None
+
+    path = quote(request.scope["path"])
+    query = request.scope["query_string"].decode("latin-1")
+    location = f"{_DEFAULT_ORIGIN}{path}"
+    return f"{location}?{query}" if query else location
+
+
 def robots_txt(origin: str) -> str:
+    # Query strings on dashboard pages are UI state (selected agent, round,
+    # generator), not distinct documents; the sitemap lists only path URLs. A
+    # crawler walking every /generators?agent=…&round=… permutation drove the
+    # SN-531 outage, since each permutation fans out to several uncached API
+    # reads. `Allow: /api/` is the longer match, so the public read API that
+    # llms.txt advertises stays crawlable with its query parameters.
     return (
         "# robots.txt for the Ditto SN118 public dashboard\n"
-        "# Allow all crawlers (including AI bots) — wildcard covers everything.\n"
+        "# All crawlers (including AI bots) are welcome on every page in the\n"
+        "# sitemap and on the public read API. Query-string variants of\n"
+        "# dashboard pages are UI state; crawl the canonical path instead.\n"
         "\n"
         "User-agent: *\n"
         "Allow: /\n"
+        "Allow: /api/\n"
+        "Disallow: /*?\n"
+        "Crawl-delay: 5\n"
         "\n"
         f"Sitemap: {origin}/sitemap.xml\n"
     )

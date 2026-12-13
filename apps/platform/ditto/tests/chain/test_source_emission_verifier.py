@@ -7,7 +7,12 @@ from uuid import UUID
 
 import pytest
 
-from ditto.chain.models import ChainMinerEarning, ChainMinerEmissionReceipt
+from ditto.chain.models import (
+    ChainMinerEarning,
+    ChainMinerEmissionReceipt,
+    ChainWeight,
+    ChainWeightVector,
+)
 from ditto.chain.source_emission_verifier import (
     AUDITED_RUNTIME_CODE_HASHES,
     SourceEmissionReadCache,
@@ -79,6 +84,192 @@ def test_tail_only_rejected_tied_winner_allowed() -> None:
             receipt=tail, stake=stake, backings=(backing("v1"),)
         ).blocked_reason
         == "winner_did_not_receive_maximal_miner_payout"
+    )
+
+
+def _vec(uid: int, hotkey: str, *weights: tuple[int, str, int]) -> ChainWeightVector:
+    return ChainWeightVector(
+        uid,
+        hotkey,
+        tuple(
+            ChainWeight(dest_uid, dest_hk, val) for dest_uid, dest_hk, val in weights
+        ),
+    )
+
+
+def test_majority_attributed_stake_with_onchain_corroborators_confirms() -> None:
+    """61.67% signed receipts (>1/2) + weight copiers (>2/3 combined) confirms."""
+    stake = (
+        VotingStake(0, "d0", 30000, True, True),
+        VotingStake(71, "d71", 5350, True, True),
+        VotingStake(54, "d54", 3330, True, True),
+        VotingStake(70, "d70", 715, True, True),
+        VotingStake(139, "d139", 819, True, True),
+        # External weight copiers with no Platform receipts (~38.33% stake).
+        VotingStake(28, "ext28", 16276, True, True),
+        VotingStake(249, "ext249", 5100, True, True),
+        VotingStake(34, "ext34", 2340, True, True),
+        VotingStake(99, "ext99", 1275, True, True),
+    )
+    backings = tuple(backing(hk, A) for hk in ("d0", "d71", "d54", "d70", "d139"))
+    # Weight copiers have perturbed/lagged tail weights (different vector_digest),
+    # yet place unique maximal non-owner weight on the winning miner hotkey.
+    payout = replace(
+        receipt(),
+        vectors=(
+            _vec(0, "d0", (1, "miner", 65535), (2, "tail", 26214)),
+            _vec(28, "ext28", (1, "miner", 65535), (2, "tail", 26219)),
+            _vec(
+                249,
+                "ext249",
+                (0, "owner", 65535),
+                (1, "miner", 13107),
+                (2, "tail", 5000),
+            ),
+            _vec(34, "ext34", (1, "miner", 65535), (2, "tail", 20000)),
+            # ext99 lagged onto a different miner and must not corroborate.
+            _vec(99, "ext99", (2, "tail", 65535), (1, "miner", 10000)),
+        ),
+    )
+    decision = evaluate_winner_payout(receipt=payout, stake=stake, backings=backings)
+    assert decision.agent_id == A
+    assert decision.blocked_reason is None
+    assert decision.attributed_lower > decision.attributed_other_upper
+    assert decision.attributed_lower <= 2 * decision.attributed_other_upper
+    assert decision.support_lower > 2 * decision.other_upper
+    assert decision.corroborated_hotkeys == ("ext249", "ext28", "ext34")
+
+
+def test_minority_attributed_stake_cannot_piggyback_on_weight_copiers() -> None:
+    """<=1/2 signed receipts must fail closed even when copiers push total >2/3."""
+    stake = (
+        VotingStake(0, "rogue", 29500, True, True),  # 45.0%
+        VotingStake(1, "honest", 10500, True, True),  # 16.0%
+        VotingStake(28, "copier", 25535, True, True),  # 39.0%
+    )
+    payout = replace(
+        receipt(),
+        vectors=(_vec(28, "copier", (1, "miner", 65535), (2, "tail", 10000)),),
+    )
+    decision = evaluate_winner_payout(
+        receipt=payout,
+        stake=stake,
+        backings=(backing("rogue", B), backing("honest", A)),
+    )
+    assert decision.agent_id is None
+    assert decision.blocked_reason == "insufficient_attributed_stake"
+
+    # Quantization boundary: 32768 vs 32767 is not provably >1/2 under q +/- 1.
+    edge_stake = (
+        VotingStake(0, "v1", 32768, True, True),
+        VotingStake(28, "copier", 32767, True, True),
+    )
+    edge = evaluate_winner_payout(
+        receipt=payout, stake=edge_stake, backings=(backing("v1", A),)
+    )
+    assert edge.agent_id is None
+    assert edge.blocked_reason == "insufficient_attributed_stake"
+
+
+def test_explicit_dissenting_receipt_never_corroborates_same_hotkey_winner() -> None:
+    """A validator with a verified backing for B cannot corroborate A via its vector."""
+    stake = (
+        VotingStake(0, "v1", 40000, True, True),
+        VotingStake(1, "v2", 25535, True, True),
+    )
+    payout = replace(
+        receipt(),
+        vectors=(
+            _vec(0, "v1", (1, "miner", 65535)),
+            _vec(1, "v2", (1, "miner", 65535)),
+        ),
+    )
+    decision = evaluate_winner_payout(
+        receipt=payout,
+        stake=stake,
+        backings=(backing("v1", A), backing("v2", B)),
+    )
+    assert decision.agent_id is None
+    assert decision.blocked_reason == "insufficient_attributed_stake"
+
+
+@pytest.mark.parametrize(
+    "copier_vector",
+    [
+        # Uniform / padded tie with a non-winning miner.
+        _vec(28, "copier", (1, "miner", 100), (2, "tail", 100)),
+        # Lagging copier still puts max weight on another miner.
+        _vec(28, "copier", (2, "tail", 65535), (1, "miner", 30000)),
+        # 100% owner burn (no non-owner miner weights).
+        _vec(28, "copier", (0, "owner", 65535)),
+        # Wrong validator UID on the vector.
+        _vec(999, "copier", (1, "miner", 65535)),
+        # Duplicate destination hotkey in vector.
+        _vec(28, "copier", (1, "miner", 65535), (1, "miner", 65535)),
+    ],
+    ids=[
+        "uniform-tie",
+        "lagging-other-miner",
+        "owner-burn-only",
+        "wrong-uid",
+        "dup-dest",
+    ],
+)
+def test_non_corroborating_external_vectors_are_rejected(
+    copier_vector: ChainWeightVector,
+) -> None:
+    stake = (
+        VotingStake(0, "v1", 40000, True, True),
+        VotingStake(28, "copier", 25535, True, True),
+    )
+    payout = replace(receipt(), vectors=(copier_vector,))
+    decision = evaluate_winner_payout(
+        receipt=payout, stake=stake, backings=(backing("v1", A),)
+    )
+    assert decision.agent_id is None
+    assert decision.blocked_reason == "insufficient_attributed_stake"
+
+
+def test_corroboration_tie_non_maximal_and_dup_vectors() -> None:
+    stake = (
+        VotingStake(0, "v1", 40000, True, True),
+        VotingStake(28, "copier", 25535, True, True),
+    )
+    tied = replace(
+        receipt(),
+        earnings=(ChainMinerEarning(1, "miner", 50), ChainMinerEarning(2, "tail", 50)),
+        vectors=(_vec(28, "copier", (1, "miner", 65535), (2, "tail", 65535)),),
+    )
+    decision = evaluate_winner_payout(
+        receipt=tied, stake=stake, backings=(backing("v1", A),)
+    )
+    assert decision.agent_id == A
+    assert decision.corroborated_hotkeys == ("copier",)
+
+    non_maximal = replace(
+        receipt(),
+        earnings=(ChainMinerEarning(1, "miner", 10), ChainMinerEarning(2, "tail", 90)),
+        vectors=(_vec(28, "copier", (1, "miner", 65535)),),
+    )
+    assert (
+        evaluate_winner_payout(
+            receipt=non_maximal, stake=stake, backings=(backing("v1", A),)
+        ).blocked_reason
+        == "winner_did_not_receive_maximal_miner_payout"
+    )
+
+    dup_vectors = replace(
+        receipt(),
+        vectors=(
+            _vec(28, "copier", (1, "miner", 65535)),
+            _vec(28, "copier", (1, "miner", 65535)),
+        ),
+    )
+    assert (
+        evaluate_winner_payout(
+            receipt=dup_vectors, stake=stake, backings=(backing("v1", A),)
+        ).blocked_reason
+        == "ambiguous_validator_vector"
     )
 
 

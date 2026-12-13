@@ -207,3 +207,208 @@ async def test_unsafe_provider_text_never_reaches_the_operator_surface(
     group = _one(_groups(response.json(), 60, "chat"), failed=3)
     assert group["upstream_route"] is None
     assert group["route_basis"] == "unrecognized"
+
+
+async def test_seed_chat_and_decision_rows_classify_truthfully_without_500(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """``seed_chat`` (miner-billed Ditto Router and platform-billed OpenRouter)
+    and ``decision`` rows in ``inference_requests`` return 200 with accurate
+    gateway, route_basis, lane totals, share_of_settled_calls, and burst rows.
+    """
+    from ditto.api_models.inference_concurrency_settings import (
+        DEFAULT_DECISION_GLOBAL_CONCURRENCY,
+        DEFAULT_SEED_GLOBAL_CONCURRENCY,
+    )
+
+    _install(app, session_maker)
+    now = datetime.now(UTC)
+    recent = now - timedelta(seconds=20)
+    seed_model = "z-ai/glm-5.3-flash"
+    async with session_maker() as session, session.begin():
+        grant = await _grant(session, now, validator_hotkey="validator-seed")
+        session.add_all(
+            [
+                # Miner-billed seed_chat via Ditto Router: 2 completed, 1 402, 2 429s
+                *_rows(
+                    grant,
+                    count=2,
+                    started_at=recent,
+                    status="completed",
+                    kind="seed_chat",
+                    model=seed_model,
+                    upstream_provider="ditto-router",
+                    openrouter_attempts=0,
+                    held_for=timedelta(seconds=2),
+                ),
+                *_rows(
+                    grant,
+                    count=1,
+                    started_at=recent,
+                    status="failed",
+                    kind="seed_chat",
+                    model=seed_model,
+                    upstream_provider="ditto-router",
+                    terminal_error_code="ditto_router_payment_required",
+                    openrouter_attempts=0,
+                    held_for=timedelta(seconds=1),
+                ),
+                *_rows(
+                    grant,
+                    count=2,
+                    started_at=recent,
+                    status="failed",
+                    kind="seed_chat",
+                    model=seed_model,
+                    upstream_provider="ditto-router",
+                    terminal_error_code="upstream_http_429",
+                    openrouter_attempts=0,
+                    held_for=timedelta(seconds=1),
+                ),
+                # Platform-billed seed_chat via OpenRouter: 3 ok, 1 429, 1 timeout
+                *_rows(
+                    grant,
+                    count=3,
+                    started_at=recent,
+                    status="completed",
+                    kind="seed_chat",
+                    model=seed_model,
+                    upstream_provider="DeepInfra",
+                    openrouter_attempts=1,
+                    fallback_phase=0,
+                    held_for=timedelta(seconds=2),
+                ),
+                *_rows(
+                    grant,
+                    count=1,
+                    started_at=recent,
+                    status="failed",
+                    kind="seed_chat",
+                    model=seed_model,
+                    upstream_provider="DeepInfra",
+                    terminal_error_code="upstream_http_429",
+                    openrouter_attempts=2,
+                    fallback_phase=0,
+                    held_for=timedelta(seconds=1),
+                ),
+                *_rows(
+                    grant,
+                    count=1,
+                    started_at=recent,
+                    status="failed",
+                    kind="seed_chat",
+                    model=seed_model,
+                    upstream_provider=None,
+                    terminal_error_code="provider_timeout",
+                    openrouter_attempts=1,
+                    fallback_phase=1,
+                    held_for=timedelta(seconds=1),
+                ),
+                # In-flight seed_chat row: counted in lane totals, excluded from groups
+                *_rows(
+                    grant,
+                    count=1,
+                    started_at=recent,
+                    status="started",
+                    kind="seed_chat",
+                    model=seed_model,
+                    openrouter_attempts=0,
+                ),
+                # Decision lane row: configured route_basis and openrouter gateway
+                *_rows(
+                    grant,
+                    count=1,
+                    started_at=recent,
+                    status="completed",
+                    kind="decision",
+                    model="typesafe/jev-1.14",
+                    upstream_provider="System One",
+                    openrouter_attempts=0,
+                    held_for=timedelta(seconds=1),
+                ),
+            ]
+        )
+
+    response = await client.get(_PATH, headers=_HEADERS)
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    # Lane totals include seed_chat and decision alongside core chat/embedding.
+    seed_lane = _lane(body, 60, "seed_chat")
+    assert seed_lane["calls"] == 11
+    assert seed_lane["settled"] == 10
+    assert seed_lane["completed"] == 5
+    assert seed_lane["failed"] == 5
+    assert seed_lane["in_flight"] == 1
+    assert seed_lane["rate_limited_failures"] == 3
+    assert seed_lane["failure_share"] == 0.5
+    assert seed_lane["groups_total"] == 6
+    assert seed_lane["groups_returned"] == 6
+
+    seed_groups = _groups(body, 60, "seed_chat")
+    router_ok = _one(seed_groups, gateway="ditto-router", completed=2)
+    assert router_ok["upstream_route"] is None
+    assert router_ok["route_basis"] == "router_internal"
+    assert router_ok["openrouter_attempts_max"] == 0
+    assert router_ok["share_of_settled_calls"] == 0.2
+
+    router_402 = _one(
+        seed_groups,
+        gateway="ditto-router",
+        terminal_error_code="ditto_router_payment_required",
+    )
+    assert router_402["upstream_http_status"] is None
+    assert router_402["route_basis"] == "router_internal"
+
+    router_429 = _one(
+        seed_groups,
+        gateway="ditto-router",
+        terminal_error_code="upstream_http_429",
+    )
+    assert router_429["upstream_http_status"] == 429
+    assert router_429["failed"] == 2
+
+    or_ok = _one(seed_groups, gateway="openrouter", completed=3)
+    assert or_ok["upstream_route"] == "DeepInfra"
+    assert or_ok["route_basis"] == "confirmed_selected"
+    assert or_ok["share_of_settled_calls"] == 0.3
+
+    or_429 = _one(
+        seed_groups,
+        gateway="openrouter",
+        terminal_error_code="upstream_http_429",
+    )
+    assert or_429["upstream_route"] == "DeepInfra"
+    assert or_429["route_basis"] == "last_attempted"
+    assert or_429["upstream_http_status"] == 429
+    assert or_429["openrouter_attempts_max"] == 2
+
+    reliable_timeout = _one(
+        seed_groups, gateway="reliable", terminal_error_code="provider_timeout"
+    )
+    assert reliable_timeout["upstream_route"] is None
+    assert reliable_timeout["route_basis"] == "unknown"
+
+    decision_group = _one(_groups(body, 60, "decision"), completed=1)
+    assert decision_group["gateway"] == "openrouter"
+    assert decision_group["upstream_route"] == "System One"
+    assert decision_group["route_basis"] == "configured"
+    assert decision_group["share_of_settled_calls"] == 1.0
+
+    # Rate-limit bursts report seed_chat and decision using their own limits.
+    seed_burst = _burst(body, "seed_chat")
+    assert seed_burst["rate_limited_failures"] == 3
+    assert seed_burst["global_concurrency_limit"] == DEFAULT_SEED_GLOBAL_CONCURRENCY
+    assert seed_burst["active"] is False
+    assert seed_burst["tickets_total"] == 1
+    assert seed_burst["tickets"][0]["validator_hotkey"] == "validator-seed"
+    assert seed_burst["tickets"][0]["rate_limited_failures"] == 3
+
+    decision_burst = _burst(body, "decision")
+    assert (
+        decision_burst["global_concurrency_limit"]
+        == DEFAULT_DECISION_GLOBAL_CONCURRENCY
+    )
+    assert decision_burst["rate_limited_failures"] == 0

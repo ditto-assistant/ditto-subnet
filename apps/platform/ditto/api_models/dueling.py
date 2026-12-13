@@ -347,8 +347,13 @@ class DuelingSliceView(DuelingModel):
     columns: list[dict] | None
     error: str | None
     scorer_version: str | None
+    requested_by: str | None = None
+    """Priority tier / origin of the slice reservation (e.g. ``season_duel``,
+    ``lease_priority``, ``lease``, ``prewarm``)."""
     created_at: datetime
     first_leased_at: datetime | None
+    lease_expires_at: datetime | None = None
+    """When an in-flight scorer lease expires, if currently leased."""
     ready_at: datetime | None
     failed_at: datetime | None
     latency_seconds: float | None
@@ -425,8 +430,23 @@ class AdminDuelingSliceRetryRequest(BaseModel):
 # --- public reveal and generator source release -----------------------------
 
 GeneratorSourceReleaseStatus = Literal[
-    "waiting_close", "waiting_reveal", "embargoed", "due", "withheld", "released"
+    "waiting_close",
+    "waiting_reveal",
+    "held",
+    "embargoed",
+    "due",
+    "withheld",
+    "released",
 ]
+"""``held``: paid but neither clock runs, because the generator is now rejected
+or copy-held (and any pinning season has not revealed)."""
+
+GeneratorSourceReleaseReason = Literal["pinned", "paid", "pinned_and_paid"]
+"""Why a source release row exists: the generator held a dueling column
+(pinned), earned generator weight (paid), or both."""
+
+GeneratorSourceReleaseBasis = Literal["pinned", "paid", "notice"]
+"""Which clock set ``release_at`` (the earlier one; pinned on a tie)."""
 
 
 class PublicDuelingPin(DuelingModel):
@@ -453,7 +473,7 @@ class PublicDuelingPins(DuelingModel):
 
 
 class PublicGeneratorSource(DuelingModel):
-    """Where one pinned generator's exact source stands."""
+    """Where one paid or pinned generator's exact source stands."""
 
     submission_id: UUID
     miner_hotkey: str
@@ -461,16 +481,45 @@ class PublicGeneratorSource(DuelingModel):
     tree_sha256: str
     source_sha256: str
     public_default: bool
+    release_reason: GeneratorSourceReleaseReason | None = None
+    """Why its source is released: ``pinned`` (held a dueling column in a
+    revealed season), ``paid`` (earned generator weight), or both. Null for
+    the public default generator. A pin in a season that has not revealed is
+    not shown."""
+    release_basis: GeneratorSourceReleaseBasis | None = None
+    """Which clock set ``release_at``: ``pinned``, ``paid``, or ``notice``
+    (the countdown had not yet run a full embargo when the others came due)."""
+    first_paid_at: datetime | None = None
+    """The first ledger epoch that paid it generator weight."""
+    pinned_release_at: datetime | None = None
+    """``max(first pinning season's reveal, its close + embargo_hours)``."""
+    paid_release_at: datetime | None = None
+    """``first_paid_at + embargo_hours``; null while the generator is
+    rejected or copy-held."""
+    notice_release_at: datetime | None = None
+    """``embargo_hours`` after this countdown first became visible; shown
+    when it is the binding clock."""
     release_at: datetime | None = None
-    """``max(first pinning season's reveal, first pinning season's close +
-    embargo_hours)``; null while the first pinning season is still open or
-    unrevealed."""
+    """The effective release time: the earlier of ``pinned_release_at`` and
+    ``paid_release_at``, but never before the notice clock (no source goes
+    public less than ``embargo_hours`` after its countdown first appeared).
+    The archive becomes downloadable on the next season tick at or after it."""
     released_at: datetime | None = None
     available: bool
     """Whether ``archive_path`` serves the archive now."""
     archive_path: str
     scorer_version: str | None = None
     """The challenge-scorer revision that built it for its first season."""
+
+
+class PublicGeneratorSourceList(DuelingModel):
+    """Every paid or pinned generator with a public release clock, soonest
+    release first (released ones last, newest release first)."""
+
+    total: int
+    offset: int
+    limit: int
+    sources: list[PublicGeneratorSource]
 
 
 class PublicDuelingSeason(DuelingModel):
@@ -528,13 +577,24 @@ class GeneratorSourceReleaseView(DuelingModel):
     owner_key: str
     tree_sha256: str
     source_sha256: str
-    bench_version: int
-    first_season_id: UUID
-    last_season_id: UUID
+    release_reason: GeneratorSourceReleaseReason = "pinned"
+    release_basis: GeneratorSourceReleaseBasis | None = None
+    bench_version: int | None
+    """Bench version of the first pinning season; null when only paid."""
+    first_season_id: UUID | None
+    last_season_id: UUID | None
     seasons: int
     first_closed_at: datetime | None
     first_revealed_at: datetime | None = None
     last_revealed_at: datetime | None
+    first_paid_at: datetime | None = None
+    first_paid_round_index: int | None = None
+    pinned_release_at: datetime | None = None
+    paid_release_at: datetime | None = None
+    notice_release_at: datetime | None = None
+    """``created_at + embargo_hours``: ``release_at`` is never earlier."""
+    created_at: datetime | None = None
+    """When this row (the public countdown) first existed."""
     embargo_hours: int
     disclosure: str
     release_at: datetime | None
@@ -544,7 +604,33 @@ class GeneratorSourceReleaseView(DuelingModel):
     updated_at: datetime
 
 
+class GeneratorPaymentReplayView(DuelingModel):
+    """How far the generator payment replay (``first_paid_at``) has got.
+
+    Each season tick replays only the ledger epoch pins after
+    ``processed_through``; the whole history is replayed once at first run
+    (``initial``) and again only when data at or before the watermark changes
+    (``history_changed``).
+    """
+
+    processed_through: datetime | None = None
+    """``pinned_at`` of the latest ledger epoch pin replayed."""
+    paying_pins: int = 0
+    """Paying pins replayed since the last full replay, that one included."""
+    full_replays: int = 0
+    last_full_replay_at: datetime | None = None
+    last_full_replay_reason: Literal["initial", "history_changed"] | None = None
+    last_full_replay_pins: int | None = None
+    last_full_replay_ms: int | None = None
+    last_advanced_at: datetime | None = None
+    """The last tick that replayed anything (full or new pins)."""
+    last_advance_pins: int | None = None
+    last_advance_ms: int | None = None
+
+
 class AdminGeneratorSourceReleasesResponse(DuelingModel):
     items: list[GeneratorSourceReleaseView]
     counts: dict[str, int] = Field(default_factory=dict)
     """Rows by status across the whole table."""
+    payment_replay: GeneratorPaymentReplayView | None = None
+    """The payment replay watermark; null before its first tick."""

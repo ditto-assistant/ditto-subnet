@@ -108,6 +108,7 @@ GENERATOR_RANK_SHARES = (0.40, 0.25, 0.15, 0.12, 0.08)
 # ``docs/research/cpm/competition-v1.md`` section 5.2). Inert: the track ships
 # SHADOW and not weight-eligible.
 MODEL_CONTEXT_RANK_SHARES = (0.50, 0.20, 0.13, 0.10, 0.07)
+MODEL_TRAINING_RANK_SHARES = (0.50, 0.20, 0.13, 0.10, 0.07)
 _CODING_EXECUTOR_PRIVATE_NETWORKS = tuple(
     ip_network(value) for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 )
@@ -601,6 +602,20 @@ class ValidatorConfig:
     changes no chain output while the track is shadow: a failed or disabled
     read folds an empty ledger."""
 
+    model_training_track_state: str = "shadow"
+    """Lifecycle state of the model_training (Data + Methodology + Weights)
+    track. Ships ``shadow`` at 0 bps."""
+
+    model_training_weight_eligible: bool = False
+    """Whether model_training may contribute emissions. ``False`` in shadow."""
+
+    model_training_rank_shares: tuple[float, ...] = MODEL_TRAINING_RANK_SHARES
+    """Fallback payout curve when the ledger serves no usable ``rank_shares``."""
+
+    model_training_ledger_read_enabled: bool = True
+    """Whether the worker reads ``GET /scoring/model-training-ledger``
+    (``VALIDATOR_MODEL_TRAINING_LEDGER_READ_ENABLED``, default on)."""
+
     def __post_init__(self) -> None:
         """Fail loud at boot on a genuinely misconfigured router split.
 
@@ -655,6 +670,23 @@ class ValidatorConfig:
                 "model_context_weight_eligible requires "
                 "model_context_ledger_read_enabled; unset "
                 "VALIDATOR_MODEL_CONTEXT_LEDGER_READ_ENABLED (default true)"
+            )
+        if not self.model_training_rank_shares or any(
+            not math.isfinite(share) or share <= 0.0
+            for share in self.model_training_rank_shares
+        ):
+            raise ValidatorConfigError(
+                "model_training_rank_shares must be non-empty finite positive "
+                f"values, got {self.model_training_rank_shares!r}"
+            )
+        if (
+            self.model_training_weight_eligible
+            and not self.model_training_ledger_read_enabled
+        ):
+            raise ValidatorConfigError(
+                "model_training_weight_eligible requires "
+                "model_training_ledger_read_enabled; unset "
+                "VALIDATOR_MODEL_TRAINING_LEDGER_READ_ENABLED (default true)"
             )
 
     def signing_source_present(self) -> bool:
@@ -987,6 +1019,12 @@ def parse_validator_config_from_env() -> ValidatorConfig:
         model_context_ledger_read_enabled=(
             os.environ.get(
                 "VALIDATOR_MODEL_CONTEXT_LEDGER_READ_ENABLED", "true"
+            ).lower()
+            in _truthy
+        ),
+        model_training_ledger_read_enabled=(
+            os.environ.get(
+                "VALIDATOR_MODEL_TRAINING_LEDGER_READ_ENABLED", "true"
             ).lower()
             in _truthy
         ),

@@ -1536,3 +1536,235 @@ async def test_canonical_lease_skips_an_agent_live_at_another_version(
         )
         assert other is not None
         assert other.agent_id == agent_id
+
+
+async def test_issue_ticket_empty_queue_skips_priority_floors_and_fleet_reads(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty-queue polls must fast-exit before ledger/floor/fleet reads.
+
+    ``issue_ticket`` runs inside the global rollout-dispatch lock; computing
+    priority floors (full ledger + ranking fold) or scanning fleet heartbeats
+    when ``eligible_candidates()`` has zero matching rows stalls the allocator
+    on every idle poll.
+    """
+    import ditto.db.queries.tickets as tickets_mod
+
+    # Seed finalized history so a real ledger exists in the DB, with no
+    # eligible EVALUATING candidate for this validator.
+    await _seed_scored(session)
+
+    async def _fail_if_called(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError(
+            "expensive read must not run when candidate queue is empty"
+        )
+
+    monkeypatch.setattr(tickets_mod, "get_score_priority_floors", _fail_if_called)
+    monkeypatch.setattr(tickets_mod, "queue_score_season_scope", _fail_if_called)
+    monkeypatch.setattr(
+        tickets_mod, "quorum_capable_validator_hotkeys", _fail_if_called
+    )
+    monkeypatch.setattr(tickets_mod, "dueling_slice_states_for_agents", _fail_if_called)
+
+    # 1. Truly empty EVALUATING queue (ordinary, completion_first, and dueling
+    #    only_ready_dueling_slices).
+    async with session.begin():
+        assert (
+            await issue_ticket(
+                session,
+                validator_hotkey="5IdleEmpty",
+                now=_NOW,
+                ttl=_TTL,
+                bench_version=_BENCH,
+                artifact_mode="screened_only",
+            )
+            is None
+        )
+        assert (
+            await issue_ticket(
+                session,
+                validator_hotkey="5IdleEmpty",
+                now=_NOW,
+                ttl=_TTL,
+                bench_version=_BENCH,
+                artifact_mode="screened_only",
+                completion_first=True,
+            )
+            is None
+        )
+        assert (
+            await issue_ticket(
+                session,
+                validator_hotkey="5IdleEmpty",
+                now=_NOW,
+                ttl=_TTL,
+                bench_version=16,
+                artifact_mode="screened_only",
+                only_ready_dueling_slices=True,
+            )
+            is None
+        )
+
+    # 2. One EVALUATING agent exists, but this validator already scored it
+    #    (excluded by ``already_mine``). Ordinary issuance must still fast-exit
+    #    before touching priority floors or fleet reads.
+    scored_by_me = await _seed_evaluating(session, name="already-scored-by-me")
+    async with session.begin():
+        session.add(
+            ValidatorTicket(
+                agent_id=scored_by_me,
+                validator_hotkey="5IdleEmpty",
+                slot_id="slot-0",
+                status=TicketStatus.SCORED,
+                purpose=TicketPurpose.CANONICAL_QUORUM,
+                purpose_revision=1,
+                issued_at=_NOW - timedelta(hours=1),
+                deadline=_NOW - timedelta(minutes=30),
+                bench_version=_BENCH,
+                attempt_count=1,
+            )
+        )
+    async with session.begin():
+        assert (
+            await issue_ticket(
+                session,
+                validator_hotkey="5IdleEmpty",
+                now=_NOW,
+                ttl=_TTL,
+                bench_version=_BENCH,
+                artifact_mode="screened_only",
+            )
+            is None
+        )
+
+
+async def test_issue_ticket_nonempty_queue_runs_floors_and_preserves_modes(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When an eligible candidate exists, floors, ordering, completion_first,
+    and only_ready_dueling_slices still execute identically."""
+    import ditto.db.queries.tickets as tickets_mod
+
+    floor_calls: list[int | None] = []
+    capable_calls: list[int | None] = []
+    orig_floors = tickets_mod.get_score_priority_floors
+    orig_capable = tickets_mod.quorum_capable_validator_hotkeys
+
+    async def _spy_floors(
+        *args: object, **kwargs: object
+    ) -> tuple[float | None, float | None]:
+        floor_calls.append(kwargs.get("bench_version"))  # type: ignore[arg-type]
+        return await orig_floors(*args, **kwargs)  # type: ignore[arg-type]
+
+    async def _spy_capable(*args: object, **kwargs: object) -> set[str]:
+        capable_calls.append(kwargs.get("bench_version"))  # type: ignore[arg-type]
+        return await orig_capable(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(tickets_mod, "get_score_priority_floors", _spy_floors)
+    monkeypatch.setattr(tickets_mod, "quorum_capable_validator_hotkeys", _spy_capable)
+
+    older = await _seed_evaluating(
+        session, created_at=_NOW - timedelta(minutes=10), name="older"
+    )
+    newer = await _seed_evaluating(
+        session, created_at=_NOW - timedelta(minutes=5), name="newer"
+    )
+
+    # Ordinary mode: computes priority floors and capable fleet, serves older.
+    async with session.begin():
+        ticket = await issue_ticket(
+            session,
+            validator_hotkey="5ValOrdinary",
+            now=_NOW,
+            ttl=_TTL,
+            bench_version=_BENCH,
+            artifact_mode="screened_only",
+        )
+    assert ticket is not None
+    assert ticket.agent_id == older
+    assert floor_calls == [_BENCH]
+    assert capable_calls == [_BENCH]
+
+    # completion_first mode: skips get_score_priority_floors, walks past
+    # ``older`` (already held by this validator via same_validator_blocking_status)
+    # and leases ``newer`` on a second slot.
+    floor_calls.clear()
+    capable_calls.clear()
+    async with session.begin():
+        second = await issue_ticket(
+            session,
+            validator_hotkey="5ValOrdinary",
+            slot_id="slot-1",
+            now=_NOW,
+            ttl=_TTL,
+            bench_version=_BENCH,
+            artifact_mode="screened_only",
+            completion_first=True,
+        )
+    assert second is not None
+    assert second.agent_id == newer
+    assert floor_calls == []
+    assert capable_calls == [_BENCH]
+
+    # Dueling v16 with only_ready_dueling_slices=True: probes slice states when
+    # a candidate exists, returning None if none are ready and issuing the
+    # ready candidate once one is ready.
+    dueling_a = await _seed_evaluating(
+        session,
+        created_at=_NOW - timedelta(minutes=2),
+        name="dueling-a",
+        dataset_version=16,
+    )
+    dueling_b = await _seed_evaluating(
+        session,
+        created_at=_NOW - timedelta(minutes=1),
+        name="dueling-b",
+        dataset_version=16,
+    )
+    slice_states: tuple[set[UUID], set[UUID]] = (set(), {dueling_a, dueling_b})
+    slice_probe_calls: list[list[UUID]] = []
+
+    async def _fake_slice_states(
+        _session: AsyncSession,
+        *,
+        bench_version: int,
+        validator_hotkey: str,
+        agent_ids: list[UUID],
+    ) -> tuple[set[UUID], set[UUID]]:
+        assert bench_version == 16
+        assert validator_hotkey == "5ValDueling"
+        slice_probe_calls.append(list(agent_ids))
+        return slice_states
+
+    monkeypatch.setattr(
+        tickets_mod, "dueling_slice_states_for_agents", _fake_slice_states
+    )
+
+    async with session.begin():
+        none_ready = await issue_ticket(
+            session,
+            validator_hotkey="5ValDueling",
+            now=_NOW,
+            ttl=_TTL,
+            bench_version=16,
+            artifact_mode="screened_only",
+            only_ready_dueling_slices=True,
+        )
+    assert none_ready is None
+    assert len(slice_probe_calls) == 1
+    assert set(slice_probe_calls[0]) == {dueling_a, dueling_b}
+
+    slice_states = ({dueling_b}, {dueling_a})
+    async with session.begin():
+        ready_ticket = await issue_ticket(
+            session,
+            validator_hotkey="5ValDueling",
+            now=_NOW,
+            ttl=_TTL,
+            bench_version=16,
+            artifact_mode="screened_only",
+            only_ready_dueling_slices=True,
+        )
+    assert ready_ticket is not None
+    assert ready_ticket.agent_id == dueling_b
+    assert len(slice_probe_calls) == 2

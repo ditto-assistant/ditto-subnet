@@ -40,6 +40,39 @@ describe("completed winner earnings source release", () => {
       detail: expect.stringContaining("48-hour privacy window"),
     });
   });
+  it("says the pipeline paused instead of implying a broken promise (#2704)", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-09-17T12:00:00Z"));
+    const paused = artifactReleaseCopy({
+      status: "embargoed",
+      embargo_hours: 48,
+      pipeline_paused: true,
+      pipeline_paused_since: "2026-09-17T09:00:00Z",
+    });
+    expect(paused).toMatchObject({ state: "paused", label: "Release pipeline paused" });
+    expect(paused?.detail).toContain(
+      "pipeline that confirms winner emissions has paused (last advanced 3h ago)",
+    );
+    expect(paused?.detail).toContain("48-hour privacy window");
+    // The activity table's stage note surfaces the stall, not only the card.
+    expect(
+      artifactReleaseNote({ status: "embargoed", embargo_hours: 48, pipeline_paused: true }),
+    ).toEqual({ state: "paused", text: "Release pipeline paused" });
+    expect(artifactReleaseNote({ status: "embargoed", embargo_hours: 48 })).toBeNull();
+    // An earned release is past the stage the pipeline gates: no pause copy.
+    expect(
+      artifactReleaseCopy({
+        status: "embargoed",
+        emission_confirmed_at: "2026-09-17T12:00:00Z",
+        available_at: "2026-09-19T12:00:00Z",
+        embargo_hours: 48,
+        pipeline_paused: true,
+      })?.label,
+    ).toBe("Pending disclosure");
+    expect(artifactReleaseCopy({ status: "embargoed", embargo_hours: 48 })?.label).toBe(
+      "Awaiting winner earnings",
+    );
+  });
   it("shows the authoritative 48-hour deadline after completed winner earnings", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-17T12:00:00Z"));

@@ -62,7 +62,10 @@ _TEXT_TERMS = ("title", "scope", "public_interfaces", "acceptance_evidence")
 
 
 def publication_refusals(
-    terms: BountyTerms, *, live_funding_enabled: bool = False
+    terms: BountyTerms,
+    *,
+    live_funding_enabled: bool = False,
+    bounty_credits_enabled: bool = False,
 ) -> list[str]:
     """Every reason these terms cannot be published; empty when they can.
 
@@ -72,8 +75,20 @@ def publication_refusals(
     refusals: list[str] = []
     if terms.entry_fee_alpha_rao <= 0:
         refusals.append("the entry fee must be a positive alpha amount")
-    if terms.reward_pool_alpha_rao <= 0:
-        refusals.append("the reward pool must be a positive alpha amount")
+    if terms.payout_asset == "alpha":
+        if terms.reward_pool_alpha_rao <= 0:
+            refusals.append("the reward pool must be a positive alpha amount")
+        if terms.reward_pool_credits is not None:
+            refusals.append(
+                "reward_pool_credits must be omitted when payout_asset is alpha"
+            )
+    elif terms.payout_asset == "ditto_credits":
+        if terms.reward_pool_credits is None or terms.reward_pool_credits <= 0:
+            refusals.append("the reward pool must be a positive Ditto credits amount")
+        if terms.reward_pool_alpha_rao != 0:
+            refusals.append(
+                "reward_pool_alpha_rao must be 0 when payout_asset is ditto_credits"
+            )
     if terms.attempts_per_round != BOUNTY_ATTEMPTS_PER_ROUND:
         refusals.append(
             f"bounties have exactly {BOUNTY_ATTEMPTS_PER_ROUND} paid slots per round"
@@ -88,6 +103,11 @@ def publication_refusals(
             refusals.append(
                 "live funding requires proof-backed operator identity "
                 "(BACKROOM_PLATFORM_OPERATOR_PROOF_SECRET)"
+            )
+        if terms.payout_asset == "ditto_credits" and not bounty_credits_enabled:
+            refusals.append(
+                "live Ditto credits bounty payouts are not enabled "
+                "(DITTO_BOUNTY_CREDITS_ENABLED)"
             )
     if terms.fee_escrow_coldkey == terms.fee_escrow_hotkey:
         refusals.append("the fee escrow coldkey and hotkey must be different keys")
@@ -149,13 +169,16 @@ async def preview_revision(
     body: BountyPublishPreviewRequest,
     *,
     live_funding_enabled: bool = False,
+    bounty_credits_enabled: bool = False,
 ) -> BountyPublishPreview:
     """The exact digest and confirmation phrase for publishing ``body``."""
     bounty, current = await _bounty_and_revision(
         session, repo=body.repo, issue=body.issue
     )
     refusals = publication_refusals(
-        body.terms, live_funding_enabled=live_funding_enabled
+        body.terms,
+        live_funding_enabled=live_funding_enabled,
+        bounty_credits_enabled=bounty_credits_enabled,
     )
     if bounty is not None and (
         refusal := await _reviewer_claim_refusal(
@@ -190,6 +213,7 @@ async def publish_revision(
     *,
     actor: str,
     live_funding_enabled: bool = False,
+    bounty_credits_enabled: bool = False,
 ) -> BountyRevisionView:
     """Append revision ``expected_revision + 1``; the first one opens round 1."""
     reviewer_actor = body.reviewer_actor.strip()
@@ -198,7 +222,9 @@ async def publish_revision(
     if not body.reason.strip():
         raise HTTPException(400, "reason must not be blank")
     refusals = publication_refusals(
-        body.terms, live_funding_enabled=live_funding_enabled
+        body.terms,
+        live_funding_enabled=live_funding_enabled,
+        bounty_credits_enabled=bounty_credits_enabled,
     )
     if refusals:
         raise HTTPException(409, "; ".join(refusals))
@@ -254,6 +280,8 @@ async def publish_revision(
             reviewer_login=terms.reviewer_login,
             entry_fee_alpha_rao=terms.entry_fee_alpha_rao,
             reward_pool_alpha_rao=terms.reward_pool_alpha_rao,
+            payout_asset=terms.payout_asset,
+            reward_pool_credits=terms.reward_pool_credits,
             attempts_per_round=terms.attempts_per_round,
             delivery_days=terms.delivery_days,
             review_days=terms.review_days,
@@ -345,6 +373,8 @@ def terms_of(row: BountyRevision) -> BountyTerms:
         reviewer_login=row.reviewer_login,
         entry_fee_alpha_rao=row.entry_fee_alpha_rao,
         reward_pool_alpha_rao=row.reward_pool_alpha_rao,
+        payout_asset=row.payout_asset,  # type: ignore[arg-type]
+        reward_pool_credits=row.reward_pool_credits,
         attempts_per_round=row.attempts_per_round,
         delivery_days=row.delivery_days,
         review_days=row.review_days,
@@ -383,6 +413,8 @@ _SUMMARY_COLUMNS = (
     BountyRevision.spec_digest,
     BountyRevision.entry_fee_alpha_rao,
     BountyRevision.reward_pool_alpha_rao,
+    BountyRevision.payout_asset,
+    BountyRevision.reward_pool_credits,
     BountyRevision.delivery_days,
     BountyRevision.review_days,
     BountyRevision.reviewer_login,
@@ -400,8 +432,9 @@ def _summary(
     paused: bool,
     statuses: Counter[str],
     overdue: int,
-    awarded: int,
+    awarded: tuple[int, int],
 ) -> BountySummary:
+    awarded_alpha, awarded_credits = awarded
     return BountySummary(
         bounty_id=bounty.bounty_id,
         repo=bounty.repo,
@@ -411,6 +444,8 @@ def _summary(
         spec_digest=current.spec_digest,
         entry_fee_alpha_rao=current.entry_fee_alpha_rao,
         reward_pool_alpha_rao=current.reward_pool_alpha_rao,
+        payout_asset=current.payout_asset,  # type: ignore[arg-type]
+        reward_pool_credits=current.reward_pool_credits,
         delivery_days=current.delivery_days,
         review_days=current.review_days,
         reviewer_login=current.reviewer_login,
@@ -419,7 +454,8 @@ def _summary(
         claims_paused=paused,
         slots=_slot_counts(statuses),
         reviews_overdue=overdue,
-        awarded_alpha_rao=awarded,
+        awarded_alpha_rao=awarded_alpha,
+        awarded_credits=awarded_credits,
         published_at=published_at,
         updated_at=current.published_at,
     )
@@ -523,21 +559,30 @@ async def board(
             paused=paused.get(bounty.bounty_id, False),
             statuses=statuses.get(bounty.bounty_id, Counter()),
             overdue=overdue[bounty.bounty_id],
-            awarded=awarded.get(bounty.bounty_id, 0),
+            awarded=awarded.get(bounty.bounty_id, (0, 0)),
         )
         for bounty in bounties
     ]
     return BountyBoardPage(items=items, total=total, limit=limit, offset=offset)
 
 
-async def _awarded(session: AsyncSession, ids: list[UUID]) -> dict[UUID, int]:
-    """Each bounty's recorded awards, which never exceed its reward pool."""
+async def _awarded(
+    session: AsyncSession, ids: list[UUID]
+) -> dict[UUID, tuple[int, int]]:
+    """Each bounty's recorded awards (alpha rao, credits)."""
     rows = await session.execute(
-        select(BountyObligation.bounty_id, func.sum(BountyObligation.amount_alpha_rao))
+        select(
+            BountyObligation.bounty_id,
+            func.coalesce(func.sum(BountyObligation.amount_alpha_rao), 0),
+            func.coalesce(func.sum(BountyObligation.amount_credits), 0),
+        )
         .where(BountyObligation.bounty_id.in_(ids), BountyObligation.kind == "award")
         .group_by(BountyObligation.bounty_id)
     )
-    return {bounty_id: int(total) for bounty_id, total in rows.all()}
+    return {
+        bounty_id: (int(alpha_total), int(credits_total))
+        for bounty_id, alpha_total, credits_total in rows.all()
+    }
 
 
 async def _paused(session: AsyncSession, ids: list[UUID]) -> dict[UUID, bool]:
@@ -645,7 +690,7 @@ async def detail(session: AsyncSession, bounty_id: UUID) -> BountyDetail:
             paused=(await _paused(session, [bounty_id])).get(bounty_id, False),
             statuses=Counter(view.status for view in views),
             overdue=sum(view.review_overdue for view in views),
-            awarded=(await _awarded(session, [bounty_id])).get(bounty_id, 0),
+            awarded=(await _awarded(session, [bounty_id])).get(bounty_id, (0, 0)),
         ),
         revisions=[revision_view(row) for row in revisions],
         rounds=[

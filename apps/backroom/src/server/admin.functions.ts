@@ -144,6 +144,11 @@ import {
   fetchStuckSubmissions,
 } from './admin.service'
 import { updateSubmissionDepositAddressInputSchema } from '../lib/submission-deposit-address'
+import { setSubmissionFeeBuybackInputSchema } from '../lib/submission-fee-buyback.schemas'
+import {
+  fetchSubmissionFeeBuyback,
+  updateSubmissionFeeBuyback as updateSubmissionFeeBuybackService,
+} from './submission-fee-buyback.service'
 import { authMiddleware, sameOriginMiddleware, writeAuthMiddleware } from './auth.functions'
 
 export const listStuckSubmissions = createServerFn({ method: 'GET' })
@@ -239,6 +244,23 @@ export const setSubmissionDepositAddress = createServerFn({ method: 'POST' })
     setResponseHeader('Cache-Control', 'no-store')
     setResponseHeader('Vary', 'Cookie, Authorization')
     return updateSubmissionDepositAddressService(context.session.email, data)
+  })
+
+export const getSubmissionFeeBuybackControl = createServerFn({ method: 'GET' })
+  .middleware([authMiddleware])
+  .handler(() => {
+    setResponseHeader('Cache-Control', 'no-store')
+    setResponseHeader('Vary', 'Cookie, Authorization')
+    return fetchSubmissionFeeBuyback({ historyLimit: 20, receiptLimit: 25 })
+  })
+
+export const setSubmissionFeeBuybackControl = createServerFn({ method: 'POST' })
+  .middleware([writeAuthMiddleware, sameOriginMiddleware])
+  .validator(setSubmissionFeeBuybackInputSchema)
+  .handler(({ context, data }) => {
+    setResponseHeader('Cache-Control', 'no-store')
+    setResponseHeader('Vary', 'Cookie, Authorization')
+    return updateSubmissionFeeBuybackService(context.session.email, data)
   })
 
 export const listInferenceRoutes = createServerFn({ method: 'GET' })

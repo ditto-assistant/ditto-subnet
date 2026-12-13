@@ -767,7 +767,8 @@
 .artifact-release-state.available {
   color: var(--good);
 }
-.artifact-release-state.embargoed {
+.artifact-release-state.embargoed,
+.artifact-release-state.paused {
   color: var(--warn);
 }
 .artifact-release-state.under_review {
@@ -807,7 +808,8 @@
 .source-release-note.available {
   color: var(--good);
 }
-.source-release-note.embargoed {
+.source-release-note.embargoed,
+.source-release-note.paused {
   color: var(--warn);
 }
 .source-release-note.under_review {

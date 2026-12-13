@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from ditto.api_server.ath_review_queue_slo_config import (
     AthReviewQueueSloConfig,
     parse_ath_review_queue_slo_config_from_env,
 )
+from ditto.api_server.bounty_credits import DittoBountyCreditsConfig
 from ditto.api_server.datapipeline import (
     DataPipelineConfig,
     parse_data_pipeline_config_from_env,
@@ -37,6 +39,7 @@ from ditto.api_server.embedding import (
 )
 from ditto.api_server.errors import ApiServerConfigError
 from ditto.api_server.github_link import GithubLinkConfig
+from ditto.api_server.model_training_competition import DittoTrainingCreditsConfig
 from ditto.api_server.pricing import PricingConfig, parse_pricing_config_from_env
 from ditto.api_server.private_benchmark_preparation import (
     PrivatePreparationConfig,
@@ -81,6 +84,11 @@ MIN_CAPACITY_EVENT_RETENTION_DAYS = 7
 # floor keeps a typo from refusing every ordinary JSON request.
 DEFAULT_REQUEST_BODY_MAX_BYTES = 32 << 20
 MIN_REQUEST_BODY_MAX_BYTES = 1 << 20
+# Anonymous public reads admitted at once (SN-531). Normal dashboard traffic
+# runs 2-3 uncached reads at a time; the 30-connection prod pool keeps at least
+# 22 for validators, screeners, Backroom and health. Default on.
+DEFAULT_PUBLIC_READ_MAX_IN_FLIGHT = 8
+DEFAULT_PUBLIC_READ_QUEUE_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -510,6 +518,17 @@ class ApiServerConfig:
     runs and post results (``DITTO_MODEL_CONTEXT_SCORER_TOKEN``). Unset
     disables the scorer endpoints (503). Never logged."""
 
+    model_training_scorer_token: str | None = None
+    """Bearer token the trusted model_training GPU trainer/scorer presents to
+    lease runs and post results (``DITTO_MODEL_TRAINING_SCORER_TOKEN``). Unset
+    disables the scorer endpoints (503). Never logged."""
+
+    model_training_credits: DittoTrainingCreditsConfig = field(
+        default_factory=DittoTrainingCreditsConfig
+    )
+    """Live Ditto Credits admission fee billing adapter for model_training
+    (off by default; fails closed when unconfigured)."""
+
     ditto_link: DittoLinkConfig = field(
         default_factory=lambda: DittoLinkConfig(
             enabled=False,
@@ -536,6 +555,14 @@ class ApiServerConfig:
     live bounty award transfers (``DITTO_BOUNTY_AWARD_FUNDING_COLDKEY``).
     Refunds verify against each revision's ``fee_escrow_coldkey``; awards
     verify against this coldkey and fail closed when unset."""
+
+    bounty_credits: DittoBountyCreditsConfig = field(
+        default_factory=DittoBountyCreditsConfig
+    )
+    """Live Ditto credits bounty payout adapter settings (off by default).
+    Controlled by ``DITTO_BOUNTY_CREDITS_ENABLED``,
+    ``DITTO_BOUNTY_CREDITS_GRANT_URL``, and ``DITTO_BOUNTY_CREDITS_API_TOKEN``;
+    fails closed on dispatch when credentials or URL are unconfigured."""
 
     dashboard_enabled: bool = True
     """Serve the public dashboard SPA (``dashboard/index.html``) at ``/``.
@@ -605,6 +632,16 @@ class ApiServerConfig:
     retrieval, and public read routes (``DITTO_PUBLIC_RATE_LIMIT_PER_MINUTE``).
     ``0``, the default, installs no limiter. See
     :mod:`ditto.api_server.middleware.public_rate_limit`."""
+
+    public_read_max_in_flight: int = DEFAULT_PUBLIC_READ_MAX_IN_FLIGHT
+    """Concurrent uncached anonymous ``GET`` reads under ``/api/v1/public/`` and
+    ``/api/v1/generator/`` (``DITTO_PUBLIC_READ_MAX_IN_FLIGHT``). The applied
+    cap is also held to half the database pool. ``0`` disables the gate. See
+    :mod:`ditto.api_server.middleware.public_read_admission` (SN-531)."""
+
+    public_read_queue_seconds: float = DEFAULT_PUBLIC_READ_QUEUE_SECONDS
+    """How long a gated read may wait for a slot before it is answered ``503``
+    (``DITTO_PUBLIC_READ_QUEUE_SECONDS``)."""
 
     request_body_max_bytes: int = DEFAULT_REQUEST_BODY_MAX_BYTES
     """Byte cap on any request body without a tighter route cap
@@ -952,6 +989,33 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         )
 
     try:
+        public_read_max_in_flight = int(
+            os.environ.get(
+                "DITTO_PUBLIC_READ_MAX_IN_FLIGHT",
+                str(DEFAULT_PUBLIC_READ_MAX_IN_FLIGHT),
+            )
+        )
+        public_read_queue_seconds = float(
+            os.environ.get(
+                "DITTO_PUBLIC_READ_QUEUE_SECONDS",
+                str(DEFAULT_PUBLIC_READ_QUEUE_SECONDS),
+            )
+        )
+    except ValueError as error:
+        raise ApiServerConfigError(
+            "DITTO_PUBLIC_READ_MAX_IN_FLIGHT must be an integer and "
+            "DITTO_PUBLIC_READ_QUEUE_SECONDS a number"
+        ) from error
+    if public_read_max_in_flight < 0:
+        raise ApiServerConfigError(
+            "DITTO_PUBLIC_READ_MAX_IN_FLIGHT must be non-negative (0 disables)"
+        )
+    if not 0 <= public_read_queue_seconds <= 30:
+        raise ApiServerConfigError(
+            "DITTO_PUBLIC_READ_QUEUE_SECONDS must be between 0 and 30"
+        )
+
+    try:
         request_body_max_bytes = int(
             os.environ.get(
                 "DITTO_REQUEST_BODY_MAX_BYTES", str(DEFAULT_REQUEST_BODY_MAX_BYTES)
@@ -1034,6 +1098,10 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         model_context_scorer_token=(
             os.environ.get("DITTO_MODEL_CONTEXT_SCORER_TOKEN") or None
         ),
+        model_training_scorer_token=(
+            os.environ.get("DITTO_MODEL_TRAINING_SCORER_TOKEN") or None
+        ),
+        model_training_credits=parse_model_training_credits_config_from_env(),
         ditto_link=parse_ditto_link_config_from_env(),
         github_link=parse_github_link_config_from_env(),
         bounty_live_funding_enabled=(
@@ -1043,6 +1111,7 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         bounty_award_funding_coldkey=(
             os.environ.get("DITTO_BOUNTY_AWARD_FUNDING_COLDKEY", "").strip() or None
         ),
+        bounty_credits=parse_bounty_credits_config_from_env(),
         dashboard_enabled=dashboard_enabled,
         dashboard_wandb_url=dashboard_wandb_url,
         top5_backoff_base=top5_backoff_base,
@@ -1052,6 +1121,8 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         source_review_queue_slo=parse_source_review_queue_slo_config_from_env(),
         ath_review_queue_slo=parse_ath_review_queue_slo_config_from_env(),
         public_rate_limit_per_minute=public_rate_limit_per_minute,
+        public_read_max_in_flight=public_read_max_in_flight,
+        public_read_queue_seconds=public_read_queue_seconds,
         request_body_max_bytes=request_body_max_bytes,
         first_seen_log=parse_first_seen_log_config_from_env(),
     )
@@ -1164,6 +1235,89 @@ def check_ditto_link_config(config: DittoLinkConfig) -> None:
         )
 
 
+def parse_bounty_credits_config_from_env() -> DittoBountyCreditsConfig:
+    """``DITTO_BOUNTY_CREDITS_*``: live Ditto credits bounty payouts. Off by default."""
+    enabled = (
+        os.environ.get("DITTO_BOUNTY_CREDITS_ENABLED", "false").strip().lower()
+        in _TRUTHY
+    )
+    try:
+        timeout_seconds = float(
+            os.environ.get("DITTO_BOUNTY_CREDITS_TIMEOUT_SECONDS", "10")
+        )
+    except ValueError as error:
+        raise ApiServerConfigError(
+            "DITTO_BOUNTY_CREDITS_TIMEOUT_SECONDS must be numeric"
+        ) from error
+    grant_url = (
+        os.environ.get("DITTO_BOUNTY_CREDITS_GRANT_URL", "").strip().rstrip("/") or None
+    )
+    api_token = os.environ.get("DITTO_BOUNTY_CREDITS_API_TOKEN", "").strip() or None
+    return DittoBountyCreditsConfig(
+        enabled=enabled,
+        grant_url=grant_url,
+        api_token=api_token,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def parse_model_training_credits_config_from_env() -> DittoTrainingCreditsConfig:
+    """``DITTO_MODEL_TRAINING_CREDITS_*``: live Ditto Credits admission fee billing."""
+    enabled = (
+        os.environ.get("DITTO_MODEL_TRAINING_CREDITS_ENABLED", "false").strip().lower()
+        in _TRUTHY
+    )
+    try:
+        timeout_seconds = float(
+            os.environ.get("DITTO_MODEL_TRAINING_CREDITS_TIMEOUT_SECONDS", "10")
+        )
+    except ValueError as error:
+        raise ApiServerConfigError(
+            "DITTO_MODEL_TRAINING_CREDITS_TIMEOUT_SECONDS must be numeric"
+        ) from error
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ApiServerConfigError(
+            "DITTO_MODEL_TRAINING_CREDITS_TIMEOUT_SECONDS must be finite and positive"
+        )
+    charge_url = (
+        os.environ.get("DITTO_MODEL_TRAINING_CREDITS_CHARGE_URL", "")
+        .strip()
+        .rstrip("/")
+        or None
+    )
+    api_token = (
+        os.environ.get("DITTO_MODEL_TRAINING_CREDITS_API_TOKEN", "").strip() or None
+    )
+    return DittoTrainingCreditsConfig(
+        enabled=enabled,
+        charge_url=charge_url,
+        api_token=api_token,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def check_bounty_credits_config(config: DittoBountyCreditsConfig) -> None:
+    if config.grant_url is not None:
+        try:
+            parsed = urlparse(config.grant_url)
+            local_http = parsed.scheme == "http" and parsed.hostname in {
+                "localhost",
+                "127.0.0.1",
+                "::1",
+            }
+            allowed = bool(parsed.hostname) and (parsed.scheme == "https" or local_http)
+        except ValueError:
+            allowed = False
+        if not allowed:
+            raise ApiServerConfigError(
+                "DITTO_BOUNTY_CREDITS_GRANT_URL must be an https URL"
+            )
+    if not 1 <= config.timeout_seconds <= 60:
+        raise ApiServerConfigError(
+            "DITTO_BOUNTY_CREDITS_TIMEOUT_SECONDS must be between 1 and 60"
+        )
+
+
 def check_config(config: ApiServerConfig) -> None:
     """Validate port range + log-level set membership.
 
@@ -1173,6 +1327,7 @@ def check_config(config: ApiServerConfig) -> None:
     """
     check_private_preparation_config(config.private_preparation)
     check_ditto_link_config(config.ditto_link)
+    check_bounty_credits_config(config.bounty_credits)
     check_github_link_config(config.github_link)
     check_first_seen_log_config(config.first_seen_log)
     if not 1 <= config.port <= 65535:
@@ -1239,6 +1394,13 @@ def check_config(config: ApiServerConfig) -> None:
     ):
         raise ApiServerConfigError(
             "DITTO_MODEL_CONTEXT_SCORER_TOKEN must be at least 32 characters"
+        )
+    if (
+        config.model_training_scorer_token is not None
+        and len(config.model_training_scorer_token) < 32
+    ):
+        raise ApiServerConfigError(
+            "DITTO_MODEL_TRAINING_SCORER_TOKEN must be at least 32 characters"
         )
     names = config.validator_names
     if (names.url is None) != (names.api_key is None):

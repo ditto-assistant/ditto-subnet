@@ -28,7 +28,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, literal_column, select
 
 from ditto.db.models import ScoreAuditEntry
 
@@ -72,6 +72,19 @@ SCORE_RETEST_EVENTS = (
     EVENT_SCORE_INVALIDATED,
     EVENT_SCORE_RETEST_RELEASED,
 )
+
+
+def score_retest_event_filter() -> ColumnElement[bool]:
+    """``event IN (...)`` with inlined constants matching the partial index.
+
+    Written as SQL literals rather than bind parameters so PostgreSQL proves
+    the query implies ``score_audit_log_validator_retest_latest_idx``'s partial
+    predicate even under asyncpg generic prepared-statement plans.
+    """
+    assert all("'" not in event for event in SCORE_RETEST_EVENTS)
+    return ScoreAuditEntry.event.in_(
+        [literal_column(f"'{event}'") for event in SCORE_RETEST_EVENTS]
+    )
 
 
 def benchmark_contract_refresh_event(bench_version: int) -> str:
@@ -246,7 +259,7 @@ async def get_latest_score_retest_event(
         .where(
             ScoreAuditEntry.agent_id == agent_id,
             ScoreAuditEntry.validator_hotkey == validator_hotkey,
-            ScoreAuditEntry.event.in_(SCORE_RETEST_EVENTS),
+            score_retest_event_filter(),
         )
         .order_by(ScoreAuditEntry.seq.desc())
         .limit(1)

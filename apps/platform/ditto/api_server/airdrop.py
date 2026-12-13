@@ -61,7 +61,8 @@ from ditto.api_models.airdrop import (
     AirdropRunStatus,
     AirdropRunSummary,
 )
-from ditto.db.models import AirdropRecipient, AirdropRun, MinerDittoLink
+from ditto.db.models import AirdropRecipient, AirdropRun
+from ditto.db.queries.miner_ditto_links import resolve_ditto_accounts_for_hotkeys
 
 logger = logging.getLogger(__name__)
 
@@ -245,15 +246,8 @@ def confirmation_phrase(asset: str, mode: str, total: int, count: int) -> str:
 async def _resolve_accounts(
     session: AsyncSession, hotkeys: list[str]
 ) -> dict[str, str]:
-    if not hotkeys:
-        return {}
-    rows = await session.execute(
-        select(MinerDittoLink.miner_hotkey, MinerDittoLink.ditto_user_id).where(
-            MinerDittoLink.miner_hotkey.in_(hotkeys),
-            MinerDittoLink.revoked_at.is_(None),
-        )
-    )
-    return dict(rows.tuples().all())
+    resolved = await resolve_ditto_accounts_for_hotkeys(session, hotkeys)
+    return {hotkey: account.ditto_user_id for hotkey, account in resolved.items()}
 
 
 async def _prior_amounts(

@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 
     from ditto.api_models.generator_ledger import GeneratorLedgerEntry
     from ditto.api_models.model_context_ledger import ModelContextLedgerEntry
+    from ditto.api_models.model_training_ledger import ModelTrainingLedgerEntry
     from ditto.api_models.router_ledger import RouterLedgerEntry
     from ditto.api_models.validator import LedgerEntry, LedgerResponse
 
@@ -419,6 +420,52 @@ def compute_model_context_weights(
         ),
     )
     distinct: list[ModelContextLedgerEntry] = []
+    seen_hotkeys: set[str] = set()
+    for entry in ranked:
+        if entry.hotkey in seen_hotkeys:
+            continue
+        seen_hotkeys.add(entry.hotkey)
+        distinct.append(entry)
+    return {
+        entry.hotkey: rank_shares[index]
+        for index, entry in enumerate(distinct[: len(rank_shares)])
+        if rank_shares[index] > 0.0
+    }
+
+
+def resolve_model_training_rank_shares(
+    served: Sequence[float] | None, *, default: Sequence[float]
+) -> tuple[float, ...]:
+    """The model_training payout curve: the ledger's when usable, else ``default``."""
+    return resolve_model_context_rank_shares(served, default=default)
+
+
+def compute_model_training_weights(
+    entries: Sequence[ModelTrainingLedgerEntry], *, rank_shares: Sequence[float]
+) -> dict[str, float]:
+    """Rank model_training submissions by season score, commitment_block, submission_id.
+
+    Pure consensus fold: never raises on malformed inputs; ranks only eligible
+    entries with finite positive scores; keeps one slot per hotkey.
+    """
+    if not rank_shares or any(
+        not math.isfinite(share) or share < 0.0 for share in rank_shares
+    ):
+        return {}
+    scored = [
+        entry
+        for entry in entries
+        if entry.eligible and math.isfinite(entry.score) and entry.score > 0.0
+    ]
+    ranked = sorted(
+        scored,
+        key=lambda entry: (
+            -entry.score,
+            entry.commitment_block,
+            str(entry.submission_id),
+        ),
+    )
+    distinct: list[ModelTrainingLedgerEntry] = []
     seen_hotkeys: set[str] = set()
     for entry in ranked:
         if entry.hotkey in seen_hotkeys:

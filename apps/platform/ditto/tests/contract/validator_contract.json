@@ -8606,6 +8606,10 @@
             "default": false,
             "type": "boolean"
           },
+          "generator_frontier_oracle_full_memory": {
+            "default": false,
+            "type": "boolean"
+          },
           "generator_frontier_oracle_models": {
             "anyOf": [
               {

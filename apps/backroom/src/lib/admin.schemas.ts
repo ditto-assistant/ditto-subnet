@@ -3455,7 +3455,7 @@ export const INFERENCE_CONCURRENCY_SCOPE = '*'
 export const INFERENCE_CONCURRENCY_CONFIRMATION = 'APPLY INFERENCE CONCURRENCY SETTINGS'
 export const RUNTIME_PROFILE_CONFIRMATION = 'CAPTURE RUNTIME PROFILE'
 
-const inferenceRequestKindSchema = z.enum(['chat', 'embedding', 'decision'])
+const inferenceRequestKindSchema = z.enum(['chat', 'embedding', 'decision', 'seed_chat'])
 const runtimeProfileTargetSchema = z.enum(['platform-relay-1', 'platform-relay-2'])
 const runtimeProfileTypeSchema = z.enum(['cpu', 'heap', 'allocs', 'goroutine'])
 
@@ -10666,7 +10666,7 @@ export const traceObjectListSchema = z.object({
 export const listInferenceTracesInputSchema = z.object({
   scope: z.enum(['traces', 'ledger']).default('traces'),
   lane: z.enum(['inference', 'confirmation', 'screening']).optional(),
-  kind: z.enum(['chat', 'embedding', 'decision', 'kaniko', 'smoke', 'review']).optional(),
+  kind: z.enum(['chat', 'embedding', 'decision', 'seed_chat', 'kaniko', 'smoke', 'review']).optional(),
   dt: z
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/, 'dt is a UTC day like 2026-08-24')
@@ -11212,7 +11212,7 @@ export const validatorCapacityEntrySchema = z.object({
 } satisfies PlatformResponseShape<GeneratedValidatorCapacityEntry>)
 
 const relayLaneSaturationSchema = z.object({
-  request_kind: z.enum(['chat', 'embedding', 'decision']),
+  request_kind: inferenceRequestKindSchema,
   active_requests: z.number().int().nonnegative(),
   global_limit: z.number().int().positive(),
   saturation: z.number().nonnegative(),
@@ -11608,6 +11608,41 @@ export const validatorRequestOutcomeSummarySchema = z.object({
   // Platform that predates the monitor.
   allocator: dispatchFenceSnapshotSchema.nullable().default(null),
 } satisfies PlatformResponseShape<GeneratedValidatorRequestOutcomeSummary>)
+
+type GeneratedApiSaturation = PlatformComponents['schemas']['ApiSaturation']
+type GeneratedDbPoolSaturation = PlatformComponents['schemas']['DbPoolSaturation']
+type GeneratedPublicReadAdmissionState =
+  PlatformComponents['schemas']['PublicReadAdmissionState']
+
+// Platform API saturation (SN-531): the DB pool's checkout state, pool
+// checkout timeouts since the process started, and the anonymous public-read
+// admission gate. Platform answers it without a DB session, so it still
+// responds while the pool is exhausted.
+export const apiSaturationSchema = z.object({
+  observed_at: z.string(),
+  tracking_since: z.string(),
+  db_pool: z
+    .object({
+      max_connections: z.number().int().nonnegative(),
+      checked_out: z.number().int().nonnegative(),
+      idle: z.number().int().nonnegative(),
+      checkout_timeout_seconds: z.number().nonnegative(),
+      checkout_timeouts_total: z.number().int().nonnegative(),
+      first_checkout_timeout_at: z.string().nullable().default(null),
+      last_checkout_timeout_at: z.string().nullable().default(null),
+    } satisfies PlatformResponseShape<GeneratedDbPoolSaturation>)
+    .nullable()
+    .default(null),
+  public_read_admission: z.object({
+    enabled: z.boolean(),
+    limit: z.number().int().nonnegative(),
+    queue_timeout_seconds: z.number().nonnegative(),
+    in_flight: z.number().int().nonnegative(),
+    waiting: z.number().int().nonnegative(),
+    admitted_total: z.number().int().nonnegative(),
+    shed_total: z.number().int().nonnegative(),
+  } satisfies PlatformResponseShape<GeneratedPublicReadAdmissionState>),
+} satisfies PlatformResponseShape<GeneratedApiSaturation>)
 
 // Per-agent harness memory (SN-500 step 1). Operator-only: peak and
 // time-weighted P50/P95 of the harness cgroup per run and per agent version.

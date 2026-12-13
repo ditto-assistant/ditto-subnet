@@ -49,6 +49,7 @@ func newHandler(oracle *Oracle) http.Handler {
 			"capabilities": []string{
 				CapabilityCaseScopedInference,
 				CapabilityMemoryOnlyOracle,
+				CapabilityFullMemoryRead,
 			},
 		})
 	})

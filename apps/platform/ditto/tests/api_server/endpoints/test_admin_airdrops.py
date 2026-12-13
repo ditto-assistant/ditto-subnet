@@ -590,3 +590,137 @@ async def test_resume_needs_funding_only_for_pending_rows(
     assert resumed["ready"] is True
     assert (await _execute(client, body, resumed)).json()["run"]["resumed"] is True
     assert live.calls == [_ALICE, _BOB]
+
+
+async def test_ditto_credit_airdrop_coldkey_fallback_and_coldkey_swap_fail_closed(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    import bittensor
+
+    from ditto.api_models.agent_status import AgentStatus
+    from ditto.db.models import Agent, ColdkeyDittoLink, EvaluationPayment
+
+    _install(app, session_maker)
+    now = datetime.now(UTC)
+    ck_alice_old = bittensor.Keypair.create_from_uri("//AirdropCkAliceOld").ss58_address
+    ck_alice_new = bittensor.Keypair.create_from_uri("//AirdropCkAliceNew").ss58_address
+    ck_bob = bittensor.Keypair.create_from_uri("//AirdropCkBob").ss58_address
+    ck_charlie_old = bittensor.Keypair.create_from_uri(
+        "//AirdropCkCharlieOld"
+    ).ss58_address
+    ck_charlie_new = bittensor.Keypair.create_from_uri(
+        "//AirdropCkCharlieNew"
+    ).ss58_address
+
+    def _agent_and_payment(
+        hotkey: str, coldkey: str, ts: datetime
+    ) -> tuple[Agent, EvaluationPayment]:
+        agent = Agent(
+            agent_id=uuid4(),
+            miner_hotkey=hotkey,
+            name=f"airdrop-{uuid4().hex[:6]}",
+            sha256="b" * 64,
+            status=AgentStatus.EVALUATING,
+            created_at=ts,
+        )
+        pay = EvaluationPayment(
+            agent_id=agent.agent_id,
+            miner_hotkey=hotkey,
+            miner_coldkey=coldkey,
+            block_hash=f"0x{uuid4().hex}{uuid4().hex}",
+            extrinsic_index=0,
+            amount_rao=1_000_000,
+            dest_address=_DAVE,
+            timestamp=ts,
+        )
+        return agent, pay
+
+    async with session_maker() as session, session.begin():
+        # _BOB: no MinerDittoLink, paid by ck_bob which has an active ColdkeyDittoLink.
+        a_bob, p_bob = _agent_and_payment(_BOB, ck_bob, now - timedelta(hours=1))
+        # _ALICE: had MinerDittoLink bound to ck_alice_old, then swapped to ck_alice_new
+        # (ck_alice_new has NO ColdkeyDittoLink) -> MUST fail closed (refused)!
+        a_alice_old, p_alice_old = _agent_and_payment(
+            _ALICE, ck_alice_old, now - timedelta(hours=2)
+        )
+        a_alice_new, p_alice_new = _agent_and_payment(
+            _ALICE, ck_alice_new, now - timedelta(minutes=10)
+        )
+        # _CHARLIE: had MinerDittoLink bound to ck_charlie_old, then swapped to
+        # ck_charlie_new WHICH HAS a ColdkeyDittoLink -> MUST pay ck_charlie_new's
+        # Ditto account, NEVER ck_charlie_old's!
+        a_charlie_old, p_charlie_old = _agent_and_payment(
+            _CHARLIE, ck_charlie_old, now - timedelta(hours=2)
+        )
+        a_charlie_new, p_charlie_new = _agent_and_payment(
+            _CHARLIE, ck_charlie_new, now - timedelta(minutes=5)
+        )
+        session.add_all([a_bob, a_alice_old, a_alice_new, a_charlie_old, a_charlie_new])
+        await session.flush()
+        session.add_all([p_bob, p_alice_old, p_alice_new, p_charlie_old, p_charlie_new])
+        session.add_all(
+            [
+                MinerDittoLink(
+                    miner_hotkey=_ALICE,
+                    miner_coldkey=ck_alice_old,
+                    ditto_user_id="prev-owner-alice",
+                    linked_via="cli",
+                ),
+                MinerDittoLink(
+                    miner_hotkey=_CHARLIE,
+                    miner_coldkey=ck_charlie_old,
+                    ditto_user_id="prev-owner-charlie",
+                    linked_via="cli",
+                ),
+                ColdkeyDittoLink(
+                    miner_coldkey=ck_bob,
+                    ditto_user_id="ditto-ck-bob",
+                    linked_via="cli",
+                ),
+                ColdkeyDittoLink(
+                    miner_coldkey=ck_charlie_new,
+                    ditto_user_id="ditto-ck-charlie-new",
+                    linked_via="cli",
+                ),
+            ]
+        )
+
+    body = _request(
+        key="airdrop-coldkey-fallback-and-swap",
+        asset="ditto_credits",
+        recipients=[
+            {"kind": "account", "address": _BOB, "amount": 1_000},
+            {"kind": "account", "address": _ALICE, "amount": 1_000},
+            {"kind": "account", "address": _CHARLIE, "amount": 1_000},
+        ],
+    )
+    preview = await _preview(client, body)
+    assert [(row["payee"], row["refused"]) for row in preview["recipients"]] == [
+        ("ditto-ck-bob", None),
+        (None, "hotkey has no active Sign in with Ditto link"),
+        ("ditto-ck-charlie-new", None),
+    ]
+    assert preview["ready"] is False
+
+    # Executing only the two valid recipients settles to their exact coldkey links.
+    clean = _request(
+        key="airdrop-coldkey-fallback-clean",
+        asset="ditto_credits",
+        recipients=[
+            {"kind": "account", "address": _BOB, "amount": 1_000},
+            {"kind": "account", "address": _CHARLIE, "amount": 2_000},
+        ],
+    )
+    clean_preview = await _preview(client, clean)
+    assert clean_preview["ready"] is True
+    executed = await _execute(client, clean, clean_preview)
+    assert executed.status_code == 200, executed.text
+    assert [row["payee"] for row in executed.json()["run"]["recipients"]] == [
+        "ditto-ck-bob",
+        "ditto-ck-charlie-new",
+    ]

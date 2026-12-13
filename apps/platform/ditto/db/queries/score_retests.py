@@ -32,9 +32,9 @@ from ditto.db.queries.audit import (
     EVENT_SCORE_RETEST_QUEUED,
     EVENT_SCORE_RETEST_RELEASED,
     EVENT_SCORE_RETEST_REQUESTED,
-    SCORE_RETEST_EVENTS,
     append_audit_entry,
     get_latest_score_retest_event,
+    score_retest_event_filter,
 )
 from ditto.db.queries.benchmark_rollout import (
     MIN_SCOREABLE_BENCH_VERSION,
@@ -147,7 +147,7 @@ async def latest_retest_events_for_validator(
             select(ScoreAuditEntry)
             .where(
                 ScoreAuditEntry.validator_hotkey == validator_hotkey,
-                ScoreAuditEntry.event.in_(SCORE_RETEST_EVENTS),
+                score_retest_event_filter(),
             )
             .distinct(ScoreAuditEntry.agent_id)
             .order_by(ScoreAuditEntry.agent_id, ScoreAuditEntry.seq.desc())
@@ -201,7 +201,7 @@ async def _requeue_failed_contract_retests(
     validator_hotkey: str,
     latest: dict[UUID, ScoreAuditEntry],
     now: datetime,
-) -> None:
+) -> bool:
     """Return failed v9 contract and outage-void replacements to their queue.
 
     A replacement reuses the consumed score ticket. ``fail_job`` therefore
@@ -211,7 +211,10 @@ async def _requeue_failed_contract_retests(
     forever. Restore the accepted score's consumed-ticket state and append a
     fresh queue event. Fail-once policy closes the first failed replacement and
     requires a new operator decision.
+
+    Returns ``True`` when at least one row/audit entry was mutated.
     """
+    mutated = False
     for entry in tuple(latest.values()):
         if (
             entry.event != EVENT_SCORE_RETEST_REQUESTED
@@ -226,6 +229,7 @@ async def _requeue_failed_contract_retests(
         )
         if ticket is None or ticket.status != TicketStatus.EXPIRED:
             continue
+        mutated = True
         # The accepted score is still canonical while its repair is retried or
         # released. Restore the consumed-ticket shape before either transition;
         # leaving it expired would make the preserved score impossible to queue
@@ -293,6 +297,7 @@ async def _requeue_failed_contract_retests(
             payload=payload,
             recorded_at=now,
         )
+    return mutated
 
 
 async def _has_lapsed_replacement(
@@ -347,7 +352,7 @@ async def _close_lapsed_replacements(
     validator_hotkey: str,
     latest: dict[UUID, ScoreAuditEntry],
     now: datetime,
-) -> None:
+) -> bool:
     """Release ordinary re-tests whose replacement lease ended without a score.
 
     The repair bases are requeued by :func:`_requeue_failed_contract_retests`.
@@ -361,7 +366,10 @@ async def _close_lapsed_replacements(
     leases for the (agent, validator) pair, and Backroom kept showing an active
     re-test (#2965). The accepted score is untouched, so the row is restored to
     its consumed ``scored`` shape, as the manual ``release-ticket`` does.
+
+    Returns ``True`` when at least one row/audit entry was mutated.
     """
+    mutated = False
     for entry in tuple(latest.values()):
         if (
             entry.event != EVENT_SCORE_RETEST_REQUESTED
@@ -379,6 +387,7 @@ async def _close_lapsed_replacements(
         )
         if ticket is None or ticket.status != TicketStatus.EXPIRED:
             continue
+        mutated = True
         ticket.status = TicketStatus.SCORED
         ticket.retry_after = None
         await _close_unserviceable(
@@ -387,6 +396,7 @@ async def _close_lapsed_replacements(
             now=now,
             reason=_lapsed_replacement_reason(entry, ticket),
         )
+    return mutated
 
 
 async def _rollout_member_positions(
@@ -507,6 +517,32 @@ async def _ordered_queued_retests(
     return sorted(queued, key=order)
 
 
+def retest_probe_may_enter_lock(
+    latest: dict[UUID, ScoreAuditEntry],
+    *,
+    required_basis: str | None = None,
+    skip_agent_ids: Collection[UUID] = (),
+) -> bool:
+    """Whether an unlocked probe snapshot can enter the locked retest path.
+
+    ``True`` when ``latest`` has any ``score_retest_requested`` entry (any
+    basis, because ``_has_lapsed_replacement`` settles lapsed replacements from
+    whichever lane polls first) or any non-skipped ``score_retest_queued``
+    entry matching ``required_basis``. Terminal entries (``score_invalidated``
+    and ``score_retest_released``) never enter the locked path.
+    """
+    skip_set = frozenset(skip_agent_ids)
+    return any(
+        entry.event == EVENT_SCORE_RETEST_REQUESTED
+        or (
+            entry.event == EVENT_SCORE_RETEST_QUEUED
+            and agent_id not in skip_set
+            and (required_basis is None or entry.payload.get("basis") == required_basis)
+        )
+        for agent_id, entry in latest.items()
+    )
+
+
 async def activate_next_score_retest(
     session: AsyncSession,
     *,
@@ -520,6 +556,7 @@ async def activate_next_score_retest(
     allow_parallel_contract_retests: bool = False,
     ttl: timedelta = REPLACEMENT_TICKET_TTL,
     skip_agent_ids: Collection[UUID] = (),
+    prefetched_latest: dict[UUID, ScoreAuditEntry] | None = None,
 ) -> ValidatorTicket | None:
     """Resume the active re-test or promote the oldest runnable queued item.
 
@@ -559,23 +596,33 @@ async def activate_next_score_retest(
     # That is safe by construction: the queueing transaction runs its own
     # activation under the lock, and any later job request or score submission
     # picks it up. Losing a lock a caller cannot use is not a lost re-test.
-    probe = await latest_retest_events_for_validator(
-        session, validator_hotkey=validator_hotkey
+    probe = (
+        prefetched_latest
+        if prefetched_latest is not None
+        else await latest_retest_events_for_validator(
+            session, validator_hotkey=validator_hotkey
+        )
     )
     # A replacement whose row the overdue sweep or ``fail_job`` already
     # expired is settled by whichever lane polls first. The ordinary lane runs
     # only on an idle validator outside a rollout, so waiting for the
     # re-test's own lane could strand the lifecycle indefinitely.
+    # ``_has_lapsed_replacement`` checks all REQUESTED entries across all bases
+    # and short-circuits with zero DB queries when none are REQUESTED.
     lapsed = await _has_lapsed_replacement(
         session, validator_hotkey=validator_hotkey, latest=probe
     )
-    if required_basis is not None:
-        probe = {
-            agent_id: entry
-            for agent_id, entry in probe.items()
-            if entry.payload.get("basis") == required_basis
-        }
-    if not probe and not lapsed:
+    skip_set = frozenset(skip_agent_ids)
+    active_probe = {
+        agent_id: entry
+        for agent_id, entry in probe.items()
+        if (
+            entry.event == EVENT_SCORE_RETEST_REQUESTED
+            or (entry.event == EVENT_SCORE_RETEST_QUEUED and agent_id not in skip_set)
+        )
+        and (required_basis is None or entry.payload.get("basis") == required_basis)
+    }
+    if not active_probe and not lapsed:
         return None
 
     if not await try_lock_validator(session, validator_hotkey):
@@ -604,21 +651,22 @@ async def activate_next_score_retest(
             )
         ).all()
     )
-    await _requeue_failed_contract_retests(
+    requeued = await _requeue_failed_contract_retests(
         session,
         validator_hotkey=validator_hotkey,
         latest=latest,
         now=now,
     )
-    await _close_lapsed_replacements(
+    closed = await _close_lapsed_replacements(
         session,
         validator_hotkey=validator_hotkey,
         latest=latest,
         now=now,
     )
-    latest = await latest_retest_events_for_validator(
-        session, validator_hotkey=validator_hotkey
-    )
+    if requeued or closed:
+        latest = await latest_retest_events_for_validator(
+            session, validator_hotkey=validator_hotkey
+        )
 
     issued_retests = [
         ticket
@@ -1080,6 +1128,8 @@ __all__ = [
     "OUTAGE_VOID_RETEST_BASIS",
     "V9_CONTRACT_RETEST_BASIS",
     "activate_next_score_retest",
+    "latest_retest_events_for_validator",
+    "retest_probe_may_enter_lock",
     "try_lock_validator",
     "retest_is_active",
     "retest_is_open",

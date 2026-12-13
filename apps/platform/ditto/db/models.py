@@ -9735,6 +9735,25 @@ class ScoreAuditEntry(Base):
         # Admission probes filter one exact event string per agent; see the
         # 2026_10_06 migration of the same name.
         Index("score_audit_log_event_agent_idx", "event", "agent_id"),
+        # Latest retest lifecycle probe per validator (``DISTINCT ON (agent_id)
+        # ... ORDER BY agent_id, seq DESC``). Kept in step with
+        # ``ditto.db.queries.audit.SCORE_RETEST_EVENTS`` and
+        # ``2026_12_12_index_score_audit_validator_retest_latest.py``.
+        Index(
+            "score_audit_log_validator_retest_latest_idx",
+            "validator_hotkey",
+            "agent_id",
+            text("seq DESC"),
+            postgresql_where=text(
+                "validator_hotkey IS NOT NULL "
+                "AND event IN ("
+                "'score_retest_queued', "
+                "'score_retest_requested', "
+                "'score_invalidated', "
+                "'score_retest_released'"
+                ")"
+            ),
+        ),
     )
 
 
@@ -13597,6 +13616,10 @@ class BountyRevision(Base):
     reviewer_login: Mapped[str] = mapped_column(Text, nullable=False)
     entry_fee_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
     reward_pool_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    payout_asset: Mapped[str] = mapped_column(
+        Text, nullable=False, default="alpha", server_default="alpha"
+    )
+    reward_pool_credits: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     attempts_per_round: Mapped[int] = mapped_column(Integer, nullable=False)
     delivery_days: Mapped[int] = mapped_column(Integer, nullable=False)
     review_days: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -13633,6 +13656,13 @@ class BountyRevision(Base):
             " AND hold_minutes BETWEEN 1 AND 1440"
             " AND funding_mode IN ('rehearsal','live')",
             name="terms",
+        ),
+        CheckConstraint(
+            "payout_asset IN ('alpha','ditto_credits')"
+            " AND ((payout_asset = 'alpha' AND reward_pool_credits IS NULL)"
+            " OR (payout_asset = 'ditto_credits' AND reward_pool_credits IS NOT NULL"
+            " AND reward_pool_credits > 0 AND reward_pool_alpha_rao = 0))",
+            name="payout_asset",
         ),
     )
 
@@ -13988,8 +14018,12 @@ class BountyObligation(Base):
     claim_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
+    asset: Mapped[str] = mapped_column(
+        Text, nullable=False, default="alpha", server_default="alpha"
+    )
     payee_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
     amount_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    amount_credits: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     block_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     extrinsic_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     simulated: Mapped[bool] = mapped_column(Boolean, nullable=False)
@@ -14031,7 +14065,13 @@ class BountyObligation(Base):
             ["bounty_submissions.claim_id", "bounty_submissions.submission_id"],
         ),
         CheckConstraint(
-            "kind IN ('fee_refund','fee_retained','award') AND amount_alpha_rao > 0"
+            "kind IN ('fee_refund','fee_retained','award')"
+            " AND asset IN ('alpha','ditto_credits')"
+            " AND ((asset = 'alpha' AND amount_alpha_rao > 0"
+            " AND amount_credits IS NULL)"
+            " OR (asset = 'ditto_credits' AND kind = 'award'"
+            " AND amount_alpha_rao = 0 AND amount_credits IS NOT NULL"
+            " AND amount_credits > 0))"
             " AND reason IN ("
             + ",".join(f"'{r}'" for r in BOUNTY_OBLIGATION_REASONS)
             + ")"
@@ -14264,7 +14304,7 @@ class BountySlotAction(Base):
 
 
 class BountyPayoutPolicy(Base):
-    """Approval thresholds in alpha rao, as revisions. Append-only; latest wins."""
+    """Approval thresholds in alpha rao (and optional Ditto credits), as revisions."""
 
     __tablename__ = "bounty_payout_policies"
     revision: Mapped[int] = mapped_column(
@@ -14274,6 +14314,12 @@ class BountyPayoutPolicy(Base):
         BigInteger, nullable=False
     )
     dual_approver_max_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    single_approver_max_credits: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
+    dual_approver_max_credits: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -14284,6 +14330,14 @@ class BountyPayoutPolicy(Base):
             "revision > 0 AND single_approver_max_alpha_rao >= 0"
             " AND dual_approver_max_alpha_rao >= single_approver_max_alpha_rao",
             name="policy",
+        ),
+        CheckConstraint(
+            "(single_approver_max_credits IS NULL) ="
+            " (dual_approver_max_credits IS NULL)"
+            " AND (single_approver_max_credits IS NULL"
+            " OR (single_approver_max_credits >= 0"
+            " AND dual_approver_max_credits >= single_approver_max_credits))",
+            name="policy_credits",
         ),
     )
 
@@ -14298,8 +14352,12 @@ class BountyObligationApproval(Base):
     approval_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
     obligation_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
     round: Mapped[int] = mapped_column(Integer, nullable=False)
+    asset: Mapped[str] = mapped_column(
+        Text, nullable=False, default="alpha", server_default="alpha"
+    )
     payee_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
     amount_alpha_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    amount_credits: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     policy_revision: Mapped[int] = mapped_column(Integer, nullable=False)
     actor: Mapped[str] = mapped_column(Text, nullable=False)
     approved_at: Mapped[datetime] = mapped_column(
@@ -14309,7 +14367,14 @@ class BountyObligationApproval(Base):
         UniqueConstraint("obligation_id", "round", "actor", "policy_revision"),
         ForeignKeyConstraint(["obligation_id"], ["bounty_obligations.obligation_id"]),
         ForeignKeyConstraint(["policy_revision"], ["bounty_payout_policies.revision"]),
-        CheckConstraint("round > 0 AND amount_alpha_rao > 0", name="approval"),
+        CheckConstraint(
+            "round > 0 AND asset IN ('alpha','ditto_credits')"
+            " AND ((asset = 'alpha' AND amount_alpha_rao > 0"
+            " AND amount_credits IS NULL)"
+            " OR (asset = 'ditto_credits' AND amount_alpha_rao = 0"
+            " AND amount_credits IS NOT NULL AND amount_credits > 0))",
+            name="approval",
+        ),
     )
 
 
@@ -14320,12 +14385,20 @@ class BountyTransfer(Base):
     transfer_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
     obligation_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
     round: Mapped[int] = mapped_column(Integer, nullable=False)
+    asset: Mapped[str] = mapped_column(
+        Text, nullable=False, default="alpha", server_default="alpha"
+    )
     executor: Mapped[str] = mapped_column(Text, nullable=False)
     simulated: Mapped[bool] = mapped_column(Boolean, nullable=False)
     state: Mapped[str] = mapped_column(Text, nullable=False)
     block_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     block_number: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     extrinsic_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    payee_ditto_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ditto_link_source: Mapped[str | None] = mapped_column(Text, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    external_receipt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     dispatched_block_number: Mapped[int | None] = mapped_column(
         BigInteger, nullable=True
     )
@@ -14345,11 +14418,26 @@ class BountyTransfer(Base):
         CheckConstraint(
             "state IN ("
             + ",".join(f"'{s}'" for s in BOUNTY_TRANSFER_STATES)
-            + ") AND round > 0"
+            + ") AND round > 0 AND asset IN ('alpha','ditto_credits')"
+            " AND (state IN ('dispatched','uncertain')) = (settled_at IS NULL)"
+            " AND ((asset = 'alpha'"
             " AND (state = 'confirmed') = (block_hash IS NOT NULL)"
             " AND (block_hash IS NULL) = (extrinsic_index IS NULL)"
             " AND (block_hash IS NULL) = (block_number IS NULL)"
-            " AND (state IN ('dispatched','uncertain')) = (settled_at IS NULL)",
+            " AND payee_ditto_user_id IS NULL"
+            " AND ditto_link_source IS NULL"
+            " AND idempotency_key IS NULL"
+            " AND external_receipt IS NULL)"
+            " OR (asset = 'ditto_credits'"
+            " AND block_hash IS NULL"
+            " AND block_number IS NULL"
+            " AND extrinsic_index IS NULL"
+            " AND payee_ditto_user_id IS NOT NULL"
+            " AND length(payee_ditto_user_id) BETWEEN 1 AND 128"
+            " AND ditto_link_source IN ('coldkey','hotkey')"
+            " AND idempotency_key IS NOT NULL"
+            " AND length(idempotency_key) BETWEEN 8 AND 128"
+            " AND (state = 'confirmed') = (external_receipt IS NOT NULL)))",
             name="transfer",
         ),
         CheckConstraint(
@@ -14372,6 +14460,18 @@ class BountyTransfer(Base):
             "extrinsic_index",
             unique=True,
             postgresql_where=text("block_hash IS NOT NULL AND simulated = false"),
+        ),
+        Index(
+            "bounty_transfers_live_external_receipt_idx",
+            "external_receipt",
+            unique=True,
+            postgresql_where=text("external_receipt IS NOT NULL AND simulated = false"),
+        ),
+        Index(
+            "bounty_transfers_idempotency_key_idx",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL AND simulated = false"),
         ),
     )
 
@@ -15718,21 +15818,31 @@ class DuelingSlicePreparation(Base):
 
 
 class GeneratorSourceRelease(Base):
-    """When one pinned generator's exact source becomes public (bench v16+).
+    """When one paid or pinned generator's exact source becomes public.
 
-    Every generator that held a column in a dueling season must have its
-    pinned archive published, so anyone can reproduce a revealed slice
-    (``dueling-bench.md`` section 2, "Delayed reproducibility"). One row per
-    pinned submission, recomputed on every season tick:
+    A miner generator's source goes public after the embargo when it was
+    **paid** (earned generator weight in a ledger epoch) or **pinned** (held a
+    column in a bench v16+ dueling season); one that was neither stays
+    private (``dueling-bench.md`` section 2, "Delayed reproducibility";
+    ``generator-competition.md``, "Privacy"). One row per paid or pinned
+    submission, recomputed on every season tick:
 
-    ``release_at = max(revealed_at of the first season that pinned it,
-    closed_at of the first season that pinned it + embargo_hours)``
+    * ``pinned_release_at = max(revealed_at of the first season that pinned
+      it, closed_at of the first season that pinned it + embargo_hours)``
+    * ``paid_release_at = first_paid_at + embargo_hours``
+    * ``notice_release_at = created_at + embargo_hours`` (the notice clock)
+    * ``release_at = max(the earlier of the pinned and paid clocks that exist,
+      notice_release_at)``: no source goes public less than the embargo after
+      its row (its public countdown) first existed.
 
-    Null while either input is unknown (the first pinning season is still open
-    or not yet revealed). ``released_at`` is set once, the first tick at or
-    after ``release_at`` while the source release policy discloses; a released
-    row never un-releases. The public default generator is already public and
-    never gets a row.
+    ``release_reason`` records why the row exists (``pinned``, ``paid`` or
+    ``pinned_and_paid``); a paid-only row has no season fields. ``release_at``
+    is null while neither clock is known (the first pinning season is still
+    open or unrevealed, and the generator was never paid or is held).
+    ``released_at`` is set once, the first tick at or after ``release_at``
+    while the source release policy discloses; a released row never
+    un-releases. The public default generator is already public and never
+    gets a row.
     """
 
     __tablename__ = "generator_source_releases"
@@ -15742,14 +15852,27 @@ class GeneratorSourceRelease(Base):
     owner_key: Mapped[str] = mapped_column(Text, nullable=False)
     tree_sha256: Mapped[str] = mapped_column(Text, nullable=False)
     source_sha256: Mapped[str] = mapped_column(Text, nullable=False)
-    bench_version: Mapped[int] = mapped_column(Integer, nullable=False)
-    """Bench version of the first season that pinned it."""
-    first_season_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
-    last_season_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    release_reason: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="pinned"
+    )
+    """Why the row exists: ``pinned``, ``paid`` or ``pinned_and_paid``."""
+    bench_version: Mapped[int | None] = mapped_column(Integer)
+    """Bench version of the first season that pinned it; null when only paid."""
+    first_season_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True))
+    last_season_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True))
     seasons: Mapped[int] = mapped_column(Integer, nullable=False)
-    """How many opened seasons pinned it."""
+    """How many opened seasons pinned it (0 when only paid)."""
     first_closed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     last_revealed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    first_paid_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """The first ledger epoch pin that paid it generator weight; once known,
+    never moved later (a payment is a fact)."""
+    first_paid_round_index: Mapped[int | None] = mapped_column(BigInteger)
+    """The generator round whose column score that first payment used."""
+    pinned_release_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    paid_release_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    notice_release_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """``created_at + embargo_hours``: the earliest the source may go public."""
     embargo_hours: Mapped[int] = mapped_column(Integer, nullable=False)
     disclosure: Mapped[str] = mapped_column(Text, nullable=False)
     """The source release policy's disclosure when last computed."""
@@ -15771,17 +15894,92 @@ class GeneratorSourceRelease(Base):
             ondelete="CASCADE",
         ),
         CheckConstraint(
-            "bench_version >= 16", name="generator_source_releases_bench_floor"
+            "bench_version IS NULL OR bench_version >= 16", name="bench_floor"
         ),
         CheckConstraint(
-            "seasons >= 1 AND embargo_hours >= 0",
-            name="generator_source_releases_counts_check",
+            "seasons >= 0 AND embargo_hours >= 0",
+            name="counts_check",
         ),
         CheckConstraint(
             "released_at IS NULL OR release_at IS NOT NULL",
             name="generator_source_releases_released_check",
         ),
+        CheckConstraint(
+            "release_reason IN ('pinned', 'paid', 'pinned_and_paid')",
+            name="reason_check",
+        ),
+        CheckConstraint(
+            "(release_reason = 'paid' AND first_season_id IS NULL "
+            "AND last_season_id IS NULL AND bench_version IS NULL AND seasons = 0 "
+            "AND first_paid_at IS NOT NULL) "
+            "OR (release_reason = 'pinned' AND first_season_id IS NOT NULL "
+            "AND last_season_id IS NOT NULL AND bench_version IS NOT NULL "
+            "AND seasons >= 1) "
+            "OR (release_reason = 'pinned_and_paid' AND first_season_id IS NOT NULL "
+            "AND last_season_id IS NOT NULL AND bench_version IS NOT NULL "
+            "AND seasons >= 1 AND first_paid_at IS NOT NULL)",
+            name="reason_shape",
+        ),
+        CheckConstraint(
+            "first_paid_round_index IS NULL OR first_paid_round_index >= 0",
+            name="paid_round_check",
+        ),
         Index("generator_source_releases_release_idx", "released_at", "release_at"),
+    )
+
+
+class GeneratorPaymentReplayState(Base):
+    """How far the generator payment replay has processed ledger epoch pins.
+
+    Platform does not freeze who the generator ledger paid, so the source
+    release sync replays each paying pin once and records first payments on
+    ``generator_source_releases.first_paid_at``, in the same transaction that
+    advances ``processed_through`` here. A later tick reads only the pins after
+    it. ``history_fingerprint`` summarizes every replay input dated at or
+    before ``processed_through``; when it changes (a late-committed pin or
+    round, a backdated qualification, a cleared copy hold), or before the
+    first run, the next tick replays the whole history once. One row.
+    """
+
+    __tablename__ = "generator_payment_replay_state"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    processed_through: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """``pinned_at`` of the latest ledger epoch pin replayed (paying or not)."""
+    history_fingerprint: Mapped[str | None] = mapped_column(Text)
+    paying_pins: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    """Paying pins replayed since the last full replay, that one included."""
+    full_replays: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    last_full_replay_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True)
+    )
+    last_full_replay_reason: Mapped[str | None] = mapped_column(Text)
+    """``initial`` (no watermark yet) or ``history_changed``."""
+    last_full_replay_pins: Mapped[int | None] = mapped_column(Integer)
+    last_full_replay_ms: Mapped[int | None] = mapped_column(Integer)
+    last_advanced_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    """The last tick that replayed anything (full or incremental)."""
+    last_advance_pins: Mapped[int | None] = mapped_column(Integer)
+    last_advance_ms: Mapped[int | None] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="singleton"),
+        CheckConstraint(
+            "paying_pins >= 0 AND full_replays >= 0",
+            name="counts",
+        ),
+        CheckConstraint(
+            "last_full_replay_reason IS NULL OR last_full_replay_reason IN "
+            "('initial', 'history_changed')",
+            name="reason",
+        ),
     )
 
 
@@ -17128,4 +17326,674 @@ class GammaRouteDecision(Base):
         ),
         CheckConstraint("(action = 'error') = (error IS NOT NULL)", name="error"),
         Index("ix_gamma_route_decisions_created_at", "created_at"),
+    )
+
+
+WATCHER_EVENT_KINDS = (
+    "observation",
+    "decision",
+    "miner_reply",
+    "issue_filed",
+    "job_dispatched",
+    "review_requested",
+    "skipped",
+    "error",
+)
+
+
+class WatcherEvent(Base):
+    """One self-reported subnet-watcher event. Append-only.
+
+    An automated watcher (a Ditto workflow or Ditto Code job connected to the
+    SN118 Backroom MCP) records what it observed, what it decided, and which
+    external action it took: a miner reply, a filed GitHub issue, a dispatched
+    coding job or a PR review request. ``actor`` is the Backroom operator whose
+    OAuth grant the watcher used. Rows are telemetry for operators; they change
+    no subnet state and prove nothing about the external system they describe.
+    ``event_id`` is the caller's idempotency key and ``payload_sha256`` the
+    canonical digest that decides whether a replay matches.
+    """
+
+    __tablename__ = "watcher_events"
+
+    seq: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    event_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    run_id: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    agent_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True), nullable=True)
+    hotkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    github_repo: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    issue_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    job_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    external_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dedupe_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    details: Mapped[dict | None] = mapped_column(_JSON_VARIANT, nullable=True)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    client_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payload_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    occurred_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    redacted_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN (" + ", ".join(f"'{kind}'" for kind in WATCHER_EVENT_KINDS) + ")",
+            name="kind",
+        ),
+        CheckConstraint("length(trim(run_id)) BETWEEN 1 AND 200", name="run_id"),
+        CheckConstraint(
+            "(redacted_at IS NULL AND summary IS NOT NULL "
+            "AND length(trim(summary)) BETWEEN 1 AND 4000) "
+            "OR (redacted_at IS NOT NULL AND summary IS NULL)",
+            name="summary",
+        ),
+        CheckConstraint(
+            "(redacted_at IS NULL AND details IS NOT NULL) "
+            "OR (redacted_at IS NOT NULL AND details IS NULL)",
+            name="details",
+        ),
+        CheckConstraint("length(trim(actor)) >= 1", name="actor"),
+        CheckConstraint("pr_number IS NULL OR pr_number > 0", name="pr_number"),
+        CheckConstraint(
+            "issue_number IS NULL OR issue_number > 0", name="issue_number"
+        ),
+        CheckConstraint(
+            "external_url IS NULL OR external_url LIKE 'https://%'",
+            name="external_url",
+        ),
+        CheckConstraint("payload_sha256 ~ '^[0-9a-f]{64}$'", name="payload_sha256"),
+        UniqueConstraint("event_id"),
+        Index("ix_watcher_events_run_id", "run_id", "seq"),
+        Index("ix_watcher_events_kind", "kind", "seq"),
+        Index("ix_watcher_events_recorded_at", "recorded_at"),
+        Index("ix_watcher_events_actor_recorded_at", "actor", "recorded_at"),
+        Index(
+            "ix_watcher_events_dedupe_key",
+            "dedupe_key",
+            postgresql_where=text("dedupe_key IS NOT NULL"),
+        ),
+        Index(
+            "ix_watcher_events_agent_id",
+            "agent_id",
+            postgresql_where=text("agent_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_watcher_events_hotkey",
+            "hotkey",
+            postgresql_where=text("hotkey IS NOT NULL"),
+        ),
+    )
+
+
+class ModelTrainingSettingsRevision(Base):
+    """Append-only policy revisions for the ``model_training`` competition."""
+
+    __tablename__ = "model_training_settings_revisions"
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    scope: Mapped[str] = mapped_column(Text, nullable=False)
+    settings: Mapped[dict[str, object]] = mapped_column(_JSON_VARIANT, nullable=False)
+    checksum: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("scope = '*'", name="model_training_settings_scope_check"),
+        CheckConstraint(
+            "length(checksum) = 64", name="model_training_settings_checksum_check"
+        ),
+        CheckConstraint(
+            "parent_revision >= 0",
+            name="model_training_settings_parent_revision_check",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) >= 8", name="model_training_settings_reason_check"
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="model_training_settings_actor_check",
+        ),
+        UniqueConstraint(
+            "scope", "parent_revision", name="model_training_settings_scope_parent_key"
+        ),
+    )
+
+
+class ModelTrainingSubmission(Base):
+    """One signed, committed Data + Declarative Recipe submission."""
+
+    __tablename__ = "model_training_submissions"
+
+    submission_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    ditto_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ditto_link_source: Mapped[str | None] = mapped_column(Text, nullable=True)
+    hf_repo: Mapped[str] = mapped_column(Text, nullable=False)
+    revision: Mapped[str] = mapped_column(Text, nullable=False)
+    manifest: Mapped[dict[str, object]] = mapped_column(_JSON_VARIANT, nullable=False)
+    manifest_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    recipe: Mapped[dict[str, object] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    canonical_recipe_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    canonical_dataset_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    canonical_bundle_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    target_role: Mapped[str] = mapped_column(Text, nullable=False)
+    base_id: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    commitment_block: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    total_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    dataset_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    example_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stage_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_steps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    release_status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="private"
+    )
+    crowned_season: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    crowned_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    release_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    released_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    screening_detail: Mapped[dict[str, object] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    screening_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    screening_lease_until: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "length(hotkey) BETWEEN 1 AND 64", name="model_training_submissions_hotkey"
+        ),
+        CheckConstraint(
+            "length(hf_repo) BETWEEN 3 AND 200",
+            name="model_training_submissions_hf_repo",
+        ),
+        CheckConstraint(
+            "revision ~ '^[0-9a-f]{40}$'", name="model_training_submissions_revision"
+        ),
+        CheckConstraint(
+            "manifest_sha256 ~ '^[0-9a-f]{64}$'",
+            name="model_training_submissions_manifest_sha",
+        ),
+        CheckConstraint(
+            "target_role IN ('executor', 'cpm', 'docpointer', 'tools_head')",
+            name="model_training_submissions_role",
+        ),
+        CheckConstraint(
+            "kind IN ('recipe_data', 'recipe_data_weights')",
+            name="model_training_submissions_kind",
+        ),
+        CheckConstraint(
+            "status IN ('screening', 'queued', 'scored', 'rejected', 'superseded')",
+            name="model_training_submissions_status",
+        ),
+        CheckConstraint(
+            "release_status IN ('private', 'embargoed', 'released')",
+            name="model_training_submissions_release_status",
+        ),
+        CheckConstraint(
+            "commitment_block >= 0 AND total_bytes > 0 "
+            "AND dataset_bytes > 0 AND screening_attempts >= 0",
+            name="model_training_submissions_counts",
+        ),
+        CheckConstraint(
+            "(status = 'rejected') = (reject_reason IS NOT NULL)",
+            name="model_training_submissions_rejected",
+        ),
+        CheckConstraint(
+            "status IN ('screening', 'rejected') "
+            "OR canonical_bundle_sha256 IS NOT NULL",
+            name="model_training_submissions_screened",
+        ),
+        CheckConstraint(
+            "(release_status = 'released') = (released_at IS NOT NULL)",
+            name="model_training_submissions_released_ts",
+        ),
+        Index(
+            "model_training_submissions_hotkey_idx",
+            "hotkey",
+            text("created_at DESC"),
+        ),
+        Index("model_training_submissions_status_idx", "status", "created_at"),
+        Index("model_training_submissions_bundle_idx", "canonical_bundle_sha256"),
+        Index("model_training_submissions_manifest_idx", "manifest_sha256"),
+        Index("model_training_submissions_release_idx", "release_status", "release_at"),
+    )
+
+
+class ModelTrainingSeason(Base):
+    """One commit-then-open season of the ``model_training`` competition."""
+
+    __tablename__ = "model_training_seasons"
+
+    season: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    open_block: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    open_block_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    secret_commitment: Mapped[str] = mapped_column(Text, nullable=False)
+    seeds: Mapped[list[int]] = mapped_column(_JSON_VARIANT, nullable=False)
+    bench_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    training_score_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    king_submission_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True), nullable=True
+    )
+    king_scores: Mapped[dict[str, float]] = mapped_column(
+        _JSON_VARIANT, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    gpu_sku: Mapped[str | None] = mapped_column(Text, nullable=True)
+    settings_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    opened_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    closes_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint("season >= 1", name="model_training_seasons_season"),
+        CheckConstraint(
+            "open_block_hash ~ '^0x[0-9a-f]{64}$'",
+            name="model_training_seasons_block_hash",
+        ),
+        CheckConstraint(
+            "secret_commitment ~ '^[0-9a-f]{64}$'",
+            name="model_training_seasons_secret_commitment",
+        ),
+        Index(
+            "model_training_seasons_open_key",
+            text("(closed_at IS NULL)"),
+            unique=True,
+            postgresql_where=text("closed_at IS NULL"),
+        ),
+    )
+
+
+class ModelTrainingRun(Base):
+    """One trusted GPU training+evaluation run (King reference or submission)."""
+
+    __tablename__ = "model_training_runs"
+
+    run_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    submission_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        nullable=True,
+    )
+    base_id: Mapped[str] = mapped_column(Text, nullable=False)
+    season: Mapped[int] = mapped_column(Integer, nullable=False)
+    training_score_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    public_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    holdout_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    paired_z: Mapped[float | None] = mapped_column(Float, nullable=True)
+    kl_tok: Mapped[float | None] = mapped_column(Float, nullable=True)
+    recitation_share: Mapped[float | None] = mapped_column(Float, nullable=True)
+    merged_weights_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    components: Mapped[dict[str, object] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    per_seed: Mapped[list[dict[str, object]] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    scorer_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    scorer_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gpu_sku: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    lease_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    started_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    fault: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('submission', 'reference')", name="model_training_runs_kind"
+        ),
+        CheckConstraint(
+            "(kind = 'submission') = (submission_id IS NOT NULL)",
+            name="model_training_runs_kind_submission",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'leased', 'scored', 'failed', 'abandoned')",
+            name="model_training_runs_status",
+        ),
+        CheckConstraint(
+            "(status = 'scored') = (score IS NOT NULL)",
+            name="model_training_runs_scored",
+        ),
+        CheckConstraint(
+            "(status = 'leased') = (lease_id IS NOT NULL)",
+            name="model_training_runs_leased",
+        ),
+        CheckConstraint(
+            "(lease_id IS NULL) = (lease_expires_at IS NULL)",
+            name="model_training_runs_lease_expiry",
+        ),
+        CheckConstraint(
+            "(status IN ('scored', 'failed', 'abandoned')) = (finished_at IS NOT NULL)",
+            name="model_training_runs_finished",
+        ),
+        CheckConstraint("attempts >= 0", name="model_training_runs_attempts"),
+        Index(
+            "model_training_runs_open_submission_key",
+            "submission_id",
+            "season",
+            unique=True,
+            postgresql_where=text(
+                "submission_id IS NOT NULL AND status IN ('queued', 'leased')"
+            ),
+        ),
+        Index(
+            "model_training_runs_open_reference_key",
+            "season",
+            "base_id",
+            unique=True,
+            postgresql_where=text(
+                "kind = 'reference' AND status IN ('queued', 'leased')"
+            ),
+        ),
+        Index(
+            "model_training_runs_season_status_idx", "season", "status", "created_at"
+        ),
+    )
+
+
+class ModelTrainingCreditCharge(Base):
+    """Idempotent Ditto Credits admission fee record for a training submission."""
+
+    __tablename__ = "model_training_credit_charges"
+
+    charge_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    submission_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True),
+        nullable=False,
+    )
+    hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    ditto_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    link_source: Mapped[str] = mapped_column(Text, nullable=False)
+    amount_microusd: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
+    external_receipt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "idempotency_key", name="model_training_credit_charges_idem_key"
+        ),
+        CheckConstraint(
+            "amount_microusd >= 0", name="model_training_credit_charges_amount"
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'charged', 'refund_pending', "
+            "'refunded', 'failed', 'uncertain')",
+            name="model_training_credit_charges_status",
+        ),
+        Index(
+            "model_training_credit_charges_submission_idx",
+            "submission_id",
+            text("created_at DESC"),
+        ),
+    )
+
+
+class ModelTrainingScorerHeartbeat(Base):
+    """Latest poll from each trusted model_training GPU trainer/scorer."""
+
+    __tablename__ = "model_training_scorer_heartbeats"
+
+    scorer_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    scorer_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gpu_sku: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_poll: Mapped[str] = mapped_column(Text, nullable=False)
+    first_seen_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ModelTrainingOperatorAction(Base):
+    """Append-only operator audit trail for ``model_training`` actions."""
+
+    __tablename__ = "model_training_operator_actions"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    subject: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    detail: Mapped[dict[str, object]] = mapped_column(
+        _JSON_VARIANT, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('rotate_season', 'rescore', 'reject', 'crown')",
+            name="model_training_operator_actions_action",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) >= 8",
+            name="model_training_operator_actions_reason",
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="model_training_operator_actions_actor",
+        ),
+        Index(
+            "model_training_operator_actions_subject_idx",
+            "subject",
+            text("created_at DESC"),
+        ),
+    )
+
+
+class SubmissionFeeBuybackRevision(Base):
+    """Append-only, operator-audited submission-fee buyback-and-burn policy."""
+
+    __tablename__ = "submission_fee_buyback_revisions"
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    mode: Mapped[str] = mapped_column(Text, nullable=False, server_default="off")
+    buyback_burn_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    burn_action: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="burn_alpha"
+    )
+    include_readmissions: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    min_sweep_rao: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="100000000"
+    )
+    max_sweep_rao: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="10000000000"
+    )
+    max_slippage_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="200"
+    )
+    sweep_cadence_hours: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="24"
+    )
+    target_netuid: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="118"
+    )
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "parent_revision >= 0",
+            name="submission_fee_buyback_rev_parent_check",
+        ),
+        CheckConstraint(
+            "mode IN ('off', 'shadow', 'enforce')",
+            name="submission_fee_buyback_rev_mode_check",
+        ),
+        CheckConstraint(
+            "buyback_burn_bps BETWEEN 0 AND 10000",
+            name="submission_fee_buyback_rev_bps_check",
+        ),
+        CheckConstraint(
+            "burn_action IN ('burn_alpha', 'recycle_alpha')",
+            name="submission_fee_buyback_rev_burn_action_check",
+        ),
+        CheckConstraint(
+            "min_sweep_rao >= 1 AND max_sweep_rao >= min_sweep_rao",
+            name="submission_fee_buyback_rev_sweep_bounds_check",
+        ),
+        CheckConstraint(
+            "max_slippage_bps BETWEEN 10 AND 1500",
+            name="submission_fee_buyback_rev_slippage_check",
+        ),
+        CheckConstraint(
+            "sweep_cadence_hours BETWEEN 1 AND 720",
+            name="submission_fee_buyback_rev_cadence_check",
+        ),
+        CheckConstraint(
+            "target_netuid >= 1",
+            name="submission_fee_buyback_rev_netuid_check",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) >= 8",
+            name="submission_fee_buyback_rev_reason_check",
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="submission_fee_buyback_rev_actor_check",
+        ),
+        UniqueConstraint(
+            "parent_revision",
+            name="submission_fee_buyback_rev_parent_key",
+        ),
+    )
+
+
+class SubmissionFeeBuybackExecution(Base):
+    """Immutable on-chain receipt of one submission-fee buyback-and-burn sweep."""
+
+    __tablename__ = "submission_fee_buyback_executions"
+
+    execution_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True), primary_key=True, nullable=False
+    )
+    policy_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    burn_action: Mapped[str] = mapped_column(Text, nullable=False)
+    target_netuid: Mapped[int] = mapped_column(Integer, nullable=False)
+    tao_spent_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    alpha_burned_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    block_number: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    block_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    extrinsic_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    extrinsic_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    executor_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
+    note: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "policy_revision >= 0",
+            name="submission_fee_buyback_exec_policy_rev_check",
+        ),
+        CheckConstraint(
+            "burn_action IN ('burn_alpha', 'recycle_alpha')",
+            name="submission_fee_buyback_exec_burn_action_check",
+        ),
+        CheckConstraint(
+            "target_netuid >= 1",
+            name="submission_fee_buyback_exec_netuid_check",
+        ),
+        CheckConstraint(
+            "tao_spent_rao >= 1",
+            name="submission_fee_buyback_exec_tao_check",
+        ),
+        CheckConstraint(
+            "alpha_burned_rao >= 1",
+            name="submission_fee_buyback_exec_alpha_check",
+        ),
+        CheckConstraint(
+            "block_number >= 1 AND extrinsic_index >= 0",
+            name="submission_fee_buyback_exec_chain_pos_check",
+        ),
+        CheckConstraint(
+            "executor_coldkey ~ '^[1-9A-HJ-NP-Za-km-z]{32,64}$'",
+            name="submission_fee_buyback_exec_coldkey_check",
+        ),
+        CheckConstraint(
+            "length(trim(note)) >= 4",
+            name="submission_fee_buyback_exec_note_check",
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="submission_fee_buyback_exec_actor_check",
+        ),
+        UniqueConstraint(
+            "block_hash",
+            "extrinsic_index",
+            name="submission_fee_buyback_exec_chain_proof_key",
+        ),
+        Index(
+            "submission_fee_buyback_exec_created_idx",
+            text("created_at DESC"),
+        ),
     )

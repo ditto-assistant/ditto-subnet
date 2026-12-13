@@ -52,6 +52,7 @@ from ditto.api_models.continual_retest_settings import (
 from ditto.api_models.emission_eligibility import AgentEmissionEligibility
 from ditto.api_models.generator_ledger import GeneratorLedgerResponse
 from ditto.api_models.model_context import ModelContextLedgerResponse
+from ditto.api_models.model_training import ModelTrainingLedgerResponse
 from ditto.api_models.router_ledger import RouterLedgerResponse
 from ditto.api_models.track_share_settings import (
     TRACK_SHARES_PROTOCOL,
@@ -107,6 +108,12 @@ from ditto.api_server.model_context_competition import (
 )
 from ditto.api_server.model_context_competition import (
     load_settings as load_model_context_settings,
+)
+from ditto.api_server.model_training_competition import (
+    build_ledger as build_model_training_ledger,
+)
+from ditto.api_server.model_training_competition import (
+    load_settings as load_model_training_settings,
 )
 from ditto.api_server.treasury_read_diagnostics import treasury_read_failure_kind
 from ditto.api_server.validator_request_outcomes import (
@@ -1940,6 +1947,42 @@ async def model_context_ledger(
     )
     resolved = await load_model_context_settings(session)
     return await build_model_context_ledger(
+        session, resolved=resolved, now=datetime.now(UTC)
+    )
+
+
+@router.get(
+    "/model-training-ledger",
+    response_model=ModelTrainingLedgerResponse,
+    responses={
+        401: {"description": "Missing/invalid validator auth."},
+        409: {"description": "Stale or replayed ledger request proof."},
+        503: {"description": "Chain unavailable, or nonce store unavailable."},
+    },
+)
+async def model_training_ledger(
+    request: Request,
+    response: Response,
+    chain: ChainDep,
+    session: SessionDep,
+    x_validator_hotkey: Annotated[str | None, Header()] = None,
+    x_validator_ledger_nonce: Annotated[UUID | None, Header()] = None,
+    x_validator_ledger_requested_at: Annotated[datetime | None, Header()] = None,
+    x_validator_ledger_signature: Annotated[str | None, Header()] = None,
+) -> ModelTrainingLedgerResponse:
+    """The model_training (Data + Methodology + Weights) shadow ledger."""
+    response.headers["Cache-Control"] = "no-store"
+    await _authorize_ledger_request(
+        request,
+        chain,
+        session,
+        x_validator_hotkey=x_validator_hotkey,
+        x_validator_ledger_nonce=x_validator_ledger_nonce,
+        x_validator_ledger_requested_at=x_validator_ledger_requested_at,
+        x_validator_ledger_signature=x_validator_ledger_signature,
+    )
+    resolved = await load_model_training_settings(session)
+    return await build_model_training_ledger(
         session, resolved=resolved, now=datetime.now(UTC)
     )
 
