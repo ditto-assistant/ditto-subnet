@@ -44312,6 +44312,45 @@ export interface components {
             submitted_at: string;
         };
         /**
+         * PublicSubmissionFeeBuybackReceiptView
+         * @description Public-safe receipt projection omitting internal operator notes and actor.
+         */
+        PublicSubmissionFeeBuybackReceiptView: {
+            /** Alpha Burned Rao */
+            alpha_burned_rao: number;
+            /** Block Hash */
+            block_hash: string;
+            /** Block Number */
+            block_number: number;
+            /**
+             * Burn Action
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Execution Id
+             * Format: uuid
+             */
+            execution_id: string;
+            /** Executor Coldkey */
+            executor_coldkey: string;
+            /** Extrinsic Hash */
+            extrinsic_hash: string;
+            /** Extrinsic Index */
+            extrinsic_index: number;
+            /** Policy Revision */
+            policy_revision: number;
+            /** Tao Spent Rao */
+            tao_spent_rao: number;
+            /** Target Netuid */
+            target_netuid: number;
+        };
+        /**
          * PublicSubmissionFeeBuybackResponse
          * @description Public transparency view of SN118 submission-fee buyback-and-burn.
          */
@@ -44336,7 +44375,7 @@ export interface components {
             /** Policy Revision */
             policy_revision: number;
             /** Recent Receipts */
-            recent_receipts: components["schemas"]["SubmissionFeeBuybackReceiptView"][];
+            recent_receipts: components["schemas"]["PublicSubmissionFeeBuybackReceiptView"][];
             /** Target Netuid */
             target_netuid: number;
         };

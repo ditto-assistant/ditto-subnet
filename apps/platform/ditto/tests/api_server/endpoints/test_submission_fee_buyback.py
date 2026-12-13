@@ -265,7 +265,39 @@ async def test_submission_fee_buyback_lifecycle_and_receipt_accounting(
     )
     assert r_dup.status_code == 409
 
-    # 7. Public transparency endpoint reflects updated obligation & alpha burned!
+    # 6b. Sweep preview enforces configured sweep_cadence_hours after a recent receipt.
+    p_cadence = (
+        await client.get("/api/v1/admin/submission-fee-buyback/preview", headers=_ADMIN)
+    ).json()
+    assert p_cadence["eligible_to_execute"] is False
+    assert p_cadence["blocked_reason"] == "sweep_cadence_not_elapsed"
+
+    # 6c. Confirmation binds include_readmissions (mismatched toggle -> 409).
+    r_readm_mismatch = await client.post(
+        "/api/v1/admin/submission-fee-buyback",
+        headers=_ADMIN,
+        json={
+            "expected_revision": 2,
+            "policy": {
+                "mode": "enforce",
+                "buyback_burn_bps": 7500,
+                "burn_action": "recycle_alpha",
+                "include_readmissions": False,
+            },
+            "reason": "Toggle readmissions without updating confirmation",
+            "actor": "peyton@omniaura.ai",
+            "confirmation": submission_fee_buyback_confirmation(
+                mode="enforce",
+                buyback_burn_bps=7500,
+                burn_action="recycle_alpha",
+                include_readmissions=True,
+            ),
+        },
+    )
+    assert r_readm_mismatch.status_code == 409
+
+    # 7. Public transparency endpoint reflects updated obligation & alpha burned,
+    #    and omits internal operator note/actor fields on public receipts.
     r_pub = await client.get("/api/v1/public/submission-fee-buyback")
     assert r_pub.status_code == 200, r_pub.text
     pub = r_pub.json()
@@ -276,3 +308,12 @@ async def test_submission_fee_buyback_lifecycle_and_receipt_accounting(
     assert pub["accounting"]["pending_obligation_rao"] == 500_000_000
     assert pub["accounting"]["total_alpha_burned_rao"] == 85_000_000_000
     assert len(pub["recent_receipts"]) == 1
+    assert "note" not in pub["recent_receipts"][0]
+    assert "actor" not in pub["recent_receipts"][0]
+
+    # Admin view still includes note and actor for auditability.
+    r_adm_after = (
+        await client.get("/api/v1/admin/submission-fee-buyback", headers=_ADMIN)
+    ).json()
+    assert r_adm_after["recent_receipts"][0]["note"] == receipt_body["note"]
+    assert r_adm_after["recent_receipts"][0]["actor"] == receipt_body["actor"]

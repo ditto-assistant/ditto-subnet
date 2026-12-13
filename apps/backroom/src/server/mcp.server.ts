@@ -4920,7 +4920,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Set submission-fee buyback & burn policy',
       description:
-        'Append one CAS-guarded revision of the SN118 submission-fee buyback-and-burn policy (mode off|shadow|enforce, buyback_burn_bps 0..10000 where 5000 = 50%, burn_action burn_alpha|recycle_alpha, sweep bounds, slippage cap). Requires expectedRevision from get_submission_fee_buyback, an operator reason (>=8 chars), and exact confirmation "SET SUBMISSION FEE BUYBACK <MODE> <BPS>BPS <BURN_ACTION>". Custody signing remains separate. Requires backroom:write.',
+        'Append one CAS-guarded revision of the SN118 submission-fee buyback-and-burn policy (mode off|shadow|enforce, buyback_burn_bps 0..10000 where 5000 = 50%, burn_action burn_alpha|recycle_alpha, include_readmissions, sweep bounds, slippage cap). Requires expectedRevision from get_submission_fee_buyback, an operator reason (>=8 chars), and exact confirmation "SET SUBMISSION FEE BUYBACK <MODE> <BPS>BPS <BURN_ACTION> READMISSIONS:<ON|OFF>". Custody signing remains separate. Requires backroom:write.',
       inputSchema: setSubmissionFeeBuybackInputSchema,
       annotations: toolAnnotations('write', true),
     },

@@ -20,35 +20,41 @@ const fmtTao = (rao: number, digits = 6) =>
 
 export function SubmissionFeeBuybackControl({
   initialState,
+  initialError,
   readOnly,
 }: {
-  initialState: Control
+  initialState: Control | null
+  initialError?: string | null
   readOnly: boolean
 }) {
   const refreshControl = useServerFn(getSubmissionFeeBuybackControl)
   const applyPolicy = useServerFn(setSubmissionFeeBuybackControl)
-  const [state, setState] = useState(initialState)
-  const [mode, setMode] = useState(initialState.current.policy.mode)
-  const [bps, setBps] = useState(initialState.current.policy.buyback_burn_bps)
+  const [state, setState] = useState<Control | null>(initialState)
+  const [mode, setMode] = useState(initialState?.current.policy.mode ?? 'off')
+  const [bps, setBps] = useState(
+    initialState?.current.policy.buyback_burn_bps ?? 0,
+  )
   const [burnAction, setBurnAction] = useState(
-    initialState.current.policy.burn_action,
+    initialState?.current.policy.burn_action ?? 'burn_alpha',
   )
   const [includeReadmissions, setIncludeReadmissions] = useState(
-    initialState.current.policy.include_readmissions,
+    initialState?.current.policy.include_readmissions ?? true,
   )
   const [reason, setReason] = useState('')
   const [confirmation, setConfirmation] = useState('')
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
+  const [error, setError] = useState(initialError ?? '')
   const [success, setSuccess] = useState('')
 
   const expectedConfirmation = submissionFeeBuybackConfirmation(
     mode,
     bps,
     burnAction,
+    includeReadmissions,
   )
   const validEnforce = mode !== 'enforce' || bps > 0
   const ready =
+    state !== null &&
     validEnforce &&
     reason.trim().length >= 8 &&
     confirmation.trim() === expectedConfirmation
@@ -81,7 +87,7 @@ export function SubmissionFeeBuybackControl({
   }
 
   const submit = async () => {
-    if (!ready) return
+    if (!ready || !state) return
     setLoading(true)
     setError('')
     setSuccess('')
@@ -113,6 +119,37 @@ export function SubmissionFeeBuybackControl({
     } finally {
       setLoading(false)
     }
+  }
+
+  if (!state) {
+    return (
+      <section className="overflow-hidden rounded-xl border border-[var(--red)]/25 bg-[var(--panel)] p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex items-start gap-3">
+            <div className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-[var(--red-dim)] text-[var(--red)]">
+              <Flame className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold">
+                Submission-fee buyback &amp; burn unavailable
+              </h2>
+              <p className="mt-1 text-xs leading-5 text-[var(--muted-strong)]">
+                {error || 'Unable to load buyback-and-burn policy state.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={refresh}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--line)] bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-[var(--muted-strong)] hover:bg-white/[0.06] disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Retry
+          </button>
+        </div>
+      </section>
+    )
   }
 
   const { accounting } = state

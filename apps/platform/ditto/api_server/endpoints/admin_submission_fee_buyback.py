@@ -30,6 +30,7 @@ from ditto.api_server.submission_fee_buyback import (
     list_buyback_receipts,
     list_buyback_revisions,
     policy_from_row,
+    public_receipt_view,
     receipt_view,
     revision_view,
 )
@@ -101,6 +102,7 @@ async def set_submission_fee_buyback(
         mode=payload.policy.mode,
         buyback_burn_bps=payload.policy.buyback_burn_bps,
         burn_action=payload.policy.burn_action,
+        include_readmissions=payload.policy.include_readmissions,
     )
     if payload.confirmation != expected_phrase:
         raise HTTPException(
@@ -252,5 +254,5 @@ async def get_public_submission_fee_buyback(
         include_readmissions=policy.include_readmissions,
         target_netuid=policy.target_netuid,
         accounting=accounting,
-        recent_receipts=[receipt_view(row) for row in receipts],
+        recent_receipts=[public_receipt_view(row) for row in receipts],
     )

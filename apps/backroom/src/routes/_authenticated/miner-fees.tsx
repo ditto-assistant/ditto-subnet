@@ -12,12 +12,26 @@ import {
 
 export const Route = createFileRoute('/_authenticated/miner-fees')({
   loader: async () => {
-    const [summary, depositAddress, feeBuyback] = await Promise.all([
+    const [summary, depositAddress, feeBuybackResult] = await Promise.all([
       getMinerFeeSummary(),
       getSubmissionDepositAddressControl(),
-      getSubmissionFeeBuybackControl(),
+      getSubmissionFeeBuybackControl().then(
+        (state) => ({ state, error: null as string | null }),
+        (cause: unknown) => ({
+          state: null,
+          error:
+            cause instanceof Error
+              ? cause.message
+              : 'Unable to load buyback-and-burn policy',
+        }),
+      ),
     ])
-    return { summary, depositAddress, feeBuyback }
+    return {
+      summary,
+      depositAddress,
+      feeBuyback: feeBuybackResult.state,
+      feeBuybackError: feeBuybackResult.error,
+    }
   },
   pendingComponent: MinerFeesPending,
   errorComponent: MinerFeesError,
@@ -25,9 +39,10 @@ export const Route = createFileRoute('/_authenticated/miner-fees')({
 })
 
 function MinerFeesPage() {
-  const { summary, depositAddress, feeBuyback } = Route.useLoaderData()
+  const { summary, depositAddress, feeBuyback, feeBuybackError } =
+    Route.useLoaderData()
   const { user } = Route.useRouteContext()
-  return <div><PageHeader label="SN118 accounting" title="Miner submission fees" description="Track gross TAO received for accepted submissions and historical USD value captured when each payment was verified. Validator stake and unrelated wallet activity are excluded." aside={<div className="flex items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--panel)] px-3 py-2 text-xs text-[var(--muted-strong)]"><Database className="h-3.5 w-3.5 text-[var(--acid)]" />Database backed</div>} /><div className="mt-6 space-y-6"><SubmissionFeeBuybackControl initialState={feeBuyback} readOnly={user.accessLevel === 'read'} /><SubmissionDepositAddressControl initialState={depositAddress} readOnly={user.accessLevel === 'read'} /><MinerFeePanel summary={summary} /></div></div>
+  return <div><PageHeader label="SN118 accounting" title="Miner submission fees" description="Track gross TAO received for accepted submissions and historical USD value captured when each payment was verified. Validator stake and unrelated wallet activity are excluded." aside={<div className="flex items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--panel)] px-3 py-2 text-xs text-[var(--muted-strong)]"><Database className="h-3.5 w-3.5 text-[var(--acid)]" />Database backed</div>} /><div className="mt-6 space-y-6"><SubmissionFeeBuybackControl initialState={feeBuyback} initialError={feeBuybackError} readOnly={user.accessLevel === 'read'} /><SubmissionDepositAddressControl initialState={depositAddress} readOnly={user.accessLevel === 'read'} /><MinerFeePanel summary={summary} /></div></div>
 }
 
 function MinerFeesPending() {

@@ -180,12 +180,37 @@ def upgrade() -> None:
         "submission_fee_buyback_executions",
         [sa.text("created_at DESC")],
     )
+    op.execute(
+        """CREATE FUNCTION submission_fee_buyback_execution_immutable()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            RAISE EXCEPTION 'submission fee buyback executions are append-only';
+        END $$"""
+    )
+    op.execute(
+        "CREATE TRIGGER submission_fee_buyback_executions_immutable "
+        "BEFORE UPDATE OR DELETE ON submission_fee_buyback_executions "
+        "FOR EACH ROW EXECUTE FUNCTION "
+        "submission_fee_buyback_execution_immutable()"
+    )
+    op.execute(
+        "CREATE TRIGGER submission_fee_buyback_executions_no_truncate "
+        "BEFORE TRUNCATE ON submission_fee_buyback_executions "
+        "FOR EACH STATEMENT EXECUTE FUNCTION "
+        "submission_fee_buyback_execution_immutable()"
+    )
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    if bind.execute(
+        sa.text("SELECT EXISTS (SELECT 1 FROM submission_fee_buyback_executions)")
+    ).scalar():
+        raise RuntimeError("refusing to drop recorded buyback burn receipts")
     op.drop_index(
         "submission_fee_buyback_exec_created_idx",
         table_name="submission_fee_buyback_executions",
     )
     op.drop_table("submission_fee_buyback_executions")
     op.drop_table("submission_fee_buyback_revisions")
+    op.execute("DROP FUNCTION submission_fee_buyback_execution_immutable()")

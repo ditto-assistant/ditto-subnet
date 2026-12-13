@@ -57,11 +57,17 @@ ExecutorColdkey = Annotated[
 
 
 def submission_fee_buyback_confirmation(
-    *, mode: BuybackMode, buyback_burn_bps: int, burn_action: BurnAction
+    *,
+    mode: BuybackMode,
+    buyback_burn_bps: int,
+    burn_action: BurnAction,
+    include_readmissions: bool = True,
 ) -> str:
+    readmissions = "ON" if include_readmissions else "OFF"
     return (
         f"SET SUBMISSION FEE BUYBACK {mode.upper()} "
-        f"{buyback_burn_bps}BPS {burn_action.upper()}"
+        f"{buyback_burn_bps}BPS {burn_action.upper()} "
+        f"READMISSIONS:{readmissions}"
     )
 
 
@@ -220,6 +226,25 @@ class AdminRecordBuybackReceiptRequest(BaseModel):
     confirmation: Annotated[str, Field(min_length=1, max_length=200)]
 
 
+class PublicSubmissionFeeBuybackReceiptView(BaseModel):
+    """Public-safe receipt projection omitting internal operator notes and actor."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    execution_id: UUID
+    policy_revision: int
+    burn_action: BurnAction
+    target_netuid: int
+    tao_spent_rao: int
+    alpha_burned_rao: int
+    block_number: int
+    block_hash: str
+    extrinsic_index: int
+    extrinsic_hash: str
+    executor_coldkey: str
+    created_at: datetime
+
+
 class PublicSubmissionFeeBuybackResponse(BaseModel):
     """Public transparency view of SN118 submission-fee buyback-and-burn."""
 
@@ -233,4 +258,4 @@ class PublicSubmissionFeeBuybackResponse(BaseModel):
     include_readmissions: bool
     target_netuid: int
     accounting: SubmissionFeeBuybackAccounting
-    recent_receipts: list[SubmissionFeeBuybackReceiptView]
+    recent_receipts: list[PublicSubmissionFeeBuybackReceiptView]

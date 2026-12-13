@@ -133,8 +133,10 @@ export function submissionFeeBuybackConfirmation(
   mode: (typeof BUYBACK_MODES)[number],
   buybackBurnBps: number,
   burnAction: (typeof BURN_ACTIONS)[number],
+  includeReadmissions = true,
 ) {
-  return `SET SUBMISSION FEE BUYBACK ${mode.toUpperCase()} ${buybackBurnBps}BPS ${burnAction.toUpperCase()}`
+  const readmissions = includeReadmissions ? 'ON' : 'OFF'
+  return `SET SUBMISSION FEE BUYBACK ${mode.toUpperCase()} ${buybackBurnBps}BPS ${burnAction.toUpperCase()} READMISSIONS:${readmissions}`
 }
 
 export function recordBuybackReceiptConfirmation(

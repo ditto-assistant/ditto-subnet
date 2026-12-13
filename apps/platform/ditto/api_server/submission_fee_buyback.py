@@ -13,6 +13,7 @@ from ditto.api_models.submission_fee_buyback import (
     DEFAULT_BUYBACK_POLICY,
     BurnAction,
     BuybackMode,
+    PublicSubmissionFeeBuybackReceiptView,
     SubmissionFeeBuybackAccounting,
     SubmissionFeeBuybackPolicy,
     SubmissionFeeBuybackReceiptView,
@@ -91,6 +92,25 @@ def receipt_view(
         executor_coldkey=row.executor_coldkey,
         note=row.note,
         actor=row.actor,
+        created_at=_aware(row.created_at),
+    )
+
+
+def public_receipt_view(
+    row: SubmissionFeeBuybackExecution,
+) -> PublicSubmissionFeeBuybackReceiptView:
+    return PublicSubmissionFeeBuybackReceiptView(
+        execution_id=row.execution_id,
+        policy_revision=row.policy_revision,
+        burn_action=row.burn_action,  # type: ignore[arg-type]
+        target_netuid=row.target_netuid,
+        tao_spent_rao=row.tao_spent_rao,
+        alpha_burned_rao=row.alpha_burned_rao,
+        block_number=row.block_number,
+        block_hash=row.block_hash,
+        extrinsic_index=row.extrinsic_index,
+        extrinsic_hash=row.extrinsic_hash,
+        executor_coldkey=row.executor_coldkey,
         created_at=_aware(row.created_at),
     )
 
@@ -224,6 +244,15 @@ def build_sweep_preview(
         else 0
     )
     remaining = max(0, pending - sweep_amount)
+    cadence_blocked = (
+        accounting.last_execution_at is not None
+        and (
+            _aware(accounting.generated_at) - _aware(accounting.last_execution_at)
+        ).total_seconds()
+        < policy.sweep_cadence_hours * 3600
+    )
+    if cadence_blocked and blocked_reason is None:
+        blocked_reason = "sweep_cadence_not_elapsed"
     eligible = blocked_reason is None and sweep_amount > 0
     return SubmissionFeeBuybackSweepPreview(
         generated_at=accounting.generated_at,

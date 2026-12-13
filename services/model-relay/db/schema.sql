@@ -1368,6 +1368,18 @@ CREATE FUNCTION public.stamp_review_deadline_activation_created_at() RETURNS tri
 
 
 --
+-- Name: submission_fee_buyback_execution_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.submission_fee_buyback_execution_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+            RAISE EXCEPTION 'submission fee buyback executions are append-only';
+        END $$;
+
+
+--
 -- Name: verify_treasury_public_reconciliation(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -16869,6 +16881,20 @@ CREATE TRIGGER screening_review_events_immutable BEFORE DELETE OR UPDATE ON publ
 --
 
 CREATE TRIGGER screening_verification_replay_private_receipts_immutable BEFORE DELETE OR UPDATE ON public.screening_verification_replay_private_receipts FOR EACH ROW EXECUTE FUNCTION public.reject_v13_private_generation_mutation();
+
+
+--
+-- Name: submission_fee_buyback_executions submission_fee_buyback_executions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER submission_fee_buyback_executions_immutable BEFORE DELETE OR UPDATE ON public.submission_fee_buyback_executions FOR EACH ROW EXECUTE FUNCTION public.submission_fee_buyback_execution_immutable();
+
+
+--
+-- Name: submission_fee_buyback_executions submission_fee_buyback_executions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER submission_fee_buyback_executions_no_truncate BEFORE TRUNCATE ON public.submission_fee_buyback_executions FOR EACH STATEMENT EXECUTE FUNCTION public.submission_fee_buyback_execution_immutable();
 
 
 --
