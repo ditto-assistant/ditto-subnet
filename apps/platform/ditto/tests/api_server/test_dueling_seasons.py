@@ -2800,6 +2800,149 @@ class TestSeasonSeededRotation:
 _CATCHUP_VALIDATORS = ("5CatV1", "5CatV2", "5CatV3")
 
 
+class TestRotationCohortAtClose:
+    """The opening cohort is the board at the close, read before the score
+    window advances: a late scorer in the top five is re-scored on the new
+    set instead of expiring unscored."""
+
+    async def test_a_late_scorer_in_the_top_five_at_close_is_in_the_cohort(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from ditto.api_models.generator import GeneratorCompetitionSettings
+        from ditto.api_server.generator_competition import ResolvedSettings
+        from ditto.db.models import ScoreAuditEntry
+        from ditto.db.queries.audit import EVENT_SCORE_RETEST_QUEUED
+
+        default = await _generator(
+            session_maker,
+            hotkey=_DEFAULT_KEY,
+            owner="public-default",
+            salt="default",
+            public_default=True,
+        )
+        await _scored_round(session_maker, [(default, 0.5, 0.0)])
+        _expired, provisional, closing = await _season_sequence(session_maker, default)
+        # logan-style: scored after season 32's opening cohort was picked, so
+        # its only scores are in 31. It still counts at the close of 32 and
+        # tops the board; opening 33 expires 31.
+        late = await _seed_agent(session_maker, 1)
+        # Its only scores are in the closing season, also in the top five.
+        current = [await _seed_agent(session_maker, 2 + i) for i in range(4)]
+        sixth = await _seed_agent(session_maker, 9)
+        composites = {late: 0.97, sixth: 0.80}
+        composites.update({a: 0.93 - i / 100 for i, a in enumerate(current)})
+        now = datetime.now(UTC)
+        async with session_maker() as session, session.begin():
+            for agent_id, composite in composites.items():
+                season_id = provisional if agent_id == late else closing
+                for validator in _CATCHUP_VALIDATORS:
+                    session.add(
+                        _v16_score(agent_id, validator, season_id, composite=composite)
+                    )
+                    session.add(
+                        ValidatorTicket(
+                            agent_id=agent_id,
+                            validator_hotkey=validator,
+                            bench_version=16,
+                            slot_id="slot-0",
+                            status=TicketStatus.SCORED,
+                            purpose=TicketPurpose.CANONICAL_QUORUM,
+                            purpose_revision=1,
+                            issued_at=now,
+                            deadline=now + timedelta(minutes=90),
+                            attempt_count=1,
+                            manual_retry_grants=0,
+                            infra_retry_grants=0,
+                            dueling_season_id=season_id,
+                            slice_sha256="ab" * 32,
+                        )
+                    )
+            season = await session.get(DuelingSeason, closing)
+            assert season is not None
+            season.status = "closed"
+        opening = await _open_season(session_maker, default, season_index=33)
+        async with session_maker() as session, session.begin():
+            season = await session.get(DuelingSeason, opening)
+            assert season is not None
+            _uncommit(season)
+
+        async def _board(
+            session: AsyncSession, *, canonical_version: int, **_kwargs: Any
+        ) -> Any:
+            # The board the window allows when it is read: one entry per
+            # agent with a counted score, best first.
+            window = await dueling_season_window(session, canonical_version)
+            assert window is not None
+            rows = await session.execute(
+                select(Score.agent_id, func.max(Score.composite))
+                .where(Score.dueling_season_id.in_(sorted(window.comparable)))
+                .group_by(Score.agent_id)
+                .order_by(func.max(Score.composite).desc())
+            )
+            board = tuple(SimpleNamespace(agent_id=a) for a, _ in rows)
+            return board[:1], board[:5], board[:5], frozenset()
+
+        monkeypatch.setattr(
+            "ditto.api_server.endpoints.validator._current_retest_cohort", _board
+        )
+
+        async def _columns(_session: Any, season: DuelingSeason) -> Any:
+            pins = [{**column} for column in season.columns or ()]
+            return pins, {"submission_id": str(default.submission_id)}
+
+        monkeypatch.setattr(dueling_mod, "freeze_columns", _columns)
+        settings = GeneratorCompetitionSettings(dueling_enabled=True)
+        async with session_maker() as session, session.begin():
+            season = await session.get(DuelingSeason, opening)
+            assert season is not None
+            outcome = await dueling_mod._open(
+                session,
+                season,
+                resolved=ResolvedSettings(
+                    settings=settings, revision=1, checksum="", valid=True
+                ),
+                position=_position(33 * _EPOCHS),
+                anchor=(1, _BLOCK),
+                now=now,
+            )
+        assert "15 rotation re-test(s) queued" in outcome
+
+        async with session_maker() as session:
+            season = await session.get(DuelingSeason, opening)
+            assert season is not None and season.status == "open"
+            assert season.detail is not None
+            rotation = season.detail["rotation"]
+            cohort = [UUID(member["agent_id"]) for member in rotation["cohort"]]
+            # Champion first, then by rank: the late scorer and the four
+            # current-season agents. Nobody outside the top five at close.
+            assert cohort == [late, *current]
+            assert sixth not in cohort
+            assert rotation["queued"] == 15
+            # The same read once the window has advanced has lost the late
+            # scorer: that was the cohort before this change.
+            after = await dueling_mod.read_rotation_cohort(session, season)
+            assert late not in after.members and sixth in after.members
+            # Nothing is left for the season catch-up: it is in the cohort.
+            catchup = season.detail["catchup"]
+            assert catchup["in_opening_cohort"] == [str(late)]
+            assert catchup["agents"] == [] and catchup.get("queued", 0) == 0
+
+        async with session_maker() as session:
+            queued = list(
+                await session.execute(
+                    select(ScoreAuditEntry.agent_id, ScoreAuditEntry.validator_hotkey)
+                    .where(ScoreAuditEntry.event == EVENT_SCORE_RETEST_QUEUED)
+                    .order_by(ScoreAuditEntry.seq)
+                )
+            )
+        assert len(queued) == 15
+        assert sorted(v for a, v in queued if a == late) == sorted(_CATCHUP_VALIDATORS)
+
+
 class TestSeasonCatchup:
     """At a season boundary, a paid or public top-five agent with no score in
     the season that just closed gets one catch-up re-score on the new set."""
