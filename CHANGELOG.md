@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.535.0 (2026-12-13)
+
+### Features
+
+- **platform**: Monitor inference demand and simulate Gamma routes with SN91
+  ([#3754](https://github.com/ditto-assistant/ditto-subnet/pull/3754),
+  [`cdb0f0c`](https://github.com/ditto-assistant/ditto-subnet/commit/cdb0f0cdd2b2e36d60ce9f1cbababc440a14ec66))
+
+
 ## v0.534.4 (2026-12-13)
 
 ### Bug Fixes
