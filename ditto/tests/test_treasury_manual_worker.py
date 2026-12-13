@@ -529,7 +529,7 @@ def test_drain_reconciles_redelivery_without_fresh_admission(tmp_path, monkeypat
     j.close()
 
 
-def test_drain_refuses_unsigned_intent_and_missing_settlement(tmp_path):
+def test_drain_refuses_unsigned_intent_across_restart(tmp_path):
     from scripts import treasury_manual_worker as worker
 
     p, c, j, env, _ = setup(tmp_path)
@@ -538,6 +538,20 @@ def test_drain_refuses_unsigned_intent_and_missing_settlement(tmp_path):
     j.close()
     j = open_journal(tmp_path, p, "transfer")
     assert not worker.journal_idle(j, p)
+    j.close()
+
+
+def test_drain_requires_matching_terminal_settlement(tmp_path):
+    from scripts import treasury_manual_worker as worker
+
+    p, _, j, _, _ = setup(tmp_path)
+    j.db.execute("UPDATE operations SET state='expired'")
+    assert not worker.journal_idle(j, p)
+    j.db.execute(
+        "UPDATE operations SET settlement_json="
+        "json_set(settlement_json,'$.status','expired')"
+    )
+    assert worker.journal_idle(j, p)
     j.db.execute("UPDATE operations SET settlement_json=NULL")
     assert not worker.journal_idle(j, p)
     j.close()

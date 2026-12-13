@@ -265,8 +265,14 @@ at `0xbcb5e016bf817eb54da1d58ed6b59d543958b539c317295ee9bce86fbdabf3df`
 returned eleven Transfer entries. In addition to the five expected calls
 it included EVM deposit, transfer_gamma, three HashedAccounts checks and
 Utility.batch_all. Registration also includes the checks and batch wrapper.
-Review [upstream filters](https://github.com/RaoFoundation/subtensor/blob/91ecc5cc1ee943ff2c783c0cca64ef49795f0ad8/runtime/src/proxy_filters/mod.rs)
+Review [upstream filters](https://github.com/RaoFoundation/subtensor/blob/5bc718c48d93444b17787504affebda7999fd53a/runtime/src/proxy_filters/mod.rs)
 as a source lead only. A runtime-interface match alone cannot prove scope.
+
+The archive shows this predates v502. At block 9442680 (v486), Transfer
+had five entries and Registration four. At 9442681 (v488), the counts rose
+to ten and eight and both proxy metadata entries above changed. Transaction
+version stayed at 1 until 9570596 (v494), then changed again from 2 to 3
+at 9693957 (v501). The v502 transition at 9695241 retained version 3.
 
 Before reopening, remeasure the current finalized hash, verify matching build
 and source provenance, audit both proxy filters including nested calls and
@@ -275,7 +281,10 @@ Check SDK encoding against offline signed-extension fixtures and exercise
 receipt verification including rejected inner calls. Review the historical
 read path across intervening upgrades independently. Ship verified Platform
 decoding before enabling signing. Prepare a new offline collector policy and
-matching manual approval, migrate the existing journal with
+matching manual approval, emission policy rebind and signed migration manifest.
+Review the exact revision transition in `collector_migration.policy_transition`
+while preserving the historical v482 to v483 edge. Migrate the existing journal
+with
 `scripts/treasury_migrate_collector_journal.py` under the approved ceremony,
 and verify the Platform pin and wake gates above. Do not add the live hash
 as a shortcut, reset the cursor, or submit a test payment.

@@ -38,7 +38,7 @@ def journal_idle(journal, policy):
     history = manual_transfer_history(journal, policy)
     if journal.db.execute(
         "SELECT 1 FROM operations WHERE role IS NOT 'transfer' OR state IS NULL "
-        "OR state NOT IN ('finalized','failed') "
+        "OR state NOT IN ('finalized','failed','expired') "
         "OR json_extract(settlement_json,'$.status') IS NOT state LIMIT 1"
     ).fetchone():
         return False
