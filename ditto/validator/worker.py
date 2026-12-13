@@ -49,6 +49,7 @@ from ditto.api_models.generator_round_validator import (
     GeneratorRoundJobResponse,
 )
 from ditto.api_models.model_context_ledger import ModelContextLedgerResponse
+from ditto.api_models.model_training_ledger import ModelTrainingLedgerResponse
 from ditto.api_models.router_ledger import RouterLedgerResponse
 from ditto.api_models.stack_health import ValidatorStackHealth
 from ditto.api_models.system_health import HostSpecs
@@ -145,6 +146,7 @@ from ditto.validator.tracks import (
     TRACK_GENERATOR,
     TRACK_MEMORY,
     TRACK_MODEL_CONTEXT,
+    TRACK_MODEL_TRAINING,
     MemoryFoldParams,
     TrackFoldInputs,
     TrackRegistry,
@@ -178,6 +180,7 @@ from ditto.validator.weights import (
     reign_seed_planning,
     resolve_miner_emission_share,
     resolve_model_context_rank_shares,
+    resolve_model_training_rank_shares,
     resolve_track_shares,
     select_champion,
     split_unpaid_share,
@@ -1134,6 +1137,26 @@ class PlatformModelContextLedgerSource:
             return None
 
 
+class PlatformModelTrainingLedgerSource:
+    """Read of the model_training shadow ledger Platform publishes."""
+
+    def __init__(
+        self, read: Callable[[], Awaitable[ModelTrainingLedgerResponse]]
+    ) -> None:
+        self._read = read
+
+    async def fetch(self) -> ModelTrainingLedgerResponse | None:
+        try:
+            return await self._read()
+        except Exception:
+            logger.warning(
+                "model_training ledger read failed this epoch; folding an empty "
+                "ledger (shadow track, no weight change)",
+                exc_info=True,
+            )
+            return None
+
+
 class ValidatorWorker:
     """Owns one scoring sweep and the long-lived loop around it."""
 
@@ -1153,6 +1176,7 @@ class ValidatorWorker:
         router_ledger_source: RouterLedgerSource | None = None,
         generator_ledger_source: PlatformGeneratorLedgerSource | None = None,
         model_context_ledger_source: PlatformModelContextLedgerSource | None = None,
+        model_training_ledger_source: PlatformModelTrainingLedgerSource | None = None,
     ) -> None:
         self._config = config
         self._platform = platform
@@ -1207,6 +1231,8 @@ class ValidatorWorker:
         self._generator_ledger_source = generator_ledger_source
         # None folds an empty model_context ledger (the track is shadow).
         self._model_context_ledger_source = model_context_ledger_source
+        # None folds an empty model_training ledger (the track is shadow).
+        self._model_training_ledger_source = model_training_ledger_source
         self._platform_accepted = False
         self._bootstrap_resume_ready = False
         # Cooperative updater drains are acknowledged only after both the
@@ -3293,6 +3319,16 @@ class ValidatorWorker:
             generator_weight_eligible=self._config.generator_weight_eligible,
             model_context_state=TrackState(self._config.model_context_track_state),
             model_context_weight_eligible=self._config.model_context_weight_eligible,
+            model_training_state=(
+                TrackState(self._config.model_training_track_state)
+                if isinstance(self._config.model_training_track_state, str)
+                else TrackState.SHADOW
+            ),
+            model_training_weight_eligible=(
+                bool(self._config.model_training_weight_eligible)
+                if isinstance(self._config.model_training_weight_eligible, bool)
+                else False
+            ),
         )
         router_ledger = await self._get_router_ledger()
         # None only for chain fakes without a metagraph read; a live read
@@ -3339,6 +3375,19 @@ class ValidatorWorker:
             # Shadow / 0 bps: the track pays nothing, so the memory weight
             # update goes ahead exactly as if the ledger were empty.
             model_context_ledger = ModelContextLedgerResponse()
+        model_training_ledger = (
+            await self._model_training_ledger_source.fetch()
+            if self._model_training_ledger_source is not None
+            else ModelTrainingLedgerResponse()
+        )
+        if model_training_ledger is None:
+            if registry.shares_bps().get(TRACK_MODEL_TRAINING, 0) > 0:
+                logger.warning(
+                    "model_training ledger unavailable while the track holds a "
+                    "governed share; weights unchanged this epoch"
+                )
+                return _WeightOutcome(leaderboard=leaderboard)
+            model_training_ledger = ModelTrainingLedgerResponse()
         fold_inputs = TrackFoldInputs(
             memory_entries=registered_entries,
             memory_params=MemoryFoldParams(
@@ -3388,6 +3437,19 @@ class ValidatorWorker:
             model_context_rank_shares=resolve_model_context_rank_shares(
                 model_context_ledger.rank_shares,
                 default=self._config.model_context_rank_shares,
+            ),
+            model_training_entries=tuple(
+                e
+                for e in model_training_ledger.entries
+                if (registered_hotkeys is None or e.hotkey in registered_hotkeys)
+                and (
+                    not isinstance(treasury_pin, EnforcingTreasuryPin)
+                    or e.hotkey != treasury_pin.policy.collector_hotkey
+                )
+            ),
+            model_training_rank_shares=resolve_model_training_rank_shares(
+                model_training_ledger.rank_shares,
+                default=self._config.model_training_rank_shares,
             ),
         )
         track_vectors = {

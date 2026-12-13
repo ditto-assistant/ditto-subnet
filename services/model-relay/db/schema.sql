@@ -6501,6 +6501,240 @@ CREATE TABLE public.model_context_submissions (
 
 
 --
+-- Name: model_training_credit_charges; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_credit_charges (
+    charge_id uuid NOT NULL,
+    submission_id uuid NOT NULL,
+    hotkey text NOT NULL,
+    ditto_user_id text NOT NULL,
+    link_source text NOT NULL,
+    amount_microusd bigint NOT NULL,
+    status text NOT NULL,
+    idempotency_key text NOT NULL,
+    external_receipt text,
+    error_detail text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_model_training_credit_charges_model_training_credit__067e CHECK ((status = ANY (ARRAY['pending'::text, 'charged'::text, 'refund_pending'::text, 'refunded'::text, 'failed'::text, 'uncertain'::text]))),
+    CONSTRAINT ck_model_training_credit_charges_model_training_credit__b03e CHECK ((amount_microusd >= 0))
+);
+
+
+--
+-- Name: model_training_operator_actions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_operator_actions (
+    id bigint NOT NULL,
+    action text NOT NULL,
+    subject text NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    detail jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_model_training_operator_actions_model_training_opera_041b CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_model_training_operator_actions_model_training_opera_1fb6 CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_model_training_operator_actions_model_training_opera_6b88 CHECK ((action = ANY (ARRAY['rotate_season'::text, 'rescore'::text, 'reject'::text, 'crown'::text])))
+);
+
+
+--
+-- Name: model_training_operator_actions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.model_training_operator_actions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: model_training_operator_actions_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.model_training_operator_actions_id_seq OWNED BY public.model_training_operator_actions.id;
+
+
+--
+-- Name: model_training_runs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_runs (
+    run_id uuid NOT NULL,
+    kind text NOT NULL,
+    submission_id uuid,
+    base_id text NOT NULL,
+    season integer NOT NULL,
+    training_score_version integer NOT NULL,
+    status text NOT NULL,
+    score double precision,
+    public_score double precision,
+    holdout_score double precision,
+    paired_z double precision,
+    kl_tok double precision,
+    recitation_share double precision,
+    merged_weights_sha256 text,
+    components jsonb,
+    per_seed jsonb,
+    scorer_id text,
+    scorer_version text,
+    gpu_sku text,
+    attempts integer DEFAULT 0 NOT NULL,
+    lease_id uuid,
+    lease_expires_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    fault text,
+    CONSTRAINT ck_model_training_runs_model_training_runs_attempts CHECK ((attempts >= 0)),
+    CONSTRAINT ck_model_training_runs_model_training_runs_finished CHECK (((status = ANY (ARRAY['scored'::text, 'failed'::text, 'abandoned'::text])) = (finished_at IS NOT NULL))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_kind CHECK ((kind = ANY (ARRAY['submission'::text, 'reference'::text]))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_kind_submission CHECK (((kind = 'submission'::text) = (submission_id IS NOT NULL))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_lease_expiry CHECK (((lease_id IS NULL) = (lease_expires_at IS NULL))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_leased CHECK (((status = 'leased'::text) = (lease_id IS NOT NULL))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_scored CHECK (((status = 'scored'::text) = (score IS NOT NULL))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_status CHECK ((status = ANY (ARRAY['queued'::text, 'leased'::text, 'scored'::text, 'failed'::text, 'abandoned'::text])))
+);
+
+
+--
+-- Name: model_training_scorer_heartbeats; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_scorer_heartbeats (
+    scorer_id text NOT NULL,
+    scorer_version text,
+    gpu_sku text,
+    last_poll text NOT NULL,
+    first_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_seen_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: model_training_seasons; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_seasons (
+    season integer NOT NULL,
+    open_block bigint NOT NULL,
+    open_block_hash text NOT NULL,
+    secret_commitment text NOT NULL,
+    seeds jsonb NOT NULL,
+    bench_version integer NOT NULL,
+    training_score_version integer NOT NULL,
+    king_submission_id uuid,
+    king_scores jsonb DEFAULT '{}'::jsonb NOT NULL,
+    gpu_sku text,
+    settings_revision integer NOT NULL,
+    opened_at timestamp with time zone DEFAULT now() NOT NULL,
+    closes_at timestamp with time zone NOT NULL,
+    closed_at timestamp with time zone,
+    CONSTRAINT ck_model_training_seasons_model_training_seasons_block_hash CHECK ((open_block_hash ~ '^0x[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_model_training_seasons_model_training_seasons_season CHECK ((season >= 1)),
+    CONSTRAINT ck_model_training_seasons_model_training_seasons_secret_8e10 CHECK ((secret_commitment ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
+-- Name: model_training_settings_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_settings_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    scope text NOT NULL,
+    settings jsonb NOT NULL,
+    checksum text NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_model_training_settings_revisions_model_training_set_1760 CHECK ((parent_revision >= 0)),
+    CONSTRAINT ck_model_training_settings_revisions_model_training_set_1a3f CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_model_training_settings_revisions_model_training_set_4310 CHECK ((scope = '*'::text)),
+    CONSTRAINT ck_model_training_settings_revisions_model_training_set_6d60 CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_model_training_settings_revisions_model_training_set_edd0 CHECK ((length(checksum) = 64))
+);
+
+
+--
+-- Name: model_training_settings_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.model_training_settings_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: model_training_settings_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.model_training_settings_revisions_revision_seq OWNED BY public.model_training_settings_revisions.revision;
+
+
+--
+-- Name: model_training_submissions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_submissions (
+    submission_id uuid NOT NULL,
+    hotkey text NOT NULL,
+    ditto_user_id text,
+    ditto_link_source text,
+    hf_repo text NOT NULL,
+    revision text NOT NULL,
+    manifest jsonb NOT NULL,
+    manifest_sha256 text NOT NULL,
+    recipe jsonb,
+    canonical_recipe_sha256 text,
+    canonical_dataset_sha256 text,
+    canonical_bundle_sha256 text,
+    target_role text NOT NULL,
+    base_id text NOT NULL,
+    kind text NOT NULL,
+    commitment_block bigint NOT NULL,
+    total_bytes bigint NOT NULL,
+    dataset_bytes bigint NOT NULL,
+    example_count integer,
+    stage_count integer,
+    total_steps integer,
+    status text NOT NULL,
+    reject_reason text,
+    release_status text DEFAULT 'private'::text NOT NULL,
+    crowned_season integer,
+    crowned_at timestamp with time zone,
+    release_at timestamp with time zone,
+    released_at timestamp with time zone,
+    screening_detail jsonb,
+    screening_attempts integer DEFAULT 0 NOT NULL,
+    screening_lease_until timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_model_training_submissions_model_training_submission_1e81 CHECK (((release_status = 'released'::text) = (released_at IS NOT NULL))),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_4cc6 CHECK ((revision ~ '^[0-9a-f]{40}$'::text)),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_6b85 CHECK ((release_status = ANY (ARRAY['private'::text, 'embargoed'::text, 'released'::text]))),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_7a14 CHECK (((length(hf_repo) >= 3) AND (length(hf_repo) <= 200))),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_95c5 CHECK (((status = 'rejected'::text) = (reject_reason IS NOT NULL))),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_d2f9 CHECK ((manifest_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_eaa8 CHECK (((status = ANY (ARRAY['screening'::text, 'rejected'::text])) OR (canonical_bundle_sha256 IS NOT NULL))),
+    CONSTRAINT ck_model_training_submissions_model_training_submissions_counts CHECK (((commitment_block >= 0) AND (total_bytes > 0) AND (dataset_bytes > 0) AND (screening_attempts >= 0))),
+    CONSTRAINT ck_model_training_submissions_model_training_submissions_hotkey CHECK (((length(hotkey) >= 1) AND (length(hotkey) <= 64))),
+    CONSTRAINT ck_model_training_submissions_model_training_submissions_kind CHECK ((kind = ANY (ARRAY['recipe_data'::text, 'recipe_data_weights'::text]))),
+    CONSTRAINT ck_model_training_submissions_model_training_submissions_role CHECK ((target_role = ANY (ARRAY['executor'::text, 'cpm'::text, 'docpointer'::text, 'tools_head'::text]))),
+    CONSTRAINT ck_model_training_submissions_model_training_submissions_status CHECK ((status = ANY (ARRAY['screening'::text, 'queued'::text, 'scored'::text, 'rejected'::text, 'superseded'::text])))
+);
+
+
+--
 -- Name: name_claim_endorsements; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -9512,6 +9746,20 @@ ALTER TABLE ONLY public.model_context_settings_revisions ALTER COLUMN revision S
 
 
 --
+-- Name: model_training_operator_actions id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_operator_actions ALTER COLUMN id SET DEFAULT nextval('public.model_training_operator_actions_id_seq'::regclass);
+
+
+--
+-- Name: model_training_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_settings_revisions ALTER COLUMN revision SET DEFAULT nextval('public.model_training_settings_revisions_revision_seq'::regclass);
+
+
+--
 -- Name: queue_policy_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -10773,6 +11021,22 @@ ALTER TABLE ONLY public.model_context_settings_revisions
 
 
 --
+-- Name: model_training_credit_charges model_training_credit_charges_idem_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_credit_charges
+    ADD CONSTRAINT model_training_credit_charges_idem_key UNIQUE (idempotency_key);
+
+
+--
+-- Name: model_training_settings_revisions model_training_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_settings_revisions
+    ADD CONSTRAINT model_training_settings_scope_parent_key UNIQUE (scope, parent_revision);
+
+
+--
 -- Name: name_claim_endorsements name_claim_endorsements_nonce_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11970,6 +12234,62 @@ ALTER TABLE ONLY public.model_context_settings_revisions
 
 ALTER TABLE ONLY public.model_context_submissions
     ADD CONSTRAINT pk_model_context_submissions PRIMARY KEY (submission_id);
+
+
+--
+-- Name: model_training_credit_charges pk_model_training_credit_charges; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_credit_charges
+    ADD CONSTRAINT pk_model_training_credit_charges PRIMARY KEY (charge_id);
+
+
+--
+-- Name: model_training_operator_actions pk_model_training_operator_actions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_operator_actions
+    ADD CONSTRAINT pk_model_training_operator_actions PRIMARY KEY (id);
+
+
+--
+-- Name: model_training_runs pk_model_training_runs; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_runs
+    ADD CONSTRAINT pk_model_training_runs PRIMARY KEY (run_id);
+
+
+--
+-- Name: model_training_scorer_heartbeats pk_model_training_scorer_heartbeats; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_scorer_heartbeats
+    ADD CONSTRAINT pk_model_training_scorer_heartbeats PRIMARY KEY (scorer_id);
+
+
+--
+-- Name: model_training_seasons pk_model_training_seasons; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_seasons
+    ADD CONSTRAINT pk_model_training_seasons PRIMARY KEY (season);
+
+
+--
+-- Name: model_training_settings_revisions pk_model_training_settings_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_settings_revisions
+    ADD CONSTRAINT pk_model_training_settings_revisions PRIMARY KEY (revision);
+
+
+--
+-- Name: model_training_submissions pk_model_training_submissions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_submissions
+    ADD CONSTRAINT pk_model_training_submissions PRIMARY KEY (submission_id);
 
 
 --
@@ -14810,6 +15130,83 @@ CREATE INDEX model_context_submissions_status_idx ON public.model_context_submis
 --
 
 CREATE INDEX model_context_submissions_weights_idx ON public.model_context_submissions USING btree (weights_sha256);
+
+
+--
+-- Name: model_training_credit_charges_submission_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_credit_charges_submission_idx ON public.model_training_credit_charges USING btree (submission_id, created_at DESC);
+
+
+--
+-- Name: model_training_operator_actions_subject_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_operator_actions_subject_idx ON public.model_training_operator_actions USING btree (subject, created_at DESC);
+
+
+--
+-- Name: model_training_runs_open_reference_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_training_runs_open_reference_key ON public.model_training_runs USING btree (season, base_id) WHERE ((kind = 'reference'::text) AND (status = ANY (ARRAY['queued'::text, 'leased'::text])));
+
+
+--
+-- Name: model_training_runs_open_submission_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_training_runs_open_submission_key ON public.model_training_runs USING btree (submission_id, season) WHERE ((submission_id IS NOT NULL) AND (status = ANY (ARRAY['queued'::text, 'leased'::text])));
+
+
+--
+-- Name: model_training_runs_season_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_runs_season_status_idx ON public.model_training_runs USING btree (season, status, created_at);
+
+
+--
+-- Name: model_training_seasons_open_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_training_seasons_open_key ON public.model_training_seasons USING btree (((closed_at IS NULL))) WHERE (closed_at IS NULL);
+
+
+--
+-- Name: model_training_submissions_bundle_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_submissions_bundle_idx ON public.model_training_submissions USING btree (canonical_bundle_sha256);
+
+
+--
+-- Name: model_training_submissions_hotkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_submissions_hotkey_idx ON public.model_training_submissions USING btree (hotkey, created_at DESC);
+
+
+--
+-- Name: model_training_submissions_manifest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_submissions_manifest_idx ON public.model_training_submissions USING btree (manifest_sha256);
+
+
+--
+-- Name: model_training_submissions_release_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_submissions_release_idx ON public.model_training_submissions USING btree (release_status, release_at);
+
+
+--
+-- Name: model_training_submissions_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_submissions_status_idx ON public.model_training_submissions USING btree (status, created_at);
 
 
 --
@@ -17848,6 +18245,38 @@ ALTER TABLE ONLY public.model_context_runs
 
 ALTER TABLE ONLY public.model_context_runs
     ADD CONSTRAINT fk_model_context_runs_submission_id_model_context_submissions FOREIGN KEY (submission_id) REFERENCES public.model_context_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_training_credit_charges fk_model_training_credit_charges_submission_id_model_tr_9d14; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_credit_charges
+    ADD CONSTRAINT fk_model_training_credit_charges_submission_id_model_tr_9d14 FOREIGN KEY (submission_id) REFERENCES public.model_training_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_training_runs fk_model_training_runs_season_model_training_seasons; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_runs
+    ADD CONSTRAINT fk_model_training_runs_season_model_training_seasons FOREIGN KEY (season) REFERENCES public.model_training_seasons(season) ON DELETE CASCADE;
+
+
+--
+-- Name: model_training_runs fk_model_training_runs_submission_id_model_training_submissions; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_runs
+    ADD CONSTRAINT fk_model_training_runs_submission_id_model_training_submissions FOREIGN KEY (submission_id) REFERENCES public.model_training_submissions(submission_id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_training_seasons fk_model_training_seasons_king_submission_id_model_trai_3125; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_seasons
+    ADD CONSTRAINT fk_model_training_seasons_king_submission_id_model_trai_3125 FOREIGN KEY (king_submission_id) REFERENCES public.model_training_submissions(submission_id) ON DELETE SET NULL;
 
 
 --

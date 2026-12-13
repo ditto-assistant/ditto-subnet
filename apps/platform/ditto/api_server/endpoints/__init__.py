@@ -116,6 +116,9 @@ from ditto.api_server.endpoints.admin_miner_fees import (
 from ditto.api_server.endpoints.admin_model_context import (
     router as admin_model_context_router,
 )
+from ditto.api_server.endpoints.admin_model_training import (
+    router as admin_model_training_router,
+)
 from ditto.api_server.endpoints.admin_outlier_escalation import (
     router as admin_outlier_escalation_router,
 )
@@ -250,6 +253,10 @@ from ditto.api_server.endpoints.model_context import router as model_context_rou
 from ditto.api_server.endpoints.model_context_scorer import (
     router as model_context_scorer_router,
 )
+from ditto.api_server.endpoints.model_training import router as model_training_router
+from ditto.api_server.endpoints.model_training_scorer import (
+    router as model_training_scorer_router,
+)
 from ditto.api_server.endpoints.name_claims import router as name_claims_router
 from ditto.api_server.endpoints.public import router as public_router
 from ditto.api_server.endpoints.public_dueling import (
@@ -304,8 +311,11 @@ __all__ = [
     "generator_router",
     "generator_scorer_router",
     "admin_model_context_router",
+    "admin_model_training_router",
     "model_context_router",
     "model_context_scorer_router",
+    "model_training_router",
+    "model_training_scorer_router",
     "admin_traces_router",
     "admin_queue_policy_settings_router",
     "admin_efficiency_bonus_settings_router",

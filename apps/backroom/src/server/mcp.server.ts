@@ -184,6 +184,27 @@ import {
   rotateModelContextSeasonInputSchema,
   setModelContextSettingsInputSchema,
 } from '../lib/model-context.schemas'
+import {
+  fetchModelTrainingBoard,
+  fetchModelTrainingRun,
+  fetchModelTrainingScorer,
+  fetchModelTrainingSettings,
+  fetchModelTrainingSubmission,
+  listModelTrainingSubmissions,
+  rejectModelTrainingSubmission,
+  rescoreModelTrainingSubmission,
+  rotateModelTrainingSeason,
+  setModelTrainingSettings,
+} from './model-training.service'
+import {
+  listModelTrainingSubmissionsInputSchema,
+  modelTrainingRunIdInputSchema,
+  modelTrainingSubmissionIdInputSchema,
+  rejectModelTrainingInputSchema,
+  rescoreModelTrainingInputSchema,
+  rotateModelTrainingSeasonInputSchema,
+  setModelTrainingSettingsInputSchema,
+} from '../lib/model-training.schemas'
 import { fetchV13ScorerCohort, fetchV13ScorerCohortPreflight, fetchV13ScorerCohortHistory, fetchV13ReportOnlyCurrentPacket, activateV13ScorerCohort, rotateV13ScorerCohort } from './admin.service'
 import '@tanstack/react-start/server-only'
 import { observerGrant } from './treasury-observer-access.server'
@@ -954,6 +975,16 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_model_context_board: 'Read the CPM board and its open season: seeds, floors, eligibility.',
   get_model_context_scorer: 'Read CPM scorer heartbeats, run backlog and season loop.',
   rotate_model_context_season: 'Open the next CPM season now; ROTATE MODEL CONTEXT SEASON. Write.',
+  get_model_training_settings: 'Read model_training (Data + Methodology + Weights) policy, mode and history.',
+  set_model_training_settings: 'Write complete model_training policy with CAS and APPLY MODEL TRAINING COMPETITION {MODE}.',
+  list_model_training_submissions: 'Page model_training submissions with latest run; filter hotkey/status.',
+  get_model_training_submission: 'Read one model_training submission: manifest, recipe, credits, screening, runs, audit.',
+  get_model_training_run: 'Read one model_training run: score, KL, recitation, paired_z, per-seed, fault.',
+  rescore_model_training_submission: 'Queue another run of an active model_training submission; RESCORE MODEL TRAINING SUBMISSION.',
+  reject_model_training_submission: 'Reject a model_training submission by ruling; REJECT MODEL TRAINING SUBMISSION.',
+  get_model_training_board: 'Read the model_training shadow board and open season: King, paired deltas, eligibility.',
+  get_model_training_scorer: 'Read model_training GPU trainer/scorer heartbeats, backlog, credit refunds and loop.',
+  rotate_model_training_season: 'Close current season, crown leader, open next season; ROTATE MODEL TRAINING SEASON.',
   list_generator_rounds: 'Page chain-epoch generator rounds with schedule and counts by status.',
   list_generator_prescreens: 'Page pre-screen batches (never paid; order the challenger queue).',
   get_generator_round: 'Read one round: columns, panel and drops, generation, leases, results, pending agents, matrix.',
@@ -2199,6 +2230,68 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     description: 'Close the open model_context season now and open the next on the current finalized head, for example after a base was replaced in base_allowlist or a season\'s seeds must be retired. The new season derives three seeds from its open block hash, pins the current bench_version, and queues a reference run per allowlisted base (the floors) plus a run for every active submission; the closed season\'s open runs are abandoned and its board is no longer served. Refused while mode is off; a chain read failure changes nothing (503). Confirmation: ROTATE MODEL CONTEXT SEASON; the reason is audited. Requires backroom:write.',
     inputSchema: rotateModelContextSeasonInputSchema, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => rotateModelContextSeason(input, props.session.email)))
+
+  // model_training (Data + Methodology + Verified Weights) competition (shadow).
+  registerTool('get_model_training_settings', {
+    title: 'Get model_training settings',
+    description: 'Read the model_training competition policy: mode (off/shadow/enforce), base_allowlist, recipe bounds (max_lora_rank, max_total_steps, max_stages, max_seq_len), dataset limits, Ditto account link & Ditto Credits admission settings, KL/recitation/paired-z crown gates, crowned-winner embargo_hours, and scorer lease settings. Requires backroom:read.',
+    inputSchema: MCP_SETTINGS_HISTORY_INPUT, annotations: toolAnnotations('read'),
+  }, async ({ historyLimit, historyOffset }) =>
+    result(compacted(pageRevisionHistory(await fetchModelTrainingSettings(), historyLimit, historyOffset), REVISION_LISTS)))
+
+  registerTool('set_model_training_settings', {
+    title: 'Set model_training settings',
+    description: 'Append one whole-object revision of the model_training competition policy with expectedRevision CAS and confirmation "APPLY MODEL TRAINING COMPETITION <MODE>". Requires backroom:write.',
+    inputSchema: setModelTrainingSettingsInputSchema, annotations: toolAnnotations('write', true),
+  }, async (input) => write(() => setModelTrainingSettings(input, props.session.email)))
+
+  registerTool('list_model_training_submissions', {
+    title: 'List model_training submissions',
+    description: 'Newest-first model_training recipe+data submissions with status counts and latest run. Filter by hotkey or status. Requires backroom:read.',
+    inputSchema: listModelTrainingSubmissionsInputSchema, annotations: toolAnnotations('read'),
+  }, async (input) => result(await listModelTrainingSubmissions(input)))
+
+  registerTool('get_model_training_submission', {
+    title: 'Get model_training submission',
+    description: 'Read one model_training submission in full: manifest, declarative recipe, canonical digests, linked Ditto account, credit charges, screening status, runs (without lease_id), and operator audit actions. Requires backroom:read.',
+    inputSchema: modelTrainingSubmissionIdInputSchema.extend({ submissionId: sourceAgentId() }), annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchModelTrainingSubmission(input)))
+
+  registerTool('get_model_training_run', {
+    title: 'Get model_training run',
+    description: 'Read one model_training run: composite/public/holdout scores, paired_z vs King, kl_tok, recitation_share, merged_weights_sha256, per-seed scores, GPU SKU, attempts, and fault. Requires backroom:read.',
+    inputSchema: modelTrainingRunIdInputSchema.extend({ runId: sourceAgentId() }), annotations: toolAnnotations('read'),
+  }, async (input) => result(await fetchModelTrainingRun(input)))
+
+  registerTool('rescore_model_training_submission', {
+    title: 'Rescore model_training submission',
+    description: 'Queue one more run of an active model_training submission in the open season. Confirmation: RESCORE MODEL TRAINING SUBMISSION. Requires backroom:write.',
+    inputSchema: rescoreModelTrainingInputSchema.extend({ submissionId: sourceAgentId() }), annotations: toolAnnotations('write', false),
+  }, async (input) => write(() => rescoreModelTrainingSubmission(input, props.session.email)))
+
+  registerTool('reject_model_training_submission', {
+    title: 'Reject model_training submission',
+    description: 'Reject one model_training submission by operator ruling and abandon open runs. Confirmation: REJECT MODEL TRAINING SUBMISSION. Requires backroom:write.',
+    inputSchema: rejectModelTrainingInputSchema.extend({ submissionId: sourceAgentId() }), annotations: toolAnnotations('write', true),
+  }, async (input) => write(() => rejectModelTrainingSubmission(input, props.session.email)))
+
+  registerTool('get_model_training_board', {
+    title: 'Get model_training board',
+    description: 'Read the open model_training season board: ranked submissions, King baseline, paired_z, kl_tok, recitation_share, and eligibility. Requires backroom:read.',
+    inputSchema: {}, annotations: toolAnnotations('read'),
+  }, async () => result(await fetchModelTrainingBoard()))
+
+  registerTool('get_model_training_scorer', {
+    title: 'Get model_training scorer',
+    description: 'Read model_training GPU trainer/scorer heartbeats, queued/leased backlog, screening backlog, pending Ditto Credit refunds, open season, and loop health. Requires backroom:read.',
+    inputSchema: {}, annotations: toolAnnotations('read'),
+  }, async () => result(await fetchModelTrainingScorer()))
+
+  registerTool('rotate_model_training_season', {
+    title: 'Rotate model_training season',
+    description: 'Close the open model_training season, crown its eligible leader as the next King (scheduling public data+recipe release after embargo_hours), and open the next season on the finalized head. Confirmation: ROTATE MODEL TRAINING SEASON. Requires backroom:write.',
+    inputSchema: rotateModelTrainingSeasonInputSchema, annotations: toolAnnotations('write', true),
+  }, async (input) => write(() => rotateModelTrainingSeason(input, props.session.email)))
 
   registerTool('list_generator_rounds', {
     title: 'List generator rounds',

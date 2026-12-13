@@ -51,7 +51,14 @@ KIND_BURN = "burn"
 KIND_TRACK = "track"
 KIND_GAMMA = "gamma"
 KINDS = (KIND_BURN, KIND_TRACK, KIND_GAMMA)
-KNOWN_TRACKS = ("memory", "coding", "router", "generator", "model_context")
+KNOWN_TRACKS = (
+    "memory",
+    "coding",
+    "router",
+    "generator",
+    "model_context",
+    "model_training",
+)
 """Track ids the validator registry knows, in its registration order."""
 PAYABLE_TRACKS = ("memory", "generator")
 """Tracks a shipped validator pays (protocol 33). Others may only appear at 0."""

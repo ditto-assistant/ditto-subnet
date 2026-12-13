@@ -583,6 +583,64 @@ class ApiClient:
         result: dict[str, Any] = response.json()
         return result
 
+    # ---- /model-training (Data + Methodology + Weights, shadow) ----------
+
+    def get_model_training_upload_terms(self) -> dict[str, Any]:
+        response = self._request("GET", "/api/v1/model-training/upload-terms")
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-training upload terms")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def post_model_training_submission(self, body: dict[str, Any]) -> dict[str, Any]:
+        response = self._request(
+            "POST", "/api/v1/model-training/submissions", json=body
+        )
+        if response.status_code not in (200, 201):
+            message = _format_error(response, prefix="model-training submit")
+            if response.status_code in _RETRYABLE_UPLOAD_STATUS_CODES:
+                raise TransientApiError(message)
+            raise ApiResponseError(message)
+        result: dict[str, Any] = response.json()
+        return result
+
+    def list_model_training_submissions(
+        self, *, hotkey: str, limit: int = 25
+    ) -> dict[str, Any]:
+        response = self._request(
+            "GET",
+            "/api/v1/model-training/submissions",
+            params={"hotkey": hotkey, "limit": limit},
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-training submissions")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def get_model_training_board(self) -> dict[str, Any]:
+        response = self._request("GET", "/api/v1/model-training/board")
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-training board")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
+    def list_model_training_releases(self, *, limit: int = 25) -> dict[str, Any]:
+        response = self._request(
+            "GET", "/api/v1/model-training/releases", params={"limit": limit}
+        )
+        if response.status_code != 200:
+            raise ApiResponseError(
+                _format_error(response, prefix="model-training releases")
+            )
+        result: dict[str, Any] = response.json()
+        return result
+
     # ---- /name-claims ---------------------------------------------------
 
     def list_name_claims(self) -> NameClaimListResponse:
