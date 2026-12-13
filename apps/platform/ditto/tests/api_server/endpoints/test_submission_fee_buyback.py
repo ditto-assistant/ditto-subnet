@@ -326,15 +326,19 @@ class _FakeChainClient:
         *,
         block_hash: str,
         extrinsic: Any,
+        events: list[dict[str, Any]] | None = None,
         succeeded: bool = True,
         fail_pylon: bool = False,
         fail_finalized: bool = False,
+        events_error: Exception | None = None,
     ) -> None:
         self._block_hash = block_hash
         self._extrinsic = extrinsic
+        self._events = events
         self._succeeded = succeeded
         self._fail_pylon = fail_pylon
         self._fail_finalized = fail_finalized
+        self._events_error = events_error
         self.archive_fallback_called = False
 
     async def get_finalized_block_hash(self, block_number: int) -> str:
@@ -360,11 +364,68 @@ class _FakeChainClient:
         self.archive_fallback_called = True
         return self._extrinsic
 
-    async def check_extrinsic_success(
+    async def get_extrinsic_events(
         self, block_hash: str, extrinsic_index: int
-    ) -> bool:
-        _ = block_hash, extrinsic_index
-        return self._succeeded
+    ) -> list[dict[str, Any]]:
+        _ = block_hash
+        if self._events_error is not None:
+            raise self._events_error
+        if self._events is not None:
+            return list(self._events)
+        terminal = "ExtrinsicSuccess" if self._succeeded else "ExtrinsicFailed"
+        return [
+            {
+                "phase": "ApplyExtrinsic",
+                "extrinsic_idx": extrinsic_index,
+                "module_id": "System",
+                "event_id": terminal,
+                "event": {
+                    "module_id": "System",
+                    "event_id": terminal,
+                    "attributes": {},
+                },
+            }
+        ]
+
+
+def _sys_event(
+    extrinsic_index: int, event_id: str = "ExtrinsicSuccess"
+) -> dict[str, Any]:
+    return {
+        "phase": "ApplyExtrinsic",
+        "extrinsic_idx": extrinsic_index,
+        "module_id": "System",
+        "event_id": event_id,
+        "event": {"module_id": "System", "event_id": event_id, "attributes": {}},
+    }
+
+
+def _subtensor_event(
+    extrinsic_index: int,
+    event_id: str,
+    attributes: Any,
+    *,
+    top_level_attrs: bool = False,
+) -> dict[str, Any]:
+    if top_level_attrs:
+        return {
+            "phase": "ApplyExtrinsic",
+            "extrinsic_idx": extrinsic_index,
+            "module_id": "SubtensorModule",
+            "event_id": event_id,
+            "attributes": attributes,
+        }
+    return {
+        "phase": "ApplyExtrinsic",
+        "extrinsic_idx": extrinsic_index,
+        "module_id": "SubtensorModule",
+        "event_id": event_id,
+        "event": {
+            "module_id": "SubtensorModule",
+            "event_id": event_id,
+            "attributes": attributes,
+        },
+    }
 
 
 @pytest.mark.asyncio
@@ -372,6 +433,7 @@ async def test_record_buyback_receipt_verify_on_chain(
     buyback_app: FastAPI,
     client: httpx.AsyncClient,
 ) -> None:
+    from ditto.chain.errors import ChainConnectionError, ExtrinsicNotFoundError
     from ditto.chain.models import ExtrinsicInfo
 
     block_hash = "0x" + "ee" * 32
@@ -419,10 +481,14 @@ async def test_record_buyback_receipt_verify_on_chain(
         call_args={"hotkey": _MINER_CK, "amount": 38_200_000_000, "netuid": 118},
         signer_address=_EXECUTOR,
     )
+    good_burn_events = [
+        _subtensor_event(5, "AlphaBurned", [_EXECUTOR, _MINER_CK, 38_200_000_000, 118]),
+        _sys_event(5),
+    ]
 
     # 2. Mismatched finalized block hash -> 409.
     buyback_app.state.chain = _FakeChainClient(
-        block_hash="0x" + "99" * 32, extrinsic=good_ext
+        block_hash="0x" + "99" * 32, extrinsic=good_ext, events=good_burn_events
     )
     r_bad_hash = await client.post(
         "/api/v1/admin/submission-fee-buyback/receipts",
@@ -442,7 +508,43 @@ async def test_record_buyback_receipt_verify_on_chain(
     )
     assert r_failed.status_code == 409
 
-    # 4. Wrong call amount -> 409.
+    # 3b. Missing AlphaBurned event despite ExtrinsicSuccess -> 409.
+    buyback_app.state.chain = _FakeChainClient(
+        block_hash=block_hash, extrinsic=good_ext, events=[_sys_event(5)]
+    )
+    r_missing_evt = await client.post(
+        "/api/v1/admin/submission-fee-buyback/receipts",
+        headers=_ADMIN,
+        json=_body(),
+    )
+    assert r_missing_evt.status_code == 409
+
+    # 3c. ChainError on event read -> 503; ExtrinsicNotFoundError -> 409.
+    buyback_app.state.chain = _FakeChainClient(
+        block_hash=block_hash,
+        extrinsic=good_ext,
+        events_error=ChainConnectionError("archive timeout"),
+    )
+    r_chain_err = await client.post(
+        "/api/v1/admin/submission-fee-buyback/receipts",
+        headers=_ADMIN,
+        json=_body(),
+    )
+    assert r_chain_err.status_code == 503
+
+    buyback_app.state.chain = _FakeChainClient(
+        block_hash=block_hash,
+        extrinsic=good_ext,
+        events_error=ExtrinsicNotFoundError("no terminal event"),
+    )
+    r_not_found = await client.post(
+        "/api/v1/admin/submission-fee-buyback/receipts",
+        headers=_ADMIN,
+        json=_body(),
+    )
+    assert r_not_found.status_code == 409
+
+    # 4. Claimed alpha_burned_rao exceeding call_args.amount -> 409 (fail-closed).
     bad_amount_ext = ExtrinsicInfo(
         block_number=9_714_900,
         extrinsic_index=5,
@@ -453,7 +555,9 @@ async def test_record_buyback_receipt_verify_on_chain(
         signer_address=_EXECUTOR,
     )
     buyback_app.state.chain = _FakeChainClient(
-        block_hash=block_hash, extrinsic=bad_amount_ext
+        block_hash=block_hash,
+        extrinsic=bad_amount_ext,
+        events=good_burn_events,
     )
     r_bad_amt = await client.post(
         "/api/v1/admin/submission-fee-buyback/receipts",
@@ -463,7 +567,12 @@ async def test_record_buyback_receipt_verify_on_chain(
     assert r_bad_amt.status_code == 409
 
     # 5. Valid burn_alpha with Pylon fallback to archive succeeds with 201.
-    chain = _FakeChainClient(block_hash=block_hash, extrinsic=good_ext, fail_pylon=True)
+    chain = _FakeChainClient(
+        block_hash=block_hash,
+        extrinsic=good_ext,
+        events=good_burn_events,
+        fail_pylon=True,
+    )
     buyback_app.state.chain = chain
     r_ok = await client.post(
         "/api/v1/admin/submission-fee-buyback/receipts",
@@ -473,7 +582,130 @@ async def test_record_buyback_receipt_verify_on_chain(
     assert r_ok.status_code == 201, r_ok.text
     assert chain.archive_fallback_called is True
 
-    # 6. Valid add_stake_burn verifies tao_spent_rao against call amount.
+    # 5b. Live Finney block 9715435:9 regression: Subtensor Alpha->AlphaShares->Alpha
+    #     rounding emits AlphaBurned = 37_550_719_533 (1 rao less than call_args.amount
+    #     = 37_550_719_534). Event-matching receipt must succeed (201), while claiming
+    #     the unrounded call_args amount must fail closed (409).
+    finney_block_hash = (
+        "0x12b15426d326cbe6f9b1e93e3560ff67eb73e9fec1c70f13754275db8dc715eb"
+    )
+    finney_ext_hash = (
+        "0xe19af21f2f02f1477f332bd69ac336416b318ca5b0b7c23df15e3272d2612839"
+    )
+    finney_hotkey = "5HEouuDaDASnWdqDwYtwQATS5z916W9DyDAtK6WyB2jPRReb"
+    finney_ext = ExtrinsicInfo(
+        block_number=9_715_435,
+        extrinsic_index=9,
+        extrinsic_hash=finney_ext_hash,
+        call_module="SubtensorModule",
+        call_function="burn_alpha",
+        call_args={
+            "hotkey": finney_hotkey,
+            "amount": 37_550_719_534,
+            "netuid": 118,
+        },
+        signer_address=_EXECUTOR,
+    )
+    finney_events = [
+        _subtensor_event(
+            9,
+            "AlphaBurned",
+            [_EXECUTOR, finney_hotkey, 37_550_719_533, 118],
+        ),
+        _sys_event(9),
+    ]
+    buyback_app.state.chain = _FakeChainClient(
+        block_hash=finney_block_hash,
+        extrinsic=finney_ext,
+        events=finney_events,
+    )
+    r_unrounded = await client.post(
+        "/api/v1/admin/submission-fee-buyback/receipts",
+        headers=_ADMIN,
+        json=_body(
+            block_number=9_715_435,
+            block_hash=finney_block_hash,
+            extrinsic_index=9,
+            extrinsic_hash=finney_ext_hash,
+            alpha_burned_rao=37_550_719_534,
+            confirmation=record_buyback_receipt_confirmation(
+                tao_spent_rao=100_000_000,
+                alpha_burned_rao=37_550_719_534,
+                block_number=9_715_435,
+            ),
+        ),
+    )
+    assert r_unrounded.status_code == 409
+
+    r_finney = await client.post(
+        "/api/v1/admin/submission-fee-buyback/receipts",
+        headers=_ADMIN,
+        json=_body(
+            block_number=9_715_435,
+            block_hash=finney_block_hash,
+            extrinsic_index=9,
+            extrinsic_hash=finney_ext_hash,
+            alpha_burned_rao=37_550_719_533,
+            confirmation=record_buyback_receipt_confirmation(
+                tao_spent_rao=100_000_000,
+                alpha_burned_rao=37_550_719_533,
+                block_number=9_715_435,
+            ),
+        ),
+    )
+    assert r_finney.status_code == 201, r_finney.text
+    assert r_finney.json()["alpha_burned_rao"] == 37_550_719_533
+
+    # 5c. recycle_alpha verifies AlphaRecycled (including top-level dict attributes).
+    rec_block_hash = "0x" + "56" * 32
+    rec_ext_hash = "0x" + "78" * 32
+    rec_ext = ExtrinsicInfo(
+        block_number=9_715_440,
+        extrinsic_index=3,
+        extrinsic_hash=rec_ext_hash,
+        call_module="SubtensorModule",
+        call_function="recycle_alpha",
+        call_args={"hotkey": finney_hotkey, "amount": 10_000_000_001, "netuid": 118},
+        signer_address=_EXECUTOR,
+    )
+    buyback_app.state.chain = _FakeChainClient(
+        block_hash=rec_block_hash,
+        extrinsic=rec_ext,
+        events=[
+            _subtensor_event(
+                3,
+                "AlphaRecycled",
+                {
+                    "coldkey": _EXECUTOR,
+                    "hotkey": finney_hotkey,
+                    "amount": 10_000_000_000,
+                    "netuid": 118,
+                },
+                top_level_attrs=True,
+            ),
+            _sys_event(3),
+        ],
+    )
+    r_recycle = await client.post(
+        "/api/v1/admin/submission-fee-buyback/receipts",
+        headers=_ADMIN,
+        json=_body(
+            burn_action="recycle_alpha",
+            block_number=9_715_440,
+            block_hash=rec_block_hash,
+            extrinsic_index=3,
+            extrinsic_hash=rec_ext_hash,
+            alpha_burned_rao=10_000_000_000,
+            confirmation=record_buyback_receipt_confirmation(
+                tao_spent_rao=100_000_000,
+                alpha_burned_rao=10_000_000_000,
+                block_number=9_715_440,
+            ),
+        ),
+    )
+    assert r_recycle.status_code == 201, r_recycle.text
+
+    # 6. add_stake_burn verifies both call amount and AddStakeBurn event.
     asb_block_hash = "0x" + "12" * 32
     asb_ext_hash = "0x" + "34" * 32
     asb_ext = ExtrinsicInfo(
@@ -485,22 +717,77 @@ async def test_record_buyback_receipt_verify_on_chain(
         call_args={"hotkey": _MINER_CK, "amount": 100_000_000, "netuid": 118},
         signer_address=_EXECUTOR,
     )
+    asb_body = _body(
+        block_number=9_714_905,
+        block_hash=asb_block_hash,
+        extrinsic_index=2,
+        extrinsic_hash=asb_ext_hash,
+        confirmation=record_buyback_receipt_confirmation(
+            tao_spent_rao=100_000_000,
+            alpha_burned_rao=38_200_000_000,
+            block_number=9_714_905,
+        ),
+    )
+
+    # Missing AddStakeBurn event -> 409.
     buyback_app.state.chain = _FakeChainClient(
-        block_hash=asb_block_hash, extrinsic=asb_ext
+        block_hash=asb_block_hash, extrinsic=asb_ext, events=[_sys_event(2)]
+    )
+    assert (
+        await client.post(
+            "/api/v1/admin/submission-fee-buyback/receipts",
+            headers=_ADMIN,
+            json=asb_body,
+        )
+    ).status_code == 409
+
+    # Mismatched alpha in AddStakeBurn event -> 409.
+    buyback_app.state.chain = _FakeChainClient(
+        block_hash=asb_block_hash,
+        extrinsic=asb_ext,
+        events=[
+            _subtensor_event(
+                2,
+                "AddStakeBurn",
+                {
+                    "netuid": 118,
+                    "hotkey": _MINER_CK,
+                    "amount": 100_000_000,
+                    "alpha": 1,
+                },
+            ),
+            _sys_event(2),
+        ],
+    )
+    assert (
+        await client.post(
+            "/api/v1/admin/submission-fee-buyback/receipts",
+            headers=_ADMIN,
+            json=asb_body,
+        )
+    ).status_code == 409
+
+    # Matching AddStakeBurn event -> 201.
+    buyback_app.state.chain = _FakeChainClient(
+        block_hash=asb_block_hash,
+        extrinsic=asb_ext,
+        events=[
+            _subtensor_event(
+                2,
+                "AddStakeBurn",
+                {
+                    "netuid": 118,
+                    "hotkey": _MINER_CK,
+                    "amount": 100_000_000,
+                    "alpha": 38_200_000_000,
+                },
+            ),
+            _sys_event(2),
+        ],
     )
     r_asb = await client.post(
         "/api/v1/admin/submission-fee-buyback/receipts",
         headers=_ADMIN,
-        json=_body(
-            block_number=9_714_905,
-            block_hash=asb_block_hash,
-            extrinsic_index=2,
-            extrinsic_hash=asb_ext_hash,
-            confirmation=record_buyback_receipt_confirmation(
-                tao_spent_rao=100_000_000,
-                alpha_burned_rao=38_200_000_000,
-                block_number=9_714_905,
-            ),
-        ),
+        json=asb_body,
     )
     assert r_asb.status_code == 201, r_asb.text

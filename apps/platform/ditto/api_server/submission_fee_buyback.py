@@ -42,8 +42,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _int_arg(args: dict[str, Any], name: str) -> int | None:
-    raw = args.get(name)
+def _as_int_value(raw: Any) -> int | None:
     if isinstance(raw, bool):
         return None
     if isinstance(raw, int):
@@ -53,9 +52,107 @@ def _int_arg(args: dict[str, Any], name: str) -> int | None:
     return None
 
 
+def _int_arg(args: dict[str, Any], name: str) -> int | None:
+    return _as_int_value(args.get(name))
+
+
 def _normalize_hash(value: str) -> str:
     cleaned = value.strip().lower()
     return cleaned if cleaned.startswith("0x") else f"0x{cleaned}"
+
+
+def _event_parts(record: dict[str, Any]) -> tuple[str, str, Any]:
+    """Extract ``(module_id, event_id, attributes)`` from a Substrate event record."""
+    nested = record.get("event")
+    src = nested if isinstance(nested, dict) else {}
+    module_id = str(record.get("module_id") or src.get("module_id") or "")
+    event_id = str(record.get("event_id") or src.get("event_id") or "")
+    attrs = record.get("attributes")
+    if attrs is None or (attrs in ([], (), {}) and src.get("attributes")):
+        attrs = src.get("attributes")
+    return module_id, event_id, attrs
+
+
+def _safe_to_ss58(raw: Any) -> str:
+    try:
+        return _to_ss58(raw)
+    except Exception:
+        return ""
+
+
+def _has_matching_alpha_burn_event(
+    events: list[dict[str, Any]],
+    *,
+    expected_event_id: str,
+    expected_coldkey: str,
+    expected_netuid: int,
+    expected_alpha_rao: int,
+) -> bool:
+    for record in events:
+        if not isinstance(record, dict):
+            continue
+        module_id, event_id, attrs = _event_parts(record)
+        if module_id != "SubtensorModule" or event_id != expected_event_id:
+            continue
+        if isinstance(attrs, (list, tuple)) and len(attrs) >= 4:
+            coldkey = _safe_to_ss58(attrs[0])
+            event_alpha_rao = _as_int_value(attrs[2])
+            event_netuid = _as_int_value(attrs[3])
+        elif isinstance(attrs, dict):
+            coldkey = _safe_to_ss58(attrs.get("coldkey"))
+            raw_alpha = (
+                attrs.get("amount")
+                if attrs.get("amount") is not None
+                else attrs.get("alpha")
+            )
+            event_alpha_rao = _as_int_value(raw_alpha)
+            event_netuid = _as_int_value(attrs.get("netuid"))
+        else:
+            continue
+        if (
+            coldkey == expected_coldkey
+            and event_netuid == expected_netuid
+            and event_alpha_rao == expected_alpha_rao
+        ):
+            return True
+    return False
+
+
+def _has_matching_add_stake_burn_event(
+    events: list[dict[str, Any]],
+    *,
+    expected_netuid: int,
+    expected_tao_rao: int,
+    expected_alpha_rao: int,
+) -> bool:
+    for record in events:
+        if not isinstance(record, dict):
+            continue
+        module_id, event_id, attrs = _event_parts(record)
+        if module_id != "SubtensorModule" or event_id != "AddStakeBurn":
+            continue
+        if isinstance(attrs, dict):
+            event_netuid = _as_int_value(attrs.get("netuid"))
+            raw_tao = (
+                attrs.get("tao")
+                if attrs.get("tao") is not None
+                else attrs.get("amount")
+            )
+            event_tao_rao = _as_int_value(raw_tao)
+            event_alpha_rao = _as_int_value(attrs.get("alpha"))
+        elif isinstance(attrs, (list, tuple)) and len(attrs) >= 4:
+            event_netuid = _as_int_value(attrs[0])
+            event_tao_rao = _as_int_value(attrs[2])
+            event_alpha_rao = _as_int_value(attrs[3])
+        else:
+            continue
+        if (
+            event_netuid == expected_netuid
+            and event_tao_rao == expected_tao_rao
+            and event_alpha_rao == expected_alpha_rao
+        ):
+            return True
+    return False
 
 
 async def verify_buyback_receipt_on_chain(
@@ -106,7 +203,7 @@ async def verify_buyback_receipt_on_chain(
             ext = await chain.get_extrinsic_at_block_hash(
                 payload.block_number, canonical_hash, payload.extrinsic_index
             )
-        succeeded = await chain.check_extrinsic_success(
+        events = await chain.get_extrinsic_events(
             canonical_hash, payload.extrinsic_index
         )
     except ExtrinsicNotFoundError as exc:
@@ -120,12 +217,29 @@ async def verify_buyback_receipt_on_chain(
             detail="finalized chain verification unavailable; retry",
         ) from exc
 
-    if not succeeded:
+    saw_success = False
+    for record in events:
+        if not isinstance(record, dict):
+            continue
+        module_id, event_id, _ = _event_parts(record)
+        if module_id != "System":
+            continue
+        if event_id == "ExtrinsicFailed":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"on-chain receipt rejected: extrinsic {payload.extrinsic_index} "
+                    f"at {canonical_hash} did not succeed"
+                ),
+            )
+        if event_id == "ExtrinsicSuccess":
+            saw_success = True
+    if not saw_success:
         raise HTTPException(
             status_code=409,
             detail=(
                 f"on-chain receipt rejected: extrinsic {payload.extrinsic_index} "
-                f"at {canonical_hash} did not succeed"
+                f"at {canonical_hash} did not emit System.ExtrinsicSuccess"
             ),
         )
 
@@ -191,14 +305,52 @@ async def verify_buyback_receipt_on_chain(
                     f"does not match tao_spent_rao {payload.tao_spent_rao}"
                 ),
             )
-    elif call_amount != payload.alpha_burned_rao:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"on-chain receipt rejected: {ext.call_function} amount {call_amount} "
-                f"does not match alpha_burned_rao {payload.alpha_burned_rao}"
-            ),
+        if not _has_matching_add_stake_burn_event(
+            events,
+            expected_netuid=payload.target_netuid,
+            expected_tao_rao=payload.tao_spent_rao,
+            expected_alpha_rao=payload.alpha_burned_rao,
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "on-chain receipt rejected: missing matching "
+                    "SubtensorModule.AddStakeBurn event for "
+                    f"netuid={payload.target_netuid} "
+                    f"tao={payload.tao_spent_rao} "
+                    f"alpha={payload.alpha_burned_rao}"
+                ),
+            )
+    else:
+        if call_amount is None or not (0 < payload.alpha_burned_rao <= call_amount):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"on-chain receipt rejected: alpha_burned_rao "
+                    f"{payload.alpha_burned_rao} is outside (0, {call_amount}] "
+                    f"for {ext.call_function}"
+                ),
+            )
+        expected_event_id = (
+            "AlphaBurned" if ext.call_function == "burn_alpha" else "AlphaRecycled"
         )
+        if not _has_matching_alpha_burn_event(
+            events,
+            expected_event_id=expected_event_id,
+            expected_coldkey=payload.executor_coldkey,
+            expected_netuid=payload.target_netuid,
+            expected_alpha_rao=payload.alpha_burned_rao,
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "on-chain receipt rejected: missing matching "
+                    f"SubtensorModule.{expected_event_id} event for "
+                    f"coldkey={payload.executor_coldkey} "
+                    f"netuid={payload.target_netuid} "
+                    f"alpha={payload.alpha_burned_rao}"
+                ),
+            )
 
 
 def _aware(dt: datetime) -> datetime:
