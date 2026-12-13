@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.submission_fee_buyback import (
     BASIS_POINTS_DENOMINATOR,
     DEFAULT_BUYBACK_POLICY,
+    AdminRecordBuybackReceiptRequest,
     BurnAction,
     BuybackMode,
     PublicSubmissionFeeBuybackReceiptView,
@@ -20,6 +24,8 @@ from ditto.api_models.submission_fee_buyback import (
     SubmissionFeeBuybackRevisionView,
     SubmissionFeeBuybackSweepPreview,
 )
+from ditto.api_server.payment_verifier.verifier import _to_ss58
+from ditto.chain.errors import ChainError, ExtrinsicNotFoundError
 from ditto.db.models import (
     EvaluationPayment,
     SubmissionFeeBuybackExecution,
@@ -29,6 +35,170 @@ from ditto.db.queries.readmission import readmission_fee_totals
 from ditto.db.queries.submission_deposit_address import (
     effective_submission_deposit_address,
 )
+
+if TYPE_CHECKING:
+    from ditto.chain import ChainClient
+
+logger = logging.getLogger(__name__)
+
+
+def _int_arg(args: dict[str, Any], name: str) -> int | None:
+    raw = args.get(name)
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and raw.isdigit():
+        return int(raw)
+    return None
+
+
+def _normalize_hash(value: str) -> str:
+    cleaned = value.strip().lower()
+    return cleaned if cleaned.startswith("0x") else f"0x{cleaned}"
+
+
+async def verify_buyback_receipt_on_chain(
+    chain: ChainClient | None,
+    payload: AdminRecordBuybackReceiptRequest,
+) -> None:
+    """Verify a buyback burn/recycle extrinsic against finalized Finney state."""
+    if chain is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "finalized chain verification unavailable; chain client not configured"
+            ),
+        )
+    try:
+        canonical_hash = _normalize_hash(
+            await chain.get_finalized_block_hash(payload.block_number)
+        )
+    except ChainError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="finalized chain verification unavailable; retry",
+        ) from exc
+
+    expected_block_hash = _normalize_hash(payload.block_hash)
+    if canonical_hash != expected_block_hash:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"on-chain receipt rejected: block {payload.block_number} resolves to "
+                f"{canonical_hash}, not {expected_block_hash}"
+            ),
+        )
+
+    try:
+        try:
+            ext = await chain.get_extrinsic(
+                payload.block_number, payload.extrinsic_index
+            )
+        except ChainError as pylon_err:
+            logger.warning(
+                "pylon buyback receipt read failed; falling back to archive "
+                "block=%s idx=%s err=%s",
+                payload.block_number,
+                payload.extrinsic_index,
+                pylon_err,
+            )
+            ext = await chain.get_extrinsic_at_block_hash(
+                payload.block_number, canonical_hash, payload.extrinsic_index
+            )
+        succeeded = await chain.check_extrinsic_success(
+            canonical_hash, payload.extrinsic_index
+        )
+    except ExtrinsicNotFoundError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"on-chain receipt rejected: {exc}",
+        ) from exc
+    except ChainError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="finalized chain verification unavailable; retry",
+        ) from exc
+
+    if not succeeded:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"on-chain receipt rejected: extrinsic {payload.extrinsic_index} "
+                f"at {canonical_hash} did not succeed"
+            ),
+        )
+
+    if ext.extrinsic_hash:
+        observed_ext_hash = _normalize_hash(ext.extrinsic_hash)
+        expected_ext_hash = _normalize_hash(payload.extrinsic_hash)
+        if observed_ext_hash != expected_ext_hash:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"on-chain receipt rejected: extrinsic_hash {observed_ext_hash} "
+                    f"does not match {expected_ext_hash}"
+                ),
+            )
+
+    allowed_calls = (
+        ("burn_alpha", "add_stake_burn")
+        if payload.burn_action == "burn_alpha"
+        else ("recycle_alpha",)
+    )
+    if ext.call_module != "SubtensorModule" or ext.call_function not in allowed_calls:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"on-chain receipt rejected: expected SubtensorModule."
+                f"{'/'.join(allowed_calls)}, got {ext.call_module}.{ext.call_function}"
+            ),
+        )
+
+    try:
+        signer = _to_ss58(ext.signer_address)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"on-chain receipt rejected: invalid extrinsic signer: {exc}",
+        ) from exc
+    if signer != payload.executor_coldkey:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "on-chain receipt rejected: extrinsic signer does not match "
+                "executor_coldkey"
+            ),
+        )
+
+    netuid = _int_arg(ext.call_args, "netuid")
+    if netuid != payload.target_netuid:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"on-chain receipt rejected: call netuid {netuid} does not match "
+                f"target_netuid {payload.target_netuid}"
+            ),
+        )
+
+    call_amount = _int_arg(ext.call_args, "amount")
+    if ext.call_function == "add_stake_burn":
+        if call_amount != payload.tao_spent_rao:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"on-chain receipt rejected: add_stake_burn amount {call_amount} "
+                    f"does not match tao_spent_rao {payload.tao_spent_rao}"
+                ),
+            )
+    elif call_amount != payload.alpha_burned_rao:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"on-chain receipt rejected: {ext.call_function} amount {call_amount} "
+                f"does not match alpha_burned_rao {payload.alpha_burned_rao}"
+            ),
+        )
 
 
 def _aware(dt: datetime) -> datetime:
@@ -351,6 +521,8 @@ __all__ = [
     "list_buyback_receipts",
     "list_buyback_revisions",
     "policy_from_row",
+    "public_receipt_view",
     "receipt_view",
     "revision_view",
+    "verify_buyback_receipt_on_chain",
 ]

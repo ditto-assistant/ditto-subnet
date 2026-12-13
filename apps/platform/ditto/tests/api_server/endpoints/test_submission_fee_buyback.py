@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 import bittensor
@@ -317,3 +318,189 @@ async def test_submission_fee_buyback_lifecycle_and_receipt_accounting(
     ).json()
     assert r_adm_after["recent_receipts"][0]["note"] == receipt_body["note"]
     assert r_adm_after["recent_receipts"][0]["actor"] == receipt_body["actor"]
+
+
+class _FakeChainClient:
+    def __init__(
+        self,
+        *,
+        block_hash: str,
+        extrinsic: Any,
+        succeeded: bool = True,
+        fail_pylon: bool = False,
+        fail_finalized: bool = False,
+    ) -> None:
+        self._block_hash = block_hash
+        self._extrinsic = extrinsic
+        self._succeeded = succeeded
+        self._fail_pylon = fail_pylon
+        self._fail_finalized = fail_finalized
+        self.archive_fallback_called = False
+
+    async def get_finalized_block_hash(self, block_number: int) -> str:
+        from ditto.chain.errors import ChainConnectionError
+
+        _ = block_number
+        if self._fail_finalized:
+            raise ChainConnectionError("rpc down")
+        return self._block_hash
+
+    async def get_extrinsic(self, block_number: int, extrinsic_index: int) -> Any:
+        from ditto.chain.errors import ChainConnectionError
+
+        _ = block_number, extrinsic_index
+        if self._fail_pylon:
+            raise ChainConnectionError("pylon lag")
+        return self._extrinsic
+
+    async def get_extrinsic_at_block_hash(
+        self, block_number: int, block_hash: str, extrinsic_index: int
+    ) -> Any:
+        _ = block_number, block_hash, extrinsic_index
+        self.archive_fallback_called = True
+        return self._extrinsic
+
+    async def check_extrinsic_success(
+        self, block_hash: str, extrinsic_index: int
+    ) -> bool:
+        _ = block_hash, extrinsic_index
+        return self._succeeded
+
+
+@pytest.mark.asyncio
+async def test_record_buyback_receipt_verify_on_chain(
+    buyback_app: FastAPI,
+    client: httpx.AsyncClient,
+) -> None:
+    from ditto.chain.models import ExtrinsicInfo
+
+    block_hash = "0x" + "ee" * 32
+    ext_hash = "0x" + "ff" * 32
+
+    def _body(**overrides: Any) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "burn_action": "burn_alpha",
+            "target_netuid": 118,
+            "tao_spent_rao": 100_000_000,
+            "alpha_burned_rao": 38_200_000_000,
+            "block_number": 9_714_900,
+            "block_hash": block_hash,
+            "extrinsic_index": 5,
+            "extrinsic_hash": ext_hash,
+            "executor_coldkey": _EXECUTOR,
+            "note": "Verified on-chain burn batch",
+            "actor": "peyton@omniaura.ai",
+            "verify_on_chain": True,
+            "confirmation": record_buyback_receipt_confirmation(
+                tao_spent_rao=100_000_000,
+                alpha_burned_rao=38_200_000_000,
+                block_number=9_714_900,
+            ),
+        }
+        payload.update(overrides)
+        return payload
+
+    # 1. Fails closed with 503 if app.state.chain is absent.
+    if hasattr(buyback_app.state, "chain"):
+        delattr(buyback_app.state, "chain")
+    r_no_chain = await client.post(
+        "/api/v1/admin/submission-fee-buyback/receipts",
+        headers=_ADMIN,
+        json=_body(),
+    )
+    assert r_no_chain.status_code == 503
+
+    good_ext = ExtrinsicInfo(
+        block_number=9_714_900,
+        extrinsic_index=5,
+        extrinsic_hash=ext_hash,
+        call_module="SubtensorModule",
+        call_function="burn_alpha",
+        call_args={"hotkey": _MINER_CK, "amount": 38_200_000_000, "netuid": 118},
+        signer_address=_EXECUTOR,
+    )
+
+    # 2. Mismatched finalized block hash -> 409.
+    buyback_app.state.chain = _FakeChainClient(
+        block_hash="0x" + "99" * 32, extrinsic=good_ext
+    )
+    r_bad_hash = await client.post(
+        "/api/v1/admin/submission-fee-buyback/receipts",
+        headers=_ADMIN,
+        json=_body(),
+    )
+    assert r_bad_hash.status_code == 409
+
+    # 3. ExtrinsicFailed -> 409.
+    buyback_app.state.chain = _FakeChainClient(
+        block_hash=block_hash, extrinsic=good_ext, succeeded=False
+    )
+    r_failed = await client.post(
+        "/api/v1/admin/submission-fee-buyback/receipts",
+        headers=_ADMIN,
+        json=_body(),
+    )
+    assert r_failed.status_code == 409
+
+    # 4. Wrong call amount -> 409.
+    bad_amount_ext = ExtrinsicInfo(
+        block_number=9_714_900,
+        extrinsic_index=5,
+        extrinsic_hash=ext_hash,
+        call_module="SubtensorModule",
+        call_function="burn_alpha",
+        call_args={"hotkey": _MINER_CK, "amount": 123, "netuid": 118},
+        signer_address=_EXECUTOR,
+    )
+    buyback_app.state.chain = _FakeChainClient(
+        block_hash=block_hash, extrinsic=bad_amount_ext
+    )
+    r_bad_amt = await client.post(
+        "/api/v1/admin/submission-fee-buyback/receipts",
+        headers=_ADMIN,
+        json=_body(),
+    )
+    assert r_bad_amt.status_code == 409
+
+    # 5. Valid burn_alpha with Pylon fallback to archive succeeds with 201.
+    chain = _FakeChainClient(block_hash=block_hash, extrinsic=good_ext, fail_pylon=True)
+    buyback_app.state.chain = chain
+    r_ok = await client.post(
+        "/api/v1/admin/submission-fee-buyback/receipts",
+        headers=_ADMIN,
+        json=_body(),
+    )
+    assert r_ok.status_code == 201, r_ok.text
+    assert chain.archive_fallback_called is True
+
+    # 6. Valid add_stake_burn verifies tao_spent_rao against call amount.
+    asb_block_hash = "0x" + "12" * 32
+    asb_ext_hash = "0x" + "34" * 32
+    asb_ext = ExtrinsicInfo(
+        block_number=9_714_905,
+        extrinsic_index=2,
+        extrinsic_hash=asb_ext_hash,
+        call_module="SubtensorModule",
+        call_function="add_stake_burn",
+        call_args={"hotkey": _MINER_CK, "amount": 100_000_000, "netuid": 118},
+        signer_address=_EXECUTOR,
+    )
+    buyback_app.state.chain = _FakeChainClient(
+        block_hash=asb_block_hash, extrinsic=asb_ext
+    )
+    r_asb = await client.post(
+        "/api/v1/admin/submission-fee-buyback/receipts",
+        headers=_ADMIN,
+        json=_body(
+            block_number=9_714_905,
+            block_hash=asb_block_hash,
+            extrinsic_index=2,
+            extrinsic_hash=asb_ext_hash,
+            confirmation=record_buyback_receipt_confirmation(
+                tao_spent_rao=100_000_000,
+                alpha_burned_rao=38_200_000_000,
+                block_number=9_714_905,
+            ),
+        ),
+    )
+    assert r_asb.status_code == 201, r_asb.text

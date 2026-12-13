@@ -3,6 +3,7 @@ import type { JSX } from "solid-js";
 import { useEndpoint } from "../data/useEndpoint";
 import { GammaLedger } from "../components/GammaLedger";
 import { GammaReceiptFeed } from "../components/GammaReceiptFeed";
+import { SubmissionFeeBuybackSection } from "../components/SubmissionFeeBuybackSection";
 import { dashboardHref } from "../lib/router";
 
 export interface TreasuryAllocation {
@@ -255,6 +256,7 @@ export function GammaPage(): JSX.Element {
             </section>
             <GammaLedger />
             <GammaReceiptFeed />
+            <SubmissionFeeBuybackSection />
             <section class="gamma-payees" aria-label="Payment transparency rules">
               <h3>Payment transparency rules</h3>
               <p>
