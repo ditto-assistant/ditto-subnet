@@ -57,10 +57,7 @@ export function formatRaoAmount(rao: number | string | null | undefined, unit: s
   const magnitude = value < 0n ? -value : value;
   const whole = new Intl.NumberFormat().format(magnitude / RAO_PER_UNIT);
   const fraction = (magnitude % RAO_PER_UNIT).toString().padStart(9, "0");
-  let shown = fraction.slice(0, 4).replace(/0+$/, "");
-  if (!shown && magnitude > 0n && magnitude < RAO_PER_UNIT) {
-    shown = fraction.slice(0, 6).replace(/0+$/, "") || fraction.replace(/0+$/, "");
-  }
+  const shown = fraction.replace(/0+$/, "");
   return `${sign}${whole}${shown ? "." + shown : ""} ${unit}`;
 }
 

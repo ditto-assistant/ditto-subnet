@@ -12,8 +12,11 @@ import httpx
 import pytest
 
 from ditto.treasury.submission_fee_buyback import (
+    BURN_EXTRINSIC_PERIOD,
+    MORTALITY_HEAD_BUFFER_BLOCKS,
     BurnAction,
     BurnExecutionProof,
+    BuybackChainError,
     BuybackPreflightError,
     PlatformBuybackClient,
     PoolSnapshot,
@@ -22,6 +25,7 @@ from ditto.treasury.submission_fee_buyback import (
     compute_buyback_quote,
     execute_buyback_confirmation,
     load_persisted_receipt,
+    main,
     parse_add_stake_burn_event,
     parse_alpha_burn_event,
     parse_stake_added_event,
@@ -77,8 +81,11 @@ class FakeChain:
     )
     free_balance_rao: int = 25_000_000_000  # 25 TAO
     existential_deposit_rao: int = 500
+    finalized_block_number: int = 9_714_801
+    finalized_burns: list[BurnExecutionProof] = field(default_factory=list)
     sim_swap_alpha_rao: int | None = None
     fail_burn: bool = False
+    crash_after_burn_finalized: bool = False
     calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
 
     def get_pool_snapshot(self, netuid: int) -> PoolSnapshot:
@@ -91,6 +98,32 @@ class FakeChain:
 
     def get_existential_deposit_rao(self) -> int:
         return self.existential_deposit_rao
+
+    def get_finalized_block_number(self) -> int:
+        return self.finalized_block_number
+
+    def find_finalized_burn_proof(
+        self,
+        *,
+        burn_action: BurnAction,
+        netuid: int,
+        executor_coldkey: str,
+        stake_hotkey: str,
+        alpha_rao: int,
+        from_block: int,
+        through_block: int,
+    ) -> BurnExecutionProof | None:
+        for proof in self.finalized_burns:
+            if (
+                proof.burn_action == burn_action
+                and proof.netuid == netuid
+                and proof.executor_coldkey == executor_coldkey
+                and proof.stake_hotkey == stake_hotkey
+                and proof.alpha_burned_rao == alpha_rao
+                and from_block <= proof.block_number <= through_block
+            ):
+                return proof
+        return None
 
     def sim_swap_tao_to_alpha_rao(
         self, *, netuid: int, tao_rao: int, block_number: int
@@ -142,6 +175,7 @@ class FakeChain:
         netuid: int,
         stake_hotkey: str,
         alpha_rao: int,
+        period: int = BURN_EXTRINSIC_PERIOD,
     ) -> BurnExecutionProof:
         self.calls.append(
             (
@@ -150,12 +184,13 @@ class FakeChain:
                     "netuid": netuid,
                     "stake_hotkey": stake_hotkey,
                     "alpha_rao": alpha_rao,
+                    "period": period,
                 },
             )
         )
         if self.fail_burn:
             raise RuntimeError("transient chain failure during burn")
-        return BurnExecutionProof(
+        proof = BurnExecutionProof(
             burn_action=burn_action,
             netuid=netuid,
             executor_coldkey=_DEPOSIT_CK,
@@ -166,6 +201,15 @@ class FakeChain:
             extrinsic_index=7,
             extrinsic_hash=_BURN_EXT_HASH,
         )
+        self.finalized_burns.append(proof)
+        self.finalized_block_number = max(
+            self.finalized_block_number, proof.block_number
+        )
+        if self.crash_after_burn_finalized:
+            raise RuntimeError(
+                "simulated crash after burn finalized before receipt write"
+            )
+        return proof
 
     def execute_add_stake_burn(
         self,
@@ -396,7 +440,10 @@ def test_execute_two_step_succeeds_persists_and_records_receipt(
 def test_execute_add_stake_burn_owner_path(tmp_path: Path) -> None:
     chain = FakeChain()
     posts: list[dict[str, Any]] = []
-    platform = _mock_platform(preview=_preview_payload(), recorded_posts=posts)
+    platform = _mock_platform(
+        preview=_preview_payload(deposit_address=_OWNER_CK),
+        recorded_posts=posts,
+    )
     cap_rao = tao_to_rao("0.1")
     conf = execute_buyback_confirmation(
         effective_sweep_rao=cap_rao,
@@ -419,6 +466,32 @@ def test_execute_add_stake_burn_owner_path(tmp_path: Path) -> None:
     assert outcome.receipt.execution_mode == "add_stake_burn"
     assert [c[0] for c in chain.calls] == ["add_stake_burn"]
     assert len(posts) == 1
+
+
+def test_execute_refuses_executor_coldkey_mismatch_with_deposit_address(
+    tmp_path: Path,
+) -> None:
+    chain = FakeChain()
+    platform = _mock_platform(preview=_preview_payload(deposit_address=_DEPOSIT_CK))
+    cap_rao = tao_to_rao("0.1")
+    conf = execute_buyback_confirmation(
+        effective_sweep_rao=cap_rao,
+        burn_action="burn_alpha",
+        target_netuid=118,
+    )
+    with pytest.raises(
+        BuybackPreflightError, match="executor_coldkey_is_not_deposit_address"
+    ):
+        run_buyback_sweep(
+            platform=platform,
+            chain=chain,
+            executor_coldkey=_OWNER_CK,
+            max_tao_cap_rao=cap_rao,
+            execute=True,
+            confirm=conf,
+            receipt_dir=tmp_path,
+        )
+    assert chain.calls == []
 
 
 def test_platform_failure_preserves_recoverable_receipt_and_retry_succeeds(
@@ -509,9 +582,26 @@ def test_partial_buy_failure_resumes_cleanly_without_rebuying(tmp_path: Path) ->
     pending_files = list(tmp_path.glob("pending-buy-*.json"))
     assert len(pending_files) == 1
 
-    # Resume only executes burn_alpha (does NOT re-buy TAO).
+    # While still within the in-flight mortality window, resume MUST fail closed
+    # and refuse to submit a second burn (preserving the pending file).
     chain.fail_burn = False
     chain.calls.clear()
+    with pytest.raises(BuybackChainError, match="ambiguous outcome"):
+        resume_pending_buy_file(
+            platform=platform,
+            chain=chain,
+            pending_buy_path=pending_files[0],
+            receipt_dir=tmp_path,
+            retry_delay_seconds=0.0,
+        )
+    assert chain.calls == []
+    assert pending_files[0].exists()
+
+    # Once finalized chain advances past the prior attempt's mortality expiry
+    # with no matching burn event, resume safely submits burn_alpha (no re-buy).
+    chain.finalized_block_number = (
+        9_714_801 + BURN_EXTRINSIC_PERIOD + MORTALITY_HEAD_BUFFER_BLOCKS + 1
+    )
     rec, receipt_path, resp, already = resume_pending_buy_file(
         platform=platform,
         chain=chain,
@@ -525,6 +615,78 @@ def test_partial_buy_failure_resumes_cleanly_without_rebuying(tmp_path: Path) ->
     assert not pending_files[0].exists()
     assert already is False
     assert resp == {"execution_id": "exec-1"}
+
+
+def test_crash_after_finalized_burn_reconciles_without_second_burn(
+    tmp_path: Path,
+) -> None:
+    chain = FakeChain(crash_after_burn_finalized=True)
+    posts: list[dict[str, Any]] = []
+    platform = _mock_platform(preview=_preview_payload(), recorded_posts=posts)
+    cap_rao = tao_to_rao("0.1")
+    conf = execute_buyback_confirmation(
+        effective_sweep_rao=cap_rao,
+        burn_action="burn_alpha",
+        target_netuid=118,
+    )
+    with pytest.raises(RuntimeError, match="simulated crash after burn finalized"):
+        run_buyback_sweep(
+            platform=platform,
+            chain=chain,
+            executor_coldkey=_DEPOSIT_CK,
+            max_tao_cap_rao=cap_rao,
+            execute=True,
+            confirm=conf,
+            receipt_dir=tmp_path,
+            retry_delay_seconds=0.0,
+        )
+    pending_files = list(tmp_path.glob("pending-buy-*.json"))
+    assert len(pending_files) == 1
+    assert posts == []
+
+    # Resume must reconcile the finalized burn from chain and NOT submit a 2nd burn.
+    chain.crash_after_burn_finalized = False
+    chain.calls.clear()
+    rec, receipt_path, resp, already = resume_pending_buy_file(
+        platform=platform,
+        chain=chain,
+        pending_buy_path=pending_files[0],
+        receipt_dir=tmp_path,
+        retry_delay_seconds=0.0,
+    )
+    assert chain.calls == []
+    assert rec.tao_spent_rao == cap_rao
+    assert rec.block_number == 9_714_802
+    assert rec.extrinsic_index == 7
+    assert receipt_path.exists()
+    assert not pending_files[0].exists()
+    assert already is False
+    assert resp == {"execution_id": "exec-1"}
+    assert len(posts) == 1
+
+
+def test_cli_main_emits_json_error_on_unexpected_network_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _boom(self: PlatformBuybackClient) -> Any:
+        _ = self
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(PlatformBuybackClient, "fetch_preview", _boom)
+    code = main(
+        [
+            "--platform-url",
+            "https://api.example.test",
+            "--admin-token",
+            "test-token",
+        ]
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    parsed = json.loads(captured.err)
+    assert "ConnectError" in parsed["error"]
+    assert "connection refused" in parsed["error"]
 
 
 def test_event_parsers_extract_exact_chain_amounts() -> None:

@@ -32,6 +32,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import urljoin
+from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -42,6 +43,9 @@ DEFAULT_GAS_RESERVE_RAO = 50_000_000  # 0.05 TAO
 DEFAULT_PLATFORM_URL = "https://api.dittobench.ai"
 DEFAULT_SUBTENSOR_NETWORK = "finney"
 DEFAULT_RECEIPT_DIR = Path(".buyback-receipts")
+BURN_EXTRINSIC_PERIOD = 64
+MORTALITY_HEAD_BUFFER_BLOCKS = 16
+MAX_RECONCILE_SCAN_BLOCKS = 256
 
 BuybackMode = Literal["off", "shadow", "enforce"]
 BurnAction = Literal["burn_alpha", "recycle_alpha"]
@@ -580,6 +584,20 @@ class BuybackChainBackend(Protocol):
 
     def get_existential_deposit_rao(self) -> int: ...
 
+    def get_finalized_block_number(self) -> int: ...
+
+    def find_finalized_burn_proof(
+        self,
+        *,
+        burn_action: BurnAction,
+        netuid: int,
+        executor_coldkey: str,
+        stake_hotkey: str,
+        alpha_rao: int,
+        from_block: int,
+        through_block: int,
+    ) -> BurnExecutionProof | None: ...
+
     def sim_swap_tao_to_alpha_rao(
         self, *, netuid: int, tao_rao: int, block_number: int
     ) -> int | None: ...
@@ -601,6 +619,7 @@ class BuybackChainBackend(Protocol):
         netuid: int,
         stake_hotkey: str,
         alpha_rao: int,
+        period: int = BURN_EXTRINSIC_PERIOD,
     ) -> BurnExecutionProof: ...
 
     def execute_add_stake_burn(
@@ -672,6 +691,101 @@ class BittensorBuybackChain:
 
     def get_existential_deposit_rao(self) -> int:
         return int(self._subtensor.get_existential_deposit().rao)
+
+    def get_finalized_block_number(self) -> int:
+        sub = self._subtensor.substrate
+        block_hash = normalize_hex_hash(
+            sub.get_chain_finalised_head(), field_name="block_hash"
+        )
+        return int(sub.get_block_number(block_hash))
+
+    def find_finalized_burn_proof(
+        self,
+        *,
+        burn_action: BurnAction,
+        netuid: int,
+        executor_coldkey: str,
+        stake_hotkey: str,
+        alpha_rao: int,
+        from_block: int,
+        through_block: int,
+    ) -> BurnExecutionProof | None:
+        if through_block < from_block:
+            return None
+        span = through_block - from_block + 1
+        if span > MAX_RECONCILE_SCAN_BLOCKS:
+            raise BuybackChainError(
+                f"refusing to reconcile burn across {span} finalized blocks "
+                f"({from_block}..{through_block}); exceeds bound "
+                f"{MAX_RECONCILE_SCAN_BLOCKS}"
+            )
+        sub = self._subtensor.substrate
+        target_event = "AlphaBurned" if burn_action == "burn_alpha" else "AlphaRecycled"
+        for block_number in range(from_block, through_block + 1):
+            raw_hash = sub.get_block_hash(block_number)
+            block_hash = normalize_hex_hash(raw_hash, field_name="block_hash")
+            events = sub.get_events(block_hash=block_hash)
+            raw_list = getattr(events, "value", events)
+            if not isinstance(raw_list, list):
+                raise BuybackChainError(
+                    "unexpected System.Events payload at finalized block "
+                    f"{block_number}"
+                )
+            candidate_indices: set[int] = set()
+            for record in raw_list:
+                rec = getattr(record, "value", record)
+                if not isinstance(rec, dict):
+                    continue
+                phase = rec.get("phase")
+                if isinstance(phase, dict):
+                    idx = phase.get("ApplyExtrinsic")
+                elif phase == "ApplyExtrinsic":
+                    idx = rec.get("extrinsic_idx")
+                else:
+                    continue
+                if not isinstance(idx, int):
+                    continue
+                event = rec.get("event")
+                src = event if isinstance(event, dict) else rec
+                if (
+                    str(src.get("module_id") or "") == "SubtensorModule"
+                    and str(src.get("event_id") or "") == target_event
+                ):
+                    candidate_indices.add(idx)
+            if not candidate_indices:
+                continue
+            block = sub.get_block(block_hash=block_hash)
+            if not isinstance(block, dict):
+                raise BuybackChainError(
+                    f"unable to load block body for finalized block {block_number}"
+                )
+            extrinsics = block.get("extrinsics")
+            if not isinstance(extrinsics, list):
+                raise BuybackChainError(
+                    f"missing extrinsics list for finalized block {block_number}"
+                )
+            for idx in sorted(candidate_indices):
+                if not (0 <= idx < len(extrinsics)):
+                    continue
+                raw_ext_hash = getattr(extrinsics[idx], "extrinsic_hash", None)
+                ext_hash = normalize_hex_hash(raw_ext_hash, field_name="extrinsic_hash")
+                try:
+                    proof = parse_alpha_burn_event(
+                        events=events,
+                        extrinsic_index=idx,
+                        block_number=block_number,
+                        block_hash=block_hash,
+                        extrinsic_hash=ext_hash,
+                        burn_action=burn_action,
+                        expected_coldkey=executor_coldkey,
+                        expected_hotkey=stake_hotkey,
+                        expected_netuid=netuid,
+                    )
+                except BuybackChainError:
+                    continue
+                if proof.alpha_burned_rao == alpha_rao:
+                    return proof
+        return None
 
     def sim_swap_tao_to_alpha_rao(
         self, *, netuid: int, tao_rao: int, block_number: int
@@ -793,6 +907,7 @@ class BittensorBuybackChain:
         netuid: int,
         stake_hotkey: str,
         alpha_rao: int,
+        period: int = BURN_EXTRINSIC_PERIOD,
     ) -> BurnExecutionProof:
         wallet = self._require_wallet()
         coldkey = str(wallet.coldkeypub.ss58_address)
@@ -812,6 +927,7 @@ class BittensorBuybackChain:
             wait_for_finalization=True,
             use_nonce=True,
             nonce_key="coldkeypub",
+            period=period,
             raise_error=True,
         )
         bn, bh, idx, ext_hash = self._extract_receipt_coords(response)
@@ -972,6 +1088,7 @@ def _persist_pending_buy(
     policy_revision: int,
     actor: str,
     note: str | None,
+    burn_attempt: dict[str, Any] | None = None,
 ) -> Path:
     path = (
         receipt_dir
@@ -986,9 +1103,104 @@ def _persist_pending_buy(
             "actor": actor,
             "note": note,
             "buy_proof": asdict(buy_proof),
+            "burn_attempt": burn_attempt,
         },
     )
     return path
+
+
+def _execute_or_reconcile_pending_burn(
+    *,
+    chain: BuybackChainBackend,
+    pending_buy_path: Path,
+    burn_action: BurnAction,
+    netuid: int,
+    executor_coldkey: str,
+    stake_hotkey: str,
+    alpha_rao: int,
+    buy_block_number: int,
+    period: int = BURN_EXTRINSIC_PERIOD,
+) -> BurnExecutionProof:
+    """Reconcile any prior burn attempt on finalized chain state before burning.
+
+    Before broadcasting a burn/recycle extrinsic, persists a durable in-flight
+    attempt record bound to a finite mortal ``period``. On resume, scans
+    finalized chain events for a matching burn proof:
+    - If found, returns the finalized proof without submitting a second burn.
+    - If an in-flight attempt's mortality window has not yet finalized past
+      ``expiry_block``, refuses to retry and preserves the pending file.
+    - Only when the prior attempt is provably expired and absent from finalized
+      blocks (or no attempt has ever been started) does it record a new attempt
+      and submit the extrinsic.
+    """
+    raw = json.loads(pending_buy_path.read_text())
+    finalized_head = chain.get_finalized_block_number()
+    attempt = raw.get("burn_attempt")
+
+    if isinstance(attempt, dict) and attempt.get("status") == "in_flight":
+        scan_from = int(attempt.get("from_block", buy_block_number))
+        expiry_block = int(
+            attempt.get(
+                "expiry_block", scan_from + period + MORTALITY_HEAD_BUFFER_BLOCKS
+            )
+        )
+        scan_through = min(finalized_head, expiry_block)
+        reconciled = chain.find_finalized_burn_proof(
+            burn_action=burn_action,
+            netuid=netuid,
+            executor_coldkey=executor_coldkey,
+            stake_hotkey=stake_hotkey,
+            alpha_rao=alpha_rao,
+            from_block=scan_from,
+            through_block=scan_through,
+        )
+        if reconciled is not None:
+            return reconciled
+        if finalized_head <= expiry_block:
+            raise BuybackChainError(
+                f"prior {burn_action} attempt {attempt.get('attempt_id')} "
+                f"(from block {scan_from}, expires after finalized block "
+                f"{expiry_block}, current finalized {finalized_head}) has "
+                "ambiguous outcome; refusing to submit a second burn while "
+                "still within its mortality window"
+            )
+    else:
+        reconciled = chain.find_finalized_burn_proof(
+            burn_action=burn_action,
+            netuid=netuid,
+            executor_coldkey=executor_coldkey,
+            stake_hotkey=stake_hotkey,
+            alpha_rao=alpha_rao,
+            from_block=buy_block_number,
+            through_block=finalized_head,
+        )
+        if reconciled is not None:
+            return reconciled
+
+    # Record durable in-flight attempt BEFORE broadcasting the burn extrinsic.
+    new_attempt = {
+        "attempt_id": str(uuid4()),
+        "submitted_at": datetime.now(UTC).isoformat(),
+        "status": "in_flight",
+        "from_block": finalized_head,
+        "expiry_block": finalized_head + period + MORTALITY_HEAD_BUFFER_BLOCKS,
+        "period": period,
+        "burn_action": burn_action,
+        "netuid": netuid,
+        "executor_coldkey": executor_coldkey,
+        "stake_hotkey": stake_hotkey,
+        "alpha_rao": alpha_rao,
+    }
+    raw["burn_attempt"] = new_attempt
+    _atomic_write_json(pending_buy_path, raw)
+
+    return chain.execute_alpha_burn_or_recycle(
+        burn_action=burn_action,
+        netuid=netuid,
+        stake_hotkey=stake_hotkey,
+        alpha_rao=alpha_rao,
+        period=period,
+    )
 
 
 def load_persisted_receipt(path: Path) -> BuybackReceipt:
@@ -1056,6 +1268,11 @@ def run_buyback_sweep(
     blockers: list[str] = []
     if not preview.eligible_to_execute:
         blockers.append(f"platform_preview:{preview.blocked_reason or 'not_eligible'}")
+    if executor_coldkey != preview.deposit_address:
+        blockers.append(
+            f"executor_coldkey_is_not_deposit_address:have={executor_coldkey}:"
+            f"want={preview.deposit_address}"
+        )
     if use_add_stake_burn:
         if preview.burn_action != "burn_alpha":
             blockers.append("add_stake_burn_only_supports_burn_alpha")
@@ -1174,11 +1391,15 @@ def run_buyback_sweep(
             actor=actor,
             note=note,
         )
-        burn_proof = chain.execute_alpha_burn_or_recycle(
+        burn_proof = _execute_or_reconcile_pending_burn(
+            chain=chain,
+            pending_buy_path=pending_buy_path,
             burn_action=preview.burn_action,
             netuid=preview.target_netuid,
+            executor_coldkey=buy_proof.executor_coldkey,
             stake_hotkey=resolved_hotkey,
             alpha_rao=buy_proof.alpha_acquired_rao,
+            buy_block_number=buy_proof.block_number,
         )
         tao_spent_rao = buy_proof.tao_spent_rao
         execution_mode = "two_step"
@@ -1305,15 +1526,21 @@ def resume_pending_buy_file(
     actor = str(raw.get("actor", "custody_cli"))
     raw_note = raw.get("note")
     netuid = int(bp["netuid"])
+    executor_coldkey = str(bp["executor_coldkey"])
     stake_hotkey = str(bp["stake_hotkey"])
     tao_spent_rao = int(bp["tao_spent_rao"])
     alpha_acquired_rao = int(bp["alpha_acquired_rao"])
+    buy_block_number = int(bp["block_number"])
 
-    burn_proof = chain.execute_alpha_burn_or_recycle(
+    burn_proof = _execute_or_reconcile_pending_burn(
+        chain=chain,
+        pending_buy_path=pending_buy_path,
         burn_action=burn_action,
         netuid=netuid,
+        executor_coldkey=executor_coldkey,
         stake_hotkey=stake_hotkey,
         alpha_rao=alpha_acquired_rao,
+        buy_block_number=buy_block_number,
     )
     final_note = (
         str(raw_note).strip()
@@ -1555,7 +1782,14 @@ def main(argv: list[str] | None = None) -> int:
                 raise BuybackPreflightError(
                     "--wallet-name is required with --resume-burn-file"
                 )
+            pending_raw = json.loads(args.resume_burn_file.read_text())
+            expected_coldkey = str(pending_raw["buy_proof"]["executor_coldkey"])
             wallet = _load_wallet(args.wallet_name, args.wallet_path, unlock=True)
+            if str(wallet.coldkeypub.ss58_address) != expected_coldkey:
+                raise BuybackPreflightError(
+                    f"wallet coldkey {wallet.coldkeypub.ss58_address} does not match "
+                    f"pending buy executor_coldkey {expected_coldkey}"
+                )
             chain = BittensorBuybackChain(network=args.network, wallet=wallet)
             receipt, receipt_path, resp, already = resume_pending_buy_file(
                 platform=platform,
@@ -1635,6 +1869,16 @@ def main(argv: list[str] | None = None) -> int:
     except BuybackSweepError as exc:
         print(
             json.dumps({"error": str(exc)}, indent=2, sort_keys=True), file=sys.stderr
+        )
+        return 1
+    except Exception as exc:
+        print(
+            json.dumps(
+                {"error": f"{type(exc).__name__}: {exc}"},
+                indent=2,
+                sort_keys=True,
+            ),
+            file=sys.stderr,
         )
         return 1
 

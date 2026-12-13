@@ -1,6 +1,7 @@
 import { cleanup, render, screen } from "@solidjs/testing-library";
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  formatRaoAmount,
   SubmissionFeeBuybackSection,
   type PublicSubmissionFeeBuyback,
 } from "./SubmissionFeeBuybackSection";
@@ -136,4 +137,10 @@ it("hides BuybackOverviewCard when off with zero receipts and shows it when acti
   expect(link).toHaveAttribute("href", "/gamma");
   expect(link).toHaveTextContent("50% (enforce)");
   expect(link).toHaveTextContent("38.2 α burned");
+});
+
+it("preserves full fractional rao precision while trimming trailing zeroes", () => {
+  expect(formatRaoAmount(1_000_000_100, "TAO")).toBe("1.0000001 TAO");
+  expect(formatRaoAmount(1_000_000_000, "TAO")).toBe("1 TAO");
+  expect(formatRaoAmount(500, "TAO")).toBe("0.0000005 TAO");
 });
