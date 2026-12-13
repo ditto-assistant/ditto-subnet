@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ import pytest
 
 from ditto.treasury.submission_fee_buyback import (
     BURN_EXTRINSIC_PERIOD,
+    MAX_RECONCILE_SCAN_BLOCKS,
     MORTALITY_HEAD_BUFFER_BLOCKS,
     BurnAction,
     BurnExecutionProof,
@@ -113,6 +115,12 @@ class FakeChain:
         from_block: int,
         through_block: int,
     ) -> BurnExecutionProof | None:
+        if through_block >= from_block:
+            span = through_block - from_block + 1
+            if span > MAX_RECONCILE_SCAN_BLOCKS:
+                raise BuybackChainError(
+                    f"scan span {span} exceeds {MAX_RECONCILE_SCAN_BLOCKS}"
+                )
         for proof in self.finalized_burns:
             if (
                 proof.burn_action == burn_action
@@ -687,6 +695,165 @@ def test_cli_main_emits_json_error_on_unexpected_network_failure(
     parsed = json.loads(captured.err)
     assert "ConnectError" in parsed["error"]
     assert "connection refused" in parsed["error"]
+
+
+def test_concurrent_resumes_cannot_submit_pending_burn_twice(tmp_path: Path) -> None:
+    pending_path = tmp_path / "pending-buy-9714801-4.json"
+    pending_path.write_text(
+        json.dumps(
+            {
+                "saved_at": "2026-12-13T17:00:00Z",
+                "burn_action": "burn_alpha",
+                "policy_revision": 3,
+                "actor": "custody_cli",
+                "note": None,
+                "buy_proof": {
+                    "netuid": 118,
+                    "executor_coldkey": _DEPOSIT_CK,
+                    "stake_hotkey": _OWNER_HK,
+                    "tao_spent_rao": 100_000_000,
+                    "alpha_acquired_rao": 39_999_000_000,
+                    "tao_fee_rao": 50_000,
+                    "block_number": 9_714_801,
+                    "block_hash": _BUY_BLOCK_HASH,
+                    "extrinsic_index": 4,
+                    "extrinsic_hash": _BUY_EXT_HASH,
+                },
+                "burn_attempt": None,
+            }
+        )
+    )
+
+    entered_burn = threading.Event()
+    release_burn = threading.Event()
+
+    class BlockingBurnChain(FakeChain):
+        def execute_alpha_burn_or_recycle(
+            self,
+            *,
+            burn_action: BurnAction,
+            netuid: int,
+            stake_hotkey: str,
+            alpha_rao: int,
+            period: int = BURN_EXTRINSIC_PERIOD,
+        ) -> BurnExecutionProof:
+            entered_burn.set()
+            assert release_burn.wait(timeout=5.0)
+            return super().execute_alpha_burn_or_recycle(
+                burn_action=burn_action,
+                netuid=netuid,
+                stake_hotkey=stake_hotkey,
+                alpha_rao=alpha_rao,
+                period=period,
+            )
+
+    chain = BlockingBurnChain()
+    platform = _mock_platform(preview=_preview_payload())
+    results: list[Any] = []
+    errors: list[Exception] = []
+
+    def _run_first() -> None:
+        try:
+            results.append(
+                resume_pending_buy_file(
+                    platform=platform,
+                    chain=chain,
+                    pending_buy_path=pending_path,
+                    receipt_dir=tmp_path,
+                    retry_delay_seconds=0.0,
+                )
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run_first)
+    t1.start()
+    assert entered_burn.wait(timeout=5.0)
+
+    # Second concurrent resume must fail closed while the first holds the lock.
+    with pytest.raises(BuybackChainError, match="already locked"):
+        resume_pending_buy_file(
+            platform=platform,
+            chain=chain,
+            pending_buy_path=pending_path,
+            receipt_dir=tmp_path,
+            retry_delay_seconds=0.0,
+        )
+
+    release_burn.set()
+    t1.join(timeout=5.0)
+    assert errors == []
+    assert len(results) == 1
+    assert [c[0] for c in chain.calls] == ["burn_alpha"]
+
+
+def test_old_pending_buy_reconciles_across_more_than_256_blocks_without_reburning(
+    tmp_path: Path,
+) -> None:
+    buy_block = 9_714_000
+    burn_block = buy_block + 5
+    finalized_head = buy_block + 600  # > 2 * MAX_RECONCILE_SCAN_BLOCKS
+    alpha_rao = 39_999_000_000
+
+    pending_path = tmp_path / f"pending-buy-{buy_block}-4.json"
+    pending_path.write_text(
+        json.dumps(
+            {
+                "saved_at": "2026-12-13T17:00:00Z",
+                "burn_action": "burn_alpha",
+                "policy_revision": 3,
+                "actor": "custody_cli",
+                "note": None,
+                "buy_proof": {
+                    "netuid": 118,
+                    "executor_coldkey": _DEPOSIT_CK,
+                    "stake_hotkey": _OWNER_HK,
+                    "tao_spent_rao": 100_000_000,
+                    "alpha_acquired_rao": alpha_rao,
+                    "tao_fee_rao": 50_000,
+                    "block_number": buy_block,
+                    "block_hash": _BUY_BLOCK_HASH,
+                    "extrinsic_index": 4,
+                    "extrinsic_hash": _BUY_EXT_HASH,
+                },
+                "burn_attempt": None,
+            }
+        )
+    )
+
+    old_burn = BurnExecutionProof(
+        burn_action="burn_alpha",
+        netuid=118,
+        executor_coldkey=_DEPOSIT_CK,
+        stake_hotkey=_OWNER_HK,
+        alpha_burned_rao=alpha_rao,
+        block_number=burn_block,
+        block_hash=_BURN_BLOCK_HASH,
+        extrinsic_index=9,
+        extrinsic_hash=_BURN_EXT_HASH,
+    )
+    chain = FakeChain(
+        finalized_block_number=finalized_head,
+        finalized_burns=[old_burn],
+    )
+    posts: list[dict[str, Any]] = []
+    platform = _mock_platform(preview=_preview_payload(), recorded_posts=posts)
+
+    rec, receipt_path, resp, already = resume_pending_buy_file(
+        platform=platform,
+        chain=chain,
+        pending_buy_path=pending_path,
+        receipt_dir=tmp_path,
+        retry_delay_seconds=0.0,
+    )
+    assert chain.calls == []
+    assert rec.block_number == burn_block
+    assert rec.extrinsic_index == 9
+    assert receipt_path.exists()
+    assert not pending_path.exists()
+    assert already is False
+    assert resp == {"execution_id": "exec-1"}
+    assert len(posts) == 1
 
 
 def test_event_parsers_extract_exact_chain_amounts() -> None:

@@ -25,7 +25,10 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -35,6 +38,7 @@ from urllib.parse import urljoin
 from uuid import uuid4
 
 import httpx
+from filelock import FileLock, Timeout
 from pydantic import BaseModel, ConfigDict, Field
 
 RAO_PER_TAO = 1_000_000_000
@@ -1109,6 +1113,91 @@ def _persist_pending_buy(
     return path
 
 
+_PENDING_LOCK_GUARD = threading.Lock()
+_PENDING_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+
+
+@contextmanager
+def _acquire_pending_buy_lock(pending_buy_path: Path) -> Iterator[None]:
+    """Acquire an exclusive in-process + cross-process lock for ``pending_buy_path``.
+
+    Uses a stable sidecar ``.lock`` file (not the pending JSON path itself,
+    which ``_atomic_write_json`` replaces via rename). Fails closed immediately
+    if another thread or process already holds the lock so concurrent resumes
+    cannot read-reconcile-submit the same pending burn twice.
+    """
+    resolved = pending_buy_path.resolve()
+    lock_path = resolved.with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _PENDING_LOCK_GUARD:
+        thread_lock = _PENDING_THREAD_LOCKS.setdefault(lock_path, threading.Lock())
+    if not thread_lock.acquire(blocking=False):
+        raise BuybackChainError(
+            f"pending buy {pending_buy_path} is already locked by another active "
+            "burn or resume operation; refusing concurrent submission"
+        )
+    file_lock = FileLock(str(lock_path), timeout=0)
+    try:
+        try:
+            file_lock.acquire(timeout=0)
+        except Timeout as exc:
+            raise BuybackChainError(
+                f"pending buy {pending_buy_path} is already locked by another process; "
+                "refusing concurrent submission"
+            ) from exc
+        try:
+            yield
+        finally:
+            file_lock.release()
+    finally:
+        thread_lock.release()
+
+
+def _reconcile_burn_range_chunked(
+    *,
+    chain: BuybackChainBackend,
+    pending_buy_path: Path,
+    raw: dict[str, Any],
+    burn_action: BurnAction,
+    netuid: int,
+    executor_coldkey: str,
+    stake_hotkey: str,
+    alpha_rao: int,
+    from_block: int,
+    through_block: int,
+) -> BurnExecutionProof | None:
+    """Scan ``[from_block, through_block]`` in bounded resumable chunks.
+
+    Checkpoints ``reconciled_through_block`` to ``pending_buy_path`` after each
+    clean chunk so old pending buys (>256 blocks behind finalized head) can be
+    reconciled completely without skipping older blocks or hitting the per-call
+    scan bound.
+    """
+    if through_block < from_block:
+        return None
+    prior_checkpoint = raw.get("reconciled_through_block")
+    cursor = from_block
+    if isinstance(prior_checkpoint, int) and prior_checkpoint >= from_block:
+        cursor = prior_checkpoint + 1
+    while cursor <= through_block:
+        chunk_end = min(through_block, cursor + MAX_RECONCILE_SCAN_BLOCKS - 1)
+        found = chain.find_finalized_burn_proof(
+            burn_action=burn_action,
+            netuid=netuid,
+            executor_coldkey=executor_coldkey,
+            stake_hotkey=stake_hotkey,
+            alpha_rao=alpha_rao,
+            from_block=cursor,
+            through_block=chunk_end,
+        )
+        if found is not None:
+            return found
+        raw["reconciled_through_block"] = chunk_end
+        _atomic_write_json(pending_buy_path, raw)
+        cursor = chunk_end + 1
+    return None
+
+
 def _execute_or_reconcile_pending_burn(
     *,
     chain: BuybackChainBackend,
@@ -1123,9 +1212,10 @@ def _execute_or_reconcile_pending_burn(
 ) -> BurnExecutionProof:
     """Reconcile any prior burn attempt on finalized chain state before burning.
 
-    Before broadcasting a burn/recycle extrinsic, persists a durable in-flight
-    attempt record bound to a finite mortal ``period``. On resume, scans
-    finalized chain events for a matching burn proof:
+    Caller must hold ``_acquire_pending_buy_lock(pending_buy_path)``. Before
+    broadcasting a burn/recycle extrinsic, persists a durable in-flight attempt
+    record bound to a finite mortal ``period``. On resume, scans finalized chain
+    events in bounded resumable chunks for a matching burn proof:
     - If found, returns the finalized proof without submitting a second burn.
     - If an in-flight attempt's mortality window has not yet finalized past
       ``expiry_block``, refuses to retry and preserves the pending file.
@@ -1133,6 +1223,10 @@ def _execute_or_reconcile_pending_burn(
       blocks (or no attempt has ever been started) does it record a new attempt
       and submit the extrinsic.
     """
+    if not pending_buy_path.exists():
+        raise BuybackChainError(
+            f"pending buy file {pending_buy_path} was already completed or removed"
+        )
     raw = json.loads(pending_buy_path.read_text())
     finalized_head = chain.get_finalized_block_number()
     attempt = raw.get("burn_attempt")
@@ -1145,7 +1239,10 @@ def _execute_or_reconcile_pending_burn(
             )
         )
         scan_through = min(finalized_head, expiry_block)
-        reconciled = chain.find_finalized_burn_proof(
+        reconciled = _reconcile_burn_range_chunked(
+            chain=chain,
+            pending_buy_path=pending_buy_path,
+            raw=raw,
             burn_action=burn_action,
             netuid=netuid,
             executor_coldkey=executor_coldkey,
@@ -1165,7 +1262,10 @@ def _execute_or_reconcile_pending_burn(
                 "still within its mortality window"
             )
     else:
-        reconciled = chain.find_finalized_burn_proof(
+        reconciled = _reconcile_burn_range_chunked(
+            chain=chain,
+            pending_buy_path=pending_buy_path,
+            raw=raw,
             burn_action=burn_action,
             netuid=netuid,
             executor_coldkey=executor_coldkey,
@@ -1192,6 +1292,7 @@ def _execute_or_reconcile_pending_burn(
         "alpha_rao": alpha_rao,
     }
     raw["burn_attempt"] = new_attempt
+    raw["reconciled_through_block"] = None
     _atomic_write_json(pending_buy_path, raw)
 
     return chain.execute_alpha_burn_or_recycle(
@@ -1268,7 +1369,8 @@ def run_buyback_sweep(
     blockers: list[str] = []
     if not preview.eligible_to_execute:
         blockers.append(f"platform_preview:{preview.blocked_reason or 'not_eligible'}")
-    if executor_coldkey != preview.deposit_address:
+    matches_deposit_address = executor_coldkey == preview.deposit_address
+    if not matches_deposit_address:
         blockers.append(
             f"executor_coldkey_is_not_deposit_address:have={executor_coldkey}:"
             f"want={preview.deposit_address}"
@@ -1330,7 +1432,7 @@ def run_buyback_sweep(
         generated_at=datetime.now(UTC).isoformat(),
         preview=preview.model_dump(),
         executor_coldkey=executor_coldkey,
-        matches_deposit_address=(executor_coldkey == preview.deposit_address),
+        matches_deposit_address=matches_deposit_address,
         stake_hotkey=resolved_hotkey,
         pool=asdict(pool),
         free_balance_rao=free_balance_rao,
@@ -1391,52 +1493,78 @@ def run_buyback_sweep(
             actor=actor,
             note=note,
         )
-        burn_proof = _execute_or_reconcile_pending_burn(
-            chain=chain,
-            pending_buy_path=pending_buy_path,
-            burn_action=preview.burn_action,
-            netuid=preview.target_netuid,
-            executor_coldkey=buy_proof.executor_coldkey,
-            stake_hotkey=resolved_hotkey,
-            alpha_rao=buy_proof.alpha_acquired_rao,
-            buy_block_number=buy_proof.block_number,
-        )
-        tao_spent_rao = buy_proof.tao_spent_rao
-        execution_mode = "two_step"
-        default_note = (
-            f"SN{preview.target_netuid} fee buyback ({preview.burn_action}) "
-            f"rev {preview.policy_revision}; buy_tx={buy_proof.extrinsic_hash}"
-        )
+        with _acquire_pending_buy_lock(pending_buy_path):
+            burn_proof = _execute_or_reconcile_pending_burn(
+                chain=chain,
+                pending_buy_path=pending_buy_path,
+                burn_action=preview.burn_action,
+                netuid=preview.target_netuid,
+                executor_coldkey=buy_proof.executor_coldkey,
+                stake_hotkey=resolved_hotkey,
+                alpha_rao=buy_proof.alpha_acquired_rao,
+                buy_block_number=buy_proof.block_number,
+            )
+            tao_spent_rao = buy_proof.tao_spent_rao
+            execution_mode = "two_step"
+            default_note = (
+                f"SN{preview.target_netuid} fee buyback ({preview.burn_action}) "
+                f"rev {preview.policy_revision}; buy_tx={buy_proof.extrinsic_hash}"
+            )
+            final_note = note.strip() if note and note.strip() else default_note
+            receipt = BuybackReceipt(
+                burn_action=burn_proof.burn_action,
+                target_netuid=burn_proof.netuid,
+                tao_spent_rao=tao_spent_rao,
+                alpha_burned_rao=burn_proof.alpha_burned_rao,
+                block_number=burn_proof.block_number,
+                block_hash=burn_proof.block_hash,
+                extrinsic_index=burn_proof.extrinsic_index,
+                extrinsic_hash=burn_proof.extrinsic_hash,
+                executor_coldkey=burn_proof.executor_coldkey,
+                note=final_note,
+                actor=actor,
+                confirmation=record_buyback_receipt_confirmation(
+                    tao_spent_rao=tao_spent_rao,
+                    alpha_burned_rao=burn_proof.alpha_burned_rao,
+                    block_number=burn_proof.block_number,
+                ),
+                policy_revision=preview.policy_revision,
+                stake_hotkey=resolved_hotkey,
+                execution_mode=execution_mode,
+                buy_proof=buy_proof_dict,
+            )
+            receipt_path = _persist_receipt(receipt_dir, receipt)
+            if pending_buy_path.exists():
+                pending_buy_path.unlink()
 
-    final_note = note.strip() if note and note.strip() else default_note
-    receipt = BuybackReceipt(
-        burn_action=burn_proof.burn_action,
-        target_netuid=burn_proof.netuid,
-        tao_spent_rao=tao_spent_rao,
-        alpha_burned_rao=burn_proof.alpha_burned_rao,
-        block_number=burn_proof.block_number,
-        block_hash=burn_proof.block_hash,
-        extrinsic_index=burn_proof.extrinsic_index,
-        extrinsic_hash=burn_proof.extrinsic_hash,
-        executor_coldkey=burn_proof.executor_coldkey,
-        note=final_note,
-        actor=actor,
-        confirmation=record_buyback_receipt_confirmation(
+    if use_add_stake_burn:
+        final_note = note.strip() if note and note.strip() else default_note
+        receipt = BuybackReceipt(
+            burn_action=burn_proof.burn_action,
+            target_netuid=burn_proof.netuid,
             tao_spent_rao=tao_spent_rao,
             alpha_burned_rao=burn_proof.alpha_burned_rao,
             block_number=burn_proof.block_number,
-        ),
-        policy_revision=preview.policy_revision,
-        stake_hotkey=resolved_hotkey,
-        execution_mode=execution_mode,
-        buy_proof=buy_proof_dict,
-    )
+            block_hash=burn_proof.block_hash,
+            extrinsic_index=burn_proof.extrinsic_index,
+            extrinsic_hash=burn_proof.extrinsic_hash,
+            executor_coldkey=burn_proof.executor_coldkey,
+            note=final_note,
+            actor=actor,
+            confirmation=record_buyback_receipt_confirmation(
+                tao_spent_rao=tao_spent_rao,
+                alpha_burned_rao=burn_proof.alpha_burned_rao,
+                block_number=burn_proof.block_number,
+            ),
+            policy_revision=preview.policy_revision,
+            stake_hotkey=resolved_hotkey,
+            execution_mode=execution_mode,
+            buy_proof=buy_proof_dict,
+        )
+        receipt_path = _persist_receipt(receipt_dir, receipt)
 
-    # Persist receipt to disk AND emit recoverable JSON BEFORE calling Platform
-    # so an API hiccup or SIGKILL can never lose a finalized on-chain burn receipt.
-    receipt_path = _persist_receipt(receipt_dir, receipt)
-    if pending_buy_path is not None and pending_buy_path.exists():
-        pending_buy_path.unlink()
+    # Emit recoverable JSON BEFORE calling Platform so an API hiccup or SIGKILL
+    # can never lose a finalized on-chain burn receipt.
     if emit_recoverable_receipt_stream is not None:
         print(
             json.dumps(
@@ -1519,62 +1647,67 @@ def resume_pending_buy_file(
     retry_delay_seconds: float = 2.0,
 ) -> tuple[BuybackReceipt, Path, dict[str, Any] | None, bool]:
     """Complete burn/recycle + Platform receipt recording for a saved pending buy."""
-    raw = json.loads(pending_buy_path.read_text())
-    bp = raw["buy_proof"]
-    burn_action: BurnAction = raw["burn_action"]
-    policy_revision = int(raw.get("policy_revision", 0))
-    actor = str(raw.get("actor", "custody_cli"))
-    raw_note = raw.get("note")
-    netuid = int(bp["netuid"])
-    executor_coldkey = str(bp["executor_coldkey"])
-    stake_hotkey = str(bp["stake_hotkey"])
-    tao_spent_rao = int(bp["tao_spent_rao"])
-    alpha_acquired_rao = int(bp["alpha_acquired_rao"])
-    buy_block_number = int(bp["block_number"])
+    with _acquire_pending_buy_lock(pending_buy_path):
+        if not pending_buy_path.exists():
+            raise BuybackChainError(
+                f"pending buy file {pending_buy_path} was already completed or removed"
+            )
+        raw = json.loads(pending_buy_path.read_text())
+        bp = raw["buy_proof"]
+        burn_action: BurnAction = raw["burn_action"]
+        policy_revision = int(raw.get("policy_revision", 0))
+        actor = str(raw.get("actor", "custody_cli"))
+        raw_note = raw.get("note")
+        netuid = int(bp["netuid"])
+        executor_coldkey = str(bp["executor_coldkey"])
+        stake_hotkey = str(bp["stake_hotkey"])
+        tao_spent_rao = int(bp["tao_spent_rao"])
+        alpha_acquired_rao = int(bp["alpha_acquired_rao"])
+        buy_block_number = int(bp["block_number"])
 
-    burn_proof = _execute_or_reconcile_pending_burn(
-        chain=chain,
-        pending_buy_path=pending_buy_path,
-        burn_action=burn_action,
-        netuid=netuid,
-        executor_coldkey=executor_coldkey,
-        stake_hotkey=stake_hotkey,
-        alpha_rao=alpha_acquired_rao,
-        buy_block_number=buy_block_number,
-    )
-    final_note = (
-        str(raw_note).strip()
-        if raw_note and str(raw_note).strip()
-        else (
-            f"SN{netuid} fee buyback ({burn_action}) rev {policy_revision}; "
-            f"buy_tx={bp['extrinsic_hash']}"
+        burn_proof = _execute_or_reconcile_pending_burn(
+            chain=chain,
+            pending_buy_path=pending_buy_path,
+            burn_action=burn_action,
+            netuid=netuid,
+            executor_coldkey=executor_coldkey,
+            stake_hotkey=stake_hotkey,
+            alpha_rao=alpha_acquired_rao,
+            buy_block_number=buy_block_number,
         )
-    )
-    receipt = BuybackReceipt(
-        burn_action=burn_proof.burn_action,
-        target_netuid=burn_proof.netuid,
-        tao_spent_rao=tao_spent_rao,
-        alpha_burned_rao=burn_proof.alpha_burned_rao,
-        block_number=burn_proof.block_number,
-        block_hash=burn_proof.block_hash,
-        extrinsic_index=burn_proof.extrinsic_index,
-        extrinsic_hash=burn_proof.extrinsic_hash,
-        executor_coldkey=burn_proof.executor_coldkey,
-        note=final_note,
-        actor=actor,
-        confirmation=record_buyback_receipt_confirmation(
+        final_note = (
+            str(raw_note).strip()
+            if raw_note and str(raw_note).strip()
+            else (
+                f"SN{netuid} fee buyback ({burn_action}) rev {policy_revision}; "
+                f"buy_tx={bp['extrinsic_hash']}"
+            )
+        )
+        receipt = BuybackReceipt(
+            burn_action=burn_proof.burn_action,
+            target_netuid=burn_proof.netuid,
             tao_spent_rao=tao_spent_rao,
             alpha_burned_rao=burn_proof.alpha_burned_rao,
             block_number=burn_proof.block_number,
-        ),
-        policy_revision=policy_revision,
-        stake_hotkey=stake_hotkey,
-        execution_mode="two_step",
-        buy_proof=bp,
-    )
-    receipt_path = _persist_receipt(receipt_dir, receipt)
-    if pending_buy_path.exists():
-        pending_buy_path.unlink()
+            block_hash=burn_proof.block_hash,
+            extrinsic_index=burn_proof.extrinsic_index,
+            extrinsic_hash=burn_proof.extrinsic_hash,
+            executor_coldkey=burn_proof.executor_coldkey,
+            note=final_note,
+            actor=actor,
+            confirmation=record_buyback_receipt_confirmation(
+                tao_spent_rao=tao_spent_rao,
+                alpha_burned_rao=burn_proof.alpha_burned_rao,
+                block_number=burn_proof.block_number,
+            ),
+            policy_revision=policy_revision,
+            stake_hotkey=stake_hotkey,
+            execution_mode="two_step",
+            buy_proof=bp,
+        )
+        receipt_path = _persist_receipt(receipt_dir, receipt)
+        if pending_buy_path.exists():
+            pending_buy_path.unlink()
     if emit_recoverable_receipt_stream is not None:
         print(
             json.dumps(
