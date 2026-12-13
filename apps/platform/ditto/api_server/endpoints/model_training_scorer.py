@@ -130,9 +130,13 @@ async def lease_work(
                 base_id=row.base_id,
                 kind=row.kind,  # type: ignore[arg-type]
                 verification_lane=row.verification_lane,  # type: ignore[arg-type]
-                weights_sha256=ModelTrainingManifest.model_validate(
-                    row.manifest
-                ).weights_sha256(),
+                # Only eval_only results confirm this digest; a legacy queued
+                # manifest without adapter files must still lease other work.
+                weights_sha256=(
+                    ModelTrainingManifest.model_validate(row.manifest).weights_sha256()
+                    if run.work_kind == "eval_only"
+                    else None
+                ),
             )
             if row is not None
             else None

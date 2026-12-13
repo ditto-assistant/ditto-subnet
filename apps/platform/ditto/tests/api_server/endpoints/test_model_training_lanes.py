@@ -664,3 +664,63 @@ async def test_lane2_attested_sandbox_skips_retraining_and_blocks_replay(
     assert row2.status == "rejected"
     assert row2.reject_reason is not None
     assert row2.reject_reason.startswith("attestation_replay")
+
+
+@pytest.mark.asyncio
+async def test_eval_only_is_not_stranded_by_an_abandoned_reference_run(
+    client: httpx.AsyncClient,
+    fake_chain: _FakeChain,  # noqa: F811
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    await _configure(
+        client,
+        ModelTrainingSettings(
+            mode="shadow", optimistic_eval_enabled=True, audit_sample_rate=0.0
+        ),
+    )
+    await _link(session_maker)
+    files, raw, sha = _bundle()
+    await _submit_and_screen(client, fake_chain, session_maker, files, raw, sha)
+    async with session_maker() as session:
+        await session.execute(
+            update(ModelTrainingRun)
+            .where(ModelTrainingRun.kind == "reference")
+            .values(
+                status="abandoned",
+                finished_at=datetime.now(UTC),
+                fault="infra: lease expired past max_attempts",
+            )
+        )
+        await session.commit()
+    work = await _lease(client)
+    assert work is not None
+    assert work["kind"] == "submission" and work["work_kind"] == "eval_only"
+
+
+@pytest.mark.asyncio
+async def test_legacy_weights_manifest_still_leases_retrain_work(
+    client: httpx.AsyncClient,
+    fake_chain: _FakeChain,  # noqa: F811
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    await _configure(client, ModelTrainingSettings(mode="shadow"))
+    await _link(session_maker)
+    files, raw, sha = _bundle()
+    sub = await _submit_and_screen(client, fake_chain, session_maker, files, raw, sha)
+    await _score_king(client)
+    # A row admitted before adapter files were required in the manifest.
+    async with session_maker() as session:
+        row = await session.get(ModelTrainingSubmission, sub["submission_id"])
+        assert row is not None
+        legacy: dict[str, Any] = dict(row.manifest)
+        legacy["files"] = [
+            f
+            for f in legacy["files"]
+            if f["path"] not in (ADAPTER_CONFIG_FILE, ADAPTER_MODEL_FILE)
+        ]
+        row.manifest = legacy
+        await session.commit()
+    work = await _lease(client)
+    assert work is not None
+    assert work["work_kind"] == "train_and_eval"
+    assert work["submission"]["weights_sha256"] is None

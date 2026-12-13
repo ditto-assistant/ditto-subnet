@@ -358,7 +358,7 @@ def build_manifest(
             "receipt": envelope["receipt"],
             "signature": envelope.get("signature"),
         }
-        _check_attestation_binding(manifest)
+        _check_attestation_binding(manifest, stage_files)
     raw = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
     if len(raw) > MAX_MANIFEST_BYTES:
         raise ModelTrainingError(f"manifest exceeds {MAX_MANIFEST_BYTES} bytes")
@@ -367,7 +367,9 @@ def build_manifest(
     return out_path, sha256_bytes(raw)
 
 
-def _check_attestation_binding(manifest: dict[str, Any]) -> None:
+def _check_attestation_binding(
+    manifest: dict[str, Any], dataset_paths: list[str]
+) -> None:
     """Local check that a sandbox receipt names exactly these bundle files.
 
     Platform also verifies the Ed25519 signature against its trusted keys; this
@@ -381,7 +383,8 @@ def _check_attestation_binding(manifest: dict[str, Any]) -> None:
         )
     by_path = {f["path"]: f["sha256"] for f in manifest.get("files", [])}
     recipe_path = manifest.get("recipe_file", RECIPE_FILENAME)
-    datasets = {p: sha for p, sha in by_path.items() if p.endswith(".jsonl")}
+    # Exactly the recipe's stage datasets, as Platform binds them.
+    datasets = {p: str(by_path.get(p)) for p in dataset_paths}
     expected = {
         "recipe_sha256": by_path.get(recipe_path),
         "dataset_sha256": file_set_sha256(datasets),
@@ -447,9 +450,13 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
     chain = manifest.get("checkpoints")
     if chain is not None:
         entries = chain.get("entries") if isinstance(chain, dict) else None
-        if not isinstance(entries, list) or not entries:
-            raise ModelTrainingError("checkpoints.entries must be a non-empty list")
+        if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_CHECKPOINTS:
+            raise ModelTrainingError(
+                f"checkpoints.entries must have 1-{MAX_CHECKPOINTS} entries"
+            )
         for entry in entries:
+            if not isinstance(entry, dict):
+                raise ModelTrainingError("each checkpoints entry must be a JSON object")
             if entry.get("path") not in manifest_paths:
                 raise ModelTrainingError(
                     f"checkpoint {entry.get('path')!r} must be listed in manifest files"
@@ -458,8 +465,6 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
             raise ModelTrainingError(
                 f"the last checkpoint must be {ADAPTER_MODEL_FILE}"
             )
-    if manifest.get("attestation") is not None:
-        _check_attestation_binding(manifest)
 
     recipe_file = manifest.get("recipe_file")
     if not isinstance(recipe_file, str) or not recipe_file:
@@ -524,6 +529,11 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
             raise ModelTrainingError(f"{ds_rel}: invalid UTF-8: {exc}") from exc
     if total_examples == 0:
         raise ModelTrainingError("dataset contains 0 examples")
+    if manifest.get("attestation") is not None:
+        _check_attestation_binding(
+            manifest,
+            sorted({str(st["dataset_file"]) for st in stages if isinstance(st, dict)}),
+        )
     ds_h = hashlib.sha256()
     for h in sorted(ex_hashes):
         ds_h.update(h.encode("ascii") + b"\n")

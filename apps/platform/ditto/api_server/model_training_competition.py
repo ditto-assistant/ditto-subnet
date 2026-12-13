@@ -1403,11 +1403,23 @@ async def lease_next_run(
                 run.fault = "infra: submission no longer active"
                 continue
             # An eval-first decision (crown candidate or not) needs the King
-            # baseline; wait for the reference run instead of guessing.
+            # baseline; wait while a reference run can still produce it, but
+            # never strand the submission behind an abandoned reference run.
             if run.work_kind == "eval_only" and run.base_id not in (
                 season.king_scores or {}
             ):
-                continue
+                reference_pending = await session.scalar(
+                    select(ModelTrainingRun.run_id)
+                    .where(
+                        ModelTrainingRun.season == run.season,
+                        ModelTrainingRun.base_id == run.base_id,
+                        ModelTrainingRun.kind == "reference",
+                        ModelTrainingRun.status.in_(OPEN_RUN_STATUSES),
+                    )
+                    .limit(1)
+                )
+                if reference_pending is not None:
+                    continue
         run.status = "leased"
         run.lease_id = uuid4()
         run.lease_expires_at = now + timedelta(seconds=settings.lease_ttl_seconds)

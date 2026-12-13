@@ -191,3 +191,27 @@ def test_sandbox_attestation_must_name_this_bundle(tmp_path: Path) -> None:
             attestation="",
             sandbox_attestation=att,
         )
+
+
+def test_validate_rejects_malformed_checkpoint_entries(tmp_path: Path) -> None:
+    import json
+
+    bundle_dir = _weights_bundle(tmp_path)
+    build_manifest(
+        bundle_dir,
+        role="executor",
+        base_id="qwen3.5-2b",
+        kind="recipe_data_weights",
+        license_id="apache-2.0",
+        attestation="",
+    )
+    manifest_path = bundle_dir / "training-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    for entries, match in (
+        (["not-an-object"], "JSON object"),
+        ([{"path": "adapter_model.safetensors"}] * 33, "1-32 entries"),
+    ):
+        manifest["checkpoints"] = {"every_n_steps": 50, "entries": entries}
+        manifest_path.write_text(json.dumps(manifest))
+        with pytest.raises(ModelTrainingError, match=match):
+            validate_bundle_dir(bundle_dir)
