@@ -31,9 +31,11 @@ locals {
     # builds get dedicated cores; 16 GiB fits one worker process and its build.
     "screener-on-demand" = "c7a.2xlarge" # 8 vCPU / 16 GiB
 
-    # AWS-only (../interface.md "AWS-only sizes"). The fast executor's GPU host:
-    # one NVIDIA L4 24 GB, 4 vCPU (AMD EPYC), 16 GiB.
-    "gpu-l4" = "g6.xlarge"
+    # AWS-only (../interface.md "AWS-only sizes"). The fast executor's GPU hosts:
+    # - gpu-l4:   one NVIDIA L4 24 GB, 4 vCPU (AMD EPYC), 16 GiB.
+    # - gpu-l40s: one NVIDIA L40S 48 GB, 4 vCPU (AMD EPYC), 32 GiB.
+    "gpu-l4"   = "g6.xlarge"
+    "gpu-l40s" = "g6e.xlarge"
   }
 
   # Logical -> SSM public parameter that resolves the newest official x86_64

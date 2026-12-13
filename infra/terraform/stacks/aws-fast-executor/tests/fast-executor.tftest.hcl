@@ -34,6 +34,7 @@ mock_provider "aws" {
 variables {
   enable_fast_executor_secrets = false
   enable_fast_executor         = false
+  size                         = "gpu-l4"
   executor_hostname            = "executor.test.heyditto.ai"
   enable_executor              = true
   enable_docpointer_v2         = false
@@ -174,7 +175,7 @@ run "enabled_executor_shape" {
   }
   assert {
     condition = (
-      local.executor_config.models.executor.revision == "v3" &&
+      local.executor_config.models.executor.revision == "v5.1" &&
       local.executor_config.models.tools_head.revision == "t08-merged" &&
       local.executor_config.models.cpm.revision == "v2-r16-warm" &&
       local.executor_config.models.cpm.sha256["span_head.safetensors"] == "2a472fd876af360437ad6319a2b6fb0620624b61938eed2923c448496f2658d7" &&
@@ -184,7 +185,7 @@ run "enabled_executor_shape" {
       local.executor_config.models.docpointer_query.revision == "q1-merged" &&
       local.executor_config.models.docpointer_query.sha256["model.safetensors"] == "45222fbf2236acfb9e86c02886882a94a05b512a8f1bcd6337f236b156eca0b3"
     )
-    error_message = "The boot pulls executor v3, tools head t08-merged, CPM v2-r16-warm on its pinned base, and both doc pointer encoders, files pinned."
+    error_message = "The boot pulls executor v5.1, tools head t08-merged, CPM v2-r16-warm on its pinned base, and both doc pointer encoders, files pinned."
   }
   assert {
     condition     = alltrue([for m in values(local.executor_config.models) : length(m.sha256) > 0 && contains(["hippius", "huggingface"], m.source)])
@@ -483,8 +484,27 @@ run "docpointer_v2_prod_shape" {
 run "rejects_docpointer_v2_with_executor" {
   command = plan
   variables {
+    size                 = "gpu-l4"
     enable_executor      = true
     enable_docpointer_v2 = true
   }
   expect_failures = [var.enable_docpointer_v2]
+}
+
+run "allows_docpointer_v2_with_executor_on_l40s" {
+  command = plan
+  variables {
+    enable_fast_executor_secrets = true
+    enable_fast_executor         = true
+    size                         = "gpu-l40s"
+    enable_executor              = true
+    enable_docpointer_v2         = true
+    docpointer_gpu_memory_gib    = 12.5
+    docpointer_host_memory_gib   = 4
+  }
+
+  assert {
+    condition     = contains(keys(local.executor_config.models), "executor") && local.executor_config.models.executor.revision == "v5.1" && contains(keys(local.executor_config.models), "docpointer_v2") && strcontains(local.user_data, "NVIDIA L40S")
+    error_message = "On gpu-l40s (48 GB L40S), executor v5.1 and DocPointer v2 run together with the NVIDIA L40S GPU check."
+  }
 }

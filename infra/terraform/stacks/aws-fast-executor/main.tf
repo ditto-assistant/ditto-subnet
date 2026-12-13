@@ -77,7 +77,7 @@ locals {
   nvidia_container_toolkit_version = "1.20.2-1"
   docker_apt_key_sha256            = "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570"
   gpu_probe_image                  = "docker.io/nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5"
-  expected_gpu                     = "NVIDIA L4"
+  expected_gpu                     = var.size == "gpu-l40s" ? "NVIDIA L40S" : "NVIDIA L4"
   model_pull_requirements          = file("${path.module}/files/model-pull-requirements.txt")
   # Uploaded to the code bucket; the user data pins each one's SHA-256. The
   # boot config rides there too: its file pins alone would crowd the user
