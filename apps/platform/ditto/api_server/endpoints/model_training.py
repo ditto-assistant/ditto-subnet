@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated
 
 import bittensor
@@ -45,6 +45,7 @@ from ditto.api_models.model_training import (
 )
 from ditto.api_server.dependencies import get_chain_client, get_session
 from ditto.api_server.model_training_competition import (
+    CreditChargeOutcome,
     build_board,
     cooldown_until,
     credit_charge_view,
@@ -57,6 +58,7 @@ from ditto.api_server.model_training_competition import (
     load_settings,
     lock_hotkey,
     record_credit_charge_pending,
+    reject_submission,
     same_manifest,
     season_view,
     submission_summary,
@@ -174,18 +176,20 @@ async def submit_training_bundle(
         raise HTTPException(status_code=403, detail="hotkey is banned from submissions")
 
     # Resolve linked Ditto account (ColdkeyDittoLink or MinerDittoLink with swap guard).
+    fee_required = (
+        settings.admission_fee_mode == "ditto_credits"
+        and settings.admission_fee_microusd > 0
+    )
     linked_account = await resolve_ditto_account_for_hotkey(session, payload.hotkey)
-    if settings.require_ditto_account_link and linked_account is None:
+    if (settings.require_ditto_account_link or fee_required) and linked_account is None:
         raise HTTPException(status_code=403, detail=UNLINKED_DITTO_DETAIL)
 
-    # Fail closed if Ditto Credits billing is required without a configured executor.
+    # Fail closed if Ditto Credits billing is required without a live executor.
     credit_executor = getattr(request.app.state, "model_training_credit_executor", None)
-    if settings.admission_fee_mode == "ditto_credits" and (
+    if fee_required and (
         credit_executor is None or not getattr(credit_executor, "live", False)
     ):
-        credits_cfg = getattr(request.app.state.config, "model_training_credits", None)
-        if credits_cfg is None or not credits_cfg.configured:
-            raise HTTPException(status_code=503, detail=CREDITS_UNAVAILABLE_DETAIL)
+        raise HTTPException(status_code=503, detail=CREDITS_UNAVAILABLE_DETAIL)
 
     try:
         manifest, _base = parse_manifest(
@@ -272,14 +276,11 @@ async def submit_training_bundle(
         manifest_sha256=payload.manifest_sha256,
         commitment_block=commit.block,
         now=now,
+        screening_lease_until=(now + timedelta(seconds=60)) if fee_required else None,
     )
 
     charge_row = None
-    if (
-        settings.admission_fee_mode == "ditto_credits"
-        and settings.admission_fee_microusd > 0
-        and linked_account is not None
-    ):
+    if fee_required and linked_account is not None:
         charge_row = await record_credit_charge_pending(
             session,
             submission_id=sub.submission_id,
@@ -291,6 +292,72 @@ async def submit_training_bundle(
         )
 
     await session.commit()
+
+    if fee_required and charge_row is not None and linked_account is not None:
+        assert credit_executor is not None
+        try:
+            outcome: CreditChargeOutcome = await credit_executor.charge(
+                ditto_user_id=linked_account.ditto_user_id,
+                amount_microusd=settings.admission_fee_microusd,
+                idempotency_key=charge_row.idempotency_key,
+                submission_id=sub.submission_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            outcome = CreditChargeOutcome(
+                status="uncertain",
+                error_detail=f"credit executor error: {exc}"[:500],
+            )
+        settled_at = datetime.now(UTC)
+        if outcome.status == "charged":
+            charge_row.status = "charged"
+            charge_row.external_receipt = outcome.external_receipt
+            charge_row.error_detail = None
+            charge_row.updated_at = settled_at
+            sub.screening_lease_until = None
+            sub.updated_at = settled_at
+            await session.commit()
+        elif outcome.status == "failed":
+            charge_row.status = "failed"
+            charge_row.error_detail = outcome.error_detail
+            charge_row.updated_at = settled_at
+            await reject_submission(
+                session,
+                submission=sub,
+                reason=(
+                    f"admission_fee_charge_failed: {outcome.error_detail or 'rejected'}"
+                ),
+                now=settled_at,
+            )
+            await session.commit()
+            raise HTTPException(
+                status_code=402,
+                detail=(
+                    "Ditto Credits admission fee charge failed: "
+                    f"{outcome.error_detail or 'insufficient credits'}"
+                ),
+            )
+        else:
+            charge_row.status = "refund_pending"
+            charge_row.error_detail = (
+                outcome.error_detail or "credit charge outcome uncertain"
+            )
+            charge_row.updated_at = settled_at
+            await reject_submission(
+                session,
+                submission=sub,
+                reason="admission_fee_charge_uncertain",
+                now=settled_at,
+            )
+            await session.commit()
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Ditto Credits admission fee outcome was uncertain; "
+                    "submission was not admitted and the charge is queued for "
+                    "reconciliation"
+                ),
+            )
+
     return ModelTrainingSubmissionResponse(
         submission=submission_summary(sub, settings=settings),
         credit_charge=(

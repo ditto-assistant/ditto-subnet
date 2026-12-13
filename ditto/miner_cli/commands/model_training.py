@@ -235,8 +235,9 @@ def build_manifest(
     rel_paths = [RECIPE_FILENAME, *stage_files]
     if kind == "recipe_data_weights":
         for extra in ("adapter_config.json", "adapter_model.safetensors"):
-            if (root / extra).is_file():
-                rel_paths.append(extra)
+            if not (root / extra).is_file():
+                raise ModelTrainingError(f"kind {kind} requires {extra} in {root}")
+            rel_paths.append(extra)
 
     files_entries: list[dict[str, Any]] = []
     for rel in rel_paths:
@@ -413,7 +414,7 @@ def add_subparser(
     p_sub.add_argument("--network", default="finney")
 
     p_stat = sub.add_parser("status", help="List your model_training submissions")
-    p_stat.add_argument("--hotkey")
+    p_stat.add_argument("--ss58", dest="ss58", help="Hotkey SS58 address to list")
     _add_wallet_args(p_stat)
     p_stat.add_argument("--network", default="finney")
     p_stat.add_argument("--limit", type=int, default=20)
@@ -511,7 +512,7 @@ def run(args: argparse.Namespace) -> int:
             print(json.dumps(resp, indent=2))
             return 0
         if cmd == "status":
-            hotkey = args.hotkey
+            hotkey = args.ss58
             if not hotkey:
                 hotkey, _ = _load_wallet(args)
             print(

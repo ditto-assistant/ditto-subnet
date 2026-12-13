@@ -37,8 +37,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 from uuid import UUID, uuid4
 
+import httpx
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import and_, exists, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from ditto.api_models.model_training import (
@@ -189,6 +190,145 @@ class SimulatedCreditChargeExecutor:
         )
 
 
+class LiveCreditChargeExecutor:
+    """Idempotent HTTP Ditto Credits debit adapter (fail-closed until configured)."""
+
+    live: bool = True
+
+    def __init__(
+        self,
+        config: DittoTrainingCreditsConfig,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._config = config
+        self._client = httpx.AsyncClient(
+            timeout=config.timeout_seconds,
+            transport=transport,
+        )
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def charge(
+        self,
+        *,
+        ditto_user_id: str,
+        amount_microusd: int,
+        idempotency_key: str,
+        submission_id: UUID,
+    ) -> CreditChargeOutcome:
+        if not self._config.configured or not self._config.charge_url:
+            return CreditChargeOutcome(
+                status="failed",
+                error_detail="model_training credits billing is not configured",
+            )
+        try:
+            resp = await self._client.post(
+                self._config.charge_url,
+                headers={
+                    "Authorization": f"Bearer {self._config.api_token}",
+                    "Idempotency-Key": idempotency_key,
+                },
+                json={
+                    "ditto_user_id": ditto_user_id,
+                    "amount_microusd": amount_microusd,
+                    "idempotency_key": idempotency_key,
+                    "submission_id": str(submission_id),
+                    "reason": "model_training_admission_fee",
+                },
+            )
+        except httpx.HTTPError as exc:
+            return CreditChargeOutcome(
+                status="uncertain",
+                error_detail=_truncate(f"credit debit transport error: {exc}", 500),
+            )
+
+        data: object = None
+        with contextlib.suppress(ValueError):
+            data = resp.json()
+
+        if 200 <= resp.status_code < 300 and isinstance(data, dict):
+            raw_status = str(data.get("status", "charged")).strip().lower()
+            receipt = (
+                data.get("receipt_id")
+                or data.get("transaction_id")
+                or data.get("charge_id")
+                or data.get("id")
+            )
+            if raw_status in {"charged", "confirmed", "settled", "completed"}:
+                if isinstance(receipt, str) and receipt.strip():
+                    return CreditChargeOutcome(
+                        status="charged", external_receipt=receipt.strip()[:256]
+                    )
+                return CreditChargeOutcome(
+                    status="uncertain",
+                    error_detail="credit debit response missing receipt identifier",
+                )
+            if raw_status in {"failed", "rejected", "insufficient_funds"}:
+                detail = str(data.get("error") or data.get("detail") or raw_status)
+                return CreditChargeOutcome(
+                    status="failed", error_detail=_truncate(detail, 500)
+                )
+            return CreditChargeOutcome(
+                status="uncertain",
+                error_detail=_truncate(
+                    f"unrecognized credit debit status: {raw_status!r}", 500
+                ),
+            )
+
+        if resp.status_code in {400, 402, 403, 404, 422}:
+            detail = (
+                str(data.get("detail") or data.get("error") or resp.text)
+                if isinstance(data, dict)
+                else resp.text
+            )
+            return CreditChargeOutcome(
+                status="failed",
+                error_detail=_truncate(detail or f"HTTP {resp.status_code}", 500),
+            )
+
+        return CreditChargeOutcome(
+            status="uncertain",
+            error_detail=_truncate(
+                f"credit debit HTTP {resp.status_code}: {resp.text}", 500
+            ),
+        )
+
+
+async def record_credit_charge(
+    session: AsyncSession,
+    *,
+    submission_id: UUID,
+    hotkey: str,
+    ditto_user_id: str,
+    link_source: str,
+    amount_microusd: int,
+    status: str,
+    now: datetime,
+    idempotency_key: str | None = None,
+    external_receipt: str | None = None,
+    error_detail: str | None = None,
+) -> ModelTrainingCreditCharge:
+    row = ModelTrainingCreditCharge(
+        charge_id=uuid4(),
+        submission_id=submission_id,
+        hotkey=hotkey,
+        ditto_user_id=ditto_user_id,
+        link_source=link_source,
+        amount_microusd=amount_microusd,
+        status=status,
+        idempotency_key=idempotency_key or f"mtrain-fee:{submission_id}",
+        external_receipt=external_receipt,
+        error_detail=_truncate(error_detail, 500) if error_detail else None,
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(row)
+    await session.flush()
+    return row
+
+
 async def record_credit_charge_pending(
     session: AsyncSession,
     *,
@@ -199,21 +339,16 @@ async def record_credit_charge_pending(
     amount_microusd: int,
     now: datetime,
 ) -> ModelTrainingCreditCharge:
-    row = ModelTrainingCreditCharge(
-        charge_id=uuid4(),
+    return await record_credit_charge(
+        session,
         submission_id=submission_id,
         hotkey=hotkey,
         ditto_user_id=ditto_user_id,
         link_source=link_source,
         amount_microusd=amount_microusd,
         status="pending",
-        idempotency_key=f"mtrain-fee:{submission_id}",
-        created_at=now,
-        updated_at=now,
+        now=now,
     )
-    session.add(row)
-    await session.flush()
-    return row
 
 
 def credit_charge_view(row: ModelTrainingCreditCharge) -> ModelTrainingCreditChargeView:
@@ -372,9 +507,11 @@ async def insert_submission(
     manifest_sha256: str,
     commitment_block: int,
     now: datetime,
+    submission_id: UUID | None = None,
+    screening_lease_until: datetime | None = None,
 ) -> ModelTrainingSubmission:
     row = ModelTrainingSubmission(
-        submission_id=uuid4(),
+        submission_id=submission_id or uuid4(),
         hotkey=hotkey,
         ditto_user_id=ditto_user_id,
         ditto_link_source=ditto_link_source,
@@ -391,6 +528,7 @@ async def insert_submission(
         status="screening",
         release_status="private",
         screening_attempts=0,
+        screening_lease_until=screening_lease_until,
         created_at=now,
         updated_at=now,
     )
@@ -861,10 +999,18 @@ async def screen_next(
         resolved = await load_settings(session)
         if resolved.settings.mode == "off":
             return False
+        unsettled_charge = exists(
+            select(1).where(
+                ModelTrainingCreditCharge.submission_id
+                == ModelTrainingSubmission.submission_id,
+                ModelTrainingCreditCharge.status != "charged",
+            )
+        )
         sub = await session.scalar(
             select(ModelTrainingSubmission)
             .where(
                 ModelTrainingSubmission.status == "screening",
+                ~unsettled_charge,
                 or_(
                     ModelTrainingSubmission.screening_lease_until.is_(None),
                     ModelTrainingSubmission.screening_lease_until <= now,

@@ -504,3 +504,174 @@ async def test_full_model_training_shadow_lifecycle_and_crowned_release(
         assert refreshed is not None
         assert refreshed.release_status == "embargoed"
         assert refreshed.released_at is None
+
+
+class _FakeLiveCreditExecutor:
+    live = True
+
+    def __init__(self, outcome_status: str = "charged") -> None:
+        self.outcome_status = outcome_status
+        self.calls: list[dict[str, object]] = []
+
+    async def charge(
+        self,
+        *,
+        ditto_user_id: str,
+        amount_microusd: int,
+        idempotency_key: str,
+        submission_id: object,
+    ):
+        from ditto.api_server.model_training_competition import CreditChargeOutcome
+
+        self.calls.append(
+            {
+                "ditto_user_id": ditto_user_id,
+                "amount_microusd": amount_microusd,
+                "idempotency_key": idempotency_key,
+                "submission_id": str(submission_id),
+            }
+        )
+        if self.outcome_status == "charged":
+            return CreditChargeOutcome(
+                status="charged", external_receipt=f"rcpt:{idempotency_key}"
+            )
+        return CreditChargeOutcome(
+            status=self.outcome_status, error_detail="insufficient balance"
+        )
+
+
+@pytest.mark.asyncio
+async def test_credit_fee_requires_linked_account_and_settles_before_admitting(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    fake_chain: _FakeChain,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    _files, manifest_raw, manifest_sha = _build_bundle_files()
+    hf_repo = "miner/credits-test"
+    revision = "d" * 40
+    fake_chain.commitments[_MINER.ss58_address] = (
+        6_100_000,
+        commitment_value(manifest_sha),
+    )
+    executor = _FakeLiveCreditExecutor(outcome_status="charged")
+    app.state.model_training_credit_executor = executor
+
+    # Enable ditto_credits fee (requires linked Ditto account).
+    s = ModelTrainingSettings(mode="shadow").model_dump(mode="json")
+    s["require_ditto_account_link"] = True
+    s["admission_fee_mode"] = "ditto_credits"
+    s["admission_fee_microusd"] = 5_000_000
+    s["upload_cooldown_seconds"] = 60
+    r_cfg = await client.post(
+        "/api/v1/admin/model-training/settings",
+        headers=_ADMIN,
+        json={
+            "scope": "*",
+            "expected_revision": 0,
+            "settings": s,
+            "reason": "Enable ditto_credits fee test",
+            "actor": "peyton@omniaura.ai",
+            "confirmation": model_training_settings_confirmation("shadow"),
+        },
+    )
+    assert r_cfg.status_code == 201, r_cfg.text
+
+    def _signed_submit() -> dict[str, object]:
+        ts = int(time.time())
+        nonce = uuid4()
+        sig = _MINER.sign(
+            signature_payload(
+                hotkey=_MINER.ss58_address,
+                hf_repo=hf_repo,
+                revision=revision,
+                manifest_sha256=manifest_sha,
+                ts=ts,
+                nonce=nonce,
+            )
+        ).hex()
+        return {
+            "hotkey": _MINER.ss58_address,
+            "hf_repo": hf_repo,
+            "revision": revision,
+            "manifest_raw": manifest_raw,
+            "manifest_sha256": manifest_sha,
+            "ts": ts,
+            "nonce": str(nonce),
+            "signature": sig,
+        }
+
+    # Public submission-terms must expose model_training with fee required=True.
+    r_terms = await client.get("/api/v1/public/submission-terms/model_training")
+    assert r_terms.status_code == 200, r_terms.text
+    assert r_terms.json()["deliverable"]["kind"] == "model_training_bundle"
+    assert r_terms.json()["fee"]["required"] is True
+
+    # Unlinked hotkey must be rejected even with require_ditto_account_link=False.
+    r_unlinked = await client.post(
+        "/api/v1/model-training/submissions", json=_signed_submit()
+    )
+    assert r_unlinked.status_code == 403
+
+    # Link the hotkey.
+    async with session_maker() as session:
+        session.add(
+            MinerDittoLink(
+                miner_hotkey=_MINER.ss58_address,
+                miner_coldkey="5MinerColdkeyPlaceholderXXXXXXXXXXXXXXXXXXXXX02",
+                ditto_user_id="ditto-user-alice",
+                ditto_email="alice@example.com",
+                linked_via="dashboard",
+                credits_spend_enabled=True,
+            )
+        )
+        await session.commit()
+
+    from sqlalchemy import update
+
+    from ditto.db.models import ModelTrainingCreditCharge
+
+    async def _expire_cooldown() -> None:
+        async with session_maker() as session:
+            await session.execute(
+                update(ModelTrainingSubmission).values(
+                    created_at=datetime.now(UTC) - timedelta(seconds=120)
+                )
+            )
+            await session.commit()
+
+    # Failed charge returns 402 and rejects the submission instead of admitting it.
+    executor.outcome_status = "failed"
+    r_fail = await client.post(
+        "/api/v1/model-training/submissions", json=_signed_submit()
+    )
+    assert r_fail.status_code == 402
+    await _expire_cooldown()
+
+    # Uncertain charge returns 503, rejects submission, and marks refund_pending.
+    executor.outcome_status = "uncertain"
+    r_unc = await client.post(
+        "/api/v1/model-training/submissions", json=_signed_submit()
+    )
+    assert r_unc.status_code == 503
+    await _expire_cooldown()
+
+    # Charged outcome returns 201 with settled credit_charge.status == "charged".
+    executor.outcome_status = "charged"
+    r_ok = await client.post(
+        "/api/v1/model-training/submissions", json=_signed_submit()
+    )
+    assert r_ok.status_code == 201, r_ok.text
+    body = r_ok.json()
+    assert body["submission"]["status"] == "screening"
+    assert body["credit_charge"]["status"] == "charged"
+    assert body["credit_charge"]["external_receipt"].startswith("rcpt:")
+    assert len(executor.calls) == 3
+
+    async with session_maker() as session:
+        from sqlalchemy import select
+
+        statuses = sorted(
+            (await session.scalars(select(ModelTrainingCreditCharge.status))).all()
+        )
+        assert statuses == ["charged", "failed", "refund_pending"]

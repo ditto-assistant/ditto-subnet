@@ -21067,7 +21067,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "agent_harness_tarball" | "generator_source_archive" | "model_weights_repo";
+            kind: "agent_harness_tarball" | "generator_source_archive" | "model_weights_repo" | "model_training_bundle";
             /** Limits */
             limits?: components["schemas"]["ArtifactLimit"][];
             /** Notes */
@@ -24846,7 +24846,7 @@ export interface components {
              * Competition
              * @enum {string}
              */
-            competition: "memory" | "generator" | "model_context";
+            competition: "memory" | "generator" | "model_context" | "model_training";
             cooldown: components["schemas"]["SubmissionCooldownTerms"];
             deliverable: components["schemas"]["ArtifactContract"];
             fee: components["schemas"]["SubmissionFeeTerms"];

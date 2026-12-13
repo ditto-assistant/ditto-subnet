@@ -310,7 +310,15 @@ async def write_settings(
     reason, actor = _reason_and_actor(payload.reason, payload.actor)
     if payload.settings.admission_fee_mode == "ditto_credits":
         credits_cfg = getattr(request.app.state.config, "model_training_credits", None)
-        if credits_cfg is None or not credits_cfg.configured:
+        credit_executor = getattr(
+            request.app.state, "model_training_credit_executor", None
+        )
+        has_live_executor = bool(
+            credit_executor is not None and getattr(credit_executor, "live", False)
+        )
+        if not has_live_executor and (
+            credits_cfg is None or not credits_cfg.configured
+        ):
             raise HTTPException(
                 status_code=422,
                 detail=(

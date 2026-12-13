@@ -236,7 +236,10 @@ from ditto.api_server.middleware.public_read_admission import (
 )
 from ditto.api_server.miner_avatar import MAX_AVATAR_BYTES
 from ditto.api_server.model_context_competition import ModelContextLoop
-from ditto.api_server.model_training_competition import ModelTrainingLoop
+from ditto.api_server.model_training_competition import (
+    LiveCreditChargeExecutor,
+    ModelTrainingLoop,
+)
 from ditto.api_server.no_store import NoStoreMiddleware
 from ditto.api_server.outage_sweep import OutageVoidSweeper
 from ditto.api_server.payment_verifier import create_payment_verifier
@@ -648,6 +651,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             if run_background_tasks:
                 await model_context_loop.start()
                 app.state.model_context_loop = model_context_loop
+            if app.state.config.model_training_credits.configured:
+                mt_credit_executor = LiveCreditChargeExecutor(
+                    app.state.config.model_training_credits
+                )
+                stack.push_async_callback(mt_credit_executor.aclose)
+                app.state.model_training_credit_executor = mt_credit_executor
+            else:
+                app.state.model_training_credit_executor = None
             model_training_loop = ModelTrainingLoop(
                 session_factory=app.state.session_maker,
                 get_finalized_head=lambda: app.state.chain.get_finalized_block(),
