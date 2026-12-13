@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.540.1 (2026-12-13)
+
+### Bug Fixes
+
+- **platform,treasury**: Verify buyback burn events against Finney rounding and add non-deposit
+  opt-in ([#3813](https://github.com/ditto-assistant/ditto-subnet/pull/3813),
+  [`4bda589`](https://github.com/ditto-assistant/ditto-subnet/commit/4bda589f2faeb02dfe75066114f8b65a17ecc39c))
+
+
 ## v0.540.0 (2026-12-13)
 
 ### Features
