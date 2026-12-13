@@ -2,6 +2,25 @@
 
 <!-- version list -->
 
+## v0.536.0 (2026-12-13)
+
+### Features
+
+- **platform,backroom**: Add Backroom-controllable submission-fee buyback-and-burn policy and ledger
+  ([#3756](https://github.com/ditto-assistant/ditto-subnet/pull/3756),
+  [`83b8ec4`](https://github.com/ditto-assistant/ditto-subnet/commit/83b8ec4f0bbdbe34537fc556884455f2ecd83bef))
+
+- **platform,validator,backroom**: Add shadow model_training competition (data + declarative recipes
+  + verified weights) ([#3753](https://github.com/ditto-assistant/ditto-subnet/pull/3753),
+  [`aac5c5f`](https://github.com/ditto-assistant/ditto-subnet/commit/aac5c5f13f3b7daa8bccb20d3fb165ea56680391))
+
+### Performance Improvements
+
+- **platform**: Skip priority floor ledger fold in issue_ticket when queue is empty
+  ([#3755](https://github.com/ditto-assistant/ditto-subnet/pull/3755),
+  [`3efd615`](https://github.com/ditto-assistant/ditto-subnet/commit/3efd615c47e2eb4ce1489b881e521d195943cece))
+
+
 ## v0.535.0 (2026-12-13)
 
 ### Features
