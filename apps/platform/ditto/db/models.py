@@ -17838,3 +17838,162 @@ class ModelTrainingOperatorAction(Base):
             text("created_at DESC"),
         ),
     )
+
+
+class SubmissionFeeBuybackRevision(Base):
+    """Append-only, operator-audited submission-fee buyback-and-burn policy."""
+
+    __tablename__ = "submission_fee_buyback_revisions"
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    mode: Mapped[str] = mapped_column(Text, nullable=False, server_default="off")
+    buyback_burn_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    burn_action: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="burn_alpha"
+    )
+    include_readmissions: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    min_sweep_rao: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="100000000"
+    )
+    max_sweep_rao: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="10000000000"
+    )
+    max_slippage_bps: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="200"
+    )
+    sweep_cadence_hours: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="24"
+    )
+    target_netuid: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="118"
+    )
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "parent_revision >= 0",
+            name="submission_fee_buyback_rev_parent_check",
+        ),
+        CheckConstraint(
+            "mode IN ('off', 'shadow', 'enforce')",
+            name="submission_fee_buyback_rev_mode_check",
+        ),
+        CheckConstraint(
+            "buyback_burn_bps BETWEEN 0 AND 10000",
+            name="submission_fee_buyback_rev_bps_check",
+        ),
+        CheckConstraint(
+            "burn_action IN ('burn_alpha', 'recycle_alpha')",
+            name="submission_fee_buyback_rev_burn_action_check",
+        ),
+        CheckConstraint(
+            "min_sweep_rao >= 1 AND max_sweep_rao >= min_sweep_rao",
+            name="submission_fee_buyback_rev_sweep_bounds_check",
+        ),
+        CheckConstraint(
+            "max_slippage_bps BETWEEN 10 AND 1500",
+            name="submission_fee_buyback_rev_slippage_check",
+        ),
+        CheckConstraint(
+            "sweep_cadence_hours BETWEEN 1 AND 720",
+            name="submission_fee_buyback_rev_cadence_check",
+        ),
+        CheckConstraint(
+            "target_netuid >= 1",
+            name="submission_fee_buyback_rev_netuid_check",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) >= 8",
+            name="submission_fee_buyback_rev_reason_check",
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="submission_fee_buyback_rev_actor_check",
+        ),
+        UniqueConstraint(
+            "parent_revision",
+            name="submission_fee_buyback_rev_parent_key",
+        ),
+    )
+
+
+class SubmissionFeeBuybackExecution(Base):
+    """Immutable on-chain receipt of one submission-fee buyback-and-burn sweep."""
+
+    __tablename__ = "submission_fee_buyback_executions"
+
+    execution_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True), primary_key=True, nullable=False
+    )
+    policy_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    burn_action: Mapped[str] = mapped_column(Text, nullable=False)
+    target_netuid: Mapped[int] = mapped_column(Integer, nullable=False)
+    tao_spent_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    alpha_burned_rao: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    block_number: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    block_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    extrinsic_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    extrinsic_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    executor_coldkey: Mapped[str] = mapped_column(Text, nullable=False)
+    note: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "policy_revision >= 0",
+            name="submission_fee_buyback_exec_policy_rev_check",
+        ),
+        CheckConstraint(
+            "burn_action IN ('burn_alpha', 'recycle_alpha')",
+            name="submission_fee_buyback_exec_burn_action_check",
+        ),
+        CheckConstraint(
+            "target_netuid >= 1",
+            name="submission_fee_buyback_exec_netuid_check",
+        ),
+        CheckConstraint(
+            "tao_spent_rao >= 1",
+            name="submission_fee_buyback_exec_tao_check",
+        ),
+        CheckConstraint(
+            "alpha_burned_rao >= 1",
+            name="submission_fee_buyback_exec_alpha_check",
+        ),
+        CheckConstraint(
+            "block_number >= 1 AND extrinsic_index >= 0",
+            name="submission_fee_buyback_exec_chain_pos_check",
+        ),
+        CheckConstraint(
+            "executor_coldkey ~ '^[1-9A-HJ-NP-Za-km-z]{32,64}$'",
+            name="submission_fee_buyback_exec_coldkey_check",
+        ),
+        CheckConstraint(
+            "length(trim(note)) >= 4",
+            name="submission_fee_buyback_exec_note_check",
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="submission_fee_buyback_exec_actor_check",
+        ),
+        UniqueConstraint(
+            "block_hash",
+            "extrinsic_index",
+            name="submission_fee_buyback_exec_chain_proof_key",
+        ),
+        Index(
+            "submission_fee_buyback_exec_created_idx",
+            text("created_at DESC"),
+        ),
+    )

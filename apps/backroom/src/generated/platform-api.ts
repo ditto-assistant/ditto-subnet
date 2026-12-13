@@ -5818,6 +5818,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/submission-fee-buyback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Submission Fee Buyback */
+        get: operations["get_submission_fee_buyback_api_v1_admin_submission_fee_buyback_get"];
+        put?: never;
+        /** Set Submission Fee Buyback */
+        post: operations["set_submission_fee_buyback_api_v1_admin_submission_fee_buyback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/submission-fee-buyback/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preview Submission Fee Buyback Sweep */
+        get: operations["preview_submission_fee_buyback_sweep_api_v1_admin_submission_fee_buyback_preview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/submission-fee-buyback/receipts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record Submission Fee Buyback Receipt */
+        post: operations["record_submission_fee_buyback_receipt_api_v1_admin_submission_fee_buyback_receipts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/submission-settings": {
         parameters: {
             query?: never;
@@ -9819,6 +9871,26 @@ export interface paths {
          * @description Authenticated screener fleet reports with a strict public allowlist.
          */
         get: operations["screeners_api_v1_public_screeners_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/submission-fee-buyback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Public Submission Fee Buyback
+         * @description Public transparency summary of SN118 submission-fee buyback-and-burn.
+         */
+        get: operations["get_public_submission_fee_buyback_api_v1_public_submission_fee_buyback_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -17221,6 +17293,43 @@ export interface components {
             /** Uploads */
             uploads?: components["schemas"]["UploadReadmissionRow"][];
         };
+        /** AdminRecordBuybackReceiptRequest */
+        AdminRecordBuybackReceiptRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Alpha Burned Rao */
+            alpha_burned_rao: number;
+            /** Block Hash */
+            block_hash: string;
+            /** Block Number */
+            block_number: number;
+            /**
+             * Burn Action
+             * @default burn_alpha
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /** Confirmation */
+            confirmation: string;
+            /** Executor Coldkey */
+            executor_coldkey: string;
+            /** Extrinsic Hash */
+            extrinsic_hash: string;
+            /** Extrinsic Index */
+            extrinsic_index: number;
+            /** Note */
+            note: string;
+            /** Tao Spent Rao */
+            tao_spent_rao: number;
+            /**
+             * Target Netuid
+             * @default 118
+             */
+            target_netuid: number;
+        };
         /**
          * AdminReinstatementRetryBudget
          * @description What the submission's attempt budget was when it came back.
@@ -18964,6 +19073,30 @@ export interface components {
             current: components["schemas"]["SubmissionDepositAddressRevision"];
             /** History */
             history: components["schemas"]["SubmissionDepositAddressRevision"][];
+        };
+        /** AdminSubmissionFeeBuybackRequest */
+        AdminSubmissionFeeBuybackRequest: {
+            /**
+             * Actor
+             * @default admin_api
+             */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Revision */
+            expected_revision: number;
+            policy: components["schemas"]["SubmissionFeeBuybackPolicy-Input"];
+            /** Reason */
+            reason: string;
+        };
+        /** AdminSubmissionFeeBuybackResponse */
+        AdminSubmissionFeeBuybackResponse: {
+            accounting: components["schemas"]["SubmissionFeeBuybackAccounting"];
+            current: components["schemas"]["SubmissionFeeBuybackRevisionView"];
+            /** History */
+            history: components["schemas"]["SubmissionFeeBuybackRevisionView"][];
+            /** Recent Receipts */
+            recent_receipts: components["schemas"]["SubmissionFeeBuybackReceiptView"][];
         };
         /**
          * AdminSubmissionRetirement
@@ -44179,6 +44312,35 @@ export interface components {
             submitted_at: string;
         };
         /**
+         * PublicSubmissionFeeBuybackResponse
+         * @description Public transparency view of SN118 submission-fee buyback-and-burn.
+         */
+        PublicSubmissionFeeBuybackResponse: {
+            accounting: components["schemas"]["SubmissionFeeBuybackAccounting"];
+            /**
+             * Burn Action
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /** Buyback Burn Bps */
+            buyback_burn_bps: number;
+            /** Buyback Burn Pct */
+            buyback_burn_pct: number;
+            /** Include Readmissions */
+            include_readmissions: boolean;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Policy Revision */
+            policy_revision: number;
+            /** Recent Receipts */
+            recent_receipts: components["schemas"]["SubmissionFeeBuybackReceiptView"][];
+            /** Target Netuid */
+            target_netuid: number;
+        };
+        /**
          * PublicSubmissionImageBuild
          * @description Public-safe provenance for one attempt-bound miner image build.
          */
@@ -51107,6 +51269,248 @@ export interface components {
             reason: string;
             /** Revision */
             revision: number;
+        };
+        /**
+         * SubmissionFeeBuybackAccounting
+         * @description Cumulative obligation vs verified on-chain buyback-and-burn executions.
+         */
+        SubmissionFeeBuybackAccounting: {
+            /** Buyback Burn Bps */
+            buyback_burn_bps: number;
+            /** Buyback Burn Pct */
+            buyback_burn_pct: number;
+            /** Deposit Address */
+            deposit_address: string;
+            /** Executed Tao Rao */
+            executed_tao_rao: number;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Gross Eligible Fees Rao */
+            gross_eligible_fees_rao: number;
+            /** Last Execution At */
+            last_execution_at?: string | null;
+            /** Pending Obligation Rao */
+            pending_obligation_rao: number;
+            /** Readmission Fees Rao */
+            readmission_fees_rao: number;
+            /** Receipt Count */
+            receipt_count: number;
+            /** Target Buyback Rao */
+            target_buyback_rao: number;
+            /** Total Alpha Burned Rao */
+            total_alpha_burned_rao: number;
+            /** Upload Fees Rao */
+            upload_fees_rao: number;
+        };
+        /**
+         * SubmissionFeeBuybackPolicy
+         * @description Operator-controlled buyback-and-burn policy for miner submission fees.
+         */
+        "SubmissionFeeBuybackPolicy-Input": {
+            /**
+             * Burn Action
+             * @default burn_alpha
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /**
+             * Buyback Burn Bps
+             * @default 0
+             */
+            buyback_burn_bps: number;
+            /**
+             * Include Readmissions
+             * @default true
+             */
+            include_readmissions: boolean;
+            /**
+             * Max Slippage Bps
+             * @default 200
+             */
+            max_slippage_bps: number;
+            /**
+             * Max Sweep Rao
+             * @default 10000000000
+             */
+            max_sweep_rao: number;
+            /**
+             * Min Sweep Rao
+             * @default 100000000
+             */
+            min_sweep_rao: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /**
+             * Sweep Cadence Hours
+             * @default 24
+             */
+            sweep_cadence_hours: number;
+            /**
+             * Target Netuid
+             * @default 118
+             */
+            target_netuid: number;
+        };
+        /**
+         * SubmissionFeeBuybackPolicy
+         * @description Operator-controlled buyback-and-burn policy for miner submission fees.
+         */
+        "SubmissionFeeBuybackPolicy-Output": {
+            /**
+             * Burn Action
+             * @default burn_alpha
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /**
+             * Buyback Burn Bps
+             * @default 0
+             */
+            buyback_burn_bps: number;
+            /** Buyback Burn Pct */
+            readonly buyback_burn_pct: number;
+            /**
+             * Include Readmissions
+             * @default true
+             */
+            include_readmissions: boolean;
+            /**
+             * Max Slippage Bps
+             * @default 200
+             */
+            max_slippage_bps: number;
+            /**
+             * Max Sweep Rao
+             * @default 10000000000
+             */
+            max_sweep_rao: number;
+            /**
+             * Min Sweep Rao
+             * @default 100000000
+             */
+            min_sweep_rao: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /**
+             * Sweep Cadence Hours
+             * @default 24
+             */
+            sweep_cadence_hours: number;
+            /**
+             * Target Netuid
+             * @default 118
+             */
+            target_netuid: number;
+        };
+        /** SubmissionFeeBuybackReceiptView */
+        SubmissionFeeBuybackReceiptView: {
+            /** Actor */
+            actor: string;
+            /** Alpha Burned Rao */
+            alpha_burned_rao: number;
+            /** Block Hash */
+            block_hash: string;
+            /** Block Number */
+            block_number: number;
+            /**
+             * Burn Action
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Execution Id
+             * Format: uuid
+             */
+            execution_id: string;
+            /** Executor Coldkey */
+            executor_coldkey: string;
+            /** Extrinsic Hash */
+            extrinsic_hash: string;
+            /** Extrinsic Index */
+            extrinsic_index: number;
+            /** Note */
+            note: string;
+            /** Policy Revision */
+            policy_revision: number;
+            /** Tao Spent Rao */
+            tao_spent_rao: number;
+            /** Target Netuid */
+            target_netuid: number;
+        };
+        /** SubmissionFeeBuybackRevisionView */
+        SubmissionFeeBuybackRevisionView: {
+            /** Actor */
+            actor: string;
+            /** Created At */
+            created_at: string | null;
+            /** Parent Revision */
+            parent_revision: number;
+            policy: components["schemas"]["SubmissionFeeBuybackPolicy-Output"];
+            /** Reason */
+            reason: string;
+            /** Revision */
+            revision: number;
+        };
+        /**
+         * SubmissionFeeBuybackSweepPreview
+         * @description Dry-run next sweep calculation (moves zero funds).
+         */
+        SubmissionFeeBuybackSweepPreview: {
+            /** Blocked Reason */
+            blocked_reason?: string | null;
+            /**
+             * Burn Action
+             * @enum {string}
+             */
+            burn_action: "burn_alpha" | "recycle_alpha";
+            /** Buyback Burn Bps */
+            buyback_burn_bps: number;
+            /** Buyback Burn Pct */
+            buyback_burn_pct: number;
+            /** Capped By Max Sweep */
+            capped_by_max_sweep: boolean;
+            /** Deposit Address */
+            deposit_address: string;
+            /** Eligible To Execute */
+            eligible_to_execute: boolean;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Max Slippage Bps */
+            max_slippage_bps: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Pending Obligation Rao */
+            pending_obligation_rao: number;
+            /** Policy Revision */
+            policy_revision: number;
+            /** Remaining Obligation Rao */
+            remaining_obligation_rao: number;
+            /** Sweep Amount Rao */
+            sweep_amount_rao: number;
+            /** Target Netuid */
+            target_netuid: number;
         };
         /**
          * SubmissionFeeTerms
@@ -67577,6 +67981,141 @@ export interface operations {
             };
         };
     };
+    get_submission_fee_buyback_api_v1_admin_submission_fee_buyback_get: {
+        parameters: {
+            query?: {
+                history_limit?: number;
+                receipt_limit?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSubmissionFeeBuybackResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_submission_fee_buyback_api_v1_admin_submission_fee_buyback_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminSubmissionFeeBuybackRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSubmissionFeeBuybackResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_submission_fee_buyback_sweep_api_v1_admin_submission_fee_buyback_preview_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubmissionFeeBuybackSweepPreview"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_submission_fee_buyback_receipt_api_v1_admin_submission_fee_buyback_receipts_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminRecordBuybackReceiptRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubmissionFeeBuybackReceiptView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_settings_api_v1_admin_submission_settings_get: {
         parameters: {
             query?: never;
@@ -75173,6 +75712,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PublicScreenerHeartbeatsResponse"];
+                };
+            };
+        };
+    };
+    get_public_submission_fee_buyback_api_v1_public_submission_fee_buyback_get: {
+        parameters: {
+            query?: {
+                receipt_limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicSubmissionFeeBuybackResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
