@@ -6572,6 +6572,40 @@ ALTER SEQUENCE public.model_training_operator_actions_id_seq OWNED BY public.mod
 
 
 --
+-- Name: model_training_penalties; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_training_penalties (
+    id bigint NOT NULL,
+    hotkey text NOT NULL,
+    coldkey text,
+    submission_id uuid NOT NULL,
+    reason text NOT NULL,
+    until timestamp with time zone NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: model_training_penalties_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.model_training_penalties_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: model_training_penalties_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.model_training_penalties_id_seq OWNED BY public.model_training_penalties.id;
+
+
+--
 -- Name: model_training_runs; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -6602,14 +6636,18 @@ CREATE TABLE public.model_training_runs (
     started_at timestamp with time zone,
     finished_at timestamp with time zone,
     fault text,
+    work_kind text DEFAULT 'train_and_eval'::text NOT NULL,
+    verification jsonb,
     CONSTRAINT ck_model_training_runs_model_training_runs_attempts CHECK ((attempts >= 0)),
-    CONSTRAINT ck_model_training_runs_model_training_runs_finished CHECK (((status = ANY (ARRAY['scored'::text, 'failed'::text, 'abandoned'::text])) = (finished_at IS NOT NULL))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_finished CHECK (((status = ANY (ARRAY['scored'::text, 'verified'::text, 'failed'::text, 'abandoned'::text])) = (finished_at IS NOT NULL))),
     CONSTRAINT ck_model_training_runs_model_training_runs_kind CHECK ((kind = ANY (ARRAY['submission'::text, 'reference'::text]))),
     CONSTRAINT ck_model_training_runs_model_training_runs_kind_submission CHECK (((kind = 'submission'::text) = (submission_id IS NOT NULL))),
     CONSTRAINT ck_model_training_runs_model_training_runs_lease_expiry CHECK (((lease_id IS NULL) = (lease_expires_at IS NULL))),
     CONSTRAINT ck_model_training_runs_model_training_runs_leased CHECK (((status = 'leased'::text) = (lease_id IS NOT NULL))),
     CONSTRAINT ck_model_training_runs_model_training_runs_scored CHECK (((status = 'scored'::text) = (score IS NOT NULL))),
-    CONSTRAINT ck_model_training_runs_model_training_runs_status CHECK ((status = ANY (ARRAY['queued'::text, 'leased'::text, 'scored'::text, 'failed'::text, 'abandoned'::text])))
+    CONSTRAINT ck_model_training_runs_model_training_runs_status CHECK ((status = ANY (ARRAY['queued'::text, 'leased'::text, 'scored'::text, 'verified'::text, 'failed'::text, 'abandoned'::text]))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_verified_kind CHECK (((status <> 'verified'::text) OR (work_kind = 'verify_spot_check'::text))),
+    CONSTRAINT ck_model_training_runs_model_training_runs_work_kind CHECK ((work_kind = ANY (ARRAY['train_and_eval'::text, 'eval_only'::text, 'verify_spot_check'::text, 'verify_full_retrain'::text])))
 );
 
 
@@ -6646,8 +6684,10 @@ CREATE TABLE public.model_training_seasons (
     opened_at timestamp with time zone DEFAULT now() NOT NULL,
     closes_at timestamp with time zone NOT NULL,
     closed_at timestamp with time zone,
+    secret text,
     CONSTRAINT ck_model_training_seasons_model_training_seasons_block_hash CHECK ((open_block_hash ~ '^0x[0-9a-f]{64}$'::text)),
     CONSTRAINT ck_model_training_seasons_model_training_seasons_season CHECK ((season >= 1)),
+    CONSTRAINT ck_model_training_seasons_model_training_seasons_secret CHECK (((secret IS NULL) OR (secret ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT ck_model_training_seasons_model_training_seasons_secret_8e10 CHECK ((secret_commitment ~ '^[0-9a-f]{64}$'::text))
 );
 
@@ -6731,10 +6771,17 @@ CREATE TABLE public.model_training_submissions (
     screening_lease_until timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    coldkey text,
+    verification_lane text DEFAULT 'retrain'::text NOT NULL,
+    verification_status text DEFAULT 'not_required'::text NOT NULL,
+    audit_selected boolean,
+    attestation_run_id text,
     CONSTRAINT ck_model_training_submissions_model_training_submission_1e81 CHECK (((release_status = 'released'::text) = (released_at IS NOT NULL))),
     CONSTRAINT ck_model_training_submissions_model_training_submission_4cc6 CHECK ((revision ~ '^[0-9a-f]{40}$'::text)),
     CONSTRAINT ck_model_training_submissions_model_training_submission_6b85 CHECK ((release_status = ANY (ARRAY['private'::text, 'embargoed'::text, 'released'::text]))),
     CONSTRAINT ck_model_training_submissions_model_training_submission_7a14 CHECK (((length(hf_repo) >= 3) AND (length(hf_repo) <= 200))),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_8183 CHECK ((verification_status = ANY (ARRAY['not_required'::text, 'pending'::text, 'verified'::text, 'skipped'::text, 'failed'::text]))),
+    CONSTRAINT ck_model_training_submissions_model_training_submission_863c CHECK ((verification_lane = ANY (ARRAY['retrain'::text, 'optimistic'::text, 'attested'::text]))),
     CONSTRAINT ck_model_training_submissions_model_training_submission_95c5 CHECK (((status = 'rejected'::text) = (reject_reason IS NOT NULL))),
     CONSTRAINT ck_model_training_submissions_model_training_submission_d2f9 CHECK ((manifest_sha256 ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT ck_model_training_submissions_model_training_submission_eaa8 CHECK (((status = ANY (ARRAY['screening'::text, 'rejected'::text])) OR (canonical_bundle_sha256 IS NOT NULL))),
@@ -9849,6 +9896,13 @@ ALTER TABLE ONLY public.model_training_operator_actions ALTER COLUMN id SET DEFA
 
 
 --
+-- Name: model_training_penalties id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_penalties ALTER COLUMN id SET DEFAULT nextval('public.model_training_penalties_id_seq'::regclass);
+
+
+--
 -- Name: model_training_settings_revisions revision; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -11132,6 +11186,14 @@ ALTER TABLE ONLY public.model_training_credit_charges
 
 
 --
+-- Name: model_training_penalties model_training_penalties_submission; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_penalties
+    ADD CONSTRAINT model_training_penalties_submission UNIQUE (submission_id);
+
+
+--
 -- Name: model_training_settings_revisions model_training_settings_scope_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -12353,6 +12415,14 @@ ALTER TABLE ONLY public.model_training_credit_charges
 
 ALTER TABLE ONLY public.model_training_operator_actions
     ADD CONSTRAINT pk_model_training_operator_actions PRIMARY KEY (id);
+
+
+--
+-- Name: model_training_penalties pk_model_training_penalties; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_training_penalties
+    ADD CONSTRAINT pk_model_training_penalties PRIMARY KEY (id);
 
 
 --
@@ -15282,6 +15352,20 @@ CREATE INDEX model_training_operator_actions_subject_idx ON public.model_trainin
 
 
 --
+-- Name: model_training_penalties_coldkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_penalties_coldkey_idx ON public.model_training_penalties USING btree (coldkey, until DESC);
+
+
+--
+-- Name: model_training_penalties_hotkey_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_training_penalties_hotkey_idx ON public.model_training_penalties USING btree (hotkey, until DESC);
+
+
+--
 -- Name: model_training_runs_open_reference_key; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -15307,6 +15391,13 @@ CREATE INDEX model_training_runs_season_status_idx ON public.model_training_runs
 --
 
 CREATE UNIQUE INDEX model_training_seasons_open_key ON public.model_training_seasons USING btree (((closed_at IS NULL))) WHERE (closed_at IS NULL);
+
+
+--
+-- Name: model_training_submissions_attestation_run_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_training_submissions_attestation_run_key ON public.model_training_submissions USING btree (attestation_run_id) WHERE (attestation_run_id IS NOT NULL);
 
 
 --

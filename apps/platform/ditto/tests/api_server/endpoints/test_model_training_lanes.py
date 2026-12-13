@@ -66,7 +66,7 @@ def _json_bytes(obj: object) -> bytes:
 def _bundle(
     *,
     checkpoints: bool = False,
-    attestation_key: Ed25519PrivateKey | None = None,
+    signer: Ed25519PrivateKey | None = None,
     run_id: str = "dta-run-00000001",
     provenance: str = "synthetic trajectories",
 ) -> tuple[dict[str, bytes], str, str]:
@@ -147,7 +147,7 @@ def _bundle(
                 )
             ],
         }
-    if attestation_key is not None:
+    if signer is not None:
         now = int(time.time())
         receipt: dict[str, object] = {
             "schema": "ditto-training-attestation-v1",
@@ -176,7 +176,7 @@ def _bundle(
         }
         manifest["attestation"] = {
             "receipt": receipt,
-            "signature": attestation_key.sign(signed_message(receipt)).hex(),
+            "signature": signer.sign(signed_message(receipt)).hex(),
         }
     raw = json.dumps(manifest, sort_keys=True)
     files["training-manifest.json"] = raw.encode("utf-8")
@@ -609,12 +609,12 @@ async def test_lane2_attested_sandbox_skips_retraining_and_blocks_replay(
     await _link(session_maker)
 
     # A receipt signed by an untrusted key fails fast at submit time.
-    _, raw_bad, sha_bad = _bundle(attestation_key=Ed25519PrivateKey.generate())
+    _, raw_bad, sha_bad = _bundle(signer=Ed25519PrivateKey.generate())
     refused = await _submit(client, fake_chain, raw_bad, sha_bad)
     assert refused.status_code == 422
     assert "attestation_bad_signature" in refused.text
 
-    files, raw, sha = _bundle(attestation_key=key)
+    files, raw, sha = _bundle(signer=key)
     sub = await _submit_and_screen(client, fake_chain, session_maker, files, raw, sha)
     row = await _submission(session_maker, sub["submission_id"])
     assert row.verification_lane == "attested"
@@ -656,7 +656,7 @@ async def test_lane2_attested_sandbox_skips_retraining_and_blocks_replay(
             )
         )
         await session.commit()
-    files2, raw2, sha2 = _bundle(attestation_key=key, provenance="replayed")
+    files2, raw2, sha2 = _bundle(signer=key, provenance="replayed")
     sub2 = await _submit_and_screen(
         client, fake_chain, session_maker, files2, raw2, sha2
     )

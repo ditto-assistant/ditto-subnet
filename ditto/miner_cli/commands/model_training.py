@@ -328,7 +328,7 @@ def build_manifest(
         size, digest = _hash_file(fp)
         files_entries.append({"path": rel, "sha256": digest, "bytes": size})
 
-    manifest = {
+    manifest: dict[str, Any] = {
         "schema": MANIFEST_SCHEMA,
         "track": TRACK,
         "target_role": role,
