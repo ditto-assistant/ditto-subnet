@@ -1,8 +1,8 @@
 """store the validator's optional score payout receipt (#2661)
 
 Revision ID: 4d8b2f6a1c37
-Revises: 4f9e2b6a8c15
-Create Date: 2026-12-01
+Revises: f3b9a1c4d820
+Create Date: 2026-12-13
 
 A score signature binds the agent, lease, run and composite, but not the miner
 hotkey the score pays or the case count it scored. From heartbeat protocol 37 a
@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from ditto.db.migration_lock import safe_add_column, safe_drop_column
 
 revision: str = "4d8b2f6a1c37"
-down_revision: str | Sequence[str] | None = "4f9e2b6a8c15"
+down_revision: str | Sequence[str] | None = "f3b9a1c4d820"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
