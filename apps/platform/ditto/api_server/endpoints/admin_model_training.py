@@ -32,6 +32,7 @@ from ditto.api_models.model_training import (
     AdminRotateTrainingSeasonRequest,
     EffectiveModelTrainingSettings,
     ModelTrainingOperatorActionView,
+    ModelTrainingPenaltyView,
     ModelTrainingScorerHeartbeatView,
     ModelTrainingSeasonView,
     ModelTrainingSettingsRevisionView,
@@ -46,7 +47,7 @@ from ditto.api_server.model_training_competition import (
     SCORER_LIVE_WINDOW,
     credit_charge_view,
     current_season,
-    enqueue_submission_run,
+    enqueue_initial_run,
     latest_runs,
     latest_settings_revision,
     list_settings_revisions,
@@ -64,6 +65,7 @@ from ditto.chain.errors import ChainError
 from ditto.db.models import (
     ModelTrainingCreditCharge,
     ModelTrainingOperatorAction,
+    ModelTrainingPenalty,
     ModelTrainingRun,
     ModelTrainingScorerHeartbeat,
     ModelTrainingSeason,
@@ -143,6 +145,8 @@ def _run_view(
     return AdminModelTrainingRunView(
         run_id=run.run_id,
         kind=run.kind,  # type: ignore[arg-type]
+        work_kind=run.work_kind,  # type: ignore[arg-type]
+        verification=dict(run.verification) if run.verification is not None else None,
         submission_id=run.submission_id,
         base_id=run.base_id,
         season=run.season,
@@ -209,6 +213,19 @@ async def _submission_detail(
             .order_by(ModelTrainingOperatorAction.created_at.desc())
         )
     ).all()
+    owner_filter = ModelTrainingPenalty.hotkey == submission.hotkey
+    if submission.coldkey:
+        owner_filter = owner_filter | (
+            ModelTrainingPenalty.coldkey == submission.coldkey
+        )
+    penalties = (
+        await session.scalars(
+            select(ModelTrainingPenalty)
+            .where(owner_filter)
+            .order_by(ModelTrainingPenalty.created_at.desc())
+            .limit(20)
+        )
+    ).all()
 
     latest_run = runs[0] if runs else None
     latest_king = (
@@ -243,6 +260,20 @@ async def _submission_detail(
             if submission.screening_lease_until is not None
             else None
         ),
+        coldkey=submission.coldkey,
+        attestation_run_id=submission.attestation_run_id,
+        penalties=[
+            ModelTrainingPenaltyView(
+                id=p.id,
+                hotkey=p.hotkey,
+                coldkey=p.coldkey,
+                submission_id=p.submission_id,
+                reason=p.reason,
+                until=_aware(p.until),
+                created_at=_aware(p.created_at),
+            )
+            for p in penalties
+        ],
         credit_charges=[credit_charge_view(c) for c in charges],
         runs=[
             _run_view(
@@ -501,7 +532,13 @@ async def rescore_submission(
             detail=f"cannot rescore submission in status {sub.status!r}",
         )
     now = datetime.now(UTC)
-    await enqueue_submission_run(session, submission=sub, season=season, now=now)
+    await enqueue_initial_run(
+        session,
+        submission=sub,
+        season=season,
+        settings=resolved.settings,
+        now=now,
+    )
     session.add(
         ModelTrainingOperatorAction(
             action="rescore",
@@ -625,8 +662,35 @@ async def get_scorer_status(
         )
         or 0
     )
+    work_kind_rows = (
+        await session.execute(
+            select(ModelTrainingRun.work_kind, func.count(ModelTrainingRun.run_id))
+            .where(ModelTrainingRun.status.in_(("queued", "leased")))
+            .group_by(ModelTrainingRun.work_kind)
+        )
+    ).all()
+    pending_verifications = int(
+        await session.scalar(
+            select(func.count(ModelTrainingSubmission.submission_id)).where(
+                ModelTrainingSubmission.verification_status == "pending",
+                ModelTrainingSubmission.status.in_(ACTIVE_STATUSES),
+            )
+        )
+        or 0
+    )
+    active_penalties = int(
+        await session.scalar(
+            select(func.count(ModelTrainingPenalty.id)).where(
+                ModelTrainingPenalty.until > now
+            )
+        )
+        or 0
+    )
     loop = getattr(request.app.state, "model_training_loop", None)
     return AdminModelTrainingScorerStatus(
+        runs_by_work_kind={str(k): int(n) for k, n in work_kind_rows},
+        pending_verifications=pending_verifications,
+        active_penalties=active_penalties,
         mode=resolved.settings.mode,
         season=season_view(season) if season is not None else None,
         heartbeats=[

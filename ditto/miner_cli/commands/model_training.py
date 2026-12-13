@@ -12,6 +12,10 @@ Contract: ``docs/research/cpm/model-training-competition-v1.md``.
 Subcommands:
 * ``init-recipe DIR``: scaffold a starter ``recipe.json`` + sample ``data/sft.jsonl``.
 * ``manifest DIR``: hash recipe + datasets and write ``training-manifest.json``.
+  For ``--kind recipe_data_weights``, ``--checkpoint-log FILE.jsonl`` commits a
+  Proof-of-Learning checkpoint chain (Lane 1 spot-checks) and
+  ``--attestation FILE.json`` embeds a ``ditto-training-attestation-v1`` receipt
+  from Ditto's attested training sandbox (Lane 2: no retraining).
 * ``validate DIR``: run local offline schema, bounds, and canonical-hash checks.
 * ``commit --manifest PATH``: commit ``dmt1:<manifest_sha256>`` on chain.
 * ``submit --repo OWNER/NAME --revision SHA --manifest PATH``: sign and submit.
@@ -50,6 +54,10 @@ ALLOWED_METHODS = ("sft", "dpo", "grpo")
 DEFAULT_NETUID = 118
 CHUNK_BYTES = 1 << 20
 MAX_MANIFEST_BYTES = 128 << 10
+ADAPTER_CONFIG_FILE = "adapter_config.json"
+ADAPTER_MODEL_FILE = "adapter_model.safetensors"
+ATTESTATION_SCHEMA = "ditto-training-attestation-v1"
+MAX_CHECKPOINTS = 32
 
 _HF_REPO = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"
@@ -118,6 +126,63 @@ def _hash_file(path: Path) -> tuple[int, str]:
             total += len(chunk)
             h.update(chunk)
     return total, h.hexdigest()
+
+
+def file_set_sha256(entries: dict[str, str]) -> str:
+    """Order-invariant digest of ``path -> sha256`` pairs (matches Platform)."""
+    lines = "".join(f"{path}\t{entries[path]}\n" for path in sorted(entries))
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
+
+
+def load_checkpoint_log(root: Path, log_path: Path) -> list[dict[str, Any]]:
+    """Read a JSONL checkpoint log: one object per committed checkpoint.
+
+    Each line needs ``step``, ``stage``, ``path`` (a ``.safetensors`` file under
+    the bundle), ``loss``, ``data_seed`` and ``batch_offset``. The last entry must
+    be the submitted ``adapter_model.safetensors`` at the recipe's final step.
+    """
+    entries: list[dict[str, Any]] = []
+    for line_no, raw_line in enumerate(
+        log_path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        if not raw_line.strip():
+            continue
+        try:
+            obj = json.loads(raw_line)
+        except json.JSONDecodeError as exc:
+            raise ModelTrainingError(f"{log_path}:{line_no}: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise ModelTrainingError(f"{log_path}:{line_no}: expected an object")
+        missing = {"step", "stage", "path", "loss", "data_seed", "batch_offset"} - set(
+            obj
+        )
+        if missing:
+            raise ModelTrainingError(f"{log_path}:{line_no}: missing {sorted(missing)}")
+        path = str(obj["path"])
+        if not path.endswith(".safetensors"):
+            raise ModelTrainingError(f"{log_path}:{line_no}: path must be .safetensors")
+        _, digest = _hash_file(_safe_bundle_path(root, path))
+        entries.append(
+            {
+                "step": int(obj["step"]),
+                "stage": str(obj["stage"]),
+                "path": path,
+                "sha256": digest,
+                "loss": float(obj["loss"]),
+                "data_seed": int(obj["data_seed"]),
+                "batch_offset": int(obj["batch_offset"]),
+            }
+        )
+    if not entries or len(entries) > MAX_CHECKPOINTS:
+        raise ModelTrainingError(
+            f"checkpoint log must have 1-{MAX_CHECKPOINTS} entries"
+        )
+    entries.sort(key=lambda e: e["step"])
+    if entries[-1]["path"] != ADAPTER_MODEL_FILE:
+        raise ModelTrainingError(
+            f"the last checkpoint must be {ADAPTER_MODEL_FILE} at the final step"
+        )
+    return entries
 
 
 def scaffold_starter_bundle(
@@ -207,8 +272,16 @@ def build_manifest(
     kind: str,
     license_id: str,
     attestation: str,
+    checkpoint_log: Path | None = None,
+    sandbox_attestation: Path | None = None,
 ) -> tuple[Path, str]:
     """Hash recipe + dataset files in ``root`` and write ``training-manifest.json``."""
+    if kind != "recipe_data_weights" and (
+        checkpoint_log is not None or sandbox_attestation is not None
+    ):
+        raise ModelTrainingError(
+            "--checkpoint-log and --attestation require --kind recipe_data_weights"
+        )
     if role not in ALLOWED_ROLES:
         raise ModelTrainingError(f"target_role must be one of {ALLOWED_ROLES}")
     if kind not in ALLOWED_KINDS:
@@ -234,10 +307,16 @@ def build_manifest(
 
     rel_paths = [RECIPE_FILENAME, *stage_files]
     if kind == "recipe_data_weights":
-        for extra in ("adapter_config.json", "adapter_model.safetensors"):
+        for extra in (ADAPTER_CONFIG_FILE, ADAPTER_MODEL_FILE):
             if not (root / extra).is_file():
                 raise ModelTrainingError(f"kind {kind} requires {extra} in {root}")
             rel_paths.append(extra)
+    checkpoints: list[dict[str, Any]] | None = None
+    if checkpoint_log is not None:
+        checkpoints = load_checkpoint_log(root, checkpoint_log)
+        for entry in checkpoints:
+            if entry["path"] not in rel_paths:
+                rel_paths.append(entry["path"])
 
     files_entries: list[dict[str, Any]] = []
     for rel in rel_paths:
@@ -249,7 +328,7 @@ def build_manifest(
         size, digest = _hash_file(fp)
         files_entries.append({"path": rel, "sha256": digest, "bytes": size})
 
-    manifest = {
+    manifest: dict[str, Any] = {
         "schema": MANIFEST_SCHEMA,
         "track": TRACK,
         "target_role": role,
@@ -260,12 +339,64 @@ def build_manifest(
         "license": license_id.lower(),
         "data_provenance_attestation": attestation,
     }
+    if checkpoints is not None:
+        prev = 0
+        gap = 1
+        for entry in checkpoints:
+            gap = max(gap, entry["step"] - prev)
+            prev = entry["step"]
+        manifest["checkpoints"] = {"every_n_steps": gap, "entries": checkpoints}
+    if sandbox_attestation is not None:
+        envelope = json.loads(sandbox_attestation.read_text(encoding="utf-8"))
+        # Accept either the bare envelope or the sandbox run result wrapping it.
+        envelope = envelope.get("attestation", envelope)
+        if not isinstance(envelope, dict) or not isinstance(
+            envelope.get("receipt"), dict
+        ):
+            raise ModelTrainingError("attestation file must contain receipt+signature")
+        manifest["attestation"] = {
+            "receipt": envelope["receipt"],
+            "signature": envelope.get("signature"),
+        }
+        _check_attestation_binding(manifest, stage_files)
     raw = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
     if len(raw) > MAX_MANIFEST_BYTES:
         raise ModelTrainingError(f"manifest exceeds {MAX_MANIFEST_BYTES} bytes")
     out_path = root / MANIFEST_FILENAME
     out_path.write_bytes(raw)
     return out_path, sha256_bytes(raw)
+
+
+def _check_attestation_binding(
+    manifest: dict[str, Any], dataset_paths: list[str]
+) -> None:
+    """Local check that a sandbox receipt names exactly these bundle files.
+
+    Platform also verifies the Ed25519 signature against its trusted keys; this
+    only catches a receipt paired with the wrong recipe, data or adapter.
+    """
+    envelope = manifest.get("attestation") or {}
+    receipt = envelope.get("receipt") or {}
+    if receipt.get("schema") != ATTESTATION_SCHEMA:
+        raise ModelTrainingError(
+            f"attestation receipt schema must be {ATTESTATION_SCHEMA}"
+        )
+    by_path = {f["path"]: f["sha256"] for f in manifest.get("files", [])}
+    recipe_path = manifest.get("recipe_file", RECIPE_FILENAME)
+    # Exactly the recipe's stage datasets, as Platform binds them.
+    datasets = {p: str(by_path.get(p)) for p in dataset_paths}
+    expected = {
+        "recipe_sha256": by_path.get(recipe_path),
+        "dataset_sha256": file_set_sha256(datasets),
+        "adapter_config_sha256": by_path.get(ADAPTER_CONFIG_FILE),
+        "adapter_model_sha256": by_path.get(ADAPTER_MODEL_FILE),
+    }
+    for field, want in expected.items():
+        if receipt.get(field) != want:
+            raise ModelTrainingError(
+                f"attestation {field} does not match this bundle; publish the "
+                "exact files the attested sandbox produced"
+            )
 
 
 def validate_bundle_dir(root: Path) -> dict[str, Any]:
@@ -311,11 +442,29 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
         manifest_paths.add(rel)
 
     if manifest.get("kind") == "recipe_data_weights":
-        for required_adapter in ("adapter_config.json", "adapter_model.safetensors"):
+        for required_adapter in (ADAPTER_CONFIG_FILE, ADAPTER_MODEL_FILE):
             if required_adapter not in manifest_paths:
                 raise ModelTrainingError(
                     f"kind recipe_data_weights requires {required_adapter} in manifest"
                 )
+    chain = manifest.get("checkpoints")
+    if chain is not None:
+        entries = chain.get("entries") if isinstance(chain, dict) else None
+        if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_CHECKPOINTS:
+            raise ModelTrainingError(
+                f"checkpoints.entries must have 1-{MAX_CHECKPOINTS} entries"
+            )
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ModelTrainingError("each checkpoints entry must be a JSON object")
+            if entry.get("path") not in manifest_paths:
+                raise ModelTrainingError(
+                    f"checkpoint {entry.get('path')!r} must be listed in manifest files"
+                )
+        if entries[-1].get("path") != ADAPTER_MODEL_FILE:
+            raise ModelTrainingError(
+                f"the last checkpoint must be {ADAPTER_MODEL_FILE}"
+            )
 
     recipe_file = manifest.get("recipe_file")
     if not isinstance(recipe_file, str) or not recipe_file:
@@ -380,6 +529,11 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
             raise ModelTrainingError(f"{ds_rel}: invalid UTF-8: {exc}") from exc
     if total_examples == 0:
         raise ModelTrainingError("dataset contains 0 examples")
+    if manifest.get("attestation") is not None:
+        _check_attestation_binding(
+            manifest,
+            sorted({str(st["dataset_file"]) for st in stages if isinstance(st, dict)}),
+        )
     ds_h = hashlib.sha256()
     for h in sorted(ex_hashes):
         ds_h.update(h.encode("ascii") + b"\n")
@@ -445,7 +599,24 @@ def add_subparser(
     p_man.add_argument("--base", default="qwen3.5-2b")
     p_man.add_argument("--kind", default="recipe_data", choices=ALLOWED_KINDS)
     p_man.add_argument("--license", default="apache-2.0", choices=ALLOWED_LICENSES)
-    p_man.add_argument("--attestation", default="")
+    p_man.add_argument(
+        "--provenance",
+        "--attestation-text",
+        dest="provenance",
+        default="",
+        help="data_provenance_attestation text",
+    )
+    p_man.add_argument(
+        "--checkpoint-log",
+        type=Path,
+        help="JSONL Proof-of-Learning checkpoint log (recipe_data_weights)",
+    )
+    p_man.add_argument(
+        "--attestation",
+        dest="sandbox_attestation",
+        type=Path,
+        help="ditto-training-attestation-v1 receipt JSON from an attested sandbox run",
+    )
 
     p_val = sub.add_parser(
         "validate", help="Offline validate recipe + datasets + manifest"
@@ -502,7 +673,9 @@ def run(args: argparse.Namespace) -> int:
             base_id=args.base,
             kind=args.kind,
             license_id=args.license,
-            attestation=args.attestation,
+            attestation=args.provenance,
+            checkpoint_log=args.checkpoint_log,
+            sandbox_attestation=args.sandbox_attestation,
         )
         print(f"Wrote {out_path}")
         print(f"manifest_sha256: {digest}")

@@ -2256,14 +2256,14 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   // model_training (Data + Methodology + Verified Weights) competition (shadow).
   registerTool('get_model_training_settings', {
     title: 'Get model_training settings',
-    description: 'Read the model_training competition policy: mode (off/shadow/enforce), base_allowlist, recipe bounds (max_lora_rank, max_total_steps, max_stages, max_seq_len), dataset limits, Ditto account link & Ditto Credits admission settings, KL/recitation/paired-z crown gates, crowned-winner embargo_hours, and scorer lease settings. Requires backroom:read.',
+    description: 'Read the model_training competition policy: mode (off/shadow/enforce), base_allowlist, recipe bounds (max_lora_rank, max_total_steps, max_stages, max_seq_len), dataset limits, Ditto account link & Ditto Credits admission settings, KL/recitation/paired-z crown gates, crowned-winner embargo_hours, and scorer lease settings. DITTO-3938 verification lanes, all off by default: Lane 1 optimistic_eval_enabled (recipe_data_weights is evaluated first on its submitted adapter; only crown candidates and a secret-seeded audit_sample_rate draw are verified, by verification_mode spot_check_then_full_crown, spot_check_only or full_retrain; PoL spot-checks replay pol_segments committed checkpoint gaps of at most pol_max_segment_steps against pol_min_cosine/pol_max_rel_l2/pol_max_loss_delta; retrains must land within repro_score_tolerance and repro_max_kl_tok; a mismatch rejects, keeps the fee, and sets fraud_cooldown_seconds on the hotkey and coldkey). Lane 2 attested_sandbox_enabled trusts Ed25519 ditto-training-attestation-v1 receipts from attestation_public_keys (kid, issuer, public_key, optional not_after) for trainer images in attestation_image_allowlist, so the adapter is evaluated once with no retrain. Requires backroom:read.',
     inputSchema: MCP_SETTINGS_HISTORY_INPUT, annotations: toolAnnotations('read'),
   }, async ({ historyLimit, historyOffset }) =>
     result(compacted(pageRevisionHistory(await fetchModelTrainingSettings(), historyLimit, historyOffset), REVISION_LISTS)))
 
   registerTool('set_model_training_settings', {
     title: 'Set model_training settings',
-    description: 'Append one whole-object revision of the model_training competition policy with expectedRevision CAS and confirmation "APPLY MODEL TRAINING COMPETITION <MODE>". Requires backroom:write.',
+    description: 'Append one whole-object revision of the model_training competition policy with expectedRevision CAS and confirmation "APPLY MODEL TRAINING COMPETITION <MODE>". The object includes the DITTO-3938 lane settings; enabling attested_sandbox_enabled needs at least one attestation_public_keys entry and one attestation_image_allowlist digest. Requires backroom:write.',
     inputSchema: setModelTrainingSettingsInputSchema, annotations: toolAnnotations('write', true),
   }, async (input) => write(() => setModelTrainingSettings(input, props.session.email)))
 
@@ -2275,13 +2275,13 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('get_model_training_submission', {
     title: 'Get model_training submission',
-    description: 'Read one model_training submission in full: manifest, declarative recipe, canonical digests, linked Ditto account, credit charges, screening status, runs (without lease_id), and operator audit actions. Requires backroom:read.',
+    description: 'Read one model_training submission in full: manifest (including any checkpoints chain and attestation receipt), declarative recipe, canonical digests, linked Ditto account and owner coldkey, verification_lane (retrain, optimistic, attested), verification_status (not_required, pending, verified, skipped, failed), audit_selected, attestation_run_id, reproducibility cooldown penalties on the hotkey or coldkey, credit charges, screening status, runs with work_kind (without lease_id), and operator audit actions. Requires backroom:read.',
     inputSchema: modelTrainingSubmissionIdInputSchema.extend({ submissionId: sourceAgentId() }), annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchModelTrainingSubmission(input)))
 
   registerTool('get_model_training_run', {
     title: 'Get model_training run',
-    description: 'Read one model_training run: composite/public/holdout scores, paired_z vs King, kl_tok, recitation_share, merged_weights_sha256, per-seed scores, GPU SKU, attempts, and fault. Requires backroom:read.',
+    description: 'Read one model_training run: work_kind (train_and_eval, eval_only, verify_spot_check, verify_full_retrain), status (verified ends a spot-check run), composite/public/holdout scores, paired_z vs King, kl_tok, recitation_share, merged_weights_sha256, per-seed scores, verification (source run and score, audit draw, PoL segments and their replay results, probe KL, pass/fail), GPU SKU, attempts, and fault (reproducibility_mismatch when verification failed). Requires backroom:read.',
     inputSchema: modelTrainingRunIdInputSchema.extend({ runId: sourceAgentId() }), annotations: toolAnnotations('read'),
   }, async (input) => result(await fetchModelTrainingRun(input)))
 
@@ -2299,13 +2299,13 @@ export function createBackroomMcpServer(props: McpGrantProps) {
 
   registerTool('get_model_training_board', {
     title: 'Get model_training board',
-    description: 'Read the open model_training season board: ranked submissions, King baseline, paired_z, kl_tok, recitation_share, and eligibility. Requires backroom:read.',
+    description: 'Read the open model_training season board: ranked submissions, King baseline, paired_z, kl_tok, recitation_share, verification_lane and verification_status, and eligibility (a submission still pending verification is never eligible). Requires backroom:read.',
     inputSchema: {}, annotations: toolAnnotations('read'),
   }, async () => result(await fetchModelTrainingBoard()))
 
   registerTool('get_model_training_scorer', {
     title: 'Get model_training scorer',
-    description: 'Read model_training GPU trainer/scorer heartbeats, queued/leased backlog, screening backlog, pending Ditto Credit refunds, open season, and loop health. Requires backroom:read.',
+    description: 'Read model_training GPU trainer/scorer heartbeats, queued/leased backlog, open runs by work_kind, pending verifications, active reproducibility cooldowns, screening backlog, pending Ditto Credit refunds, open season, and loop health. Requires backroom:read.',
     inputSchema: {}, annotations: toolAnnotations('read'),
   }, async () => result(await fetchModelTrainingScorer()))
 

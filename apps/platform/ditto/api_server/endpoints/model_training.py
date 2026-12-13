@@ -12,8 +12,12 @@ submission. Checks run cheap-before-expensive with zero writes until all pass:
 7. Per-hotkey cooldown check
 8. Rollback DB transaction before chain RPCs: registration + ``dmt1:<manifest_sha256>``
    on-chain commitment check (extracting ``commitment_block`` priority)
-9. Per-hotkey advisory lock + re-check cooldown & standing duplicate manifest
-10. Persist ``screening`` row (and optional pending Ditto Credits charge)
+9. Reproducibility-fraud cooldown on the hotkey or its owner coldkey
+10. Per-hotkey advisory lock + re-check cooldown & standing duplicate manifest
+11. Persist ``screening`` row (and optional pending Ditto Credits charge)
+
+A Lane 2 attestation receipt is checked for signature, issuer, hotkey and
+expiry before any chain RPC; the full bundle binding is checked at screening.
 
 Losing / non-crowned submissions never expose ``hf_repo`` or ``recipe`` on
 public reads; crowned winners appear on ``GET /model-training/releases`` once
@@ -46,6 +50,7 @@ from ditto.api_models.model_training import (
 from ditto.api_server.dependencies import get_chain_client, get_session
 from ditto.api_server.model_training_competition import (
     CreditChargeOutcome,
+    active_penalty,
     build_board,
     cooldown_until,
     credit_charge_view,
@@ -69,6 +74,11 @@ from ditto.db.models import ModelTrainingSubmission
 from ditto.db.queries.bans import is_hotkey_banned
 from ditto.db.queries.miner_ditto_links import resolve_ditto_account_for_hotkey
 from ditto.model_training_artifacts import ArtifactRejected, parse_manifest
+from ditto.model_training_verification import (
+    ISSUED_AT_SKEW_SECONDS,
+    AttestationRejected,
+    verify_receipt_signature,
+)
 
 if TYPE_CHECKING:
     from ditto.chain.client import ChainClient
@@ -145,6 +155,14 @@ async def upload_terms(
         max_kl_tok=s.max_kl_tok,
         max_recitation_share=s.max_recitation_share,
         embargo_hours=s.embargo_hours,
+        optimistic_eval_enabled=s.optimistic_eval_enabled,
+        verification_mode=s.verification_mode,
+        audit_sample_rate=s.audit_sample_rate,
+        pol_max_segment_steps=s.pol_max_segment_steps,
+        fraud_cooldown_seconds=s.fraud_cooldown_seconds,
+        attested_sandbox_enabled=s.attested_sandbox_enabled,
+        attestation_public_keys=list(s.attestation_public_keys),
+        attestation_image_allowlist=list(s.attestation_image_allowlist),
         season=season.season if season is not None else None,
         king_submission_id=season.king_submission_id if season is not None else None,
     )
@@ -200,6 +218,39 @@ async def submit_training_bundle(
     except ArtifactRejected as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    if manifest.attestation is not None and settings.attested_sandbox_enabled:
+        try:
+            receipt = verify_receipt_signature(manifest.attestation, settings=settings)
+        except AttestationRejected as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if receipt.hotkey != payload.hotkey:
+            raise HTTPException(
+                status_code=422,
+                detail="attestation_hotkey_mismatch: receipt was issued for "
+                "another hotkey",
+            )
+        if not (
+            receipt.issued_at - ISSUED_AT_SKEW_SECONDS
+            <= int(now_ts)
+            <= receipt.expires_at
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="attestation_expired: receipt is outside its validity window",
+            )
+
+    penalty = await active_penalty(
+        session, hotkey=payload.hotkey, coldkey=None, now=now
+    )
+    if penalty is not None:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "model_training reproducibility cooldown active until "
+                f"{penalty.until.isoformat()}"
+            ),
+        )
+
     # Unlocked cooldown pre-check before touching chain RPCs.
     last_ts = await latest_submitted_at(session, payload.hotkey)
     wait_until = cooldown_until(
@@ -246,6 +297,17 @@ async def submit_training_bundle(
 
     # Advisory lock per hotkey and re-check cooldown & standing duplicate manifest.
     await lock_hotkey(session, payload.hotkey)
+    penalty = await active_penalty(
+        session, hotkey=payload.hotkey, coldkey=reg.coldkey, now=now
+    )
+    if penalty is not None:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "model_training reproducibility cooldown active on this hotkey "
+                f"or its coldkey until {penalty.until.isoformat()}"
+            ),
+        )
     last_ts2 = await latest_submitted_at(session, payload.hotkey)
     wait_until2 = cooldown_until(
         last_ts2, cooldown_seconds=settings.upload_cooldown_seconds, now=now
@@ -277,6 +339,7 @@ async def submit_training_bundle(
         commitment_block=commit.block,
         now=now,
         screening_lease_until=(now + timedelta(seconds=60)) if fee_required else None,
+        coldkey=reg.coldkey,
     )
 
     charge_row = None

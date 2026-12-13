@@ -47,7 +47,7 @@ Before choosing the `model_training` contract, we audited the live designs and f
 ### 2.2 Submission Kinds
 
 - **`recipe_data` (primary, recommended):** `training-manifest.json` + `recipe.json` + one or more `data/*.jsonl` files. The trusted GPU trainer replays `recipe.json` on `data/*.jsonl` starting from the season's `King M` (or allowlisted base) and evaluates `round_bf16(fp32_king + lora)`.
-- **`recipe_data_weights` (optional fast pre-check):** Same `recipe.json` + `data/*.jsonl` plus an optional miner-trained LoRA (`adapter_config.json`, `adapter_model.safetensors`). Crowning ALWAYS requires trusted replay from `recipe.json` + `data/*.jsonl` so evaluated == reproducible bit-for-bit.
+- **`recipe_data_weights` (submitted adapter):** Same `recipe.json` + `data/*.jsonl` plus the miner-trained LoRA (`adapter_config.json`, `adapter_model.safetensors` at the repo root). With both verification lanes off (the shipped default) it is retrained like `recipe_data`. With Lane 1 or Lane 2 on, the submitted adapter is evaluated first and verified only as section 9 requires, so the platform no longer pays for a second training run on every submission.
 - **Strict static safety:**
   - Allowed file types: `.json`, `.jsonl`, and (for `recipe_data_weights` only) `.safetensors`.
   - Zero executable or pickle formats anywhere in the repo (`.py`, `.pyc`, `.so`, `.pkl`, `.bin`, `.pt`, `.pth`, `.ckpt`, `.npy`, `.npz`, `.h5`, `.sh`, etc.).
@@ -243,3 +243,115 @@ For each screened submission, the trusted GPU trainer:
 8. **Never expose `lease_id`** on any public or admin endpoint.
 9. **Backroom visibility from day 1:** full read/write MCP coverage including `loop_running`, `loop_last_error`, credit charges, screening lease/attempts, and per-run KL/recitation/paired-z diagnostics.
 10. **Strict shadow default:** empty or corrupt settings resolve to `mode="off"`, changing zero live behavior on deploy.
+
+---
+
+## 9. Verification Lanes: Eliminating Duplicate GPU Spend (DITTO-3938)
+
+Status: **build contract, 2026-12-13; every setting below is off by default.**
+
+Retraining every `recipe_data_weights` submission spends GPU twice: once by the miner, once by Platform. Two optional lanes remove that second run without trusting miner-reported weights. `recipe_data` is unchanged: it is always retrained, and a lane that is switched off, or an adapter trained on a stale King, falls back to that retrain, so no submission is stranded.
+
+### 9.1 Run work kinds and verification state
+
+`model_training_runs.work_kind` says what a lease asks the GPU box to do:
+
+| `work_kind` | Trainer does | Reports to |
+| --- | --- | --- |
+| `train_and_eval` | Replay the recipe from King `M`, merge, evaluate (v1 behavior). | `POST /results` |
+| `eval_only` | Load the submitted adapter, merge onto King `M`, evaluate. Also used for King reference runs. | `POST /results` with `evaluated_weights_sha256` |
+| `verify_spot_check` | Replay the leased Proof-of-Learning segments and compare trajectories. | `POST /spot-check-results` |
+| `verify_full_retrain` | Retrain from the recipe and data, evaluate, and measure probe-batch KL against the submitted adapter. | `POST /results` with `probe_kl_tok` |
+
+Each submission carries `verification_lane` (`retrain`, `optimistic`, `attested`) and `verification_status` (`not_required`, `pending`, `verified`, `skipped`, `failed`). **Only `not_required` and `verified` can be crowned**; the board, the season leader, the validator ledger and every summary apply this gate. An `eval_only` lease waits until the season's King reference score exists, so the eval-first decision is never taken against a missing baseline.
+
+### 9.2 Lane 1: optimistic eval-first verification
+
+Enabled by `optimistic_eval_enabled`. For a `recipe_data_weights` submission whose `recipe.parent_king_id` names the current King:
+
+1. **Evaluate first.** An `eval_only` run scores the submitted adapter. The scorer must echo `evaluated_weights_sha256 = file_set_sha256({adapter_config.json, adapter_model.safetensors})`, which Platform checks against the pinned manifest.
+2. **Decide.** If the result does not clear the crown gate (section 4.2) and the audit lottery does not select it, the submission finishes `scored` with `verification_status = skipped`. It cost one evaluation and **$0 of training GPU**.
+3. **Verify candidates and audits.** A crown candidate, or a submission drawn by the audit lottery, gets a verification run chosen by `verification_mode`:
+   - `spot_check_then_full_crown` (default): spot-check first; a crown candidate that passes is then retrained in full, so the weights that can be crowned are always Platform-produced. An audited non-candidate that passes is `verified` after the spot-check alone.
+   - `spot_check_only`: a passing spot-check verifies.
+   - `full_retrain`: always retrain.
+   Without a usable checkpoint chain, spot-check modes fall back to the full retrain.
+4. **Reproducibility gate.** A full retrain passes when `|score_retrained - score_submitted| <= repro_score_tolerance` (default `0.02`) and `probe_kl_tok <= repro_max_kl_tok` (default `0.02`). A spot-check passes when every replayed segment has `cosine >= pol_min_cosine` (`0.98`), `rel_l2 <= pol_max_rel_l2` (`0.10`) and `loss_delta <= pol_max_loss_delta` (`0.10`). On a pass, a retrain run becomes the submission's latest scored run, so the board ranks the Platform-retrained score.
+5. **Anti-cheat penalty.** A mismatch, or a miner fault (`invalid_checkpoint`, `invalid_weights`) during verification, rejects the submission as `reproducibility_mismatch: ...`. Its admission fee stays charged (unlike an `infra` fault, this one is the miner's doing), and a row in the cold `model_training_penalties` table puts the hotkey **and its owner coldkey** on cooldown for `fraud_cooldown_seconds` (default 30 days). Submission admission refuses either key with `403` until then.
+
+**Audit lottery.** `audit_draw = uint64(sha256("dmt-audit:{season}:{submission_id}:{season_secret}")[:8]) / 2^64`, selected iff `audit_draw < audit_sample_rate` (default `0.05`). `season_secret` is the 32-byte value behind the season's published `secret_commitment`. It is stored server-side and served on season views (`revealed_secret`) only after the season closes. A miner cannot predict the draw before submitting, and anyone can recompute it afterwards. Seasons opened before this change have no stored secret and draw from the OS CSPRNG instead.
+
+### 9.3 Proof-of-Learning checkpoint chain
+
+`training-manifest.json` may commit an ordered chain for `recipe_data_weights`:
+
+```json
+"checkpoints": {
+  "every_n_steps": 50,
+  "entries": [
+    {"step": 50, "stage": "sft-exec", "path": "ckpt/step-50.safetensors", "sha256": "<hex>", "loss": 1.41, "data_seed": 42, "batch_offset": 800},
+    {"step": 100, "stage": "sft-exec", "path": "ckpt/step-100.safetensors", "sha256": "<hex>", "loss": 1.12, "data_seed": 42, "batch_offset": 1600},
+    {"step": 150, "stage": "sft-exec", "path": "adapter_model.safetensors", "sha256": "<hex>", "loss": 0.93, "data_seed": 42, "batch_offset": 2400}
+  ]
+}
+```
+
+Rules: 1 to 32 entries, strictly increasing steps, no gap larger than `every_n_steps`, every path listed in `files[]` with the same SHA-256, the last entry is the submitted `adapter_model.safetensors` at the recipe's total step count, and every `stage` names a recipe stage. Platform checks all of these at screening.
+
+A `verify_spot_check` lease carries `verification.segments`: up to `pol_segments` (default 3) consecutive checkpoint pairs no longer than `pol_max_segment_steps` (default 100). They are picked by `sha256("dmt-pol:{season}:{submission_id}:{season_secret}:{attempt}")`. The first segment may start at step 0 (a fresh LoRA on the King, `start_path = null`). The scorer loads `start_path`, replays steps `start_step+1 .. end_step` with the recipe's deterministic data order, compares the result with `end_path`, and reports `cosine`, `rel_l2`, `loss_delta` and optionally `kl_tok` per segment. The results must cover exactly the leased segments.
+
+### 9.4 Lane 2: attested hosted training sandboxes (1.0x GPU)
+
+Enabled by `attested_sandbox_enabled`. Turning it on requires at least one `attestation_public_keys` entry and one `attestation_image_allowlist` digest. A miner trains **once** inside Ditto's training control plane (`backend/pkg/services/trainingattest`): it launches an allowlisted, network-isolated trainer image with the miner's pinned recipe and data, hashes every input it hands in and every adapter byte it streams out, and signs a receipt with the platform Ed25519 key. The key is loaded from the environment or Secret Manager, and the signer fails closed without it. The miner publishes the returned adapter files unchanged and embeds the envelope in the manifest:
+
+```json
+"attestation": {
+  "receipt": {
+    "schema": "ditto-training-attestation-v1",
+    "issuer": "ditto-compute-router", "kid": "dta-2026-12", "run_id": "dta-<uuid>",
+    "hotkey": "<miner ss58>", "issued_at": 1765600000, "expires_at": 1766204800,
+    "container_image_digest": "sha256:<hex>", "gpu_sku": "NVIDIA H200",
+    "base_id": "qwen3.5-2b", "base_revision": "<40 hex>", "parent_king_id": "base",
+    "recipe_sha256": "<hex>", "dataset_sha256": "<hex>",
+    "adapter_config_sha256": "<hex>", "adapter_model_sha256": "<hex>", "weights_sha256": "<hex>",
+    "network_isolated": true, "trainer_version": "dta-trainer/1.0.0",
+    "total_steps": 150, "wall_seconds": 1834
+  },
+  "signature": "<128 hex Ed25519>"
+}
+```
+
+- **Signed bytes:** `b"ditto-training-attestation-v1\n" + canonical_json(receipt)`, where canonical JSON is the raw receipt object with sorted keys and no whitespace. The receipt must be flat, with ASCII strings in `[A-Za-z0-9 ._:/@+=-]`, integers within `±(2^53-1)`, and booleans. Under those limits Go `encoding/json` and Python `json.dumps(..., ensure_ascii=True)` produce identical bytes. A shared golden vector (fixed seed and receipt, expected signature) is asserted in both repositories. A field a verifier does not know is still covered by the signature but never trusted.
+- **Digests:** `recipe_sha256` and the adapter digests are raw-file SHA-256s. `dataset_sha256` and `weights_sha256` are `file_set_sha256`: SHA-256 over sorted `path\tsha256\n` lines. Raw-byte digests are used instead of the canonical recipe/dataset digests (section 2.5) because canonical JSON of floats and non-ASCII text differs between Go and Python. Raw digests bind the same bytes, because screening verifies every manifest digest against the pinned revision before the canonical digests are derived from those bytes.
+- **Platform checks:** the signature against a trusted `kid` whose `issuer` matches and whose optional `not_after` is not before `issued_at`; image digest allowlisted; `network_isolated` true; `hotkey` equal to the submitter; validity window (`issued_at - 300s <= submitted_at <= expires_at`); base and revision; `parent_king_id` and `total_steps` equal to the recipe; every digest equal to the pinned manifest. Signature, hotkey and expiry are checked at `POST /submissions` (fail fast with `422`); the full binding is checked at screening.
+- **Replay protection:** `model_training_submissions.attestation_run_id` has a partial unique index. A `run_id` backs at most one submission, even after that submission is rejected or superseded (`attestation_replay`).
+- **When valid:** the submission is `attested`, `verification_status = verified`, and its only run is `eval_only`. It can be crowned directly on the paired King `M` gate. A receipt checked while Lane 2 is off is not trusted, and the adapter is handled under Lane 1 or the retrain fallback instead.
+
+### 9.5 Threat model
+
+| Attack | Defense |
+| --- | --- |
+| Train on leaked eval answers, submit those weights, declare a clean dataset | Crown candidates are always verified. A retrain on the declared data cannot reproduce the leaked gain (score delta and probe KL), and a PoL replay of committed segments diverges. The mismatch costs the fee and a 30-day hotkey+coldkey cooldown. |
+| Submit weak weights to dodge verification, then swap them in later | The manifest SHA-256 is committed on chain (`dmt1:`) and the scorer must echo the evaluated adapter digest; a different adapter is a different submission. |
+| Fabricate a checkpoint chain | Segments are chosen from a secret revealed only after the season, so every committed gap must be honest. With `k` of `n` gaps forged, a spot-check misses all of them with probability `C(n-k, s) / C(n, s)` for `s` sampled segments. Crown candidates also get a full retrain under the default mode. |
+| Predict or grind the audit lottery | The draw is keyed on a server secret committed at season open; neither resubmitting nor choosing a submission time changes the outcome a miner can see in advance. |
+| Forge or reuse a sandbox receipt | Ed25519 over the canonical receipt with keys from settings (rotation by `kid`, retirement by `not_after`); the receipt binds the hotkey, every input and output digest, the image and the base. A `run_id` is single-use. |
+| Escape the sandbox during training (fetch leaked data) | The control plane launches only allowlisted image digests with networking disabled and refuses to sign unless the provider reports isolation. Inputs are fixed by the control plane, not the sandbox. |
+| Steal the signing key | It never enters a sandbox or a miner-visible payload; it is loaded from Secret Manager in the backend process only. Rotation is a new `kid` in Backroom settings followed by `not_after` on the old one. |
+
+**Expected GPU spend per submission** (one training run = 1.0, one evaluation = `e`, typically `e` is about 0.05 to 0.1 of a training run): v1 retrain lane `1 + e`. Lane 1: `e + (p_candidate + (1 - p_candidate) * audit_sample_rate) * v`, where `v` is about `0.1` for a 3-segment spot-check of a 1,500-step run (plus `1 + e` for a candidate's crown retrain). With 10% candidates and a 5% audit that is about `e + 0.15 * 0.1 + 0.1 * (1 + e)`, roughly 0.2 instead of 1.05. Lane 2: `e` (true 1.0x end to end: the miner's one training run is the only one).
+
+### 9.6 Settings (all in `ModelTrainingSettings`, Backroom-visible)
+
+`optimistic_eval_enabled` (false), `verification_mode` (`spot_check_then_full_crown`), `audit_sample_rate` (0.05), `repro_score_tolerance` (0.02), `repro_max_kl_tok` (0.02), `pol_segments` (3), `pol_max_segment_steps` (100), `pol_min_cosine` (0.98), `pol_max_rel_l2` (0.10), `pol_max_loss_delta` (0.10), `fraud_cooldown_seconds` (2,592,000), `attested_sandbox_enabled` (false), `attestation_public_keys` ([]), `attestation_image_allowlist` ([]). Settings revisions written before this change parse with both lanes off.
+
+### 9.7 Schema (migration `9e3d5b7a1c42`, cold tables only)
+
+- `model_training_submissions`: `coldkey`, `verification_lane`, `verification_status`, `audit_selected`, `attestation_run_id` (partial unique index).
+- `model_training_seasons`: `secret` (revealed after close).
+- `model_training_runs`: `work_kind`, `verification` (JSONB), status `verified` for finished spot-check runs.
+- New `model_training_penalties` (hotkey, coldkey, submission, reason, until).
+
+### 9.8 Not yet live
+
+The trusted GPU scorer that executes `eval_only`, `verify_spot_check` and `verify_full_retrain` leases is outside this repository. Lane 1 stays off until it implements these work kinds. Lane 2 stays off until the backend runner has a Lium / Compute Router GPU sandbox adapter, the platform signing key is provisioned in Secret Manager, and its public key and the trainer image digest are added in Backroom.

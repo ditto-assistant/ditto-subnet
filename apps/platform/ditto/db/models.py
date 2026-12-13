@@ -17531,6 +17531,16 @@ class ModelTrainingSubmission(Base):
     screening_lease_until: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
+    # DITTO-3938 verification lanes.
+    coldkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    verification_lane: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="retrain"
+    )
+    verification_status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="not_required"
+    )
+    audit_selected: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    attestation_run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -17541,6 +17551,21 @@ class ModelTrainingSubmission(Base):
     __table_args__ = (
         CheckConstraint(
             "length(hotkey) BETWEEN 1 AND 64", name="model_training_submissions_hotkey"
+        ),
+        CheckConstraint(
+            "verification_lane IN ('retrain', 'optimistic', 'attested')",
+            name="model_training_submissions_verification_lane",
+        ),
+        CheckConstraint(
+            "verification_status IN "
+            "('not_required', 'pending', 'verified', 'skipped', 'failed')",
+            name="model_training_submissions_verification_status",
+        ),
+        Index(
+            "model_training_submissions_attestation_run_key",
+            "attestation_run_id",
+            unique=True,
+            postgresql_where=text("attestation_run_id IS NOT NULL"),
         ),
         CheckConstraint(
             "length(hf_repo) BETWEEN 3 AND 200",
@@ -17618,6 +17643,9 @@ class ModelTrainingSeason(Base):
         _JSON_VARIANT, nullable=False, server_default=text("'{}'::jsonb")
     )
     gpu_sku: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Server secret behind secret_commitment; seeds the audit lottery and PoL
+    # segment choice. Exposed only after the season closes.
+    secret: Mapped[str | None] = mapped_column(Text, nullable=True)
     settings_revision: Mapped[int] = mapped_column(Integer, nullable=False)
     opened_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
@@ -17639,6 +17667,10 @@ class ModelTrainingSeason(Base):
             "secret_commitment ~ '^[0-9a-f]{64}$'",
             name="model_training_seasons_secret_commitment",
         ),
+        CheckConstraint(
+            "secret IS NULL OR secret ~ '^[0-9a-f]{64}$'",
+            name="model_training_seasons_secret",
+        ),
         Index(
             "model_training_seasons_open_key",
             text("(closed_at IS NULL)"),
@@ -17655,6 +17687,12 @@ class ModelTrainingRun(Base):
 
     run_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
+    work_kind: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="train_and_eval"
+    )
+    verification: Mapped[dict[str, object] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
     submission_id: Mapped[UUID | None] = mapped_column(
         SaUUID(as_uuid=True),
         nullable=True,
@@ -17704,8 +17742,18 @@ class ModelTrainingRun(Base):
             name="model_training_runs_kind_submission",
         ),
         CheckConstraint(
-            "status IN ('queued', 'leased', 'scored', 'failed', 'abandoned')",
+            "status IN ('queued', 'leased', 'scored', 'verified', 'failed', "
+            "'abandoned')",
             name="model_training_runs_status",
+        ),
+        CheckConstraint(
+            "work_kind IN ('train_and_eval', 'eval_only', 'verify_spot_check', "
+            "'verify_full_retrain')",
+            name="model_training_runs_work_kind",
+        ),
+        CheckConstraint(
+            "status <> 'verified' OR work_kind = 'verify_spot_check'",
+            name="model_training_runs_verified_kind",
         ),
         CheckConstraint(
             "(status = 'scored') = (score IS NOT NULL)",
@@ -17720,7 +17768,8 @@ class ModelTrainingRun(Base):
             name="model_training_runs_lease_expiry",
         ),
         CheckConstraint(
-            "(status IN ('scored', 'failed', 'abandoned')) = (finished_at IS NOT NULL)",
+            "(status IN ('scored', 'verified', 'failed', 'abandoned')) "
+            "= (finished_at IS NOT NULL)",
             name="model_training_runs_finished",
         ),
         CheckConstraint("attempts >= 0", name="model_training_runs_attempts"),
@@ -17790,6 +17839,28 @@ class ModelTrainingCreditCharge(Base):
             "submission_id",
             text("created_at DESC"),
         ),
+    )
+
+
+class ModelTrainingPenalty(Base):
+    """Reproducibility-fraud cooldown on a hotkey and its owner coldkey."""
+
+    __tablename__ = "model_training_penalties"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    coldkey: Mapped[str | None] = mapped_column(Text, nullable=True)
+    submission_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    until: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("submission_id", name="model_training_penalties_submission"),
+        Index("model_training_penalties_hotkey_idx", "hotkey", text("until DESC")),
+        Index("model_training_penalties_coldkey_idx", "coldkey", text("until DESC")),
     )
 
 

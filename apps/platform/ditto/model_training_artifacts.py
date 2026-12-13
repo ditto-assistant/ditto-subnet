@@ -44,6 +44,10 @@ from ditto.api_models.model_training import (
     ModelTrainingSettings,
     TrainingRecipe,
 )
+from ditto.model_training_verification import (
+    AttestationRejected,
+    check_checkpoint_chain,
+)
 
 FORBIDDEN_SUFFIXES = (
     ".py",
@@ -424,6 +428,12 @@ def screen_local_bundle(
         base=base,
         settings=settings,
     )
+
+    if manifest.checkpoints is not None:
+        try:
+            check_checkpoint_chain(manifest.checkpoints, recipe=recipe)
+        except AttestationRejected as exc:
+            raise ArtifactRejected(exc.code, exc.detail) from exc
 
     example_hashes: set[str] = set()
     total_examples = 0
