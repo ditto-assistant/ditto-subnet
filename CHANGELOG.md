@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.539.0 (2026-12-13)
+
+### Features
+
+- **platform,backroom**: Add model_training verification lanes [DITTO-3938]
+  ([#3808](https://github.com/ditto-assistant/ditto-subnet/pull/3808),
+  [`94e67f5`](https://github.com/ditto-assistant/ditto-subnet/commit/94e67f5ae63bf70c7204ca9821d59ed6911b6898))
+
+
 ## v0.538.0 (2026-12-13)
 
 ### Documentation
