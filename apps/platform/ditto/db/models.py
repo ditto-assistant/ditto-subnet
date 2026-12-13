@@ -17431,3 +17431,392 @@ class WatcherEvent(Base):
             postgresql_where=text("hotkey IS NOT NULL"),
         ),
     )
+
+
+
+class ModelTrainingSettingsRevision(Base):
+    """Append-only policy revisions for the ``model_training`` competition."""
+
+    __tablename__ = "model_training_settings_revisions"
+
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    scope: Mapped[str] = mapped_column(Text, nullable=False)
+    settings: Mapped[dict[str, object]] = mapped_column(_JSON_VARIANT, nullable=False)
+    checksum: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("scope = '*'", name="model_training_settings_scope_check"),
+        CheckConstraint(
+            "length(checksum) = 64", name="model_training_settings_checksum_check"
+        ),
+        CheckConstraint(
+            "parent_revision >= 0",
+            name="model_training_settings_parent_revision_check",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) >= 8", name="model_training_settings_reason_check"
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="model_training_settings_actor_check",
+        ),
+        UniqueConstraint(
+            "scope", "parent_revision", name="model_training_settings_scope_parent_key"
+        ),
+    )
+
+
+class ModelTrainingSubmission(Base):
+    """One signed, committed Data + Declarative Recipe submission."""
+
+    __tablename__ = "model_training_submissions"
+
+    submission_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    ditto_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ditto_link_source: Mapped[str | None] = mapped_column(Text, nullable=True)
+    hf_repo: Mapped[str] = mapped_column(Text, nullable=False)
+    revision: Mapped[str] = mapped_column(Text, nullable=False)
+    manifest: Mapped[dict[str, object]] = mapped_column(_JSON_VARIANT, nullable=False)
+    manifest_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    recipe: Mapped[dict[str, object] | None] = mapped_column(_NULLABLE_JSON_VARIANT, nullable=True)
+    canonical_recipe_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    canonical_dataset_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    canonical_bundle_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    target_role: Mapped[str] = mapped_column(Text, nullable=False)
+    base_id: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    commitment_block: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    total_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    dataset_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    example_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stage_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_steps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    release_status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="private"
+    )
+    crowned_season: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    crowned_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    release_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    released_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    screening_detail: Mapped[dict[str, object] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    screening_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    screening_lease_until: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "length(hotkey) BETWEEN 1 AND 64", name="model_training_submissions_hotkey"
+        ),
+        CheckConstraint(
+            "length(hf_repo) BETWEEN 3 AND 200",
+            name="model_training_submissions_hf_repo",
+        ),
+        CheckConstraint(
+            "revision ~ '^[0-9a-f]{40}$'", name="model_training_submissions_revision"
+        ),
+        CheckConstraint(
+            "manifest_sha256 ~ '^[0-9a-f]{64}$'",
+            name="model_training_submissions_manifest_sha",
+        ),
+        CheckConstraint(
+            "target_role IN ('executor', 'cpm', 'docpointer', 'tools_head')",
+            name="model_training_submissions_role",
+        ),
+        CheckConstraint(
+            "kind IN ('recipe_data', 'recipe_data_weights')",
+            name="model_training_submissions_kind",
+        ),
+        CheckConstraint(
+            "status IN ('screening', 'queued', 'scored', 'rejected', 'superseded')",
+            name="model_training_submissions_status",
+        ),
+        CheckConstraint(
+            "release_status IN ('private', 'embargoed', 'released')",
+            name="model_training_submissions_release_status",
+        ),
+        CheckConstraint(
+            "commitment_block >= 0 AND total_bytes > 0 AND dataset_bytes > 0 AND screening_attempts >= 0",
+            name="model_training_submissions_counts",
+        ),
+        CheckConstraint(
+            "(status = 'rejected') = (reject_reason IS NOT NULL)",
+            name="model_training_submissions_rejected",
+        ),
+        CheckConstraint(
+            "status IN ('screening', 'rejected') OR canonical_bundle_sha256 IS NOT NULL",
+            name="model_training_submissions_screened",
+        ),
+        CheckConstraint(
+            "(release_status = 'released') = (released_at IS NOT NULL)",
+            name="model_training_submissions_released_ts",
+        ),
+        Index("model_training_submissions_hotkey_idx", "hotkey", "created_at"),
+        Index("model_training_submissions_status_idx", "status", "created_at"),
+        Index("model_training_submissions_bundle_idx", "canonical_bundle_sha256"),
+        Index("model_training_submissions_manifest_idx", "manifest_sha256"),
+        Index("model_training_submissions_release_idx", "release_status", "release_at"),
+    )
+
+
+class ModelTrainingSeason(Base):
+    """One commit-then-open season of the ``model_training`` competition."""
+
+    __tablename__ = "model_training_seasons"
+
+    season: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    open_block: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    open_block_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    secret_commitment: Mapped[str] = mapped_column(Text, nullable=False)
+    seeds: Mapped[list[int]] = mapped_column(_JSON_VARIANT, nullable=False)
+    bench_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    training_score_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    king_submission_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True), nullable=True
+    )
+    king_scores: Mapped[dict[str, float]] = mapped_column(
+        _JSON_VARIANT, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    gpu_sku: Mapped[str | None] = mapped_column(Text, nullable=True)
+    settings_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    opened_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    closes_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint("season >= 1", name="model_training_seasons_season"),
+        CheckConstraint(
+            "open_block_hash ~ '^0x[0-9a-f]{64}$'",
+            name="model_training_seasons_block_hash",
+        ),
+        CheckConstraint(
+            "secret_commitment ~ '^[0-9a-f]{64}$'",
+            name="model_training_seasons_secret_commitment",
+        ),
+        Index(
+            "model_training_seasons_open_key",
+            text("(closed_at IS NULL)"),
+            unique=True,
+            postgresql_where=text("closed_at IS NULL"),
+        ),
+    )
+
+
+class ModelTrainingRun(Base):
+    """One trusted GPU training+evaluation run (King reference or submission)."""
+
+    __tablename__ = "model_training_runs"
+
+    run_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    submission_id: Mapped[UUID | None] = mapped_column(
+        SaUUID(as_uuid=True),
+        nullable=True,
+    )
+    base_id: Mapped[str] = mapped_column(Text, nullable=False)
+    season: Mapped[int] = mapped_column(Integer, nullable=False)
+    training_score_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    public_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    holdout_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    paired_z: Mapped[float | None] = mapped_column(Float, nullable=True)
+    kl_tok: Mapped[float | None] = mapped_column(Float, nullable=True)
+    recitation_share: Mapped[float | None] = mapped_column(Float, nullable=True)
+    merged_weights_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    components: Mapped[dict[str, object] | None] = mapped_column(_NULLABLE_JSON_VARIANT, nullable=True)
+    per_seed: Mapped[list[dict[str, object]] | None] = mapped_column(_NULLABLE_JSON_VARIANT, nullable=True)
+    scorer_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    scorer_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gpu_sku: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    lease_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    started_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    fault: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('submission', 'reference')", name="model_training_runs_kind"
+        ),
+        CheckConstraint(
+            "(kind = 'submission') = (submission_id IS NOT NULL)",
+            name="model_training_runs_kind_submission",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'leased', 'scored', 'failed', 'abandoned')",
+            name="model_training_runs_status",
+        ),
+        CheckConstraint(
+            "(status = 'scored') = (score IS NOT NULL)",
+            name="model_training_runs_scored",
+        ),
+        CheckConstraint(
+            "(status = 'leased') = (lease_id IS NOT NULL)",
+            name="model_training_runs_leased",
+        ),
+        CheckConstraint(
+            "(lease_id IS NULL) = (lease_expires_at IS NULL)",
+            name="model_training_runs_lease_expiry",
+        ),
+        CheckConstraint(
+            "(status IN ('scored', 'failed', 'abandoned')) = (finished_at IS NOT NULL)",
+            name="model_training_runs_finished",
+        ),
+        CheckConstraint("attempts >= 0", name="model_training_runs_attempts"),
+        Index(
+            "model_training_runs_open_submission_key",
+            "submission_id",
+            "season",
+            unique=True,
+            postgresql_where=text(
+                "submission_id IS NOT NULL AND status IN ('queued', 'leased')"
+            ),
+        ),
+        Index(
+            "model_training_runs_open_reference_key",
+            "season",
+            "base_id",
+            unique=True,
+            postgresql_where=text(
+                "kind = 'reference' AND status IN ('queued', 'leased')"
+            ),
+        ),
+        Index("model_training_runs_season_status_idx", "season", "status", "created_at"),
+    )
+
+
+class ModelTrainingCreditCharge(Base):
+    """Idempotent Ditto Credits admission fee record for a training submission."""
+
+    __tablename__ = "model_training_credit_charges"
+
+    charge_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), primary_key=True)
+    submission_id: Mapped[UUID] = mapped_column(
+        SaUUID(as_uuid=True),
+        nullable=False,
+    )
+    hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    ditto_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    link_source: Mapped[str] = mapped_column(Text, nullable=False)
+    amount_microusd: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
+    external_receipt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "idempotency_key", name="model_training_credit_charges_idem_key"
+        ),
+        CheckConstraint(
+            "amount_microusd >= 0", name="model_training_credit_charges_amount"
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'charged', 'refund_pending', 'refunded', 'failed', 'uncertain')",
+            name="model_training_credit_charges_status",
+        ),
+        Index(
+            "model_training_credit_charges_submission_idx",
+            "submission_id",
+            "created_at",
+        ),
+    )
+
+
+class ModelTrainingScorerHeartbeat(Base):
+    """Latest poll from each trusted model_training GPU trainer/scorer."""
+
+    __tablename__ = "model_training_scorer_heartbeats"
+
+    scorer_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    scorer_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gpu_sku: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_poll: Mapped[str] = mapped_column(Text, nullable=False)
+    first_seen_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ModelTrainingOperatorAction(Base):
+    """Append-only operator audit trail for ``model_training`` actions."""
+
+    __tablename__ = "model_training_operator_actions"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    subject: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    detail: Mapped[dict[str, object]] = mapped_column(
+        _JSON_VARIANT, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('rotate_season', 'rescore', 'reject', 'crown')",
+            name="model_training_operator_actions_action",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) >= 8",
+            name="model_training_operator_actions_reason",
+        ),
+        CheckConstraint(
+            "length(trim(actor)) BETWEEN 1 AND 120",
+            name="model_training_operator_actions_actor",
+        ),
+        Index("model_training_operator_actions_subject_idx", "subject", "created_at"),
+    )

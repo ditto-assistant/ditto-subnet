@@ -101,6 +101,7 @@ from ditto.api_server.endpoints import (
     admin_lease_revocations_router,
     admin_miner_fees_router,
     admin_model_context_router,
+    admin_model_training_router,
     admin_outlier_escalation_router,
     admin_owner_router,
     admin_provider_outages_router,
@@ -156,6 +157,8 @@ from ditto.api_server.endpoints import (
     miner_seed_billing_router,
     model_context_router,
     model_context_scorer_router,
+    model_training_router,
+    model_training_scorer_router,
     name_claims_router,
     public_dueling_router,
     public_first_seen_router,
@@ -233,6 +236,7 @@ from ditto.api_server.middleware.public_read_admission import (
 )
 from ditto.api_server.miner_avatar import MAX_AVATAR_BYTES
 from ditto.api_server.model_context_competition import ModelContextLoop
+from ditto.api_server.model_training_competition import ModelTrainingLoop
 from ditto.api_server.no_store import NoStoreMiddleware
 from ditto.api_server.outage_sweep import OutageVoidSweeper
 from ditto.api_server.payment_verifier import create_payment_verifier
@@ -644,6 +648,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             if run_background_tasks:
                 await model_context_loop.start()
                 app.state.model_context_loop = model_context_loop
+            model_training_loop = ModelTrainingLoop(
+                session_factory=app.state.session_maker,
+                get_finalized_head=lambda: app.state.chain.get_finalized_block(),
+            )
+            stack.push_async_callback(model_training_loop.aclose)
+            if run_background_tasks:
+                await model_training_loop.start()
+                app.state.model_training_loop = model_training_loop
             emission_collector = SourceEmissionCollector(
                 app_state=app.state,
                 session_maker=app.state.session_maker,
@@ -959,6 +971,8 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(generator_scorer_router, prefix="/api/v1")
     app.include_router(model_context_router, prefix="/api/v1")
     app.include_router(model_context_scorer_router, prefix="/api/v1")
+    app.include_router(model_training_router, prefix="/api/v1")
+    app.include_router(model_training_scorer_router, prefix="/api/v1")
     app.include_router(retrieval_router, prefix="/api/v1")
     app.include_router(validator_router, prefix="/api/v1")
     app.include_router(validator_private_dataset.router, prefix="/api/v1")
@@ -985,6 +999,7 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_scoring_lease_settings_router, prefix="/api/v1")
     app.include_router(admin_generator_competition_router, prefix="/api/v1")
     app.include_router(admin_model_context_router, prefix="/api/v1")
+    app.include_router(admin_model_training_router, prefix="/api/v1")
     app.include_router(admin_generator_rounds_router, prefix="/api/v1")
     app.include_router(admin_dueling_router, prefix="/api/v1")
     app.include_router(admin_ditto_links_router, prefix="/api/v1")

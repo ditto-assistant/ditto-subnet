@@ -765,6 +765,16 @@ describe('Backroom MCP tools', () => {
         'get_model_context_board',
         'get_model_context_scorer',
         'rotate_model_context_season',
+        'get_model_training_settings',
+        'set_model_training_settings',
+        'list_model_training_submissions',
+        'get_model_training_submission',
+        'get_model_training_run',
+        'rescore_model_training_submission',
+        'reject_model_training_submission',
+        'get_model_training_board',
+        'get_model_training_scorer',
+        'rotate_model_training_season',
         'get_ath_review',
         'search_ath_precedents',
         'get_benchmark_contract_refresh',
@@ -1284,7 +1294,9 @@ describe('Backroom MCP tools', () => {
     // prepare_github_issue, prepare_pr_review_request, record_watcher_event,
     // list_watcher_events; one-line summaries, format-hint inputs, detail in
     // tool help) add ~5,100 bytes; keep ~0.5 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(275_300)
+    // The ten model_training operator tools (Data + Methodology + Weights
+    // competition, shadow) add ~8,800 bytes including whole-policy settings.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(285_000)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
@@ -1362,7 +1374,8 @@ describe('Backroom MCP tools', () => {
       // The two one-line SN117 gamma-route summaries measure 32,474; keep ~200 chars.
       // The one-line SN-531 API saturation summary measures 32,684; keep ~200 chars.
       // The six one-line subnet-watcher summaries add ~530 chars; keep ~200 chars.
-      33_450,
+      // The ten one-line model_training summaries add ~780 chars; keep ~200 chars.
+      34_400,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
     expect(

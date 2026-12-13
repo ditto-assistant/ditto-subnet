@@ -38,6 +38,7 @@ from ditto.api_server.embedding import (
 )
 from ditto.api_server.errors import ApiServerConfigError
 from ditto.api_server.github_link import GithubLinkConfig
+from ditto.api_server.model_training_competition import DittoTrainingCreditsConfig
 from ditto.api_server.pricing import PricingConfig, parse_pricing_config_from_env
 from ditto.api_server.private_benchmark_preparation import (
     PrivatePreparationConfig,
@@ -515,6 +516,17 @@ class ApiServerConfig:
     """Bearer token the trusted CPM (model_context) scorer presents to lease
     runs and post results (``DITTO_MODEL_CONTEXT_SCORER_TOKEN``). Unset
     disables the scorer endpoints (503). Never logged."""
+
+    model_training_scorer_token: str | None = None
+    """Bearer token the trusted model_training GPU trainer/scorer presents to
+    lease runs and post results (``DITTO_MODEL_TRAINING_SCORER_TOKEN``). Unset
+    disables the scorer endpoints (503). Never logged."""
+
+    model_training_credits: DittoTrainingCreditsConfig = field(
+        default_factory=DittoTrainingCreditsConfig
+    )
+    """Live Ditto Credits admission fee billing adapter for model_training
+    (off by default; fails closed when unconfigured)."""
 
     ditto_link: DittoLinkConfig = field(
         default_factory=lambda: DittoLinkConfig(
@@ -1085,6 +1097,10 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         model_context_scorer_token=(
             os.environ.get("DITTO_MODEL_CONTEXT_SCORER_TOKEN") or None
         ),
+        model_training_scorer_token=(
+            os.environ.get("DITTO_MODEL_TRAINING_SCORER_TOKEN") or None
+        ),
+        model_training_credits=parse_model_training_credits_config_from_env(),
         ditto_link=parse_ditto_link_config_from_env(),
         github_link=parse_github_link_config_from_env(),
         bounty_live_funding_enabled=(
@@ -1244,6 +1260,37 @@ def parse_bounty_credits_config_from_env() -> DittoBountyCreditsConfig:
     )
 
 
+def parse_model_training_credits_config_from_env() -> DittoTrainingCreditsConfig:
+    """``DITTO_MODEL_TRAINING_CREDITS_*``: live Ditto Credits admission fee billing."""
+    enabled = (
+        os.environ.get("DITTO_MODEL_TRAINING_CREDITS_ENABLED", "false").strip().lower()
+        in _TRUTHY
+    )
+    try:
+        timeout_seconds = float(
+            os.environ.get("DITTO_MODEL_TRAINING_CREDITS_TIMEOUT_SECONDS", "10")
+        )
+    except ValueError as error:
+        raise ApiServerConfigError(
+            "DITTO_MODEL_TRAINING_CREDITS_TIMEOUT_SECONDS must be numeric"
+        ) from error
+    charge_url = (
+        os.environ.get("DITTO_MODEL_TRAINING_CREDITS_CHARGE_URL", "")
+        .strip()
+        .rstrip("/")
+        or None
+    )
+    api_token = (
+        os.environ.get("DITTO_MODEL_TRAINING_CREDITS_API_TOKEN", "").strip() or None
+    )
+    return DittoTrainingCreditsConfig(
+        enabled=enabled,
+        charge_url=charge_url,
+        api_token=api_token,
+        timeout_seconds=timeout_seconds,
+    )
+
+
 def check_bounty_credits_config(config: DittoBountyCreditsConfig) -> None:
     if config.grant_url is not None:
         try:
@@ -1342,6 +1389,13 @@ def check_config(config: ApiServerConfig) -> None:
     ):
         raise ApiServerConfigError(
             "DITTO_MODEL_CONTEXT_SCORER_TOKEN must be at least 32 characters"
+        )
+    if (
+        config.model_training_scorer_token is not None
+        and len(config.model_training_scorer_token) < 32
+    ):
+        raise ApiServerConfigError(
+            "DITTO_MODEL_TRAINING_SCORER_TOKEN must be at least 32 characters"
         )
     names = config.validator_names
     if (names.url is None) != (names.api_key is None):
