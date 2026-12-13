@@ -4781,6 +4781,14 @@ class Score(Base):
     encoded. Persisted so the exposed ledger is self-verifying. Nullable for rows
     written before the ledger migration."""
 
+    payout_signature: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """The validator's optional payout receipt (#2661), hex sr25519 over
+    ``ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:``
+    ``{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``. Verified at submit against
+    the agent's miner hotkey, ``n`` and the configured netuid, then served on the
+    ledger proof. ``NULL`` for validators before heartbeat protocol 37 and for
+    every row written before the column existed."""
+
     seed: Mapped[int] = mapped_column(BigInteger, nullable=False)
     """Dataset seed used for the run (anti-overfit reproducibility)."""
 

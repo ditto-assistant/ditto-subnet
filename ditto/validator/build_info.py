@@ -180,7 +180,17 @@ from ditto import __version__
 # additive field and pays every slot in full -- a different vector -- so
 # Platform withholds it until every recently-live weight setter reports v36+.
 # Heartbeat signing bytes are unchanged.
-HEARTBEAT_PROTOCOL_VERSION = 36
+# v37 signs a payout receipt with every score (#2661): an additional
+# ``SubmitScoreRequest.payout_signature`` over ``ditto-score-payout:v1:{netuid}:
+# {validator_hotkey}:{agent_id}:{ticket_deadline}:{run_id}:{miner_hotkey}:{n}``,
+# binding the hotkey the score pays and the case count it scored. The score
+# signature and its bytes are unchanged, so every deployed reader still verifies
+# it, and a v36 validator that sends no receipt is still accepted. Readers enforce
+# receipts only from ``MIN_PAYOUT_RECEIPT_BENCH_VERSION`` (shipped unset), which
+# an honest fold always satisfies, so Platform gates nothing on v37; it reports
+# fleet readiness so the floor can be set once a version's scores all carry one.
+# Heartbeat signing bytes are unchanged.
+HEARTBEAT_PROTOCOL_VERSION = 37
 
 
 @dataclass(frozen=True)

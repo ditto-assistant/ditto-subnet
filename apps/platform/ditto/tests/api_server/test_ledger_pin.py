@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from ditto.api_server.ledger_pin import (
     LedgerPinMaterializer,
     build_pin_draft,
     canonical_entries,
+    ledger_digest,
     pin_expected_shares,
     response_from_pin,
 )
@@ -109,6 +111,43 @@ def _previous_pin(
         champion_agent_id=champion.agent_id,
         incumbent_agent_id=champion.agent_id,
     )
+
+
+class TestDigest:
+    def test_pin_with_pre_receipt_proofs_keeps_its_digest(self) -> None:
+        """#2661 adds ``n`` and ``payout_signature`` to each score proof.
+
+        A pin stored before them holds proofs without either key. Rehydrated
+        through the new model and re-canonicalized, it must reproduce the stored
+        JSON and digest byte for byte, or ``treasury_pin_from_context`` would
+        refuse every pre-receipt pin as a digest mismatch.
+        """
+        proof = {
+            "validator_hotkey": _VALIDATOR,
+            "run_id": "run",
+            "composite": 0.8,
+            "seed": 1,
+            "bench_version": 12,
+            "ticket_deadline": "2026-09-09T12:00:00Z",
+            "transcript_sha256": "cd" * 32,
+            "signature": "ab" * 64,
+        }
+        stored = canonical_entries([_entry(_HOTKEY_A, 0.8, first_seen=_NOW)])
+        stored[0]["score_proofs"] = [proof]
+        served = {"burn_share": 0.1}
+        digest = ledger_digest(stored, served)
+
+        rehydrated = [LedgerEntry.model_validate(item) for item in stored]
+        assert rehydrated[0].score_proofs[0].n is None
+        assert rehydrated[0].score_proofs[0].payout_signature is None
+        assert canonical_entries(rehydrated) == stored
+        assert ledger_digest(canonical_entries(rehydrated), served) == digest
+
+        with_receipt = deepcopy(stored)
+        with_receipt[0]["score_proofs"][0] |= {"n": 120, "payout_signature": "ef" * 64}
+        reparsed = [LedgerEntry.model_validate(item) for item in with_receipt]
+        assert canonical_entries(reparsed) == with_receipt
+        assert ledger_digest(with_receipt, served) != digest
 
 
 class TestBuildPinDraft:

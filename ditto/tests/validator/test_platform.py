@@ -35,6 +35,7 @@ from ditto.api_models.validator import (
 from ditto.tests.validator.test_v9_reward_projection import (
     _entry as _v9_confirmed_entry,
 )
+from ditto.validator import signing
 from ditto.validator.errors import (
     PlatformError,
     PlatformHeartbeatRequiredError,
@@ -47,6 +48,7 @@ from ditto.validator.signing import (
     ledger_signing_message,
     sign_coding_certification,
     sign_score,
+    sign_score_payout,
     transcript_signing_message,
 )
 
@@ -600,6 +602,7 @@ async def _get_ledger(payload: dict[str, Any]) -> LedgerResponse:
     config = SimpleNamespace(
         platform_api_url="https://platform.test",
         validator_hotkey=keypair.ss58_address,
+        netuid=118,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         return await PlatformClient(config, http, keypair).get_ledger()  # type: ignore[arg-type]
@@ -662,6 +665,77 @@ def _relabelled_bench_version(held: dict[str, Any]) -> None:
     held["bench_version"] = 11
     for proof in held["score_proofs"]:
         proof["bench_version"] = 11
+
+
+def _with_payout_receipts(entry: dict[str, Any], *, netuid: int) -> dict[str, Any]:
+    """Attach a valid payout receipt (#2661) to every proof of one entry."""
+    signers = {
+        kp.ss58_address: kp
+        for kp in (
+            bittensor.Keypair.create_from_uri(f"//PlatformLedger{i}") for i in range(3)
+        )
+    }
+    proofs = []
+    for proof in entry["score_proofs"]:
+        receipt = sign_score_payout(
+            signers[proof["validator_hotkey"]],
+            netuid=netuid,
+            validator_hotkey=proof["validator_hotkey"],
+            agent_id=UUID(str(entry["agent_id"])),
+            ticket_deadline=datetime.fromisoformat(proof["ticket_deadline"]),
+            run_id=proof["run_id"],
+            miner_hotkey=entry["miner_hotkey"],
+            n=entry["n"],
+        )
+        proofs.append({**proof, "n": entry["n"], "payout_signature": receipt})
+    return {**entry, "score_proofs": proofs}
+
+
+@pytest.mark.parametrize("served_netuid", [118, 1])
+async def test_enforced_payout_floor_uses_the_configured_netuid(
+    monkeypatch: pytest.MonkeyPatch, served_netuid: int
+) -> None:
+    """With the floor set, ``get_ledger`` checks every row, the provisional
+    incumbent included, against the validator's own configured netuid (118)."""
+    monkeypatch.setattr(signing, "MIN_PAYOUT_RECEIPT_BENCH_VERSION", 12)
+    payload = _provisional_ledger_payload(
+        _with_payout_receipts(_held(), netuid=served_netuid)
+    )
+    payload["entries"] = [
+        _with_payout_receipts(entry, netuid=served_netuid)
+        for entry in payload["entries"]
+    ]
+
+    if served_netuid == 118:
+        ledger = await _get_ledger(payload)
+        assert ledger.provisional_incumbent is not None
+        assert ledger.entries[0].score_proofs[0].payout_signature is not None
+    else:
+        with pytest.raises(PlatformError, match="score proof verification failed"):
+            await _get_ledger(payload)
+
+
+_THIEF = "5Thief" + "x" * 42
+
+
+async def test_enforced_payout_floor_rejects_a_rebound_miner_hotkey(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(signing, "MIN_PAYOUT_RECEIPT_BENCH_VERSION", 12)
+    payload = _provisional_ledger_payload(_with_payout_receipts(_held(), netuid=118))
+    payload["entries"] = [
+        _with_payout_receipts(entry, netuid=118) | {"miner_hotkey": _THIEF}
+        for entry in payload["entries"]
+    ]
+
+    with pytest.raises(PlatformError, match="score proof verification failed"):
+        await _get_ledger(payload)
+
+
+async def test_unset_payout_floor_accepts_a_ledger_without_receipts() -> None:
+    assert signing.MIN_PAYOUT_RECEIPT_BENCH_VERSION is None
+    ledger = await _get_ledger(_provisional_ledger_payload(_held()))
+    assert ledger.entries[0].score_proofs[0].payout_signature is None
 
 
 async def test_ledger_accepts_verified_provisional_incumbent() -> None:

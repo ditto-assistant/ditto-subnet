@@ -373,6 +373,25 @@ def _score_payload(
     }
 
 
+def _payout_signature(
+    agent_id: UUID,
+    run_id: str = "run_test_1",
+    *,
+    keypair: bittensor.Keypair = _KEYPAIR,
+    netuid: int,
+    miner_hotkey: str = _MINER_HOTKEY,
+    n: int = 30,
+    ticket_deadline: datetime = _TICKET_DEADLINE,
+) -> str:
+    """A payout receipt built literally, independent of the endpoint's builder."""
+    lease = ticket_deadline.astimezone(UTC).isoformat(timespec="microseconds")
+    message = (
+        f"ditto-score-payout:v1:{netuid}:{keypair.ss58_address}:{agent_id}:"
+        f"{lease}:{run_id}:{miner_hotkey}:{n}"
+    )
+    return keypair.sign(message.encode()).hex()
+
+
 def _v9_score_overrides() -> dict[str, Any]:
     vector_path = (
         Path(__file__).resolve().parents[6]
@@ -5076,6 +5095,172 @@ class TestSubmitScore:
         assert response.status_code == 409
         assert response.json()["error_code"] == ERROR_CODE_AGENT_NOT_EVALUATABLE
 
+    async def test_payout_receipt_is_verified_and_stored(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """#2661: a receipt binding this agent's miner, n and netuid is stored."""
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        await _seed_ticket(session_maker, agent_id)
+        receipt = _payout_signature(agent_id, netuid=app.state.config.chain.netuid)
+
+        response = await client.post(
+            f"/api/v1/validator/agent/{agent_id}/score",
+            json={**_score_payload(agent_id), "payout_signature": receipt},
+        )
+
+        assert response.status_code == 200, response.text
+        async with session_maker() as s:
+            score = await s.get(Score, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY))
+            assert score is not None
+            assert score.payout_signature == receipt
+
+    async def test_score_without_payout_receipt_is_still_accepted(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """A validator before protocol 37 sends no receipt and is not refused."""
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        await _seed_ticket(session_maker, agent_id)
+
+        response = await client.post(
+            f"/api/v1/validator/agent/{agent_id}/score",
+            json=_score_payload(agent_id),
+        )
+
+        assert response.status_code == 200, response.text
+        async with session_maker() as s:
+            score = await s.get(Score, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY))
+            assert score is not None
+            assert score.payout_signature is None
+
+    @pytest.mark.parametrize(
+        "mismatch",
+        [
+            {"miner_hotkey": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"},
+            {"n": 29},
+            {"netuid": 1},
+            {"run_id": "run_other"},
+            {"ticket_deadline": _TICKET_DEADLINE + timedelta(seconds=1)},
+            {"keypair": _KEYPAIRS[1]},
+        ],
+        ids=["miner_hotkey", "n", "netuid", "run_id", "lease", "signer"],
+    )
+    async def test_payout_receipt_mismatch_is_refused_without_a_write(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        mismatch: dict[str, Any],
+    ) -> None:
+        """A receipt that binds another miner, n, subnet, run, lease or signer
+        is a 401, like a bad score signature, and leaves the ticket open."""
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        await _seed_ticket(session_maker, agent_id)
+        fields: dict[str, Any] = {"netuid": app.state.config.chain.netuid}
+        fields |= mismatch
+        run_id = fields.pop("run_id", "run_test_1")
+        receipt = _payout_signature(agent_id, run_id, **fields)
+
+        response = await client.post(
+            f"/api/v1/validator/agent/{agent_id}/score",
+            json={**_score_payload(agent_id), "payout_signature": receipt},
+        )
+
+        assert response.status_code == 401, response.text
+        assert "payout receipt did not verify" in response.json()["message"]
+        async with session_maker() as s:
+            assert (
+                await s.get(Score, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY))
+                is None
+            )
+            ticket = await s.get(
+                ValidatorTicket, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+            assert ticket is not None
+            assert ticket.status != TicketStatus.SCORED
+
+    async def test_exact_retry_fills_a_missing_payout_receipt(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """The exact-retry guard compares the result, not the receipt bytes.
+
+        A valid receipt attests only fields the retry comparison already pins,
+        so a retry that adds one is the same result. A row first stored without
+        a receipt (a pre-protocol-37 submit retried after the upgrade) takes
+        it, so the payout floor will not later refuse an attested score. A
+        later retry without one leaves it, and a receipt that does not verify
+        is still refused on a retry, writing nothing.
+        """
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        await _seed_ticket(session_maker, agent_id)
+        netuid = app.state.config.chain.netuid
+        url = f"/api/v1/validator/agent/{agent_id}/score"
+        payload = _score_payload(agent_id)
+        receipt = _payout_signature(agent_id, netuid=netuid)
+
+        first = await client.post(url, json=payload)
+        assert first.status_code == 200, first.text
+
+        added = await client.post(url, json={**payload, "payout_signature": receipt})
+        assert added.status_code == 200, added.text
+        bare = await client.post(url, json=payload)
+        assert bare.status_code == 200, bare.text
+        forged = await client.post(
+            url,
+            json={
+                **payload,
+                "payout_signature": _payout_signature(agent_id, netuid=netuid, n=31),
+            },
+        )
+        assert forged.status_code == 401, forged.text
+        async with session_maker() as s:
+            score = await s.get(Score, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY))
+            assert score is not None
+            assert score.payout_signature == receipt
+
+    async def test_exact_retry_keeps_the_first_stored_payout_receipt(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        agent_id = await _seed_agent(session_maker, status=AgentStatus.EVALUATING)
+        _install_db(app, session_maker)
+        _install_chain(app)
+        await _seed_ticket(session_maker, agent_id)
+        netuid = app.state.config.chain.netuid
+        url = f"/api/v1/validator/agent/{agent_id}/score"
+        payload = _score_payload(agent_id)
+        stored = _payout_signature(agent_id, netuid=netuid)
+        resigned = _payout_signature(agent_id, netuid=netuid)
+        assert resigned != stored
+
+        first = await client.post(url, json={**payload, "payout_signature": stored})
+        assert first.status_code == 200, first.text
+        for retry_body in (payload, {**payload, "payout_signature": resigned}):
+            retry = await client.post(url, json=retry_body)
+            assert retry.status_code == 200, retry.text
+        async with session_maker() as s:
+            score = await s.get(Score, (agent_id, _BENCH_VERSION, _VALIDATOR_HOTKEY))
+            assert score is not None
+            assert score.payout_signature == stored
+
 
 _MINER_B = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
 
@@ -6541,6 +6726,56 @@ class TestTop5ConfirmationLane:
         assert ticket.purpose == TicketPurpose.CONTINUAL_RETEST
         assert ticket.purpose_revision == 1
         assert ticket.legacy_completion_allowed is False
+
+    async def test_refuses_a_payout_receipt_it_would_not_store(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """#2661: a payout receipt belongs to the canonical /score submission.
+
+        This route neither verifies nor stores one, so a confirmation carrying
+        one is refused before any write instead of silently dropping it; the
+        same confirmation without it is accepted.
+        """
+        from ditto.api_server.crn import champion_anchored_seeds
+
+        agent_ids = await _seed_top5_emission_set(session_maker)
+        champion, member = agent_ids[0], agent_ids[5]
+        deadline = datetime.now(UTC) + timedelta(minutes=30)
+        await _seed_ticket(
+            session_maker,
+            member,
+            deadline=deadline,
+            purpose=TicketPurpose.LEGACY_UNCLASSIFIED,
+            purpose_revision=0,
+            legacy_completion_allowed=True,
+        )
+        _install_db(app, session_maker)
+        _install_chain_with_block(app, block_number=0)
+        seeds = list(
+            champion_anchored_seeds(champion, version=_BENCH_VERSION, max_seeds=16)[:2]
+        )
+        url = f"/api/v1/validator/agent/{member}/top5-confirmation-score"
+        payload = _top5_score_payload(
+            member, deadline=deadline, seeds=seeds, composites=[0.81, 0.83]
+        )
+
+        refused = await client.post(
+            url, json={**payload, "payout_signature": "ab" * 64}
+        )
+        assert refused.status_code == 422, refused.text
+        assert "payout receipt" in refused.text
+        async with session_maker() as session:
+            ticket = await session.get(
+                ValidatorTicket, (member, _BENCH_VERSION, _VALIDATOR_HOTKEY)
+            )
+        assert ticket is not None
+        assert ticket.purpose == TicketPurpose.LEGACY_UNCLASSIFIED
+
+        accepted = await client.post(url, json=payload)
+        assert accepted.status_code == 200, accepted.text
 
     async def test_widened_cohort_admits_ranked_agents_below_the_emission_set(
         self,

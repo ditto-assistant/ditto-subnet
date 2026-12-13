@@ -1980,6 +1980,30 @@
             "minimum": 0.0,
             "type": "number"
           },
+          "n": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "payout_signature": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-fA-F]{128}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "run_id": {
             "type": "string"
           },
@@ -4709,6 +4733,30 @@
             "maximum": 1.0,
             "minimum": 0.0,
             "type": "number"
+          },
+          "n": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "payout_signature": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-fA-F]{128}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "run_id": {
             "type": "string"
@@ -8125,6 +8173,18 @@
         "anyOf": [
           {
             "$ref": "#/$defs/HarnessMemoryTelemetry"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "payout_signature": {
+        "anyOf": [
+          {
+            "pattern": "^[0-9a-fA-F]{128}$",
+            "type": "string"
           },
           {
             "type": "null"

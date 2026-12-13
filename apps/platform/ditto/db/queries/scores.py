@@ -293,6 +293,8 @@ class LedgerScoreProofRow:
     bench_version: int
     signature: str | None
     details: dict | None
+    n: int | None = None
+    payout_signature: str | None = None
 
 
 @dataclass(frozen=True)
@@ -938,6 +940,7 @@ async def upsert_score(
     n: int,
     generated_at: datetime,
     signature: str | None = None,
+    payout_signature: str | None = None,
     details: dict | None = None,
     model_usage: LeaseModelUsage | None = None,
     gate_evidence: dict | None = None,
@@ -966,6 +969,10 @@ async def upsert_score(
     signed ``details.dueling`` aggregates of *this* run, overwritten on every
     report like ``gate_evidence``.
 
+    ``payout_signature`` is *this* run's payout receipt (#2661), overwritten on
+    every report, ``None`` included: it binds the run's ``run_id`` and ``n``, so
+    a re-score without one must not keep serving the previous run's receipt.
+
     Raises:
         DbIntegrityError: Any constraint violation on ``scores`` (the FK to
             ``agents`` when ``agent_id`` is unknown, or a CHECK on a value
@@ -989,6 +996,7 @@ async def upsert_score(
                 n=n,
                 generated_at=generated_at,
                 signature=signature,
+                payout_signature=payout_signature,
                 details=details,
                 gate_evidence=gate_evidence,
                 dueling_season_id=dueling_season_id,
@@ -1012,6 +1020,7 @@ async def upsert_score(
         existing.n = n
         existing.generated_at = generated_at
         existing.signature = signature
+        existing.payout_signature = payout_signature
         existing.details = details
         existing.gate_evidence = gate_evidence
         existing.dueling_season_id = dueling_season_id
@@ -3380,6 +3389,27 @@ async def quorum_score_rows(
     return out
 
 
+async def payout_receipt_coverage(
+    session: AsyncSession, *, bench_version: int
+) -> tuple[int, int]:
+    """Count ``(score rows, rows with a payout receipt)`` at one bench version.
+
+    Every ``scores`` row is one validator's canonical-quorum receipt (top-5
+    confirmations live in their own tables), and each is served as a ledger
+    proof once its agent reaches quorum. A payout receipt (#2661) is stored only
+    after it verified at submit, so the second count is the receipts a reader
+    would find. Read-only; backs Backroom's rollout console.
+    """
+    total, with_receipt = (
+        await session.execute(
+            select(func.count(), func.count(Score.payout_signature)).where(
+                Score.bench_version == bench_version
+            )
+        )
+    ).one()
+    return int(total), int(with_receipt)
+
+
 async def quorum_ledger_proof_rows(
     session: AsyncSession,
     agent_ids: Sequence[UUID],
@@ -3438,6 +3468,8 @@ async def quorum_ledger_proof_rows(
             Score.seed,
             Score.bench_version,
             Score.signature,
+            Score.n,
+            Score.payout_signature,
             projected_details,
         )
         .select_from(Score)
@@ -3459,6 +3491,8 @@ async def quorum_ledger_proof_rows(
                 bench_version=row.bench_version,
                 signature=row.signature,
                 details=row.details,
+                n=row.n,
+                payout_signature=row.payout_signature,
             )
         )
     return out

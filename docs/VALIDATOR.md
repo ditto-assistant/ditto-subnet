@@ -879,6 +879,34 @@ The map is all-or-nothing. A key that is not a ledger entry, or a value outside
 serves it only after every recently-live weight setter reports protocol 36, and
 an empty map folds exactly as protocol 35.
 
+### Score payout receipts (protocol 37)
+
+A score signature binds the agent, lease, run, composite and seed, but not the
+hotkey the score pays or the number of cases it scored; the ledger serves
+`miner_hotkey` and `n` unsigned (#2661). From protocol 37 the validator signs a
+second, domain-separated receipt with every score and sends it as
+`SubmitScoreRequest.payout_signature`:
+
+    ditto-score-payout:v1:{netuid}:{validator_hotkey}:{agent_id}:{lease}:{run_id}:{miner_hotkey}:{n}
+
+`lease` is the ticket deadline formatted exactly as in the score signature. The
+score signature and its bytes do not change, so every deployed reader keeps
+verifying it. Platform verifies a receipt against the agent's miner hotkey, the
+report's `n` and its own netuid, refuses a mismatch with a 401, and serves the
+receipt on each ledger `score_proofs[]` entry together with that proof's `n`.
+A submission without a receipt (an older validator) is accepted as before.
+
+Readers enforce receipts only from `MIN_PAYOUT_RECEIPT_BENCH_VERSION` in
+`ditto/validator/signing.py`, which ships unset. It is a code constant, not a
+served marker, so Platform cannot switch it off. A later release sets it to the
+first bench version whose canonical scores all carry receipts; from then on a
+row verifies only when every quorum proof carries a valid receipt for the served
+`miner_hotkey` and its own `n`, and the lower-median proof's `n` equals the
+served `n`. Proofs are never compared with each other on `n`. Until then the
+validator logs how many quorum proofs carry a valid receipt. Backroom's
+`get_benchmark_rollout_control` reports `payout_receipt_coverage` for the active
+bench version and whether every live scorer of it reports protocol 37.
+
 ### Continual retest seed budget
 
 Platform owns how many shared seeds the continual retest lane buys. Each round
