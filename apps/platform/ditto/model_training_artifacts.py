@@ -313,8 +313,20 @@ def _validate_example_for_method(
     obj: dict[str, Any], method: str, line_no: int
 ) -> None:
     if method == "sft":
+        msgs = obj.get("messages")
         has_messages = (
-            isinstance(obj.get("messages"), list) and len(obj["messages"]) >= 2
+            isinstance(msgs, list)
+            and len(msgs) >= 2
+            and all(
+                isinstance(m, dict)
+                and isinstance(m.get("role"), str)
+                and bool(m["role"].strip())
+                and (
+                    isinstance(m.get("content"), (str, list))
+                    or isinstance(m.get("tool_calls"), list)
+                )
+                for m in msgs
+            )
         )
         has_pair = isinstance(obj.get("prompt"), str) and isinstance(
             obj.get("completion"), str
@@ -322,7 +334,7 @@ def _validate_example_for_method(
         if not (has_messages or has_pair):
             raise ArtifactRejected(
                 "invalid_sft_example",
-                f"line {line_no}: SFT example needs 'messages' (>=2) "
+                f"line {line_no}: SFT example needs valid 'messages' (>=2) "
                 "or 'prompt'+'completion'",
             )
     elif method == "dpo":
@@ -379,8 +391,11 @@ def screen_local_bundle(
                     f"repository contains disallowed file {path!r}",
                 )
 
-    # Verify manifest file sizes and SHA-256 on disk.
+    # Verify manifest file types, sizes, and SHA-256 on disk.
+    allow_weights = manifest.kind == "recipe_data_weights"
+    manifest_paths: set[str] = set()
     for entry in manifest.files:
+        _check_allowed_file_path(entry.path, allow_weights=allow_weights)
         file_path = _safe_bundle_path(root, entry.path)
         if not file_path.is_file():
             raise ArtifactRejected("missing_file", f"{entry.path!r} not found")
@@ -395,7 +410,13 @@ def screen_local_bundle(
                 "file_sha256_mismatch",
                 f"{entry.path!r}: expected {entry.sha256}, got {digest}",
             )
+        manifest_paths.add(entry.path)
 
+    if manifest.recipe_file not in manifest_paths:
+        raise ArtifactRejected(
+            "recipe_not_in_manifest",
+            f"recipe_file {manifest.recipe_file!r} is not listed in manifest.files",
+        )
     recipe_path = _safe_bundle_path(root, manifest.recipe_file)
     recipe, canonical_recipe_sha = parse_and_validate_recipe(
         recipe_path.read_bytes(),

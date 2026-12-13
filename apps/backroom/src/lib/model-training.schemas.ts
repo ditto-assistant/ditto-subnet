@@ -91,11 +91,11 @@ export const modelTrainingSettingsSchema = z
       })
     }
     const shareSum = s.rank_shares.reduce((acc, v) => acc + v, 0)
-    if (Math.abs(shareSum - 1.0) > 1e-6) {
+    if (shareSum <= 0.0 || shareSum > 1.0 + 1e-9) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['rank_shares'],
-        message: `rank_shares must sum to 1.0 (got ${shareSum})`,
+        message: `rank_shares must sum to a value in (0, 1] (got ${shareSum})`,
       })
     }
     if (s.admission_fee_mode === 'ditto_credits') {

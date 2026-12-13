@@ -37009,7 +37009,7 @@ export interface components {
              * Action
              * @enum {string}
              */
-            action: "rotate_season" | "rescore" | "reject" | "crown";
+            action: "rotate_season" | "rescore" | "reject";
             /** Actor */
             actor: string;
             /**

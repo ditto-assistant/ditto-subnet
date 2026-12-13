@@ -325,16 +325,24 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
             f"manifest recipe_file {recipe_file!r} must be listed in manifest files"
         )
     recipe_path = _safe_bundle_path(root, recipe_file)
-    recipe = json.loads(recipe_path.read_text(encoding="utf-8"))
-    if recipe.get("schema") != RECIPE_SCHEMA:
-        raise ModelTrainingError(f"unexpected recipe schema {recipe.get('schema')!r}")
-    stages = recipe.get("stages") or []
-    if not (1 <= len(stages) <= 8):
+    try:
+        recipe = json.loads(recipe_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ModelTrainingError(
+            f"invalid recipe JSON in {recipe_file!r}: {exc}"
+        ) from exc
+    if not isinstance(recipe, dict) or recipe.get("schema") != RECIPE_SCHEMA:
+        got_schema = recipe.get("schema") if isinstance(recipe, dict) else None
+        raise ModelTrainingError(f"unexpected recipe schema {got_schema!r}")
+    stages = recipe.get("stages")
+    if not isinstance(stages, list) or not (1 <= len(stages) <= 8):
         raise ModelTrainingError("recipe must have 1-8 stages")
 
     total_examples = 0
     ex_hashes: set[str] = set()
-    for st in stages:
+    for idx, st in enumerate(stages):
+        if not isinstance(st, dict):
+            raise ModelTrainingError(f"stage {idx} must be a JSON object")
         method = st.get("method")
         if method not in ALLOWED_METHODS:
             raise ModelTrainingError(f"unsupported stage method {method!r}")
@@ -344,24 +352,32 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
                 f"stage dataset_file {ds_rel!r} must be listed in manifest files"
             )
         ds_path = _safe_bundle_path(root, ds_rel)
-        with ds_path.open("r", encoding="utf-8") as fh:
-            for line_no, raw_line in enumerate(fh, start=1):
-                line = raw_line.strip()
-                if not line:
-                    continue
-                obj = json.loads(line)
-                if not isinstance(obj, dict):
-                    raise ModelTrainingError(
-                        f"{ds_rel}:{line_no}: expected JSON object"
-                    )
-                total_examples += 1
-                ex_hashes.add(
-                    hashlib.sha256(
-                        json.dumps(obj, sort_keys=True, separators=(",", ":")).encode(
-                            "utf-8"
+        try:
+            with ds_path.open("r", encoding="utf-8") as fh:
+                for line_no, raw_line in enumerate(fh, start=1):
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise ModelTrainingError(
+                            f"{ds_rel}:{line_no}: invalid JSON: {exc}"
+                        ) from exc
+                    if not isinstance(obj, dict):
+                        raise ModelTrainingError(
+                            f"{ds_rel}:{line_no}: expected JSON object"
                         )
-                    ).hexdigest()
-                )
+                    total_examples += 1
+                    ex_hashes.add(
+                        hashlib.sha256(
+                            json.dumps(
+                                obj, sort_keys=True, separators=(",", ":")
+                            ).encode("utf-8")
+                        ).hexdigest()
+                    )
+        except UnicodeDecodeError as exc:
+            raise ModelTrainingError(f"{ds_rel}: invalid UTF-8: {exc}") from exc
     if total_examples == 0:
         raise ModelTrainingError("dataset contains 0 examples")
     ds_h = hashlib.sha256()

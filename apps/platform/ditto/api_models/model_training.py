@@ -89,8 +89,7 @@ HF_REPO_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0
 ROTATE_SEASON_CONFIRMATION = "ROTATE MODEL TRAINING SEASON"
 RESCORE_SUBMISSION_CONFIRMATION = "RESCORE MODEL TRAINING SUBMISSION"
 REJECT_SUBMISSION_CONFIRMATION = "REJECT MODEL TRAINING SUBMISSION"
-CROWN_SUBMISSION_CONFIRMATION = "CROWN MODEL TRAINING SUBMISSION"
-OperatorAction = Literal["rotate_season", "rescore", "reject", "crown"]
+OperatorAction = Literal["rotate_season", "rescore", "reject"]
 
 
 def signature_payload(
@@ -497,6 +496,14 @@ class ModelTrainingSubmissionRequest(BaseModel):
     hf_repo: Annotated[str, Field(pattern=HF_REPO_PATTERN)]
     revision: Annotated[str, Field(pattern=_REVISION)]
     manifest_raw: Annotated[str, Field(min_length=2, max_length=MAX_MANIFEST_BYTES)]
+
+    @field_validator("manifest_raw")
+    @classmethod
+    def _manifest_raw_byte_bound(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > MAX_MANIFEST_BYTES:
+            raise ValueError("manifest_raw exceeds MAX_MANIFEST_BYTES bytes")
+        return value
+
     manifest_sha256: Annotated[str, Field(pattern=_SHA256)]
     ts: Annotated[int, Field(ge=1)]
     nonce: UUID
