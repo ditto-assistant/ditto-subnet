@@ -224,6 +224,9 @@ class AdminRecordBuybackReceiptRequest(BaseModel):
     note: Annotated[str, Field(min_length=4)]
     actor: Annotated[str, Field(min_length=1, max_length=120)] = "admin_api"
     confirmation: Annotated[str, Field(min_length=1, max_length=200)]
+    verify_on_chain: bool = False
+    """When True, independently verify the finalized burn/recycle extrinsic on Finney
+    before appending the immutable receipt."""
 
 
 class PublicSubmissionFeeBuybackReceiptView(BaseModel):

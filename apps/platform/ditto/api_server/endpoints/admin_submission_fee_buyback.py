@@ -33,6 +33,7 @@ from ditto.api_server.submission_fee_buyback import (
     public_receipt_view,
     receipt_view,
     revision_view,
+    verify_buyback_receipt_on_chain,
 )
 
 admin_router = APIRouter(prefix="/admin/submission-fee-buyback", tags=["admin"])
@@ -177,6 +178,7 @@ async def preview_submission_fee_buyback_sweep(
 )
 async def record_submission_fee_buyback_receipt(
     payload: AdminRecordBuybackReceiptRequest,
+    request: Request,
     _admin: AdminDep,
     session: SessionDep,
 ) -> SubmissionFeeBuybackReceiptView:
@@ -189,6 +191,12 @@ async def record_submission_fee_buyback_receipt(
         raise HTTPException(
             status_code=409,
             detail=f"confirmation must be exactly {expected_phrase!r}",
+        )
+
+    if payload.verify_on_chain:
+        await verify_buyback_receipt_on_chain(
+            getattr(request.app.state, "chain", None),
+            payload,
         )
 
     latest = await latest_buyback_revision(session)

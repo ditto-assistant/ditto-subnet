@@ -17403,6 +17403,11 @@ export interface components {
              * @default 118
              */
             target_netuid: number;
+            /**
+             * Verify On Chain
+             * @default false
+             */
+            verify_on_chain: boolean;
         };
         /**
          * AdminReinstatementRetryBudget

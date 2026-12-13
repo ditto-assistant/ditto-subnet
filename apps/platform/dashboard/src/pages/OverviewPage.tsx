@@ -17,6 +17,7 @@ import { CrownHistory } from "../components/board/CrownHistory";
 import { LeaderboardBlock } from "../components/board/LeaderboardBlock";
 import { leaderboardStore } from "../components/board/leaderboard-data";
 import { GeneratorOverviewCard } from "../components/generators/GeneratorOverviewCard";
+import { BuybackOverviewCard } from "../components/overview/BuybackOverviewCard";
 import { ChampionBox } from "../components/overview/ChampionBox";
 import { HarnessComparison } from "../components/overview/HarnessComparison";
 import { SnapshotLedger } from "../components/overview/SnapshotLedger";
@@ -83,6 +84,7 @@ export function OverviewPage(
         >
           <HarnessComparison store={store} />
           <GeneratorOverviewCard epoch={epoch} />
+          <BuybackOverviewCard />
         </aside>
         <div
           class="overview-main"
