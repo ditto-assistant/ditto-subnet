@@ -1080,7 +1080,8 @@ def _stub_bittensor_chain(
         get_block=lambda block_hash: blocks_by_hash[block_hash],
     )
     chain = BittensorBuybackChain.__new__(BittensorBuybackChain)
-    chain._subtensor = SimpleNamespace(substrate=substrate)
+    subtensor_stub: Any = SimpleNamespace(substrate=substrate)
+    chain._subtensor = subtensor_stub
     chain._wallet = None
     return chain
 
