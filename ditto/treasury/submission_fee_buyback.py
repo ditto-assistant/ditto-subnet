@@ -1084,6 +1084,13 @@ def _persist_receipt(receipt_dir: Path, receipt: BuybackReceipt) -> Path:
     return path
 
 
+def _pending_buy_path(receipt_dir: Path, buy_proof: StakeBuyProof) -> Path:
+    return (
+        receipt_dir
+        / f"pending-buy-{buy_proof.block_number}-{buy_proof.extrinsic_index}.json"
+    )
+
+
 def _persist_pending_buy(
     receipt_dir: Path,
     *,
@@ -1094,10 +1101,7 @@ def _persist_pending_buy(
     note: str | None,
     burn_attempt: dict[str, Any] | None = None,
 ) -> Path:
-    path = (
-        receipt_dir
-        / f"pending-buy-{buy_proof.block_number}-{buy_proof.extrinsic_index}.json"
-    )
+    path = _pending_buy_path(receipt_dir, buy_proof)
     _atomic_write_json(
         path,
         {
@@ -1209,13 +1213,15 @@ def _execute_or_reconcile_pending_burn(
     alpha_rao: int,
     buy_block_number: int,
     period: int = BURN_EXTRINSIC_PERIOD,
+    _lock_held: bool = False,
 ) -> BurnExecutionProof:
     """Reconcile any prior burn attempt on finalized chain state before burning.
 
-    Caller must hold ``_acquire_pending_buy_lock(pending_buy_path)``. Before
-    broadcasting a burn/recycle extrinsic, persists a durable in-flight attempt
-    record bound to a finite mortal ``period``. On resume, scans finalized chain
-    events in bounded resumable chunks for a matching burn proof:
+    Serializes access via ``_acquire_pending_buy_lock(pending_buy_path)`` unless
+    the caller already holds the exclusive sidecar lock (``_lock_held=True``).
+    Before broadcasting a burn/recycle extrinsic, persists a durable in-flight
+    attempt record bound to a finite mortal ``period``. On resume, scans
+    finalized chain events in bounded resumable chunks for a matching proof:
     - If found, returns the finalized proof without submitting a second burn.
     - If an in-flight attempt's mortality window has not yet finalized past
       ``expiry_block``, refuses to retry and preserves the pending file.
@@ -1223,6 +1229,21 @@ def _execute_or_reconcile_pending_burn(
       blocks (or no attempt has ever been started) does it record a new attempt
       and submit the extrinsic.
     """
+    if not _lock_held:
+        with _acquire_pending_buy_lock(pending_buy_path):
+            return _execute_or_reconcile_pending_burn(
+                chain=chain,
+                pending_buy_path=pending_buy_path,
+                burn_action=burn_action,
+                netuid=netuid,
+                executor_coldkey=executor_coldkey,
+                stake_hotkey=stake_hotkey,
+                alpha_rao=alpha_rao,
+                buy_block_number=buy_block_number,
+                period=period,
+                _lock_held=True,
+            )
+
     if not pending_buy_path.exists():
         raise BuybackChainError(
             f"pending buy file {pending_buy_path} was already completed or removed"
@@ -1485,15 +1506,16 @@ def run_buyback_sweep(
             mev_protection=mev_protection,
         )
         buy_proof_dict = asdict(buy_proof)
-        pending_buy_path = _persist_pending_buy(
-            receipt_dir,
-            buy_proof=buy_proof,
-            burn_action=preview.burn_action,
-            policy_revision=preview.policy_revision,
-            actor=actor,
-            note=note,
-        )
+        pending_buy_path = _pending_buy_path(receipt_dir, buy_proof)
         with _acquire_pending_buy_lock(pending_buy_path):
+            _persist_pending_buy(
+                receipt_dir,
+                buy_proof=buy_proof,
+                burn_action=preview.burn_action,
+                policy_revision=preview.policy_revision,
+                actor=actor,
+                note=note,
+            )
             burn_proof = _execute_or_reconcile_pending_burn(
                 chain=chain,
                 pending_buy_path=pending_buy_path,
@@ -1503,6 +1525,7 @@ def run_buyback_sweep(
                 stake_hotkey=resolved_hotkey,
                 alpha_rao=buy_proof.alpha_acquired_rao,
                 buy_block_number=buy_proof.block_number,
+                _lock_held=True,
             )
             tao_spent_rao = buy_proof.tao_spent_rao
             execution_mode = "two_step"
@@ -1674,6 +1697,7 @@ def resume_pending_buy_file(
             stake_hotkey=stake_hotkey,
             alpha_rao=alpha_acquired_rao,
             buy_block_number=buy_block_number,
+            _lock_held=True,
         )
         final_note = (
             str(raw_note).strip()

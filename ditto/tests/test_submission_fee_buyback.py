@@ -770,7 +770,8 @@ def test_concurrent_resumes_cannot_submit_pending_burn_twice(tmp_path: Path) -> 
     t1.start()
     assert entered_burn.wait(timeout=5.0)
 
-    # Second concurrent resume must fail closed while the first holds the lock.
+    # Second concurrent resume must fail closed while the first holds the lock
+    # (via both resume_pending_buy_file and _execute_or_reconcile_pending_burn).
     with pytest.raises(BuybackChainError, match="already locked"):
         resume_pending_buy_file(
             platform=platform,
@@ -778,6 +779,19 @@ def test_concurrent_resumes_cannot_submit_pending_burn_twice(tmp_path: Path) -> 
             pending_buy_path=pending_path,
             receipt_dir=tmp_path,
             retry_delay_seconds=0.0,
+        )
+    from ditto.treasury.submission_fee_buyback import _execute_or_reconcile_pending_burn
+
+    with pytest.raises(BuybackChainError, match="already locked"):
+        _execute_or_reconcile_pending_burn(
+            chain=chain,
+            pending_buy_path=pending_path,
+            burn_action="burn_alpha",
+            netuid=118,
+            executor_coldkey=_DEPOSIT_CK,
+            stake_hotkey=_OWNER_HK,
+            alpha_rao=39_999_000_000,
+            buy_block_number=9_714_801,
         )
 
     release_burn.set()
