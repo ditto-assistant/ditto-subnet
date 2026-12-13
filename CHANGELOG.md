@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.537.0 (2026-12-13)
+
+### Bug Fixes
+
+- **platform**: Protect pinned oracle screened images from cleanup and fail closed
+  ([#3807](https://github.com/ditto-assistant/ditto-subnet/pull/3807),
+  [`4d5e594`](https://github.com/ditto-assistant/ditto-subnet/commit/4d5e594b6ab5837b02395341ccb85b96b090e9b6))
+
+### Features
+
+- **infra**: Upgrade fast-executor to gpu-l40s (g6e.xlarge) and deploy Executor v5.1
+  ([#3806](https://github.com/ditto-assistant/ditto-subnet/pull/3806),
+  [`c680753`](https://github.com/ditto-assistant/ditto-subnet/commit/c680753f9161a53825fb44b74439ed742558e6e0))
+
+
 ## v0.536.1 (2026-12-13)
 
 ### Bug Fixes
