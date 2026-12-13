@@ -179,6 +179,8 @@ export const WRITE_TOOL_NAMES = new Set([
   'record_bounty_evaluation',
   'decide_bounty_evaluation',
   'set_burn_settings',
+  'set_submission_fee_buyback',
+  'record_submission_fee_buyback_receipt',
   'set_gamma_route_settings',
   'set_clean_board_policy',
   'set_track_share_settings',

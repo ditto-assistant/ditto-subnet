@@ -1035,6 +1035,10 @@ describe('Backroom MCP tools', () => {
         'start_runtime_profile',
         'set_source_release_policy',
         'set_submission_cooldown',
+        'set_submission_fee_buyback',
+        'record_submission_fee_buyback_receipt',
+        'get_submission_fee_buyback',
+        'preview_submission_fee_buyback_sweep',
         'set_owner_submission_cooldown',
         'revoke_owner_submission_cooldown',
         'set_conversation_settings',
@@ -1295,8 +1299,9 @@ describe('Backroom MCP tools', () => {
     // list_watcher_events; one-line summaries, format-hint inputs, detail in
     // tool help) add ~5,100 bytes; keep ~0.5 KB.
     // The ten model_training operator tools (Data + Methodology + Weights
-    // competition, shadow) add ~8,800 bytes including whole-policy settings.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(285_000)
+    // competition, shadow) plus the four submission-fee buyback-and-burn tools
+    // (get, preview, set, record receipt) stay under 289,000 bytes.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(289_000)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener

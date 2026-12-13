@@ -170,6 +170,12 @@ from ditto.api_server.endpoints.admin_source_review_queue_slo import (
 from ditto.api_server.endpoints.admin_submission_deposit_address import (
     router as admin_submission_deposit_address_router,
 )
+from ditto.api_server.endpoints.admin_submission_fee_buyback import (
+    admin_router as admin_submission_fee_buyback_router,
+)
+from ditto.api_server.endpoints.admin_submission_fee_buyback import (
+    public_router as public_submission_fee_buyback_router,
+)
 from ditto.api_server.endpoints.admin_submission_settings import (
     router as admin_submission_settings_router,
 )
@@ -351,6 +357,8 @@ __all__ = [
     "admin_v13_private_generation_router",
     "admin_submission_settings_router",
     "admin_submission_deposit_address_router",
+    "admin_submission_fee_buyback_router",
+    "public_submission_fee_buyback_router",
     "admin_confirmation_score_voids_router",
     "admin_provider_outages_router",
     "admin_validation_retry_router",

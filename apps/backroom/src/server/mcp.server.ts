@@ -1,4 +1,15 @@
 import { fetchTreasuryFundingHistory, previewTreasuryFunding, recordTreasuryFunding } from './treasury-funding.service'
+import {
+  getSubmissionFeeBuybackInputSchema,
+  recordSubmissionFeeBuybackReceiptInputSchema,
+  setSubmissionFeeBuybackInputSchema,
+} from '../lib/submission-fee-buyback.schemas'
+import {
+  fetchSubmissionFeeBuyback,
+  fetchSubmissionFeeBuybackSweepPreview,
+  submitSubmissionFeeBuybackReceipt,
+  updateSubmissionFeeBuyback,
+} from './submission-fee-buyback.service'
 import { listReadmissionsInputSchema } from '../lib/readmission.schemas'
 import {
   contributorHotkeyInputSchema, githubAccountInputSchema, claPolicyReadInputSchema,
@@ -1143,6 +1154,14 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
     'Read DITTO_LINK_* config posture, active hotkey/coldkey link counts, and filtered active links; no secrets.',
   set_burn_settings:
     'Set burn/payout curve; an allocation owns burn once set. MOVES TAO. See tool help.',
+  get_submission_fee_buyback:
+    'Read submission-fee buyback-and-burn policy (% in bps), cumulative obligation and burn receipts.',
+  preview_submission_fee_buyback_sweep:
+    'Dry-run next SN118 submission-fee buyback-and-burn sweep; moves zero funds.',
+  set_submission_fee_buyback:
+    'Set SN118 submission-fee buyback-and-burn mode/bps/burn_action with CAS + confirmation. See help.',
+  record_submission_fee_buyback_receipt:
+    'Record an immutable on-chain submission-fee buyback-and-burn receipt (replay-protected). See help.',
   get_gamma_route:
     'SN118->SN117 gamma route: dry-run reserve, spend, share and unsigned signing requests.',
   set_gamma_route_settings:
@@ -4870,6 +4889,56 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('write', true),
     },
     async (input) => write(() => setBurnSettings(input, props.session.email)),
+  )
+
+  registerTool(
+    'get_submission_fee_buyback',
+    {
+      title: 'Get submission-fee buyback & burn policy',
+      description:
+        'Read the SN118 submission-fee buyback-and-burn policy (mode off|shadow|enforce, buyback_burn_bps 0..10000, burn_action burn_alpha|recycle_alpha, sweep bounds), live cumulative obligation accounting derived from verified miner upload & readmission fees, and recent on-chain burn receipts. History is opt-in via historyLimit (default 0). Requires backroom:read.',
+      inputSchema: getSubmissionFeeBuybackInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) => result(await fetchSubmissionFeeBuyback(input)),
+  )
+
+  registerTool(
+    'preview_submission_fee_buyback_sweep',
+    {
+      title: 'Preview submission-fee buyback & burn sweep',
+      description:
+        'Dry-run the next SN118 submission-fee buyback-and-burn sweep: returns pending obligation, bounded sweep_amount_rao, remaining obligation, and any blocker (mode off/shadow, zero bps, below min_sweep_rao). Moves zero funds. Requires backroom:read.',
+      inputSchema: z.object({}),
+      annotations: toolAnnotations('read'),
+    },
+    async () => result(await fetchSubmissionFeeBuybackSweepPreview()),
+  )
+
+  registerTool(
+    'set_submission_fee_buyback',
+    {
+      title: 'Set submission-fee buyback & burn policy',
+      description:
+        'Append one CAS-guarded revision of the SN118 submission-fee buyback-and-burn policy (mode off|shadow|enforce, buyback_burn_bps 0..10000 where 5000 = 50%, burn_action burn_alpha|recycle_alpha, include_readmissions, sweep bounds, slippage cap). Requires expectedRevision from get_submission_fee_buyback, an operator reason (>=8 chars), and exact confirmation "SET SUBMISSION FEE BUYBACK <MODE> <BPS>BPS <BURN_ACTION> READMISSIONS:<ON|OFF>". Custody signing remains separate. Requires backroom:write.',
+      inputSchema: setSubmissionFeeBuybackInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) =>
+      write(() => updateSubmissionFeeBuyback(props.session.email, input)),
+  )
+
+  registerTool(
+    'record_submission_fee_buyback_receipt',
+    {
+      title: 'Record submission-fee buyback & burn receipt',
+      description:
+        'Record one immutable on-chain receipt after executing an SN118 submission-fee buyback and burn_alpha/recycle_alpha extrinsic. Replay-protected by (block_hash, extrinsic_index). Requires exact confirmation "RECORD SUBMISSION FEE BUYBACK RECEIPT <taoSpentRao> <alphaBurnedRao> <blockNumber>". Requires backroom:write.',
+      inputSchema: recordSubmissionFeeBuybackReceiptInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) =>
+      write(() => submitSubmissionFeeBuybackReceipt(props.session.email, input)),
   )
 
   registerTool(

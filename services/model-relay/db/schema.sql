@@ -1368,6 +1368,18 @@ CREATE FUNCTION public.stamp_review_deadline_activation_created_at() RETURNS tri
 
 
 --
+-- Name: submission_fee_buyback_execution_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.submission_fee_buyback_execution_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+        BEGIN
+            RAISE EXCEPTION 'submission fee buyback executions are append-only';
+        END $$;
+
+
+--
 -- Name: verify_treasury_public_reconciliation(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -8287,6 +8299,89 @@ ALTER SEQUENCE public.submission_deposit_address_revisions_revision_seq OWNED BY
 
 
 --
+-- Name: submission_fee_buyback_executions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.submission_fee_buyback_executions (
+    execution_id uuid NOT NULL,
+    policy_revision integer NOT NULL,
+    burn_action text NOT NULL,
+    target_netuid integer NOT NULL,
+    tao_spent_rao bigint NOT NULL,
+    alpha_burned_rao bigint NOT NULL,
+    block_number bigint NOT NULL,
+    block_hash text NOT NULL,
+    extrinsic_index integer NOT NULL,
+    extrinsic_hash text NOT NULL,
+    executor_coldkey text NOT NULL,
+    note text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_2270 CHECK ((burn_action = ANY (ARRAY['burn_alpha'::text, 'recycle_alpha'::text]))),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_24cf CHECK ((policy_revision >= 0)),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_267b CHECK ((executor_coldkey ~ '^[1-9A-HJ-NP-Za-km-z]{32,64}$'::text)),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_2853 CHECK ((alpha_burned_rao >= 1)),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_2c75 CHECK (((block_number >= 1) AND (extrinsic_index >= 0))),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_3e80 CHECK ((tao_spent_rao >= 1)),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_4c83 CHECK ((length(TRIM(BOTH FROM note)) >= 4)),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_6484 CHECK ((target_netuid >= 1)),
+    CONSTRAINT ck_submission_fee_buyback_executions_submission_fee_buy_9da5 CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120)))
+);
+
+
+--
+-- Name: submission_fee_buyback_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.submission_fee_buyback_revisions (
+    revision integer NOT NULL,
+    parent_revision integer NOT NULL,
+    mode text DEFAULT 'off'::text NOT NULL,
+    buyback_burn_bps integer DEFAULT 0 NOT NULL,
+    burn_action text DEFAULT 'burn_alpha'::text NOT NULL,
+    include_readmissions boolean DEFAULT true NOT NULL,
+    min_sweep_rao bigint DEFAULT '100000000'::bigint NOT NULL,
+    max_sweep_rao bigint DEFAULT '10000000000'::bigint NOT NULL,
+    max_slippage_bps integer DEFAULT 200 NOT NULL,
+    sweep_cadence_hours integer DEFAULT 24 NOT NULL,
+    target_netuid integer DEFAULT 118 NOT NULL,
+    reason text NOT NULL,
+    actor text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_0725 CHECK ((parent_revision >= 0)),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_585b CHECK ((mode = ANY (ARRAY['off'::text, 'shadow'::text, 'enforce'::text]))),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_710d CHECK ((length(TRIM(BOTH FROM reason)) >= 8)),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_8356 CHECK ((target_netuid >= 1)),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_9016 CHECK (((sweep_cadence_hours >= 1) AND (sweep_cadence_hours <= 720))),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_956f CHECK (((length(TRIM(BOTH FROM actor)) >= 1) AND (length(TRIM(BOTH FROM actor)) <= 120))),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_b534 CHECK (((min_sweep_rao >= 1) AND (max_sweep_rao >= min_sweep_rao))),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_ebcc CHECK (((buyback_burn_bps >= 0) AND (buyback_burn_bps <= 10000))),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_fddc CHECK (((max_slippage_bps >= 10) AND (max_slippage_bps <= 1500))),
+    CONSTRAINT ck_submission_fee_buyback_revisions_submission_fee_buyb_fe5a CHECK ((burn_action = ANY (ARRAY['burn_alpha'::text, 'recycle_alpha'::text])))
+);
+
+
+--
+-- Name: submission_fee_buyback_revisions_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.submission_fee_buyback_revisions_revision_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: submission_fee_buyback_revisions_revision_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.submission_fee_buyback_revisions_revision_seq OWNED BY public.submission_fee_buyback_revisions.revision;
+
+
+--
 -- Name: submission_image_builds; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -9827,6 +9922,13 @@ ALTER TABLE ONLY public.source_emission_collector_cursors ALTER COLUMN netuid SE
 --
 
 ALTER TABLE ONLY public.submission_deposit_address_revisions ALTER COLUMN revision SET DEFAULT nextval('public.submission_deposit_address_revisions_revision_seq'::regclass);
+
+
+--
+-- Name: submission_fee_buyback_revisions revision; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.submission_fee_buyback_revisions ALTER COLUMN revision SET DEFAULT nextval('public.submission_fee_buyback_revisions_revision_seq'::regclass);
 
 
 --
@@ -12597,6 +12699,22 @@ ALTER TABLE ONLY public.submission_deposit_address_revisions
 
 
 --
+-- Name: submission_fee_buyback_executions pk_submission_fee_buyback_executions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.submission_fee_buyback_executions
+    ADD CONSTRAINT pk_submission_fee_buyback_executions PRIMARY KEY (execution_id);
+
+
+--
+-- Name: submission_fee_buyback_revisions pk_submission_fee_buyback_revisions; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.submission_fee_buyback_revisions
+    ADD CONSTRAINT pk_submission_fee_buyback_revisions PRIMARY KEY (revision);
+
+
+--
 -- Name: submission_image_builds pk_submission_image_builds; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -13154,6 +13272,22 @@ ALTER TABLE ONLY public.screening_review_windows
 
 ALTER TABLE ONLY public.submission_deposit_address_revisions
     ADD CONSTRAINT submission_deposit_address_parent_revision_key UNIQUE (parent_revision);
+
+
+--
+-- Name: submission_fee_buyback_executions submission_fee_buyback_exec_chain_proof_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.submission_fee_buyback_executions
+    ADD CONSTRAINT submission_fee_buyback_exec_chain_proof_key UNIQUE (block_hash, extrinsic_index);
+
+
+--
+-- Name: submission_fee_buyback_revisions submission_fee_buyback_rev_parent_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.submission_fee_buyback_revisions
+    ADD CONSTRAINT submission_fee_buyback_rev_parent_key UNIQUE (parent_revision);
 
 
 --
@@ -15630,6 +15764,13 @@ CREATE INDEX srpn_consumed_at_idx ON public.screener_replay_process_nonces USING
 
 
 --
+-- Name: submission_fee_buyback_exec_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX submission_fee_buyback_exec_created_idx ON public.submission_fee_buyback_executions USING btree (created_at DESC);
+
+
+--
 -- Name: submission_image_builds_node_status_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -16740,6 +16881,20 @@ CREATE TRIGGER screening_review_events_immutable BEFORE DELETE OR UPDATE ON publ
 --
 
 CREATE TRIGGER screening_verification_replay_private_receipts_immutable BEFORE DELETE OR UPDATE ON public.screening_verification_replay_private_receipts FOR EACH ROW EXECUTE FUNCTION public.reject_v13_private_generation_mutation();
+
+
+--
+-- Name: submission_fee_buyback_executions submission_fee_buyback_executions_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER submission_fee_buyback_executions_immutable BEFORE DELETE OR UPDATE ON public.submission_fee_buyback_executions FOR EACH ROW EXECUTE FUNCTION public.submission_fee_buyback_execution_immutable();
+
+
+--
+-- Name: submission_fee_buyback_executions submission_fee_buyback_executions_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER submission_fee_buyback_executions_no_truncate BEFORE TRUNCATE ON public.submission_fee_buyback_executions FOR EACH STATEMENT EXECUTE FUNCTION public.submission_fee_buyback_execution_immutable();
 
 
 --
