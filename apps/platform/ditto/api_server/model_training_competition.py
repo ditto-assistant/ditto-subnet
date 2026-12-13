@@ -1155,8 +1155,10 @@ async def record_heartbeat(
         .on_conflict_do_update(
             index_elements=[ModelTrainingScorerHeartbeat.scorer_id],
             set_={
-                "scorer_version": scorer_version,
-                "gpu_sku": gpu_sku,
+                "scorer_version": func.coalesce(
+                    scorer_version, ModelTrainingScorerHeartbeat.scorer_version
+                ),
+                "gpu_sku": func.coalesce(gpu_sku, ModelTrainingScorerHeartbeat.gpu_sku),
                 "last_poll": poll,
                 "last_seen_at": now,
             },
@@ -1687,7 +1689,10 @@ async def build_ledger(
 async def list_crowned_releases(
     session: AsyncSession, *, limit: int = 50, offset: int = 0
 ) -> CrownedReleaseListResponse:
-    where_clause = ModelTrainingSubmission.release_status == "released"
+    where_clause = and_(
+        ModelTrainingSubmission.release_status == "released",
+        ModelTrainingSubmission.status.in_(ACTIVE_STATUSES),
+    )
     total = int(
         await session.scalar(
             select(func.count(ModelTrainingSubmission.submission_id)).where(

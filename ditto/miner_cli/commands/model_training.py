@@ -281,7 +281,21 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
             f"unexpected manifest schema {manifest.get('schema')!r}"
         )
 
-    for entry in manifest.get("files", []):
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise ModelTrainingError("manifest must contain a non-empty files array")
+    for entry in files:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("path"), str)
+            or not isinstance(entry.get("bytes"), int)
+            or isinstance(entry.get("bytes"), bool)
+            or not isinstance(entry.get("sha256"), str)
+        ):
+            raise ModelTrainingError(
+                "each manifest files entry must have string path, int bytes, "
+                "and string sha256"
+            )
         fp = _safe_bundle_path(root, entry["path"])
         if not fp.is_file():
             raise ModelTrainingError(f"missing file {entry['path']!r}")
@@ -291,7 +305,10 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
                 f"checksum/size drift for {entry['path']!r}; regenerate manifest"
             )
 
-    recipe_path = _safe_bundle_path(root, manifest["recipe_file"])
+    recipe_file = manifest.get("recipe_file")
+    if not isinstance(recipe_file, str) or not recipe_file:
+        raise ModelTrainingError("manifest must specify a string recipe_file")
+    recipe_path = _safe_bundle_path(root, recipe_file)
     recipe = json.loads(recipe_path.read_text(encoding="utf-8"))
     if recipe.get("schema") != RECIPE_SCHEMA:
         raise ModelTrainingError(f"unexpected recipe schema {recipe.get('schema')!r}")

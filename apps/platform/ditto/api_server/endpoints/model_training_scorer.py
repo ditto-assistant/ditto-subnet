@@ -187,8 +187,8 @@ async def post_fault(
     await record_heartbeat(
         session,
         scorer_id=payload.scorer_id,
-        scorer_version=None,
-        gpu_sku=None,
+        scorer_version=payload.scorer_version,
+        gpu_sku=payload.gpu_sku,
         poll="fault",
         now=now,
     )

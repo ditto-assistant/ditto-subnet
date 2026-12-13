@@ -39,33 +39,82 @@ const modelTrainingBaseSchema = z.object({
   lora_target_modules: z.array(z.string()).min(1).max(32),
 })
 
-export const modelTrainingSettingsSchema = z.object({
-  mode: z.enum(MODEL_TRAINING_MODES),
-  base_allowlist: z.array(modelTrainingBaseSchema).min(1).max(8),
-  max_lora_rank: z.number().int().min(4).max(256),
-  max_total_steps: z.number().int().min(10).max(20_000),
-  max_stages: z.number().int().min(1).max(8),
-  max_seq_len: z.number().int().min(512).max(131_072),
-  max_dataset_bytes: z.number().int().min(MIB).max(4 * GIB),
-  max_examples: z.number().int().min(10).max(500_000),
-  max_total_bytes: z.number().int().min(MIB).max(16 * GIB),
-  max_dataset_overlap: z.number().min(0).max(1),
-  upload_cooldown_seconds: z.number().int().min(60).max(7 * 86_400),
-  require_ditto_account_link: z.boolean(),
-  admission_fee_mode: z.enum(MODEL_TRAINING_ADMISSION_FEE_MODES),
-  admission_fee_microusd: z.number().int().min(0).max(100_000_000),
-  season_days: z.number().int().min(1).max(60),
-  crown_margin: z.number().min(0).max(1),
-  min_crown_z: z.number().min(0).max(10),
-  min_kl_tok: z.number().min(0).max(10),
-  max_kl_tok: z.number().min(0.001).max(20),
-  max_recitation_share: z.number().min(0).max(1),
-  embargo_hours: z.number().int().min(0).max(8_760),
-  rank_shares: z.array(z.number().min(0).max(1)).min(1).max(16),
-  bench_version: z.number().int().min(1).max(999),
-  lease_ttl_seconds: z.number().int().min(600).max(86_400),
-  max_attempts: z.number().int().min(1).max(20),
-})
+export const modelTrainingSettingsSchema = z
+  .object({
+    mode: z.enum(MODEL_TRAINING_MODES),
+    base_allowlist: z.array(modelTrainingBaseSchema).min(1).max(8),
+    max_lora_rank: z.number().int().min(4).max(256),
+    max_total_steps: z.number().int().min(10).max(20_000),
+    max_stages: z.number().int().min(1).max(8),
+    max_seq_len: z.number().int().min(512).max(131_072),
+    max_dataset_bytes: z.number().int().min(MIB).max(4 * GIB),
+    max_examples: z.number().int().min(10).max(500_000),
+    max_total_bytes: z.number().int().min(MIB).max(16 * GIB),
+    max_dataset_overlap: z.number().min(0).max(1),
+    upload_cooldown_seconds: z.number().int().min(60).max(7 * 86_400),
+    require_ditto_account_link: z.boolean(),
+    admission_fee_mode: z.enum(MODEL_TRAINING_ADMISSION_FEE_MODES),
+    admission_fee_microusd: z.number().int().min(0).max(100_000_000),
+    season_days: z.number().int().min(1).max(60),
+    crown_margin: z.number().min(0).max(1),
+    min_crown_z: z.number().min(0).max(10),
+    min_kl_tok: z.number().min(0).max(10),
+    max_kl_tok: z.number().min(0.001).max(20),
+    max_recitation_share: z.number().min(0).max(1),
+    embargo_hours: z.number().int().min(0).max(8_760),
+    rank_shares: z.array(z.number().min(0).max(1)).min(1).max(16),
+    bench_version: z.number().int().min(1).max(999),
+    lease_ttl_seconds: z.number().int().min(600).max(86_400),
+    max_attempts: z.number().int().min(1).max(20),
+  })
+  .superRefine((s, ctx) => {
+    const baseIds = s.base_allowlist.map((b) => b.base_id)
+    if (new Set(baseIds).size !== baseIds.length) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['base_allowlist'],
+        message: 'base_allowlist must not contain duplicate base_id values',
+      })
+    }
+    if (s.min_kl_tok > s.max_kl_tok) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['min_kl_tok'],
+        message: 'min_kl_tok must be <= max_kl_tok',
+      })
+    }
+    if (s.max_dataset_bytes > s.max_total_bytes) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['max_dataset_bytes'],
+        message: 'max_dataset_bytes must be <= max_total_bytes',
+      })
+    }
+    const shareSum = s.rank_shares.reduce((acc, v) => acc + v, 0)
+    if (Math.abs(shareSum - 1.0) > 1e-6) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['rank_shares'],
+        message: `rank_shares must sum to 1.0 (got ${shareSum})`,
+      })
+    }
+    if (s.admission_fee_mode === 'ditto_credits') {
+      if (!s.require_ditto_account_link) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['require_ditto_account_link'],
+          message: "admission_fee_mode='ditto_credits' requires require_ditto_account_link=true",
+        })
+      }
+      if (s.admission_fee_microusd <= 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['admission_fee_microusd'],
+          message: "admission_fee_mode='ditto_credits' requires admission_fee_microusd > 0",
+        })
+      }
+    }
+  })
 
 export const modelTrainingSettingsRevisionSchema = z.object({
   revision: z.number().int().nonnegative(),

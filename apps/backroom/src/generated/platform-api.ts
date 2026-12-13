@@ -36939,6 +36939,8 @@ export interface components {
              * @enum {string}
              */
             error_kind: "infra" | "nondeterministic" | "training_failed" | "invalid_recipe" | "invalid_dataset" | "kl_out_of_bounds" | "recitation_exceeded";
+            /** Gpu Sku */
+            gpu_sku?: string | null;
             /**
              * Lease Id
              * Format: uuid
@@ -36951,6 +36953,8 @@ export interface components {
             run_id: string;
             /** Scorer Id */
             scorer_id: string;
+            /** Scorer Version */
+            scorer_version?: string | null;
         };
         /** ModelTrainingLedgerEntry */
         ModelTrainingLedgerEntry: {

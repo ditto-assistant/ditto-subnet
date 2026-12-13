@@ -769,6 +769,8 @@ class ModelTrainingFaultRequest(BaseModel):
     run_id: UUID
     lease_id: UUID
     scorer_id: Annotated[str, Field(min_length=1, max_length=120)]
+    scorer_version: Annotated[str | None, Field(max_length=120)] = None
+    gpu_sku: Annotated[str | None, Field(max_length=64)] = None
     error_kind: FaultKind
     detail: Annotated[
         str, Field(min_length=1, max_length=MAX_FAULT_REQUEST_DETAIL_CHARS)

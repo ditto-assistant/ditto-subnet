@@ -52,6 +52,7 @@ from ditto.api_server.model_training_competition import (
     list_settings_revisions,
     load_settings,
     lock_hotkey,
+    lock_season,
     reject_submission,
     rotate_in_session,
     season_view,
@@ -473,6 +474,7 @@ async def rescore_submission(
     resolved = await load_settings(session)
     if resolved.settings.mode == "off":
         raise HTTPException(status_code=409, detail="model_training lane is off")
+    await lock_season(session)
     season = await current_season(session)
     if season is None:
         raise HTTPException(status_code=409, detail="no open model_training season")
@@ -547,6 +549,14 @@ async def admin_reject_submission(
             detail=(
                 f"stale expected_status {payload.expected_status!r}; "
                 f"current is {sub.status!r}"
+            ),
+        )
+    if sub.release_status == "released":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "cannot reject a submission whose crowned release has already "
+                "been publicly published"
             ),
         )
     now = datetime.now(UTC)
