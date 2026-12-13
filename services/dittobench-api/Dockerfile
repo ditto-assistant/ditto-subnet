@@ -103,7 +103,7 @@ EXPOSE 8000
 ENTRYPOINT ["/updater-bootstrap"]
 
 # ---- runtime stage ----
-FROM gcr.io/distroless/static:nonroot@sha256:d62067879de890a1def9da0e7766b7d20810a5e5555cef8506b752437d7a3e88 AS runtime
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS runtime
 ARG DITTOBENCH_SOFTWARE_VERSION
 ARG DITTOBENCH_SOURCE_SHA
 COPY --from=build /out/dittobench-api /dittobench-api
