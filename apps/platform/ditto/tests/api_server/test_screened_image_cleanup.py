@@ -14,6 +14,9 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from ditto.api_models.agent_status import AgentStatus
+from ditto.api_models.generator import GeneratorCompetitionSettings
+from ditto.api_models.ticket_status import TicketStatus
+from ditto.api_server.generator_competition import settings_checksum
 from ditto.api_server.screened_image_cleanup import (
     cleanup_screened_images,
     screened_image_key,
@@ -21,9 +24,13 @@ from ditto.api_server.screened_image_cleanup import (
 from ditto.api_server.storage import ListedObject, MultipartUpload
 from ditto.db.models import (
     Agent,
+    BenchmarkCanary,
+    GeneratorCompetitionSettingsRevision,
+    GeneratorRound,
     ScreenedImageUpload,
     ScreeningAttempt,
     ScreeningQuarantine,
+    ValidatorTicket,
 )
 
 
@@ -202,3 +209,213 @@ async def test_cleanup_retains_verified_image_for_active_source_hold(
 
     assert result.deleted_orphans == 1
     storage.delete_object.assert_awaited_once_with(key=orphan_key)
+
+
+async def test_cleanup_protects_pinned_generator_frontier_tickets_and_canaries(
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Agents older than 30 days are retained when pinned by generator settings,
+    referenced by an unsettled frontier round, holding a live validator ticket,
+    or holding an issued benchmark canary — while unpinned old agents, expired
+    tickets, settled-only rounds, and completed canaries are still cleaned up."""
+    now = datetime.now(UTC)
+    old = now - timedelta(days=45)
+
+    oracle_pinned = _agent(status=AgentStatus.SCORED, created_at=old)
+    escalation_pinned = _agent(status=AgentStatus.SCORED, created_at=old)
+    reference_pinned = _agent(status=AgentStatus.SCORED, created_at=old)
+    unsettled_round_oracle = _agent(status=AgentStatus.SCORED, created_at=old)
+    unsettled_round_escalation = _agent(status=AgentStatus.SCORED, created_at=old)
+    unsettled_round_policy_esc = _agent(status=AgentStatus.SCORED, created_at=old)
+    live_ticket_agent = _agent(status=AgentStatus.SCORED, created_at=old)
+    issued_canary_agent = _agent(status=AgentStatus.SCORED, created_at=old)
+
+    expired_ticket_agent = _agent(status=AgentStatus.SCORED, created_at=old)
+    settled_round_oracle = _agent(status=AgentStatus.SCORED, created_at=old)
+    completed_canary_agent = _agent(status=AgentStatus.SCORED, created_at=old)
+    unpinned_old = _agent(status=AgentStatus.SCORED, created_at=old)
+
+    protected_agents = [
+        oracle_pinned,
+        escalation_pinned,
+        reference_pinned,
+        unsettled_round_oracle,
+        unsettled_round_escalation,
+        unsettled_round_policy_esc,
+        live_ticket_agent,
+        issued_canary_agent,
+    ]
+    removable_agents = [
+        expired_ticket_agent,
+        settled_round_oracle,
+        completed_canary_agent,
+        unpinned_old,
+    ]
+    all_agents = [*protected_agents, *removable_agents]
+
+    settings = GeneratorCompetitionSettings(
+        mode="enforce",
+        frontier_weight=1.0,
+        frontier_oracle_agent_id=oracle_pinned.agent_id,
+        frontier_escalation_agent_id=escalation_pinned.agent_id,
+        reference_agent_ids=[reference_pinned.agent_id],
+    )
+
+    def _round_row(round_index: int, frontier: dict) -> GeneratorRound:
+        return GeneratorRound(
+            round_index=round_index,
+            status="scored",
+            epochs_per_round=4,
+            first_epoch_index=round_index * 4,
+            secret=b"\x01" * 32,
+            commitment="aa" * 32,
+            seed="bb" * 32,
+            committed_at=old,
+            committed_epoch_index=round_index * 4 - 1,
+            commitment_publication="disabled",
+            lease_attempts=0,
+            frontier=frontier,
+        )
+
+    async with session_maker() as session, session.begin():
+        session.add_all(all_agents)
+        await session.flush()
+        session.add(
+            GeneratorCompetitionSettingsRevision(
+                parent_revision=0,
+                scope="*",
+                settings=settings.model_dump(mode="json"),
+                checksum=settings_checksum(settings),
+                reason="pin oracle, escalation, and reference agents",
+                actor="backroom:test",
+                created_at=old,
+            )
+        )
+        session.add_all(
+            [
+                _round_row(
+                    100,
+                    {
+                        "state": "oracle_pending",
+                        "oracle_agent_id": str(unsettled_round_oracle.agent_id),
+                        "escalation_policy": {
+                            "agent_id": str(unsettled_round_policy_esc.agent_id)
+                        },
+                    },
+                ),
+                _round_row(
+                    101,
+                    {
+                        "state": "oracle_pending",
+                        "phase": "escalation",
+                        "oracle_agent_id": str(unsettled_round_oracle.agent_id),
+                        "escalation": {
+                            "agent_id": str(unsettled_round_escalation.agent_id)
+                        },
+                    },
+                ),
+                _round_row(
+                    102,
+                    {
+                        "state": "settled",
+                        "oracle_agent_id": str(settled_round_oracle.agent_id),
+                    },
+                ),
+            ]
+        )
+        session.add_all(
+            [
+                ValidatorTicket(
+                    agent_id=live_ticket_agent.agent_id,
+                    validator_hotkey="5LiveValidator",
+                    bench_version=19,
+                    status=TicketStatus.ISSUED,
+                    issued_at=now - timedelta(minutes=10),
+                    deadline=now + timedelta(minutes=30),
+                ),
+                ValidatorTicket(
+                    agent_id=expired_ticket_agent.agent_id,
+                    validator_hotkey="5ExpiredValidator",
+                    bench_version=19,
+                    status=TicketStatus.ISSUED,
+                    issued_at=now - timedelta(hours=2),
+                    deadline=now - timedelta(minutes=5),
+                ),
+            ]
+        )
+        session.add_all(
+            [
+                BenchmarkCanary(
+                    canary_id=uuid4(),
+                    agent_id=issued_canary_agent.agent_id,
+                    bench_version=19,
+                    validator_hotkey="5CanaryValidator",
+                    slot_id="slot-0",
+                    artifact_sha256="11" * 32,
+                    screened_image_sha256="22" * 32,
+                    seed=1,
+                    dataset_sha256="33" * 32,
+                    run_size="full",
+                    actor="backroom:test",
+                    reason="live canary",
+                    issued_at=now - timedelta(minutes=5),
+                    deadline=now + timedelta(hours=1),
+                    status="issued",
+                ),
+                BenchmarkCanary(
+                    canary_id=uuid4(),
+                    agent_id=completed_canary_agent.agent_id,
+                    bench_version=19,
+                    validator_hotkey="5CanaryValidator",
+                    slot_id="slot-0",
+                    artifact_sha256="11" * 32,
+                    screened_image_sha256="22" * 32,
+                    seed=2,
+                    dataset_sha256="44" * 32,
+                    run_size="full",
+                    actor="backroom:test",
+                    reason="done canary",
+                    issued_at=old,
+                    deadline=old + timedelta(hours=1),
+                    status="completed",
+                ),
+            ]
+        )
+
+    monkeypatch.setattr(
+        "ditto.api_server.screened_image_cleanup.list_eligible_ledger",
+        AsyncMock(return_value=[]),
+    )
+
+    keys = {
+        agent.agent_id: screened_image_key(
+            agent.agent_id, agent.screened_image_upload_id
+        )
+        for agent in all_agents
+    }
+    storage = MagicMock()
+    storage.list_multipart_uploads = AsyncMock(return_value=[])
+    storage.list_objects = AsyncMock(
+        return_value=[ListedObject(key=key, last_modified=old) for key in keys.values()]
+    )
+    storage.delete_object = AsyncMock()
+
+    result = await cleanup_screened_images(session_maker, storage, now=now)
+
+    assert result.deleted_superseded == len(removable_agents)
+    assert result.deleted_orphans == 0
+    deleted = {call.kwargs["key"] for call in storage.delete_object.await_args_list}
+    assert deleted == {keys[agent.agent_id] for agent in removable_agents}
+
+    async with session_maker() as session:
+        for agent in protected_agents:
+            row = await session.get(Agent, agent.agent_id)
+            assert row is not None
+            assert row.screened_image_upload_id is not None
+            assert row.screened_image_sha256 is not None
+        for agent in removable_agents:
+            row = await session.get(Agent, agent.agent_id)
+            assert row is not None
+            assert row.screened_image_upload_id is None
+            assert row.screened_image_sha256 is None

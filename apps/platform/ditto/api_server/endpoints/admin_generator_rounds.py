@@ -91,6 +91,7 @@ from ditto.api_server.generator_frontier import (
     execute_frontier_affected_reselection,
     frontier_view,
     lock_oracle_tickets,
+    oracle_agent_image_refusal,
     pending_audits,
     plan_frontier_affected_reselection,
     rerun_frontier_oracle,
@@ -502,6 +503,10 @@ async def admin_round_detail(
     closed = row.status in {"scoring", "scored", "skipped", "void"}
     now = datetime.now(UTC)
     publications, elected = await commitment_publication_views(session, row, now=now)
+    frontier_image_unavailable = (
+        row.frontier is not None
+        and await oracle_agent_image_refusal(session, row) is not None
+    )
     return AdminGeneratorRoundDetail(
         summary=await round_summary(session, row, operator=True),
         settings_revision=row.settings_revision,
@@ -536,7 +541,9 @@ async def admin_round_detail(
         scorer_version=row.scorer_version,
         standings=standing_views(row),
         columns_scored=column_views(row),
-        frontier=frontier_view(row),
+        frontier=frontier_view(
+            row, oracle_image_unavailable=frontier_image_unavailable
+        ),
     )
 
 
@@ -576,7 +583,11 @@ async def admin_round_frontier(
     row = await get_round(session, round_index, read_view=True)
     if row is None:
         raise HTTPException(status_code=404, detail="unknown round")
-    view = frontier_view(row)
+    image_unavailable = (
+        row.frontier is not None
+        and await oracle_agent_image_refusal(session, row) is not None
+    )
+    view = frontier_view(row, oracle_image_unavailable=image_unavailable)
     if view is None:
         raise HTTPException(status_code=404, detail="round has no frontier lane")
     return view

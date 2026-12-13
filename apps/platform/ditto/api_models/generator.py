@@ -180,9 +180,9 @@ class GeneratorCompetitionSettings(BaseModel):
     a never-scored generator waiting gets one challenger column, up to that
     capacity. Spare challenger columns go on down the challenger queue, then
     re-measure scored generators. Zero turns challenger columns off."""
-    reference_agent_ids: Annotated[list[UUID], Field(max_length=3)] = Field(
-        default_factory=list
-    )
+    reference_agent_ids: Annotated[
+        list[Annotated[UUID, Field(strict=False)]], Field(max_length=3)
+    ] = Field(default_factory=list)
     """Subnet-run baseline agents added to every round panel. Each counts as
     its own independent solver owner."""
     privacy_window_rounds: Annotated[int, Field(ge=1, le=180)] = 6
@@ -305,8 +305,11 @@ class GeneratorCompetitionSettings(BaseModel):
     """Hours an audit may stay unruled before the round's attestations are
     applied anyway: operator silence never withholds frontier credit."""
     frontier_oracle_timeout_hours: Annotated[int, Field(ge=1, le=168)] = 12
-    """Hours a scored round waits for its oracle run before it settles with
-    no attestations."""
+    """Hours a scored round waits for its oracle run before holding the
+    frontier lane for operator action (``frontier_hold_reason``) rather than
+    auto-settling to zero credit; in the escalation phase, reaching this
+    timeout still falls back to opening audits on the oracle's own
+    attestations."""
     frontier_oracle_model: FrontierOracleModel | None = None
     """The model the frontier oracle (and the escalation agent) answers on,
     instead of the bench contract's harness model. A witness no stronger than

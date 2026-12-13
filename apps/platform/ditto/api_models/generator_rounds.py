@@ -867,7 +867,8 @@ class GeneratorFrontierView(RoundModel):
     settle_reason: str | None = None
     hold_reason: str | None = None
     """Why auto-settlement is holding this lane for operator action (oracle
-    timeout/exhaustion, zero oracle attestations, or a skipped audit stage)."""
+    timeout/exhaustion, unavailable oracle screened image, zero oracle
+    attestations, or a skipped audit stage)."""
 
 
 class GeneratorFrontierAuditListResponse(RoundModel):
