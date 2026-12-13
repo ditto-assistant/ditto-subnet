@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.539.1 (2026-12-13)
+
+### Bug Fixes
+
+- **platform**: Read dueling rotation cohort before opening advances the score window (SN-467)
+  ([#3810](https://github.com/ditto-assistant/ditto-subnet/pull/3810),
+  [`d192a5a`](https://github.com/ditto-assistant/ditto-subnet/commit/d192a5a011c3826dd0f91b965dff4370f950c0c5))
+
+### Documentation
+
+- **research**: Add bench v19, memory cases, and vLLM/Ditto Router support to cmsim and cm_run
+  ([#3809](https://github.com/ditto-assistant/ditto-subnet/pull/3809),
+  [`3779034`](https://github.com/ditto-assistant/ditto-subnet/commit/377903444415f1a23598d93e96bdf4b811007b75))
+
+
 ## v0.539.0 (2026-12-13)
 
 ### Features
