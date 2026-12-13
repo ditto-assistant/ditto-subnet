@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.534.4 (2026-12-13)
+
+### Bug Fixes
+
+- **platform**: Withdraw lexical copy holds covered by public-release overlap
+  ([#3751](https://github.com/ditto-assistant/ditto-subnet/pull/3751),
+  [`168a74c`](https://github.com/ditto-assistant/ditto-subnet/commit/168a74c2f9facaa063a60625fbfc581e256a1057))
+
+### Performance Improvements
+
+- **platform**: Index retest audit probes and skip terminal retests in allocator
+  ([#3752](https://github.com/ditto-assistant/ditto-subnet/pull/3752),
+  [`d362a42`](https://github.com/ditto-assistant/ditto-subnet/commit/d362a42fe42b795f31d10196dacdb8dba48eb8c6))
+
+
 ## v0.534.3 (2026-12-12)
 
 ### Bug Fixes
