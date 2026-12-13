@@ -13,6 +13,16 @@ Build contract: ``docs/research/cpm/model-training-competition-v1.md``.
 Settings ``mode`` defaults to ``off`` (empty or corrupt revision resolves to
 ``off``: no uploads, no seasons, no leases, an empty ledger). The track is
 ``KNOWN`` but not ``PAYABLE``, so validators fold it in ``SHADOW`` at 0 bps.
+
+DITTO-3938 adds two default-off verification lanes that remove duplicate GPU
+spend for ``recipe_data_weights`` (contract section 9):
+
+* Lane 1, optimistic eval-first: evaluate the submitted adapter first, then
+  verify only crown candidates and a secret-seeded audit sample, by
+  Proof-of-Learning checkpoint spot-checks and/or a full retrain.
+* Lane 2, attested sandboxes: an Ed25519 ``ditto-training-attestation-v1``
+  receipt from Ditto's training control plane proves the adapter came from the
+  pinned recipe and data, so Platform evaluates it once and never retrains.
 """
 
 from __future__ import annotations
@@ -55,6 +65,17 @@ MAX_ADMISSION_FEE_MICROUSD = 100_000_000
 ModelTrainingMode = Literal["off", "shadow", "enforce"]
 TargetRole = Literal["executor", "cpm", "docpointer", "tools_head"]
 TrainingSubmissionKind = Literal["recipe_data", "recipe_data_weights"]
+# What a leased run asks the trusted GPU box to do (contract section 9.1).
+RunWorkKind = Literal[
+    "train_and_eval", "eval_only", "verify_spot_check", "verify_full_retrain"
+]
+# How a submission's weights are trusted: retrained by Ditto, evaluated first
+# and verified on demand (Lane 1), or produced in an attested sandbox (Lane 2).
+VerificationLane = Literal["retrain", "optimistic", "attested"]
+VerificationStatus = Literal["not_required", "pending", "verified", "skipped", "failed"]
+VerificationMode = Literal[
+    "spot_check_then_full_crown", "spot_check_only", "full_retrain"
+]
 TrainingStageMethod = Literal["sft", "dpo", "grpo"]
 LrSchedule = Literal["cosine", "linear", "constant"]
 LossWeighting = Literal["assistant_only", "full"]
@@ -62,7 +83,7 @@ AdmissionFeeMode = Literal["off", "ditto_credits"]
 SubmissionStatus = Literal["screening", "queued", "scored", "rejected", "superseded"]
 ReleaseStatus = Literal["private", "embargoed", "released"]
 RunKind = Literal["submission", "reference"]
-RunStatus = Literal["queued", "leased", "scored", "failed", "abandoned"]
+RunStatus = Literal["queued", "leased", "scored", "verified", "failed", "abandoned"]
 CreditChargeStatus = Literal[
     "pending", "charged", "refund_pending", "refunded", "failed", "uncertain"
 ]
@@ -74,6 +95,8 @@ FaultKind = Literal[
     "invalid_dataset",
     "kl_out_of_bounds",
     "recitation_exceeded",
+    "invalid_checkpoint",
+    "invalid_weights",
 ]
 MAX_FAULT_REQUEST_DETAIL_CHARS = MAX_FAULT_DETAIL_CHARS - max(
     len(f"{kind}: ") for kind in get_args(FaultKind)
@@ -85,6 +108,22 @@ _SS58 = r"^[1-9A-HJ-NP-Za-km-z]{47,48}$"
 _BASE_ID = r"^[a-z0-9][a-z0-9._-]{0,63}$"
 _STAGE_NAME = r"^[a-z0-9][a-z0-9._-]{0,63}$"
 HF_REPO_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"
+
+ADAPTER_CONFIG_FILE = "adapter_config.json"
+ADAPTER_MODEL_FILE = "adapter_model.safetensors"
+ATTESTATION_SCHEMA = "ditto-training-attestation-v1"
+# Signed bytes are this domain line followed by the canonical receipt JSON.
+ATTESTATION_SIGNATURE_DOMAIN = b"ditto-training-attestation-v1\n"
+AUDIT_DRAW_DOMAIN = "dmt-audit"
+POL_SEGMENT_DOMAIN = "dmt-pol"
+MAX_CHECKPOINTS = 32
+MAX_ATTESTATION_KEYS = 8
+MAX_ATTESTED_IMAGES = 16
+_KID = r"^[A-Za-z0-9._-]{1,64}$"
+_ISSUER = r"^[A-Za-z0-9._:/-]{1,128}$"
+_ED25519_PUBLIC_KEY = r"^[0-9a-f]{64}$"
+_ED25519_SIGNATURE = r"^[0-9a-f]{128}$"
+_IMAGE_DIGEST = r"^sha256:[0-9a-f]{64}$"
 
 ROTATE_SEASON_CONFIRMATION = "ROTATE MODEL TRAINING SEASON"
 RESCORE_SUBMISSION_CONFIRMATION = "RESCORE MODEL TRAINING SUBMISSION"
@@ -111,6 +150,34 @@ def signature_payload(
 def commitment_value(manifest_sha256: str) -> str:
     """On-chain ``Commitments`` text for a submission (contract section 2.4)."""
     return f"{COMMITMENT_PREFIX}{manifest_sha256}"
+
+
+def file_set_sha256(entries: dict[str, str]) -> str:
+    """Digest of a set of ``path -> sha256`` pairs, invariant to listing order.
+
+    Used for ``dataset_sha256`` and ``weights_sha256`` in attestation receipts
+    and for the adapter weights a scorer must confirm it evaluated. The Go
+    signer (``backend/pkg/services/trainingattest``) computes the same bytes:
+    one ``path\tsha256\n`` line per file, sorted by path.
+    """
+    lines = "".join(f"{path}\t{entries[path]}\n" for path in sorted(entries))
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
+
+
+def unit_draw(domain: str, *parts: object) -> float:
+    """Uniform ``[0, 1)`` draw from a SHA-256 of ``domain`` and ``parts``."""
+    material = ":".join([domain, *(str(p) for p in parts)]).encode("utf-8")
+    return int.from_bytes(hashlib.sha256(material).digest()[:8], "big") / float(1 << 64)
+
+
+def audit_draw(*, season: int, submission_id: UUID | str, season_secret: str) -> float:
+    """Secret-seeded audit lottery draw for one submission in one season.
+
+    The season secret is committed by ``secret_commitment`` when the season
+    opens and revealed only after it closes, so a miner cannot predict the
+    draw, and anyone can check the draw afterwards.
+    """
+    return unit_draw(AUDIT_DRAW_DOMAIN, season, submission_id, season_secret)
 
 
 def season_commitment(season: int, secret_hex: str) -> str:
@@ -180,6 +247,11 @@ def is_crown_eligible(
     return paired_z >= min_crown_z
 
 
+def verification_allows_crown(verification_status: str | None) -> bool:
+    """Whether a submission's verification state permits crowning."""
+    return verification_status in (None, "not_required", "verified")
+
+
 def model_training_settings_confirmation(mode: str) -> str:
     """Exact confirmation phrase a settings write must carry."""
     return f"APPLY MODEL TRAINING COMPETITION {mode.upper()}"
@@ -236,6 +308,18 @@ def _finite_unit(value: float) -> float:
     return value
 
 
+class TrainingAttestationKey(BaseModel):
+    """One trusted Ed25519 receipt-signing public key (raw 32 bytes, hex)."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
+
+    kid: Annotated[str, Field(pattern=_KID)]
+    issuer: Annotated[str, Field(pattern=_ISSUER)]
+    public_key: Annotated[str, Field(pattern=_ED25519_PUBLIC_KEY)]
+    # Receipts issued after this unix time are refused (key retirement).
+    not_after: Annotated[int | None, Field(ge=0)] = None
+
+
 class ModelTrainingSettings(BaseModel):
     """Complete ``model_training`` competition policy stored per revision."""
 
@@ -276,6 +360,35 @@ class ModelTrainingSettings(BaseModel):
     bench_version: Annotated[int, Field(ge=1, le=999)] = 19
     lease_ttl_seconds: Annotated[int, Field(ge=600, le=86_400)] = 14_400
     max_attempts: Annotated[int, Field(ge=1, le=20)] = 3
+    # --- Lane 1: optimistic eval-first verification (default off) ----------
+    optimistic_eval_enabled: bool = False
+    verification_mode: VerificationMode = "spot_check_then_full_crown"
+    audit_sample_rate: Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)] = (
+        0.05
+    )
+    repro_score_tolerance: Annotated[
+        float, Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    ] = 0.02
+    repro_max_kl_tok: Annotated[float, Field(ge=0.0, le=20.0, allow_inf_nan=False)] = (
+        0.02
+    )
+    pol_segments: Annotated[int, Field(ge=1, le=8)] = 3
+    pol_max_segment_steps: Annotated[int, Field(ge=10, le=1_000)] = 100
+    pol_min_cosine: Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)] = 0.98
+    pol_max_rel_l2: Annotated[float, Field(ge=0.0, le=10.0, allow_inf_nan=False)] = 0.10
+    pol_max_loss_delta: Annotated[
+        float, Field(ge=0.0, le=10.0, allow_inf_nan=False)
+    ] = 0.10
+    fraud_cooldown_seconds: Annotated[int, Field(ge=0, le=365 * 86_400)] = 30 * 86_400
+    # --- Lane 2: attested hosted training sandboxes (default off) ----------
+    attested_sandbox_enabled: bool = False
+    attestation_public_keys: Annotated[
+        list[TrainingAttestationKey], Field(max_length=MAX_ATTESTATION_KEYS)
+    ] = Field(default_factory=list)
+    attestation_image_allowlist: Annotated[
+        list[Annotated[str, Field(pattern=_IMAGE_DIGEST)]],
+        Field(max_length=MAX_ATTESTED_IMAGES),
+    ] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _coherent(self) -> ModelTrainingSettings:
@@ -312,7 +425,24 @@ class ModelTrainingSettings(BaseModel):
             total += share
         if total > 1.0 + 1e-9 or total <= 0.0:
             raise ValueError("rank_shares must sum to (0, 1]")
+        kids = [k.kid for k in self.attestation_public_keys]
+        if len(set(kids)) != len(kids):
+            raise ValueError("attestation_public_keys must not repeat a kid")
+        if self.attested_sandbox_enabled and (
+            not self.attestation_public_keys or not self.attestation_image_allowlist
+        ):
+            raise ValueError(
+                "attested_sandbox_enabled requires at least one "
+                "attestation_public_keys entry and one attestation_image_allowlist "
+                "digest"
+            )
         return self
+
+    def attestation_key(self, kid: str) -> TrainingAttestationKey | None:
+        for key in self.attestation_public_keys:
+            if key.kid == kid:
+                return key
+        return None
 
     def base(self, base_id: str) -> ModelTrainingBase | None:
         for item in self.base_allowlist:
@@ -411,6 +541,103 @@ class ManifestFileEntry(BaseModel):
         return value
 
 
+class TrainingCheckpointEntry(BaseModel):
+    """One committed Proof-of-Learning checkpoint (contract section 9.3)."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    step: Annotated[int, Field(ge=1, le=20_000)]
+    stage: Annotated[str, Field(pattern=_STAGE_NAME)]
+    path: Annotated[str, Field(min_length=1, max_length=256)]
+    sha256: Annotated[str, Field(pattern=_SHA256)]
+    loss: Annotated[float, Field(ge=0.0, le=1_000.0, allow_inf_nan=False)]
+    data_seed: Annotated[int, Field(ge=0, le=2**31 - 1)]
+    batch_offset: Annotated[int, Field(ge=0, le=2**40)]
+
+    @field_validator("path")
+    @classmethod
+    def _checkpoint_path(cls, value: str) -> str:
+        if (
+            value.startswith("/")
+            or "\\" in value
+            or ".." in value.split("/")
+            or not value.endswith(".safetensors")
+        ):
+            raise ValueError(
+                "checkpoint path must be a clean relative .safetensors path"
+            )
+        return value
+
+
+class TrainingCheckpointChain(BaseModel):
+    """Ordered intermediate adapters committed every ``every_n_steps`` steps."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    every_n_steps: Annotated[int, Field(ge=1, le=1_000)]
+    entries: Annotated[
+        list[TrainingCheckpointEntry], Field(min_length=1, max_length=MAX_CHECKPOINTS)
+    ]
+
+    @model_validator(mode="after")
+    def _ordered(self) -> TrainingCheckpointChain:
+        prev = 0
+        for entry in self.entries:
+            if entry.step <= prev:
+                raise ValueError("checkpoint steps must strictly increase")
+            if entry.step - prev > self.every_n_steps:
+                raise ValueError(
+                    f"checkpoint gap {prev}->{entry.step} exceeds every_n_steps"
+                )
+            prev = entry.step
+        paths = [e.path for e in self.entries]
+        if len(set(paths)) != len(paths):
+            raise ValueError("checkpoint paths must be unique")
+        return self
+
+
+class TrainingAttestation(BaseModel):
+    """Signed ``ditto-training-attestation-v1`` receipt embedded in a manifest.
+
+    ``receipt`` is kept as the raw object the issuer signed: the signature
+    covers its canonical JSON, and the known fields are parsed separately by
+    ``TrainingAttestationReceipt``.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    receipt: dict[str, object]
+    signature: Annotated[str, Field(pattern=_ED25519_SIGNATURE)]
+
+
+class TrainingAttestationReceipt(BaseModel):
+    """Known fields of a ``ditto-training-attestation-v1`` receipt."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
+
+    schema_id: Annotated[str, Field(alias="schema")]
+    issuer: Annotated[str, Field(pattern=_ISSUER)]
+    kid: Annotated[str, Field(pattern=_KID)]
+    run_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]{8,128}$")]
+    hotkey: Annotated[str, Field(pattern=_SS58)]
+    issued_at: Annotated[int, Field(ge=0)]
+    expires_at: Annotated[int, Field(ge=0)]
+    container_image_digest: Annotated[str, Field(pattern=_IMAGE_DIGEST)]
+    gpu_sku: Annotated[str, Field(min_length=1, max_length=64)]
+    base_id: Annotated[str, Field(pattern=_BASE_ID)]
+    base_revision: Annotated[str, Field(pattern=_REVISION)]
+    parent_king_id: Annotated[str, Field(min_length=1, max_length=64)]
+    recipe_sha256: Annotated[str, Field(pattern=_SHA256)]
+    dataset_sha256: Annotated[str, Field(pattern=_SHA256)]
+    adapter_config_sha256: Annotated[str, Field(pattern=_SHA256)]
+    adapter_model_sha256: Annotated[str, Field(pattern=_SHA256)]
+    weights_sha256: Annotated[str, Field(pattern=_SHA256)]
+    network_isolated: bool
+    trainer_version: Annotated[str, Field(min_length=1, max_length=64)]
+    total_steps: Annotated[int, Field(ge=1, le=20_000)]
+    wall_seconds: Annotated[int, Field(ge=0)]
+
+
 class ModelTrainingManifest(BaseModel):
     """Repo-root ``training-manifest.json`` (contract section 2.4)."""
 
@@ -429,6 +656,10 @@ class ModelTrainingManifest(BaseModel):
     data_provenance_attestation: Annotated[
         str, Field(max_length=MAX_ATTESTATION_CHARS)
     ] = ""
+    # Optional Lane 1 Proof-of-Learning chain and Lane 2 sandbox receipt; both
+    # apply only to ``recipe_data_weights``.
+    checkpoints: TrainingCheckpointChain | None = None
+    attestation: TrainingAttestation | None = None
 
     @model_validator(mode="after")
     def _validate_manifest(self) -> ModelTrainingManifest:
@@ -447,7 +678,47 @@ class ModelTrainingManifest(BaseModel):
             )
         if not any(p.endswith(".jsonl") for p in paths):
             raise ValueError("manifest files must include at least one .jsonl dataset")
+        if self.kind != "recipe_data_weights" and (
+            self.checkpoints is not None or self.attestation is not None
+        ):
+            raise ValueError(
+                "checkpoints and attestation apply only to kind 'recipe_data_weights'"
+            )
+        if self.kind == "recipe_data_weights":
+            for required in (ADAPTER_CONFIG_FILE, ADAPTER_MODEL_FILE):
+                if required not in paths:
+                    raise ValueError(
+                        f"kind 'recipe_data_weights' requires {required!r} in files"
+                    )
+        if self.checkpoints is not None:
+            by_path = {f.path: f.sha256 for f in self.files}
+            for entry in self.checkpoints.entries:
+                if by_path.get(entry.path) != entry.sha256:
+                    raise ValueError(
+                        f"checkpoint {entry.path!r} must be listed in files "
+                        "with the same sha256"
+                    )
+            if self.checkpoints.entries[-1].sha256 != by_path[ADAPTER_MODEL_FILE]:
+                raise ValueError(
+                    f"the last checkpoint must be the submitted {ADAPTER_MODEL_FILE}"
+                )
         return self
+
+    def file_sha256(self, path: str) -> str | None:
+        for entry in self.files:
+            if entry.path == path:
+                return entry.sha256
+        return None
+
+    def weights_sha256(self) -> str | None:
+        """Digest of the submitted adapter, or ``None`` without weights."""
+        config_sha = self.file_sha256(ADAPTER_CONFIG_FILE)
+        model_sha = self.file_sha256(ADAPTER_MODEL_FILE)
+        if config_sha is None or model_sha is None:
+            return None
+        return file_set_sha256(
+            {ADAPTER_CONFIG_FILE: config_sha, ADAPTER_MODEL_FILE: model_sha}
+        )
 
     def total_bytes(self) -> int:
         return sum(f.bytes for f in self.files)
@@ -481,12 +752,21 @@ class ModelTrainingUploadTerms(ModelTrainingModel):
     max_kl_tok: float
     max_recitation_share: float
     embargo_hours: int
+    optimistic_eval_enabled: bool = False
+    verification_mode: VerificationMode = "spot_check_then_full_crown"
+    audit_sample_rate: float = 0.0
+    pol_max_segment_steps: int = 100
+    fraud_cooldown_seconds: int = 0
+    attested_sandbox_enabled: bool = False
+    attestation_public_keys: list[TrainingAttestationKey] = Field(default_factory=list)
+    attestation_image_allowlist: list[str] = Field(default_factory=list)
     season: int | None = None
     king_submission_id: UUID | None = None
     commitment_prefix: str = COMMITMENT_PREFIX
     signature_domain: str = SIGNATURE_DOMAIN
     manifest_schema: str = MANIFEST_SCHEMA
     recipe_schema: str = RECIPE_SCHEMA
+    attestation_schema: str = ATTESTATION_SCHEMA
 
 
 class ModelTrainingSubmissionRequest(BaseModel):
@@ -529,6 +809,7 @@ class ModelTrainingRunSummary(ModelTrainingModel):
     run_id: UUID
     season: int
     kind: RunKind
+    work_kind: RunWorkKind = "train_and_eval"
     status: RunStatus
     score: float | None = None
     public_score: float | None = None
@@ -561,6 +842,9 @@ class ModelTrainingSubmissionSummary(ModelTrainingModel):
     total_steps: int | None = None
     status: SubmissionStatus
     reject_reason: str | None = None
+    verification_lane: VerificationLane = "retrain"
+    verification_status: VerificationStatus = "not_required"
+    audit_selected: bool | None = None
     release_status: ReleaseStatus = "private"
     crowned_season: int | None = None
     crowned_at: datetime | None = None
@@ -603,6 +887,8 @@ class ModelTrainingSeasonView(ModelTrainingModel):
     opened_at: datetime
     closes_at: datetime
     closed_at: datetime | None = None
+    # Revealed only after the season closes; checks against secret_commitment.
+    revealed_secret: str | None = None
 
 
 class ModelTrainingSeasonListResponse(ModelTrainingModel):
@@ -626,6 +912,8 @@ class ModelTrainingBoardEntry(ModelTrainingModel):
     kl_tok: float | None = None
     recitation_share: float | None = None
     eligible: bool
+    verification_lane: VerificationLane = "retrain"
+    verification_status: VerificationStatus = "not_required"
     crowned: bool = False
     release_status: ReleaseStatus = "private"
     public_hf_repo: str | None = None
@@ -699,6 +987,38 @@ class ModelTrainingWorkSubmission(ModelTrainingModel):
     target_role: TargetRole
     base_id: str
     kind: TrainingSubmissionKind
+    verification_lane: VerificationLane = "retrain"
+    # Digest the scorer must confirm for the adapter it evaluates (eval_only).
+    weights_sha256: str | None = None
+
+
+class ModelTrainingSpotCheckSegment(ModelTrainingModel):
+    """One Proof-of-Learning segment the scorer must replay and compare.
+
+    ``start_path`` is ``None`` when the segment starts from step 0 (a fresh
+    LoRA on the season's King); otherwise the scorer loads that committed
+    checkpoint, replays steps ``start_step+1..end_step`` with the recipe's
+    deterministic data order, and compares the result with ``end_path``.
+    """
+
+    index: int
+    stage: str
+    start_step: int
+    end_step: int
+    start_path: str | None = None
+    start_sha256: str | None = None
+    end_path: str
+    end_sha256: str
+    committed_loss: float
+
+
+class ModelTrainingVerificationSpec(ModelTrainingModel):
+    """What a verification run compares against (verify_* work kinds)."""
+
+    source_run_id: UUID | None = None
+    source_score: float | None = None
+    submitted_weights_sha256: str | None = None
+    segments: list[ModelTrainingSpotCheckSegment] = Field(default_factory=list)
 
 
 class ModelTrainingWorkSettings(ModelTrainingModel):
@@ -711,6 +1031,11 @@ class ModelTrainingWorkSettings(ModelTrainingModel):
     min_kl_tok: float
     max_kl_tok: float
     max_recitation_share: float
+    repro_score_tolerance: float = 0.02
+    repro_max_kl_tok: float = 0.02
+    pol_min_cosine: float = 0.98
+    pol_max_rel_l2: float = 0.10
+    pol_max_loss_delta: float = 0.10
 
 
 class ModelTrainingWorkItem(ModelTrainingModel):
@@ -718,6 +1043,7 @@ class ModelTrainingWorkItem(ModelTrainingModel):
     lease_id: UUID
     lease_expires_at: datetime
     kind: RunKind
+    work_kind: RunWorkKind = "train_and_eval"
     season: int
     training_score_version: int
     seeds: list[int]
@@ -726,6 +1052,7 @@ class ModelTrainingWorkItem(ModelTrainingModel):
     base: ModelTrainingBase
     king_submission_id: UUID | None = None
     submission: ModelTrainingWorkSubmission | None = None
+    verification: ModelTrainingVerificationSpec | None = None
     settings: ModelTrainingWorkSettings
 
 
@@ -756,6 +1083,11 @@ class ModelTrainingResultRequest(BaseModel):
         float | None, Field(ge=0.0, le=1.0, allow_inf_nan=False)
     ] = None
     merged_weights_sha256: Annotated[str | None, Field(pattern=_SHA256)] = None
+    # eval_only: digest of the adapter the scorer actually loaded.
+    evaluated_weights_sha256: Annotated[str | None, Field(pattern=_SHA256)] = None
+    # verify_full_retrain: per-token KL between submitted and retrained
+    # adapters on the probe batch.
+    probe_kl_tok: Annotated[float | None, Field(ge=0.0, allow_inf_nan=False)] = None
     components: dict[str, float] = Field(default_factory=dict)
     per_seed: Annotated[
         list[ModelTrainingPerSeedScore], Field(min_length=1, max_length=16)
@@ -768,6 +1100,43 @@ class ModelTrainingResultResponse(ModelTrainingModel):
     score: float
     eligible: bool
     season: int
+    work_kind: RunWorkKind = "train_and_eval"
+    verification_status: VerificationStatus | None = None
+    submission_status: SubmissionStatus | None = None
+    next_work_kind: RunWorkKind | None = None
+
+
+class ModelTrainingSpotCheckSegmentResult(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    start_step: Annotated[int, Field(ge=0)]
+    end_step: Annotated[int, Field(ge=1)]
+    cosine: Annotated[float, Field(ge=-1.0, le=1.0, allow_inf_nan=False)]
+    rel_l2: Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
+    loss_delta: Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
+    kl_tok: Annotated[float | None, Field(ge=0.0, allow_inf_nan=False)] = None
+
+
+class ModelTrainingSpotCheckResultRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    run_id: UUID
+    lease_id: UUID
+    scorer_id: Annotated[str, Field(min_length=1, max_length=120)]
+    scorer_version: Annotated[str, Field(min_length=1, max_length=64)]
+    gpu_sku: Annotated[str, Field(min_length=1, max_length=64)]
+    segments: Annotated[
+        list[ModelTrainingSpotCheckSegmentResult], Field(min_length=1, max_length=8)
+    ]
+
+
+class ModelTrainingSpotCheckResultResponse(ModelTrainingModel):
+    run_id: UUID
+    status: RunStatus
+    passed: bool
+    verification_status: VerificationStatus
+    submission_status: SubmissionStatus
+    next_work_kind: RunWorkKind | None = None
 
 
 class ModelTrainingFaultRequest(BaseModel):
@@ -869,6 +1238,8 @@ class AdminModelTrainingRunView(ModelTrainingModel):
 
     run_id: UUID
     kind: RunKind
+    work_kind: RunWorkKind = "train_and_eval"
+    verification: dict[str, object] | None = None
     submission_id: UUID | None = None
     base_id: str
     season: int
@@ -901,6 +1272,18 @@ class AdminModelTrainingRunDetail(ModelTrainingModel):
     king_score: float | None = None
 
 
+class ModelTrainingPenaltyView(ModelTrainingModel):
+    """A reproducibility-fraud cooldown on a hotkey and its coldkey."""
+
+    id: int
+    hotkey: str
+    coldkey: str | None = None
+    submission_id: UUID
+    reason: str
+    until: datetime
+    created_at: datetime
+
+
 class AdminModelTrainingSubmissionDetail(ModelTrainingModel):
     submission: ModelTrainingSubmissionSummary
     hf_repo: str
@@ -913,6 +1296,9 @@ class AdminModelTrainingSubmissionDetail(ModelTrainingModel):
     screening_detail: dict[str, object] | None = None
     screening_attempts: int
     screening_lease_until: datetime | None = None
+    coldkey: str | None = None
+    attestation_run_id: str | None = None
+    penalties: list[ModelTrainingPenaltyView] = Field(default_factory=list)
     credit_charges: list[ModelTrainingCreditChargeView] = Field(default_factory=list)
     runs: list[AdminModelTrainingRunView] = Field(default_factory=list)
     operator_actions: list[ModelTrainingOperatorActionView] = Field(
@@ -944,6 +1330,9 @@ class AdminModelTrainingScorerStatus(ModelTrainingModel):
     leased_runs: int
     screening_submissions: int
     pending_credit_refunds: int
+    runs_by_work_kind: dict[str, int] = Field(default_factory=dict)
+    pending_verifications: int = 0
+    active_penalties: int = 0
     loop_running: bool
     loop_last_error: str | None = None
 

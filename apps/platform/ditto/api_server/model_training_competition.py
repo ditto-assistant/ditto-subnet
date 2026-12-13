@@ -17,6 +17,10 @@ Key responsibilities:
   configured; scorer ``infra`` faults queue automatic refunds).
 * Background loop (``ModelTrainingLoop``) that rotates seasons, releases
   expired winner embargoes, and drains screening without touching hot tables.
+* DITTO-3938 verification lanes (contract section 9): optimistic eval-first
+  runs for ``recipe_data_weights`` with a secret-seeded audit lottery, PoL
+  checkpoint spot-checks and full-retrain reproducibility gates, fraud
+  cooldowns, and attested-sandbox receipts that skip retraining entirely.
 """
 
 from __future__ import annotations
@@ -59,14 +63,20 @@ from ditto.api_models.model_training import (
     ModelTrainingRunSummary,
     ModelTrainingSeasonView,
     ModelTrainingSettings,
+    ModelTrainingSpotCheckResultRequest,
+    ModelTrainingSpotCheckSegment,
     ModelTrainingSubmissionSummary,
+    TrainingRecipe,
+    audit_draw,
     is_crown_eligible,
     season_commitment,
     season_seeds,
     training_composite_score,
+    verification_allows_crown,
 )
 from ditto.db.models import (
     ModelTrainingCreditCharge,
+    ModelTrainingPenalty,
     ModelTrainingRun,
     ModelTrainingScorerHeartbeat,
     ModelTrainingSeason,
@@ -80,6 +90,12 @@ from ditto.model_training_artifacts import (
     BundleScreenResult,
     HuggingFaceBundleFetcher,
     fetch_and_screen_bundle,
+)
+from ditto.model_training_verification import (
+    AttestationRejected,
+    evaluate_spot_check,
+    sample_spot_check_segments,
+    verify_training_attestation,
 )
 
 if TYPE_CHECKING:
@@ -110,8 +126,11 @@ MINER_REJECT_FAULTS = frozenset(
         "invalid_dataset",
         "kl_out_of_bounds",
         "recitation_exceeded",
+        "invalid_checkpoint",
+        "invalid_weights",
     }
 )
+VERIFY_WORK_KINDS = frozenset({"verify_spot_check", "verify_full_retrain"})
 
 
 def _lock_key(name: str) -> int:
@@ -509,10 +528,12 @@ async def insert_submission(
     now: datetime,
     submission_id: UUID | None = None,
     screening_lease_until: datetime | None = None,
+    coldkey: str | None = None,
 ) -> ModelTrainingSubmission:
     row = ModelTrainingSubmission(
         submission_id=submission_id or uuid4(),
         hotkey=hotkey,
+        coldkey=coldkey,
         ditto_user_id=ditto_user_id,
         ditto_link_source=ditto_link_source,
         hf_repo=hf_repo,
@@ -579,6 +600,7 @@ def season_view(row: ModelTrainingSeason) -> ModelTrainingSeasonView:
         opened_at=_aware(row.opened_at),
         closes_at=_aware(row.closes_at),
         closed_at=_aware(row.closed_at) if row.closed_at is not None else None,
+        revealed_secret=row.secret if row.closed_at is not None else None,
     )
 
 
@@ -607,6 +629,7 @@ async def enqueue_reference_run(
         .values(
             run_id=uuid4(),
             kind="reference",
+            work_kind="eval_only",
             submission_id=None,
             base_id=base_id,
             season=season.season,
@@ -629,12 +652,16 @@ async def enqueue_submission_run(
     submission: ModelTrainingSubmission,
     season: ModelTrainingSeason,
     now: datetime,
+    work_kind: str = "train_and_eval",
+    verification: dict[str, object] | None = None,
 ) -> None:
     stmt = (
         pg_insert(ModelTrainingRun)
         .values(
             run_id=uuid4(),
             kind="submission",
+            work_kind=work_kind,
+            verification=verification,
             submission_id=submission.submission_id,
             base_id=submission.base_id,
             season=season.season,
@@ -651,6 +678,64 @@ async def enqueue_submission_run(
         )
     )
     await session.execute(stmt)
+
+
+def expected_parent_king_id(season: ModelTrainingSeason) -> str:
+    """``recipe.parent_king_id`` an adapter must name to evaluate this season."""
+    return (
+        str(season.king_submission_id)
+        if season.king_submission_id is not None
+        else "base"
+    )
+
+
+def initial_work(
+    submission: ModelTrainingSubmission,
+    *,
+    season: ModelTrainingSeason,
+    settings: ModelTrainingSettings,
+) -> tuple[str, str]:
+    """First run a submission needs this season, and its verification status.
+
+    Eval-first lanes need an adapter trained on this season's King; a stale
+    parent, or a lane switched off in settings, falls back to the trusted
+    retrain so no submission is stranded.
+    """
+    lane = submission.verification_lane
+    if lane == "retrain":
+        return "train_and_eval", "not_required"
+    parent = str((submission.recipe or {}).get("parent_king_id") or "base")
+    if parent != expected_parent_king_id(season):
+        return "train_and_eval", "not_required"
+    if lane == "attested" and settings.attested_sandbox_enabled:
+        return "eval_only", "verified"
+    if lane == "optimistic" and settings.optimistic_eval_enabled:
+        return "eval_only", "pending"
+    return "train_and_eval", "not_required"
+
+
+async def enqueue_initial_run(
+    session: AsyncSession,
+    *,
+    submission: ModelTrainingSubmission,
+    season: ModelTrainingSeason,
+    settings: ModelTrainingSettings,
+    now: datetime,
+) -> str:
+    work_kind, verification_status = initial_work(
+        submission, season=season, settings=settings
+    )
+    submission.verification_status = verification_status
+    submission.audit_selected = None
+    submission.updated_at = now
+    await enqueue_submission_run(
+        session,
+        submission=submission,
+        season=season,
+        now=now,
+        work_kind=work_kind,
+    )
+    return work_kind
 
 
 async def _find_season_leader(
@@ -686,6 +771,8 @@ async def _find_season_leader(
     eligible_candidates: list[tuple[ModelTrainingSubmission, ModelTrainingRun]] = []
     for sub, run in latest_by_sub.values():
         king_score = king_scores.get(sub.base_id)
+        if not verification_allows_crown(sub.verification_status):
+            continue
         if run.score is not None and is_crown_eligible(
             score=float(run.score),
             king_score=float(king_score) if king_score is not None else None,
@@ -820,6 +907,7 @@ async def rotate_in_session(
         king_submission_id=next_king_id,
         king_scores={},
         gpu_sku=None,
+        secret=secret_hex,
         settings_revision=resolved.revision,
         opened_at=now,
         closes_at=now + timedelta(days=settings.season_days),
@@ -843,8 +931,12 @@ async def rotate_in_session(
     allowlisted_ids = {b.base_id for b in settings.base_allowlist}
     for sub in active_subs:
         if sub.base_id in allowlisted_ids:
-            await enqueue_submission_run(
-                session, submission=sub, season=new_season, now=now
+            await enqueue_initial_run(
+                session,
+                submission=sub,
+                season=new_season,
+                settings=settings,
+                now=now,
             )
     return new_season
 
@@ -867,6 +959,23 @@ async def accept_screened(
     """Apply a clean screening result with retroactive commitment-block priority."""
     await lock_hotkey(session, submission.hotkey)
     await lock_bundle(session, result.canonical_bundle_sha256)
+
+    # Lane/receipt checks first: a refused receipt must not supersede the
+    # miner's standing submission or reject anyone else's.
+    lane, attestation_run_id, lane_reject = await _screen_verification_lane(
+        session,
+        submission=submission,
+        recipe=result.recipe,
+        settings=settings,
+    )
+    if lane_reject is not None:
+        submission.status = "rejected"
+        submission.reject_reason = _truncate(lane_reject, MAX_REJECT_REASON_CHARS)
+        submission.screening_lease_until = None
+        submission.updated_at = now
+        return
+    submission.verification_lane = lane
+    submission.attestation_run_id = attestation_run_id
 
     # Check if an identical canonical bundle was already publicly crowned.
     released_exact = await session.scalar(
@@ -982,9 +1091,64 @@ async def accept_screened(
 
     season = await current_season(session)
     if season is not None and settings.base(submission.base_id) is not None:
-        await enqueue_submission_run(
-            session, submission=submission, season=season, now=now
+        await enqueue_initial_run(
+            session,
+            submission=submission,
+            season=season,
+            settings=settings,
+            now=now,
         )
+
+
+async def _screen_verification_lane(
+    session: AsyncSession,
+    *,
+    submission: ModelTrainingSubmission,
+    recipe: TrainingRecipe,
+    settings: ModelTrainingSettings,
+) -> tuple[str, str | None, str | None]:
+    """Return ``(lane, attestation_run_id, reject_reason)`` for a screened bundle.
+
+    A receipt is only trusted while Lane 2 is enabled; otherwise the adapter is
+    handled like any other ``recipe_data_weights`` submission (Lane 1 or the
+    retrain fallback), so turning Lane 2 off never strands a miner.
+    """
+    if submission.kind != "recipe_data_weights":
+        return "retrain", None, None
+    manifest = ModelTrainingManifest.model_validate(submission.manifest)
+    if manifest.attestation is None or not settings.attested_sandbox_enabled:
+        return "optimistic", None, None
+    base = settings.base(manifest.base_id)
+    if base is None:
+        return "optimistic", None, "base_not_allowlisted: base left allowlist"
+    try:
+        verified = verify_training_attestation(
+            manifest.attestation,
+            manifest=manifest,
+            recipe=recipe,
+            base=base,
+            settings=settings,
+            hotkey=submission.hotkey,
+            at_ts=int(_aware(submission.created_at).timestamp()),
+        )
+    except AttestationRejected as exc:
+        return "optimistic", None, str(exc)
+    replay = await session.scalar(
+        select(ModelTrainingSubmission.submission_id)
+        .where(
+            ModelTrainingSubmission.attestation_run_id == verified.run_id,
+            ModelTrainingSubmission.submission_id != submission.submission_id,
+        )
+        .limit(1)
+    )
+    if replay is not None:
+        return (
+            "optimistic",
+            None,
+            f"attestation_replay: run_id {verified.run_id} already backs "
+            f"submission {replay}",
+        )
+    return "attested", verified.run_id, None
 
 
 async def screen_next(
@@ -1238,6 +1402,12 @@ async def lease_next_run(
                 run.finished_at = now
                 run.fault = "infra: submission no longer active"
                 continue
+            # An eval-first decision (crown candidate or not) needs the King
+            # baseline; wait for the reference run instead of guessing.
+            if run.work_kind == "eval_only" and run.base_id not in (
+                season.king_scores or {}
+            ):
+                continue
         run.status = "leased"
         run.lease_id = uuid4()
         run.lease_expires_at = now + timedelta(seconds=settings.lease_ttl_seconds)
@@ -1249,13 +1419,22 @@ async def lease_next_run(
     return None
 
 
+@dataclass(frozen=True)
+class ResultOutcome:
+    run: ModelTrainingRun
+    eligible: bool
+    submission_status: str | None = None
+    verification_status: str | None = None
+    next_work_kind: str | None = None
+
+
 async def record_result(
     session: AsyncSession,
     *,
     payload: ModelTrainingResultRequest,
     resolved: ResolvedSettings,
     now: datetime,
-) -> tuple[ModelTrainingRun, bool]:
+) -> ResultOutcome:
     settings = resolved.settings
     run = await session.scalar(
         select(ModelTrainingRun)
@@ -1268,6 +1447,8 @@ async def record_result(
         raise ResultRejected(409, "stale or mismatched lease")
     if run.lease_expires_at is not None and _aware(run.lease_expires_at) < now:
         raise ResultRejected(409, "lease expired")
+    if run.work_kind == "verify_spot_check":
+        raise ResultRejected(409, "spot-check runs report through /spot-check-results")
 
     season = await session.scalar(
         select(ModelTrainingSeason)
@@ -1276,6 +1457,29 @@ async def record_result(
     )
     if season is None or season.closed_at is not None:
         raise ResultRejected(409, "season is closed")
+    sub = (
+        await session.get(ModelTrainingSubmission, run.submission_id)
+        if run.submission_id is not None
+        else None
+    )
+    if run.kind == "submission" and run.work_kind == "eval_only":
+        expected_weights = (
+            ModelTrainingManifest.model_validate(sub.manifest).weights_sha256()
+            if sub is not None
+            else None
+        )
+        if payload.evaluated_weights_sha256 is None:
+            raise ResultRejected(
+                422, "eval_only results must report evaluated_weights_sha256"
+            )
+        if payload.evaluated_weights_sha256 != expected_weights:
+            raise ResultRejected(
+                409, "evaluated_weights_sha256 does not match the submitted adapter"
+            )
+    if run.work_kind == "verify_full_retrain" and payload.probe_kl_tok is None:
+        raise ResultRejected(
+            422, "verify_full_retrain results must report probe_kl_tok"
+        )
     if payload.training_score_version != season.training_score_version:
         raise ResultRejected(422, "training_score_version mismatch")
     if season.gpu_sku is not None and season.gpu_sku != payload.gpu_sku:
@@ -1310,6 +1514,40 @@ async def record_result(
     if season.gpu_sku is None:
         season.gpu_sku = payload.gpu_sku
 
+    if (
+        run.work_kind == "verify_full_retrain"
+        and sub is not None
+        and sub.status in ACTIVE_STATUSES
+    ):
+        mismatch = _full_retrain_mismatch(run, payload=payload, settings=settings)
+        if mismatch is not None:
+            run.status = "failed"
+            run.finished_at = now
+            run.lease_id = None
+            run.lease_expires_at = None
+            run.scorer_id = payload.scorer_id
+            run.scorer_version = payload.scorer_version
+            run.gpu_sku = payload.gpu_sku
+            run.fault = _truncate(
+                f"reproducibility_mismatch: {mismatch}", MAX_FAULT_DETAIL_CHARS
+            )
+            run.verification = {
+                **dict(run.verification or {}),
+                "passed": False,
+                "retrained_score": payload.score,
+                "probe_kl_tok": payload.probe_kl_tok,
+                "merged_weights_sha256": payload.merged_weights_sha256,
+            }
+            await apply_reproducibility_penalty(
+                session, submission=sub, settings=settings, reason=mismatch, now=now
+            )
+            return ResultOutcome(
+                run=run,
+                eligible=False,
+                submission_status=sub.status,
+                verification_status=sub.verification_status,
+            )
+
     run.status = "scored"
     run.score = payload.score
     run.public_score = payload.public_score
@@ -1328,13 +1566,13 @@ async def record_result(
     run.finished_at = now
 
     eligible = False
+    next_work_kind: str | None = None
     if run.kind == "reference":
         scores_map = dict(season.king_scores or {})
         scores_map[run.base_id] = float(payload.score)
         season.king_scores = scores_map
-    elif run.submission_id is not None:
-        sub = await session.get(ModelTrainingSubmission, run.submission_id)
-        if sub is not None and sub.status in ACTIVE_STATUSES:
+    elif sub is not None:
+        if sub.status in ACTIVE_STATUSES:
             sub.status = "scored"
             sub.updated_at = now
             king_score = (season.king_scores or {}).get(sub.base_id)
@@ -1350,7 +1588,336 @@ async def record_result(
                 max_kl_tok=settings.max_kl_tok,
                 max_recitation_share=settings.max_recitation_share,
             )
-    return run, eligible
+            if run.work_kind == "verify_full_retrain":
+                run.verification = {
+                    **dict(run.verification or {}),
+                    "passed": True,
+                    "probe_kl_tok": payload.probe_kl_tok,
+                }
+                sub.verification_status = "verified"
+            elif run.work_kind == "eval_only" and sub.verification_lane == "optimistic":
+                next_work_kind = await _after_optimistic_eval(
+                    session,
+                    submission=sub,
+                    run=run,
+                    season=season,
+                    settings=settings,
+                    eligible=eligible,
+                    now=now,
+                )
+    return ResultOutcome(
+        run=run,
+        eligible=eligible
+        and verification_allows_crown(
+            sub.verification_status if sub is not None else None
+        ),
+        submission_status=sub.status if sub is not None else None,
+        verification_status=sub.verification_status if sub is not None else None,
+        next_work_kind=next_work_kind,
+    )
+
+
+def _full_retrain_mismatch(
+    run: ModelTrainingRun,
+    *,
+    payload: ModelTrainingResultRequest,
+    settings: ModelTrainingSettings,
+) -> str | None:
+    """Why retrained weights do not reproduce the submitted ones, if they do not."""
+    source_score = (run.verification or {}).get("source_score")
+    reasons: list[str] = []
+    if isinstance(source_score, (int, float)):
+        delta = abs(float(payload.score) - float(source_score))
+        if delta > settings.repro_score_tolerance:
+            reasons.append(
+                f"score delta {delta:.4f} > tolerance {settings.repro_score_tolerance}"
+            )
+    if (
+        payload.probe_kl_tok is not None
+        and payload.probe_kl_tok > settings.repro_max_kl_tok
+    ):
+        reasons.append(
+            f"probe KL {payload.probe_kl_tok:.4f} > {settings.repro_max_kl_tok}"
+        )
+    return "; ".join(reasons) if reasons else None
+
+
+def first_verification_kind(
+    submission: ModelTrainingSubmission, *, settings: ModelTrainingSettings
+) -> str:
+    """Spot-check when a usable checkpoint chain exists, else retrain."""
+    if settings.verification_mode == "full_retrain":
+        return "verify_full_retrain"
+    manifest = ModelTrainingManifest.model_validate(submission.manifest)
+    if manifest.checkpoints is None:
+        return "verify_full_retrain"
+    return "verify_spot_check"
+
+
+async def enqueue_verification_run(
+    session: AsyncSession,
+    *,
+    submission: ModelTrainingSubmission,
+    season: ModelTrainingSeason,
+    settings: ModelTrainingSettings,
+    work_kind: str,
+    source: dict[str, object],
+    now: datetime,
+) -> str:
+    """Queue the next verification run; returns the work kind actually queued."""
+    manifest = ModelTrainingManifest.model_validate(submission.manifest)
+    verification: dict[str, object] = {
+        **source,
+        "submitted_weights_sha256": manifest.weights_sha256(),
+    }
+    if work_kind == "verify_spot_check":
+        segments: list[ModelTrainingSpotCheckSegment] = []
+        if manifest.checkpoints is not None:
+            segments = sample_spot_check_segments(
+                manifest.checkpoints,
+                season=season.season,
+                submission_id=submission.submission_id,
+                season_secret=season.secret,
+                count=settings.pol_segments,
+                max_segment_steps=settings.pol_max_segment_steps,
+            )
+        if segments:
+            verification["segments"] = [s.model_dump(mode="json") for s in segments]
+        else:
+            # No checkpoint gap is short enough to replay: retrain instead.
+            work_kind = "verify_full_retrain"
+    await enqueue_submission_run(
+        session,
+        submission=submission,
+        season=season,
+        now=now,
+        work_kind=work_kind,
+        verification=verification,
+    )
+    return work_kind
+
+
+async def _after_optimistic_eval(
+    session: AsyncSession,
+    *,
+    submission: ModelTrainingSubmission,
+    run: ModelTrainingRun,
+    season: ModelTrainingSeason,
+    settings: ModelTrainingSettings,
+    eligible: bool,
+    now: datetime,
+) -> str | None:
+    """Lane 1: verify crown candidates and audited samples; skip everything else."""
+    if settings.audit_sample_rate <= 0.0:
+        audited = False
+    elif season.secret is not None:
+        audited = (
+            audit_draw(
+                season=season.season,
+                submission_id=submission.submission_id,
+                season_secret=season.secret,
+            )
+            < settings.audit_sample_rate
+        )
+    else:
+        # Season opened before DITTO-3938 stored its secret: still unpredictable.
+        audited = secrets.SystemRandom().random() < settings.audit_sample_rate
+    submission.audit_selected = audited
+    if not eligible and not audited:
+        # Cannot beat the King on its own submitted weights: zero training GPU.
+        submission.verification_status = "skipped"
+        return None
+    submission.verification_status = "pending"
+    return await enqueue_verification_run(
+        session,
+        submission=submission,
+        season=season,
+        settings=settings,
+        work_kind=first_verification_kind(submission, settings=settings),
+        source={
+            "source_run_id": str(run.run_id),
+            "source_score": float(run.score) if run.score is not None else None,
+            "eligible_at_eval": eligible,
+            "audit_selected": audited,
+        },
+        now=now,
+    )
+
+
+@dataclass(frozen=True)
+class SpotCheckOutcome:
+    run: ModelTrainingRun
+    passed: bool
+    submission_status: str
+    verification_status: str
+    next_work_kind: str | None
+
+
+async def record_spot_check(
+    session: AsyncSession,
+    *,
+    payload: ModelTrainingSpotCheckResultRequest,
+    resolved: ResolvedSettings,
+    now: datetime,
+) -> SpotCheckOutcome:
+    """Apply a PoL spot-check result: verify, escalate to retrain, or penalize."""
+    settings = resolved.settings
+    run = await session.scalar(
+        select(ModelTrainingRun)
+        .where(ModelTrainingRun.run_id == payload.run_id)
+        .with_for_update()
+    )
+    if run is None:
+        raise ResultRejected(404, "run not found")
+    if run.status != "leased" or run.lease_id != payload.lease_id:
+        raise ResultRejected(409, "stale or mismatched lease")
+    if run.lease_expires_at is not None and _aware(run.lease_expires_at) < now:
+        raise ResultRejected(409, "lease expired")
+    if run.work_kind != "verify_spot_check" or run.submission_id is None:
+        raise ResultRejected(409, "run is not a spot-check run")
+    season = await session.scalar(
+        select(ModelTrainingSeason)
+        .where(ModelTrainingSeason.season == run.season)
+        .with_for_update()
+    )
+    if season is None or season.closed_at is not None:
+        raise ResultRejected(409, "season is closed")
+    sub = await session.get(ModelTrainingSubmission, run.submission_id)
+    if sub is None:
+        raise ResultRejected(404, "submission not found")
+
+    verification = dict(run.verification or {})
+    raw_segments = verification.get("segments")
+    leased = [
+        ModelTrainingSpotCheckSegment.model_validate(seg)
+        for seg in (raw_segments if isinstance(raw_segments, list) else [])
+    ]
+    try:
+        passed, failures = evaluate_spot_check(
+            leased, list(payload.segments), settings=settings
+        )
+    except ValueError as exc:
+        raise ResultRejected(422, str(exc)) from exc
+
+    run.status = "verified"
+    run.finished_at = now
+    run.lease_id = None
+    run.lease_expires_at = None
+    run.scorer_id = payload.scorer_id
+    run.scorer_version = payload.scorer_version
+    run.gpu_sku = payload.gpu_sku
+    run.verification = {
+        **verification,
+        "passed": passed,
+        "failures": failures,
+        "results": [r.model_dump(mode="json") for r in payload.segments],
+    }
+
+    next_work_kind: str | None = None
+    if sub.status not in ACTIVE_STATUSES:
+        return SpotCheckOutcome(
+            run=run,
+            passed=passed,
+            submission_status=sub.status,
+            verification_status=sub.verification_status,
+            next_work_kind=None,
+        )
+    if not passed:
+        await apply_reproducibility_penalty(
+            session,
+            submission=sub,
+            settings=settings,
+            reason="PoL spot-check diverged: " + "; ".join(failures),
+            now=now,
+        )
+    elif (
+        settings.verification_mode == "spot_check_then_full_crown"
+        and verification.get("eligible_at_eval") is True
+    ):
+        next_work_kind = await enqueue_verification_run(
+            session,
+            submission=sub,
+            season=season,
+            settings=settings,
+            work_kind="verify_full_retrain",
+            source={
+                key: verification[key]
+                for key in (
+                    "source_run_id",
+                    "source_score",
+                    "eligible_at_eval",
+                    "audit_selected",
+                )
+                if key in verification
+            },
+            now=now,
+        )
+        sub.updated_at = now
+    else:
+        sub.verification_status = "verified"
+        sub.updated_at = now
+    return SpotCheckOutcome(
+        run=run,
+        passed=passed,
+        submission_status=sub.status,
+        verification_status=sub.verification_status,
+        next_work_kind=next_work_kind,
+    )
+
+
+async def active_penalty(
+    session: AsyncSession,
+    *,
+    hotkey: str,
+    coldkey: str | None,
+    now: datetime,
+) -> ModelTrainingPenalty | None:
+    """Unexpired fraud cooldown on ``hotkey`` or its owner ``coldkey``."""
+    owner = ModelTrainingPenalty.hotkey == hotkey
+    if coldkey:
+        owner = or_(owner, ModelTrainingPenalty.coldkey == coldkey)
+    return await session.scalar(
+        select(ModelTrainingPenalty)
+        .where(owner, ModelTrainingPenalty.until > now)
+        .order_by(ModelTrainingPenalty.until.desc())
+        .limit(1)
+    )
+
+
+async def apply_reproducibility_penalty(
+    session: AsyncSession,
+    *,
+    submission: ModelTrainingSubmission,
+    settings: ModelTrainingSettings,
+    reason: str,
+    now: datetime,
+) -> None:
+    """Reject a non-reproducible submission, keep its fee, and cool down its keys.
+
+    Charged admission fees stay charged (forfeited): unlike an infra fault, a
+    reproducibility mismatch is the miner's doing.
+    """
+    await reject_submission(
+        session,
+        submission=submission,
+        reason=f"reproducibility_mismatch: {reason}",
+        now=now,
+        run_fault="infra: submission failed reproducibility verification",
+    )
+    submission.verification_status = "failed"
+    if settings.fraud_cooldown_seconds > 0:
+        await session.execute(
+            pg_insert(ModelTrainingPenalty)
+            .values(
+                hotkey=submission.hotkey,
+                coldkey=submission.coldkey,
+                submission_id=submission.submission_id,
+                reason=_truncate(f"reproducibility_mismatch: {reason}", 500),
+                until=now + timedelta(seconds=settings.fraud_cooldown_seconds),
+                created_at=now,
+            )
+            .on_conflict_do_nothing(constraint="model_training_penalties_submission")
+        )
 
 
 async def record_fault(
@@ -1412,9 +1979,19 @@ async def record_fault(
         if run.submission_id is not None and payload.error_kind in MINER_REJECT_FAULTS:
             sub = await session.get(ModelTrainingSubmission, run.submission_id)
             if sub is not None and sub.status in ACTIVE_STATUSES:
-                sub.status = "rejected"
-                sub.reject_reason = _truncate(fault_text, MAX_REJECT_REASON_CHARS)
-                sub.updated_at = now
+                if run.work_kind in VERIFY_WORK_KINDS:
+                    # The committed checkpoints/weights could not be replayed.
+                    await apply_reproducibility_penalty(
+                        session,
+                        submission=sub,
+                        settings=settings,
+                        reason=fault_text,
+                        now=now,
+                    )
+                else:
+                    sub.status = "rejected"
+                    sub.reject_reason = _truncate(fault_text, MAX_REJECT_REASON_CHARS)
+                    sub.updated_at = now
                 sub_status = sub.status
 
     if sub_status is None and run.submission_id is not None:
@@ -1450,9 +2027,11 @@ def run_summary(
     *,
     king_score: float | None = None,
     settings: ModelTrainingSettings = DEFAULT_SETTINGS,
+    crown_allowed: bool = True,
 ) -> ModelTrainingRunSummary:
     eligible = (
-        run.status == "scored"
+        crown_allowed
+        and run.status == "scored"
         and run.score is not None
         and is_crown_eligible(
             score=float(run.score),
@@ -1471,6 +2050,7 @@ def run_summary(
         run_id=run.run_id,
         season=run.season,
         kind=run.kind,  # type: ignore[arg-type]
+        work_kind=run.work_kind,  # type: ignore[arg-type]
         status=run.status,  # type: ignore[arg-type]
         score=run.score,
         public_score=run.public_score,
@@ -1510,6 +2090,9 @@ def submission_summary(
         total_steps=sub.total_steps,
         status=sub.status,  # type: ignore[arg-type]
         reject_reason=sub.reject_reason,
+        verification_lane=sub.verification_lane,  # type: ignore[arg-type]
+        verification_status=sub.verification_status,  # type: ignore[arg-type]
+        audit_selected=sub.audit_selected,
         release_status=sub.release_status,  # type: ignore[arg-type]
         crowned_season=sub.crowned_season,
         crowned_at=_aware(sub.crowned_at) if sub.crowned_at is not None else None,
@@ -1523,7 +2106,12 @@ def submission_summary(
         created_at=_aware(sub.created_at),
         updated_at=_aware(sub.updated_at),
         latest_run=(
-            run_summary(run, king_score=king_score, settings=settings)
+            run_summary(
+                run,
+                king_score=king_score,
+                settings=settings,
+                crown_allowed=verification_allows_crown(sub.verification_status),
+            )
             if run is not None
             else None
         ),
@@ -1573,7 +2161,7 @@ async def build_board(
             continue
         kscore = king_scores.get(sub.base_id)
         kscore_f = float(kscore) if kscore is not None else None
-        elig = is_crown_eligible(
+        elig = verification_allows_crown(sub.verification_status) and is_crown_eligible(
             score=float(run.score),
             king_score=kscore_f,
             paired_z=run.paired_z,
@@ -1607,6 +2195,8 @@ async def build_board(
                 kl_tok=run.kl_tok,
                 recitation_share=run.recitation_share,
                 eligible=elig,
+                verification_lane=sub.verification_lane,  # type: ignore[arg-type]
+                verification_status=sub.verification_status,  # type: ignore[arg-type]
                 crowned=sub.crowned_at is not None,
                 release_status=sub.release_status,  # type: ignore[arg-type]
                 public_hf_repo=sub.hf_repo if is_rel else None,
@@ -1739,6 +2329,7 @@ async def reject_submission(
     submission: ModelTrainingSubmission,
     reason: str,
     now: datetime,
+    run_fault: str = "infra: rejected by operator",
 ) -> None:
     submission.status = "rejected"
     submission.reject_reason = _truncate(reason, MAX_REJECT_REASON_CHARS)
@@ -1758,7 +2349,7 @@ async def reject_submission(
             lease_id=None,
             lease_expires_at=None,
             finished_at=now,
-            fault="infra: rejected by operator",
+            fault=run_fault,
         )
     )
 

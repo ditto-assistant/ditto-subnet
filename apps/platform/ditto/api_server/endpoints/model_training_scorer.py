@@ -18,9 +18,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ditto.api_models.model_training import (
     ModelTrainingFaultAck,
     ModelTrainingFaultRequest,
+    ModelTrainingManifest,
     ModelTrainingReferenceWork,
     ModelTrainingResultRequest,
     ModelTrainingResultResponse,
+    ModelTrainingSpotCheckResultRequest,
+    ModelTrainingSpotCheckResultResponse,
+    ModelTrainingVerificationSpec,
     ModelTrainingWorkItem,
     ModelTrainingWorkSettings,
     ModelTrainingWorkSubmission,
@@ -35,6 +39,7 @@ from ditto.api_server.model_training_competition import (
     record_fault,
     record_heartbeat,
     record_result,
+    record_spot_check,
 )
 
 router = APIRouter(prefix="/model-training-scorer", tags=["model_training"])
@@ -102,6 +107,7 @@ async def lease_work(
         lease_id=run.lease_id,
         lease_expires_at=run.lease_expires_at,
         kind=run.kind,  # type: ignore[arg-type]
+        work_kind=run.work_kind,  # type: ignore[arg-type]
         season=season.season,
         training_score_version=season.training_score_version,
         seeds=seeds,
@@ -123,8 +129,17 @@ async def lease_work(
                 target_role=row.target_role,  # type: ignore[arg-type]
                 base_id=row.base_id,
                 kind=row.kind,  # type: ignore[arg-type]
+                verification_lane=row.verification_lane,  # type: ignore[arg-type]
+                weights_sha256=ModelTrainingManifest.model_validate(
+                    row.manifest
+                ).weights_sha256(),
             )
             if row is not None
+            else None
+        ),
+        verification=(
+            ModelTrainingVerificationSpec.model_validate(run.verification)
+            if run.verification is not None
             else None
         ),
         settings=ModelTrainingWorkSettings(
@@ -137,6 +152,11 @@ async def lease_work(
             min_kl_tok=settings.min_kl_tok,
             max_kl_tok=settings.max_kl_tok,
             max_recitation_share=settings.max_recitation_share,
+            repro_score_tolerance=settings.repro_score_tolerance,
+            repro_max_kl_tok=settings.repro_max_kl_tok,
+            pol_min_cosine=settings.pol_min_cosine,
+            pol_max_rel_l2=settings.pol_max_rel_l2,
+            pol_max_loss_delta=settings.pol_max_loss_delta,
         ),
     )
     await session.commit()
@@ -160,7 +180,7 @@ async def post_results(
     )
     resolved = await load_settings(session)
     try:
-        run, eligible = await record_result(
+        outcome = await record_result(
             session, payload=payload, resolved=resolved, now=now
         )
     except ResultRejected as exc:
@@ -168,12 +188,52 @@ async def post_results(
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
     await session.commit()
+    run = outcome.run
     return ModelTrainingResultResponse(
         run_id=run.run_id,
         status=run.status,  # type: ignore[arg-type]
-        score=float(run.score or 0.0),
-        eligible=eligible,
+        score=float(run.score if run.score is not None else payload.score),
+        eligible=outcome.eligible,
         season=run.season,
+        work_kind=run.work_kind,  # type: ignore[arg-type]
+        verification_status=outcome.verification_status,  # type: ignore[arg-type]
+        submission_status=outcome.submission_status,  # type: ignore[arg-type]
+        next_work_kind=outcome.next_work_kind,  # type: ignore[arg-type]
+    )
+
+
+@router.post("/spot-check-results", response_model=ModelTrainingSpotCheckResultResponse)
+async def post_spot_check_results(
+    payload: ModelTrainingSpotCheckResultRequest,
+    _scorer: ScorerDep,
+    session: SessionDep,
+) -> ModelTrainingSpotCheckResultResponse:
+    """Report Proof-of-Learning segment replays for a ``verify_spot_check`` run."""
+    now = datetime.now(UTC)
+    await record_heartbeat(
+        session,
+        scorer_id=payload.scorer_id,
+        scorer_version=payload.scorer_version,
+        gpu_sku=payload.gpu_sku,
+        poll="spot_check",
+        now=now,
+    )
+    resolved = await load_settings(session)
+    try:
+        outcome = await record_spot_check(
+            session, payload=payload, resolved=resolved, now=now
+        )
+    except ResultRejected as exc:
+        await session.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    await session.commit()
+    return ModelTrainingSpotCheckResultResponse(
+        run_id=outcome.run.run_id,
+        status=outcome.run.status,  # type: ignore[arg-type]
+        passed=outcome.passed,
+        verification_status=outcome.verification_status,  # type: ignore[arg-type]
+        submission_status=outcome.submission_status,  # type: ignore[arg-type]
+        next_work_kind=outcome.next_work_kind,  # type: ignore[arg-type]
     )
 
 

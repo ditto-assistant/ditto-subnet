@@ -8782,6 +8782,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/model-training-scorer/spot-check-results": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Spot Check Results
+         * @description Report Proof-of-Learning segment replays for a ``verify_spot_check`` run.
+         */
+        post: operations["post_spot_check_results_api_v1_model_training_scorer_spot_check_results_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/model-training-scorer/work": {
         parameters: {
             query?: never;
@@ -16286,14 +16306,29 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "queued" | "leased" | "scored" | "failed" | "abandoned";
+            status: "queued" | "leased" | "scored" | "verified" | "failed" | "abandoned";
             /** Submission Id */
             submission_id?: string | null;
             /** Training Score Version */
             training_score_version: number;
+            /** Verification */
+            verification?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Work Kind
+             * @default train_and_eval
+             * @enum {string}
+             */
+            work_kind: "train_and_eval" | "eval_only" | "verify_spot_check" | "verify_full_retrain";
         };
         /** AdminModelTrainingScorerStatus */
         AdminModelTrainingScorerStatus: {
+            /**
+             * Active Penalties
+             * @default 0
+             */
+            active_penalties: number;
             /** Heartbeats */
             heartbeats: components["schemas"]["ModelTrainingScorerHeartbeatView"][];
             /** Leased Runs */
@@ -16309,8 +16344,17 @@ export interface components {
             mode: "off" | "shadow" | "enforce";
             /** Pending Credit Refunds */
             pending_credit_refunds: number;
+            /**
+             * Pending Verifications
+             * @default 0
+             */
+            pending_verifications: number;
             /** Queued Runs */
             queued_runs: number;
+            /** Runs By Work Kind */
+            runs_by_work_kind?: {
+                [key: string]: number;
+            };
             /** Screening Submissions */
             screening_submissions: number;
             season?: components["schemas"]["ModelTrainingSeasonView"] | null;
@@ -16358,6 +16402,10 @@ export interface components {
         };
         /** AdminModelTrainingSubmissionDetail */
         AdminModelTrainingSubmissionDetail: {
+            /** Attestation Run Id */
+            attestation_run_id?: string | null;
+            /** Coldkey */
+            coldkey?: string | null;
             /** Credit Charges */
             credit_charges?: components["schemas"]["ModelTrainingCreditChargeView"][];
             /** Ditto Link Source */
@@ -16374,6 +16422,8 @@ export interface components {
             manifest_sha256: string;
             /** Operator Actions */
             operator_actions?: components["schemas"]["ModelTrainingOperatorActionView"][];
+            /** Penalties */
+            penalties?: components["schemas"]["ModelTrainingPenaltyView"][];
             /** Recipe */
             recipe?: {
                 [key: string]: unknown;
@@ -37119,6 +37169,18 @@ export interface components {
              * @enum {string}
              */
             target_role: "executor" | "cpm" | "docpointer" | "tools_head";
+            /**
+             * Verification Lane
+             * @default retrain
+             * @enum {string}
+             */
+            verification_lane: "retrain" | "optimistic" | "attested";
+            /**
+             * Verification Status
+             * @default not_required
+             * @enum {string}
+             */
+            verification_status: "not_required" | "pending" | "verified" | "skipped" | "failed";
         };
         /** ModelTrainingBoardResponse */
         ModelTrainingBoardResponse: {
@@ -37199,7 +37261,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "queued" | "leased" | "scored" | "failed" | "abandoned";
+            status: "queued" | "leased" | "scored" | "verified" | "failed" | "abandoned";
             /** Submission Status */
             submission_status?: ("screening" | "queued" | "scored" | "rejected" | "superseded") | null;
         };
@@ -37211,7 +37273,7 @@ export interface components {
              * Error Kind
              * @enum {string}
              */
-            error_kind: "infra" | "nondeterministic" | "training_failed" | "invalid_recipe" | "invalid_dataset" | "kl_out_of_bounds" | "recitation_exceeded";
+            error_kind: "infra" | "nondeterministic" | "training_failed" | "invalid_recipe" | "invalid_dataset" | "kl_out_of_bounds" | "recitation_exceeded" | "invalid_checkpoint" | "invalid_weights";
             /** Gpu Sku */
             gpu_sku?: string | null;
             /**
@@ -37301,6 +37363,35 @@ export interface components {
             /** Subject */
             subject: string;
         };
+        /**
+         * ModelTrainingPenaltyView
+         * @description A reproducibility-fraud cooldown on a hotkey and its coldkey.
+         */
+        ModelTrainingPenaltyView: {
+            /** Coldkey */
+            coldkey?: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Hotkey */
+            hotkey: string;
+            /** Id */
+            id: number;
+            /** Reason */
+            reason: string;
+            /**
+             * Submission Id
+             * Format: uuid
+             */
+            submission_id: string;
+            /**
+             * Until
+             * Format: date-time
+             */
+            until: string;
+        };
         /** ModelTrainingPerSeedScore */
         ModelTrainingPerSeedScore: {
             /** Holdout Score */
@@ -37331,6 +37422,8 @@ export interface components {
             components?: {
                 [key: string]: number;
             };
+            /** Evaluated Weights Sha256 */
+            evaluated_weights_sha256?: string | null;
             /** Gpu Sku */
             gpu_sku: string;
             /** Holdout Score */
@@ -37348,6 +37441,8 @@ export interface components {
             paired_z?: number | null;
             /** Per Seed */
             per_seed: components["schemas"]["ModelTrainingPerSeedScore"][];
+            /** Probe Kl Tok */
+            probe_kl_tok?: number | null;
             /** Public Score */
             public_score: number;
             /** Recitation Share */
@@ -37373,6 +37468,8 @@ export interface components {
         ModelTrainingResultResponse: {
             /** Eligible */
             eligible: boolean;
+            /** Next Work Kind */
+            next_work_kind?: ("train_and_eval" | "eval_only" | "verify_spot_check" | "verify_full_retrain") | null;
             /**
              * Run Id
              * Format: uuid
@@ -37386,7 +37483,17 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "queued" | "leased" | "scored" | "failed" | "abandoned";
+            status: "queued" | "leased" | "scored" | "verified" | "failed" | "abandoned";
+            /** Submission Status */
+            submission_status?: ("screening" | "queued" | "scored" | "rejected" | "superseded") | null;
+            /** Verification Status */
+            verification_status?: ("not_required" | "pending" | "verified" | "skipped" | "failed") | null;
+            /**
+             * Work Kind
+             * @default train_and_eval
+             * @enum {string}
+             */
+            work_kind: "train_and_eval" | "eval_only" | "verify_spot_check" | "verify_full_retrain";
         };
         /** ModelTrainingRunSummary */
         ModelTrainingRunSummary: {
@@ -37438,7 +37545,13 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "queued" | "leased" | "scored" | "failed" | "abandoned";
+            status: "queued" | "leased" | "scored" | "verified" | "failed" | "abandoned";
+            /**
+             * Work Kind
+             * @default train_and_eval
+             * @enum {string}
+             */
+            work_kind: "train_and_eval" | "eval_only" | "verify_spot_check" | "verify_full_retrain";
         };
         /** ModelTrainingScorerHeartbeatView */
         ModelTrainingScorerHeartbeatView: {
@@ -37496,6 +37609,8 @@ export interface components {
              * Format: date-time
              */
             opened_at: string;
+            /** Revealed Secret */
+            revealed_secret?: string | null;
             /** Season */
             season: number;
             /** Secret Commitment */
@@ -37525,6 +37640,20 @@ export interface components {
              * @enum {string}
              */
             admission_fee_mode: "off" | "ditto_credits";
+            /** Attestation Image Allowlist */
+            attestation_image_allowlist?: string[];
+            /** Attestation Public Keys */
+            attestation_public_keys?: components["schemas"]["TrainingAttestationKey"][];
+            /**
+             * Attested Sandbox Enabled
+             * @default false
+             */
+            attested_sandbox_enabled: boolean;
+            /**
+             * Audit Sample Rate
+             * @default 0.05
+             */
+            audit_sample_rate: number;
             /** Base Allowlist */
             base_allowlist?: components["schemas"]["ModelTrainingBase"][];
             /**
@@ -37542,6 +37671,11 @@ export interface components {
              * @default 24
              */
             embargo_hours: number;
+            /**
+             * Fraud Cooldown Seconds
+             * @default 2592000
+             */
+            fraud_cooldown_seconds: number;
             /**
              * Lease Ttl Seconds
              * @default 14400
@@ -37618,8 +37752,48 @@ export interface components {
              * @enum {string}
              */
             mode: "off" | "shadow" | "enforce";
+            /**
+             * Optimistic Eval Enabled
+             * @default false
+             */
+            optimistic_eval_enabled: boolean;
+            /**
+             * Pol Max Loss Delta
+             * @default 0.1
+             */
+            pol_max_loss_delta: number;
+            /**
+             * Pol Max Rel L2
+             * @default 0.1
+             */
+            pol_max_rel_l2: number;
+            /**
+             * Pol Max Segment Steps
+             * @default 100
+             */
+            pol_max_segment_steps: number;
+            /**
+             * Pol Min Cosine
+             * @default 0.98
+             */
+            pol_min_cosine: number;
+            /**
+             * Pol Segments
+             * @default 3
+             */
+            pol_segments: number;
             /** Rank Shares */
             rank_shares?: number[];
+            /**
+             * Repro Max Kl Tok
+             * @default 0.02
+             */
+            repro_max_kl_tok: number;
+            /**
+             * Repro Score Tolerance
+             * @default 0.02
+             */
+            repro_score_tolerance: number;
             /**
              * Require Ditto Account Link
              * @default true
@@ -37635,6 +37809,12 @@ export interface components {
              * @default 21600
              */
             upload_cooldown_seconds: number;
+            /**
+             * Verification Mode
+             * @default spot_check_then_full_crown
+             * @enum {string}
+             */
+            verification_mode: "spot_check_then_full_crown" | "spot_check_only" | "full_retrain";
         };
         /** ModelTrainingSettingsRevisionView */
         ModelTrainingSettingsRevisionView: {
@@ -37661,6 +37841,98 @@ export interface components {
              * @default true
              */
             settings_valid: boolean;
+        };
+        /** ModelTrainingSpotCheckResultRequest */
+        ModelTrainingSpotCheckResultRequest: {
+            /** Gpu Sku */
+            gpu_sku: string;
+            /**
+             * Lease Id
+             * Format: uuid
+             */
+            lease_id: string;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /** Scorer Id */
+            scorer_id: string;
+            /** Scorer Version */
+            scorer_version: string;
+            /** Segments */
+            segments: components["schemas"]["ModelTrainingSpotCheckSegmentResult"][];
+        };
+        /** ModelTrainingSpotCheckResultResponse */
+        ModelTrainingSpotCheckResultResponse: {
+            /** Next Work Kind */
+            next_work_kind?: ("train_and_eval" | "eval_only" | "verify_spot_check" | "verify_full_retrain") | null;
+            /** Passed */
+            passed: boolean;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "leased" | "scored" | "verified" | "failed" | "abandoned";
+            /**
+             * Submission Status
+             * @enum {string}
+             */
+            submission_status: "screening" | "queued" | "scored" | "rejected" | "superseded";
+            /**
+             * Verification Status
+             * @enum {string}
+             */
+            verification_status: "not_required" | "pending" | "verified" | "skipped" | "failed";
+        };
+        /**
+         * ModelTrainingSpotCheckSegment
+         * @description One Proof-of-Learning segment the scorer must replay and compare.
+         *
+         *     ``start_path`` is ``None`` when the segment starts from step 0 (a fresh
+         *     LoRA on the season's King); otherwise the scorer loads that committed
+         *     checkpoint, replays steps ``start_step+1..end_step`` with the recipe's
+         *     deterministic data order, and compares the result with ``end_path``.
+         */
+        ModelTrainingSpotCheckSegment: {
+            /** Committed Loss */
+            committed_loss: number;
+            /** End Path */
+            end_path: string;
+            /** End Sha256 */
+            end_sha256: string;
+            /** End Step */
+            end_step: number;
+            /** Index */
+            index: number;
+            /** Stage */
+            stage: string;
+            /** Start Path */
+            start_path?: string | null;
+            /** Start Sha256 */
+            start_sha256?: string | null;
+            /** Start Step */
+            start_step: number;
+        };
+        /** ModelTrainingSpotCheckSegmentResult */
+        ModelTrainingSpotCheckSegmentResult: {
+            /** Cosine */
+            cosine: number;
+            /** End Step */
+            end_step: number;
+            /** Kl Tok */
+            kl_tok?: number | null;
+            /** Loss Delta */
+            loss_delta: number;
+            /** Rel L2 */
+            rel_l2: number;
+            /** Start Step */
+            start_step: number;
         };
         /** ModelTrainingSubmissionListResponse */
         ModelTrainingSubmissionListResponse: {
@@ -37701,6 +37973,8 @@ export interface components {
          * @description Public/miner summary (hides private repo/dataset until crowned & released).
          */
         ModelTrainingSubmissionSummary: {
+            /** Audit Selected */
+            audit_selected?: boolean | null;
             /** Base Id */
             base_id: string;
             /** Canonical Bundle Sha256 */
@@ -37774,6 +38048,18 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+            /**
+             * Verification Lane
+             * @default retrain
+             * @enum {string}
+             */
+            verification_lane: "retrain" | "optimistic" | "attested";
+            /**
+             * Verification Status
+             * @default not_required
+             * @enum {string}
+             */
+            verification_status: "not_required" | "pending" | "verified" | "skipped" | "failed";
         };
         /** ModelTrainingUploadTerms */
         ModelTrainingUploadTerms: {
@@ -37786,6 +38072,25 @@ export interface components {
              * @enum {string}
              */
             admission_fee_mode: "off" | "ditto_credits";
+            /** Attestation Image Allowlist */
+            attestation_image_allowlist?: string[];
+            /** Attestation Public Keys */
+            attestation_public_keys?: components["schemas"]["TrainingAttestationKey"][];
+            /**
+             * Attestation Schema
+             * @default ditto-training-attestation-v1
+             */
+            attestation_schema: string;
+            /**
+             * Attested Sandbox Enabled
+             * @default false
+             */
+            attested_sandbox_enabled: boolean;
+            /**
+             * Audit Sample Rate
+             * @default 0
+             */
+            audit_sample_rate: number;
             /** Bases */
             bases: components["schemas"]["ModelTrainingBase"][];
             /**
@@ -37797,6 +38102,11 @@ export interface components {
             crown_margin: number;
             /** Embargo Hours */
             embargo_hours: number;
+            /**
+             * Fraud Cooldown Seconds
+             * @default 0
+             */
+            fraud_cooldown_seconds: number;
             /** King Submission Id */
             king_submission_id?: string | null;
             /**
@@ -37834,6 +38144,16 @@ export interface components {
              */
             mode: "off" | "shadow" | "enforce";
             /**
+             * Optimistic Eval Enabled
+             * @default false
+             */
+            optimistic_eval_enabled: boolean;
+            /**
+             * Pol Max Segment Steps
+             * @default 100
+             */
+            pol_max_segment_steps: number;
+            /**
              * Recipe Schema
              * @default ditto-training-recipe-v1
              */
@@ -37849,6 +38169,26 @@ export interface components {
             signature_domain: string;
             /** Upload Cooldown Seconds */
             upload_cooldown_seconds: number;
+            /**
+             * Verification Mode
+             * @default spot_check_then_full_crown
+             * @enum {string}
+             */
+            verification_mode: "spot_check_then_full_crown" | "spot_check_only" | "full_retrain";
+        };
+        /**
+         * ModelTrainingVerificationSpec
+         * @description What a verification run compares against (verify_* work kinds).
+         */
+        ModelTrainingVerificationSpec: {
+            /** Segments */
+            segments?: components["schemas"]["ModelTrainingSpotCheckSegment"][];
+            /** Source Run Id */
+            source_run_id?: string | null;
+            /** Source Score */
+            source_score?: number | null;
+            /** Submitted Weights Sha256 */
+            submitted_weights_sha256?: string | null;
         };
         /** ModelTrainingWorkItem */
         ModelTrainingWorkItem: {
@@ -37887,6 +38227,13 @@ export interface components {
             submission?: components["schemas"]["ModelTrainingWorkSubmission"] | null;
             /** Training Score Version */
             training_score_version: number;
+            verification?: components["schemas"]["ModelTrainingVerificationSpec"] | null;
+            /**
+             * Work Kind
+             * @default train_and_eval
+             * @enum {string}
+             */
+            work_kind: "train_and_eval" | "eval_only" | "verify_spot_check" | "verify_full_retrain";
         };
         /** ModelTrainingWorkSettings */
         ModelTrainingWorkSettings: {
@@ -37908,6 +38255,31 @@ export interface components {
             min_crown_z: number;
             /** Min Kl Tok */
             min_kl_tok: number;
+            /**
+             * Pol Max Loss Delta
+             * @default 0.1
+             */
+            pol_max_loss_delta: number;
+            /**
+             * Pol Max Rel L2
+             * @default 0.1
+             */
+            pol_max_rel_l2: number;
+            /**
+             * Pol Min Cosine
+             * @default 0.98
+             */
+            pol_min_cosine: number;
+            /**
+             * Repro Max Kl Tok
+             * @default 0.02
+             */
+            repro_max_kl_tok: number;
+            /**
+             * Repro Score Tolerance
+             * @default 0.02
+             */
+            repro_score_tolerance: number;
         };
         /** ModelTrainingWorkSubmission */
         ModelTrainingWorkSubmission: {
@@ -37948,6 +38320,14 @@ export interface components {
              * @enum {string}
              */
             target_role: "executor" | "cpm" | "docpointer" | "tools_head";
+            /**
+             * Verification Lane
+             * @default retrain
+             * @enum {string}
+             */
+            verification_lane: "retrain" | "optimistic" | "attested";
+            /** Weights Sha256 */
+            weights_sha256?: string | null;
         };
         /**
          * NameClaimEndorsementView
@@ -52320,6 +52700,20 @@ export interface components {
             /** Scope */
             scope: string;
             settings: components["schemas"]["TrackShareSettings"];
+        };
+        /**
+         * TrainingAttestationKey
+         * @description One trusted Ed25519 receipt-signing public key (raw 32 bytes, hex).
+         */
+        TrainingAttestationKey: {
+            /** Issuer */
+            issuer: string;
+            /** Kid */
+            kid: string;
+            /** Not After */
+            not_after?: number | null;
+            /** Public Key */
+            public_key: string;
         };
         /** TranscriptMirrorSettingsRevision */
         TranscriptMirrorSettingsRevision: {
@@ -74286,6 +74680,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ModelTrainingResultResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_spot_check_results_api_v1_model_training_scorer_spot_check_results_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelTrainingSpotCheckResultRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTrainingSpotCheckResultResponse"];
                 };
             };
             /** @description Validation Error */

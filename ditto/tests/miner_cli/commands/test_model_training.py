@@ -77,3 +77,117 @@ def test_recipe_data_weights_requires_both_adapter_files(tmp_path: Path) -> None
             license_id="apache-2.0",
             attestation="Synthetic test dataset",
         )
+
+
+def _weights_bundle(tmp_path: Path) -> Path:
+    bundle_dir = tmp_path / "lane-bundle"
+    scaffold_starter_bundle(bundle_dir, role="executor", base_id="qwen3.5-2b")
+    (bundle_dir / "adapter_config.json").write_text('{"r": 32}\n')
+    (bundle_dir / "adapter_model.safetensors").write_bytes(b"final-adapter")
+    (bundle_dir / "ckpt").mkdir()
+    (bundle_dir / "ckpt" / "step-100.safetensors").write_bytes(b"ckpt-100")
+    return bundle_dir
+
+
+def test_checkpoint_log_commits_pol_chain(tmp_path: Path) -> None:
+    import json
+
+    bundle_dir = _weights_bundle(tmp_path)
+    log = tmp_path / "checkpoints.jsonl"
+    log.write_text(
+        "\n".join(
+            json.dumps(e)
+            for e in (
+                {
+                    "step": 200,
+                    "stage": "stage-1-sft",
+                    "path": "adapter_model.safetensors",
+                    "loss": 0.8,
+                    "data_seed": 42,
+                    "batch_offset": 3200,
+                },
+                {
+                    "step": 100,
+                    "stage": "stage-1-sft",
+                    "path": "ckpt/step-100.safetensors",
+                    "loss": 1.2,
+                    "data_seed": 42,
+                    "batch_offset": 1600,
+                },
+            )
+        )
+        + "\n"
+    )
+    manifest_path, _ = build_manifest(
+        bundle_dir,
+        role="executor",
+        base_id="qwen3.5-2b",
+        kind="recipe_data_weights",
+        license_id="apache-2.0",
+        attestation="Synthetic test dataset",
+        checkpoint_log=log,
+    )
+    manifest = json.loads(manifest_path.read_text())
+    chain = manifest["checkpoints"]
+    assert [e["step"] for e in chain["entries"]] == [100, 200]
+    assert chain["every_n_steps"] == 100
+    assert "ckpt/step-100.safetensors" in {f["path"] for f in manifest["files"]}
+    validate_bundle_dir(bundle_dir)
+
+    with pytest.raises(ModelTrainingError, match="require --kind recipe_data_weights"):
+        build_manifest(
+            bundle_dir,
+            role="executor",
+            base_id="qwen3.5-2b",
+            kind="recipe_data",
+            license_id="apache-2.0",
+            attestation="",
+            checkpoint_log=log,
+        )
+
+
+def test_sandbox_attestation_must_name_this_bundle(tmp_path: Path) -> None:
+    import hashlib
+    import json
+
+    from ditto.miner_cli.commands.model_training import file_set_sha256
+
+    bundle_dir = _weights_bundle(tmp_path)
+
+    def sha(rel: str) -> str:
+        return hashlib.sha256((bundle_dir / rel).read_bytes()).hexdigest()
+
+    receipt = {
+        "schema": "ditto-training-attestation-v1",
+        "recipe_sha256": sha("recipe.json"),
+        "dataset_sha256": file_set_sha256(
+            {"data/sft_train.jsonl": sha("data/sft_train.jsonl")}
+        ),
+        "adapter_config_sha256": sha("adapter_config.json"),
+        "adapter_model_sha256": sha("adapter_model.safetensors"),
+    }
+    att = tmp_path / "attestation.json"
+    att.write_text(json.dumps({"attestation": {"receipt": receipt, "signature": "ab"}}))
+    manifest_path, _ = build_manifest(
+        bundle_dir,
+        role="executor",
+        base_id="qwen3.5-2b",
+        kind="recipe_data_weights",
+        license_id="apache-2.0",
+        attestation="",
+        sandbox_attestation=att,
+    )
+    assert json.loads(manifest_path.read_text())["attestation"]["receipt"] == receipt
+
+    # Retraining locally after the sandbox run changes the adapter bytes.
+    (bundle_dir / "adapter_model.safetensors").write_bytes(b"different")
+    with pytest.raises(ModelTrainingError, match="adapter_model_sha256"):
+        build_manifest(
+            bundle_dir,
+            role="executor",
+            base_id="qwen3.5-2b",
+            kind="recipe_data_weights",
+            license_id="apache-2.0",
+            attestation="",
+            sandbox_attestation=att,
+        )

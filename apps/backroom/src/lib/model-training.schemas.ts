@@ -20,6 +20,17 @@ export const MODEL_TRAINING_SUBMISSION_STATUSES = [
   'screening', 'queued', 'scored', 'rejected', 'superseded',
 ] as const
 export const MODEL_TRAINING_ADMISSION_FEE_MODES = ['off', 'ditto_credits'] as const
+// DITTO-3938 verification lanes (Lane 1 optimistic eval-first, Lane 2 attested).
+export const MODEL_TRAINING_VERIFICATION_MODES = [
+  'spot_check_then_full_crown', 'spot_check_only', 'full_retrain',
+] as const
+export const MODEL_TRAINING_VERIFICATION_LANES = ['retrain', 'optimistic', 'attested'] as const
+export const MODEL_TRAINING_VERIFICATION_STATUSES = [
+  'not_required', 'pending', 'verified', 'skipped', 'failed',
+] as const
+export const MODEL_TRAINING_WORK_KINDS = [
+  'train_and_eval', 'eval_only', 'verify_spot_check', 'verify_full_retrain',
+] as const
 
 export const ROTATE_MODEL_TRAINING_SEASON_CONFIRMATION = 'ROTATE MODEL TRAINING SEASON'
 export const RESCORE_MODEL_TRAINING_CONFIRMATION = 'RESCORE MODEL TRAINING SUBMISSION'
@@ -37,6 +48,13 @@ const modelTrainingBaseSchema = z.object({
   parameters: z.number().int().min(1),
   architectures: z.array(z.string()).min(1).max(4),
   lora_target_modules: z.array(z.string()).min(1).max(32),
+})
+
+const attestationKeySchema = z.object({
+  kid: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+  issuer: z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/),
+  public_key: z.string().regex(/^[0-9a-f]{64}$/),
+  not_after: z.number().int().nonnegative().nullable().optional(),
 })
 
 export const modelTrainingSettingsSchema = z
@@ -66,6 +84,20 @@ export const modelTrainingSettingsSchema = z
     bench_version: z.number().int().min(1).max(999),
     lease_ttl_seconds: z.number().int().min(600).max(86_400),
     max_attempts: z.number().int().min(1).max(20),
+    optimistic_eval_enabled: z.boolean(),
+    verification_mode: z.enum(MODEL_TRAINING_VERIFICATION_MODES),
+    audit_sample_rate: z.number().min(0).max(1),
+    repro_score_tolerance: z.number().min(0).max(1),
+    repro_max_kl_tok: z.number().min(0).max(20),
+    pol_segments: z.number().int().min(1).max(8),
+    pol_max_segment_steps: z.number().int().min(10).max(1_000),
+    pol_min_cosine: z.number().min(0).max(1),
+    pol_max_rel_l2: z.number().min(0).max(10),
+    pol_max_loss_delta: z.number().min(0).max(10),
+    fraud_cooldown_seconds: z.number().int().min(0).max(365 * 86_400),
+    attested_sandbox_enabled: z.boolean(),
+    attestation_public_keys: z.array(attestationKeySchema).max(8),
+    attestation_image_allowlist: z.array(z.string().regex(/^sha256:[0-9a-f]{64}$/)).max(16),
   })
   .superRefine((s, ctx) => {
     const baseIds = s.base_allowlist.map((b) => b.base_id)
@@ -96,6 +128,25 @@ export const modelTrainingSettingsSchema = z
         code: z.ZodIssueCode.custom,
         path: ['rank_shares'],
         message: `rank_shares must sum to a value in (0, 1] (got ${shareSum})`,
+      })
+    }
+    const kids = s.attestation_public_keys.map((k) => k.kid)
+    if (new Set(kids).size !== kids.length) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['attestation_public_keys'],
+        message: 'attestation_public_keys must not repeat a kid',
+      })
+    }
+    if (
+      s.attested_sandbox_enabled &&
+      (s.attestation_public_keys.length === 0 || s.attestation_image_allowlist.length === 0)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['attested_sandbox_enabled'],
+        message:
+          'attested_sandbox_enabled requires at least one attestation_public_keys entry and one attestation_image_allowlist digest',
       })
     }
     if (s.admission_fee_mode === 'ditto_credits') {

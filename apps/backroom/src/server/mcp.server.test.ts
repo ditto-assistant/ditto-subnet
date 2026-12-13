@@ -1306,7 +1306,9 @@ describe('Backroom MCP tools', () => {
     // bounded integer input, one-line summary, detail in tool help) and three
     // optional cost fields on the settings write add about 940 bytes: measured
     // 288,348 bytes, still under 289,000.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(289_000)
+    // The DITTO-3938 verification-lane fields in set_model_training_settings'
+    // whole-object input schema bring it to a measured 289,975 bytes; keep ~1 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(291_000)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
