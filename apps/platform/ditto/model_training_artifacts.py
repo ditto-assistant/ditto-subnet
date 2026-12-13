@@ -337,11 +337,28 @@ def _validate_example_for_method(
                 "and 'rejected'",
             )
     elif method == "grpo":
-        if not isinstance(obj.get("prompt"), (str, list)):
+        if not (
+            isinstance(obj.get("prompt"), (str, list))
+            and any(k in obj for k in ("verifier", "ground_truth"))
+        ):
             raise ArtifactRejected(
                 "invalid_grpo_example",
-                f"line {line_no}: GRPO example requires 'prompt'",
+                f"line {line_no}: GRPO example requires 'prompt' and "
+                "verifier/ground-truth metadata",
             )
+
+
+def _safe_bundle_path(root: Path, rel_path: str) -> Path:
+    """Resolve ``rel_path`` under ``root``, rejecting traversal outside ``root``."""
+    if rel_path.startswith("/") or "\\" in rel_path or ".." in rel_path.split("/"):
+        raise ArtifactRejected("invalid_path", f"path {rel_path!r} escapes bundle root")
+    root_resolved = root.resolve()
+    target = (root_resolved / rel_path).resolve()
+    if not target.is_relative_to(root_resolved):
+        raise ArtifactRejected(
+            "path_traversal", f"path {rel_path!r} resolves outside bundle root"
+        )
+    return target
 
 
 def screen_local_bundle(
@@ -364,7 +381,7 @@ def screen_local_bundle(
 
     # Verify manifest file sizes and SHA-256 on disk.
     for entry in manifest.files:
-        file_path = root / entry.path
+        file_path = _safe_bundle_path(root, entry.path)
         if not file_path.is_file():
             raise ArtifactRejected("missing_file", f"{entry.path!r} not found")
         size, digest = _hash_file(file_path)
@@ -379,7 +396,7 @@ def screen_local_bundle(
                 f"{entry.path!r}: expected {entry.sha256}, got {digest}",
             )
 
-    recipe_path = root / manifest.recipe_file
+    recipe_path = _safe_bundle_path(root, manifest.recipe_file)
     recipe, canonical_recipe_sha = parse_and_validate_recipe(
         recipe_path.read_bytes(),
         manifest=manifest,
@@ -391,7 +408,7 @@ def screen_local_bundle(
     total_examples = 0
     stage_counts: dict[str, int] = {}
     for stage in recipe.stages:
-        ds_path = root / stage.dataset_file
+        ds_path = _safe_bundle_path(root, stage.dataset_file)
         stage_n = 0
         with ds_path.open("r", encoding="utf-8") as fh:
             for line_no, raw_line in enumerate(fh, start=1):
@@ -519,9 +536,28 @@ class HuggingFaceBundleFetcher:
         *,
         max_bytes: int,
     ) -> tuple[int, str]:
-        try:
-            from huggingface_hub import hf_hub_download
+        from huggingface_hub import HfApi, hf_hub_download
 
+        api = HfApi(endpoint=self._endpoint, token=self._token)
+        try:
+            info = api.model_info(
+                repo_id=hf_repo, revision=revision, files_metadata=True
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise ArtifactUnavailable(
+                f"file metadata lookup for {path!r} failed: {exc}"
+            ) from exc
+        remote_size = next(
+            (s.size for s in (info.siblings or []) if s.rfilename == path), None
+        )
+        if remote_size is None:
+            raise ArtifactUnavailable(f"size metadata unavailable for {path!r}")
+        if remote_size > max_bytes:
+            raise ArtifactRejected(
+                "file_exceeds_limit",
+                f"{path!r} is {remote_size} bytes, exceeds {max_bytes}",
+            )
+        try:
             cached = Path(
                 hf_hub_download(
                     repo_id=hf_repo,
@@ -585,7 +621,7 @@ def fetch_and_screen_bundle(
             hf_repo,
             revision,
             entry.path,
-            work_dir / entry.path,
+            _safe_bundle_path(work_dir, entry.path),
             max_bytes=entry.bytes,
         )
     return screen_local_bundle(

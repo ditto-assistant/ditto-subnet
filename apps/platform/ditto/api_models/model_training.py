@@ -826,7 +826,7 @@ class AdminModelTrainingSettingsRequest(BaseModel):
     scope: Literal["*"] = "*"
     expected_revision: Annotated[int, Field(ge=0)]
     settings: ModelTrainingSettings
-    reason: Annotated[str, Field(min_length=8, max_length=4000)]
+    reason: Annotated[str, Field(min_length=8)]
     actor: Annotated[str, Field(min_length=1, max_length=120)]
     confirmation: Annotated[str, Field(min_length=1, max_length=160)]
 
@@ -942,7 +942,7 @@ class AdminModelTrainingScorerStatus(ModelTrainingModel):
 class AdminRotateTrainingSeasonRequest(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
 
-    reason: Annotated[str, Field(min_length=8, max_length=4000)]
+    reason: Annotated[str, Field(min_length=8)]
     actor: Annotated[str, Field(min_length=1, max_length=120)]
     confirmation: Annotated[str, Field(min_length=1, max_length=120)]
     promote_leader_to_king: bool = True
@@ -960,6 +960,6 @@ class AdminModelTrainingSubmissionActionRequest(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
 
     expected_status: SubmissionStatus
-    reason: Annotated[str, Field(min_length=8, max_length=4000)]
+    reason: Annotated[str, Field(min_length=8)]
     actor: Annotated[str, Field(min_length=1, max_length=120)]
     confirmation: Annotated[str, Field(min_length=1, max_length=120)]

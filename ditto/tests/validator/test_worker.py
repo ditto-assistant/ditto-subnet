@@ -445,6 +445,9 @@ def _config() -> MagicMock:
     cfg.model_context_track_state = "shadow"
     cfg.model_context_weight_eligible = False
     cfg.model_context_rank_shares = (0.50, 0.20, 0.13, 0.10, 0.07)
+    cfg.model_training_track_state = "shadow"
+    cfg.model_training_weight_eligible = False
+    cfg.model_training_rank_shares = (0.50, 0.20, 0.13, 0.10, 0.07)
     cfg.min_stake_tao = 0.0
     cfg.sweep_seconds = 120
     cfg.epoch_seconds = 3600

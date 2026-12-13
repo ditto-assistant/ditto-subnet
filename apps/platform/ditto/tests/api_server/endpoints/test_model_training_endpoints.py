@@ -33,7 +33,7 @@ from ditto.api_server.model_training_competition import (
     sync_crowned_releases,
 )
 from ditto.chain.models import BlockInfo, HotkeyCommitment, NeuronInfo
-from ditto.db.models import MinerDittoLink
+from ditto.db.models import MinerDittoLink, ModelTrainingSubmission
 from ditto.tests.api_server.conftest import answer_registration_from_neurons
 from ditto.tests.api_server.endpoints.test_scoring import _KEYPAIR as _VALIDATOR
 from ditto.tests.api_server.endpoints.test_scoring import _ledger_headers
@@ -474,3 +474,33 @@ async def test_full_model_training_shadow_lifecycle_and_crowned_release(
     assert rel_after["releases"][0]["hf_repo"] == hf_repo
     assert rel_after["releases"][0]["recipe"]["stages"][0]["method"] == "sft"
     assert rel_after["releases"][0]["crowned_season"] == 1
+
+    # 11. Regression: a rejected embargoed submission must never be released.
+    async with session_maker() as session:
+        rej = ModelTrainingSubmission(
+            submission_id=uuid4(),
+            hotkey=_MINER.ss58_address,
+            hf_repo="miner/rejected-embargo",
+            revision="b" * 40,
+            manifest={"schema": "ditto-model-training-manifest-v1"},
+            manifest_sha256="c" * 64,
+            target_role="executor",
+            base_id="qwen3.5-2b",
+            kind="recipe_data",
+            commitment_block=6_000_001,
+            total_bytes=1024,
+            dataset_bytes=512,
+            status="rejected",
+            reject_reason="duplicate_bundle: rejected after embargo",
+            release_status="embargoed",
+            release_at=datetime.now(UTC) - timedelta(hours=1),
+        )
+        session.add(rej)
+        await session.commit()
+        released_rej = await sync_crowned_releases(session, now=datetime.now(UTC))
+        await session.commit()
+        assert released_rej == 0
+        refreshed = await session.get(ModelTrainingSubmission, rej.submission_id)
+        assert refreshed is not None
+        assert refreshed.release_status == "embargoed"
+        assert refreshed.released_at is None

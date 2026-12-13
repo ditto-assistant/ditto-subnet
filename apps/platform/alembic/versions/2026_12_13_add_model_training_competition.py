@@ -189,7 +189,13 @@ def upgrade() -> None:
         sa.Column("seeds", postgresql.JSONB(), nullable=False),
         sa.Column("bench_version", sa.Integer(), nullable=False),
         sa.Column("training_score_version", sa.Integer(), nullable=False),
-        sa.Column("king_submission_id", sa.UUID()),
+        sa.Column(
+            "king_submission_id",
+            sa.UUID(),
+            sa.ForeignKey(
+                "model_training_submissions.submission_id", ondelete="SET NULL"
+            ),
+        ),
         sa.Column(
             "king_scores",
             postgresql.JSONB(),

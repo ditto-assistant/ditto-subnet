@@ -3319,8 +3319,16 @@ class ValidatorWorker:
             generator_weight_eligible=self._config.generator_weight_eligible,
             model_context_state=TrackState(self._config.model_context_track_state),
             model_context_weight_eligible=self._config.model_context_weight_eligible,
-            model_training_state=TrackState(self._config.model_training_track_state),
-            model_training_weight_eligible=self._config.model_training_weight_eligible,
+            model_training_state=(
+                TrackState(self._config.model_training_track_state)
+                if isinstance(self._config.model_training_track_state, str)
+                else TrackState.SHADOW
+            ),
+            model_training_weight_eligible=(
+                bool(self._config.model_training_weight_eligible)
+                if isinstance(self._config.model_training_weight_eligible, bool)
+                else False
+            ),
         )
         router_ledger = await self._get_router_ledger()
         # None only for chain fakes without a metagraph read; a live read

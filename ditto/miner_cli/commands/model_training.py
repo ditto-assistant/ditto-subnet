@@ -23,7 +23,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -187,6 +189,16 @@ def scaffold_starter_bundle(
     return recipe_path, dataset_path
 
 
+def _safe_bundle_path(root: Path, rel_path: str) -> Path:
+    if rel_path.startswith("/") or "\\" in rel_path or ".." in rel_path.split("/"):
+        raise ModelTrainingError(f"path {rel_path!r} escapes bundle root")
+    root_resolved = root.resolve()
+    target = (root_resolved / rel_path).resolve()
+    if not target.is_relative_to(root_resolved):
+        raise ModelTrainingError(f"path {rel_path!r} resolves outside bundle root")
+    return target
+
+
 def build_manifest(
     root: Path,
     *,
@@ -230,7 +242,7 @@ def build_manifest(
     for rel in rel_paths:
         if any(rel.lower().endswith(sfx) for sfx in FORBIDDEN_SUFFIXES):
             raise ModelTrainingError(f"forbidden file format: {rel}")
-        fp = root / rel
+        fp = _safe_bundle_path(root, rel)
         if not fp.is_file():
             raise ModelTrainingError(f"referenced file not found: {rel}")
         size, digest = _hash_file(fp)
@@ -269,7 +281,7 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
         )
 
     for entry in manifest.get("files", []):
-        fp = root / entry["path"]
+        fp = _safe_bundle_path(root, entry["path"])
         if not fp.is_file():
             raise ModelTrainingError(f"missing file {entry['path']!r}")
         size, digest = _hash_file(fp)
@@ -278,7 +290,8 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
                 f"checksum/size drift for {entry['path']!r}; regenerate manifest"
             )
 
-    recipe = json.loads((root / manifest["recipe_file"]).read_text(encoding="utf-8"))
+    recipe_path = _safe_bundle_path(root, manifest["recipe_file"])
+    recipe = json.loads(recipe_path.read_text(encoding="utf-8"))
     if recipe.get("schema") != RECIPE_SCHEMA:
         raise ModelTrainingError(f"unexpected recipe schema {recipe.get('schema')!r}")
     stages = recipe.get("stages") or []
@@ -291,7 +304,7 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
         method = st.get("method")
         if method not in ALLOWED_METHODS:
             raise ModelTrainingError(f"unsupported stage method {method!r}")
-        ds_path = root / st["dataset_file"]
+        ds_path = _safe_bundle_path(root, st["dataset_file"])
         with ds_path.open("r", encoding="utf-8") as fh:
             for line_no, raw_line in enumerate(fh, start=1):
                 line = raw_line.strip()
@@ -324,6 +337,34 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
         "unique_examples": len(ex_hashes),
         "canonical_dataset_sha256": ds_h.hexdigest(),
     }
+
+
+def _load_wallet(args: argparse.Namespace) -> tuple[str, Any]:
+    coldkey_name, hotkey_name = resolve_wallet_names(
+        coldkey_name=getattr(args, "coldkey_name", None),
+        hotkey_name=getattr(args, "hotkey_name", None),
+        interactive=sys.stdin.isatty() and not getattr(args, "yes", False),
+    )
+    handle, wallet = load_wallet(coldkey_name=coldkey_name, hotkey_name=hotkey_name)
+    return str(handle.hotkey_ss58), wallet
+
+
+def _add_wallet_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--wallet.name",
+        "--wallet-name",
+        "--coldkey",
+        dest="coldkey_name",
+        default=os.environ.get("WALLET_NAME"),
+    )
+    parser.add_argument(
+        "--wallet.hotkey",
+        "--wallet-hotkey",
+        "--hotkey",
+        dest="hotkey_name",
+        default=os.environ.get("HOTKEY_NAME"),
+    )
+    parser.add_argument("-y", "--yes", action="store_true")
 
 
 def add_subparser(
@@ -360,8 +401,7 @@ def add_subparser(
         "commit", help="Write on-chain dmt1:<manifest_sha256> commitment"
     )
     p_commit.add_argument("--manifest", type=Path, required=True)
-    p_commit.add_argument("--wallet-name")
-    p_commit.add_argument("--wallet-hotkey")
+    _add_wallet_args(p_commit)
     p_commit.add_argument("--network", default="finney")
     p_commit.add_argument("--netuid", type=int, default=DEFAULT_NETUID)
 
@@ -369,20 +409,24 @@ def add_subparser(
     p_sub.add_argument("--repo", required=True)
     p_sub.add_argument("--revision", required=True)
     p_sub.add_argument("--manifest", type=Path, required=True)
-    p_sub.add_argument("--wallet-name")
-    p_sub.add_argument("--wallet-hotkey")
+    _add_wallet_args(p_sub)
+    p_sub.add_argument("--network", default="finney")
 
     p_stat = sub.add_parser("status", help="List your model_training submissions")
     p_stat.add_argument("--hotkey")
-    p_stat.add_argument("--wallet-name")
-    p_stat.add_argument("--wallet-hotkey")
+    _add_wallet_args(p_stat)
+    p_stat.add_argument("--network", default="finney")
     p_stat.add_argument("--limit", type=int, default=20)
 
-    sub.add_parser("board", help="Show the current model_training shadow board")
+    p_board = sub.add_parser(
+        "board", help="Show the current model_training shadow board"
+    )
+    p_board.add_argument("--network", default="finney")
 
     p_rel = sub.add_parser(
         "releases", help="List publicly released crowned datasets & recipes"
     )
+    p_rel.add_argument("--network", default="finney")
     p_rel.add_argument("--limit", type=int, default=20)
 
     p.set_defaults(func=run)
@@ -417,72 +461,74 @@ def run(args: argparse.Namespace) -> int:
         raw = args.manifest.read_bytes()
         digest = sha256_bytes(raw)
         commit_str = commitment_value(digest)
-        wname, whot = resolve_wallet_names(args.wallet_name, args.wallet_hotkey)
-        wallet = load_wallet(wname, whot)
+        hotkey, wallet = _load_wallet(args)
         import bittensor
 
         net = resolve_network(args.network)
-        subtensor = bittensor.Subtensor(network=net)
+        subtensor = bittensor.Subtensor(network=net.subtensor_network)
         subtensor.set_commitment(wallet=wallet, netuid=args.netuid, data=commit_str)
-        print(f"Committed {commit_str} for {wallet.hotkey.ss58_address}")
+        print(f"Committed {commit_str} for {hotkey}")
         return 0
 
-    api = ApiClient(args.api_url)
-    if cmd == "submit":
-        if not _HF_REPO.fullmatch(args.repo):
-            raise ModelTrainingError(f"invalid Hugging Face repo id: {args.repo!r}")
-        if not _REVISION.fullmatch(args.revision):
-            raise ModelTrainingError(
-                "revision must be a 40-character lowercase hex commit SHA"
+    network = resolve_network(getattr(args, "network", "finney"))
+    base_url = getattr(args, "api_url", None) or network.api_url
+    with ApiClient(base_url=base_url) as api:
+        if cmd == "submit":
+            if not _HF_REPO.fullmatch(args.repo):
+                raise ModelTrainingError(f"invalid Hugging Face repo id: {args.repo!r}")
+            if not _REVISION.fullmatch(args.revision):
+                raise ModelTrainingError(
+                    "revision must be a 40-character lowercase hex commit SHA"
+                )
+            raw = args.manifest.read_bytes()
+            raw_text = raw.decode("utf-8")
+            digest = sha256_bytes(raw)
+            hotkey, wallet = _load_wallet(args)
+            ts = int(time.time())
+            nonce = uuid4()
+            sig = wallet.hotkey.sign(
+                build_signature_payload(
+                    hotkey=hotkey,
+                    hf_repo=args.repo,
+                    revision=args.revision,
+                    manifest_sha256=digest,
+                    ts=ts,
+                    nonce=nonce,
+                )
+            ).hex()
+            resp = api.post_model_training_submission(
+                {
+                    "hotkey": hotkey,
+                    "hf_repo": args.repo,
+                    "revision": args.revision,
+                    "manifest_raw": raw_text,
+                    "manifest_sha256": digest,
+                    "ts": ts,
+                    "nonce": str(nonce),
+                    "signature": sig,
+                }
             )
-        raw = args.manifest.read_bytes()
-        raw_text = raw.decode("utf-8")
-        digest = sha256_bytes(raw)
-        wname, whot = resolve_wallet_names(args.wallet_name, args.wallet_hotkey)
-        wallet = load_wallet(wname, whot)
-        hotkey = wallet.hotkey.ss58_address
-        ts = int(time.time())
-        nonce = uuid4()
-        sig = wallet.hotkey.sign(
-            build_signature_payload(
-                hotkey=hotkey,
-                hf_repo=args.repo,
-                revision=args.revision,
-                manifest_sha256=digest,
-                ts=ts,
-                nonce=nonce,
+            print(json.dumps(resp, indent=2))
+            return 0
+        if cmd == "status":
+            hotkey = args.hotkey
+            if not hotkey:
+                hotkey, _ = _load_wallet(args)
+            print(
+                json.dumps(
+                    api.list_model_training_submissions(
+                        hotkey=hotkey, limit=args.limit
+                    ),
+                    indent=2,
+                )
             )
-        ).hex()
-        resp = api.post_model_training_submission(
-            {
-                "hotkey": hotkey,
-                "hf_repo": args.repo,
-                "revision": args.revision,
-                "manifest_raw": raw_text,
-                "manifest_sha256": digest,
-                "ts": ts,
-                "nonce": str(nonce),
-                "signature": sig,
-            }
-        )
-        print(json.dumps(resp, indent=2))
-        return 0
-    if cmd == "status":
-        hotkey = args.hotkey
-        if not hotkey:
-            wname, whot = resolve_wallet_names(args.wallet_name, args.wallet_hotkey)
-            hotkey = load_wallet(wname, whot).hotkey.ss58_address
-        print(
-            json.dumps(
-                api.list_model_training_submissions(hotkey=hotkey, limit=args.limit),
-                indent=2,
+            return 0
+        if cmd == "board":
+            print(json.dumps(api.get_model_training_board(), indent=2))
+            return 0
+        if cmd == "releases":
+            print(
+                json.dumps(api.list_model_training_releases(limit=args.limit), indent=2)
             )
-        )
-        return 0
-    if cmd == "board":
-        print(json.dumps(api.get_model_training_board(), indent=2))
-        return 0
-    if cmd == "releases":
-        print(json.dumps(api.list_model_training_releases(limit=args.limit), indent=2))
-        return 0
+            return 0
     raise ModelTrainingError(f"unknown subcommand: {cmd}")

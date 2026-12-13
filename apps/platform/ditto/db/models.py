@@ -17433,7 +17433,6 @@ class WatcherEvent(Base):
     )
 
 
-
 class ModelTrainingSettingsRevision(Base):
     """Append-only policy revisions for the ``model_training`` competition."""
 
@@ -17485,7 +17484,9 @@ class ModelTrainingSubmission(Base):
     revision: Mapped[str] = mapped_column(Text, nullable=False)
     manifest: Mapped[dict[str, object]] = mapped_column(_JSON_VARIANT, nullable=False)
     manifest_sha256: Mapped[str] = mapped_column(Text, nullable=False)
-    recipe: Mapped[dict[str, object] | None] = mapped_column(_NULLABLE_JSON_VARIANT, nullable=True)
+    recipe: Mapped[dict[str, object] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
     canonical_recipe_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
     canonical_dataset_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
     canonical_bundle_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -17561,7 +17562,8 @@ class ModelTrainingSubmission(Base):
             name="model_training_submissions_release_status",
         ),
         CheckConstraint(
-            "commitment_block >= 0 AND total_bytes > 0 AND dataset_bytes > 0 AND screening_attempts >= 0",
+            "commitment_block >= 0 AND total_bytes > 0 "
+            "AND dataset_bytes > 0 AND screening_attempts >= 0",
             name="model_training_submissions_counts",
         ),
         CheckConstraint(
@@ -17569,14 +17571,19 @@ class ModelTrainingSubmission(Base):
             name="model_training_submissions_rejected",
         ),
         CheckConstraint(
-            "status IN ('screening', 'rejected') OR canonical_bundle_sha256 IS NOT NULL",
+            "status IN ('screening', 'rejected') "
+            "OR canonical_bundle_sha256 IS NOT NULL",
             name="model_training_submissions_screened",
         ),
         CheckConstraint(
             "(release_status = 'released') = (released_at IS NOT NULL)",
             name="model_training_submissions_released_ts",
         ),
-        Index("model_training_submissions_hotkey_idx", "hotkey", "created_at"),
+        Index(
+            "model_training_submissions_hotkey_idx",
+            "hotkey",
+            text("created_at DESC"),
+        ),
         Index("model_training_submissions_status_idx", "status", "created_at"),
         Index("model_training_submissions_bundle_idx", "canonical_bundle_sha256"),
         Index("model_training_submissions_manifest_idx", "manifest_sha256"),
@@ -17655,8 +17662,12 @@ class ModelTrainingRun(Base):
     kl_tok: Mapped[float | None] = mapped_column(Float, nullable=True)
     recitation_share: Mapped[float | None] = mapped_column(Float, nullable=True)
     merged_weights_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
-    components: Mapped[dict[str, object] | None] = mapped_column(_NULLABLE_JSON_VARIANT, nullable=True)
-    per_seed: Mapped[list[dict[str, object]] | None] = mapped_column(_NULLABLE_JSON_VARIANT, nullable=True)
+    components: Mapped[dict[str, object] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    per_seed: Mapped[list[dict[str, object]] | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
     scorer_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     scorer_version: Mapped[str | None] = mapped_column(Text, nullable=True)
     gpu_sku: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -17723,7 +17734,9 @@ class ModelTrainingRun(Base):
                 "kind = 'reference' AND status IN ('queued', 'leased')"
             ),
         ),
-        Index("model_training_runs_season_status_idx", "season", "status", "created_at"),
+        Index(
+            "model_training_runs_season_status_idx", "season", "status", "created_at"
+        ),
     )
 
 
@@ -17760,13 +17773,14 @@ class ModelTrainingCreditCharge(Base):
             "amount_microusd >= 0", name="model_training_credit_charges_amount"
         ),
         CheckConstraint(
-            "status IN ('pending', 'charged', 'refund_pending', 'refunded', 'failed', 'uncertain')",
+            "status IN ('pending', 'charged', 'refund_pending', "
+            "'refunded', 'failed', 'uncertain')",
             name="model_training_credit_charges_status",
         ),
         Index(
             "model_training_credit_charges_submission_idx",
             "submission_id",
-            "created_at",
+            text("created_at DESC"),
         ),
     )
 
@@ -17818,5 +17832,9 @@ class ModelTrainingOperatorAction(Base):
             "length(trim(actor)) BETWEEN 1 AND 120",
             name="model_training_operator_actions_actor",
         ),
-        Index("model_training_operator_actions_subject_idx", "subject", "created_at"),
+        Index(
+            "model_training_operator_actions_subject_idx",
+            "subject",
+            text("created_at DESC"),
+        ),
     )

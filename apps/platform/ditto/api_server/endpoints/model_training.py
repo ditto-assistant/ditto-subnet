@@ -183,9 +183,7 @@ async def submit_training_bundle(
     if settings.admission_fee_mode == "ditto_credits" and (
         credit_executor is None or not getattr(credit_executor, "live", False)
     ):
-        credits_cfg = getattr(
-            request.app.state.config, "model_training_credits", None
-        )
+        credits_cfg = getattr(request.app.state.config, "model_training_credits", None)
         if credits_cfg is None or not credits_cfg.configured:
             raise HTTPException(status_code=503, detail=CREDITS_UNAVAILABLE_DETAIL)
 

@@ -106,8 +106,7 @@ def _reason_and_actor(reason: str, actor: str) -> tuple[str, str]:
         raise HTTPException(
             status_code=422,
             detail=(
-                f"reason must be at least {MIN_REASON_LENGTH} characters "
-                "after trimming"
+                f"reason must be at least {MIN_REASON_LENGTH} characters after trimming"
             ),
         )
     if not 1 <= len(actor) <= MAX_ACTOR_LENGTH:

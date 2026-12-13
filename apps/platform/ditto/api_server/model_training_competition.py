@@ -603,6 +603,7 @@ async def sync_crowned_releases(session: AsyncSession, *, now: datetime) -> int:
             select(ModelTrainingSubmission)
             .where(
                 ModelTrainingSubmission.release_status == "embargoed",
+                ModelTrainingSubmission.status.in_(ACTIVE_STATUSES),
                 ModelTrainingSubmission.release_at.is_not(None),
                 ModelTrainingSubmission.release_at <= now,
             )
@@ -781,6 +782,9 @@ async def accept_screened(
             f"{submission.commitment_block} ({submission.submission_id})",
             MAX_REJECT_REASON_CHARS,
         )
+        if other.release_status == "embargoed":
+            other.release_status = "private"
+            other.release_at = None
         other.updated_at = now
         await session.execute(
             update(ModelTrainingRun)
@@ -912,7 +916,8 @@ async def screen_next(
                 "base_not_allowlisted", f"base {manifest.base_id!r} left allowlist"
             )
         with tempfile.TemporaryDirectory(dir=tmp_base, prefix="mtrain-screen-") as td:
-            outcome_result = fetch_and_screen_bundle(
+            outcome_result = await asyncio.to_thread(
+                fetch_and_screen_bundle,
                 fetcher,
                 hf_repo=hf_repo,
                 revision=revision,
@@ -1587,6 +1592,9 @@ async def reject_submission(
     submission.status = "rejected"
     submission.reject_reason = _truncate(reason, MAX_REJECT_REASON_CHARS)
     submission.screening_lease_until = None
+    if submission.release_status == "embargoed":
+        submission.release_status = "private"
+        submission.release_at = None
     submission.updated_at = now
     await session.execute(
         update(ModelTrainingRun)
