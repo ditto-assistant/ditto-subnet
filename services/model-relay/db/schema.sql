@@ -14932,6 +14932,13 @@ CREATE INDEX score_audit_log_event_agent_idx ON public.score_audit_log USING btr
 
 
 --
+-- Name: score_audit_log_validator_retest_latest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX score_audit_log_validator_retest_latest_idx ON public.score_audit_log USING btree (validator_hotkey, agent_id, seq DESC) WHERE ((validator_hotkey IS NOT NULL) AND (event = ANY (ARRAY['score_retest_queued'::text, 'score_retest_requested'::text, 'score_invalidated'::text, 'score_retest_released'::text])));
+
+
+--
 -- Name: scored_policy_rescreen_releases_active_idx; Type: INDEX; Schema: public; Owner: -
 --
 
