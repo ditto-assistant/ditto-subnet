@@ -425,7 +425,10 @@ Agents scored against different generator sets are not comparable, so the
   scores from the same season.
 - **Rotation is a mini-rollout.** At season open, Platform queues the champion
   first, then `retest_cohort_size` agents by rank, for continual retests on the
-  new set. It re-anchors the confirmation seed anchor per
+  new set. The cohort is the board at the close, read before the score window
+  advances, so an agent scored after the last opening cohort was picked is
+  still on it and is re-scored instead of expiring unscored. The opening still
+  queues the same number of re-scores. It re-anchors the confirmation seed anchor per
   `(champion, bench_version, season)`
   (`db/queries/confirmation_seed_anchors.py`). Previous-season scores stay
   visible as provisional for one season, then expire from the authoritative
@@ -441,7 +444,8 @@ Agents scored against different generator sets are not comparable, so the
   window advances, Platform reads the paid set and the public top five and
   queues one rotation re-score on the new set for every member with no score
   in the season that just closed and not already in the opening cohort, in
-  board order, behind the cohort. It is recorded on the season as
+  board order, behind the cohort. Since the opening cohort is read at the
+  close too, it rarely has anyone left to add. It is recorded on the season as
   `detail.catchup`. A shadow season of an open rollout's desired version
   reads its board from that version's ranked quorum instead (agents with a
   ranked 3/3 quorum in the season window, best median first, one per owner

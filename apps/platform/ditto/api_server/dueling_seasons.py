@@ -26,7 +26,8 @@ with generator rounds and spans ``rounds_per_season`` of them. The lifecycle
    candidates by rank, one per owner, then the public default generator, which
    is never masked and fills every remaining column.
    Opening is a mini-rollout (:func:`queue_rotation_retests`): the champion,
-   then the retest cohort by rank, get a rotation re-test of every accepted
+   then the retest cohort by rank, read from the board at the close (before
+   the score window advances), get a rotation re-test of every accepted
    score on the new set, and the champion's confirmation family re-anchors
    per ``(champion, bench_version, season)``. Scores of the season before
    stay provisional for one season, then expire from the authoritative
@@ -586,8 +587,10 @@ async def _open(
     if isinstance(fallback, str):
         _void(season, fallback)
         return f"void ({fallback})"
-    # Read before the season opens: opening advances the score window, and
-    # the agents a catch-up exists for drop out of the board with it.
+    # Read the board as it stands at the close, before the season opens:
+    # opening advances the score window, and an agent scored after the last
+    # opening cohort was picked drops out of the board with it.
+    cohort = await read_rotation_cohort(session, season)
     catchup_candidates = await _catchup_candidates(
         session, season, settings=resolved.settings
     )
@@ -607,7 +610,7 @@ async def _open(
         "opened_epoch_index": position.subnet_epoch_index,
     }
     await session.flush()
-    rotation = await queue_rotation_retests(session, season, now=now)
+    rotation = await queue_rotation_retests(session, season, now=now, cohort=cohort)
     catchup = await queue_catchup_retests(
         session,
         season,
@@ -667,26 +670,68 @@ async def _rotation_cohort(
     return ordered[: max(1, settings.retest_cohort_size)], "continual_cohort"
 
 
+@dataclass(frozen=True)
+class RotationCohort:
+    """Who a season's opening re-scores, read once (:func:`_rotation_cohort`)."""
+
+    members: tuple[UUID, ...]
+    source: str
+    error: str | None = None
+
+
+async def read_rotation_cohort(
+    session: AsyncSession, season: DuelingSeason
+) -> RotationCohort:
+    """:func:`_rotation_cohort` in its own savepoint. Never raises: a failed
+    read is recorded and queues nothing.
+
+    :func:`_open` reads it before the season opens, so it is the board at the
+    close of the season before. Read after, the score window has advanced and
+    an agent whose only scores are in the season that just expired is no
+    longer on the board: an agent scored after one opening cohort was picked
+    would miss the next one too, and expire without a re-score."""
+    try:
+        async with session.begin_nested():
+            members, source = await _rotation_cohort(session, season)
+    except Exception as exc:  # noqa: BLE001 - recorded, never blocks the open
+        logger.exception("dueling season %s: rotation cohort read failed", season.id)
+        return RotationCohort(
+            members=(), source="none", error=f"{type(exc).__name__}: {exc}"[:500]
+        )
+    return RotationCohort(members=tuple(members), source=source)
+
+
 async def queue_rotation_retests(
-    session: AsyncSession, season: DuelingSeason, *, now: datetime
+    session: AsyncSession,
+    season: DuelingSeason,
+    *,
+    now: datetime,
+    cohort: RotationCohort | None = None,
 ) -> dict[str, Any]:
     """Queue the season-open rotation re-tests and record them on the season.
 
-    Runs in its own savepoint: a cohort read that fails leaves the season
-    open with the failure recorded (``detail.rotation.error``), never a
-    season that cannot open. Caller commits.
+    ``cohort`` is the one :func:`_open` read at the close; without it the
+    cohort is read now. Runs in its own savepoint: a cohort read or queue
+    that fails leaves the season open with the failure recorded
+    (``detail.rotation.error``), never a season that cannot open. Caller
+    commits.
     """
     from ditto.db.queries.score_retests import queue_dueling_rotation_retests
 
     rotation: dict[str, Any] = {"queued_at": now.isoformat()}
+    if cohort is None:
+        cohort = await read_rotation_cohort(session, season)
+    if cohort.error is not None:
+        rotation["error"] = cohort.error
+        season.detail = {**(season.detail or {}), "rotation": rotation}
+        return rotation
     try:
         async with session.begin_nested():
-            cohort, source = await _rotation_cohort(session, season)
             counts = await queue_dueling_rotation_retests(
                 session,
                 season_id=season.id,
                 bench_version=season.bench_version,
-                cohort=cohort,
+                cohort=list(cohort.members),
                 now=now,
             )
     except Exception as exc:  # noqa: BLE001 - recorded, never blocks the open
@@ -694,10 +739,10 @@ async def queue_rotation_retests(
         rotation["error"] = f"{type(exc).__name__}: {exc}"[:500]
     else:
         rotation.update(
-            source=source,
+            source=cohort.source,
             cohort=[
                 {"agent_id": str(agent_id), "rank": rank}
-                for rank, agent_id in enumerate(cohort)
+                for rank, agent_id in enumerate(cohort.members)
             ],
             **counts,
         )
