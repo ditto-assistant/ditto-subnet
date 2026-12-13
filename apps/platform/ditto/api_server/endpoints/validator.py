@@ -7105,6 +7105,14 @@ async def submit_top5_confirmation_score(
 ) -> SubmitScoreResponse:
     """Append shared-seed evidence without replacing the canonical k=3 score."""
     response.headers["Cache-Control"] = "no-store"
+    # A payout receipt (#2661) belongs to the canonical score on /score. This
+    # route neither verifies nor stores one, so refuse it rather than accept
+    # confirmation evidence while silently dropping what the caller signed.
+    if payload.payout_signature is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="top-5 confirmation scores do not accept a payout receipt",
+        )
     report = payload.report
     if payload.ticket_deadline is None:
         raise HTTPException(status_code=409, detail="confirmation lease is missing")
@@ -8132,9 +8140,17 @@ async def submit_score(
             # miner hotkey, n), every one of which the comparison pins, so any
             # valid receipt attests the stored result. sr25519 signatures are
             # randomized, so a re-signed retry differs in bytes, not meaning.
-            # The retry writes nothing: a receipt the first write lacked is not
-            # backfilled, keeping an exact retry free of side effects.
+            # A stored receipt is never replaced. A row first written without
+            # one (say, by the release before protocol 37, retried after the
+            # upgrade) takes the verified receipt, so the payout floor does not
+            # later refuse a score its validator did attest.
             if exact_retry:
+                if (
+                    payload.payout_signature is not None
+                    and prior_score is not None
+                    and prior_score.payout_signature is None
+                ):
+                    prior_score.payout_signature = payload.payout_signature
                 return SubmitScoreResponse(
                     agent_id=agent_id, status=agent.status, accepted=True
                 )
