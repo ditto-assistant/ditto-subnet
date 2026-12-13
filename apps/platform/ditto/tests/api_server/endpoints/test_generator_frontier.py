@@ -3178,3 +3178,143 @@ class TestOracleScreenedImageGuard:
         frontier = await lane.frontier(round_index)
         assert frontier["state"] == STATE_AUDIT_PENDING
         assert set(frontier["attested"][lane.miner_column]) == oracle_passed
+
+    async def test_admin_views_suppress_image_hold_while_oracle_lease_is_live(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Detaching an oracle's screened image while a lease is live must not
+        make admin detail/frontier views report an image hold until the lease
+        is no longer live."""
+        from ditto.api_server.generator_frontier import (
+            ORACLE_SCREENED_IMAGE_UNAVAILABLE,
+        )
+        from ditto.api_server.generator_rounds import expire_round_tickets
+        from ditto.db.models import Agent, GeneratorRound
+
+        lane = _Lane(client, session_maker)
+        await lane.setup(app, monkeypatch, frontier_audit_cases=2)
+        round_index = await lane.score_round()
+        _job = await lane.lease_oracle()
+
+        # Strip the oracle's screened image while the lease is still live.
+        async with session_maker() as session, session.begin():
+            oracle_row = await session.get(Agent, lane.oracle)
+            assert oracle_row is not None
+            oracle_row.screened_image_sha256 = None
+            oracle_row.screened_image_size_bytes = None
+            oracle_row.screened_image_id = None
+            oracle_row.screened_image_ref = None
+            oracle_row.screened_image_upload_id = None
+            oracle_row.screened_image_verified_at = None
+
+        frontier_live = await lane.frontier(round_index)
+        assert frontier_live["hold_reason"] is None
+        detail_live = await client.get(f"{_ROUNDS_URL}/{round_index}", headers=_ADMIN)
+        assert detail_live.status_code == 200, detail_live.text
+        assert detail_live.json()["frontier"]["hold_reason"] is None
+
+        # Once the live lease expires, both admin views report the image hold.
+        async with session_maker() as session, session.begin():
+            rnd = await session.get(GeneratorRound, round_index)
+            assert rnd is not None
+            await expire_round_tickets(
+                session, rnd, now=datetime.now(UTC), detail="test expire"
+            )
+
+        frontier_idle = await lane.frontier(round_index)
+        assert frontier_idle["hold_reason"] == ORACLE_SCREENED_IMAGE_UNAVAILABLE
+        detail_idle = await client.get(f"{_ROUNDS_URL}/{round_index}", headers=_ADMIN)
+        assert detail_idle.status_code == 200, detail_idle.text
+        assert (
+            detail_idle.json()["frontier"]["hold_reason"]
+            == ORACLE_SCREENED_IMAGE_UNAVAILABLE
+        )
+
+    async def test_advance_frontier_rounds_isolates_image_hold_clear_failure(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A flush error while clearing ORACLE_SCREENED_IMAGE_UNAVAILABLE must
+        be isolated to that round so later rounds in the sweep still settle."""
+        from ditto.api_server.generator_frontier import (
+            ORACLE_SCREENED_IMAGE_UNAVAILABLE,
+            advance_frontier_rounds,
+        )
+        from ditto.db.models import GeneratorRound
+
+        lane = _Lane(client, session_maker)
+        await lane.setup(
+            app,
+            monkeypatch,
+            frontier_audit_cases=0,
+            frontier_oracle_timeout_hours=12,
+            skip_unchanged_rounds=False,
+        )
+        first_round = await lane.score_round(epochs=(3, 4))
+        job1 = await lane.lease_oracle()
+        assert job1["round_index"] == first_round
+        await lane.report_oracle(job1, {lane.candidates[0]})
+
+        second_round = await lane.score_round(epochs=(7, 8))
+        job2 = await lane.lease_oracle()
+        assert job2["round_index"] == second_round
+        await lane.report_oracle(job2, {lane.candidates[0]})
+
+        # Put round 1 back into oracle_pending with a persisted image hold while
+        # the oracle image is healthy, so advance_frontier_rounds tries to clear
+        # round 1's hold before moving on to settle round 2.
+        async with session_maker() as session, session.begin():
+            row1 = await session.get(GeneratorRound, first_round)
+            assert row1 is not None
+            frontier1 = dict(row1.frontier or {})
+            frontier1["state"] = STATE_ORACLE_PENDING
+            frontier1["oracle"] = None
+            frontier1["attested"] = {}
+            frontier1["held_reason"] = ORACLE_SCREENED_IMAGE_UNAVAILABLE
+            frontier1["held_at"] = datetime.now(UTC).isoformat()
+            row1.frontier = frontier1
+
+        async with session_maker() as session, session.begin():
+            orig_flush = session.flush
+            failed_once = False
+
+            async def flaky_flush(*args: Any, **kwargs: Any) -> None:
+                nonlocal failed_once
+                if not failed_once:
+                    failed_once = True
+                    raise RuntimeError("simulated hold-clear flush failure")
+                await orig_flush(*args, **kwargs)
+
+            monkeypatch.setattr(session, "flush", flaky_flush)
+
+            async def params_for(_row: Any) -> dict[str, Any]:
+                return {
+                    "min_panel": 3,
+                    "min_solver_owners": 2,
+                    "solve_threshold": 0.5,
+                    "champion_bonus": 0.5,
+                    "target_cases": 8,
+                }
+
+            notes = await advance_frontier_rounds(
+                session, params_for=params_for, now=datetime.now(UTC)
+            )
+
+        assert any(
+            f"round {first_round} frontier hold clear failed: RuntimeError" in n
+            for n in notes
+        ), notes
+        assert any(f"round {second_round} frontier settled" in n for n in notes), notes
+
+        # Round 2 settled cleanly despite round 1's hold-clear flush error.
+        f2 = await lane.frontier(second_round)
+        assert f2["state"] == STATE_SETTLED
+        f1 = await lane.frontier(first_round)
+        assert f1["state"] == STATE_ORACLE_PENDING

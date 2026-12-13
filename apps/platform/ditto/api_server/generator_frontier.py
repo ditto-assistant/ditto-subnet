@@ -1596,11 +1596,9 @@ async def advance_frontier_rounds(
                         row.frontier = frontier
                         await session.flush()
                 except Exception as exc:  # noqa: BLE001 - isolate one round
-                    logger.exception(
-                        "frontier hold failed for round %s", row.round_index
-                    )
+                    logger.exception("frontier hold failed for round %s", index)
                     notes.append(
-                        f"round {row.round_index} frontier hold failed: "
+                        f"round {index} frontier hold failed: "
                         f"{type(exc).__name__}: {exc}"[:300]
                     )
                     continue
@@ -1616,11 +1614,20 @@ async def advance_frontier_rounds(
             and (row.frontier or {}).get("held_reason")
             == ORACLE_SCREENED_IMAGE_UNAVAILABLE
         ):
-            frontier = dict(row.frontier or {})
-            frontier.pop("held_reason", None)
-            frontier.pop("held_at", None)
-            row.frontier = frontier
-            await session.flush()
+            try:
+                async with session.begin_nested():
+                    frontier = dict(row.frontier or {})
+                    frontier.pop("held_reason", None)
+                    frontier.pop("held_at", None)
+                    row.frontier = frontier
+                    await session.flush()
+            except Exception as exc:  # noqa: BLE001 - isolate one round
+                logger.exception("frontier hold clear failed for round %s", index)
+                notes.append(
+                    f"round {index} frontier hold clear failed: "
+                    f"{type(exc).__name__}: {exc}"[:300]
+                )
+                continue
         reason = settle_reason(row, now=now, oracle_running=running)
         if reason is None:
             continue
@@ -1632,10 +1639,11 @@ async def advance_frontier_rounds(
                     session, row, params=await params_for(row), reason=reason, now=now
                 )
         except Exception as exc:  # noqa: BLE001 - isolate one round
-            logger.exception("frontier settle failed for round %s", row.round_index)
+            logger.exception("frontier settle failed for round %s", index)
             notes.append(
-                f"round {row.round_index} frontier settle failed: "
-                f"{type(exc).__name__}: {exc}"[:300]
+                f"round {index} frontier settle failed: {type(exc).__name__}: {exc}"[
+                    :300
+                ]
             )
             continue
         cases = sum(len(ids) for ids in applied.values())
@@ -2443,7 +2451,10 @@ def _escalation_view(
 
 
 def frontier_view(
-    row: GeneratorRound, *, oracle_image_unavailable: bool | None = None
+    row: GeneratorRound,
+    *,
+    oracle_image_unavailable: bool | None = None,
+    oracle_running: bool = False,
 ) -> GeneratorFrontierView | None:
     frontier = row.frontier
     if not frontier:
@@ -2485,6 +2496,7 @@ def frontier_view(
             hold_reason = frontier_hold_reason(
                 row,
                 now=datetime.now(UTC),
+                oracle_running=oracle_running,
                 oracle_image_unavailable=bool(oracle_image_unavailable),
             )
     return GeneratorFrontierView(
