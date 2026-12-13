@@ -2,6 +2,20 @@
 
 <!-- version list -->
 
+## v0.540.0 (2026-12-13)
+
+### Features
+
+- **infra**: Bootstrap a sealed on-demand SN118 owner delegate
+  ([#3812](https://github.com/ditto-assistant/ditto-subnet/pull/3812),
+  [`f4c9afe`](https://github.com/ditto-assistant/ditto-subnet/commit/f4c9afe78d6b8a10e4830db775c3b74effea29d2))
+
+- **treasury,platform,dashboard**: Finish SN118 submission-fee buyback-and-burn runner, receipt
+  verifier, and public transparency
+  ([#3811](https://github.com/ditto-assistant/ditto-subnet/pull/3811),
+  [`4e92cee`](https://github.com/ditto-assistant/ditto-subnet/commit/4e92cee03961e4f33c0f689e366e93a6bddf6956))
+
+
 ## v0.539.1 (2026-12-13)
 
 ### Bug Fixes
