@@ -167,15 +167,18 @@ _DEFAULT_STRUCTURAL_CONTAINMENT_TOL = 0.98
 # its per-agent sketch is stored for calibration, but the active fusion hold waits
 # on an orthogonal signal (the code-embedding or behavioral channel).
 _PROMPT_ADVISORY_TOL = 0.5
-# Self-lineage overlap coverage bounds: used as a same-owner backstop when
-# normal lineage evolution makes the candidate's pairwise Jaccard/containment
-# against a third party slightly stronger than against its own predating
-# generation, even though that predating generation already carried the shared
-# surface. Mirrors the 8-shingle residual floor in ``fingerprint``.
+# Observable-overlap coverage bounds: used as a backstop for both public-release
+# and same-owner lineage alibis when pairwise Jaccard/containment against a
+# third-party submission is stronger than against the earlier public release or
+# predating same-owner generation (for example, a large independent fork
+# triggering padded containment on a smaller sibling fork of the same published
+# base, or normal lineage evolution), even though that earlier artifact already
+# carried the shared lexical surface. Mirrors the 8-shingle residual floor in
+# ``fingerprint``.
 _MIN_COVERAGE_SHARED_SHINGLES = 8
-_SELF_LINEAGE_OVERLAP_COVERAGE = 0.95
-_SELF_LINEAGE_MAX_UNEXPLAINED_SHINGLES = 7
-_SELF_LINEAGE_MAX_NOVEL_SHARE = 0.25
+_OVERLAP_COVERAGE_RATIO = 0.95
+_OVERLAP_MAX_UNEXPLAINED_SHINGLES = 7
+_OVERLAP_MAX_NOVEL_SHARE = 0.25
 
 
 @dataclass(frozen=True)
@@ -564,11 +567,11 @@ def _channel_overlap_covered(
     and zero false negatives). Returns ``True`` only when:
 
     * at least ``_MIN_COVERAGE_SHARED_SHINGLES`` shared shingles are observable;
-    * at least ``_SELF_LINEAGE_OVERLAP_COVERAGE`` of those shared shingles
-      already appear in ``prior``; and
+    * at least ``_OVERLAP_COVERAGE_RATIO`` of those shared shingles already
+      appear in ``prior``; and
     * any unexplained shared shingles (at most
-      ``_SELF_LINEAGE_MAX_UNEXPLAINED_SHINGLES``) represent strictly less than
-      ``_SELF_LINEAGE_MAX_NOVEL_SHARE`` of ``reference``'s own novel surface
+      ``_OVERLAP_MAX_UNEXPLAINED_SHINGLES``) represent strictly less than
+      ``_OVERLAP_MAX_NOVEL_SHARE`` of ``reference``'s own novel surface
       relative to ``prior`` — ensuring a candidate that stole even a small
       private addition from ``reference`` cannot be excused by an earlier shared
       base.
@@ -609,13 +612,13 @@ def _channel_overlap_covered(
     ref_novel = obs_r - obs_p
     novel_share = len(unexplained) / len(ref_novel)
     return (
-        explained_ratio >= _SELF_LINEAGE_OVERLAP_COVERAGE
-        and len(unexplained) <= _SELF_LINEAGE_MAX_UNEXPLAINED_SHINGLES
-        and novel_share < _SELF_LINEAGE_MAX_NOVEL_SHARE
+        explained_ratio >= _OVERLAP_COVERAGE_RATIO
+        and len(unexplained) <= _OVERLAP_MAX_UNEXPLAINED_SHINGLES
+        and novel_share < _OVERLAP_MAX_NOVEL_SHARE
     )
 
 
-def _own_prior_covers_lexical_match(
+def _prior_covers_lexical_match(
     candidate_fp: dict | None,
     reference_fp: dict | None,
     prior_fp: dict | None,
@@ -861,10 +864,12 @@ def evaluate_duplicate_signals(
     carries released kings that the scored, same-era ``eligible`` and
     ``eligible_history`` pools miss: a king that is ``live`` now, was banned
     after its source went public, or reigned on an earlier bench version.
-    Public is public. These rows can
-    withdraw a hold through :func:`_withdraw_ranked`'s two-way test. They never
-    trigger a rule, never join attribution or self-lineage, and count only when
-    ``public_source_releases`` dates them at or before this upload.
+    Public is public. These rows can withdraw a hold through
+    :func:`_withdraw_ranked`'s two-way test or, for lexical matches, direct
+    observable-overlap coverage (:func:`_withdraw_public_release_overlap`).
+    They never trigger a rule, never join attribution or self-lineage, and
+    count only when ``public_source_releases`` dates them at or before this
+    upload.
 
     Callers that pass only ``eligible`` get exactly the pre-existing behaviour:
     the cluster is then the representative rows alone, whose earliest member is
@@ -1122,6 +1127,58 @@ def evaluate_duplicate_signals(
             )
         return None
 
+    def _withdraw_public_release_overlap(
+        e: LedgerRow,
+        *,
+        attributed: LedgerRow,
+    ) -> NoCopyOpportunity | None:
+        """Withdraw a lexical hold when a publicly released artifact covers the overlap.
+
+        Runs only after :func:`_attribute` has resolved ``e`` to the earliest
+        cluster member ``attributed`` (so an intermediate recipient can never
+        launder an earlier unreleased origin). When two independent forks derive
+        from a published base ``P`` — e.g. a small unreleased fork ``U`` adds a
+        few files to ``P``, while a much larger independent fork ``C`` adds many
+        files to ``P`` — ``C`` can trigger padded containment against ``U`` even
+        though ``P`` is smaller than ``U`` so ``_lexical_strength(P, U)`` cannot
+        use the padded-containment arm in :func:`_withdraw_ranked`. Checking the
+        observable overlap directly exempts ``C`` when ``P`` already carried the
+        shared lexical surface while still holding any candidate carrying
+        ``U``'s novel private shingles.
+        """
+        for published in published_before:
+            if not _prior_covers_lexical_match(
+                content_fingerprint,
+                attributed.content_fingerprint,
+                published.content_fingerprint,
+                jaccard_tol=jaccard_tol,
+                containment_tol=containment_tol,
+            ):
+                continue
+            if attributed.agent_id != e.agent_id and not _prior_covers_lexical_match(
+                content_fingerprint,
+                e.content_fingerprint,
+                published.content_fingerprint,
+                jaccard_tol=jaccard_tol,
+                containment_tol=containment_tol,
+            ):
+                continue
+            available = released_at[published.agent_id]
+            return NoCopyOpportunity(
+                kind="public_release",
+                matched_agent_id=e.agent_id,
+                source_agent_id=published.agent_id,
+                source_available_at=available,
+                signal="lexical",
+                detail=(
+                    f"matched agent {e.agent_id}, but subnet-published agent "
+                    f"{published.agent_id} (public from {available.isoformat()}) "
+                    "already carried the shared lexical surface before this "
+                    "submission was uploaded"
+                ),
+            )
+        return None
+
     def _withdraw_self_lineage_overlap(
         e: LedgerRow,
         *,
@@ -1143,7 +1200,7 @@ def evaluate_duplicate_signals(
         for own in own_earlier:
             if (_utc(own.first_seen), own.agent_id.int) >= attributed_key:
                 continue
-            if not _own_prior_covers_lexical_match(
+            if not _prior_covers_lexical_match(
                 content_fingerprint,
                 attributed.content_fingerprint,
                 own.content_fingerprint,
@@ -1151,15 +1208,12 @@ def evaluate_duplicate_signals(
                 containment_tol=containment_tol,
             ):
                 continue
-            if (
-                attributed.agent_id != e.agent_id
-                and not _own_prior_covers_lexical_match(
-                    content_fingerprint,
-                    e.content_fingerprint,
-                    own.content_fingerprint,
-                    jaccard_tol=jaccard_tol,
-                    containment_tol=containment_tol,
-                )
+            if attributed.agent_id != e.agent_id and not _prior_covers_lexical_match(
+                content_fingerprint,
+                e.content_fingerprint,
+                own.content_fingerprint,
+                jaccard_tol=jaccard_tol,
+                containment_tol=containment_tol,
             ):
                 continue
             return NoCopyOpportunity(
@@ -1428,7 +1482,9 @@ def evaluate_duplicate_signals(
             )
             if isinstance(outcome, tuple):
                 decision, attributed = outcome
-                overlap_alibi = _withdraw_self_lineage_overlap(e, attributed=attributed)
+                overlap_alibi = _withdraw_public_release_overlap(
+                    e, attributed=attributed
+                ) or _withdraw_self_lineage_overlap(e, attributed=attributed)
                 if overlap_alibi is not None:
                     withdrawn = withdrawn or overlap_alibi
                     continue
