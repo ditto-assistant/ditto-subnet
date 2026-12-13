@@ -660,9 +660,9 @@ the feature `generator-frontier-oracle-full-memory-v1`. The validator forwards
 it as `scorer_benchmarks.generator_frontier_oracle_full_memory`, and Platform
 leases oracle and escalation jobs only to validators that forward it. So no
 oracle answers on the v1 window once Platform ships, even during a mixed-fleet
-rollout. Until enough validators advertise it, oracle lanes wait and settle
-without credit at `frontier_oracle_timeout_hours`, as a lane with no capable
-validator always has.
+rollout. Until enough validators advertise it, oracle lanes wait and are held
+for operator action (`frontier_hold_reason`) at `frontier_oracle_timeout_hours`
+rather than auto-settling to zero credit.
 
 The contract fixes what the oracle *seeds*. What its model is *shown* is up
 to the oracle harness, and that has to be unpredictable too. A harness that
@@ -777,7 +777,8 @@ then scored 0.0 without faulting.
 - **Rollout.** Release the scorer and validator, then add the model to
   `allowed_models`. Write `frontier_oracle_model` only once validators
   advertise it. Until then, rounds pinned to it wait for a capable validator
-  and settle without credit at `frontier_oracle_timeout_hours`.
+  and are held for operator action (`frontier_hold_reason`) at
+  `frontier_oracle_timeout_hours` rather than auto-settling to zero credit.
 
 ### Lifecycle (Platform)
 
@@ -858,7 +859,10 @@ attestation.
 
 The oracle job and the audit window run after scoring and never hold a round
 open. A round whose oracle job does not complete within
-`frontier_oracle_timeout_hours` settles with no attestations.
+`frontier_oracle_timeout_hours` or `MAX_ORACLE_ATTEMPTS` is held for operator
+action (`frontier_hold_reason`) rather than auto-settling to zero credit
+(whereas an escalation phase that times out or exhausts its attempts still
+falls back to opening audits on the oracle's own attestations).
 
 Dueling seasons read the same verdicts. A frontier case is not unsolved, so it
 does not count against a column's `u / (n − dup) ≤ 0.20` eligibility. That is

@@ -74,6 +74,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
+from ditto.api_models.benchmark_contract import benchmark_contract
 from ditto.api_models.generator import (
     FRONTIER_ORACLE_MIN_BENCH_VERSION,
     GeneratorCompetitionSettings,
@@ -98,6 +99,7 @@ from ditto.api_models.generator_rounds import (
 from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
 from ditto.api_models.validator_capabilities import ValidatorCapabilities
 from ditto.db.models import (
+    Agent,
     GeneratorOperatorAction,
     GeneratorRound,
     GeneratorRoundAttempt,
@@ -114,10 +116,13 @@ logger = logging.getLogger(__name__)
 FRONTIER_AUDIT_DOMAIN = b"dittobench-frontier-audit/v1"
 FRONTIER_ESCALATION_DOMAIN = b"dittobench-frontier-escalation/v1"
 FRONTIER_DOCUMENT_VERSION = 1
-# Oracle leases a round issues before it settles with no attestations, so a
-# broken oracle cannot pin a round. A lease still running is always allowed to
-# finish (its ticket TTL bounds it), so the last attempt can still deliver.
+# Oracle leases a round issues before holding the frontier lane for operator
+# action (or, in the escalation phase, falling back to auditing the oracle's
+# own attestations), so a broken oracle cannot retry indefinitely. A lease
+# still running is always allowed to finish (its ticket TTL bounds it), so the
+# last attempt can still deliver.
 MAX_ORACLE_ATTEMPTS = 4
+ORACLE_SCREENED_IMAGE_UNAVAILABLE = "oracle screened image unavailable"
 # Share of an oracle (or escalation) run's chat calls that may fail upstream
 # before its answers are refused as an infrastructure failure. A harness whose
 # model calls are refused (context overflow, provider 400, timeout) still
@@ -444,6 +449,74 @@ def oracle_run_model(
     return str(model)
 
 
+def has_complete_screened_image(agent: Agent) -> bool:
+    """Whether ``agent`` has every verified screened-image column populated."""
+    return (
+        agent.screened_image_sha256 is not None
+        and agent.screened_image_size_bytes is not None
+        and agent.screened_image_id is not None
+        and agent.screened_image_ref is not None
+        and agent.screened_image_upload_id is not None
+        and agent.screened_image_verified_at is not None
+    )
+
+
+def oracle_screened_image_refusal(
+    agent: Agent | None,
+    *,
+    bench_version: int,
+    agent_id: UUID | None = None,
+    label: str = "oracle agent",
+) -> str | None:
+    """Why ``agent`` cannot run an oracle or escalation job under
+    ``bench_version``'s screened-image contract, or None when eligible."""
+    contract = benchmark_contract(bench_version)
+    if not contract.requires_screened_image:
+        return None
+    ident = agent.agent_id if agent is not None else agent_id
+    if agent is None:
+        return f"{label} {ident} not found"
+    if not has_complete_screened_image(agent):
+        return (
+            f"{label} {agent.agent_id} lacks a complete verified screened "
+            f"image required by bench v{bench_version}"
+        )
+    if agent.screening_policy_version < contract.minimum_screening_policy_version:
+        return (
+            f"{label} {agent.agent_id} screening policy "
+            f"v{agent.screening_policy_version} is below bench v{bench_version} "
+            f"minimum v{contract.minimum_screening_policy_version}"
+        )
+    return None
+
+
+async def oracle_agent_image_refusal(
+    session: AsyncSession, row: GeneratorRound
+) -> str | None:
+    """Why ``row``'s currently targeted oracle or escalation agent cannot
+    satisfy the round's screened-image contract, or None."""
+    frontier = row.frontier or {}
+    if frontier.get("state") != STATE_ORACLE_PENDING:
+        return None
+    bench_version = (
+        LEGACY_ROUND_BENCH_VERSION
+        if row.bench_version is None
+        else int(row.bench_version)
+    )
+    if not benchmark_contract(bench_version).requires_screened_image:
+        return None
+    raw_agent_id = oracle_run_agent(frontier)
+    try:
+        agent_id = UUID(raw_agent_id)
+    except ValueError:
+        return f"oracle agent id {raw_agent_id!r} is invalid"
+    agent = await session.get(Agent, agent_id)
+    label = "escalation agent" if in_escalation(frontier) else "oracle agent"
+    return oracle_screened_image_refusal(
+        agent, bench_version=bench_version, agent_id=agent_id, label=label
+    )
+
+
 def oracle_model_capable(heartbeat: ValidatorHeartbeat | None, model: str) -> bool:
     """The validator's scorer lets an oracle run answer on ``model``
     (its ``generator-frontier-oracle-model:<model>`` feature)."""
@@ -579,8 +652,9 @@ async def oracle_round(
     Candidates are read unlocked and only the chosen round is locked: a
     result submission locks its ticket and then its round, so locking every
     pending round here (before the lease locks tickets) could deadlock with
-    it. A round whose oracle timed out or exhausted its attempts is left for
-    the loop to settle rather than leased again."""
+    it. A round whose oracle timed out, exhausted its attempts, or lacks a
+    contract-compliant screened image is left held for operator action rather
+    than leased again."""
     candidates = list(
         await session.scalars(
             select(GeneratorRound)
@@ -606,6 +680,14 @@ async def oracle_round(
             .with_for_update(skip_locked=True)
         )
         if row is None or await live_oracle_lease(session, row, now=now) is not None:
+            continue
+        image_refusal = await oracle_agent_image_refusal(session, row)
+        if image_refusal is not None:
+            logger.warning(
+                "skipping frontier oracle lease for round=%s: %s",
+                row.round_index,
+                image_refusal,
+            )
             continue
         if (
             frontier_hold_reason(row, now=now) is not None
@@ -990,7 +1072,11 @@ def _attested_columns(frontier: dict[str, Any]) -> set[str]:
 
 
 def frontier_hold_reason(
-    row: GeneratorRound, *, now: datetime, oracle_running: bool = False
+    row: GeneratorRound,
+    *,
+    now: datetime,
+    oracle_running: bool = False,
+    oracle_image_unavailable: bool = False,
 ) -> str | None:
     """Why the round's frontier lane is held for operator action instead of
     auto-settling or re-leasing, or None.
@@ -1002,6 +1088,8 @@ def frontier_hold_reason(
     Once no lease is running, a lane is held (never auto-settled to zero credit
     or with its audit stage skipped) when:
 
+    * ``oracle_pending`` (oracle phase) cannot lease because the oracle agent
+      lacks a contract-compliant verified screened image;
     * ``oracle_pending`` (oracle phase) reached ``oracle_timeout_hours`` or
       ``MAX_ORACLE_ATTEMPTS`` without a valid oracle report;
     * ``audit_pending`` has frontier candidates but zero attested cases across
@@ -1021,6 +1109,8 @@ def frontier_hold_reason(
     if state == STATE_ORACLE_PENDING:
         if oracle_running:
             return None
+        if oracle_image_unavailable:
+            return ORACLE_SCREENED_IMAGE_UNAVAILABLE
         created = _parse(frontier.get("created_at")) or now
         timeout = timedelta(hours=int(frontier.get("oracle_timeout_hours") or 12))
         if now - created >= timeout:
@@ -1225,6 +1315,21 @@ async def rerun_frontier_oracle(
         raise FrontierRejected(
             "frontier scoring is not enabled in current generator competition settings"
         )
+    bench_version = (
+        LEGACY_ROUND_BENCH_VERSION
+        if row.bench_version is None
+        else int(row.bench_version)
+    )
+    if settings.frontier_oracle_agent_id is not None:
+        target_oracle = await session.get(Agent, settings.frontier_oracle_agent_id)
+        oracle_refusal = oracle_screened_image_refusal(
+            target_oracle,
+            bench_version=bench_version,
+            agent_id=settings.frontier_oracle_agent_id,
+            label="frontier_oracle_agent_id",
+        )
+        if oracle_refusal is not None:
+            raise FrontierRejected(oracle_refusal)
     frontier = dict(row.frontier)
     candidates = list(frontier.get("candidates") or ())
     if not candidates:
@@ -1273,8 +1378,16 @@ async def rerun_frontier_oracle(
             revert_base_columns = copy.deepcopy(base_columns)
             prior_applied = copy.deepcopy(applied)
     else:
+        image_unavailable = (
+            state == STATE_ORACLE_PENDING
+            and not in_escalation(frontier)
+            and await oracle_agent_image_refusal(session, row) is not None
+        )
         hold = frontier.get("held_reason") or frontier_hold_reason(
-            row, now=now, oracle_running=False
+            row,
+            now=now,
+            oracle_running=False,
+            oracle_image_unavailable=image_unavailable,
         )
         if hold is None:
             raise FrontierRejected(
@@ -1448,8 +1561,19 @@ async def advance_frontier_rounds(
             await close_stale_oracle_attempts(session, row, now=now)
             close_escalation(row, reason=expired, now=now)
             notes.append(f"round {row.round_index} frontier {expired}")
+        image_unavailable = (
+            not running
+            and (row.frontier or {}).get("state") == STATE_ORACLE_PENDING
+            and not in_escalation(row.frontier)
+            and await oracle_agent_image_refusal(session, row) is not None
+        )
         if not running and (
-            held := frontier_hold_reason(row, now=now, oracle_running=running)
+            held := frontier_hold_reason(
+                row,
+                now=now,
+                oracle_running=running,
+                oracle_image_unavailable=image_unavailable,
+            )
         ):
             frontier = dict(row.frontier or {})
             if frontier.get("held_reason") != held:
@@ -1472,11 +1596,9 @@ async def advance_frontier_rounds(
                         row.frontier = frontier
                         await session.flush()
                 except Exception as exc:  # noqa: BLE001 - isolate one round
-                    logger.exception(
-                        "frontier hold failed for round %s", row.round_index
-                    )
+                    logger.exception("frontier hold failed for round %s", index)
                     notes.append(
-                        f"round {row.round_index} frontier hold failed: "
+                        f"round {index} frontier hold failed: "
                         f"{type(exc).__name__}: {exc}"[:300]
                     )
                     continue
@@ -1487,6 +1609,25 @@ async def advance_frontier_rounds(
                 )
                 notes.append(f"round {row.round_index} frontier held ({held})")
             continue
+        if (
+            not running
+            and (row.frontier or {}).get("held_reason")
+            == ORACLE_SCREENED_IMAGE_UNAVAILABLE
+        ):
+            try:
+                async with session.begin_nested():
+                    frontier = dict(row.frontier or {})
+                    frontier.pop("held_reason", None)
+                    frontier.pop("held_at", None)
+                    row.frontier = frontier
+                    await session.flush()
+            except Exception as exc:  # noqa: BLE001 - isolate one round
+                logger.exception("frontier hold clear failed for round %s", index)
+                notes.append(
+                    f"round {index} frontier hold clear failed: "
+                    f"{type(exc).__name__}: {exc}"[:300]
+                )
+                continue
         reason = settle_reason(row, now=now, oracle_running=running)
         if reason is None:
             continue
@@ -1498,10 +1639,11 @@ async def advance_frontier_rounds(
                     session, row, params=await params_for(row), reason=reason, now=now
                 )
         except Exception as exc:  # noqa: BLE001 - isolate one round
-            logger.exception("frontier settle failed for round %s", row.round_index)
+            logger.exception("frontier settle failed for round %s", index)
             notes.append(
-                f"round {row.round_index} frontier settle failed: "
-                f"{type(exc).__name__}: {exc}"[:300]
+                f"round {index} frontier settle failed: {type(exc).__name__}: {exc}"[
+                    :300
+                ]
             )
             continue
         cases = sum(len(ids) for ids in applied.values())
@@ -2308,7 +2450,12 @@ def _escalation_view(
     )
 
 
-def frontier_view(row: GeneratorRound) -> GeneratorFrontierView | None:
+def frontier_view(
+    row: GeneratorRound,
+    *,
+    oracle_image_unavailable: bool | None = None,
+    oracle_running: bool = False,
+) -> GeneratorFrontierView | None:
     frontier = row.frontier
     if not frontier:
         return None
@@ -2338,8 +2485,20 @@ def frontier_view(row: GeneratorRound) -> GeneratorFrontierView | None:
     hold_reason: str | None = None
     if state != STATE_SETTLED:
         hold_reason = frontier.get("held_reason")
-        if hold_reason is None and state == STATE_AUDIT_PENDING:
-            hold_reason = frontier_hold_reason(row, now=datetime.now(UTC))
+        if (
+            hold_reason == ORACLE_SCREENED_IMAGE_UNAVAILABLE
+            and oracle_image_unavailable is False
+        ):
+            hold_reason = None
+        if hold_reason is None and (
+            state == STATE_AUDIT_PENDING or bool(oracle_image_unavailable)
+        ):
+            hold_reason = frontier_hold_reason(
+                row,
+                now=datetime.now(UTC),
+                oracle_running=oracle_running,
+                oracle_image_unavailable=bool(oracle_image_unavailable),
+            )
     return GeneratorFrontierView(
         round_index=row.round_index,
         state=state,

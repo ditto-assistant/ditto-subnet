@@ -2980,3 +2980,341 @@ def test_oracle_capable_requires_full_memory_oracle_contract() -> None:
     # The full-memory flag without the oracle mode is an invalid capability.
     assert not oracle_capable(_oracle_heartbeat(full_memory=True, oracle=False))
     assert not oracle_capable(None)
+
+
+class TestOracleScreenedImageGuard:
+    """Fail-closed guards when an oracle or escalation agent lacks a complete
+    policy-9+ verified screened image."""
+
+    async def test_settings_refuses_oracle_and_escalation_without_valid_screened_image(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        from ditto.db.models import Agent
+
+        _install(app, session_maker)
+        valid_oracle = await _seed_agent(session_maker, 20)
+        missing_image = await _seed_agent(session_maker, 21)
+        old_policy = await _seed_agent(session_maker, 22)
+        async with session_maker() as session, session.begin():
+            row = await session.get(Agent, missing_image)
+            assert row is not None
+            row.screened_image_sha256 = None
+            row.screened_image_size_bytes = None
+            row.screened_image_id = None
+            row.screened_image_ref = None
+            row.screened_image_upload_id = None
+            row.screened_image_verified_at = None
+
+            legacy = await session.get(Agent, old_policy)
+            assert legacy is not None
+            legacy.screening_policy_version = 8
+
+        # Missing DB row, stripped screened image, and pre-policy-9 image are refused.
+        for bad_id in (uuid4(), missing_image, old_policy):
+            resp = await _apply_settings(
+                client,
+                status=422,
+                validator_rounds_enabled=True,
+                frontier_oracle_agent_id=str(bad_id),
+            )
+            assert "frontier_oracle_agent_id" in resp.text
+
+        # Same guard applies to frontier_escalation_agent_id.
+        resp = await _apply_settings(
+            client,
+            status=422,
+            validator_rounds_enabled=True,
+            frontier_oracle_agent_id=str(valid_oracle),
+            frontier_escalation_agent_id=str(missing_image),
+        )
+        assert "frontier_escalation_agent_id" in resp.text
+
+        # A valid policy-9+ screened image succeeds.
+        await _apply_settings(
+            client,
+            status=200,
+            validator_rounds_enabled=True,
+            frontier_oracle_agent_id=str(valid_oracle),
+        )
+
+    async def test_missing_oracle_image_refuses_lease_and_holds(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """If the pinned oracle agent loses its verified screened image after a
+        round scores, Platform must not cut a doomed oracle lease that burns
+        oracle_attempts; instead it refuses to lease, surfaces
+        'oracle screened image unavailable' as hold_reason, and lets an
+        operator rerun once settings point at a healthy oracle agent."""
+        from ditto.api_server.generator_frontier import (
+            ORACLE_SCREENED_IMAGE_UNAVAILABLE,
+        )
+        from ditto.db.models import Agent
+
+        lane = _Lane(client, session_maker)
+        await lane.setup(app, monkeypatch, frontier_audit_cases=2)
+        round_index = await lane.score_round()
+
+        # Simulate cleanup detaching the oracle's screened image post-scoring.
+        async with session_maker() as session, session.begin():
+            oracle_row = await session.get(Agent, lane.oracle)
+            assert oracle_row is not None
+            oracle_row.screened_image_sha256 = None
+            oracle_row.screened_image_size_bytes = None
+            oracle_row.screened_image_id = None
+            oracle_row.screened_image_ref = None
+            oracle_row.screened_image_upload_id = None
+            oracle_row.screened_image_verified_at = None
+
+        # Validator poll gets 204 (None) and burns zero oracle attempts.
+        assert await _lease_job(client) is None
+        frontier = await lane.frontier(round_index)
+        assert frontier["state"] == STATE_ORACLE_PENDING
+        assert frontier["oracle_attempts"] == 0
+        assert frontier["hold_reason"] == ORACLE_SCREENED_IMAGE_UNAVAILABLE
+
+        # Round detail view surfaces the same hold reason immediately.
+        detail = (
+            await client.get(f"{_ROUNDS_URL}/{round_index}", headers=_ADMIN)
+        ).json()
+        assert detail["frontier"]["hold_reason"] == ORACLE_SCREENED_IMAGE_UNAVAILABLE
+
+        # Tick persists the hold cleanly and does not auto-settle.
+        notes = await lane.tick()
+        assert (
+            notes and f"frontier held ({ORACLE_SCREENED_IMAGE_UNAVAILABLE})" in notes[0]
+        )
+        assert await lane.tick() == []
+
+        # Rerun refuses while settings still point at the broken oracle.
+        refused_rerun = await client.post(
+            f"{_ROUNDS_URL}/{round_index}/frontier/rerun",
+            headers=_ADMIN,
+            json={
+                "reason": "cannot rerun while oracle still lacks image",
+                "actor": "backroom:test",
+                "confirmation": frontier_rerun_confirmation(round_index),
+            },
+        )
+        assert refused_rerun.status_code == 409
+
+        # Switching settings to a healthy oracle lets operator rerun and lease.
+        replacement = await _seed_agent(session_maker, 30)
+        await _apply_settings(
+            client,
+            validator_rounds_enabled=True,
+            frontier_oracle_agent_id=str(replacement),
+            frontier_audit_cases=2,
+        )
+        rerun = await client.post(
+            f"{_ROUNDS_URL}/{round_index}/frontier/rerun",
+            headers=_ADMIN,
+            json={
+                "reason": "reopen held round onto healthy oracle agent",
+                "actor": "backroom:test",
+                "confirmation": frontier_rerun_confirmation(round_index),
+            },
+        )
+        assert rerun.status_code == 200, rerun.text
+        assert rerun.json()["hold_reason"] is None
+        assert rerun.json()["oracle_agent_id"] == str(replacement)
+
+        job = await _lease_job(client)
+        assert job is not None
+        assert job["dataset_mode"] == "generator-frontier-oracle-v1"
+        assert job["agent_id"] == str(replacement)
+
+    async def test_missing_escalation_image_refuses_lease_without_burning_attempts(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """In the escalation phase, a missing escalation screened image refuses
+        to lease instead of burning escalation attempts, and escalation timeout
+        still falls back to opening audits on the oracle's own attestations."""
+        from ditto.db.models import Agent
+
+        lane = _Lane(client, session_maker)
+        await lane.setup(
+            app,
+            monkeypatch,
+            escalation=True,
+            frontier_audit_cases=2,
+            frontier_oracle_timeout_hours=1,
+        )
+        round_index = await lane.score_round()
+        job = await lane.lease_oracle()
+        # Oracle fails 1 candidate (< max_failed_fraction) so escalation selects it.
+        oracle_passed = set(lane.candidates[:-1])
+        await lane.report_oracle(job, oracle_passed)
+
+        # Strip the escalation agent's screened image before escalation leases.
+        async with session_maker() as session, session.begin():
+            esc_row = await session.get(Agent, lane.escalation)
+            assert esc_row is not None
+            esc_row.screened_image_sha256 = None
+            esc_row.screened_image_size_bytes = None
+            esc_row.screened_image_id = None
+            esc_row.screened_image_ref = None
+            esc_row.screened_image_upload_id = None
+            esc_row.screened_image_verified_at = None
+
+        assert await _lease_job(client) is None
+        frontier = await lane.frontier(round_index)
+        assert frontier["state"] == STATE_ORACLE_PENDING
+        assert frontier["escalation"]["attempts"] == 0
+
+        # Once escalation timeout elapses, oracle's own attestations go to audit.
+        notes = await lane.tick(now=datetime.now(UTC) + timedelta(hours=2))
+        assert notes and "escalation timed out" in notes[0]
+        frontier = await lane.frontier(round_index)
+        assert frontier["state"] == STATE_AUDIT_PENDING
+        assert set(frontier["attested"][lane.miner_column]) == oracle_passed
+
+    async def test_admin_views_suppress_image_hold_while_oracle_lease_is_live(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Detaching an oracle's screened image while a lease is live must not
+        make admin detail/frontier views report an image hold until the lease
+        is no longer live."""
+        from ditto.api_server.generator_frontier import (
+            ORACLE_SCREENED_IMAGE_UNAVAILABLE,
+        )
+        from ditto.api_server.generator_rounds import expire_round_tickets
+        from ditto.db.models import Agent, GeneratorRound
+
+        lane = _Lane(client, session_maker)
+        await lane.setup(app, monkeypatch, frontier_audit_cases=2)
+        round_index = await lane.score_round()
+        _job = await lane.lease_oracle()
+
+        # Strip the oracle's screened image while the lease is still live.
+        async with session_maker() as session, session.begin():
+            oracle_row = await session.get(Agent, lane.oracle)
+            assert oracle_row is not None
+            oracle_row.screened_image_sha256 = None
+            oracle_row.screened_image_size_bytes = None
+            oracle_row.screened_image_id = None
+            oracle_row.screened_image_ref = None
+            oracle_row.screened_image_upload_id = None
+            oracle_row.screened_image_verified_at = None
+
+        frontier_live = await lane.frontier(round_index)
+        assert frontier_live["hold_reason"] is None
+        detail_live = await client.get(f"{_ROUNDS_URL}/{round_index}", headers=_ADMIN)
+        assert detail_live.status_code == 200, detail_live.text
+        assert detail_live.json()["frontier"]["hold_reason"] is None
+
+        # Once the live lease expires, both admin views report the image hold.
+        async with session_maker() as session, session.begin():
+            rnd = await session.get(GeneratorRound, round_index)
+            assert rnd is not None
+            await expire_round_tickets(
+                session, rnd, now=datetime.now(UTC), detail="test expire"
+            )
+
+        frontier_idle = await lane.frontier(round_index)
+        assert frontier_idle["hold_reason"] == ORACLE_SCREENED_IMAGE_UNAVAILABLE
+        detail_idle = await client.get(f"{_ROUNDS_URL}/{round_index}", headers=_ADMIN)
+        assert detail_idle.status_code == 200, detail_idle.text
+        assert (
+            detail_idle.json()["frontier"]["hold_reason"]
+            == ORACLE_SCREENED_IMAGE_UNAVAILABLE
+        )
+
+    async def test_advance_frontier_rounds_isolates_image_hold_clear_failure(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A flush error while clearing ORACLE_SCREENED_IMAGE_UNAVAILABLE must
+        be isolated to that round so later rounds in the sweep still settle."""
+        from ditto.api_server.generator_frontier import (
+            ORACLE_SCREENED_IMAGE_UNAVAILABLE,
+            advance_frontier_rounds,
+        )
+        from ditto.db.models import GeneratorRound
+
+        lane = _Lane(client, session_maker)
+        await lane.setup(
+            app,
+            monkeypatch,
+            frontier_audit_cases=0,
+            frontier_oracle_timeout_hours=12,
+            skip_unchanged_rounds=False,
+        )
+        first_round = await lane.score_round(epochs=(3, 4))
+        job1 = await lane.lease_oracle()
+        assert job1["round_index"] == first_round
+        await lane.report_oracle(job1, {lane.candidates[0]})
+
+        second_round = await lane.score_round(epochs=(7, 8))
+        job2 = await lane.lease_oracle()
+        assert job2["round_index"] == second_round
+        await lane.report_oracle(job2, {lane.candidates[0]})
+
+        # Put round 1 back into oracle_pending with a persisted image hold while
+        # the oracle image is healthy, so advance_frontier_rounds tries to clear
+        # round 1's hold before moving on to settle round 2.
+        async with session_maker() as session, session.begin():
+            row1 = await session.get(GeneratorRound, first_round)
+            assert row1 is not None
+            frontier1 = dict(row1.frontier or {})
+            frontier1["state"] = STATE_ORACLE_PENDING
+            frontier1["oracle"] = None
+            frontier1["attested"] = {}
+            frontier1["held_reason"] = ORACLE_SCREENED_IMAGE_UNAVAILABLE
+            frontier1["held_at"] = datetime.now(UTC).isoformat()
+            row1.frontier = frontier1
+
+        async with session_maker() as session, session.begin():
+            orig_flush = session.flush
+            failed_once = False
+
+            async def flaky_flush(*args: Any, **kwargs: Any) -> None:
+                nonlocal failed_once
+                if not failed_once:
+                    failed_once = True
+                    raise RuntimeError("simulated hold-clear flush failure")
+                await orig_flush(*args, **kwargs)
+
+            monkeypatch.setattr(session, "flush", flaky_flush)
+
+            async def params_for(_row: Any) -> dict[str, Any]:
+                return {
+                    "min_panel": 3,
+                    "min_solver_owners": 2,
+                    "solve_threshold": 0.5,
+                    "champion_bonus": 0.5,
+                    "target_cases": 8,
+                }
+
+            notes = await advance_frontier_rounds(
+                session, params_for=params_for, now=datetime.now(UTC)
+            )
+
+        assert any(
+            f"round {first_round} frontier hold clear failed: RuntimeError" in n
+            for n in notes
+        ), notes
+        assert any(f"round {second_round} frontier settled" in n for n in notes), notes
+
+        # Round 2 settled cleanly despite round 1's hold-clear flush error.
+        f2 = await lane.frontier(second_round)
+        assert f2["state"] == STATE_SETTLED
+        f1 = await lane.frontier(first_round)
+        assert f1["state"] == STATE_ORACLE_PENDING

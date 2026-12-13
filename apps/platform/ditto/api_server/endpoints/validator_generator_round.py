@@ -76,6 +76,7 @@ from ditto.api_server.endpoints import validator as v
 from ditto.api_server.generator_competition import load_settings
 from ditto.api_server.generator_frontier import (
     FrontierRejected,
+    in_escalation,
     is_oracle_run,
     note_oracle_lease,
     oracle_capable,
@@ -86,6 +87,7 @@ from ditto.api_server.generator_frontier import (
     oracle_run_agent,
     oracle_run_cases,
     oracle_run_model,
+    oracle_screened_image_refusal,
     record_oracle_results,
 )
 from ditto.api_server.generator_prescreens import (
@@ -700,6 +702,23 @@ async def _lease_oracle_job(
         # The oracle on every candidate, or in the escalation phase the
         # escalation agent on its selected oracle-failed cases.
         oracle_agent_id = UUID(oracle_run_agent(frontier))
+        oracle_agent = await session.get(Agent, oracle_agent_id)
+        image_refusal = oracle_screened_image_refusal(
+            oracle_agent,
+            bench_version=bench_version,
+            agent_id=oracle_agent_id,
+            label="escalation agent" if in_escalation(frontier) else "oracle agent",
+        )
+        if image_refusal is not None:
+            logger.warning(
+                "refusing to lease generator round oracle job round=%s agent=%s "
+                "bench_version=%s: %s",
+                row.round_index,
+                oracle_agent_id,
+                bench_version,
+                image_refusal,
+            )
+            return None
         candidates = oracle_run_cases(frontier)
         ticket = await issue_generator_round_ticket(
             session,
