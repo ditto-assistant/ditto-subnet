@@ -2,6 +2,25 @@
 
 <!-- version list -->
 
+## v0.538.0 (2026-12-13)
+
+### Documentation
+
+- **design**: Verifiable DittoBench execution with proofs [DITTO-2543]
+  ([#3431](https://github.com/ditto-assistant/ditto-subnet/pull/3431),
+  [`712dafb`](https://github.com/ditto-assistant/ditto-subnet/commit/712dafb09a6e364905510c11c90506a5b33ea01e))
+
+### Features
+
+- **platform,backroom**: Read the run cost ceiling and its ledger spend
+  ([#3658](https://github.com/ditto-assistant/ditto-subnet/pull/3658),
+  [`e7669ef`](https://github.com/ditto-assistant/ditto-subnet/commit/e7669ef017a42624a9396cc649dd3f967e800028))
+
+- **validator,platform**: Sign and verify score payout receipts
+  ([#3659](https://github.com/ditto-assistant/ditto-subnet/pull/3659),
+  [`73398be`](https://github.com/ditto-assistant/ditto-subnet/commit/73398bed347b01d662ccfea4c40a9d8d45e65a79))
+
+
 ## v0.537.0 (2026-12-13)
 
 ### Bug Fixes
