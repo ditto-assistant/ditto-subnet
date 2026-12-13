@@ -118,6 +118,11 @@ def test_gamma_signs_exact_request_and_fails_closed(monkeypatch):
     monkeypatch.setattr(ephemeris.subprocess, "run", signer)
     monkeypatch.setenv("SN91_SPENDING_HOTKEY", "5" + "A" * 47)
 
+    for path in ("signer", "./signer", "../signer"):
+        with pytest.raises(ValueError, match="absolute signer path"):
+            ephemeris.forecast([1.0] * 168, cutoff=NOW.isoformat(), signer=path)
+    signer.assert_not_called()
+    conn.request.assert_not_called()
     recordings = {}
 
     def predict(history, cutoff):

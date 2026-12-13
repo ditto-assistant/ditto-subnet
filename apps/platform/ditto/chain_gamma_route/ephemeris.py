@@ -73,6 +73,8 @@ def _headers(body: bytes, signer: str | None) -> dict[str, str]:
 
     # Dedicated spending hotkey only. The external signer receives the
     # exact btauth/1 challenge on stdin and returns one hex signature.
+    if not os.path.isabs(signer):
+        raise ValueError("expected an absolute signer path")
     hotkey = os.environ["SN91_SPENDING_HOTKEY"]
     if not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{48}", hotkey):
         raise ValueError("invalid hotkey")
