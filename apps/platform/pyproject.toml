@@ -40,8 +40,8 @@ dependencies = [
     # tree-sitter-rust stays pinned to the grammar the scorer's Go binding
     # vendors (v0.21.2): another grammar emits different node types and
     # silently splits the comparison pool.
-    "tree-sitter>=0.25,<0.27",
-    "tree-sitter-rust==0.21.2",
+    "tree-sitter>=0.25,<0.28",
+    "tree-sitter-rust==0.24.2",
     "numpy>=2.0",
 ]
 
@@ -75,7 +75,7 @@ dev = [
 # Real-Chromium OAuth regression only. Outside `dev` so the production
 # `uv sync` in scripts/update.sh never installs a browser driver.
 browser = [
-    "playwright==1.63.0",
+    "playwright==1.65.3",
 ]
 
 [tool.hatch.build.targets.wheel]
