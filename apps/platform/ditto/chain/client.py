@@ -2018,13 +2018,87 @@ class ChainClient:
 
     # --- Success status (Pylon gap) ---
 
+    async def get_extrinsic_events(
+        self, block_hash: str, extrinsic_index: int
+    ) -> list[dict[str, Any]]:
+        """Read finalized ``System.Events`` records for one extrinsic index.
+
+        Pylon does not surface extrinsic events; this fills that gap via
+        ``async-substrate-interface`` against the configured archive failover
+        list. Fails closed with :class:`ExtrinsicNotFoundError` unless a
+        ``System.ExtrinsicSuccess`` or ``System.ExtrinsicFailed`` event is
+        present for ``extrinsic_index`` at ``block_hash``.
+
+        Args:
+            block_hash: Canonical block hash containing the extrinsic.
+            extrinsic_index: Zero-based index of the extrinsic within the block.
+
+        Returns:
+            All event records emitted during ``ApplyExtrinsic(extrinsic_index)``
+            in emission order.
+
+        Raises:
+            ExtrinsicNotFoundError: When neither ``ExtrinsicSuccess`` nor
+                ``ExtrinsicFailed`` is found for ``extrinsic_index``.
+            ChainConnectionError: When no archive node can serve the block.
+            ChainTimeoutError: When every archive query times out.
+        """
+        from async_substrate_interface import AsyncSubstrateInterface
+
+        try:
+            events = await self._query_historical_storage(
+                AsyncSubstrateInterface,
+                module=_SYSTEM_MODULE,
+                storage_function="Events",
+                block_hash=block_hash,
+            )
+        except TimeoutError as e:
+            raise ChainTimeoutError(
+                f"get_extrinsic_events({block_hash}, {extrinsic_index}) timed out"
+            ) from e
+        except Exception as e:
+            raise ChainConnectionError(
+                f"get_extrinsic_events({block_hash}, {extrinsic_index}) failed: "
+                f"{self._safe_rpc_error(e)}"
+            ) from e
+
+        matched: list[dict[str, Any]] = []
+        has_terminal_event = False
+        for record in _iter_event_records(events):
+            # async-substrate-interface returns flat dicts with ``phase`` (str)
+            # and ``extrinsic_idx`` (int | None); also accept dict phases
+            # ``{"ApplyExtrinsic": idx}``.
+            phase = record.get("phase")
+            if isinstance(phase, dict):
+                idx = phase.get(_APPLY_EXTRINSIC_PHASE)
+            elif phase == _APPLY_EXTRINSIC_PHASE:
+                idx = record.get("extrinsic_idx")
+            else:
+                continue
+            if type(idx) is not int or idx != extrinsic_index:
+                continue
+            matched.append(record)
+            module_id, event_id = _event_identity(record)
+            if module_id == _SYSTEM_MODULE and event_id in (
+                _EXTRINSIC_SUCCESS_EVENT,
+                _EXTRINSIC_FAILED_EVENT,
+            ):
+                has_terminal_event = True
+
+        if not has_terminal_event:
+            raise ExtrinsicNotFoundError(
+                f"no ExtrinsicSuccess/Failed event for index {extrinsic_index} "
+                f"at block {block_hash}"
+            )
+        return matched
+
     async def check_extrinsic_success(
         self, block_hash: str, extrinsic_index: int
     ) -> bool:
         """Read ``system.Events`` at ``block_hash`` to resolve extrinsic success.
 
         Pylon does NOT surface ``system.ExtrinsicSuccess`` / ``ExtrinsicFailed``
-        events; this method fills that gap via ``async-substrate-interface``.
+        events; this method fills that gap via :meth:`get_extrinsic_events`.
         The main caller is ``ditto.api.payment_verifier``, which uses this to
         confirm a miner's upload-payment extrinsic actually executed
         successfully on chain after Pylon has confirmed its call args.
@@ -2044,41 +2118,18 @@ class ChainClient:
             ChainConnectionError: When the substrate node is unreachable.
             ChainTimeoutError: When the events query exceeds its timeout.
         """
-        from async_substrate_interface import AsyncSubstrateInterface
-
-        try:
-            events = await self._query_historical_storage(
-                AsyncSubstrateInterface,
-                module=_SYSTEM_MODULE,
-                storage_function="Events",
-                block_hash=block_hash,
-            )
-        except TimeoutError as e:
-            raise ChainTimeoutError(
-                f"check_extrinsic_success({block_hash}, {extrinsic_index}) timed out"
-            ) from e
-        except Exception as e:
-            raise ChainConnectionError(
-                f"check_extrinsic_success({block_hash}, {extrinsic_index}) failed: "
-                f"{self._safe_rpc_error(e)}"
-            ) from e
-
-        for record in _iter_event_records(events):
-            # Each record from async-substrate-interface is a flat dict with
-            # ``phase`` (str), ``extrinsic_idx`` (int | None), ``module_id``,
-            # ``event_id``, plus nested ``event`` data we don't need here.
-            if record.get("phase") != _APPLY_EXTRINSIC_PHASE:
+        records = await self.get_extrinsic_events(block_hash, extrinsic_index)
+        saw_success = False
+        for record in records:
+            module_id, event_id = _event_identity(record)
+            if module_id != _SYSTEM_MODULE:
                 continue
-            if record.get("extrinsic_idx") != extrinsic_index:
-                continue
-            if record.get("module_id") != _SYSTEM_MODULE:
-                continue
-            event_id = record.get("event_id")
-            if event_id == _EXTRINSIC_SUCCESS_EVENT:
-                return True
             if event_id == _EXTRINSIC_FAILED_EVENT:
                 return False
-
+            if event_id == _EXTRINSIC_SUCCESS_EVENT:
+                saw_success = True
+        if saw_success:
+            return True
         raise ExtrinsicNotFoundError(
             f"no ExtrinsicSuccess/Failed event for index {extrinsic_index} "
             f"at block {block_hash}"
@@ -2425,8 +2476,22 @@ def _iter_event_records(events: Any) -> list[dict[str, Any]]:
         return []
     value = getattr(events, "value", events)
     if isinstance(value, list):
-        return [dict(r) for r in value if isinstance(r, dict)]
+        records: list[dict[str, Any]] = []
+        for item in value:
+            rec = getattr(item, "value", item)
+            if isinstance(rec, dict):
+                records.append(dict(rec))
+        return records
     return []
+
+
+def _event_identity(record: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(module_id, event_id)`` from a flat or nested event record."""
+    nested = record.get("event")
+    src = nested if isinstance(nested, dict) else {}
+    module_id = str(record.get("module_id") or src.get("module_id") or "")
+    event_id = str(record.get("event_id") or src.get("event_id") or "")
+    return module_id, event_id
 
 
 def _commitment_bytes(raw: Any) -> bytes | None:

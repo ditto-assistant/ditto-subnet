@@ -354,6 +354,51 @@ def compute_buyback_quote(
     )
 
 
+def _parse_int_arg(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and raw.isdigit():
+        return int(raw)
+    return None
+
+
+def _extract_decoded_extrinsic_call(
+    ext: Any,
+) -> tuple[str, str, dict[str, Any]] | None:
+    """Return ``(call_module, call_function, call_args)`` when decoded call exists."""
+    raw_val = ext if isinstance(ext, dict) else getattr(ext, "value", None)
+    call: Any = None
+    if isinstance(raw_val, dict):
+        call = raw_val.get("call")
+    if call is None and not isinstance(ext, dict):
+        call = getattr(ext, "call", None)
+    call = getattr(call, "value", call)
+    if not isinstance(call, dict):
+        return None
+    call_module = call.get("call_module")
+    call_function = call.get("call_function")
+    if not isinstance(call_module, str) or not isinstance(call_function, str):
+        return None
+    raw_args = call.get("call_args")
+    args: dict[str, Any] = {}
+    if isinstance(raw_args, dict):
+        args = dict(raw_args)
+    elif isinstance(raw_args, list):
+        for item in raw_args:
+            entry = getattr(item, "value", item)
+            if isinstance(entry, dict):
+                name = entry.get("name")
+                val = entry.get("value")
+            else:
+                name = getattr(entry, "name", None)
+                val = getattr(entry, "value", None)
+            if isinstance(name, str):
+                args[name] = val
+    return call_module, call_function, args
+
+
 def _iter_extrinsic_events(
     events: Any, extrinsic_index: int
 ) -> list[tuple[str, str, Any]]:
@@ -771,7 +816,16 @@ class BittensorBuybackChain:
             for idx in sorted(candidate_indices):
                 if not (0 <= idx < len(extrinsics)):
                     continue
-                raw_ext_hash = getattr(extrinsics[idx], "extrinsic_hash", None)
+                ext_obj = extrinsics[idx]
+                raw_ext_hash = (
+                    ext_obj.get("extrinsic_hash")
+                    if isinstance(ext_obj, dict)
+                    else getattr(ext_obj, "extrinsic_hash", None)
+                )
+                if raw_ext_hash is None:
+                    ext_val = getattr(ext_obj, "value", None)
+                    if isinstance(ext_val, dict):
+                        raw_ext_hash = ext_val.get("extrinsic_hash")
                 ext_hash = normalize_hex_hash(raw_ext_hash, field_name="extrinsic_hash")
                 try:
                     proof = parse_alpha_burn_event(
@@ -787,7 +841,25 @@ class BittensorBuybackChain:
                     )
                 except BuybackChainError:
                     continue
-                if proof.alpha_burned_rao == alpha_rao:
+                decoded_call = _extract_decoded_extrinsic_call(ext_obj)
+                if decoded_call is not None:
+                    call_module, call_function, call_args = decoded_call
+                    call_amount = _parse_int_arg(call_args.get("amount"))
+                    call_netuid = _parse_int_arg(call_args.get("netuid"))
+                    raw_hotkey = call_args.get("hotkey")
+                    if isinstance(raw_hotkey, dict):
+                        raw_hotkey = raw_hotkey.get("Id")
+                    call_hotkey = str(raw_hotkey) if isinstance(raw_hotkey, str) else ""
+                    if (
+                        call_module == "SubtensorModule"
+                        and call_function == burn_action
+                        and call_amount == alpha_rao
+                        and call_netuid == netuid
+                        and call_hotkey == stake_hotkey
+                        and 0 < proof.alpha_burned_rao <= alpha_rao
+                    ):
+                        return proof
+                elif proof.alpha_burned_rao == alpha_rao:
                     return proof
         return None
 
@@ -1358,6 +1430,7 @@ def run_buyback_sweep(
     gas_reserve_rao: int = DEFAULT_GAS_RESERVE_RAO,
     execute: bool = False,
     confirm: str | None = None,
+    allow_non_deposit_executor: bool = False,
     use_add_stake_burn: bool = False,
     mev_protection: bool = False,
     receipt_dir: Path = DEFAULT_RECEIPT_DIR,
@@ -1391,7 +1464,7 @@ def run_buyback_sweep(
     if not preview.eligible_to_execute:
         blockers.append(f"platform_preview:{preview.blocked_reason or 'not_eligible'}")
     matches_deposit_address = executor_coldkey == preview.deposit_address
-    if not matches_deposit_address:
+    if not matches_deposit_address and not allow_non_deposit_executor:
         blockers.append(
             f"executor_coldkey_is_not_deposit_address:have={executor_coldkey}:"
             f"want={preview.deposit_address}"
@@ -1843,6 +1916,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Exact confirmation phrase printed by --dry-run (required with --execute)",
     )
     parser.add_argument(
+        "--allow-non-deposit-executor",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow executing from a coldkey other than Platform's configured "
+            "deposit_address (opt-in for bounded live tests)"
+        ),
+    )
+    parser.add_argument(
         "--use-add-stake-burn",
         action="store_true",
         default=False,
@@ -1999,6 +2081,7 @@ def main(argv: list[str] | None = None) -> int:
             gas_reserve_rao=gas_reserve_rao,
             execute=bool(args.execute),
             confirm=args.confirm,
+            allow_non_deposit_executor=bool(args.allow_non_deposit_executor),
             use_add_stake_burn=bool(args.use_add_stake_burn),
             mev_protection=bool(args.mev_protection),
             receipt_dir=args.receipt_dir,

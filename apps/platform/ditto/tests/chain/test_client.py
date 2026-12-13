@@ -580,6 +580,94 @@ class TestFinalizedBlocks:
 
 
 @pytest.mark.usefixtures("install_pylon_module")
+class TestGetExtrinsicEvents:
+    """Tests for ChainClient.get_extrinsic_events (single-read event lookup)."""
+
+    async def test_returns_only_matching_extrinsic_events_in_order(
+        self, install_substrate_module: AsyncMock
+    ):
+        burn_record = {
+            "phase": "ApplyExtrinsic",
+            "extrinsic_idx": 9,
+            "module_id": "SubtensorModule",
+            "event_id": "AlphaBurned",
+            "event": {
+                "module_id": "SubtensorModule",
+                "event_id": "AlphaBurned",
+                "attributes": [
+                    "5HGg1pCvtf7MxzSTRWpkR54rvdxipMJrbBmPbfqA1D6oHKAs",
+                    "5HEouuDaDASnWdqDwYtwQATS5z916W9DyDAtK6WyB2jPRReb",
+                    37_550_719_533,
+                    118,
+                ],
+            },
+        }
+        install_substrate_module.query.return_value = MagicMock(
+            value=[
+                make_event_record(None, phase="Initialization"),
+                make_event_record(2, event_id="ExtrinsicSuccess"),
+                burn_record,
+                make_event_record(9, event_id="ExtrinsicSuccess"),
+            ]
+        )
+        async with ChainClient(make_chain_config()) as client:
+            records = await client.get_extrinsic_events("0x12b1", 9)
+
+        assert len(records) == 2
+        assert records[0]["event_id"] == "AlphaBurned"
+        assert records[0]["event"]["attributes"][2] == 37_550_719_533
+        assert records[1]["event_id"] == "ExtrinsicSuccess"
+
+    async def test_accepts_dict_phase_and_returns_failed_extrinsic_events(
+        self, install_substrate_module: AsyncMock
+    ):
+        install_substrate_module.query.return_value = MagicMock(
+            value=[
+                {
+                    "phase": {"ApplyExtrinsic": 4},
+                    "event": {
+                        "module_id": "System",
+                        "event_id": "ExtrinsicFailed",
+                        "attributes": {"dispatch_error": "BadOrigin"},
+                    },
+                }
+            ]
+        )
+        async with ChainClient(make_chain_config()) as client:
+            records = await client.get_extrinsic_events("0xhash", 4)
+
+        assert len(records) == 1
+        assert records[0]["event"]["event_id"] == "ExtrinsicFailed"
+
+    async def test_fails_closed_without_terminal_system_event(
+        self, install_substrate_module: AsyncMock
+    ):
+        install_substrate_module.query.return_value = MagicMock(
+            value=[
+                make_event_record(
+                    9, module_id="SubtensorModule", event_id="AlphaBurned"
+                )
+            ]
+        )
+        async with ChainClient(make_chain_config()) as client:
+            with pytest.raises(ExtrinsicNotFoundError):
+                await client.get_extrinsic_events("0xhash", 9)
+
+    async def test_wraps_timeout_and_connection_errors(
+        self, install_substrate_module: AsyncMock
+    ):
+        install_substrate_module.query.side_effect = TimeoutError()
+        async with ChainClient(make_chain_config()) as client:
+            with pytest.raises(ChainTimeoutError):
+                await client.get_extrinsic_events("0xhash", 9)
+
+        install_substrate_module.query.side_effect = RuntimeError("archive down")
+        async with ChainClient(make_chain_config()) as client:
+            with pytest.raises(ChainConnectionError):
+                await client.get_extrinsic_events("0xhash", 9)
+
+
+@pytest.mark.usefixtures("install_pylon_module")
 class TestCheckExtrinsicSuccess:
     """Tests for ChainClient.check_extrinsic_success (the Pylon-events gap)."""
 

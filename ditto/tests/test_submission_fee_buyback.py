@@ -7,6 +7,7 @@ import json
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -16,6 +17,7 @@ from ditto.treasury.submission_fee_buyback import (
     BURN_EXTRINSIC_PERIOD,
     MAX_RECONCILE_SCAN_BLOCKS,
     MORTALITY_HEAD_BUFFER_BLOCKS,
+    BittensorBuybackChain,
     BurnAction,
     BurnExecutionProof,
     BuybackChainError,
@@ -24,6 +26,7 @@ from ditto.treasury.submission_fee_buyback import (
     PoolSnapshot,
     ReceiptRecordingError,
     StakeBuyProof,
+    build_arg_parser,
     compute_buyback_quote,
     execute_buyback_confirmation,
     load_persisted_receipt,
@@ -1005,3 +1008,252 @@ def test_quote_computes_conservative_slippage_and_limit_price() -> None:
         quote.estimated_slippage_bps <= 15
     )  # ~0.05% fee + tiny impact on 3879 TAO pool
     assert quote.limit_price_rao_per_alpha > quote.spot_price_rao_per_alpha
+
+
+def test_allow_non_deposit_executor_opt_in_surfaces_mismatch_and_executes(
+    tmp_path: Path,
+) -> None:
+    test_coldkey = "5HGg1pCvtf7MxzSTRWpkR54rvdxipMJrbBmPbfqA1D6oHKAs"
+    chain = FakeChain()
+    posts: list[dict[str, Any]] = []
+    platform = _mock_platform(
+        preview=_preview_payload(deposit_address=_DEPOSIT_CK),
+        recorded_posts=posts,
+    )
+    cap_rao = tao_to_rao("0.1")
+    conf = execute_buyback_confirmation(
+        effective_sweep_rao=cap_rao,
+        burn_action="burn_alpha",
+        target_netuid=118,
+    )
+
+    # Dry-run with opt-in flag still reports matches_deposit_address=False,
+    # but removes the deposit-address blocker so bounded live tests can run.
+    dry = run_buyback_sweep(
+        platform=platform,
+        chain=chain,
+        executor_coldkey=test_coldkey,
+        max_tao_cap_rao=cap_rao,
+        execute=False,
+        allow_non_deposit_executor=True,
+        receipt_dir=tmp_path,
+    )
+    assert dry.preflight.matches_deposit_address is False
+    assert dry.preflight.blockers == []
+    assert dry.preflight.ready_to_execute is True
+
+    # Execute with opt-in flag succeeds.
+    outcome = run_buyback_sweep(
+        platform=platform,
+        chain=chain,
+        executor_coldkey=test_coldkey,
+        max_tao_cap_rao=cap_rao,
+        execute=True,
+        confirm=conf,
+        allow_non_deposit_executor=True,
+        receipt_dir=tmp_path,
+        retry_delay_seconds=0.0,
+    )
+    assert outcome.mode == "executed"
+    assert outcome.preflight.matches_deposit_address is False
+    assert outcome.receipt is not None
+    assert len(posts) == 1
+
+    # CLI parser defaults to False and parses --allow-non-deposit-executor.
+    parser = build_arg_parser()
+    assert parser.parse_args([]).allow_non_deposit_executor is False
+    assert (
+        parser.parse_args(["--allow-non-deposit-executor"]).allow_non_deposit_executor
+        is True
+    )
+
+
+def _stub_bittensor_chain(
+    *,
+    block_hashes: dict[int, str],
+    events_by_hash: dict[str, list[dict[str, Any]]],
+    blocks_by_hash: dict[str, dict[str, Any]],
+) -> BittensorBuybackChain:
+    substrate = SimpleNamespace(
+        get_block_hash=lambda bn: block_hashes[bn],
+        get_events=lambda block_hash: events_by_hash[block_hash],
+        get_block=lambda block_hash: blocks_by_hash[block_hash],
+    )
+    chain = BittensorBuybackChain.__new__(BittensorBuybackChain)
+    chain._subtensor = SimpleNamespace(substrate=substrate)
+    chain._wallet = None
+    return chain
+
+
+def test_find_finalized_burn_proof_reconciles_finney_9715435_rounding() -> None:
+    """Live Finney block 9715435:9 regression: call requested 37550719534 rao,
+    Subtensor fixed-point share math burned 37550719533 rao (1 rao less)."""
+    executor = "5HGg1pCvtf7MxzSTRWpkR54rvdxipMJrbBmPbfqA1D6oHKAs"
+    block_hash = "0x12b15426d326cbe6f9b1e93e3560ff67eb73e9fec1c70f13754275db8dc715eb"
+    ext_hash = "0xe19af21f2f02f1477f332bd69ac336416b318ca5b0b7c23df15e3272d2612839"
+
+    decoded_ext = SimpleNamespace(
+        extrinsic_hash=ext_hash,
+        value={
+            "extrinsic_hash": ext_hash,
+            "address": executor,
+            "call": {
+                "call_module": "SubtensorModule",
+                "call_function": "burn_alpha",
+                "call_args": [
+                    {"name": "hotkey", "type": "AccountId", "value": _OWNER_HK},
+                    {"name": "amount", "type": "u64", "value": 37_550_719_534},
+                    {"name": "netuid", "type": "u16", "value": 118},
+                ],
+            },
+        },
+    )
+    extrinsics: list[Any] = [SimpleNamespace(extrinsic_hash="0x" + "00" * 32)] * 10
+    extrinsics[9] = decoded_ext
+
+    events = [
+        {
+            "phase": "ApplyExtrinsic",
+            "extrinsic_idx": 9,
+            "event": {
+                "module_id": "SubtensorModule",
+                "event_id": "AlphaBurned",
+                "attributes": [executor, _OWNER_HK, 37_550_719_533, 118],
+            },
+        },
+        {
+            "phase": "ApplyExtrinsic",
+            "extrinsic_idx": 9,
+            "event": {
+                "module_id": "System",
+                "event_id": "ExtrinsicSuccess",
+                "attributes": {},
+            },
+        },
+    ]
+    chain = _stub_bittensor_chain(
+        block_hashes={9_715_435: block_hash},
+        events_by_hash={block_hash: events},
+        blocks_by_hash={block_hash: {"extrinsics": extrinsics}},
+    )
+
+    proof = chain.find_finalized_burn_proof(
+        burn_action="burn_alpha",
+        netuid=118,
+        executor_coldkey=executor,
+        stake_hotkey=_OWNER_HK,
+        alpha_rao=37_550_719_534,
+        from_block=9_715_435,
+        through_block=9_715_435,
+    )
+    assert proof is not None
+    assert proof.block_number == 9_715_435
+    assert proof.extrinsic_index == 9
+    assert proof.extrinsic_hash == ext_hash
+    assert proof.alpha_burned_rao == 37_550_719_533
+
+    # Fail closed if decoded call_args.amount does not match pending buy's alpha_rao.
+    assert (
+        chain.find_finalized_burn_proof(
+            burn_action="burn_alpha",
+            netuid=118,
+            executor_coldkey=executor,
+            stake_hotkey=_OWNER_HK,
+            alpha_rao=37_550_719_533,
+            from_block=9_715_435,
+            through_block=9_715_435,
+        )
+        is None
+    )
+
+
+def test_find_finalized_burn_proof_minimal_mock_fallback_and_fail_closed() -> None:
+    executor = "5HGg1pCvtf7MxzSTRWpkR54rvdxipMJrbBmPbfqA1D6oHKAs"
+    block_hash = "0x" + "ab" * 32
+    ext_hash = "0x" + "cd" * 32
+
+    # Minimal mock extrinsic without decoded `call` metadata falls back ONLY to
+    # exact proof.alpha_burned_rao == alpha_rao.
+    minimal_ext = SimpleNamespace(extrinsic_hash=ext_hash)
+    events = [
+        {
+            "phase": "ApplyExtrinsic",
+            "extrinsic_idx": 0,
+            "event": {
+                "module_id": "SubtensorModule",
+                "event_id": "AlphaBurned",
+                "attributes": [executor, _OWNER_HK, 37_550_719_533, 118],
+            },
+        },
+        {
+            "phase": "ApplyExtrinsic",
+            "extrinsic_idx": 0,
+            "event": {
+                "module_id": "System",
+                "event_id": "ExtrinsicSuccess",
+                "attributes": {},
+            },
+        },
+    ]
+    chain = _stub_bittensor_chain(
+        block_hashes={100: block_hash},
+        events_by_hash={block_hash: events},
+        blocks_by_hash={block_hash: {"extrinsics": [minimal_ext]}},
+    )
+    assert (
+        chain.find_finalized_burn_proof(
+            burn_action="burn_alpha",
+            netuid=118,
+            executor_coldkey=executor,
+            stake_hotkey=_OWNER_HK,
+            alpha_rao=37_550_719_534,
+            from_block=100,
+            through_block=100,
+        )
+        is None
+    )
+    exact = chain.find_finalized_burn_proof(
+        burn_action="burn_alpha",
+        netuid=118,
+        executor_coldkey=executor,
+        stake_hotkey=_OWNER_HK,
+        alpha_rao=37_550_719_533,
+        from_block=100,
+        through_block=100,
+    )
+    assert exact is not None
+    assert exact.alpha_burned_rao == 37_550_719_533
+
+    # Decoded call with event alpha > call amount fails closed.
+    bad_ext = SimpleNamespace(
+        extrinsic_hash=ext_hash,
+        value={
+            "extrinsic_hash": ext_hash,
+            "call": {
+                "call_module": "SubtensorModule",
+                "call_function": "burn_alpha",
+                "call_args": {
+                    "hotkey": _OWNER_HK,
+                    "amount": 37_550_719_532,
+                    "netuid": 118,
+                },
+            },
+        },
+    )
+    bad_chain = _stub_bittensor_chain(
+        block_hashes={100: block_hash},
+        events_by_hash={block_hash: events},
+        blocks_by_hash={block_hash: {"extrinsics": [bad_ext]}},
+    )
+    assert (
+        bad_chain.find_finalized_burn_proof(
+            burn_action="burn_alpha",
+            netuid=118,
+            executor_coldkey=executor,
+            stake_hotkey=_OWNER_HK,
+            alpha_rao=37_550_719_532,
+            from_block=100,
+            through_block=100,
+        )
+        is None
+    )
