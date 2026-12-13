@@ -284,6 +284,7 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
     files = manifest.get("files")
     if not isinstance(files, list) or not files:
         raise ModelTrainingError("manifest must contain a non-empty files array")
+    manifest_paths: set[str] = set()
     for entry in files:
         if (
             not isinstance(entry, dict)
@@ -296,18 +297,33 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
                 "each manifest files entry must have string path, int bytes, "
                 "and string sha256"
             )
-        fp = _safe_bundle_path(root, entry["path"])
+        rel = entry["path"]
+        if any(rel.lower().endswith(sfx) for sfx in FORBIDDEN_SUFFIXES):
+            raise ModelTrainingError(f"forbidden file format in manifest: {rel!r}")
+        fp = _safe_bundle_path(root, rel)
         if not fp.is_file():
-            raise ModelTrainingError(f"missing file {entry['path']!r}")
+            raise ModelTrainingError(f"missing file {rel!r}")
         size, digest = _hash_file(fp)
         if size != entry["bytes"] or digest != entry["sha256"]:
             raise ModelTrainingError(
-                f"checksum/size drift for {entry['path']!r}; regenerate manifest"
+                f"checksum/size drift for {rel!r}; regenerate manifest"
             )
+        manifest_paths.add(rel)
+
+    if manifest.get("kind") == "recipe_data_weights":
+        for required_adapter in ("adapter_config.json", "adapter_model.safetensors"):
+            if required_adapter not in manifest_paths:
+                raise ModelTrainingError(
+                    f"kind recipe_data_weights requires {required_adapter} in manifest"
+                )
 
     recipe_file = manifest.get("recipe_file")
     if not isinstance(recipe_file, str) or not recipe_file:
         raise ModelTrainingError("manifest must specify a string recipe_file")
+    if recipe_file not in manifest_paths:
+        raise ModelTrainingError(
+            f"manifest recipe_file {recipe_file!r} must be listed in manifest files"
+        )
     recipe_path = _safe_bundle_path(root, recipe_file)
     recipe = json.loads(recipe_path.read_text(encoding="utf-8"))
     if recipe.get("schema") != RECIPE_SCHEMA:
@@ -322,7 +338,12 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
         method = st.get("method")
         if method not in ALLOWED_METHODS:
             raise ModelTrainingError(f"unsupported stage method {method!r}")
-        ds_path = _safe_bundle_path(root, st["dataset_file"])
+        ds_rel = st.get("dataset_file")
+        if not isinstance(ds_rel, str) or ds_rel not in manifest_paths:
+            raise ModelTrainingError(
+                f"stage dataset_file {ds_rel!r} must be listed in manifest files"
+            )
+        ds_path = _safe_bundle_path(root, ds_rel)
         with ds_path.open("r", encoding="utf-8") as fh:
             for line_no, raw_line in enumerate(fh, start=1):
                 line = raw_line.strip()
@@ -331,7 +352,7 @@ def validate_bundle_dir(root: Path) -> dict[str, Any]:
                 obj = json.loads(line)
                 if not isinstance(obj, dict):
                     raise ModelTrainingError(
-                        f"{st['dataset_file']}:{line_no}: expected JSON object"
+                        f"{ds_rel}:{line_no}: expected JSON object"
                     )
                 total_examples += 1
                 ex_hashes.add(

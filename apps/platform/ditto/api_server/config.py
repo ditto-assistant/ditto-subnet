@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -1274,9 +1275,9 @@ def parse_model_training_credits_config_from_env() -> DittoTrainingCreditsConfig
         raise ApiServerConfigError(
             "DITTO_MODEL_TRAINING_CREDITS_TIMEOUT_SECONDS must be numeric"
         ) from error
-    if timeout_seconds <= 0:
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ApiServerConfigError(
-            "DITTO_MODEL_TRAINING_CREDITS_TIMEOUT_SECONDS must be positive"
+            "DITTO_MODEL_TRAINING_CREDITS_TIMEOUT_SECONDS must be finite and positive"
         )
     charge_url = (
         os.environ.get("DITTO_MODEL_TRAINING_CREDITS_CHARGE_URL", "")

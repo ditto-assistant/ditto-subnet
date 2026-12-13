@@ -410,35 +410,43 @@ def screen_local_bundle(
     for stage in recipe.stages:
         ds_path = _safe_bundle_path(root, stage.dataset_file)
         stage_n = 0
-        with ds_path.open("r", encoding="utf-8") as fh:
-            for line_no, raw_line in enumerate(fh, start=1):
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise ArtifactRejected(
-                        "invalid_jsonl",
-                        f"{stage.dataset_file}:{line_no}: {exc}",
-                    ) from exc
-                if not isinstance(obj, dict):
-                    raise ArtifactRejected(
-                        "invalid_jsonl_row",
-                        f"{stage.dataset_file}:{line_no}: row must be a JSON object",
-                    )
-                _validate_example_for_method(obj, stage.method, line_no)
-                total_examples += 1
-                stage_n += 1
-                if total_examples > settings.max_examples:
-                    raise ArtifactRejected(
-                        "too_many_examples",
-                        f"example count exceeds max_examples ({settings.max_examples})",
-                    )
-                canon = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode(
-                    "utf-8"
-                )
-                example_hashes.add(hashlib.sha256(canon).hexdigest())
+        try:
+            with ds_path.open("r", encoding="utf-8") as fh:
+                for line_no, raw_line in enumerate(fh, start=1):
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise ArtifactRejected(
+                            "invalid_jsonl",
+                            f"{stage.dataset_file}:{line_no}: {exc}",
+                        ) from exc
+                    if not isinstance(obj, dict):
+                        raise ArtifactRejected(
+                            "invalid_jsonl_row",
+                            f"{stage.dataset_file}:{line_no}: "
+                            "row must be a JSON object",
+                        )
+                    _validate_example_for_method(obj, stage.method, line_no)
+                    total_examples += 1
+                    stage_n += 1
+                    if total_examples > settings.max_examples:
+                        raise ArtifactRejected(
+                            "too_many_examples",
+                            "example count exceeds max_examples "
+                            f"({settings.max_examples})",
+                        )
+                    canon = json.dumps(
+                        obj, sort_keys=True, separators=(",", ":")
+                    ).encode("utf-8")
+                    example_hashes.add(hashlib.sha256(canon).hexdigest())
+        except UnicodeDecodeError as exc:
+            raise ArtifactRejected(
+                "invalid_utf8",
+                f"{stage.dataset_file}: invalid UTF-8: {exc}",
+            ) from exc
         if stage_n == 0:
             raise ArtifactRejected(
                 "empty_dataset",
