@@ -30,7 +30,7 @@ const openclawFloors = {
   glob: "14.0.6",
   hono: "4.13.16",
   "ip-address": "10.7.4",
-  minimatch: "11.0.8",
+  minimatch: "11.0.10",
   protobufjs: "7.6.6",
   qs: "6.16.1",
   tar: "8.0.2",
