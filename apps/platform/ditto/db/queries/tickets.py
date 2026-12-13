@@ -646,10 +646,6 @@ async def issue_ticket(
     activated_rollout = await activated_rollout_for_version(
         session, bench_version=bench_version
     )
-    if fifo_start_at is None:
-        fifo_start_at = await resolve_fifo_start_at(
-            session, bench_version=bench_version, rollout=activated_rollout
-        )
     contract = benchmark_contract(bench_version)
     requires_screened = (
         contract.requires_screened_image or artifact_mode == "screened_only"
@@ -730,19 +726,6 @@ async def issue_ticket(
         ):
             return None
 
-    # Scoped to the era this ticket is for: a v2 fifth place says nothing about
-    # whether a v4 two-score maximum is still in contention.
-    score_continuation_floor, provisional_contender_floor = (
-        (None, None)
-        if completion_first
-        else await get_score_priority_floors(
-            session,
-            bench_version=bench_version,
-            efficiency_config=efficiency_config,
-            now=now,
-        )
-    )
-
     # Agents this validator must not receive right now: live/scored tickets,
     # same-version tickets cooling down after expiry, and same-version tickets
     # that already consumed the single-attempt base budget. A benchmark-version
@@ -757,6 +740,58 @@ async def issue_ticket(
                 & ((ValidatorTicket.retry_after > now) | retry_budget_spent())
             )
         ),
+    )
+    skipped: list[UUID] = []
+
+    def eligible_candidates() -> Select[tuple[UUID]]:
+        """This validator's remaining candidate set, unordered and unlocked.
+
+        The validator-independent half of the filter is shared with the queue
+        preview, so "would the allocator even look at this row" has one answer.
+        The per-validator half (``already_mine``) and this loop's ``skipped``
+        set stay here: neither has a fleet-wide truth value.
+        """
+        statement = select(Agent.agent_id).where(
+            *queue_candidate_predicate(
+                bench_version=bench_version,
+                artifact_mode=artifact_mode,
+                rollout=activated_rollout,
+                submitted_at_or_after=(
+                    None if only_agent_ids is not None else submitted_at_or_after
+                ),
+            )
+        )
+        if not completion_first:
+            statement = statement.where(Agent.agent_id.not_in(already_mine))
+        if only_agent_ids is not None:
+            statement = statement.where(Agent.agent_id.in_(set(only_agent_ids)))
+        if skipped:
+            statement = statement.where(Agent.agent_id.not_in(skipped))
+        return statement
+
+    # Cheap existence probe before the full-ledger priority-floor fold,
+    # season-scope lookup, fleet capability scan, and dueling-slice probe.
+    # Empty-queue polls execute inside the global rollout-dispatch lock, so
+    # computing ranking floors only to find zero matching candidates stalls the
+    # entire allocator.
+    if await session.scalar(eligible_candidates().limit(1)) is None:
+        return None
+
+    if fifo_start_at is None:
+        fifo_start_at = await resolve_fifo_start_at(
+            session, bench_version=bench_version, rollout=activated_rollout
+        )
+    # Scoped to the era this ticket is for: a v2 fifth place says nothing about
+    # whether a v4 two-score maximum is still in contention.
+    score_continuation_floor, provisional_contender_floor = (
+        (None, None)
+        if completion_first
+        else await get_score_priority_floors(
+            session,
+            bench_version=bench_version,
+            efficiency_config=efficiency_config,
+            now=now,
+        )
     )
     # Every lane, tiebreak, and floor comparison below is built by
     # :func:`ditto.db.queries.queue_order.queue_order_terms`, which the public
@@ -795,7 +830,6 @@ async def issue_ticket(
     # lifetime: a property of the fleet rather than of the row, read at most
     # once per issuance and only when the similarity rail is enabled at all.
     twin_sketches: tuple[SubmissionSketch, ...] | None = None
-    skipped: list[UUID] = []
     # Rows this validator was refused purely by the owner ceiling, in the queue
     # order they were refused in. These -- and only these -- are what the
     # last-resort pass reconsiders; a row skipped because the submission is
@@ -804,32 +838,6 @@ async def issue_ticket(
     owner_capacity_skips: list[UUID] = []
     last_resort = False
     reconsidered: set[UUID] | None = None
-
-    def eligible_candidates() -> Select[tuple[UUID]]:
-        """This validator's remaining candidate set, unordered and unlocked.
-
-        The validator-independent half of the filter is shared with the queue
-        preview, so "would the allocator even look at this row" has one answer.
-        The per-validator half (``already_mine``) and this loop's ``skipped``
-        set stay here: neither has a fleet-wide truth value.
-        """
-        statement = select(Agent.agent_id).where(
-            *queue_candidate_predicate(
-                bench_version=bench_version,
-                artifact_mode=artifact_mode,
-                rollout=activated_rollout,
-                submitted_at_or_after=(
-                    None if only_agent_ids is not None else submitted_at_or_after
-                ),
-            )
-        )
-        if not completion_first:
-            statement = statement.where(Agent.agent_id.not_in(already_mine))
-        if only_agent_ids is not None:
-            statement = statement.where(Agent.agent_id.in_(set(only_agent_ids)))
-        if skipped:
-            statement = statement.where(Agent.agent_id.not_in(skipped))
-        return statement
 
     # At dueling bench versions (v16+), probe the top of this validator's
     # eligible queue for already-prepared slices so a validator whose canonical
