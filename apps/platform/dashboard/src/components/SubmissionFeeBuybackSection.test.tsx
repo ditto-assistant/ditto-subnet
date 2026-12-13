@@ -23,7 +23,7 @@ function makePayload(
     target_netuid: 118,
     accounting: {
       generated_at: "2026-12-13T17:00:00Z",
-      deposit_address: "5Ecr5EGwvg2Xue2MdeJeCVSMLYWYuGcFb7y41eo7rQy3mGDN",
+      deposit_address: "5DepositTestAddress",
       upload_fees_rao: 308_713_515_381,
       readmission_fees_rao: 0,
       gross_eligible_fees_rao: 308_713_515_381,
@@ -58,7 +58,7 @@ it("shows metrics and verified Taostats receipt links when enforced", async () =
       buyback_burn_pct: 50,
       accounting: {
         generated_at: "2026-12-13T17:10:00Z",
-        deposit_address: "5Ecr5EGwvg2Xue2MdeJeCVSMLYWYuGcFb7y41eo7rQy3mGDN",
+        deposit_address: "5DepositTestAddress",
         upload_fees_rao: 10_000_000_000,
         readmission_fees_rao: 0,
         gross_eligible_fees_rao: 10_000_000_000,
@@ -83,7 +83,7 @@ it("shows metrics and verified Taostats receipt links when enforced", async () =
           block_hash: "0x" + "cd".repeat(32),
           extrinsic_index: 5,
           extrinsic_hash: txHash,
-          executor_coldkey: "5Ecr5EGwvg2Xue2MdeJeCVSMLYWYuGcFb7y41eo7rQy3mGDN",
+          executor_coldkey: "5ExecutorTestAddress",
           created_at: "2026-12-13T17:09:00Z",
         },
       ],
