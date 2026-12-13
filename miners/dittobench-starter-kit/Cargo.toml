@@ -30,7 +30,7 @@ futures = "0.3"
 # Cross-encoder reranker: ONNX Runtime + BERT WordPiece tokenizer. Mirrors the
 # production cross-encoder/ stage 1:1 (TinyBERT-L2 INT8, RRF fusion).
 ort = "=2.0.0-rc.12"
-tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 ndarray = "0.16"
 dotenvy = "0.15"
 # Outbound HTTP for the playground -> dittobench-api proxy (Submit tab).
