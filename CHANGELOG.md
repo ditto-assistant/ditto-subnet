@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.541.0 (2026-12-14)
+
+### Chores
+
+- **deps**: Bump 12 pinned GitHub Actions across workflows
+  ([#3693](https://github.com/ditto-assistant/ditto-subnet/pull/3693),
+  [`4858c05`](https://github.com/ditto-assistant/ditto-subnet/commit/4858c05609257e63b624a624e3932e778f9d4da9))
+
+### Features
+
+- **treasury**: Drain manual transfer admissions for operator standby (SN-534)
+  ([#3814](https://github.com/ditto-assistant/ditto-subnet/pull/3814),
+  [`96bbed2`](https://github.com/ditto-assistant/ditto-subnet/commit/96bbed28917cdd9151d75ff27aa48d8dbac24e2d))
+
+
 ## v0.540.1 (2026-12-13)
 
 ### Bug Fixes
