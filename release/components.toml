@@ -270,6 +270,14 @@ paths = [
   ".github/workflows/cathedral-attestation-ci.yml",
 ]
 
+[components.cathedral_eval]
+description = "Cathedral eval worker: runs scored evals in Cathedral SEV-SNP rooms (Platform app VM, default off)"
+depends_on = ["cathedral_attestation"]
+paths = [
+  "workers/cathedral-eval/**",
+  ".github/workflows/cathedral-eval-ci.yml",
+]
+
 [components.platform_api]
 description = "Subnet API, database migrations, relays, and control plane"
 depends_on = ["screening_protocol", "edge_protocol"]
