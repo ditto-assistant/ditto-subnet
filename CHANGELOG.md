@@ -2,6 +2,27 @@
 
 <!-- version list -->
 
+## v0.542.0 (2026-12-15)
+
+### Bug Fixes
+
+- **hippius-probe**: Bump multidict to 6.9.1 for security alert
+  ([#3763](https://github.com/ditto-assistant/ditto-subnet/pull/3763),
+  [`cd75f90`](https://github.com/ditto-assistant/ditto-subnet/commit/cd75f90d3fdec65fa7a36300a4fe700747377198))
+
+### Documentation
+
+- **design**: Cathedral eval offload with SEV-SNP attestation and validator verification
+  ([#3816](https://github.com/ditto-assistant/ditto-subnet/pull/3816),
+  [`d5d85c6`](https://github.com/ditto-assistant/ditto-subnet/commit/d5d85c64956d1ef67f23a2f5a2b1f0f817e11a91))
+
+### Features
+
+- **cathedral-attestation**: Add the shared Cathedral eval statement and offline verifier
+  ([#3817](https://github.com/ditto-assistant/ditto-subnet/pull/3817),
+  [`6c97bad`](https://github.com/ditto-assistant/ditto-subnet/commit/6c97badc584f4f9968fe052a3029d7c482a9fc7c))
+
+
 ## v0.541.0 (2026-12-14)
 
 ### Chores
