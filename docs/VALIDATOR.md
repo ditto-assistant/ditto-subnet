@@ -907,6 +907,98 @@ validator logs how many quorum proofs carry a valid receipt. Backroom's
 `get_benchmark_rollout_control` reports `payout_receipt_coverage` for the active
 bench version and whether every live scorer of it reports protocol 37.
 
+### Cathedral eval attestations (protocol 38)
+
+Platform is moving scored evals off validators into Cathedral (SN94) AMD
+SEV-SNP rooms (`docs/design/cathedral-eval-offload.md`). Each room run returns
+an attestation bundle: the AMD report and certificate chain, the hotel's
+signed guest receipts for every room action, and the score statement. A
+protocol-38 validator verifies every bundle itself, offline, and in `enforce`
+folds a Cathedral-scored ledger entry only when every bundle it names verified
+locally.
+
+`VALIDATOR_CATHEDRAL_VERIFY_MODE`:
+
+| Mode | Reads the feed | Reports verdicts | Changes the fold |
+| --- | --- | --- | --- |
+| `off` (code default) | no | no | no |
+| `shadow` (Compose default) | yes | yes | no |
+| `enforce` | yes | yes | an entry with `cathedral_bundle_sha256s` folds only if every named bundle verified here for that agent; otherwise it is dropped |
+
+The validator pulls `GET /api/v1/validator/cathedral-eval/attestations`
+incrementally (hotkey-signed like the ledger reads), verifies each bundle with
+`ditto_cathedral_attestation.verify_bundle`, and posts its verdicts to
+`POST /api/v1/validator/cathedral-eval/verdicts`. Platform's own verdict is
+never trusted. The roots are pinned in the release, in
+`ditto/validator/cathedral_trust.py`, and are never taken from Platform: the
+AMD ARK, the TCB floor, the room image, the accepted guest measurements, and
+the runner and scorer images. A served runner policy is used only if its ARK,
+TCB floor and room image equal those pins, and a bundle counts only if its
+reported measurement is pinned too. In `shadow` a runner or scorer image
+outside the local allowlist still verifies and is counted under
+`warned_by_code`; in `enforce` it is rejected. A Cathedral measurement
+rotation, a raised TCB floor or a new scorer image therefore needs a validator
+release before it can carry weight (fail closed).
+
+Verdicts are cached in memory by bundle hash. The validator stays stateless: a
+restart re-reads the feed from the start and re-verifies, at a few
+milliseconds per bundle. In `enforce` the weight loop first reads the feed to
+its head. If the feed cannot be read and the ledger names a bundle this
+process has no verdict for, the validator keeps its last weight vector for
+that epoch rather than dropping the entry on its own network luck. A bundle
+that is missing from a readable feed, or that was rejected, drops the entry,
+deterministically: every honest validator verifies the same bytes and drops
+the same rows. Entries without `cathedral_bundle_sha256s` fold exactly as in
+protocol 37 in every mode.
+
+The heartbeat reports the verifier as `cathedral_verifier`
+(`{mode, verified, rejected_by_code, warned_by_code, last_bundle_sha256}`),
+outside the signed heartbeat bytes. Platform gates Cathedral canary and
+cutover on every recently-live weight setter reporting protocol 38.
+
+**Upgrading for the cutover.** Platform announces the cutover epoch in #118 at
+least 72 hours ahead. Before it:
+
+1. Run a release that reports heartbeat protocol 38 or later. The managed
+   updater installs it; check with `./scripts/validator-stack-auto-update.sh
+   status`.
+2. Add `VALIDATOR_CATHEDRAL_VERIFY_MODE=enforce` to the stack's `.env`.
+   Changing `.env` alone does not reach the running container. If you set it
+   before the update in step 1, that update applies it. If the release is
+   already current, apply it from the installed signed release:
+
+   ```sh
+   sudo systemctl disable --now \
+     ditto-validator-stack-prefetch.timer \
+     ditto-validator-stack-auto-update.timer \
+     ditto-validator-stack-updater-refresh.timer
+   ./scripts/validator-stack-auto-update.sh reconfigure
+   sudo systemctl enable --now \
+     ditto-validator-stack-prefetch.timer \
+     ditto-validator-stack-auto-update.timer \
+     ditto-validator-stack-updater-refresh.timer
+   ```
+
+   `reconfigure` drains, recreates every service with the new environment and
+   resumes. A source (self-managed) Compose stack recreates the validator the
+   way it applies any `.env` change. Before the cutover, `shadow` (the Compose
+   default) is correct and changes no weight.
+3. Check it works:
+   `./scripts/validator-compose.sh logs --since 10m ditto-subnet | grep -i cathedral`
+   shows `cathedral verifier running in enforce mode`, then per batch
+   `cathedral verifier (enforce): N new bundle(s), V verified, R rejected`.
+   Every local rejection logs `cathedral bundle <sha> REJECTED locally: <code>`,
+   and an epoch that drops a row logs `weight fold dropped N Cathedral-scored
+   ledger row(s) without locally verified bundles`. Platform's fleet view shows
+   your heartbeat's `cathedral_verifier.mode` as `enforce` with a rising
+   `verified` count. A lasting `cathedral attestation feed unavailable` warning
+   means the validator cannot read the feed; in `enforce` it then keeps its
+   last weight vector until the feed returns.
+
+Rolling back is setting the mode back to `shadow` (Platform rolls back the
+cutover itself by returning to `mode = shadow`, which stops serving
+Cathedral-scored entries).
+
 ### Continual retest seed budget
 
 Platform owns how many shared seeds the continual retest lane buys. Each round

@@ -29,6 +29,10 @@ dependencies = [
     "pydantic>=2.12",
     "psutil>=5.9",
     "ditto-screening-protocol==0.32.0",
+    # Offline SEV-SNP + guest-receipt verifier for Cathedral eval bundles
+    # (docs/design/cathedral-eval-offload.md); the validator folds only
+    # bundles it verified itself.
+    "ditto-cathedral-attestation==0.1.0",
 ]
 
 [project.optional-dependencies]
@@ -51,6 +55,7 @@ constraint-dependencies = [
 [tool.uv.sources]
 bittensor-pylon-client = { git = "https://github.com/bittensor-church/bittensor-pylon", subdirectory = "pylon_client" }
 ditto-screening-protocol = { path = "packages/ditto-screening-protocol" }
+ditto-cathedral-attestation = { path = "packages/ditto-cathedral-attestation" }
 
 [project.scripts]
 ditto = "ditto.miner_cli.__main__:main"
@@ -86,6 +91,7 @@ extend-exclude = [
     # them, so they are kept exactly as the judge image runs them.
     "docs/longmemeval-benchmark/judge-evaluator",
     "miners/dittobench-starter-kit",
+    "packages/ditto-cathedral-attestation",
     "packages/ditto-screening-protocol",
     "services/dittobench-api",
     "services/screener-orchestrator",
@@ -100,7 +106,7 @@ extend-select = ["I"]
 quote-style = "double"
 
 [tool.ruff.lint.isort]
-known-first-party = ["ditto", "ditto_screening_protocol"]
+known-first-party = ["ditto", "ditto_screening_protocol", "ditto_cathedral_attestation"]
 
 # ─── Mypy ────────────────────────────────────────────────────────────────────
 

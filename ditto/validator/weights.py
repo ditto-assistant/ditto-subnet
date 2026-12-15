@@ -20,7 +20,7 @@ change, mirroring the platform's ledger read.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -798,6 +798,55 @@ def _dueling_fold_ready(entry: LedgerEntry) -> bool:
 def dueling_fold_dropped(entries: Sequence[LedgerEntry]) -> list[LedgerEntry]:
     """The v16 rows the fold drops for a missing season or aggregates."""
     return [e for e in entries if not _dueling_fold_ready(e)]
+
+
+# --- Cathedral-attested entries (heartbeat protocol 38) -----------------------
+#
+# In canary/cutover Platform scores an agent in Cathedral SEV-SNP rooms and the
+# ledger entry names the attestation bundles its score came from
+# (``LedgerEntry.cathedral_bundle_sha256s``). Under
+# ``VALIDATOR_CATHEDRAL_VERIFY_MODE=enforce`` such an entry folds only if every
+# named bundle verified locally for that entry's agent; a missing or rejected
+# bundle drops the entry, exactly as a v16 row without its season is dropped.
+# Every honest validator runs the same offline verifier over the same bundles,
+# so they all drop the same rows (docs/design/cathedral-eval-offload.md §5).
+# Entries without the field, and every entry in ``off``/``shadow``, fold as
+# before.
+
+CathedralBundleCheck = Callable[["LedgerEntry", str], bool]
+"""``(entry, bundle_sha256) -> verified locally for this entry``."""
+
+
+def cathedral_bundle_refs(entry: LedgerEntry) -> list[str] | None:
+    """The bundles a Cathedral-scored entry names, or ``None`` for others."""
+    refs = getattr(entry, "cathedral_bundle_sha256s", None)
+    return list(refs) if isinstance(refs, list | tuple) else None
+
+
+def _cathedral_fold_ready(entry: LedgerEntry, check: CathedralBundleCheck) -> bool:
+    refs = cathedral_bundle_refs(entry)
+    if refs is None:
+        return True
+    # No bundle, no fold: an entry that claims Cathedral scoring with an empty
+    # list has nothing to verify and fails closed.
+    return bool(refs) and all(check(entry, sha) for sha in refs)
+
+
+def cathedral_fold_dropped(
+    entries: Sequence[LedgerEntry], check: CathedralBundleCheck
+) -> list[LedgerEntry]:
+    """The Cathedral-scored rows enforce drops for a missing/rejected bundle."""
+    return [e for e in entries if not _cathedral_fold_ready(e, check)]
+
+
+def filter_cathedral_verified(
+    entries: Sequence[LedgerEntry], check: CathedralBundleCheck
+) -> list[LedgerEntry]:
+    """Keep rows that are not Cathedral-scored or whose bundles all verified.
+
+    Deterministic in its inputs and order-preserving, like
+    :func:`filter_eligible`; only applied under ``enforce``."""
+    return [e for e in entries if _cathedral_fold_ready(e, check)]
 
 
 def _dueling_incomparable(a: LedgerEntry, b: LedgerEntry) -> bool:

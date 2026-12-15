@@ -3408,6 +3408,22 @@
         ],
         "default": null
       },
+      "cathedral_bundle_sha256s": {
+        "anyOf": [
+          {
+            "items": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
       "composite": {
         "maximum": 1.0,
         "minimum": 0.0,
@@ -4446,6 +4462,22 @@
               {
                 "minimum": 1,
                 "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "cathedral_bundle_sha256s": {
+            "anyOf": [
+              {
+                "items": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
               },
               {
                 "type": "null"
@@ -8400,6 +8432,59 @@
         ],
         "type": "object"
       },
+      "CathedralVerifierStatus": {
+        "properties": {
+          "last_bundle_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "mode": {
+            "enum": [
+              "off",
+              "shadow",
+              "enforce"
+            ],
+            "type": "string"
+          },
+          "rejected_by_code": {
+            "maxProperties": 64,
+            "patternProperties": {
+              "^[a-z][a-z0-9_]{0,63}$": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "verified": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warned_by_code": {
+            "maxProperties": 64,
+            "patternProperties": {
+              "^[a-z][a-z0-9_]{0,63}$": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "type": "object"
+      },
       "ConfirmationProgress": {
         "properties": {
           "agent_id": {
@@ -9754,6 +9839,17 @@
         "anyOf": [
           {
             "$ref": "#/$defs/ValidatorCapabilities"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "cathedral_verifier": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/CathedralVerifierStatus"
           },
           {
             "type": "null"

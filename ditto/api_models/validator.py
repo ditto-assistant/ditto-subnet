@@ -621,6 +621,36 @@ class FailJobResponse(BaseModel):
     ]
 
 
+CathedralVerifyMode = Literal["off", "shadow", "enforce"]
+
+
+class CathedralVerifierStatus(BaseModel):
+    """A protocol-38 validator's local Cathedral bundle verifier.
+
+    ``verified`` and ``rejected_by_code`` count distinct bundles verified since
+    the process started (the validator is stateless, so a restart re-verifies
+    from the start of the feed). ``warned_by_code`` counts shadow-only
+    acceptances that enforce would reject (an image outside the local
+    allowlist).
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    mode: CathedralVerifyMode
+    verified: Annotated[int, Field(ge=0)] = 0
+    rejected_by_code: dict[
+        Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")],
+        Annotated[int, Field(ge=0)],
+    ] = Field(default_factory=dict, max_length=64)
+    warned_by_code: dict[
+        Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")],
+        Annotated[int, Field(ge=0)],
+    ] = Field(default_factory=dict, max_length=64)
+    last_bundle_sha256: Annotated[
+        str | None, Field(default=None, pattern=_SHA256_PATTERN)
+    ] = None
+
+
 class ValidatorHeartbeatRequest(BaseModel):
     """Signed proof of the validator build and its current runtime state."""
 
@@ -737,6 +767,17 @@ class ValidatorHeartbeatRequest(BaseModel):
             ),
         ),
     ] = None
+    cathedral_verifier: Annotated[
+        CathedralVerifierStatus | None,
+        Field(
+            default=None,
+            description=(
+                "Local Cathedral attestation verifier state under heartbeat "
+                "protocol v38. Not part of the signed heartbeat bytes. Null on "
+                "older validators."
+            ),
+        ),
+    ] = None
     timestamp: Annotated[
         int, Field(ge=0, description="Validator-reported Unix timestamp (UTC).")
     ]
@@ -760,6 +801,8 @@ class ValidatorHeartbeatRequest(BaseModel):
             raise ValueError("weights fold requires heartbeat protocol v27")
         if self.host_specs is not None and self.protocol_version < 32:
             raise ValueError("host specs require heartbeat protocol v32")
+        if self.cathedral_verifier is not None and self.protocol_version < 38:
+            raise ValueError("cathedral verifier requires heartbeat protocol v38")
         return self
 
     @model_validator(mode="after")
@@ -2016,6 +2059,22 @@ class LedgerEntry(BaseModel):
                 "with its signed details.dueling. Served only with "
                 "crown_gate.duel_window_pairs; the dethrone test pairs them "
                 "by (season, seed). Levels never read it."
+            ),
+        ),
+    ] = None
+    cathedral_bundle_sha256s: Annotated[
+        list[Annotated[str, Field(pattern=_SHA256_PATTERN)]] | None,
+        Field(
+            default=None,
+            max_length=64,
+            exclude_if=lambda value: value is None,
+            description=(
+                "Cathedral eval offload (docs/design/cathedral-eval-offload.md): "
+                "the SHA-256 of every attestation bundle this entry's score was "
+                "computed from. Present only in canary/cutover for entries "
+                "scored in Cathedral. A protocol-38 validator in enforce folds "
+                "the entry only if it verified every listed bundle itself; "
+                "absent means the entry folds as before."
             ),
         ),
     ] = None

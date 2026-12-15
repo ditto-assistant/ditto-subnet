@@ -616,6 +616,16 @@ class ValidatorConfig:
     """Whether the worker reads ``GET /scoring/model-training-ledger``
     (``VALIDATOR_MODEL_TRAINING_LEDGER_READ_ENABLED``, default on)."""
 
+    cathedral_verify_mode: str = "off"
+    """``VALIDATOR_CATHEDRAL_VERIFY_MODE`` (``off`` | ``shadow`` | ``enforce``):
+    how this validator treats Cathedral eval attestation bundles
+    (docs/design/cathedral-eval-offload.md). ``off`` reads nothing. ``shadow``
+    verifies every bundle Platform ingested and reports verdicts, without
+    changing the fold. ``enforce`` additionally folds a ledger entry that names
+    ``cathedral_bundle_sha256s`` only if every named bundle verified locally.
+    A **consensus knob** once Platform serves Cathedral-scored entries: the
+    fleet switches to ``enforce`` together at the announced cutover."""
+
     def __post_init__(self) -> None:
         """Fail loud at boot on a genuinely misconfigured router split.
 
@@ -716,6 +726,22 @@ def _parse_crn_block_binding_posture() -> str:
             f"{sorted(CRN_BLOCK_BINDING_POSTURES)}, got {raw!r}"
         )
     return posture
+
+
+CATHEDRAL_VERIFY_MODES: frozenset[str] = frozenset({"off", "shadow", "enforce"})
+"""Accepted ``VALIDATOR_CATHEDRAL_VERIFY_MODE`` values."""
+
+
+def _parse_cathedral_verify_mode() -> str:
+    """``off`` unless set; anything outside the three modes is a typed error."""
+    raw = os.environ.get("VALIDATOR_CATHEDRAL_VERIFY_MODE", "off")
+    mode = raw.strip().lower() or "off"
+    if mode not in CATHEDRAL_VERIFY_MODES:
+        raise ValidatorConfigError(
+            "VALIDATOR_CATHEDRAL_VERIFY_MODE must be one of "
+            f"{sorted(CATHEDRAL_VERIFY_MODES)}, got {raw!r}"
+        )
+    return mode
 
 
 def _parse_float(name: str, default: str) -> float:
@@ -1028,6 +1054,7 @@ def parse_validator_config_from_env() -> ValidatorConfig:
             ).lower()
             in _truthy
         ),
+        cathedral_verify_mode=_parse_cathedral_verify_mode(),
     )
     if not config.signing_source_present():
         raise ValidatorConfigError(

@@ -24106,6 +24106,38 @@ export interface components {
             std_err: number;
         };
         /**
+         * CathedralVerifierStatus
+         * @description A protocol-38 validator's local Cathedral bundle verifier.
+         *
+         *     ``verified`` and ``rejected_by_code`` count distinct bundles verified since
+         *     the process started (the validator is stateless, so a restart re-verifies
+         *     from the start of the feed). ``warned_by_code`` counts shadow-only
+         *     acceptances that enforce would reject (an image outside the local
+         *     allowlist).
+         */
+        CathedralVerifierStatus: {
+            /** Last Bundle Sha256 */
+            last_bundle_sha256?: string | null;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "enforce";
+            /** Rejected By Code */
+            rejected_by_code?: {
+                [key: string]: number;
+            };
+            /**
+             * Verified
+             * @default 0
+             */
+            verified: number;
+            /** Warned By Code */
+            warned_by_code?: {
+                [key: string]: number;
+            };
+        };
+        /**
          * ChainRegistrationRead
          * @description The newest registration map Platform read straight from chain storage.
          */
@@ -34850,6 +34882,11 @@ export interface components {
              * @description Benchmark contract version of this platform-authoritative row. During a rollout the ledger may contain a mix: an agent switches to the desired version only after reaching quorum. Additive and optional so older validators safely ignore it.
              */
             bench_version?: number | null;
+            /**
+             * Cathedral Bundle Sha256S
+             * @description Cathedral eval offload (docs/design/cathedral-eval-offload.md): the SHA-256 of every attestation bundle this entry's score was computed from. Present only in canary/cutover for entries scored in Cathedral. A protocol-38 validator in enforce folds the entry only if it verified every listed bundle itself; absent means the entry folds as before.
+             */
+            cathedral_bundle_sha256s?: string[] | null;
             /**
              * Composite
              * @description Best aggregate benchmark score in [0,1].
@@ -56021,6 +56058,8 @@ export interface components {
             benchmark_progress?: components["schemas"]["BenchmarkProgress"] | null;
             /** @description Signed execution capabilities (protocol v7). */
             capabilities?: components["schemas"]["ValidatorCapabilities"] | null;
+            /** @description Local Cathedral attestation verifier state under heartbeat protocol v38. Not part of the signed heartbeat bytes. Null on older validators. */
+            cathedral_verifier?: components["schemas"]["CathedralVerifierStatus"] | null;
             /**
              * Code Digest
              * @description SHA-256 of the installed validator Python source.

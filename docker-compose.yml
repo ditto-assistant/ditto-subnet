@@ -287,7 +287,7 @@ services:
       args:
         DITTO_REVISION: ${DITTO_SOURCE_REVISION:-local}
         VALIDATOR_COMPATIBILITY_EPOCH: "2"
-        VALIDATOR_HEARTBEAT_PROTOCOL: "37"
+        VALIDATOR_HEARTBEAT_PROTOCOL: "38"
     restart: unless-stopped
     # Longest live ticket plus five minutes for a signed final report:
     # 4h confirmation outlives the canonical scoring lease (Backroom
@@ -355,6 +355,11 @@ services:
       # legacy unbound family; "enforce" defers the lane until a pin lands.
       # A consensus knob: keep the fleet on one value.
       VALIDATOR_CRN_BLOCK_BINDING_POSTURE: "${VALIDATOR_CRN_BLOCK_BINDING_POSTURE:-observe}"
+      # Protocol 38 Cathedral eval verifier (docs/VALIDATOR.md, "Cathedral eval
+      # attestations"): off | shadow | enforce. "shadow" verifies every bundle
+      # Platform ingested and reports verdicts but never changes the weight
+      # fold. Switch to "enforce" only at the announced cutover.
+      VALIDATOR_CATHEDRAL_VERIFY_MODE: "${VALIDATOR_CATHEDRAL_VERIFY_MODE:-shadow}"
       VALIDATOR_SWEEP_SECONDS: "30"
       VALIDATOR_EPOCH_SECONDS: "3600"
       VALIDATOR_QUEUE_LIMIT: "50"
