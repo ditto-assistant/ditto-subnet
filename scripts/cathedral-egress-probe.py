@@ -269,6 +269,12 @@ def run_probe(
             )
         if status >= 300:
             failures.append(f"create failed: HTTP {status} {body}")
+            if status == 599:
+                # The room may exist: replay this key to recover and delete it.
+                failures.append(
+                    f"create outcome unknown; reconcile with Idempotency-Key "
+                    f"{create_key} (labels {create_body['labels']!r})"
+                )
             return ProbeReport(
                 verdict="FAIL",
                 api_url=client.api_url,

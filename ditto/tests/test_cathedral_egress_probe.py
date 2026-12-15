@@ -303,3 +303,22 @@ def test_probe_fails_closed_on_non_object_output(stdout: str) -> None:
     assert report.verdict == "FAIL"
     assert any("not a JSON object" in f for f in report.failures)
     assert report.deleted is True
+
+
+def test_probe_names_create_key_when_create_outcome_stays_unknown() -> None:
+    class AlwaysLostClient(FakeCathedralClient):
+        def request(self, method, path, **kwargs):
+            if method == "POST" and path == "/v1/sandboxes":
+                return 599, {"transport_error": "TimeoutError"}
+            return super().request(method, path, **kwargs)
+
+    client = AlwaysLostClient(probe_output={})
+    report = probe.run_probe(
+        client,
+        tenancy="dedicated",
+        dedicated_hotel="ditto-sn118-hotel-1",
+        poll_interval=0.0,
+    )
+    assert report.verdict == "FAIL"
+    assert report.deleted is False
+    assert any("Idempotency-Key sn118-egress-" in f for f in report.failures)
