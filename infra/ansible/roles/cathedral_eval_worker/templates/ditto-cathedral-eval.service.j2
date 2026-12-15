@@ -1,0 +1,25 @@
+# Managed by Ansible (cathedral_eval_worker role).
+[Unit]
+Description=Ditto SN118 Cathedral eval worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ cathedral_eval_owner }}
+Group={{ cathedral_eval_group }}
+EnvironmentFile={{ cathedral_eval_config_dir }}/worker.env
+ExecStart={{ cathedral_eval_venv }}/bin/python -m ditto_cathedral_eval
+# SIGTERM stops leasing and drains running rooms, which must still be deleted.
+KillSignal=SIGTERM
+TimeoutStopSec=900
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

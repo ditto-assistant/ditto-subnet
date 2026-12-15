@@ -1,0 +1,7 @@
+---
+- name: restart cathedral eval worker
+  ansible.builtin.systemd:
+    name: "{{ cathedral_eval_unit }}"
+    state: restarted
+    daemon_reload: true
+  when: cathedral_eval_enabled | bool
