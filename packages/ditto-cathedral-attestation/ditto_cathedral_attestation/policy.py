@@ -30,26 +30,68 @@ _ENV_PREFIX: Final = (
     "-c",
 )
 
+# The sandbox egress boundary, run as root in the room before any image starts.
+# It is the validator Compose stack's policy (``ensure_sandbox_network`` in
+# ``scripts/sandbox-docker-entrypoint.sh``; a ditto test keeps the iptables
+# rules equal): miner containers on ``ditto-sandbox0`` or a per-run ``dtj*``
+# bridge reach only the local broker (11436) and the OpenRouter shim (11437);
+# everything else is rejected. It lives in the hashed command, not in an image,
+# so a verifier sees the exact firewall that ran. Any failure exits 93 and the
+# room writes no statement. The room is fresh, so no rule needs replacing.
+ROOM_EGRESS_SCRIPT: Final = """mkdir -p /var/lib/dittobench-openrouter-shim /var/lib/dittobench-private-artifacts
+chown 65532:65532 /var/lib/dittobench-openrouter-shim /var/lib/dittobench-private-artifacts
+chmod 0755 /var/lib/dittobench-openrouter-shim; chmod 0700 /var/lib/dittobench-private-artifacts
+docker network create --driver bridge --opt com.docker.network.bridge.name=ditto-sandbox0 --opt com.docker.network.bridge.enable_icc=false ditto-sandbox >/dev/null || exit 93
+[ "$(docker network inspect --format '{{.Driver}}/{{index .Options "com.docker.network.bridge.name"}}' ditto-sandbox)" = bridge/ditto-sandbox0 ] || { echo 'unsafe ditto-sandbox network' >&2; exit 93; }
+{
+iptables -N DITTO-SANDBOX-EGRESS
+iptables -A DITTO-SANDBOX-EGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A DITTO-SANDBOX-EGRESS -m addrtype --dst-type LOCAL -p tcp --dport 11436 -j ACCEPT
+iptables -A DITTO-SANDBOX-EGRESS -m addrtype --dst-type LOCAL -p tcp --dport 11437 -j ACCEPT
+iptables -A DITTO-SANDBOX-EGRESS -m limit --limit 12/min --limit-burst 20 -j LOG --log-prefix 'ditto-sandbox-deny ' --log-level warning
+iptables -A DITTO-SANDBOX-EGRESS -p tcp -j REJECT --reject-with tcp-reset
+iptables -A DITTO-SANDBOX-EGRESS -j REJECT --reject-with icmp-port-unreachable
+iptables -I DOCKER-USER 1 -i ditto-sandbox0 -j DITTO-SANDBOX-EGRESS
+iptables -I INPUT 1 -i ditto-sandbox0 -j DITTO-SANDBOX-EGRESS
+iptables -I DOCKER-USER 1 -i 'dtj+' -j DITTO-SANDBOX-EGRESS
+iptables -I INPUT 1 -i 'dtj+' -j DITTO-SANDBOX-EGRESS
+iptables -t nat -N DITTO-OPENROUTER-SHIM
+iptables -t nat -A DITTO-OPENROUTER-SHIM -m addrtype --dst-type LOCAL -p tcp --dport 443 -j REDIRECT --to-ports 11437
+iptables -t nat -I PREROUTING 1 -i ditto-sandbox0 -j DITTO-OPENROUTER-SHIM
+iptables -t nat -I PREROUTING 1 -i 'dtj+' -j DITTO-OPENROUTER-SHIM
+} || { echo 'sandbox egress policy failed' >&2; exit 93; }
+"""
+
 # The script is fixed per policy: only the two pinned image references (and the
-# fixed paths) are substituted for the ``@NAME@`` placeholders. Validators recompute its hash, so any other command run in the
+# fixed paths and egress block) are substituted for the ``@NAME@``
+# placeholders. Validators recompute its hash, so any other command run in the
 # room fails ``command_mismatch``. The runner image carries the validator's
 # own scoring driver (``ditto.validator.cathedral_room``), so a Cathedral run
-# and a validator run share one code path.
+# and a validator run share one code path. The runner gets the room's Docker
+# socket (to start the scorer) and the host network (to reach it on
+# 127.0.0.1); it needs neither ``--privileged`` nor the host PID namespace.
+# The validator image has no entrypoint and keeps its locked environment in
+# ``/app/.venv``, so the driver runs with that interpreter by absolute path.
 _ROOM_SCRIPT_TEMPLATE: Final = """set -eu
 IN=/work/in; OUT=/work/out; rm -rf "$OUT"; mkdir -p "$OUT"
 export DOCKER_HOST=unix:///var/run/docker.sock
 i=0; until docker info >/dev/null 2>&1; do i=$((i+1)); [ $i -gt 180 ] && { echo 'docker daemon not ready' >&2; exit 90; }; sleep 1; done
-docker pull -q @RUNNER_IMAGE@ >/dev/null
+@EGRESS@docker pull -q @RUNNER_IMAGE@ >/dev/null
 docker pull -q @SCORER_IMAGE@ >/dev/null
-docker run --rm --network host --pid host --privileged \\
+docker run --rm --network host \\
   -v /var/run/docker.sock:/var/run/docker.sock \\
   -v "$IN":/work/in:ro -v "$OUT":/work/out \\
   -e DITTO_CATHEDRAL_SCORER_IMAGE=@SCORER_IMAGE@ \\
   -e DITTO_CATHEDRAL_RUNNER_IMAGE=@RUNNER_IMAGE@ \\
-  @RUNNER_IMAGE@ python -m ditto.validator.cathedral_room @LEASE_PATH@ "$OUT"
+  @RUNNER_IMAGE@ /app/.venv/bin/python -m ditto.validator.cathedral_room @LEASE_PATH@ "$OUT"
 test -s @STATEMENT_PATH@
 test -f @PER_CASE_PATH@
 """
+
+
+def egress_policy_sha256() -> str:
+    """SHA-256 of the sandbox egress block the room command runs."""
+    return sha256_hex(ROOM_EGRESS_SCRIPT.encode("ascii"))
 
 
 def _check_image_ref(ref: str, name: str) -> None:
@@ -86,6 +128,7 @@ class RunnerPolicy:
     def room_command(self) -> list[str]:
         script = _ROOM_SCRIPT_TEMPLATE
         for key, value in (
+            ("@EGRESS@", ROOM_EGRESS_SCRIPT),
             ("@RUNNER_IMAGE@", self.runner_image),
             ("@SCORER_IMAGE@", self.scorer_image),
             ("@LEASE_PATH@", LEASE_PATH),
