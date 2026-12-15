@@ -259,6 +259,13 @@ paths = [
   ".github/workflows/edge-protocol-ci.yml",
 ]
 
+[components.cathedral_attestation]
+description = "Cathedral eval statements, canonical room command and offline SEV-SNP + guest-receipt verifier"
+paths = [
+  "packages/ditto-cathedral-attestation/**",
+  ".github/workflows/cathedral-attestation-ci.yml",
+]
+
 [components.platform_api]
 description = "Subnet API, database migrations, relays, and control plane"
 depends_on = ["screening_protocol", "edge_protocol"]

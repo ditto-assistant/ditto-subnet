@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ditto-cathedral-attestation"
+version = "0.1.0"
+description = "SN118 Cathedral eval statements, canonical room command, and the offline AMD SEV-SNP + guest-receipt verifier shared by Platform, the Cathedral eval worker and validators."
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "cryptography>=46.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.10",
+    "pytest>=8",
+    "ruff>=0.6",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["ditto_cathedral_attestation"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP", "ARG", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["ditto_cathedral_attestation"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint.per-file-ignores]
+# Fixture builders and tests carry long literal targets and argument lists.
+"ditto_cathedral_attestation/testing.py" = ["E501"]
+"tests/*" = ["E501"]
+# The room script is a byte-exact shell template; its hash is a contract.
+"ditto_cathedral_attestation/policy.py" = ["E501"]
