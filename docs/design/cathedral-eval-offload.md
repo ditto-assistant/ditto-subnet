@@ -157,7 +157,7 @@ self-check. Steps, each with a stable rejection code:
 | 6 | Receipt shape and content: create with `R@digest` from policy; file_put hash = lease bundle hash in statement; exec hash = `sha256(C(lease))` recomputed locally, exit 0; file_get hashes = statement and per-case bytes; terminal delete; nothing else | `receipt_shape_rejected`, `room_image_not_allowed`, `command_mismatch`, `output_hash_mismatch` |
 | 7 | Statement ↔ lease: lease id, nonce, agent, image, bench version, seed, dataset/slice hash, season, scorer digest all equal the Platform lease (validators read the lease record, not the statement's copy) | `lease_mismatch`, `dataset_hash_mismatch`, `scorer_not_allowed` |
 | 8 | Freshness and replay: nonce unused (Platform enforces unique on ingest; validators check uniqueness within the pinned ledger), receipt timestamps inside `[lease.issued_at, lease.deadline + grace]` | `nonce_replayed`, `stale_attestation` |
-| 9 | Per-case recompute: `per_case_sha256` matches; composite/means recomputed from per-case lines with the bench's aggregation equal the statement's micros | `aggregation_mismatch` |
+| 9 | Per-case results: `per_case.jsonl` is canonical, case ids unique, `per_case_sha256` and `n_cases` match. Recomputing the composite from per-case rows is **not** done yet: the composite applies gates and priced-cost factors that live only in the Go scorer, and a second implementation would be an alternate scoring path. It becomes possible with DITTO-2543 Phase 0 (`scorecore`) | `per_case_mismatch` |
 
 Verification is deterministic and offline: no network calls, pinned roots and
 keys ship with the validator release. Cost: a few ms of signature checks plus
@@ -207,9 +207,10 @@ validator verified locally. No bundle, no fold.
 
 So: **attestation is the default and the only path that can carry weights.**
 The bundle reserves an optional `zk` field (`{scheme, program_id, proof_b64}`)
-that validators ignore unless a later policy names an accepted program. Step 9
-(native recompute) already gives the guarantee a zk aggregation proof would,
-because per-case results are public to validators.
+that validators ignore unless a later policy names an accepted program. The
+attestation already binds the composite to the pinned scorer, so a zk proof of
+aggregation adds value only once (a) `scorecore` is a pure package and (b)
+per-case results must be hidden from validators. Neither holds today.
 
 ## 7. Dueling seasons and generator rounds
 
@@ -278,6 +279,13 @@ end to end, and the real AMD chain from the committed build receipts for steps
 1–5.
 
 ## 11. Open risks
+
+- **TCB floor (blocks cutover).** Cathedral's production hotel `c46-sealed-2`
+  reports SNP SVN 28 (bl 12, ucode 88) and encodes `LAUNCH_TCB` as `0x0f`.
+  #3709's floor (`snp ≥ 30`, also applied to `LAUNCH_TCB`) rejects every real
+  report. Shadow runs at the observed floor. Before cutover, the owner sets the
+  floor against AMD's current SEV-SNP security bulletins, and Cathedral's
+  dedicated hotel must report at least that.
 
 - **Hardware and cost.** A dedicated hotel must be provisioned through
   Cathedral; its price per room-hour is not yet known. A scored run takes up to
