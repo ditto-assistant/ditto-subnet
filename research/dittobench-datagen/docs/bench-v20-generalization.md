@@ -38,8 +38,17 @@ process**, not output count:
    seed after agents are frozen. Open-ended natural language from a model the
    table cannot carry is not a regex target, while a general memory agent
    reads it like any other text.
-2. Semantic invariance must be **verified**, not assumed (section 2.3).
-3. **The attack is the metric.** An automated red team (an LLM given the
+2. **Surface is not enough; structure must be read too.** An adaptive red
+   team that knew about the realizer wrote a 13 KB extractor that ignores
+   wording and keys on *entity signatures* (how many people, handles and
+   places a note names, replayed in time order). It scored **0.927** on a
+   held-out realized season. The realizer therefore also injects **seeded
+   semantic decoys**: records with the same entity signature as a real fact
+   and a different meaning (never went, used to, turned it down), whose
+   values are registered distractors. That took the structural extractor
+   to **0.193**, below the no-reading floor (section 3.2).
+3. Semantic invariance must be **verified**, not assumed (section 2.3).
+4. **The attack is the metric.** An automated red team (an LLM given the
    generator's public source, N public-seed packs and the agent package
    limit) writes the best extractor it can; its accuracy on secret-seed,
    realized packs is the number to drive down, and it discounts credit
@@ -65,6 +74,7 @@ unless stated.
 | M6 | **Weight on unseen / embargoed generators** | Real, but PR #3745 publishes every paid generator's source 48 h after first payment, and pinned generators keep columns for many seasons after release. The window shrinks to 48 h of a generator's life. | Free | **Keep as a tie-breaker only**; M1 removes the need |
 | M7 | **Regex-perf / size penalty** ("penalize for the perf of all these regexes") | Measured (section 4): a competent table costs 2-18 ms/case at 8-11 KB; a naive 25 MB table costs ~0.3 s warm import, 3.4 s one-time compile, 265-395 MB RSS. None of these is distinguishable from legitimate lookup data (country lists, typo tables, embeddings). | n/a | **Reject** |
 | M8 | **Generalization-gap term** (score original vs seeded-perturbed; take min or penalize the gap) | Correct in spirit; with M1 the agent never sees the original surface, so the min collapses to the realized score at half the inference cost. Keep the gap as a *diagnostic* in shadow and canaries. | 2x inference if scored | **Diagnostic only** |
+| M10 | **Seeded semantic decoys** (realizer adds records with a real fact's entity signature and a different meaning; fresh values registered as distractors) | Defeats structural extractors (0.927 → 0.193 measured). Counter: learn negation cues; blocked because generators' positive facts use negation words ("never misses") and the model realizer phrases decoys open-endedly. Counter 2: detect decoy values as "never-before-seen names"; every value in a realized pack is a pseudo-name, so novelty carries no signal. Risk: a decoy that accidentally entails the fact; the reverse equivalence audit (decoy must NOT entail) and the production validator (distractor must fail, gold must pass) guard it | One extra realizer call per case; +2 records per case | **Adopt (core)** |
 | M9 | **In-context nonce vocabulary** (seeded pseudo-words defined in memory: "in our club a 'florp' is whoever hosts") | A table cannot know a nonce, but it can learn the *definition template*; only M1-realized definitions resist that. lh2gen already uses seeded radio handles, and the red team handled them by quoting rules. | Generator design | **Encourage via credit** |
 
 ### 1.1 "The seed generates the generator": why it must be scorer-side
@@ -125,7 +135,8 @@ rx_i   = 1              if the red-team baseline fails case i (realized)
        = RX_SOLVED_WEIGHT (0.25)  if it solves it
 ```
 
-- Every slice case an agent sees is **realized** (M1). There is no
+- Every slice case an agent sees is **realized** (M1) and carries
+  **`DECOYS_PER_CASE` (default 2) semantic decoys** (M10). There is no
   original-surface run, so there is no min(orig, perturbed) to compute.
 - `rx_i` is the M3 discount: a case the source-informed red team still
   solves after realization is a template case and counts a quarter. With the
@@ -142,7 +153,7 @@ Where each piece lives:
 
 | Piece | Owner | Path |
 |---|---|---|
-| Realizer (skeletonize, pinned-model realization, cache, rename, verifier) | generator scorer | `services/dittobench-api/cmd/challenge-scorer` (new `realize.go`), primitives in `research/dittobench-datagen/challenge/realize.go` |
+| Realizer (skeletonize, pinned-model realization, cache, rename, semantic decoys, verifier) | generator scorer | `services/dittobench-api/cmd/challenge-scorer` (new `realize.go`), primitives in `research/dittobench-datagen/challenge/realize.go` |
 | Realization record on the slice (`source_pack_sha256`, `bank_sha256`, `realized_sha256`, `dropped_case_ids`) | slice contract | `challenge/slice.go` `SliceDatasetColumn`, gated `bench_version >= 20` |
 | Red-team extractor per generator and `rx_i` per case | generator scorer (build at qualification), validator (run per slice, pure stdlib/Go, no model) | `genrun`, `challenge/score.go`, `challenge/dueling_score.go` |
 | `rx`-weighted column mean | composite | `challenge.DuelingWeightingForVersion(20)`, mirrored bit for bit in `ditto_screening_protocol.dueling` |
@@ -187,12 +198,18 @@ closed per case:
    (`challenge.ValidateGenerated`): grounding, leakage, gold passes,
    distractors fail, dump fails, duplicates. A case with any issue is
    **dropped** (never repaired), and the drop is recorded on the slice.
-4. **Sampled LLM equivalence audit**: a second pinned model judges a sample
+4. **Decoy checks**: every decoy value is fresh (not a value, name or
+   distractor anywhere in the pack) and is appended to its case's
+   `distractor_answers`, so the production validator proves the decoy
+   answer fails and the gold still passes. The sampled audit also runs in
+   reverse on decoys: the judge must say the decoy does **not** entail the
+   fact it shadows.
+5. **Sampled LLM equivalence audit**: a second pinned model judges a sample
    of (original record, realized record) pairs for meaning equivalence;
    a column whose sampled disagreement rate exceeds the setting
    (default 2%) is **dropped from the slice** for that run and its realizer
    cache entries are evicted.
-5. **Red-team re-check** (M3): cases where the realization fell back to the
+6. **Red-team re-check** (M3): cases where the realization fell back to the
    original surface are exactly the ones the red team solves; `rx_i`
    discounts them automatically.
 
@@ -201,9 +218,12 @@ column drop. A column never silently mixes semantics.
 
 ### 2.4 Automated red team (the metric)
 
-At qualification, the generator scorer builds one extractor per generator:
-an LLM is given the generator's source, `N = 3` public qualification packs
-and the agent package limit, and writes a pure-stdlib extractor
+At qualification, the generator scorer builds one extractor per generator.
+It must be the **adaptive** red team (round 2 above), not the source-only
+one: a model is given the generator's source, `N = 3` qualification packs
+in both original form and **realized under a throwaway season** (fresh
+style key, decoys included), a description of the realizer, and the agent
+package limit, and writes a pure-stdlib extractor
 (`answer(pack, case) -> str`, no model, no network), exactly the brief our
 prototype red team received. The extractor is stored with the submission and
 run (deterministically, milliseconds per case) on every realized slice of
@@ -290,11 +310,130 @@ name why the originals were easy: "every record uses a small closed set of
 wordings", "every trap is marked by a fixed phrase", "the salt and the seed
 change only the values, and the regexes never depend on values".
 
-RESULTS_ADAPTIVE
+**Round 2: adaptive red team (knows v20).** A fresh red team got the same
+source and originals, **plus seeds 1-3 realized under an independent
+season B** (different paraphrase workers, different seed, gold included),
+the previous extractor, and a description of the realizer. It never saw
+season A (the held-out scoring season).
+
+| Generator | Extractor | Season B (train proxy) | Season A held-out, realized | + semantic decoys (M10) |
+|---|---|---:|---:|---:|
+| lh2gen v5 | 13,124 B, < 1.5 ms/case | 1.000 | **0.927** (0.922 / 0.906 / 0.953) | **0.193** (0.141 / 0.156 / 0.281) |
+| kinlist v9 | 19,236 B + 3 KB pools from source, ~150 ms/case | 1.000 | **0.953** (0.984 / 0.953 / 0.922) | **0.401** (0.438 / 0.312 / 0.453) |
+
+kinlist's round-2 extractor joins its three-hop chain through the
+lowercase pool phrases the realizer keeps ("Wednesday seed swap", "kit
+steward", "camera club") and bans trap items by a 60-term cue lexicon
+("still", "for now", "recommend", "cousin", ...). Its decoy result needed
+two corrections, both now in the design:
+
+- **Decoys must be written from the fact record, by the model.** Six
+  generic frames ("was offered V at a party and turned it down") left it at
+  0.870: they lacked the category cues ("a chapter every night", "keeps a
+  bottle in the rack") the extractor uses to recognise a fact record.
+  Record-derived decoys (a model rewrote each real fact record into two
+  non-entailing variants keeping its cues: "P's nephew is completely
+  hooked on V at the moment ...", "P tried V at a friend's place and was
+  bored within minutes ...") are signature-identical.
+- **Decoys must land anywhere in the visible timeline.** Placed only in the
+  last wave they still left it at 0.891, because it takes the
+  chronologically first plain item. Seeded placement across all visible
+  waves gives 0.401.
+
+Its residual 0.401 is the deep chain item, which the prototype did not
+shadow (only the plain-fact record got decoys). Production decoys cover
+every evidence record type, chain links included.
+
+**Surface realization does not stop a structural extractor.** The lh2gen
+round-2 extractor matches no wording at all. It reduces every note to its
+entity signature (people = capitalised runs never seen lower case; handles
+= quoted single words; places = a capitalised word before a known place
+kind; dates = explicit date else timestamp), infers the note type from the
+counts (person + place = "regular at"; person + handle = handover; two
+people + two handles = swap) and replays handle ownership in date order.
+Renaming keeps entities consistent and paraphrase keeps the entity count
+per note, so the case logic survives any meaning-preserving rewording. It
+even survived handle quotes being stripped (0.94-0.97 on its own stress
+test).
+
+**Semantic decoys stop it.** `scripts/v20probe/decoy.py` adds two records
+per case with the *same entity signature* as a real fact and a different
+meaning ("walked past X Noodle Bar and decided against going in", "years
+ago went to X a lot, but that stopped", "has never once set foot in X"),
+with a fresh pseudo-value registered as a distractor of the case. The
+production validator accepts all 96 cases (0 dropped). The structural
+extractor falls from 0.927 to 0.193, below the BM25-echo floor (0.261 on
+the decoyed packs). Its remaining solves are the cases the prototype had
+no decoy frame for. A cue-word counter-attack (treat "never", "not",
+"stopped" as negative) is blocked by the generators' own positive
+phrasings: lh2gen's "X never misses a Thursday at Y" is a positive fact
+with a negation word in it, and a model realizer expresses negation
+open-endedly.
+
+**Decoys do not hurt a reader.** The Sonnet top-25 general reader on
+decoyed, realized seed 4 scores 0.781 / 0.797 (two decoy placements) on
+lh2gen against 0.781 original, and 0.266 on kinlist against 0.172
+original. A model reads "decided against going in" or "the grown-ups
+merely put up with it" correctly; a signature counter cannot. (The kinlist
+reader prompt listed "disliked, merely heard of, someone else's" among the
+exclusions, a mild hint a production agent would not get.)
+
+**Headline: share of the original score each agent keeps under the full
+v20 surface (realized + record-derived, timeline-placed decoys).**
+
+| Agent | kinlist original → v20 | lh2gen original → v20 | Kept (mean) |
+|---|---:|---:|---:|
+| Regex table, source-only (round 1) | 1.000 → 0.000 | 1.000 → 0.000 | **0%** |
+| Structural extractor, adaptive (round 2) | 1.000 → 0.401 | 1.000 → 0.193 | **30%** |
+| BM25 echo (no reading) | 0.276 → 0.057 | 0.344 → 0.261 | 48% |
+| General reader, Sonnet top-25 (seed 4) | 0.172 → 0.266 | 0.781 → 0.781 | **≥ 100%** |
+
+The regex-heavy agents land well under Peyton's 50% gate; the general
+reader keeps its score. Small samples (32-96 cases, ±0.06-0.08 for the
+reader), two generators, synthetic agents: this is evidence for the
+mechanism, not a canary result.
 
 ### 3.3 General reader before and after realization
 
-RESULTS_READER
+**Synthetic stand-ins, stated plainly.** No real SN118 agent was run: the
+SN118 Backroom (artifact scope) was not connected, agent sources other than
+the king's are not public, and this session had no OpenRouter key for the
+local rehearsal. The "general agent" is retrieve-then-read: BM25 over the
+user's visible memory, top-K records with timestamps, then a model answers
+from those records only. Two readers: Claude Haiku 5.5 (top-15, a flash-class
+reader like the v19 harness model) and Claude Sonnet 5.5 (top-25). The
+"regex agent" is the red team's extractor. Same held-out packs, same grader.
+
+| Agent | Generator / sample | Original | Realized | Change |
+|---|---|---:|---:|---:|
+| Regex table (red team round 1) | kinlist, seeds 4-6, 96 cases | 1.000 | 0.000 | **-1.000** |
+| Regex table (red team round 1) | lh2gen, seeds 4-6, 96 cases | 1.000 | 0.000 | **-1.000** |
+| BM25 echo (no reading) | kinlist, 96 | 0.276 | 0.172 | -0.104 |
+| BM25 echo (no reading) | lh2gen, 96 | 0.344 | 0.370 | +0.026 |
+| General reader, Haiku top-15 | kinlist, seed 5, 32 | 0.172 | 0.172 | 0.000 |
+| General reader, Haiku top-15 | lh2gen, seeds 4-5, 64 | 0.531 | 0.648 | +0.117 |
+| General reader, Sonnet top-25 | kinlist, seed 4, 32 | 0.172 | 0.109 | -0.063 |
+| General reader, Sonnet top-25 | lh2gen, seed 4, 32 | 0.781 | 0.781 | 0.000 |
+
+Reading the table:
+
+- **Gap ratio, the number Peyton's gate needs.** The regex table keeps 0%
+  of its score; general readers keep 63-122% (mean change ≈ +0.02, within
+  the ±0.06-0.08 noise of 32-case samples: a repeat Sonnet run on realized
+  kinlist scored 0.219 vs 0.109). This is the "general agents drop
+  materially less" guardrail, met by a wide margin on this sample.
+- **Absolute reader levels are retrieval-limited**, not realization-limited:
+  kinlist's deep items sit three hops from the named person, and BM25 on
+  the question does not retrieve hop records that never name them. A real
+  memory agent with entity linking would score higher on both columns.
+- **Realization can make a case easier.** lh2gen plants one-letter
+  look-alike radio handles as interference; the seeded rename maps the
+  look-alike pair to unrelated pseudo-names and erases the trap (Haiku
+  +0.117). Production rename must **preserve edit-distance structure**:
+  near-twin names map to near-twin pseudo-names (same edit distance),
+  which the rename can do by deriving a twin's pseudo-name from its
+  partner's by the same edit. Until then, handles inside a near-twin pair
+  are not renamed.
 
 ### 3.4 Verifier outcomes
 
@@ -335,6 +474,17 @@ That is a small grammar again, and it still beat the source-only red team
 *because it was secret*. Once a season's bank is published at reveal it is
 a regular language like any other, so the realizer must be re-run per
 season (new style key) and must call the model per skeleton.
+
+### 3.5 Model spend
+
+No OpenRouter or provider API key was used. Every model step ran as a
+Claude Code subagent: red teams on Opus 5.5, paraphrase banks, decoy writer,
+audit and strong reader on Sonnet 5.5, weak reader on Haiku 5.5. Subagent
+token totals (including cached context re-reads): red team round 1 187k,
+round 2 232k, paraphrase season A 324k, season B 433k, decoy writer 59k,
+audit 55k, Haiku readers 755k, Sonnet readers 965k; **≈ 3.0 M tokens
+total**, about a third of which re-ran readers after the two realizer bugs
+above were fixed. Production cost per slice is estimated in section 1 (M1).
 
 ## 4. Track B: the regex-performance penalty, measured
 
@@ -423,7 +573,8 @@ Shadow ladder:
 | Step | Gate to pass |
 |---|---|
 | Realizer `shadow` on v19 seasons (realized slices scored beside, no weight) | fallback rate < 5% of records, case drop rate < 3%, audit disagreement < 2% |
-| Red team built for every pinned generator | red-team accuracy on realized slices ≤ BM25-echo floor + 0.10 for every column |
+| Adaptive red team built for every pinned generator | adaptive red-team accuracy on realized + decoyed slices ≤ BM25-echo floor + 0.10 for every column; decoy reverse-audit entailment < 2% |
+| Rename and decoy policy checks | near-twin distance preserved; gazetteer entities untouched; question-record linkage holds on 100% of kept cases |
 | v20 canaries (`BenchmarkCanary`, non-authoritative) on the current top 10, starter kit, and two general agents | **Peyton's gate**: regex-heavy leaders ≤ 50% of their v19 composite; general agents drop materially less (ratio gap ≥ 0.2); ranking sane under review |
 | Rollout via `start_benchmark_rollout` only with explicit operator approval | quorum per skill |
 
@@ -432,12 +583,15 @@ Shadow ladder:
 - **Template-table agents** (the reported 18 MB `kg/gen/*.py` pattern, and
   any agent routing on public generator wording) lose the extraction path on
   75% of the composite (the columns) and on the realized datagen memory
-  half. On the prototype the extractor went from 1.000 to the numbers in
-  section 3.2; a leader whose column scores come mostly from tables should
-  expect its column means to fall to its *reader's* accuracy, i.e. what its
-  fallback path does on unfamiliar text.
-- **General readers** lose only what realization costs a reader (section
-  3.3), which is small and mostly retrieval.
+  half. On the prototype a source-only table kept 0% and an adaptive
+  structural extractor 30% of its score (section 3.2). A leader whose
+  column scores come mostly from tables should expect its column means to
+  fall to its *reader's* accuracy, i.e. what its fallback path does on
+  unfamiliar text with decoys. With columns at 75% of the composite, a
+  table-carried leader plausibly lands near or below half of its v19
+  composite; that is a prediction to be measured by canaries, not a result.
+- **General readers** kept their scores on the prototype (section 3.3);
+  their absolute level is set by retrieval and multi-hop reading.
 - The datagen qualifier (`q = min(1, raw/0.8)`) now bites harder on agents
   whose datagen half was carried by v19-phrase routing; that is intended.
 - Generators: pure-template generators lose most credit through `rx_i`
@@ -446,13 +600,23 @@ Shadow ladder:
 
 ## 8. Legitimate techniques are not hurt
 
-- **Typo tolerance**: realization renames entities consistently and never
-  edits slot values, so a typo-tolerant matcher sees the same value
-  spellings it always did; v19 near-twin breakers are unchanged.
-- **General lookup data** (country lists, gazetteers, unit tables, name
-  banks): values are never rewritten, only the wording around them, so a
-  country table still resolves "Lisbon" to Portugal. The red-team discount
-  applies to *cases*, not to agents, and never inspects agent code.
+- **Typo tolerance**: the realizer never edits a value's spelling, and the
+  production rename must map near-twin names to near-twin pseudo-names
+  (same edit distance). The prototype did not, and erased lh2gen's
+  one-letter look-alike handle trap (10 such pairs in one pack), which made
+  realized cases *easier*. A typo budget then behaves exactly as before:
+  right on typos, wrong on twins. v19 near-twin breakers are datagen cases
+  and keep their designed distances.
+- **General lookup data** (country lists, gazetteers, unit tables): the
+  rename must cover only invented or pool-drawn names (people, handles,
+  fictional venues and clubs). Real-world entities that a lookup table can
+  legitimately resolve (countries, cities, languages, currencies, units)
+  are kept, checked against a public gazetteer allowlist. The prototype
+  renamed every mid-sentence capitalised token that is never lower-case in
+  the pack, so it would have broken "Lisbon → Portugal"; this is a required
+  production change, and the canary set must include an agent that relies
+  on a gazetteer. The red-team discount applies to *cases*, not to agents,
+  and never inspects agent code.
 - **Size**: no size, import-time or RSS term is introduced.
 - **Retrieval**: realized records keep their timestamps, sessions, order and
   pair ids; only surface wording changes.
@@ -504,6 +668,8 @@ python3 scripts/v20probe/surface.py out.json GEN=seed1.json,seed2.json,...
 python3 scripts/v20probe/run_extractor.py EXTRACTOR.py /tmp/v20probe out.json PACK...
 python3 scripts/v20probe/rewrite.py skeletons skel.json PACK...
 python3 scripts/v20probe/rewrite.py apply SEED BANK.json /tmp/v20probe IN.json OUT.json REPORT.json
+python3 scripts/v20probe/decoy.py SEED /tmp/v20probe REALIZED.json OUT.json 2                       # place mode
+python3 scripts/v20probe/decoy.py SEED /tmp/v20probe REALIZED.json OUT.json 2 POOLS.json DECOYS.json  # item mode
 python3 scripts/v20probe/reader_context.py contexts 15 ctx.jsonl PACK...
 python3 scripts/v20probe/regex_cost.py /tmp/regextable cost.json
 ```

@@ -49,7 +49,7 @@ type validateOut struct {
 	IssueRules map[string]int `json:"issue_rules"`
 	// BadCases lists every case id with at least one issue, so the rewriter
 	// can drop exactly those cases and fall back to the original for them.
-	BadCases []string         `json:"bad_cases"`
+	BadCases []string          `json:"bad_cases"`
 	Issues   []challenge.Issue `json:"issues,omitempty"`
 }
 
