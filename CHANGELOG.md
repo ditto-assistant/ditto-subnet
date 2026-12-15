@@ -2,6 +2,27 @@
 
 <!-- version list -->
 
+## v0.543.0 (2026-12-15)
+
+### Bug Fixes
+
+- **platform**: Bootstrap the season duel anchor from the canonical job poll
+  ([#3819](https://github.com/ditto-assistant/ditto-subnet/pull/3819),
+  [`0a44bdf`](https://github.com/ditto-assistant/ditto-subnet/commit/0a44bdfe082c77421fe8f698d71076e7568ce078))
+
+### Documentation
+
+- **datagen**: Bench v20 un-regexable cases design and offline prototype
+  ([#3818](https://github.com/ditto-assistant/ditto-subnet/pull/3818),
+  [`24d9ffc`](https://github.com/ditto-assistant/ditto-subnet/commit/24d9ffc38bced4a70752d5f08645c5f76226fa42))
+
+### Features
+
+- **screener**: Harden Cathedral sealed builds and add Dedicated Hotel egress probe
+  ([#3708](https://github.com/ditto-assistant/ditto-subnet/pull/3708),
+  [`0560756`](https://github.com/ditto-assistant/ditto-subnet/commit/05607566749e1891b96e7f831ac09c8c322097fc))
+
+
 ## v0.542.0 (2026-12-15)
 
 ### Bug Fixes
