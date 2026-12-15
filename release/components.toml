@@ -8,6 +8,7 @@ ignored_paths = [
   "research/screener-controls/**", # Operator-owned calibration artifacts; no deployed component
   "scripts/preview",
   "scripts/hippius-probe/**", # Operator-only probe dependencies; no service release
+  "scripts/cathedral-egress-probe.py", # Operator-only Gate 0->1 Cathedral egress probe; no service release
   "scripts/harness_memory_factor_backtest.py", # Operator backtest of the SN-500 memory factor; reads an export, ships in no service
   "ditto/treasury/**", # Manual operator package includes signer; not imported by service runtime
   "scripts/treasury_*.py", # Manual treasury CLIs, including signing; separately deployed/reviewed
@@ -38,6 +39,8 @@ ignored_paths = [
   "LICENSE*",
   "README*",
   "CHANGELOG.md",
+  "CATHEDRAL.md", # Docs for the opt-in Cathedral screener build backend; no runtime component
+  "PROOF.md", # Live proof write-up for that backend; receipts live under docs/
   "Makefile",
   "apps/platform/.agents/**",
   "docs/**",
