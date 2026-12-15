@@ -82,6 +82,8 @@ from ditto.db.queries.artifact_release_settings import artifact_release_policy
 from ditto_screening_protocol.dueling import DUELING_MIN_BENCH_VERSION, slice_seed
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.sql.elements import ColumnClause
 
@@ -558,12 +560,15 @@ class _SupersededGrace:
         sub: Any,
         *,
         round_index: int,
-        owner_latest_round: int | None,
+        owner_rounds: Callable[[], list[int]],
         at: datetime,
         since: datetime,
     ) -> bool:
         """Whether the ledger at ``at`` paid ``sub``'s column (scored in
-        ``round_index``), given only its superseded state then."""
+        ``round_index``), given only its superseded state then.
+        ``owner_rounds`` lists the rounds of every scored column of the owner
+        by ``at``, stale ones included: like the ledger, the owner's latest
+        round counts every scored round from the window's ``first`` on."""
         from ditto.api_server.generator_rounds import (
             _DirectReplacement,
             _has_superseded_grace,
@@ -615,11 +620,12 @@ class _SupersededGrace:
                 if index >= first and done <= at
             ],
             carried_round_index=carried,
-            owner_latest_scored_round=(
-                {}
-                if owner_latest_round is None
-                else {sub.owner_key: owner_latest_round}
-            ),
+            owner_latest_scored_round={
+                sub.owner_key: max(
+                    (index for index in owner_rounds() if index >= first),
+                    default=round_index,
+                )
+            },
         )
 
 
@@ -745,15 +751,11 @@ async def _replay_first_paid(
         since = at - timedelta(days=settings.window_days)
         for owner_ids in by_owner.values():
             best: tuple[int, str, UUID, _Column] | None = None
-            owner_latest_round: int | None = None
             for sid in owner_ids:
                 j = bisect.bisect_right(column_times[sid], at)
                 if not j:
                     continue
                 latest = columns[sid][j - 1]
-                newest = max(c.round_index for c in columns[sid][:j])
-                if owner_latest_round is None or newest > owner_latest_round:
-                    owner_latest_round = newest
                 if fresh_at(latest, at) < since:
                     continue
                 key = (latest.round_index, str(sid))
@@ -772,7 +774,11 @@ async def _replay_first_paid(
             if not grace.paid_at(
                 sub,
                 round_index=column.round_index,
-                owner_latest_round=owner_latest_round,
+                owner_rounds=lambda ids=owner_ids, at=at: [
+                    c.round_index
+                    for sid in ids
+                    for c in columns[sid][: bisect.bisect_right(column_times[sid], at)]
+                ],
                 at=at,
                 since=since,
             ):

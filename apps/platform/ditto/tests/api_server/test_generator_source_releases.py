@@ -1375,3 +1375,66 @@ class TestSupersededGraceMatchesTheLedger:
         # recorded payment is never un-recorded, so a later full replay keeps
         # erin's on record.
         assert full == {k: v for k, v in truth.items() if k != sid["S5"]}
+
+    async def test_a_stale_newer_owner_round_still_ends_the_grace(
+        self, session_maker: async_sessionmaker[AsyncSession]
+    ) -> None:
+        """The ledger's owner-latest round counts every scored round from the
+        window's ``first`` on, stale columns included: an old carried source
+        pulls ``first`` back, so the owner's stale newer round ends a carried
+        superseded column's grace in both the ledger and the replay."""
+        await _settings_revision(
+            session_maker, mode="enforce", at=_T0 - timedelta(days=30)
+        )
+        settings = GeneratorCompetitionSettings.model_validate(
+            _settings(mode="enforce")
+        )
+        resolved = ResolvedSettings(
+            settings=settings, revision=1, checksum="x", valid=True
+        )
+        owner = "coldkey:zed"
+        old = _Sub("Z-old", owner, "5ZedOld", qualified=True)
+        s6 = _Sub("Z-s6", owner, "5Zed", qualified=True)
+        a6 = _Sub("Z-a6", owner, "5Zed", qualified=False)
+        ids = {sub.key: uuid4() for sub in (old, s6, a6)}
+        async with session_maker() as session, session.begin():
+            for sub, hours_ago in ((old, 24 * 25), (s6, 24 * 25)):
+                row = _ledger_row(sub, ids[sub.key])
+                row.submitted_at = _T0 - timedelta(hours=hours_ago)
+                row.qualified_at = _T0 - timedelta(days=24)
+                session.add(row)
+            replacement = _ledger_row(a6, ids["Z-a6"])
+            replacement.submitted_at = _T0 - timedelta(hours=2)
+            session.add(replacement)
+            await session.flush()
+            await supersede_active(
+                session, miner_hotkey="5Zed", keep=ids["Z-a6"], now=_T0
+            )
+        rounds = [
+            # s6's column, carried forward by a skip just before the pin.
+            _ledger_round(
+                300, _T0 - timedelta(days=20), [("c0", ids["Z-s6"], s6, 0.8, True)]
+            ),
+            # The owner's newer column on another hotkey: stale by the pin.
+            _ledger_round(
+                350, _T0 - timedelta(days=9), [("c0", ids["Z-old"], old, 0.8, True)]
+            ),
+        ]
+        async with session_maker() as session, session.begin():
+            for rnd, verdicts in rounds:
+                session.add(rnd)
+                await session.flush()
+                session.add_all(verdicts)
+        await _skip(
+            session_maker,
+            index=360,
+            carried_from=300,
+            closed_at=_T0 - timedelta(hours=1),
+        )
+        await _pin(session_maker, epoch=1, at=_T0)
+        async with session_maker() as session:
+            ledger = await build_round_ledger(session, resolved=resolved, now=_T0)
+        live = {e.submission_id for e in ledger.entries if e.weight_eligible}
+        replayed = set(await _full_replay(session_maker, _NOW))
+        assert ids["Z-s6"] not in live
+        assert replayed == live
