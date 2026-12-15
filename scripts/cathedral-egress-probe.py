@@ -260,6 +260,7 @@ def run_probe(
         )
         # A lost response (599) may hide a room Cathedral did create. Replaying
         # the same Idempotency-Key returns that room's id so cleanup can run.
+        outcome_unknown = status == 599
         for _ in range(2):
             if status != 599:
                 break
@@ -269,8 +270,9 @@ def run_probe(
             )
         if status >= 300:
             failures.append(f"create failed: HTTP {status} {body}")
-            if status == 599:
-                # The room may exist: replay this key to recover and delete it.
+            if outcome_unknown:
+                # Some create's response was lost, so the room may exist even if
+                # a replay then failed: name the key to recover and delete it.
                 failures.append(
                     f"create outcome unknown; reconcile with Idempotency-Key "
                     f"{create_key} (labels {create_body['labels']!r})"

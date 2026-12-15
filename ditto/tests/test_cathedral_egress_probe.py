@@ -322,3 +322,25 @@ def test_probe_names_create_key_when_create_outcome_stays_unknown() -> None:
     assert report.verdict == "FAIL"
     assert report.deleted is False
     assert any("Idempotency-Key sn118-egress-" in f for f in report.failures)
+
+
+def test_probe_names_create_key_when_replay_fails_after_lost_create() -> None:
+    class LostThenRejectedClient(FakeCathedralClient):
+        creates = 0
+
+        def request(self, method, path, **kwargs):
+            if method == "POST" and path == "/v1/sandboxes":
+                self.creates += 1
+                if self.creates == 1:
+                    return 599, {"transport_error": "TimeoutError"}
+                return 409, {"error": "conflict"}
+            return super().request(method, path, **kwargs)
+
+    report = probe.run_probe(
+        LostThenRejectedClient(probe_output={}),
+        tenancy="dedicated",
+        dedicated_hotel="ditto-sn118-hotel-1",
+        poll_interval=0.0,
+    )
+    assert report.verdict == "FAIL"
+    assert any("Idempotency-Key sn118-egress-" in f for f in report.failures)
