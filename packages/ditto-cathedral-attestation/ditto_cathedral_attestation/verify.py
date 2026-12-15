@@ -103,11 +103,12 @@ def _guest_receipts(
     for seq, entry in enumerate(entries, start=1):
         entry = _mapping(entry, "guest_receipts_incomplete", "receipt")
         try:
-            wrapped = json.loads(_b64(entry.get("hotel_receipt_b64"), "receipt"))
+            parsed = json.loads(_b64(entry.get("hotel_receipt_b64"), "receipt"))
         except ValueError as exc:
             raise VerificationError(
                 "guest_receipts_incomplete", "receipt JSON"
             ) from exc
+        wrapped = _mapping(parsed, "guest_receipts_incomplete", "receipt")
         stmt = _mapping(
             wrapped.get("statement"), "guest_receipts_incomplete", "statement"
         )
@@ -183,6 +184,9 @@ def _check_shape(
     for r in receipts[1:5]:
         if r.statement.get("status") != 200:
             raise VerificationError("receipt_shape_rejected", "non-200 room action")
+    final = receipts[-1].statement.get("status")
+    if type(final) is not int or not 200 <= final < 300:
+        raise VerificationError("receipt_shape_rejected", "final delete failed")
 
 
 def verify_bundle(
@@ -235,7 +239,9 @@ def verify_bundle(
 
     # Step 5: gapless guest receipt chain under that key.
     receipts = _guest_receipts(evidence, binding_sha, receipt_key)
-    hotel = str(binding.get("hotel"))
+    hotel = binding.get("hotel")
+    if not isinstance(hotel, str) or not hotel:
+        raise VerificationError("binding_mismatch", "binding names no hotel")
     if any(r.statement.get("hotel") != hotel for r in receipts):
         raise VerificationError("receipt_shape_rejected", "receipt from another hotel")
 

@@ -309,3 +309,30 @@ def test_float_in_statement_rejected() -> None:
         st["composite_micros"] = 0.5
 
     _reject("statement_malformed", build_scenario(statement_edit=floaty))
+
+
+def test_non_object_receipt_json_rejected() -> None:
+    s = build_scenario()
+    b = tampered(s.bundle)
+    b["evidence"]["guest_receipts"]["receipts"][0]["hotel_receipt_b64"] = (
+        base64.b64encode(b"null").decode()
+    )
+    _reject("guest_receipts_incomplete", s, b)
+
+
+def test_failed_final_delete_rejected() -> None:
+    def failed(r: list[dict[str, Any]]) -> None:
+        r[-1]["status"] = 502
+
+    _reject("receipt_shape_rejected", build_scenario(receipts_edit=failed))
+
+
+def test_failed_then_retried_delete_accepted() -> None:
+    def retried(r: list[dict[str, Any]]) -> None:
+        r.insert(len(r) - 1, dict(r[-1], status=502))
+
+    _verify(build_scenario(receipts_edit=retried))
+
+
+def test_binding_without_hotel_rejected() -> None:
+    _reject("binding_mismatch", build_scenario(hotel=FakeCathedral(hotel_name=None)))

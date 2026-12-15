@@ -104,6 +104,7 @@ class FakeCathedral:
     vmpl: int = 0
     tcb: TcbVersion = field(default_factory=lambda: TcbVersion(12, 0, 28, 88))
     vcek_tcb: TcbVersion | None = None
+    hotel_name: str | None = "test-sealed-1"
     _ark_key: ec.EllipticCurvePrivateKey = field(
         default_factory=lambda: ec.generate_private_key(ec.SECP384R1())
     )
@@ -140,7 +141,7 @@ class FakeCathedral:
         )
         return {
             "schema": "cathedral_sealed_hotel_binding_v1",
-            "hotel": "test-sealed-1",
+            "hotel": self.hotel_name,
             "boot_id": "00000000-0000-0000-0000-000000000001",
             "measurement": self.measurement,
             "policy": hex(self.policy_bits),
@@ -172,7 +173,7 @@ class FakeCathedral:
                 **st,
                 "schema": "cathedral_sealed_hotel_receipt_v1",
                 "binding_sha256": binding_sha,
-                "hotel": "test-sealed-1",
+                "hotel": self.hotel_name,
                 "sandbox_id": st.get("sandbox_id", "sbx_test"),
                 "room_sequence": st.get("room_sequence", seq),
                 "room_previous_receipt_sha256": st.get(
