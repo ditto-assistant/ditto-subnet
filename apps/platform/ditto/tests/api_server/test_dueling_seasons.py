@@ -2796,6 +2796,143 @@ class TestSeasonSeededRotation:
                 == frozenset()
             )
 
+    async def test_the_job_poll_elects_and_pins_the_season_anchor(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """With no lane claim at all, the canonical poll's bootstrap creates
+        the season anchor on the board champion and pins it once final, so
+        rotation re-scores take duel seeds instead of timing out to canonical
+        (season 26279, 2026-12-15)."""
+        from types import SimpleNamespace
+
+        import ditto.api_server.endpoints.validator as validator_mod
+        from ditto.api_server.rotation_duel_seeds import (
+            assign_rotation_seed,
+            current_season_anchor,
+            defer_for_season_anchor,
+        )
+
+        season_id, agent_id, _validators = await self._board(session_maker, pin=False)
+        async with session_maker() as session, session.begin():
+            row = await current_season_anchor(session, bench_version=16)
+            assert row is not None
+            await session.delete(row)
+
+        async def _version(_session: Any) -> int:
+            return 16
+
+        async def _entries(_session: Any, **_kwargs: Any) -> Any:
+            return SimpleNamespace()
+
+        async def _cohort(_session: Any, **_kwargs: Any) -> Any:
+            leader = (SimpleNamespace(agent_id=agent_id),)
+            return leader, leader, leader, frozenset()
+
+        monkeypatch.setattr(validator_mod, "active_bench_version", _version)
+        monkeypatch.setattr(validator_mod, "_current_koth_entries", _entries)
+        monkeypatch.setattr(validator_mod, "_current_retest_cohort", _cohort)
+
+        class _Chain:
+            latest = 200
+
+            async def get_latest_block(self) -> Any:
+                return SimpleNamespace(number=self.latest)
+
+            async def get_finalized_block_hash(self, height: int) -> str:
+                assert height <= self.latest
+                return "0x" + "7a" * 32
+
+        chain = _Chain()
+
+        async def bootstrap() -> None:
+            monkeypatch.setattr(
+                validator_mod, "_season_anchor_bootstrap_checked_at", 0.0
+            )
+            async with session_maker() as session:
+                await validator_mod._bootstrap_season_duel_anchor(
+                    session,
+                    chain,  # type: ignore[arg-type]
+                    settings=self._settings(),
+                    efficiency_config=None,
+                    now=datetime.now(UTC),
+                )
+
+        # First poll: the anchor is elected (still in its finality wait).
+        await bootstrap()
+        async with session_maker() as session:
+            row = await current_season_anchor(session, bench_version=16)
+            assert row is not None
+            assert row.champion_agent_id == agent_id
+            assert row.season_key == season_id
+            assert row.anchor_block_hash is None
+        # Once the head passes the anchor height, the next poll pins it.
+        chain.latest = 400
+        await bootstrap()
+        async with session_maker() as session, session.begin():
+            row = await current_season_anchor(session, bench_version=16)
+            assert row is not None and row.anchor_block_hash == "0x" + "7a" * 32
+            season = await session.get(DuelingSeason, season_id)
+            assert not await defer_for_season_anchor(
+                session,
+                settings=self._settings(),
+                bench_version=16,
+                protocol_version=35,
+                season=season,
+                now=datetime.now(UTC),
+            )
+            ticket = await activate_next_score_retest(
+                session,
+                validator_hotkey="5B2V1",
+                now=datetime.now(UTC),
+                supports_version=lambda version: version == 16,
+                required_basis=DUELING_ROTATION_RETEST_BASIS,
+                allow_parallel_ordinary=True,
+                allow_parallel_contract_retests=True,
+            )
+            assert ticket is not None
+            assert (
+                await assign_rotation_seed(
+                    session, ticket, settings=self._settings(), protocol_version=35
+                )
+                is not None
+            )
+
+    async def test_the_season_anchor_bootstrap_is_inert_when_off(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import ditto.api_server.endpoints.validator as validator_mod
+        from ditto.api_server.rotation_duel_seeds import current_season_anchor
+
+        await self._board(session_maker, pin=False)
+        async with session_maker() as session, session.begin():
+            row = await current_season_anchor(session, bench_version=16)
+            assert row is not None
+            await session.delete(row)
+
+        async def _version(_session: Any) -> int:
+            return 16
+
+        class _NoChain:
+            async def get_latest_block(self) -> Any:
+                raise AssertionError("the chain must not be read when off")
+
+        monkeypatch.setattr(validator_mod, "active_bench_version", _version)
+        monkeypatch.setattr(validator_mod, "_season_anchor_bootstrap_checked_at", 0.0)
+        async with session_maker() as session:
+            await validator_mod._bootstrap_season_duel_anchor(
+                session,
+                _NoChain(),  # type: ignore[arg-type]
+                settings=self._settings(season_duel_rotation_seeds=False),
+                efficiency_config=None,
+                now=datetime.now(UTC),
+            )
+        async with session_maker() as session:
+            assert await current_season_anchor(session, bench_version=16) is None
+
 
 _CATCHUP_VALIDATORS = ("5CatV1", "5CatV2", "5CatV3")
 
