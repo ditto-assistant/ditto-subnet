@@ -28,6 +28,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import time
@@ -169,7 +170,12 @@ class CathedralClient:
             except ValueError:
                 parsed = {"raw_error": raw[:500]}
             return exc.code, parsed
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+        ) as exc:
             return 599, {"transport_error": f"{type(exc).__name__}: {exc}"}
 
 
@@ -248,12 +254,19 @@ def run_probe(
     deleted = False
 
     try:
+        create_key = f"sn118-egress-{run_nonce}-create"
         status, body = client.request(
-            "POST",
-            "/v1/sandboxes",
-            body=create_body,
-            idempotency_key=f"sn118-egress-{run_nonce}-create",
+            "POST", "/v1/sandboxes", body=create_body, idempotency_key=create_key
         )
+        # A lost response (599) may hide a room Cathedral did create. Replaying
+        # the same Idempotency-Key returns that room's id so cleanup can run.
+        for _ in range(2):
+            if status != 599:
+                break
+            time.sleep(poll_interval)
+            status, body = client.request(
+                "POST", "/v1/sandboxes", body=create_body, idempotency_key=create_key
+            )
         if status >= 300:
             failures.append(f"create failed: HTTP {status} {body}")
             return ProbeReport(
@@ -325,9 +338,14 @@ def run_probe(
                 )
             else:
                 try:
-                    probes = json.loads(exec_resp.get("stdout") or "{}")
+                    parsed_probes = json.loads(exec_resp.get("stdout") or "{}")
                 except ValueError as exc:
                     failures.append(f"probe output was not valid JSON: {exc}")
+                else:
+                    if isinstance(parsed_probes, dict):
+                        probes = parsed_probes
+                    else:
+                        failures.append("probe output was not a JSON object")
     finally:
         if sandbox_id:
             del_deadline = time.monotonic() + delete_timeout

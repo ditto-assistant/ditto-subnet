@@ -867,6 +867,17 @@ def test_evidence_merges_across_two_pages() -> None:
     assert merged["complete"] is True
 
 
+def test_evidence_page_with_a_receipt_missing_n_is_refused() -> None:
+    second = _page(n=[3], next_after=None, guest=[], next_offset=None)
+    second["cathedral_receipts"]["receipts"].append({"action": "sandbox.delete"})
+    pages = {
+        (0, 0): _page(n=[1, 2], next_after=2, guest=[], next_offset=None),
+        (2, 0): second,
+    }
+    with pytest.raises(CathedralInfrastructureError, match="integer n"):
+        merge_evidence_pages(lambda a, o: pages[(a, o)], _SANDBOX)
+
+
 def test_evidence_pages_that_do_not_move_are_refused() -> None:
     stuck = _page(n=[1], next_after=1, guest=[], next_offset=None)
     with pytest.raises(CathedralInfrastructureError, match="did not move"):

@@ -235,3 +235,71 @@ def test_probe_delete_failure_emits_fail_report_with_deleted_false() -> None:
     assert report.verdict == "FAIL"
     assert report.deleted is False
     assert any("not confirmed deleted" in f for f in report.failures)
+
+
+def test_client_request_catches_incomplete_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.client
+
+    client = probe.CathedralClient("https://cathedral.test", "secret-key")
+
+    class Truncated:
+        status = 200
+
+        def __enter__(self) -> Truncated:
+            return self
+
+        def __exit__(self, *_exc: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            raise http.client.IncompleteRead(b"{", 10)
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", lambda *_a, **_k: Truncated())
+    status, body = client.request("GET", "/v1/sandboxes/sbx-1")
+    assert status == 599
+    assert "transport_error" in body
+
+
+def test_probe_recovers_room_when_create_response_is_lost() -> None:
+    class LostCreateClient(FakeCathedralClient):
+        lost = 1
+
+        def request(self, method, path, **kwargs):
+            if method == "POST" and path == "/v1/sandboxes" and self.lost:
+                self.lost -= 1
+                super().request(method, path, **kwargs)  # applied server-side
+                return 599, {"transport_error": "TimeoutError"}
+            return super().request(method, path, **kwargs)
+
+    client = LostCreateClient(probe_output=_clean_probes(include_relay=False))
+    report = probe.run_probe(
+        client,
+        tenancy="dedicated",
+        dedicated_hotel="ditto-sn118-hotel-1",
+        poll_interval=0.0,
+    )
+    assert report.sandbox_id == "sbx-probe-1"
+    assert report.deleted is True
+    assert client.deleted is True
+
+
+@pytest.mark.parametrize("stdout", ["[]", "null", '"x"'])
+def test_probe_fails_closed_on_non_object_output(stdout: str) -> None:
+    class OddOutputClient(FakeCathedralClient):
+        def request(self, method, path, **kwargs):
+            if method == "POST" and path.endswith("/exec"):
+                return 200, {"exit_code": 0, "stdout": stdout, "stderr": ""}
+            return super().request(method, path, **kwargs)
+
+    client = OddOutputClient(probe_output={})
+    report = probe.run_probe(
+        client,
+        tenancy="dedicated",
+        dedicated_hotel="ditto-sn118-hotel-1",
+        poll_interval=0.0,
+    )
+    assert report.verdict == "FAIL"
+    assert any("not a JSON object" in f for f in report.failures)
+    assert report.deleted is True

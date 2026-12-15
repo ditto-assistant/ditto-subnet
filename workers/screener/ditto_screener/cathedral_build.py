@@ -283,11 +283,16 @@ def merge_evidence_pages(
             else 0
         )
         page = check(fetch(last_n, len(guest_receipts)))
-        new = [
-            r
-            for r in page["cathedral_receipts"].get("receipts") or []
-            if isinstance(r, dict) and isinstance(r.get("n"), int) and r["n"] > last_n
-        ]
+        page_receipts = page["cathedral_receipts"].get("receipts") or []
+        if any(
+            not isinstance(r, dict)
+            or not isinstance(r.get("n"), int)
+            or isinstance(r.get("n"), bool)
+            for r in page_receipts
+        ):
+            # A receipt we cannot place is a hole in the chain, not noise.
+            raise CathedralInfrastructureError("evidence receipt has no integer n")
+        new = [r for r in page_receipts if r["n"] > last_n]
         page_guest = (
             page["guest_receipts"]
             if isinstance(page.get("guest_receipts"), dict)
