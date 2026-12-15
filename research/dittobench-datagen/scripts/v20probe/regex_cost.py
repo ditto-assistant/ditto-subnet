@@ -19,11 +19,9 @@ from __future__ import annotations
 import json
 import os
 import random
-import resource
 import shutil
 import subprocess
 import sys
-import time
 
 SHARDS = 24
 SHARD_BYTES = 730_000
@@ -61,10 +59,17 @@ def build(root: str) -> int:
         pats = []
         for _ in range(PATTERNS_PER_GEN):
             alts = "|".join(word(rng.randint(4, 9)) for _ in range(rng.randint(20, 60)))
-            frame = " ".join(word(rng.randint(3, 7)).lower() for _ in range(rng.randint(3, 8)))
+            frame = " ".join(
+                word(rng.randint(3, 7)).lower() for _ in range(rng.randint(3, 8))
+            )
             pats.append(rf"(?P<who>[A-Z][a-z]+ [A-Z][a-z]+) {frame} (?P<item>{alts})\b")
         body = "import re\nPATTERNS = " + json.dumps(pats, indent=0) + "\n"
-        body += "COMPILED = None\n\ndef compiled():\n    global COMPILED\n    if COMPILED is None:\n        COMPILED = [re.compile(p) for p in PATTERNS]\n    return COMPILED\n"
+        body += (
+            "COMPILED = None\n\ndef compiled():\n    global COMPILED\n"
+            "    if COMPILED is None:\n"
+            "        COMPILED = [re.compile(p) for p in PATTERNS]\n"
+            "    return COMPILED\n"
+        )
         with open(os.path.join(pkg, "gen", f"gen{g}.py"), "w") as f:
             f.write(body)
         total += len(body)
@@ -86,8 +91,13 @@ if mode == "full":
     comp = [g.compiled() for g in gens]
     out["compile_s"] = time.perf_counter() - t
     rng = random.Random(7)
-    words = ["alpha","beta","gamma","delta","Kettlebury","club","reading","plays","keeps","at","the","moment"]
-    memory = [" ".join(rng.choice(words) for _ in range(14)) + " Signe Pickersgill is reading Chekhov at the moment." for _ in range(1500)]
+    words = "alpha beta gamma delta Kettlebury club reading plays keeps at the moment"
+    words = words.split()
+    fact = " Signe Pickersgill is reading Chekhov at the moment."
+    memory = [
+        " ".join(rng.choice(words) for _ in range(14)) + fact
+        for _ in range(1500)
+    ]
     t = time.perf_counter()
     hits = 0
     for p in comp[0]:
@@ -99,13 +109,19 @@ if mode == "full":
     for k in range(1000):
         mods[k % 24].TABLE.get("Nope")
     out["dict_lookup_1000_s"] = time.perf_counter() - t
-out["maxrss_mb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+unit = 1024 * 1024 if sys.platform == "darwin" else 1024
+out["maxrss_mb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / unit
 print(json.dumps(out))
 """
 
 
 def run(root: str, mode: str) -> dict:
-    out = subprocess.run([sys.executable, "-c", PROBE, root, mode], check=True, capture_output=True, text=True)
+    out = subprocess.run(
+        [sys.executable, "-c", PROBE, root, mode],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
     return json.loads(out.stdout)
 
 
@@ -116,9 +132,8 @@ def main(argv: list[str]) -> int:
         for d in dirs:
             if d == "__pycache__":
                 shutil.rmtree(os.path.join(dirpath, d))
-    baseline = run(root, "none") if False else None
     cold = run(root, "import")
-    warm = run(root, "full")
+    run(root, "full")  # first full run writes the .pyc cache
     warm2 = run(root, "full")
     res = {
         "py_bytes": size,

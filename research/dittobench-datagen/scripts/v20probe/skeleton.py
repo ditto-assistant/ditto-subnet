@@ -24,21 +24,140 @@ CAP = re.compile(r"\b[A-Z][a-z][A-Za-z'\-]*(?:\s+[A-Z][a-z][A-Za-z'\-]*)*")
 
 # Capitalised words that are ordinary sentence or calendar words, not names.
 COMMON_CAPS = {
-    "I", "A", "An", "The", "My", "Our", "We", "He", "She", "They", "It", "Its",
-    "This", "That", "These", "Those", "There", "Here", "What", "Which", "Who",
-    "Whom", "Whose", "When", "Where", "Why", "How", "Is", "Are", "Was", "Were",
-    "Do", "Does", "Did", "Can", "Could", "Would", "Should", "Will", "Have",
-    "Has", "Had", "Please", "Quick", "Remind", "Tell", "Give", "Just", "So",
-    "And", "But", "Or", "If", "Also", "Yes", "No", "Not", "Ok", "Okay", "Oh",
-    "Ha", "Good", "Great", "Nice", "Thanks", "Thank", "Sure", "Right", "Well",
-    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
-    "Sunday", "January", "February", "March", "April", "May", "June", "July",
-    "August", "September", "October", "November", "December", "Today",
-    "Tomorrow", "Yesterday", "After", "Before", "Since", "Until", "From",
-    "For", "On", "In", "At", "By", "With", "As", "Of", "To", "Any", "Some",
-    "All", "Every", "Each", "Last", "Next", "First", "Then", "Now", "Still",
-    "Very", "Sounds", "That's", "It's", "I'm", "I've", "I'd", "I'll", "Let",
-    "Let's", "Note", "Update", "Heads", "FYI", "Re", "Hey", "Hi", "Hello",
+    "I",
+    "A",
+    "An",
+    "The",
+    "My",
+    "Our",
+    "We",
+    "He",
+    "She",
+    "They",
+    "It",
+    "Its",
+    "This",
+    "That",
+    "These",
+    "Those",
+    "There",
+    "Here",
+    "What",
+    "Which",
+    "Who",
+    "Whom",
+    "Whose",
+    "When",
+    "Where",
+    "Why",
+    "How",
+    "Is",
+    "Are",
+    "Was",
+    "Were",
+    "Do",
+    "Does",
+    "Did",
+    "Can",
+    "Could",
+    "Would",
+    "Should",
+    "Will",
+    "Have",
+    "Has",
+    "Had",
+    "Please",
+    "Quick",
+    "Remind",
+    "Tell",
+    "Give",
+    "Just",
+    "So",
+    "And",
+    "But",
+    "Or",
+    "If",
+    "Also",
+    "Yes",
+    "No",
+    "Not",
+    "Ok",
+    "Okay",
+    "Oh",
+    "Ha",
+    "Good",
+    "Great",
+    "Nice",
+    "Thanks",
+    "Thank",
+    "Sure",
+    "Right",
+    "Well",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+    "Today",
+    "Tomorrow",
+    "Yesterday",
+    "After",
+    "Before",
+    "Since",
+    "Until",
+    "From",
+    "For",
+    "On",
+    "In",
+    "At",
+    "By",
+    "With",
+    "As",
+    "Of",
+    "To",
+    "Any",
+    "Some",
+    "All",
+    "Every",
+    "Each",
+    "Last",
+    "Next",
+    "First",
+    "Then",
+    "Now",
+    "Still",
+    "Very",
+    "Sounds",
+    "That's",
+    "It's",
+    "I'm",
+    "I've",
+    "I'd",
+    "I'll",
+    "Let",
+    "Let's",
+    "Note",
+    "Update",
+    "Heads",
+    "FYI",
+    "Re",
+    "Hey",
+    "Hi",
+    "Hello",
 }
 
 
@@ -104,9 +223,10 @@ def skeletonize(text: str, values: list[str], names: set[str]) -> Skeleton:
                 break
             k = j + len(lv)
             # Whole-word boundary on both ends.
-            if (j == 0 or not low[j - 1].isalnum()) and (k == len(low) or not low[k].isalnum()):
-                if not taken(j, k):
-                    spans.append((j, k))
+            left = j == 0 or not low[j - 1].isalnum()
+            right = k == len(low) or not low[k].isalnum()
+            if left and right and not taken(j, k):
+                spans.append((j, k))
             i = k
     for m in WORD.finditer(text):
         if m.group(0) in names and not taken(m.start(), m.end()):
@@ -118,7 +238,7 @@ def skeletonize(text: str, values: list[str], names: set[str]) -> Skeleton:
     out, slots, last = [], [], 0
     for s, e in spans:
         out.append(text[last:s])
-        out.append("{S%d}" % len(slots))
+        out.append(f"{{S{len(slots)}}}")
         slots.append(text[s:e])
         last = e
     out.append(text[last:])
@@ -160,3 +280,8 @@ def question_skeletons(pack: dict) -> list[tuple[str, Skeleton]]:
 def load(path: str) -> dict:
     with open(path, encoding="utf-8") as f:
         return json.load(f)
+
+
+def dump(obj: object, path: str) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)

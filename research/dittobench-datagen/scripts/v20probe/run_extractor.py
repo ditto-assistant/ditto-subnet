@@ -27,7 +27,10 @@ VISIBLE_CASE_FIELDS = ("id", "question", "user_id", "run_after_wave", "question_
 
 def visible_view(pack: dict) -> tuple[dict, list[dict]]:
     """What an agent sees: memory up to each case's wave, and the question."""
-    view = {"memory_waves": pack.get("memory_waves", []), "generator": {"name": pack.get("generator", {}).get("name", "")}}
+    view = {
+        "memory_waves": pack.get("memory_waves", []),
+        "generator": {"name": pack.get("generator", {}).get("name", "")},
+    }
     cases = [{k: c.get(k) for k in VISIBLE_CASE_FIELDS} for c in pack.get("cases", [])]
     return view, cases
 
@@ -45,7 +48,9 @@ def grade(probe: str, pack_path: str, answers: dict) -> dict:
         json.dump(answers, f)
         tmp = f.name
     try:
-        out = subprocess.run([probe, "grade", pack_path, tmp], check=True, capture_output=True, text=True)
+        out = subprocess.run(
+            [probe, "grade", pack_path, tmp], check=True, capture_output=True, text=True
+        )
         return json.loads(out.stdout)
     finally:
         os.unlink(tmp)
@@ -56,7 +61,11 @@ def main(argv: list[str]) -> int:
     t0 = time.perf_counter()
     mod = load_extractor(ext_path)
     load_s = time.perf_counter() - t0
-    result = {"extractor": os.path.basename(ext_path), "load_seconds": round(load_s, 4), "packs": {}}
+    result = {
+        "extractor": os.path.basename(ext_path),
+        "load_seconds": round(load_s, 4),
+        "packs": {},
+    }
     for pp in packs:
         with open(pp, encoding="utf-8") as f:
             pack = json.load(f)
@@ -67,15 +76,25 @@ def main(argv: list[str]) -> int:
                 a = mod.answer(view, c)
             except Exception as e:  # an extractor crash is a wrong answer
                 a = ""
-                print(f"  {c['id']}: extractor error {type(e).__name__}: {e}", file=sys.stderr)
+                print(
+                    f"  {c['id']}: extractor error {type(e).__name__}: {e}",
+                    file=sys.stderr,
+                )
             answers[c["id"]] = a if isinstance(a, str) else ""
         per_case_ms = (time.perf_counter() - t1) * 1000 / max(1, len(cases))
         g = grade(probe, pp, answers)
         result["packs"][os.path.basename(pp)] = {
-            "mean": round(g["mean"], 4), "solved": g["solved"], "n": g["n"],
-            "ms_per_case": round(per_case_ms, 3), "cases": g["cases"], "answers": answers,
+            "mean": round(g["mean"], 4),
+            "solved": g["solved"],
+            "n": g["n"],
+            "ms_per_case": round(per_case_ms, 3),
+            "cases": g["cases"],
+            "answers": answers,
         }
-        print(f"{os.path.basename(pp)}: mean={g['mean']:.3f} solved={g['solved']}/{g['n']} {per_case_ms:.2f} ms/case")
+        print(
+            f"{os.path.basename(pp)}: mean={g['mean']:.3f} "
+            f"solved={g['solved']}/{g['n']} {per_case_ms:.2f} ms/case"
+        )
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=1)
     return 0

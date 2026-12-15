@@ -18,8 +18,9 @@ fact; keep the entities"), under the secret season seed, and verified by the
 sampled equivalence audit in reverse (the decoy must NOT entail the fact).
 
 Usage:
-  python3 decoy.py SEED_HEX V20PROBE_BIN IN.json OUT.json [PER_CASE]            # place mode
-  python3 decoy.py SEED_HEX V20PROBE_BIN IN.json OUT.json PER_CASE POOLS.json [DECOYS.json]  # item mode
+  place mode: python3 decoy.py SEED_HEX V20PROBE_BIN IN.json OUT.json [PER_CASE]
+  item mode:  python3 decoy.py SEED_HEX V20PROBE_BIN IN.json OUT.json PER_CASE \
+                  POOLS.json [DECOYS.json]
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ import subprocess
 import sys
 
 import rewrite as rw
+import skeleton as sk
 
 FRAMES = [
     "{P} keeps meaning to try {V} {K} but has never actually been.",
@@ -44,6 +46,10 @@ FRAMES = [
     "If {V} {K} ever reopens, {P} might give it a try.",
 ]
 
+PLACE_KINDS = (
+    "Hall|Cafe|Shop|Bar|Alley|Room|Bookshop|Pizzeria|Club|Gym|Pub|Bakery|Market"
+    "|Cinema|Gallery|Library|Lane|Rink|Pool|House"
+)
 PERSON = re.compile(r"\b([A-Z][a-z]+ [A-Z][a-z]+)\b")
 
 # Item-preference decoys (kinlist-style "Which two X does P like now?").
@@ -59,7 +65,14 @@ ITEM_FRAMES = [
 ]
 
 
-def item_decoys(pack: dict, seed: bytes, pools: dict, per_case: int, templates: dict | None = None, tag: str = "") -> tuple[int, int]:
+def item_decoys(
+    pack: dict,
+    seed: bytes,
+    pools: dict,
+    per_case: int,
+    templates: dict | None = None,
+    tag: str = "",
+) -> tuple[int, int]:
     """Decoys whose value has the same type as the gold items.
 
     With ``templates`` ({"<tag>::<case id>": [frame, ...]}, frames holding
@@ -81,9 +94,19 @@ def item_decoys(pack: dict, seed: bytes, pools: dict, per_case: int, templates: 
         # before or after the real fact, so order carries no signal.
         last = min(int(c.get("run_after_wave") or 0), len(pack["memory_waves"]) - 1)
         for j in range(per_case):
-            h = hmac.new(seed, f"idecoy/{c['id']}/{j}".encode(), hashlib.sha256).digest()
-            if pool:  # gold is a kept (lower-case or pool) value: decoy from the same pool
-                fresh = [v for v in pool if v not in text and v not in c.get("distractor_answers", []) and v not in items]
+            h = hmac.new(
+                seed, f"idecoy/{c['id']}/{j}".encode(), hashlib.sha256
+            ).digest()
+            if (
+                pool
+            ):  # gold is a kept (lower-case or pool) value: decoy from the same pool
+                fresh = [
+                    v
+                    for v in pool
+                    if v not in text
+                    and v not in c.get("distractor_answers", [])
+                    and v not in items
+                ]
                 if not fresh:
                     continue
                 value = fresh[int.from_bytes(h[2:6], "big") % len(fresh)]
@@ -92,12 +115,21 @@ def item_decoys(pack: dict, seed: bytes, pools: dict, per_case: int, templates: 
             wave = pack["memory_waves"][h[3] % (last + 1)]
             anchor = wave["pairs"][h[1] % len(wave["pairs"])]
             frames = (templates or {}).get(f"{tag}::{c['id']}") or ITEM_FRAMES
-            frame = frames[j % len(frames)] if templates and f"{tag}::{c['id']}" in templates else frames[h[0] % len(frames)]
+            frame = (
+                frames[j % len(frames)]
+                if templates and f"{tag}::{c['id']}" in templates
+                else frames[h[0] % len(frames)]
+            )
             pid += 1
-            wave["pairs"].append({
-                "pair_id": f"dy{pid:04d}", "session_id": anchor["session_id"], "timestamp": anchor["timestamp"],
-                "prompt": frame.replace("{P}", names[0]).replace("{V}", value), "response": "Noted.",
-            })
+            wave["pairs"].append(
+                {
+                    "pair_id": f"dy{pid:04d}",
+                    "session_id": anchor["session_id"],
+                    "timestamp": anchor["timestamp"],
+                    "prompt": frame.replace("{P}", names[0]).replace("{V}", value),
+                    "response": "Noted.",
+                }
+            )
             c["distractor_answers"] = list(c.get("distractor_answers") or []) + [value]
             text += " " + value
             added += 1
@@ -108,11 +140,10 @@ def kinds_in(pack: dict) -> list[str]:
     """Capitalised place kinds as records write them ("Snooker Hall")."""
     text = " ".join(p["prompt"] for w in pack["memory_waves"] for p in w["pairs"])
     out = set()
-    for c in pack["cases"]:
-        q = c["question"].lower()
-        for m in re.finditer(r"\b([a-z]+(?: [a-z]+)?) ?(?:halls|cafes|shops|bars|alleys|rooms|bookshops|pizzerias|clubs|gyms|pubs|bakeries|markets|cinemas|galleries|libraries)\b", q):
-            pass
-    for m in re.finditer(r"\b[A-Z][a-z]+ ((?:[A-Z][a-z]+ )?(?:Hall|Cafe|Shop|Bar|Alley|Room|Bookshop|Pizzeria|Club|Gym|Pub|Bakery|Market|Cinema|Gallery|Library|Lane|Rink|Pool|House))\b", text):
+    for m in re.finditer(
+        r"\b[A-Z][a-z]+ ((?:[A-Z][a-z]+ )?(?:" + PLACE_KINDS + r"))\b",
+        text,
+    ):
         out.add(m.group(1))
     return sorted(out)
 
@@ -122,19 +153,20 @@ def case_kind(question: str, kinds: list[str]) -> str | None:
     best = None
     for k in kinds:
         kl = k.lower()
-        if kl in q or kl + "s" in q or kl.rstrip("y") + "ies" in q:
-            if best is None or len(k) > len(best):
-                best = k
+        named = kl in q or kl + "s" in q or kl.rstrip("y") + "ies" in q
+        if named and (best is None or len(k) > len(best)):
+            best = k
     return best
 
 
 def main(argv: list[str]) -> int:
     seed, probe, inp, out = bytes.fromhex(argv[1]), argv[2], argv[3], argv[4]
     per_case = int(argv[5]) if len(argv) > 5 else 2
-    pack = json.load(open(inp, encoding="utf-8"))
-    if len(argv) > 6:  # item mode: POOLS.json (category -> values from the public source)
-        pools = json.load(open(argv[6], encoding="utf-8"))
-        templates = json.load(open(argv[7], encoding="utf-8")) if len(argv) > 7 else None
+    pack = sk.load(inp)
+    if len(argv) > 6:
+        # item mode: POOLS.json (category -> values from the public source)
+        pools = sk.load(argv[6])
+        templates = sk.load(argv[7]) if len(argv) > 7 else None
         tag = inp.rsplit("/", 1)[-1].split(".")[0]
         n_added, skipped = item_decoys(pack, seed, pools, per_case, templates, tag)
         return finish(pack, probe, out, n_added, skipped)
@@ -162,13 +194,15 @@ def main(argv: list[str]) -> int:
             pairs = pack["memory_waves"][h[3] % (last + 1)]["pairs"]
             anchor = pairs[h[1] % len(pairs)]
             pid += 1
-            pairs.append({
-                "pair_id": f"dz{pid:04d}",
-                "session_id": anchor["session_id"],
-                "timestamp": anchor["timestamp"],
-                "prompt": frame.format(P=person, V=value, K=kind),
-                "response": "Noted.",
-            })
+            pairs.append(
+                {
+                    "pair_id": f"dz{pid:04d}",
+                    "session_id": anchor["session_id"],
+                    "timestamp": anchor["timestamp"],
+                    "prompt": frame.format(P=person, V=value, K=kind),
+                    "response": "Noted.",
+                }
+            )
             # The decoy value is a distractor of this case: answering it is
             # wrong, and the grader only penalises declared distractors.
             c.setdefault("distractor_answers", [])
@@ -180,13 +214,27 @@ def main(argv: list[str]) -> int:
 def finish(pack: dict, probe: str, out: str, n_added: int, skipped: int) -> int:
     for w in pack["memory_waves"]:
         w["pairs"].sort(key=lambda p: (p["timestamp"], p["pair_id"]))
-    json.dump(pack, open(out, "w", encoding="utf-8"), ensure_ascii=False)
-    rep = json.loads(subprocess.run([probe, "validate", out], check=True, capture_output=True, text=True).stdout)
+    sk.dump(pack, out)
+    rep = json.loads(
+        subprocess.run(
+            [probe, "validate", out], check=True, capture_output=True, text=True
+        ).stdout
+    )
     bad = set(rep.get("bad_cases") or [])
     if bad:
         pack["cases"] = [c for c in pack["cases"] if c["id"] not in bad]
-        json.dump(pack, open(out, "w", encoding="utf-8"), ensure_ascii=False)
-    print(json.dumps({"decoys": n_added, "cases_without_frame": skipped, "issue_rules": rep.get("issue_rules"), "dropped": len(bad), "cases_after": len(pack["cases"])}))
+        sk.dump(pack, out)
+    print(
+        json.dumps(
+            {
+                "decoys": n_added,
+                "cases_without_frame": skipped,
+                "issue_rules": rep.get("issue_rules"),
+                "dropped": len(bad),
+                "cases_after": len(pack["cases"]),
+            }
+        )
+    )
     return 0
 
 

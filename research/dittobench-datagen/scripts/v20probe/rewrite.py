@@ -22,7 +22,8 @@ pack predicts the surface an agent sees. It never sees or edits a value:
 
 Usage:
   python3 rewrite.py skeletons OUT.json PACK.json [...]
-  python3 rewrite.py apply SEED_HEX BANK.json V20PROBE_BIN PACK.json OUT_PACK.json REPORT.json
+  python3 rewrite.py apply SEED_HEX BANK.json V20PROBE_BIN PACK.json \
+      OUT_PACK.json REPORT.json
 """
 
 from __future__ import annotations
@@ -45,11 +46,27 @@ SLOT = re.compile(r"\{S\d+\}")
 # validator and the sampled LLM equivalence audit.
 CUES = {
     # Polarity: a flip here inverts the fact. "without exception" is not one.
-    "neg": re.compile(r"\b(not|no|never|none|nobody|nothing|cannot)\b|n't\b|\bwithout(?! (exception|fail))\b", re.I),
+    "neg": re.compile(
+        r"\b(not|no|never|none|nobody|nothing|cannot)\b|n't\b"
+        r"|\bwithout(?! (exception|fail))\b",
+        re.I,
+    ),
     # State change: the words that decide which of two values is current.
-    "change": re.compile(r"\b(no longer|any ?more|used to|stopped|quit|gave up|given up|switched|from now on|instead|replac\w*|took over|taken over|handed (over|on)|reissued|reshuffled|redid|in effect)\b", re.I),
-    "before": re.compile(r"\b(before|earlier|prior|until|till|ahead of|in advance|by the time|first)\b", re.I),
-    "after": re.compile(r"\b(?<!looking )(?<!look )(?<!looks )(after|later|since|then|latest|last|most recent|following|afterwards?|subsequently|went on to|once)\b", re.I),
+    "change": re.compile(
+        r"\b(no longer|any ?more|used to|stopped|quit|gave up|given up|switched"
+        r"|from now on|instead|replac\w*|took over|taken over|handed (over|on)"
+        r"|reissued|reshuffled|redid|in effect)\b",
+        re.I,
+    ),
+    "before": re.compile(
+        r"\b(before|earlier|prior|until|till|ahead of|in advance|by the time|first)\b",
+        re.I,
+    ),
+    "after": re.compile(
+        r"\b(?<!looking )(?<!look )(?<!looks )(after|later|since|then|latest"
+        r"|last|most recent|following|afterwards?|subsequently|went on to|once)\b",
+        re.I,
+    ),
 }
 
 
@@ -59,7 +76,9 @@ def cue_profile(text: str) -> dict[str, bool]:
 
 def check_paraphrase(orig: str, para: str) -> str | None:
     """Return a failure reason or None when the paraphrase is structurally safe."""
-    if collections.Counter(SLOT.findall(orig)) != collections.Counter(SLOT.findall(para)):
+    if collections.Counter(SLOT.findall(orig)) != collections.Counter(
+        SLOT.findall(para)
+    ):
         return "slots"
     a, b = cue_profile(orig), cue_profile(para)
     for k in ("neg",):
@@ -88,8 +107,8 @@ def kept_tokens(text: str) -> set[str]:
     t = SLOT.sub("x", text)
     out = set(QUOTED.findall(t))
     for m in MIDCAP.finditer(t):
-        prev = t[:m.start()].rstrip()
-        if not prev or prev[-1] in ".!?:\"(":
+        prev = t[: m.start()].rstrip()
+        if not prev or prev[-1] in '.!?:"(':
             continue
         if m.group(0) not in sk.COMMON_CAPS:
             out.add(m.group(0))
@@ -101,7 +120,28 @@ def hpick(seed: bytes, label: str, n: int) -> int:
     return int.from_bytes(d[:8], "big") % n
 
 
-SYL_A = ["ka", "lo", "ve", "ri", "sa", "mo", "te", "nu", "da", "fi", "zo", "pe", "ha", "gu", "ly", "wen", "tor", "mar", "bel", "cas"]
+SYL_A = [
+    "ka",
+    "lo",
+    "ve",
+    "ri",
+    "sa",
+    "mo",
+    "te",
+    "nu",
+    "da",
+    "fi",
+    "zo",
+    "pe",
+    "ha",
+    "gu",
+    "ly",
+    "wen",
+    "tor",
+    "mar",
+    "bel",
+    "cas",
+]
 SYL_B = ["n", "r", "l", "s", "th", "x", "v", "m", "sk", "nd", "rk", "lt", ""]
 
 
@@ -111,7 +151,10 @@ def pseudo_name(seed: bytes, i: int, taken: set[str]) -> str:
     while True:
         h = hmac.new(seed, f"name/{i}/{k}".encode(), hashlib.sha256).digest()
         n = 2 + h[0] % 2
-        s = "".join(SYL_A[h[1 + j] % len(SYL_A)] for j in range(n)) + SYL_B[h[5] % len(SYL_B)]
+        s = (
+            "".join(SYL_A[h[1 + j] % len(SYL_A)] for j in range(n))
+            + SYL_B[h[5] % len(SYL_B)]
+        )
         s = s.capitalize()
         if s not in taken and len(s) >= 4:
             taken.add(s)
@@ -139,8 +182,12 @@ def rename_map(pack: dict, seed: bytes) -> dict[str, str]:
     # cut the link between the question and its records, so it is kept.
     vocab = lowercase_vocab(pack)
     names = sorted(
-        n for n in sk.pack_names(pack)
-        if not ({n.lower(), n.lower() + "s", n.lower() + "es", n.lower().rstrip("s")} & vocab)
+        n
+        for n in sk.pack_names(pack)
+        if not (
+            {n.lower(), n.lower() + "s", n.lower() + "es", n.lower().rstrip("s")}
+            & vocab
+        )
     )
     taken = set(sk.pack_names(pack))
     out = {}
@@ -155,7 +202,14 @@ def apply_rename(text: str, mapping: dict[str, str], rx: re.Pattern | None) -> s
     return rx.sub(lambda m: mapping[m.group(0)], text)
 
 
-def realize(text: str, values: list[str], names: set[str], bank: dict[str, list[str]], seed: bytes, stats: collections.Counter) -> str:
+def realize(
+    text: str,
+    values: list[str],
+    names: set[str],
+    bank: dict[str, list[str]],
+    seed: bytes,
+    stats: collections.Counter,
+) -> str:
     s = sk.skeletonize(text, values, names)
     variants = bank.get(s.text)
     if not variants:
@@ -168,6 +222,11 @@ def realize(text: str, values: list[str], names: set[str], bank: dict[str, list[
         return text
     stats["rewritten"] += 1
     return SLOT.sub(lambda m: s.slots[int(m.group(0)[2:-1])], para)
+
+
+def file_sha256(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 def cmd_skeletons(out_path: str, paths: list[str]) -> int:
@@ -187,7 +246,14 @@ def cmd_skeletons(out_path: str, paths: list[str]) -> int:
     return 0
 
 
-def cmd_apply(seed_hex: str, bank_path: str, probe: str, in_path: str, out_path: str, report_path: str) -> int:
+def cmd_apply(
+    seed_hex: str,
+    bank_path: str,
+    probe: str,
+    in_path: str,
+    out_path: str,
+    report_path: str,
+) -> int:
     seed = bytes.fromhex(seed_hex)
     pack = sk.load(in_path)
     with open(bank_path, encoding="utf-8") as f:
@@ -201,11 +267,21 @@ def cmd_apply(seed_hex: str, bank_path: str, probe: str, in_path: str, out_path:
         for p in w["pairs"]:
             p["prompt"] = realize(p["prompt"], vals, names, bank, seed, stats)
     for c in pack["cases"]:
-        c["question"] = realize(c["question"], sk.graded_values(c), names, bank, seed, stats)
+        c["question"] = realize(
+            c["question"], sk.graded_values(c), names, bank, seed, stats
+        )
 
     # 3. Seeded rename, consistently over every text field.
     mapping = rename_map(pack, seed)
-    rx = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(mapping, key=len, reverse=True)) + r")\b") if mapping else None
+    rx = (
+        re.compile(
+            r"\b("
+            + "|".join(re.escape(n) for n in sorted(mapping, key=len, reverse=True))
+            + r")\b"
+        )
+        if mapping
+        else None
+    )
     for w in pack["memory_waves"]:
         for p in w["pairs"]:
             p["prompt"] = apply_rename(p["prompt"], mapping, rx)
@@ -221,26 +297,56 @@ def cmd_apply(seed_hex: str, bank_path: str, probe: str, in_path: str, out_path:
     # 4. Production validator; drop any case with an issue.
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(pack, f, ensure_ascii=False)
-    rep = json.loads(subprocess.run([probe, "validate", out_path], check=True, capture_output=True, text=True).stdout)
+    rep = json.loads(
+        subprocess.run(
+            [probe, "validate", out_path], check=True, capture_output=True, text=True
+        ).stdout
+    )
     bad = set(rep.get("bad_cases") or [])
     n0 = len(pack["cases"])
     if bad:
         pack["cases"] = [c for c in pack["cases"] if c["id"] not in bad]
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(pack, f, ensure_ascii=False)
-        rep2 = json.loads(subprocess.run([probe, "validate", out_path], check=True, capture_output=True, text=True).stdout)
+        rep2 = json.loads(
+            subprocess.run(
+                [probe, "validate", out_path],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
     else:
         rep2 = rep
     report = {
-        "input": in_path, "renamed_names": len(mapping), "realize": dict(stats),
-        "validator_issue_rules": rep.get("issue_rules"), "dropped_cases": sorted(bad),
-        "cases_before": n0, "cases_after": len(pack["cases"]),
-        "valid_after_drop": rep2.get("valid"), "residual_issue_rules": rep2.get("issue_rules"),
-        "sha256": hashlib.sha256(open(out_path, "rb").read()).hexdigest(),
+        "input": in_path,
+        "renamed_names": len(mapping),
+        "realize": dict(stats),
+        "validator_issue_rules": rep.get("issue_rules"),
+        "dropped_cases": sorted(bad),
+        "cases_before": n0,
+        "cases_after": len(pack["cases"]),
+        "valid_after_drop": rep2.get("valid"),
+        "residual_issue_rules": rep2.get("issue_rules"),
+        "sha256": file_sha256(out_path),
     }
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=1)
-    print(json.dumps({k: report[k] for k in ("realize", "renamed_names", "cases_before", "cases_after", "valid_after_drop", "validator_issue_rules")}))
+    print(
+        json.dumps(
+            {
+                k: report[k]
+                for k in (
+                    "realize",
+                    "renamed_names",
+                    "cases_before",
+                    "cases_after",
+                    "valid_after_drop",
+                    "validator_issue_rules",
+                )
+            }
+        )
+    )
     return 0
 
 
