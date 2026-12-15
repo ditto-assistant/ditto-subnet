@@ -55,6 +55,7 @@ Also here: the reproduce pins a revealed slice needs (the
 from __future__ import annotations
 
 import bisect
+import functools
 import logging
 import time
 from dataclasses import dataclass
@@ -740,6 +741,14 @@ async def _replay_first_paid(
         i = bisect.bisect_right(stamps, at)
         return max(column.scored_at, stamps[i - 1]) if i else column.scored_at
 
+    def owner_rounds(owner_ids: list[UUID], at: datetime) -> list[int]:
+        """Every round an owner had a scored column in by ``at``."""
+        return [
+            column.round_index
+            for sid in owner_ids
+            for column in columns[sid][: bisect.bisect_right(column_times[sid], at)]
+        ]
+
     paid: dict[UUID, FirstPaid] = {}
     for at in pins:
         i = bisect.bisect_right(revision_times, at)
@@ -774,11 +783,7 @@ async def _replay_first_paid(
             if not grace.paid_at(
                 sub,
                 round_index=column.round_index,
-                owner_rounds=lambda ids=owner_ids, at=at: [
-                    c.round_index
-                    for sid in ids
-                    for c in columns[sid][: bisect.bisect_right(column_times[sid], at)]
-                ],
+                owner_rounds=functools.partial(owner_rounds, owner_ids, at),
                 at=at,
                 since=since,
             ):
