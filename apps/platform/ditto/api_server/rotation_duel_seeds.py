@@ -94,7 +94,7 @@ def rotation_seed_index(
     return ordered.index(validator_hotkey) % max(1, int(count))
 
 
-async def _season_anchor(
+async def current_season_anchor(
     session: AsyncSession, *, bench_version: int
 ) -> ConfirmationSeedAnchor | None:
     """The current season's first (family-defining) anchor row, if any."""
@@ -141,7 +141,7 @@ async def defer_for_season_anchor(
         now = now.replace(tzinfo=opened.tzinfo)
     if now - opened >= ROTATION_ANCHOR_GRACE:
         return False
-    anchor = await _season_anchor(session, bench_version=bench_version)
+    anchor = await current_season_anchor(session, bench_version=bench_version)
     return anchor is None or anchor.anchor_block_hash is None
 
 
@@ -174,7 +174,7 @@ async def assign_rotation_seed(
         and protocol_version >= CROWN_DUEL_PROTOCOL
         and count is not None
     ):
-        anchor = await _season_anchor(session, bench_version=version)
+        anchor = await current_season_anchor(session, bench_version=version)
         if anchor is not None and anchor.anchor_block_hash is not None:
             seeds = season_duel_seeds(
                 anchor.champion_agent_id,
@@ -336,7 +336,7 @@ async def agents_with_pending_rotation(
         )
     )
     wanted = str(season_id)
-    anchor = await _season_anchor(session, bench_version=bench_version)
+    anchor = await current_season_anchor(session, bench_version=bench_version)
     anchor_pinned = anchor is not None and anchor.anchor_block_hash is not None
     pending: set[UUID] = set()
     for entry in latest:

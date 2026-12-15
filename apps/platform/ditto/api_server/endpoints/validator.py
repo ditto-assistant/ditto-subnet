@@ -3537,6 +3537,16 @@ async def request_job(
     # the boards above. It is stamped only onto a ticket minted in this poll; a
     # resumed live ticket keeps the deadline it was issued with.
     ticket_ttl = await resolve_scoring_ticket_ttl(request.app.state)
+    # Season duels: elect and pin the open season's duel anchor here, before
+    # the dispatch transaction, so rotation re-scores land on shared duel seeds
+    # even while every slot is busy with them (throttled; never raises).
+    await _bootstrap_season_duel_anchor(
+        session,
+        chain,
+        settings=await _continual_settings(request),
+        efficiency_config=efficiency_config,
+        now=now,
+    )
 
     job: JobResponse | None = None
     # Entered before the transaction so it exits after the commit that releases
@@ -5786,6 +5796,114 @@ async def _lock_top5_fairness(session: AsyncSession) -> None:
                 )
             )
         )
+
+
+_SEASON_ANCHOR_BOOTSTRAP_INTERVAL_SECONDS = 15.0
+"""Most often one Platform process checks the open season's duel anchor from
+the canonical job poll. Once pinned the check is one indexed read."""
+
+_season_anchor_bootstrap_checked_at = 0.0
+
+
+async def _bootstrap_season_duel_anchor(
+    session: AsyncSession,
+    chain: ChainClient,
+    *,
+    settings: ContinualRetestSettings,
+    efficiency_config: EfficiencyBonusConfig | None,
+    now: datetime,
+) -> None:
+    """Create and pin the open season's duel anchor from the canonical poll.
+
+    The anchor used to be created only by a top-five lane claim, and
+    validators poll that lane only after a canonical sweep. At a season
+    rotation every scored agent is re-scored, so the sweep stays busy for
+    hours. With no anchor, rotation re-scores then fell back to canonical
+    seeds after :data:`~ditto.api_server.rotation_duel_seeds.ROTATION_ANCHOR_GRACE`.
+    That left the whole season without shared duel evidence until the lane
+    finally ran (season 26279 on 2026-12-15: anchor 1h53m after the open).
+
+    This elects the anchor exactly as the lane claim does: the public-board
+    champion under the fairness lock, through ``season_duel_anchor_champion``
+    and ``resolve_reign_seed_anchor``. It then pins the anchor from a
+    finalized hash read outside any write transaction. It never raises: the
+    lane claim remains the fallback.
+    """
+    global _season_anchor_bootstrap_checked_at
+    clock = time.monotonic()
+    if clock - _season_anchor_bootstrap_checked_at < (
+        _SEASON_ANCHOR_BOOTSTRAP_INTERVAL_SECONDS
+    ):
+        return
+    _season_anchor_bootstrap_checked_at = clock
+    from ditto.api_server.dueling_seasons import open_season
+    from ditto.api_server.rotation_duel_seeds import current_season_anchor
+
+    try:
+        async with session.begin():
+            version = await active_bench_version(session)
+            if version is None or not rotation_seeds_active(
+                settings, bench_version=version
+            ):
+                return
+            season = await open_season(session, version)
+            if season is None or season.shadow:
+                return
+            anchor = await current_season_anchor(session, bench_version=version)
+            if anchor is not None and anchor.anchor_block_hash is not None:
+                return
+        block = await chain.get_latest_block()
+        finalized = await prefetch_finalized_anchor_hashes(
+            session, chain, latest_block=block.number
+        )
+        async with session.begin():
+            await _lock_top5_fairness(session)
+            anchor = await current_season_anchor(session, bench_version=version)
+            if anchor is not None:
+                champion_agent_id = anchor.champion_agent_id
+            else:
+                snapshot = await _current_koth_entries(
+                    session,
+                    canonical_version=version,
+                    wave_membership=settings.wave_membership,
+                    efficiency_config=efficiency_config,
+                    now=now,
+                )
+                emission, wave, members, _ = await _current_retest_cohort(
+                    session,
+                    canonical_version=version,
+                    settings=settings,
+                    efficiency_config=efficiency_config,
+                    now=now,
+                    snapshot=snapshot,
+                )
+                # The lane claim's champion rule, verbatim.
+                leader = wave or emission or members
+                if not leader:
+                    return
+                champion_agent_id = await season_duel_anchor_champion(
+                    session,
+                    bench_version=version,
+                    champion_agent_id=leader[0].agent_id,
+                )
+            resolved = await resolve_reign_seed_anchor(
+                session,
+                champion_agent_id=champion_agent_id,
+                bench_version=version,
+                ready_block=block.number,
+                now=now,
+                finalized_hashes=finalized,
+            )
+        if resolved is not None:
+            logger.info(
+                "season duel anchor bootstrap season=%s champion=%s block=%d pinned=%s",
+                season.season_index,
+                resolved.champion_agent_id,
+                resolved.anchor_block,
+                resolved.pinned,
+            )
+    except Exception:  # noqa: BLE001 - the job poll must never fail on this
+        logger.exception("season duel anchor bootstrap failed")
 
 
 async def _void_rerun_debts(
