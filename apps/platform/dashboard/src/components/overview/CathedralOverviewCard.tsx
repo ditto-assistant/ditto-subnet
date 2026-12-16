@@ -64,9 +64,7 @@ export function CathedralOverviewCard(): JSX.Element {
                 {view().shadow_agents_compared})
               </span>
             </Show>
-            <Show when={view().last_verified_at}>
-              {(ts) => <span>last {relTime(ts())}</span>}
-            </Show>
+            <Show when={view().last_verified_at}>{(ts) => <span>last {relTime(ts())}</span>}</Show>
           </div>
         </section>
       )}

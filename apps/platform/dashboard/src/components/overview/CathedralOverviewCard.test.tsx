@@ -12,9 +12,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-function makeStatus(
-  overrides: Partial<PublicCathedralEvalStatus> = {},
-): PublicCathedralEvalStatus {
+function makeStatus(overrides: Partial<PublicCathedralEvalStatus> = {}): PublicCathedralEvalStatus {
   return {
     mode: "off",
     verified_count: 0,
