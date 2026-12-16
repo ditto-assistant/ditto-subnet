@@ -512,8 +512,8 @@ def test_lease_bundle_hash_covers_private_fields() -> None:
 @pytest.mark.asyncio
 async def test_failed_runtime_start_still_calls_stop(tmp_path: Path) -> None:
     class FailingStartRuntime(FakeRuntime):
-        async def start(self, env: dict[str, str]) -> None:
-            self.env = env
+        async def start(self, env: Mapping[str, str]) -> None:
+            self.env = dict(env)
             raise cathedral_room.ValidatorInfrastructureError(
                 "scorer container start answered HTTP 500"
             )
