@@ -406,7 +406,27 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # Cathedral runner tickets exist only for their rooms' inference grants.
+    # Refuse downgrade while any Cathedral room has an active lease or live
+    # runner ticket, rather than deleting rows backing an active inference grant.
+    conn = op.get_bind()
+    active_tickets = conn.execute(
+        sa.text(
+            "SELECT COUNT(*) FROM validator_tickets "
+            "WHERE purpose = 'cathedral_eval' AND status = 'issued'"
+        )
+    ).scalar_one()
+    active_leases = conn.execute(
+        sa.text(
+            "SELECT COUNT(*) FROM cathedral_eval_leases "
+            "WHERE status IN ('issued', 'running')"
+        )
+    ).scalar_one()
+    if active_tickets or active_leases:
+        raise RuntimeError(
+            "Refusing Cathedral eval downgrade while "
+            f"{active_leases} active lease(s) and {active_tickets} issued "
+            "cathedral_eval ticket(s) remain; drain and close them first."
+        )
     op.execute("DELETE FROM validator_tickets WHERE purpose = 'cathedral_eval'")
     op.drop_constraint(
         "validator_tickets_purpose_valid", "validator_tickets", type_="check"

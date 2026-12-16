@@ -38,6 +38,7 @@ from ditto.chain.models import NeuronInfo
 from ditto.db.models import (
     Agent,
     CathedralEvalAttestation,
+    CathedralEvalLease,
     CathedralEvalSettingsAudit,
     InferenceGrant,
     InferenceProviderRoute,
@@ -720,14 +721,14 @@ async def test_rejected_bundles_are_stored_with_their_code(
             env, lease, statement_edit=lambda s: s.update(dataset_sha256="dd" * 32)
         )
     else:
-        # The room was deleted after the lease deadline (plus skew).
+        # The room was deleted after the lease deadline (plus skew), even
+        # if submitted before the server clock crosses the deadline.
         late = lease["deadline"] + 3600
 
         def _late(receipts: list[dict[str, Any]]) -> None:
             receipts[-1]["issued_at"] = late
 
         bundle = bundle_for(env, lease, receipts_edit=_late)
-        env.clock.now = datetime.fromtimestamp(late + 60, UTC)
     response = await env.submit(lease["lease_id"], bundle)
     assert response.status_code == 200, response.text
     body = response.json()
@@ -901,3 +902,99 @@ def test_replicate_seed_is_stable_and_distinct() -> None:
     assert lane.replicate_seed(agent, BENCH, 0) == lane.replicate_seed(agent, BENCH, 0)
     assert all(0 <= seed < 2**62 for seed in seeds)
     assert lane.replicate_median_micros([3, 1, 2]) == 2
+
+
+async def test_late_submission_after_deadline_returns_409(env: Env) -> None:
+    await env.agent_with_ticket()
+    assert (await env.settings()).status_code == 200
+    lease = (await _issued(env))["lease"]
+    bundle = bundle_for(env, lease)
+    # Advance the server clock past the lease deadline without running an expiry sweep.
+    env.clock.now = datetime.fromtimestamp(lease["deadline"] + 1, UTC)
+    response = await env.submit(lease["lease_id"], bundle)
+    assert response.status_code == 409, response.text
+    async with env.maker() as session:
+        assert await session.scalar(select(CathedralEvalAttestation)) is None
+
+
+async def test_close_runner_ticket_revokes_grant_after_ticket_expired(env: Env) -> None:
+    await env.agent_with_ticket()
+    assert (await env.settings()).status_code == 200
+    issued = await _issued(env)
+    lease_id = issued["lease"]["lease_id"]
+    async with env.maker() as session, session.begin():
+        row = await session.get(CathedralEvalLease, lease_id)
+        assert row is not None
+        ticket = await session.get(
+            ValidatorTicket,
+            (row.agent_id, row.bench_version, row.runner_hotkey),
+        )
+        assert ticket is not None
+        # Simulate expire_overdue_tickets marking the ticket EXPIRED first.
+        ticket.status = TicketStatus.EXPIRED
+    failed = await env.client.post(
+        f"/api/v1/cathedral-eval/leases/{lease_id}/failure",
+        headers=_WORKER,
+        json={"code": "cathedral_unavailable", "detail": "room died"},
+    )
+    assert failed.status_code == 200, failed.text
+    async with env.maker() as session:
+        row = await session.get(CathedralEvalLease, lease_id)
+        assert row is not None and row.grant_id is not None
+        grant = await session.get(InferenceGrant, row.grant_id)
+        assert grant is not None
+        assert grant.status == "revoked"
+
+
+async def test_failed_grant_activation_does_not_mark_lease_running(env: Env) -> None:
+    await env.agent_with_ticket()
+    assert (await env.settings()).status_code == 200
+    issued = await _issued(env)
+    lease_id = issued["lease"]["lease_id"]
+    room_input = json.loads(base64.b64decode(issued["room_input_b64"]))
+    token = room_input["inference_exchange"]["token"]
+    # Revoke the grant first so activate_inference_grant returns None.
+    async with env.maker() as session, session.begin():
+        row = await session.get(CathedralEvalLease, lease_id)
+        assert row is not None and row.grant_id is not None
+        grant = await session.get(InferenceGrant, row.grant_id)
+        assert grant is not None
+        grant.status = "revoked"
+    resp = await env.client.post(
+        f"/api/v1/cathedral-eval/leases/{lease_id}/inference/exchange",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "lease_id": lease_id,
+            "grant_id": room_input["job"]["inference"]["grant_id"],
+            "broker_public_key": "A" * 43,
+            "nonce": "11" * 16,
+            "requested_at": int(env.clock.now.timestamp()),
+        },
+    )
+    assert resp.status_code == 409, resp.text
+    async with env.maker() as session:
+        row = await session.get(CathedralEvalLease, lease_id)
+        assert row is not None
+        assert row.status == "issued"
+
+
+async def test_shadow_pairs_excludes_records_older_than_lookback(env: Env) -> None:
+    agent_id = await env.agent_with_ticket()
+    await env.scores(agent_id, [0.50])
+    assert (await env.settings()).status_code == 200
+    lease = (await _issued(env))["lease"]
+    env.clock.now = T0 + timedelta(hours=1)
+    assert (
+        await env.submit(lease["lease_id"], bundle_for(env, lease))
+    ).status_code == 200
+    async with env.maker() as session:
+        att = await session.scalar(select(CathedralEvalAttestation))
+        assert att is not None
+        assert len(await lane.shadow_pairs(session, now=att.created_at)) == 1
+        assert (
+            await lane.shadow_pairs(
+                session,
+                now=att.created_at + lane.SHADOW_LOOKBACK + timedelta(seconds=1),
+            )
+            == []
+        )

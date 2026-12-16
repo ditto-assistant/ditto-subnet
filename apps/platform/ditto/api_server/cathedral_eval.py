@@ -596,10 +596,11 @@ async def close_runner_ticket(
         (lease.agent_id, lease.bench_version, lease.runner_hotkey),
         with_for_update=True,
     )
-    if ticket is None or ticket.status != TicketStatus.ISSUED:
+    if ticket is None:
         return
     await revoke_ticket_inference(session, ticket=ticket, now=now)
-    ticket.status = TicketStatus.EXPIRED
+    if ticket.status == TicketStatus.ISSUED:
+        ticket.status = TicketStatus.EXPIRED
 
 
 async def expire_overdue(session: AsyncSession, now: datetime) -> None:
@@ -751,6 +752,8 @@ async def ingest_result(
         raise HTTPException(409, f"lease already has a result: {prior}")
     if lease.status not in ACTIVE_STATUSES:
         raise HTTPException(409, f"lease is {lease.status}; it takes no result")
+    if lease.deadline <= int(now.timestamp()):
+        raise HTTPException(409, "lease deadline passed; it takes no result")
     digest = bundle_sha256(bundle)
     # Platform half of step 8: has any *other* stored attestation already
     # spent this nonce? (Leases hold unique nonces, so this is a backstop.)
@@ -1006,8 +1009,15 @@ def shadow_summary(
     )
 
 
-async def shadow_pairs(session: AsyncSession) -> list[ShadowPair]:
-    """Latest verified shadow attestation per agent paired with validator scores."""
+async def shadow_pairs(
+    session: AsyncSession, *, now: datetime | None = None
+) -> list[ShadowPair]:
+    """Latest verified shadow attestation per agent paired with validator scores.
+
+    Bounded to ``SHADOW_LOOKBACK`` so public and admin status endpoints do not
+    scan unbounded historical shadow attestations on every request.
+    """
+    cutoff = (now or datetime.now(UTC)) - SHADOW_LOOKBACK
     attested = (
         await session.execute(
             select(
@@ -1020,6 +1030,7 @@ async def shadow_pairs(session: AsyncSession) -> list[ShadowPair]:
                 CathedralEvalAttestation.platform_verdict == "verified",
                 CathedralEvalAttestation.purpose == "shadow",
                 CathedralEvalAttestation.composite_micros.is_not(None),
+                CathedralEvalAttestation.created_at >= cutoff,
             )
             .order_by(CathedralEvalAttestation.id.desc())
         )

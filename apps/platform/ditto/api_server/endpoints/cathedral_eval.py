@@ -143,7 +143,10 @@ def _no_lease() -> Response:
 @worker_router.post(
     "/lease",
     response_model=CathedralLeaseResponse,
-    responses={204: {"description": "Lane off, at capacity, or nothing eligible."}},
+    responses={
+        204: {"description": "Lane off, at capacity, or nothing eligible."},
+        503: {"description": "Cathedral eval worker token is not configured."},
+    },
 )
 async def lease(
     payload: CathedralLeaseRequest,
@@ -362,8 +365,6 @@ async def room_inference_exchange(
             raise HTTPException(
                 409, "inference exchange nonce was already used"
             ) from error
-        row.status = "running"
-        row.updated_at = now
         activated = await activate_inference_grant(
             session,
             grant_id=payload.grant_id,
@@ -372,13 +373,22 @@ async def room_inference_exchange(
             now=now,
             config=config,
         )
+        if activated is not None:
+            row.status = "running"
+            row.updated_at = now
     if activated is None:
         raise HTTPException(409, "inference grant is not live")
     grant, bearer = activated
     return exchange_response(grant, bearer, config=config, response=response)
 
 
-@worker_router.post("/leases/{lease_id}/result", response_model=CathedralResultResponse)
+@worker_router.post(
+    "/leases/{lease_id}/result",
+    response_model=CathedralResultResponse,
+    responses={
+        409: {"description": "Lease already has a result, is inactive, or expired."}
+    },
+)
 async def submit_result(
     lease_id: LeaseIdPath,
     payload: CathedralResultRequest,
@@ -594,7 +604,7 @@ async def report_verdicts(
 
 @public_router.get("/status", response_model=CathedralPublicStatus)
 async def public_status(
-    session: SessionDep, response: Response
+    request: Request, session: SessionDep, response: Response
 ) -> CathedralPublicStatus:
     """Mode, verified count, last verified run and shadow agreement.
 
@@ -621,7 +631,7 @@ async def public_status(
     values, _ = await lane.load_settings(session)
     diffs = [
         lane.shadow_diff_row(pair, z_limit=values.score_diff_z)
-        for pair in await lane.shadow_pairs(session)
+        for pair in await lane.shadow_pairs(session, now=lane.cathedral_now(request))
     ]
     within = sum(1 for row in diffs if row.within)
     return CathedralPublicStatus(

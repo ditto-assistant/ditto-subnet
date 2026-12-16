@@ -73078,6 +73078,13 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
+            /** @description Cathedral eval worker token is not configured. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     report_failure_api_v1_cathedral_eval_leases__lease_id__failure_post: {
@@ -73179,6 +73186,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CathedralResultResponse"];
                 };
+            };
+            /** @description Lease already has a result, is inactive, or expired. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

@@ -216,6 +216,7 @@ async def get_attestation(
 
 @router.get("/shadow-diffs", response_model=CathedralShadowDiffs)
 async def shadow_diffs(
+    request: Request,
     _admin: AdminDep,
     session: SessionDep,
     limit: LimitQuery = 100,
@@ -225,7 +226,7 @@ async def shadow_diffs(
     values, _ = await lane.load_settings(session)
     rows = [
         lane.shadow_diff_row(pair, z_limit=values.score_diff_z)
-        for pair in await lane.shadow_pairs(session)
+        for pair in await lane.shadow_pairs(session, now=lane.cathedral_now(request))
     ]
     return CathedralShadowDiffs(
         summary=lane.shadow_summary(
