@@ -249,6 +249,7 @@ class AirdropAssetPolicy(BaseModel):
     unit: str
     recipient_kind: AirdropRecipientKind
     max_total_amount: int
+    live_max_total_amount: int | None
     rehearsal_executor: str | None
     live_executor: str | None
     funding_source: str | None

@@ -182,7 +182,12 @@ def policy(runtime: AirdropRuntime) -> AirdropPolicy:
                 asset=asset,
                 unit=AIRDROP_UNIT[asset],
                 recipient_kind=AIRDROP_RECIPIENT_KIND[asset],
-                max_total_amount=runtime.cap(asset, "live"),
+                max_total_amount=runtime.cap(asset, "rehearsal"),
+                live_max_total_amount=(
+                    runtime.cap(asset, "live")
+                    if runtime.executor(asset, "live")
+                    else None
+                ),
                 rehearsal_executor=executor_name(asset, "rehearsal"),
                 live_executor=executor_name(asset, "live"),
                 funding_source=(

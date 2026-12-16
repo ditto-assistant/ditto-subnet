@@ -4805,7 +4805,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     'list_airdrop_runs',
     {
       title: 'List airdrop runs',
-      description: 'List recent airdrop runs newest first (limit 1-100, default 20; offset), optionally filtered by idempotency_key, asset or mode, with the policy in force: max recipients, each asset\'s per-run cap, unit, recipient kind, rehearsal and live executor and funding source. Requires backroom:read.',
+      description: 'List recent airdrop runs newest first (limit 1-100, default 20; offset), optionally filtered by idempotency_key, asset or mode, with the policy in force: max recipients, max_total_amount for rehearsal and live_max_total_amount for live, unit, recipient kind, rehearsal and live executor and funding source. Requires backroom:read.',
       inputSchema: {
         limit: z.number().int().min(1).max(100).default(20),
         offset: z.number().int().min(0).max(10_000).default(0),

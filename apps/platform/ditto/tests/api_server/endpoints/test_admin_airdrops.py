@@ -759,7 +759,7 @@ async def test_manual_alpha_reconciles_only_exact_finalized_transfer(
     chain.get_finalized_block_hash.side_effect = lambda n: (
         FINNEY if n == 0 else "0x" + "f" * 64
     )
-    chain.get_block_timestamp.return_value = 1
+    chain.get_block_timestamp_ms.return_value = 1
     chain.check_extrinsic_success.return_value = True
     args = {
         "destination_coldkey": _ALICE,
@@ -787,6 +787,10 @@ async def test_manual_alpha_reconciles_only_exact_finalized_transfer(
         )
 
     install(policy)
+    listing = await client.get("/api/v1/admin/airdrops", headers=_HEADERS)
+    alpha = next(r for r in listing.json()["policy"]["assets"] if r["asset"] == "alpha")
+    assert alpha["max_total_amount"] == AIRDROP_MAX_TOTAL["alpha"]
+    assert alpha["live_max_total_amount"] == 2 * _ALPHA
     body = _request(
         mode="live",
         recipients=[{"kind": "wallet", "address": _ALICE, "amount": _ALPHA}],
@@ -808,7 +812,11 @@ async def test_manual_alpha_reconciles_only_exact_finalized_transfer(
     intent = await _execute(client, body, preview)
     assert intent.json()["run"]["settled_amount"] == 0
     assert (await _execute(client, proofs, preview)).status_code == 409
-    chain.get_block_timestamp.return_value = 4102444800
+    chain.get_block_timestamp_ms.return_value = 4102444800123
+    live = ManualAlpha(approved, lambda: chain)
+    assert await live.verify("100:1", _ALICE, _ALPHA, 4102444800.122)
+    with pytest.raises(ValueError, match="pre-intent"):
+        await live.verify("100:1", _ALICE, _ALPHA, 4102444800.124)
     for key, value in [
         ("destination_netuid", 119),
         ("alpha_amount", 1),

@@ -108,7 +108,7 @@ class ManualAlpha:
         if await chain.get_finalized_block_hash(0) != FINNEY:
             raise ValueError("wrong network")
         canonical = await chain.get_finalized_block_hash(block)
-        if await chain.get_block_timestamp(canonical) <= after:
+        if await chain.get_block_timestamp_ms(canonical) <= after * 1000:
             raise ValueError("pre-intent receipt")
         ext = await chain.get_extrinsic_at_block_hash(block, canonical, index)
         origin, args = _extract_transfer_stake(ext, allow_proxy=False)

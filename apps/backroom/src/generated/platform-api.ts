@@ -20805,6 +20805,8 @@ export interface components {
             funding_source: string | null;
             /** Live Executor */
             live_executor: string | null;
+            /** Live Max Total Amount */
+            live_max_total_amount: number | null;
             /** Max Total Amount */
             max_total_amount: number;
             /**

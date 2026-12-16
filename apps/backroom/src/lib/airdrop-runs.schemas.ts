@@ -146,6 +146,7 @@ export const airdropRunListSchema = z.object({
       unit: z.string(),
       recipient_kind: recipientKindSchema,
       max_total_amount: integer,
+      live_max_total_amount: integer.nullable().optional(),
       rehearsal_executor: z.string().nullable(),
       live_executor: z.string().nullable(),
       funding_source: z.string().nullable(),
