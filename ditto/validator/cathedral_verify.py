@@ -142,6 +142,12 @@ class CathedralVerifier:
         # lease nonce -> the one bundle that verified under it.
         self._nonces: OrderedDict[str, str] = OrderedDict()
         self._cursor: str | None = None
+        # Bundles whose verdict fell out of the cache. A ledger that still
+        # names one triggers a rescan instead of reading it as "missing", so a
+        # long-lived validator folds exactly what a fresh one does.
+        self._evicted: OrderedDict[str, None] = OrderedDict()
+        # Verdict reports Platform has not acknowledged yet; resent next refresh.
+        self._unposted: list[CathedralVerdictReport] = []
         self._verified = 0
         self._rejected: Counter[str] = Counter()
         self._warned: Counter[str] = Counter()
@@ -213,15 +219,23 @@ class CathedralVerifier:
             warnings=warnings,
         )
 
-    def record(self, verdict: BundleVerdict) -> None:
+    def record(
+        self, verdict: BundleVerdict, *, pin: frozenset[str] = frozenset()
+    ) -> None:
         """Remember ``verdict`` (first verdict for a bundle wins) and count it."""
         sha = verdict.bundle_sha256
         if sha in self._verdicts:
             self._verdicts.move_to_end(sha)
             return
         self._verdicts[sha] = verdict
-        while len(self._verdicts) > self._max_cached:
-            self._verdicts.popitem(last=False)
+        self._evicted.pop(sha, None)
+        if len(self._verdicts) > self._max_cached:
+            evictable = [k for k in self._verdicts if k not in pin]
+            for old in evictable[: len(self._verdicts) - self._max_cached]:
+                self._verdicts.pop(old, None)
+                self._evicted[old] = None
+                while len(self._evicted) > self._max_cached:
+                    self._evicted.popitem(last=False)
         if verdict.verified and verdict.nonce_hex is not None:
             self._nonces[verdict.nonce_hex] = sha
             while len(self._nonces) > self._max_cached:
@@ -258,6 +272,27 @@ class CathedralVerifier:
     def verdict_for(self, sha: str) -> BundleVerdict | None:
         return self._verdicts.get(sha)
 
+    def was_evicted(self, sha: str) -> bool:
+        return sha in self._evicted
+
+    async def rescan(
+        self,
+        source: CathedralAttestationSource,
+        *,
+        needed: Sequence[str] = (),
+    ) -> bool:
+        """Re-read the feed from its start so evicted bundles get verdicts again."""
+        async with self._lock:
+            self._cursor = None
+        pin = frozenset(needed)
+        at_head = False
+        # Each refresh reads up to max_pages; keep going until the head.
+        for _ in range(1000):
+            at_head = await self.refresh(source, _pin=pin)
+            if at_head or not self._feed_ok:
+                break
+        return at_head
+
     def bundle_supports(
         self,
         sha: str,
@@ -285,7 +320,12 @@ class CathedralVerifier:
 
     # --- the Platform feed ---------------------------------------------------
 
-    async def refresh(self, source: CathedralAttestationSource) -> bool:
+    async def refresh(
+        self,
+        source: CathedralAttestationSource,
+        *,
+        _pin: frozenset[str] = frozenset(),
+    ) -> bool:
         """Read the feed to its head, verify new bundles and post verdicts.
 
         Returns ``True`` only when the feed was read to its head, so every
@@ -308,7 +348,7 @@ class CathedralVerifier:
                         # (heartbeats, leases) responsive. Items run one at a
                         # time, so the nonce map is never read mid-write.
                         verdict = await asyncio.to_thread(self.evaluate, item)
-                        self.record(verdict)
+                        self.record(verdict, pin=_pin)
                         reports.append(verdict.report())
                     advanced = (
                         page.next_cursor is not None
@@ -336,25 +376,26 @@ class CathedralVerifier:
                     sum(r.verdict == "verified" for r in reports),
                     sum(r.verdict == "rejected" for r in reports),
                 )
-                await self._post(source, reports)
+                self._unposted.extend(reports)
+                if len(self._unposted) > self._max_cached:
+                    del self._unposted[: len(self._unposted) - self._max_cached]
+            if self._unposted:
+                await self._post(source)
             return at_head
 
-    async def _post(
-        self,
-        source: CathedralAttestationSource,
-        reports: Sequence[CathedralVerdictReport],
-    ) -> None:
-        for start in range(0, len(reports), _VERDICT_POST_CHUNK):
-            chunk = reports[start : start + _VERDICT_POST_CHUNK]
+    async def _post(self, source: CathedralAttestationSource) -> None:
+        while self._unposted:
+            chunk = self._unposted[:_VERDICT_POST_CHUNK]
             try:
                 await source.post_cathedral_verdicts(chunk)
             except Exception as exc:  # noqa: BLE001 - reporting never gates folding
                 logger.warning(
-                    "cathedral verdict report failed (%d verdict(s)): %s",
-                    len(chunk),
+                    "cathedral verdict report failed (%d verdict(s)); will resend: %s",
+                    len(self._unposted),
                     exc,
                 )
                 return
+            del self._unposted[: len(chunk)]
 
     async def run_forever(
         self,

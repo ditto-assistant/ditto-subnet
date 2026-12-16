@@ -393,6 +393,7 @@ class _Feed:
         self.page = page
         self.posted: list[CathedralVerdictReport] = []
         self.fail = False
+        self.fail_post = False
 
     async def get_cathedral_attestations(
         self, *, after: str | None, limit: int
@@ -408,7 +409,31 @@ class _Feed:
     async def post_cathedral_verdicts(
         self, verdicts: Sequence[CathedralVerdictReport]
     ) -> None:
+        if self.fail_post:
+            raise PlatformError("post failed")
         self.posted.extend(verdicts)
+
+
+async def test_failed_verdict_post_is_retried_on_next_refresh() -> None:
+    good = _scenario(uuid4(), "5Miner", nonce="b3")
+    bad = _scenario(uuid4(), "5Miner", nonce="b4")
+    items = [_item(good), _item(bad, _tampered_statement(bad))]
+    feed = _Feed(items, page=2)
+    feed.fail_post = True
+    verifier = CathedralVerifier("shadow", anchor=_anchor(), clock=lambda: _NOW)
+    # First refresh verifies both bundles, advances cursor, and POST fails.
+    assert await verifier.refresh(feed) is True
+    assert feed.posted == []
+    # Next refresh sees no new feed items, but retries the unsent verdict reports.
+    feed.fail_post = False
+    assert await verifier.refresh(feed) is True
+    assert [(r.verdict, r.code) for r in feed.posted] == [
+        ("verified", None),
+        ("rejected", "output_hash_mismatch"),
+    ]
+    # Once acknowledged, a subsequent refresh does not resend them.
+    assert await verifier.refresh(feed) is True
+    assert len(feed.posted) == 2
 
 
 async def test_refresh_reads_incrementally_and_posts_each_verdict_once() -> None:
@@ -539,6 +564,27 @@ async def test_enforce_keeps_last_vector_when_the_feed_is_unreadable() -> None:
     outcome = await _fold(_verifier(), ledger, feed, feed_down=True)
     assert not outcome.submitted
     assert outcome.weights == {}
+
+
+async def test_enforce_rescans_when_referenced_bundle_was_evicted() -> None:
+    ledger, feed = _ledger_and_feed(champ_bundle="good", nonce="e0")
+    extra = [_item(_scenario(uuid4(), "5Miner", nonce=f"e{i}")) for i in (1, 2)]
+    verifier = CathedralVerifier(
+        "enforce", anchor=_anchor(), clock=lambda: _NOW, max_cached=2
+    )
+    # Prime the verifier with champ's bundle plus 2 newer ones so champ's
+    # bundle gets evicted from the size-2 cache.
+    full_feed = [*feed, *extra]
+    src = _Feed(full_feed, page=10)
+    assert await verifier.refresh(src) is True
+    champ_sha = feed[0].bundle_sha256
+    assert verifier.verdict_for(champ_sha) is None
+    assert verifier.was_evicted(champ_sha)
+    # Folding now must rescan the full feed and keep champ instead of dropping
+    # it, even though the feed has more bundles than max_cached.
+    outcome = await _fold(verifier, ledger, full_feed)
+    assert outcome.submitted
+    assert outcome.weights[_CHAMP] > outcome.weights[_OTHER] > 0
 
 
 async def test_shadow_fold_is_identical_to_today() -> None:

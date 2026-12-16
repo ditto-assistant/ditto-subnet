@@ -6591,6 +6591,14 @@ class ValidatorWorker:
             unknown = sorted(
                 {sha for sha in referenced if self._cathedral.verdict_for(sha) is None}
             )
+            if at_head and any(self._cathedral.was_evicted(sha) for sha in unknown):
+                # Our cache evicted a bundle the ledger still names; re-read
+                # rather than drop it, or this validator would fold differently
+                # from a freshly started one.
+                at_head = await self._cathedral.rescan(self._platform, needed=unknown)
+                unknown = [
+                    sha for sha in unknown if self._cathedral.verdict_for(sha) is None
+                ]
             if unknown and not at_head:
                 logger.warning(
                     "cathedral attestation feed unreadable and %d referenced "
