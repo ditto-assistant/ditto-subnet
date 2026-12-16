@@ -284,6 +284,29 @@
   no_log: true
   when: secret_backroom_platform_operator_proof | length > 0
 
+- name: Read optional Cathedral eval worker token from Secret Manager
+  ansible.builtin.command: "gcloud secrets versions access latest --secret={{ secret_cathedral_eval_worker_token }} --project={{ gcp_project }}"
+  register: platform_cathedral_eval_worker_token_read
+  changed_when: false
+  check_mode: false
+  no_log: true
+  when: secret_cathedral_eval_worker_token | length > 0
+
+- name: Refuse a short Cathedral eval worker token
+  ansible.builtin.assert:
+    that:
+      - platform_cathedral_eval_worker_token_read.stdout | length >= 32
+    fail_msg: "Configured Cathedral eval worker token must be at least 32 characters"
+  no_log: true
+  when:
+    - secret_cathedral_eval_worker_token | length > 0
+
+- name: Install Cathedral eval worker token
+  ansible.builtin.set_fact:
+    platform_secrets: "{{ platform_secrets | combine({'cathedral_eval_worker_token': platform_cathedral_eval_worker_token_read.stdout}) }}"
+  no_log: true
+  when: secret_cathedral_eval_worker_token | length > 0
+
 # Optional secrets: only read when a host names the Secret Manager id, so an
 # unactivated host renders DITTO_LINK_CLIENT_SECRET= and DITTO_ROUTER_API_KEY= empty.
 - name: Read Ditto link client secret from Secret Manager

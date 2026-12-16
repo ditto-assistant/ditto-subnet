@@ -39,6 +39,10 @@ validator_stack_cpu_percent_ceiling: 0
 # a per-host broker token, so enforce is safe here once the shadow
 # would-reject logs are quiet; shadow keeps today's behavior.
 validator_stack_control_auth_mode: shadow
+# Cathedral eval attestation verifier mode (off | shadow | enforce). Shadow
+# verifies bundles locally and reports verdicts in protocol-38 heartbeats
+# without affecting weight folding; enforce gates folding before cutover.
+validator_stack_cathedral_verify_mode: shadow
 
 # Dedicated coding execution remains independently double-gated. Identity
 # staging verifies only pre-positioned root-owned files; Ansible never copies
