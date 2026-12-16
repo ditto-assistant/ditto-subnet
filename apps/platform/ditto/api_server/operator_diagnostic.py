@@ -34,7 +34,7 @@ from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.agent_status import AgentStatus
-from ditto.api_models.ticket_status import TicketPurpose
+from ditto.api_models.ticket_status import DIAGNOSTIC_LEASE_PURPOSES
 from ditto.db.models import Agent, Score, ValidatorQueueWithdrawal, ValidatorTicket
 from ditto.db.queries.queue_removal import removal_in_force
 
@@ -68,7 +68,7 @@ async def _ever_ordinarily_leased(session: AsyncSession, agent_id: object) -> bo
             select(
                 exists().where(
                     ValidatorTicket.agent_id == agent_id,
-                    ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+                    ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
                 )
             )
         )

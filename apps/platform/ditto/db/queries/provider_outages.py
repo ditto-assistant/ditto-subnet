@@ -186,6 +186,12 @@ async def park_scoring_leases(
                 canary.finished_at = now
             parked += 1
             continue
+        if ticket.purpose == TicketPurpose.CATHEDRAL_EVAL:
+            # Cathedral runner tickets are terminal and never automatically
+            # retried or given a scoring outage-resume epoch.
+            ticket.retry_after = None
+            parked += 1
+            continue
         if ticket.purpose == TicketPurpose.GENERATOR_ROUND:
             # A round run is not a scoring attempt. Parking it must neither
             # start a scoring cooldown, mint a no-fault scoring resume, nor

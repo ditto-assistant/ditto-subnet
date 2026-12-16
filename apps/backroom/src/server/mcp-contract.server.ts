@@ -186,6 +186,7 @@ export const WRITE_TOOL_NAMES = new Set([
   'set_track_share_settings',
   'set_emission_allocation',
   'set_confirmation_bundle_settings',
+  'set_cathedral_eval_settings',
   'authorize_confirmation_bundle_retest',
 ])
 

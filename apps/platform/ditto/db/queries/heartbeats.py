@@ -262,6 +262,7 @@ async def upsert_validator_heartbeat(
     claimed_slots: list[dict] | None = None,
     weights_fold: dict | None = None,
     host_specs: dict | None = None,
+    cathedral_verifier: dict | None = None,
 ) -> tuple[ValidatorHeartbeat, bool]:
     """Persist only a strictly newer heartbeat; return ``(row, accepted)``."""
     row = await session.scalar(
@@ -291,6 +292,7 @@ async def upsert_validator_heartbeat(
             "updater_status": updater_status,
             "weights_fold": weights_fold,
             "host_specs": host_specs,
+            "cathedral_verifier": cathedral_verifier,
             "benchmark_capacity": benchmark_capacity,
             "confirmation_progress": confirmation_progress,
             "claimed_slots": claimed_slots,
@@ -375,6 +377,7 @@ async def upsert_validator_heartbeat(
     row.confirmation_progress = confirmation_progress
     row.updater_status = updater_status
     row.weights_fold = weights_fold
+    row.cathedral_verifier = cathedral_verifier
     if host_specs is not None:
         # Fixed hardware: a later failed probe keeps the last announcement.
         row.host_specs = host_specs

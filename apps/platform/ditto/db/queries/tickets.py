@@ -26,7 +26,11 @@ from sqlalchemy import and_, func, or_, select, text, tuple_
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.benchmark_contract import benchmark_contract
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.ticket_status import (
+    DIAGNOSTIC_LEASE_PURPOSES,
+    TicketPurpose,
+    TicketStatus,
+)
 from ditto.db.models import (
     Agent,
     InferenceGrant,
@@ -126,7 +130,7 @@ def ticket_attempt_cap(ticket: ValidatorTicket) -> int:
 def ticket_retry_budget_spent(ticket: ValidatorTicket) -> bool:
     """Whether an expired lease has no ordinary or parked reissue left."""
     return (
-        ticket.purpose != TicketPurpose.BENCHMARK_CANARY
+        ticket.purpose not in DIAGNOSTIC_LEASE_PURPOSES
         and ticket.provider_outage_epoch is None
         and ticket.attempt_count >= ticket_attempt_cap(ticket)
     )
@@ -142,7 +146,7 @@ def retry_budget_spent() -> ColumnElement[bool]:
     backlog gate, owner reachability -- spells the sum exactly once.
     """
     return and_(
-        ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+        ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
         ValidatorTicket.provider_outage_epoch.is_(None),
         ValidatorTicket.attempt_count
         >= (MAX_ATTEMPTS_PER_VERSION + ValidatorTicket.manual_retry_grants),
@@ -174,7 +178,7 @@ def counts_toward_scoring_retry(ticket: ValidatorTicket) -> bool:
     finished round lease on a row with prior scoring history still counts,
     because that history is the canonical one.
     """
-    if ticket.purpose == TicketPurpose.BENCHMARK_CANARY:
+    if ticket.purpose in DIAGNOSTIC_LEASE_PURPOSES:
         return False
     if ticket.purpose == TicketPurpose.GENERATOR_ROUND:
         return ticket.status != TicketStatus.ISSUED and ticket.attempt_count > 0
@@ -200,7 +204,7 @@ def generator_round_free_ticket() -> ColumnElement[bool]:
 def scoring_retry_ticket() -> ColumnElement[bool]:
     """SQL twin of :func:`counts_toward_scoring_retry`."""
     return and_(
-        ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+        ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
         generator_round_free_ticket(),
     )
 
@@ -506,7 +510,7 @@ async def expire_overdue_tickets(session: AsyncSession, *, now: datetime) -> int
         # happens to notice it.
         ticket.retry_after = (
             None
-            if ticket.purpose == TicketPurpose.BENCHMARK_CANARY
+            if ticket.purpose in DIAGNOSTIC_LEASE_PURPOSES
             else _as_utc(ticket.deadline) + RETRY_COOLDOWN
         )
     return len(overdue)

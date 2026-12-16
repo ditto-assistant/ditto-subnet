@@ -108,6 +108,7 @@ from ditto.db.queries.validator_auth import (
 
 if TYPE_CHECKING:
     from ditto.api_server.config import InferenceProxyConfig
+    from ditto.db.models import InferenceGrant
 
 logger = logging.getLogger(__name__)
 
@@ -1793,65 +1794,19 @@ def _perplexity_embedding_response(payload: Any) -> dict[str, Any]:
     return {**payload, "data": converted}
 
 
-@router.post("/exchange", response_model=InferenceExchangeResponse)
-async def exchange_inference_grant(
-    payload: InferenceExchangeRequest,
-    request: Request,
+def exchange_response(
+    grant: InferenceGrant,
+    bearer: str,
+    *,
+    config: InferenceProxyConfig,
     response: Response,
-    chain: ChainDep,
-    session: SessionDep,
-    x_validator_hotkey: Annotated[str | None, Header()] = None,
 ) -> InferenceExchangeResponse:
-    """Rotate a ticket grant onto one validator-authorized trusted broker key."""
-    config = request.app.state.config.inference_proxy
-    if not config.enabled:
-        raise HTTPException(status_code=404, detail="inference proxy is disabled")
-    if x_validator_hotkey != payload.validator_hotkey:
-        raise ValidatorAuthError("inference exchange hotkey mismatch")
-    if (
-        abs(datetime.now(UTC) - payload.requested_at.astimezone(UTC))
-        > _EXCHANGE_MAX_AGE
-    ):
-        raise HTTPException(status_code=409, detail="inference exchange is stale")
-    if not _verify_signature(
-        payload.validator_hotkey, _exchange_message(payload), payload.signature
-    ):
-        raise ValidatorAuthError("inference exchange signature did not verify")
-    await _assert_validator_permitted(
-        chain,
-        request.app.state.config.chain.netuid,
-        payload.validator_hotkey,
-        network=request.app.state.config.chain.subtensor_network,
-    )
-    now = datetime.now(UTC)
-    async with session.begin():
-        try:
-            await consume_validator_nonce(
-                session,
-                nonce=payload.nonce,
-                validator_hotkey=payload.validator_hotkey,
-                now=now,
-                expires_at=nonce_expires_at(
-                    now=now,
-                    requested_at=payload.requested_at,
-                    max_age=_EXCHANGE_MAX_AGE,
-                ),
-            )
-        except ValidatorRequestReplayError as error:
-            raise HTTPException(
-                status_code=409, detail="inference exchange nonce was already used"
-            ) from error
-        activated = await activate_inference_grant(
-            session,
-            grant_id=payload.grant_id,
-            validator_hotkey=payload.validator_hotkey,
-            broker_public_key=payload.broker_public_key,
-            now=now,
-            config=config,
-        )
-    if activated is None:
-        raise HTTPException(status_code=409, detail="inference grant is not live")
-    grant, bearer = activated
+    """The exchange answer for an activated grant, shared by every lane.
+
+    The validator exchange and the Cathedral room exchange
+    (``/cathedral-eval/leases/{id}/inference/exchange``) return the same
+    shape, so the in-room scorer checks it with the validator's own code.
+    """
     response.headers["Cache-Control"] = "no-store"
     # JSON is the authoritative copy: exchange rides Cloudflare on
     # dittobench.ai, and custom response headers are a silent-drop risk.
@@ -1916,6 +1871,68 @@ async def exchange_inference_grant(
             cast("CostCeilingMode", grant.cost_ceiling_mode) if ceiling_live else None
         ),
     )
+
+
+@router.post("/exchange", response_model=InferenceExchangeResponse)
+async def exchange_inference_grant(
+    payload: InferenceExchangeRequest,
+    request: Request,
+    response: Response,
+    chain: ChainDep,
+    session: SessionDep,
+    x_validator_hotkey: Annotated[str | None, Header()] = None,
+) -> InferenceExchangeResponse:
+    """Rotate a ticket grant onto one validator-authorized trusted broker key."""
+    config = request.app.state.config.inference_proxy
+    if not config.enabled:
+        raise HTTPException(status_code=404, detail="inference proxy is disabled")
+    if x_validator_hotkey != payload.validator_hotkey:
+        raise ValidatorAuthError("inference exchange hotkey mismatch")
+    if (
+        abs(datetime.now(UTC) - payload.requested_at.astimezone(UTC))
+        > _EXCHANGE_MAX_AGE
+    ):
+        raise HTTPException(status_code=409, detail="inference exchange is stale")
+    if not _verify_signature(
+        payload.validator_hotkey, _exchange_message(payload), payload.signature
+    ):
+        raise ValidatorAuthError("inference exchange signature did not verify")
+    await _assert_validator_permitted(
+        chain,
+        request.app.state.config.chain.netuid,
+        payload.validator_hotkey,
+        network=request.app.state.config.chain.subtensor_network,
+    )
+    now = datetime.now(UTC)
+    async with session.begin():
+        try:
+            await consume_validator_nonce(
+                session,
+                nonce=payload.nonce,
+                validator_hotkey=payload.validator_hotkey,
+                now=now,
+                expires_at=nonce_expires_at(
+                    now=now,
+                    requested_at=payload.requested_at,
+                    max_age=_EXCHANGE_MAX_AGE,
+                ),
+            )
+        except ValidatorRequestReplayError as error:
+            raise HTTPException(
+                status_code=409, detail="inference exchange nonce was already used"
+            ) from error
+        activated = await activate_inference_grant(
+            session,
+            grant_id=payload.grant_id,
+            validator_hotkey=payload.validator_hotkey,
+            broker_public_key=payload.broker_public_key,
+            now=now,
+            config=config,
+        )
+    if activated is None:
+        raise HTTPException(status_code=409, detail="inference grant is not live")
+    grant, bearer = activated
+    return exchange_response(grant, bearer, config=config, response=response)
 
 
 def _decline_headers(decline: InferenceDecline, grant: Any) -> dict[str, str]:

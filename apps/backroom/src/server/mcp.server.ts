@@ -87,6 +87,23 @@ import {
 } from './edge-lane.service'
 import { edgeLaneLedgerInputSchema } from '../lib/edge-lane.schemas'
 import {
+  fetchCathedralEvalAttestation,
+  fetchCathedralEvalSettings,
+  fetchCathedralShadowDiffs,
+  fetchCathedralVerifierFleet,
+  listCathedralEvalAttestations,
+  listCathedralEvalLeases,
+  setCathedralEvalSettings,
+} from './cathedral-eval.service'
+import {
+  cathedralAttestationInputSchema,
+  cathedralAttestationsInputSchema,
+  cathedralLeasesInputSchema,
+  cathedralSettingsInputSchema,
+  cathedralShadowDiffsInputSchema,
+  setCathedralEvalSettingsInputSchema,
+} from '../lib/cathedral-eval.schemas'
+import {
   fetchDuelingSeason,
   listDuelingSlices,
   listGeneratorSourceReleases,
@@ -1179,6 +1196,13 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_edge_lane_overview: 'Ditto Edge shadow lane: mode, nodes, objects, recent windows; pays nothing.',
   list_edge_lane_nodes: 'Ditto Edge nodes: status, held bytes, last poll, latest window.',
   get_edge_lane_ledger: 'Ditto Edge shadow ledger by window/node; scores closed windows first.',
+  get_cathedral_eval_settings: 'Cathedral eval offload knob (off|shadow|canary|cutover); audit opt-in.',
+  set_cathedral_eval_settings: 'Set Cathedral eval knob: version guard, reason, exact phrase. Write.',
+  list_cathedral_eval_attestations: 'Cathedral bundles: verdict, code, hotel, cost; filter status/code/agent.',
+  get_cathedral_eval_attestation: 'One Cathedral bundle: lease, policy, statement, validator verdicts.',
+  get_cathedral_shadow_diffs: 'Cathedral vs validator-median composites per agent; z-band summary.',
+  get_cathedral_verifier_fleet: 'Validator Cathedral verdicts, disagreements, protocol-38 adoption.',
+  list_cathedral_eval_leases: 'Cathedral eval leases: status, purpose, replicate, failure code.',
   get_track_share_settings:
     'Read per-track emission split, what validators fold now, v33 gate, generator mode; history opt-in.',
   set_track_share_settings:
@@ -4625,6 +4649,94 @@ export function createBackroomMcpServer(props: McpGrantProps) {
           rows: { pin: ['window_index', 'node_id'] },
         }),
       ),
+  )
+
+  registerTool(
+    'get_cathedral_eval_settings',
+    {
+      title: 'Get Cathedral eval settings',
+      description:
+        'Read the Cathedral eval offload knob (docs/design/cathedral-eval-offload.md): mode (off, the default, issues no Cathedral lease; shadow runs one non-weight Cathedral replicate per agent validators also score; canary scores the named canary agents only in Cathedral with three weight-eligible replicates bound to their ledger entries; cutover is the announced switch), canary_agent_ids, max_concurrent_rooms, dedicated_hotel_id, validator_fallback and fallback_after_minutes, score_diff_z (the shadow agreement band, default 1.64 = KOTH_DETHRONE_Z), shadow_sample_per_hour and the pinned runner_policy with its digest and room command hash. version is the optimistic-concurrency guard for set_cathedral_eval_settings and confirmation_hint the exact phrase it needs. The audit trail (who, when, why, full before/after) is newest-first and opt-in with auditLimit (default 0). Requires backroom:read and changes nothing.',
+      inputSchema: cathedralSettingsInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) =>
+      result(compacted(await fetchCathedralEvalSettings(input), { audit: { pin: ['id'] } })),
+  )
+
+  registerTool(
+    'set_cathedral_eval_settings',
+    {
+      title: 'Set Cathedral eval settings',
+      description:
+        'Write the Cathedral eval offload knob. Supply expectedVersion exactly as get_cathedral_eval_settings reports it, the fields to change in settings (unspecified fields keep their current values), an operator reason of at least 8 characters, and the exact confirmation "APPLY CATHEDRAL EVAL <MODE>" for the resulting mode. Platform refuses any mode other than off without a runner_policy it can parse, canary or cutover without canary_agent_ids, and a stale version (409). Every write is recorded with the signed-in operator as actor and the full before/after. Moving to cutover is an owner decision taken only once the shadow exit criteria hold (get_cathedral_shadow_diffs, get_cathedral_verifier_fleet). Requires backroom:write.',
+      inputSchema: setCathedralEvalSettingsInputSchema,
+      annotations: toolAnnotations('write', true),
+    },
+    async (input) => write(() => setCathedralEvalSettings(input, props.session.email)),
+  )
+
+  registerTool(
+    'list_cathedral_eval_attestations',
+    {
+      title: 'List Cathedral eval attestations',
+      description:
+        'List stored Cathedral eval bundles newest first, filtered by status (verified or rejected on ingest), code (a stable rejection code such as output_hash_mismatch or lease_mismatch) and agentId, one page of limit (default 50) from offset with the total count. Each row has the lease, agent, bench version, purpose (shadow, canary, cutover), bundle_sha256, Platform verdict, rejection code and detail, verifier package version, composite and stderr, cost in USD, wall time, hotel, measurement, tenancy, and how many validators verified or rejected it. Rejected bundles are quarantined replicates: they never fold and nothing retries them. Requires backroom:read.',
+      inputSchema: cathedralAttestationsInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) =>
+      result(compacted(await listCathedralEvalAttestations(input), { items: { pin: ['id'] } })),
+  )
+
+  registerTool(
+    'get_cathedral_eval_attestation',
+    {
+      title: 'Get one Cathedral eval attestation',
+      description:
+        'Read one Cathedral eval bundle by bundleSha256: the summary row, the Platform lease it was verified against (LeasePublic), the runner policy snapshot, the decoded statement.json (agent, image, bench version, seed, dataset and slice hashes, scorer, per-case digest, composite and cost meters), every validator verdict with its code and protocol, and the stored bundle size. Requires backroom:read and changes nothing.',
+      inputSchema: cathedralAttestationInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) => result(await fetchCathedralEvalAttestation(input)),
+  )
+
+  registerTool(
+    'get_cathedral_shadow_diffs',
+    {
+      title: 'Get Cathedral shadow diffs',
+      description:
+        'Per-agent shadow comparison: the latest verified Cathedral composite and stderr against the median validator composite and the median validator stderr, diff, z = diff / sqrt(se_c^2 + se_v^2) and within = |z| <= score_diff_z. The summary carries n agents, the share within the band, the mean diff with its 95% CI, and verifier disagreements (any validator verdict that differs from Platform on the same bundle). These are the phase-2 exit criteria in the design. Rows page with limit (default 50) and offset. Requires backroom:read.',
+      inputSchema: cathedralShadowDiffsInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) =>
+      result(compacted(await fetchCathedralShadowDiffs(input), { rows: { pin: ['agent_id'] } })),
+  )
+
+  registerTool(
+    'get_cathedral_verifier_fleet',
+    {
+      title: 'Get Cathedral verifier fleet',
+      description:
+        'Validator adoption of the offline Cathedral verifier: per validator the bundles it verified and rejected, its disagreements with Platform, its last report and reported protocol, its heartbeat protocol, freshness, verifier_mode (off|shadow|enforce), supports_verifier (protocol >= 38), and cutover_ready (protocol >= 38 and enforce). live_validators, live_supporting, live_enforcing and fleet_ready (every recently-live weight setter at protocol >= 38 in enforce) gate cutover; there is no force. Requires backroom:read and changes nothing.',
+      annotations: toolAnnotations('read'),
+    },
+    async () =>
+      result(compacted(await fetchCathedralVerifierFleet(), { rows: { pin: ['validator_hotkey'] } })),
+  )
+
+  registerTool(
+    'list_cathedral_eval_leases',
+    {
+      title: 'List Cathedral eval leases',
+      description:
+        'List Cathedral eval leases newest first, filtered by status (issued, running, submitted, verified, rejected, infra_failed, expired) and agentId, one page of limit (default 50) from offset with the total count. Each lease has its agent, miner, bench version, seed and replicate, purpose, weight eligibility, worker, dueling season, issue time and deadline (unix seconds), and for an infra failure its code and detail. Failed, rejected and expired leases are terminal and are never re-leased automatically. Requires backroom:read.',
+      inputSchema: cathedralLeasesInputSchema,
+      annotations: toolAnnotations('read'),
+    },
+    async (input) =>
+      result(compacted(await listCathedralEvalLeases(input), { items: { pin: ['lease_id'] } })),
   )
 
   registerTool(

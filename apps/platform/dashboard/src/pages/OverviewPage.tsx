@@ -18,6 +18,7 @@ import { LeaderboardBlock } from "../components/board/LeaderboardBlock";
 import { leaderboardStore } from "../components/board/leaderboard-data";
 import { GeneratorOverviewCard } from "../components/generators/GeneratorOverviewCard";
 import { BuybackOverviewCard } from "../components/overview/BuybackOverviewCard";
+import { CathedralOverviewCard } from "../components/overview/CathedralOverviewCard";
 import { ChampionBox } from "../components/overview/ChampionBox";
 import { HarnessComparison } from "../components/overview/HarnessComparison";
 import { SnapshotLedger } from "../components/overview/SnapshotLedger";
@@ -85,6 +86,7 @@ export function OverviewPage(
           <HarnessComparison store={store} />
           <GeneratorOverviewCard epoch={epoch} />
           <BuybackOverviewCard />
+          <CathedralOverviewCard />
         </aside>
         <div
           class="overview-main"

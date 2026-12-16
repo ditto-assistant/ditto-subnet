@@ -793,6 +793,13 @@ describe('Backroom MCP tools', () => {
         'get_edge_lane_overview',
         'list_edge_lane_nodes',
         'get_edge_lane_ledger',
+        'get_cathedral_eval_settings',
+        'set_cathedral_eval_settings',
+        'list_cathedral_eval_attestations',
+        'get_cathedral_eval_attestation',
+        'get_cathedral_shadow_diffs',
+        'get_cathedral_verifier_fleet',
+        'list_cathedral_eval_leases',
         'get_track_share_settings',
         'get_emission_allocation',
         'get_copy_court_settings',
@@ -1308,7 +1315,10 @@ describe('Backroom MCP tools', () => {
     // 288,348 bytes, still under 289,000.
     // The DITTO-3938 verification-lane fields in set_model_training_settings'
     // whole-object input schema bring it to a measured 289,975 bytes; keep ~1 KB.
-    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(291_000)
+    // The seven Cathedral eval offload tools (settings get/set, attestations
+    // list/get, shadow diffs, verifier fleet, leases; one-line summaries, detail
+    // in tool help) add ~5.3 KB: measured 295,287 bytes; keep ~0.7 KB.
+    expect(Buffer.byteLength(JSON.stringify(response.tools), 'utf8')).toBeLessThanOrEqual(296_000)
     const descriptions = response.tools.map((tool) => tool.description ?? '')
     // Includes concise rollout and protected-policy controls; tutorials live
     // in get_backroom_tool_help, not here. The budget admits the screener
@@ -1389,7 +1399,9 @@ describe('Backroom MCP tools', () => {
       // The ten one-line model_training summaries add ~780 chars; keep ~200 chars.
       // The ledger cost distribution summary and the run walls in the failure
       // taxonomy summary (#3271) bring it to 34,336; keep ~200 chars.
-      34_550,
+      // The seven one-line Cathedral eval offload summaries add 474 chars:
+      // measured 34,810; keep ~200 chars.
+      35_000,
     )
     expect(Math.max(...descriptions.map((value) => value.length))).toBeLessThanOrEqual(600)
     expect(

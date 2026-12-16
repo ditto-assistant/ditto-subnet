@@ -23,7 +23,11 @@ from ditto.api_models.retry_state import (
     RetryDisposition,
     RetryState,
 )
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.ticket_status import (
+    DIAGNOSTIC_LEASE_PURPOSES,
+    TicketPurpose,
+    TicketStatus,
+)
 from ditto.db.models import (
     Agent,
     BenchmarkRollout,
@@ -163,7 +167,7 @@ def resolve_bench_version(
         # Neither a canary nor a generator-round lease is scoring work, so
         # neither may pull the agent's retry era toward its version.
         and ticket.purpose
-        not in (TicketPurpose.BENCHMARK_CANARY, TicketPurpose.GENERATOR_ROUND)
+        not in (*DIAGNOSTIC_LEASE_PURPOSES, TicketPurpose.GENERATOR_ROUND)
     ]
     if work_tickets:
         return max(

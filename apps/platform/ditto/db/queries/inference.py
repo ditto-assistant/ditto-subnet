@@ -16,7 +16,10 @@ from sqlalchemy import and_, event, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.ticket_status import (
+    DIAGNOSTIC_LEASE_PURPOSES,
+    TicketStatus,
+)
 from ditto.api_server.inference_routing import (
     AGGREGATE_PROVIDER,
     benchmark_model,
@@ -152,7 +155,7 @@ async def _resolve_seed_grant_stamps(
         return {}
     if (
         config.seed_billing_mode != "miner_ditto_balance"
-        or ticket.purpose == TicketPurpose.BENCHMARK_CANARY
+        or ticket.purpose in DIAGNOSTIC_LEASE_PURPOSES
     ):
         return _seed_grant_stamps(
             ticket,

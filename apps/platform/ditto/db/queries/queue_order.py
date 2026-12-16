@@ -68,7 +68,11 @@ from sqlalchemy.orm import aliased
 
 from ditto.api_models.agent_status import AgentStatus
 from ditto.api_models.benchmark_contract import benchmark_contract
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.ticket_status import (
+    DIAGNOSTIC_LEASE_PURPOSES,
+    TicketPurpose,
+    TicketStatus,
+)
 from ditto.db.models import (
     Agent,
     BenchmarkDataset,
@@ -337,7 +341,7 @@ def _top_provisional_contenders(
         select(func.count())
         .where(
             ValidatorTicket.agent_id == contender.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             ValidatorTicket.status == TicketStatus.SCORED,
         )
@@ -445,7 +449,7 @@ def _live_assignment_count(
         select(func.count())
         .where(
             ValidatorTicket.agent_id == agent.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             ValidatorTicket.status == TicketStatus.ISSUED,
             ValidatorTicket.deadline > now,
@@ -463,7 +467,7 @@ def _occupied_quorum_slots(
         select(func.count())
         .where(
             ValidatorTicket.agent_id == agent.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             or_(
                 ValidatorTicket.status == TicketStatus.SCORED,
@@ -630,7 +634,7 @@ def queue_order_terms(
             select(ValidatorTicket.agent_id)
             .where(
                 ValidatorTicket.agent_id == agent.agent_id,
-                ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+                ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
                 ValidatorTicket.validator_hotkey == validator_hotkey,
             )
             .correlate(agent)
@@ -893,7 +897,7 @@ async def owner_live_lease_agent_ids(
                 ValidatorTicket.status == TicketStatus.ISSUED,
                 ValidatorTicket.deadline > now,
                 ValidatorTicket.purpose != TicketPurpose.CONTINUAL_RETEST,
-                ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+                ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
                 ValidatorTicket.purpose != TicketPurpose.GENERATOR_ROUND,
                 linkage.same_owner_predicate(
                     agent=sibling_agent, payment=sibling_payment
@@ -924,7 +928,7 @@ async def miner_has_newer_canonical_work(
         select(func.count())
         .where(
             ValidatorTicket.agent_id == Agent.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             ValidatorTicket.status == TicketStatus.SCORED,
         )
@@ -1048,7 +1052,7 @@ async def selected_owner_agent_id(
         select(func.min(ValidatorTicket.issued_at))
         .where(
             ValidatorTicket.agent_id == sibling_agent.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             (
                 (ValidatorTicket.status == TicketStatus.SCORED)
@@ -1098,7 +1102,7 @@ async def selected_owner_agent_id(
         select(func.count(func.distinct(ValidatorTicket.validator_hotkey)))
         .where(
             ValidatorTicket.agent_id == sibling_agent.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             ValidatorTicket.status == TicketStatus.SCORED,
         )
@@ -1113,7 +1117,7 @@ async def selected_owner_agent_id(
         select(func.count(func.distinct(ValidatorTicket.validator_hotkey)))
         .where(
             ValidatorTicket.agent_id == sibling_agent.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == bench_version,
             ValidatorTicket.validator_hotkey.in_(set(capable_validator_hotkeys)),
             or_(

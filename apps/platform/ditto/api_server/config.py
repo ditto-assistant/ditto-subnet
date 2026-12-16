@@ -509,6 +509,11 @@ class ApiServerConfig:
     admin_api_token: str | None = None
     """Bearer token for private Backroom/operator administration endpoints."""
 
+    cathedral_eval_worker_token: str | None = None
+    """Bearer token the Cathedral eval worker presents to lease, submit results
+    and report infra failures (docs/design/cathedral-eval-offload.md). Unset
+    disables the worker endpoints (503)."""
+
     generator_scorer_token: str | None = None
     """Bearer token the trusted generator-competition scorer presents to lease
     packs and post panel results. Unset disables the scorer endpoints (503)."""
@@ -1096,6 +1101,9 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         inference_proxy=inference_proxy,
         admin_api_token=os.environ.get("DITTO_ADMIN_API_TOKEN") or None,
         generator_scorer_token=os.environ.get("DITTO_GENERATOR_SCORER_TOKEN") or None,
+        cathedral_eval_worker_token=(
+            os.environ.get("DITTO_CATHEDRAL_EVAL_WORKER_TOKEN") or None
+        ),
         model_context_scorer_token=(
             os.environ.get("DITTO_MODEL_CONTEXT_SCORER_TOKEN") or None
         ),
@@ -1382,6 +1390,13 @@ def check_config(config: ApiServerConfig) -> None:
     if config.admin_api_token is not None and len(config.admin_api_token) < 32:
         raise ApiServerConfigError(
             "DITTO_ADMIN_API_TOKEN must be at least 32 characters"
+        )
+    if (
+        config.cathedral_eval_worker_token is not None
+        and len(config.cathedral_eval_worker_token) < 32
+    ):
+        raise ApiServerConfigError(
+            "DITTO_CATHEDRAL_EVAL_WORKER_TOKEN must be at least 32 characters"
         )
     if (
         config.generator_scorer_token is not None

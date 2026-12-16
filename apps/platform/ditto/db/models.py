@@ -5978,6 +5978,10 @@ class ValidatorHeartbeat(Base):
     updater_status: Mapped[dict | None] = mapped_column(_JSON_VARIANT, nullable=True)
     weights_fold: Mapped[dict | None] = mapped_column(_JSON_VARIANT, nullable=True)
     host_specs: Mapped[dict | None] = mapped_column(_JSON_VARIANT, nullable=True)
+    cathedral_verifier: Mapped[dict | None] = mapped_column(
+        _JSON_VARIANT, nullable=True
+    )
+    """Protocol-38 Cathedral verifier state (mode, counts); null before v38."""
     """Which pinned ledger the validator last folded (heartbeat protocol v27)."""
     benchmark_capacity: Mapped[dict | None] = mapped_column(
         _JSON_VARIANT, nullable=True
@@ -18074,5 +18078,197 @@ class SubmissionFeeBuybackExecution(Base):
         Index(
             "submission_fee_buyback_exec_created_idx",
             text("created_at DESC"),
+        ),
+    )
+
+
+class CathedralEvalSettings(Base):
+    """The Cathedral eval offload knob: one row (``id = 1``), audited on change.
+
+    ``mode`` is off by default; see ``docs/design/cathedral-eval-offload.md``
+    §9 for the shadow → canary → cutover sequence. A missing row reads as the
+    defaults.
+    """
+
+    __tablename__ = "cathedral_eval_settings"
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    mode: Mapped[str] = mapped_column(Text, nullable=False, default="off")
+    canary_agent_ids: Mapped[list[UUID]] = mapped_column(
+        ARRAY(SaUUID(as_uuid=True)), nullable=False, default=list
+    )
+    max_concurrent_rooms: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=2
+    )
+    dedicated_hotel_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    validator_fallback: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    fallback_after_minutes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=60
+    )
+    score_diff_z: Mapped[float] = mapped_column(Float, nullable=False, default=1.64)
+    runner_policy: Mapped[dict | None] = mapped_column(
+        _NULLABLE_JSON_VARIANT, nullable=True
+    )
+    shadow_sample_per_hour: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=4
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="cathedral_eval_settings_singleton_check"),
+    )
+
+
+class CathedralEvalSettingsAudit(Base):
+    """One settings change: who, when, why, and the full before/after."""
+
+    __tablename__ = "cathedral_eval_settings_audit"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    before: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    after: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class CathedralEvalLease(Base):
+    """One Cathedral eval replicate lease: the public lease plus its status.
+
+    The ``LeasePublic`` columns are exactly what validators read back to
+    verify a bundle; ``runner_policy`` is the policy snapshot the lease was
+    issued under (its digest is on the lease).
+    """
+
+    __tablename__ = "cathedral_eval_leases"
+
+    lease_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    nonce_hex: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    agent_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    miner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    screened_image_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    bench_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    seed: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    seed_scope: Mapped[str] = mapped_column(Text, nullable=False)
+    dataset_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dueling_season_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dueling_slice_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
+    generator_round_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    replicate: Mapped[int] = mapped_column(Integer, nullable=False)
+    issued_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    runner_policy_digest: Mapped[str] = mapped_column(Text, nullable=False)
+    runner_policy: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    weight_eligible: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="issued")
+    purpose: Mapped[str] = mapped_column(Text, nullable=False)
+    worker_id: Mapped[str] = mapped_column(Text, nullable=False)
+    runner_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    """Platform-owned runner identity, ``cathedral-runner:<lease_id>``: the
+    ``validator_hotkey`` of the lease's ``cathedral_eval`` ticket and grant."""
+    grant_id: Mapped[UUID | None] = mapped_column(SaUUID(as_uuid=True), nullable=True)
+    exchange_token_digest: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """SHA-256 of the room's lease-scoped exchange bearer; null once revoked."""
+    failure_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    failure_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(["agent_id"], ["agents.agent_id"], ondelete="CASCADE"),
+        Index("cathedral_eval_leases_status_idx", "status"),
+        Index("cathedral_eval_leases_agent_idx", "agent_id", "created_at"),
+        Index("cathedral_eval_leases_created_idx", "created_at"),
+    )
+
+
+class CathedralEvalAttestation(Base):
+    """One submitted bundle, stored verbatim with Platform's verdict.
+
+    Rejected bundles are stored too: the code and detail are the audit of why
+    a replicate was quarantined. ``bundle_sha256`` is ``sha256(canonical_json
+    (bundle))`` and is what validators report verdicts against.
+    """
+
+    __tablename__ = "cathedral_eval_attestations"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    lease_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    agent_id: Mapped[UUID] = mapped_column(SaUUID(as_uuid=True), nullable=False)
+    bench_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    purpose: Mapped[str] = mapped_column(Text, nullable=False)
+    bundle_sha256: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    bundle: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    platform_verdict: Mapped[str] = mapped_column(Text, nullable=False)
+    rejection_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    verifier_package_version: Mapped[str] = mapped_column(Text, nullable=False)
+    composite_micros: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    composite_stderr_micros: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
+    cost_nano_usd: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    wall_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    hotel: Mapped[str | None] = mapped_column(Text, nullable=True)
+    measurement: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tenancy: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["lease_id"], ["cathedral_eval_leases.lease_id"], ondelete="CASCADE"
+        ),
+        Index("cathedral_eval_attestations_agent_idx", "agent_id", "id"),
+        Index("cathedral_eval_attestations_verdict_idx", "platform_verdict", "id"),
+    )
+
+
+class CathedralEvalValidatorVerdict(Base):
+    """One validator's offline verdict on one bundle."""
+
+    __tablename__ = "cathedral_eval_validator_verdicts"
+
+    bundle_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    validator_hotkey: Mapped[str] = mapped_column(Text, nullable=False)
+    verdict: Mapped[str] = mapped_column(Text, nullable=False)
+    code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    protocol: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reported_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "bundle_sha256",
+            "validator_hotkey",
+            name="cathedral_eval_validator_verdicts_pkey",
+        ),
+        ForeignKeyConstraint(
+            ["bundle_sha256"],
+            ["cathedral_eval_attestations.bundle_sha256"],
+            ondelete="CASCADE",
+        ),
+        Index(
+            "cathedral_eval_validator_verdicts_hotkey_idx",
+            "validator_hotkey",
+            "reported_at",
         ),
     )

@@ -65,6 +65,7 @@ from ditto.api_models.validator import (
     V9BaseEvidence,
     V9ConfirmationReceipt,
 )
+from ditto.api_server.cathedral_eval import ledger_bundle_refs
 from ditto.api_server.clean_board import unpaid_fractions as clean_board_fractions
 from ditto.api_server.config import EfficiencyBonusConfig
 from ditto.api_server.confirmation_seed_anchor import list_reign_seed_anchors
@@ -960,6 +961,11 @@ async def _ledger_entries(
         registered_hotkeys=registered_hotkeys,
         omit_unregistered_families=registered_hotkeys is not None,
     )
+    # Cathedral eval offload: verified replicate bundles behind each entry in
+    # canary/cutover; one primary-key read and nothing served while off/shadow.
+    cathedral_refs = await ledger_bundle_refs(
+        session, {r.agent_id: (r.miner_hotkey, r.bench_version) for r in rows}
+    )
     entries = [
         LedgerEntry(
             miner_hotkey=r.miner_hotkey,
@@ -1052,6 +1058,7 @@ async def _ledger_entries(
                 else None
             ),
             dueling=_dueling_report(getattr(r, "dueling", None)),
+            cathedral_bundle_sha256s=cathedral_refs.get(r.agent_id),
             status=r.status,
         )
         for r in rows

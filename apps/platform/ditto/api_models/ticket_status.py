@@ -43,3 +43,17 @@ class TicketPurpose(StrEnum):
     # A generator-competition round panel run: the agent is scored on the
     # round's generator dataset, and results go only to the round matrix.
     GENERATOR_ROUND = "generator_round"
+    # A Platform-owned Cathedral eval room (docs/design/cathedral-eval-offload.md).
+    # The row exists only so the room's inference grant has the live ticket
+    # every relay admission locks; its hotkey is a per-lease runner identity
+    # (``cathedral-runner:<lease_id>``) no validator holds, so it can never
+    # carry a score. Like a benchmark canary it is never scoring work.
+    CATHEDRAL_EVAL = "cathedral_eval"
+
+
+#: Leases that are never scoring work: excluded from quorum, retry and
+#: rollout accounting everywhere a benchmark canary is.
+DIAGNOSTIC_LEASE_PURPOSES: tuple[TicketPurpose, ...] = (
+    TicketPurpose.BENCHMARK_CANARY,
+    TicketPurpose.CATHEDRAL_EVAL,
+)
