@@ -544,6 +544,7 @@ class DockerScorerRuntime:
                     await self._client.post(
                         f"/containers/{self._container_id}/stop", params={"t": "30"}
                     )
+                with contextlib.suppress(httpx.HTTPError):
                     await self._client.delete(
                         f"/containers/{self._container_id}",
                         params={"force": "true", "v": "true"},
@@ -786,8 +787,8 @@ async def run_room(
     http = http or httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0))
     try:
         async with asyncio.timeout(budget):
-            await runtime.start(scorer_environment(room, control_token))
             try:
+                await runtime.start(scorer_environment(room, control_token))
                 await wait_scorer_ready(http, sleep=ready_sleep)
                 revision = await scorer_revision(http, control_token)
                 settings = _ScorerClientSettings(

@@ -155,10 +155,10 @@ class World:
             self.exec_command = json.loads(request.content)["command"]
             return httpx.Response(200, json={"exec_id": "ex1"})
         if path == f"/v1/sandboxes/{SBX}/execs/ex1":
-            return httpx.Response(
-                200,
-                json={"state": "exited", "exit_code": self.exec_exit, "stdout": "log"},
-            )
+            payload: dict[str, Any] = {"state": "exited", "stdout": "log"}
+            if self.exec_exit is not None:
+                payload["exit_code"] = self.exec_exit
+            return httpx.Response(200, json=payload)
         if path == f"/v1/sandboxes/{SBX}/evidence":
             self.evidence_fetches += 1
             return httpx.Response(200, json=self.evidence())
@@ -398,3 +398,77 @@ def test_config_rejects_a_plain_http_platform(tmp_path: Path) -> None:
     env["CATHEDRAL_EVAL_PLATFORM_URL"] = "http://platform.test"
     with pytest.raises(ConfigError, match="https"):
         load_config(env)
+
+
+async def test_exec_status_without_exit_code_is_cathedral_unavailable() -> None:
+    world = World(exec_exit=None)  # type: ignore[arg-type]
+    await _run(world)
+    assert world.results == []
+    assert [f["code"] for f in world.failures] == ["cathedral_unavailable"]
+    assert "usable exit code" in world.failures[0]["detail"]
+    assert ("DELETE", f"/v1/sandboxes/{SBX}") in world.requests
+
+
+async def test_cancel_during_exec_deletes_room_and_resolves_lease() -> None:
+    world = World()
+    exec_started = asyncio.Event()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(world.handler)) as http:
+        cathedral, platform = _clients(http)
+        orig_exec = cathedral.run_exec
+
+        async def slow_exec(*args: Any, **kwargs: Any) -> Any:
+            exec_started.set()
+            await asyncio.sleep(60)
+            return await orig_exec(*args, **kwargs)
+
+        cathedral.run_exec = slow_exec  # type: ignore[method-assign]
+        runner = LeaseRunner(_config(), cathedral, platform, clock=lambda: T0 + 1000)
+        task = asyncio.create_task(runner.run(parse_lease(world.lease_body())))
+        await exec_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert world.results == []
+    assert [f["code"] for f in world.failures] == ["cathedral_unavailable"]
+    assert world.requests.count(("DELETE", f"/v1/sandboxes/{SBX}")) == 1
+
+
+@pytest.mark.parametrize(
+    ("deletes_confirm", "expected_code"),
+    [
+        (True, "cathedral_unavailable"),
+        (False, "cathedral_room_not_deleted"),
+    ],
+)
+async def test_cancel_during_delete_waits_once_and_resolves_lease(
+    deletes_confirm: bool, expected_code: str
+) -> None:
+    world = World(deletes_confirm=deletes_confirm)
+    delete_started = asyncio.Event()
+    allow_delete_finish = asyncio.Event()
+    delete_calls = 0
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(world.handler)) as http:
+        cathedral, platform = _clients(http)
+        orig_delete = cathedral.delete_room
+
+        async def slow_delete(sandbox_id: str, *, key: str) -> bool:
+            nonlocal delete_calls
+            delete_calls += 1
+            delete_started.set()
+            await allow_delete_finish.wait()
+            return await orig_delete(sandbox_id, key=key)
+
+        cathedral.delete_room = slow_delete  # type: ignore[method-assign]
+        runner = LeaseRunner(_config(), cathedral, platform, clock=lambda: T0 + 1000)
+        task = asyncio.create_task(runner.run(parse_lease(world.lease_body())))
+        await delete_started.wait()
+        task.cancel()
+        # Give the cancellation a tick to hit the shielded await, then let delete finish.
+        await asyncio.sleep(0)
+        allow_delete_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert delete_calls == 1
+    assert world.results == []
+    assert [f["code"] for f in world.failures] == [expected_code]

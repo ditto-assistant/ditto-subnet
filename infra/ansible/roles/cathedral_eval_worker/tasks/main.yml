@@ -7,18 +7,24 @@
       - cathedral_eval_hotel_id == '' or cathedral_eval_hotel_id is match('^[a-z0-9][a-z0-9_-]{0,63}$')
       - cathedral_eval_max_rooms | int >= 1
       - cathedral_eval_max_rooms | int <= 16
+      - cathedral_eval_max_exec_seconds | int >= 60
     quiet: true
     fail_msg: Cathedral eval worker configuration is malformed.
 
 - name: Stop and disable the worker while it is not enabled
   when: not (cathedral_eval_enabled | bool)
   block:
+    - name: Check whether the worker unit is installed
+      ansible.builtin.stat:
+        path: "/etc/systemd/system/{{ cathedral_eval_unit }}.service"
+      register: cathedral_eval_unit_file
+
     - name: Stop the Cathedral eval worker
       ansible.builtin.systemd:
         name: "{{ cathedral_eval_unit }}"
         state: stopped
         enabled: false
-      failed_when: false
+      when: cathedral_eval_unit_file.stat.exists
 
     - name: Remove the worker credentials
       ansible.builtin.file:

@@ -507,3 +507,40 @@ def test_lease_bundle_hash_covers_private_fields() -> None:
     raw, _, _ = _room_json()
     other, _, _ = _room_json(edit=_set("inference_exchange.token", "y" * 40))
     assert sha256_hex(raw) != sha256_hex(other)
+
+
+@pytest.mark.asyncio
+async def test_failed_runtime_start_still_calls_stop(tmp_path: Path) -> None:
+    class FailingStartRuntime(FakeRuntime):
+        async def start(self, env: dict[str, str]) -> None:
+            self.env = env
+            raise cathedral_room.ValidatorInfrastructureError(
+                "scorer container start answered HTTP 500"
+            )
+
+    raw, policy, _ = _room_json()
+    runtime = FailingStartRuntime()
+    with pytest.raises(cathedral_room.ValidatorInfrastructureError):
+        await _run(tmp_path, raw, policy, Scorer(), runtime)
+    assert runtime.stopped
+
+
+@pytest.mark.asyncio
+async def test_docker_runtime_stop_still_deletes_when_stop_request_fails() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path.endswith("/stop"):
+            raise httpx.ReadTimeout("stop timed out")
+        return httpx.Response(204)
+
+    rt = cathedral_room.DockerScorerRuntime("scorer@sha256:" + "11" * 32)
+    await rt._client.aclose()
+    rt._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://docker"
+    )
+    rt._container_id = "cid-123"
+    await rt.stop()
+    assert ("POST", "/containers/cid-123/stop") in calls
+    assert ("DELETE", "/containers/cid-123") in calls

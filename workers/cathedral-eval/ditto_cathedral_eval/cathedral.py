@@ -354,6 +354,10 @@ class CathedralClient:
         stdout = status.get("stdout")
         tail = stdout[-2000:] if isinstance(stdout, str) else ""
         exit_code = status.get("exit_code")
+        if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+            raise CathedralError(
+                f"exec status has no usable exit code (state={status.get('state')!r})"
+            )
         if exit_code != 0:
             raise CathedralExecFailed(exit_code, tail)
         return ExecResult(exit_code=0, stdout_tail=tail)

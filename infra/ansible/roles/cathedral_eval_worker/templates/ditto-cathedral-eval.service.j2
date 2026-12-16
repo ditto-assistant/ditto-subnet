@@ -12,7 +12,7 @@ EnvironmentFile={{ cathedral_eval_config_dir }}/worker.env
 ExecStart={{ cathedral_eval_venv }}/bin/python -m ditto_cathedral_eval
 # SIGTERM stops leasing and drains running rooms, which must still be deleted.
 KillSignal=SIGTERM
-TimeoutStopSec=900
+TimeoutStopSec={{ (cathedral_eval_max_exec_seconds | int) + 900 }}
 Restart=always
 RestartSec=10
 NoNewPrivileges=true

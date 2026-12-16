@@ -72,6 +72,10 @@ class LeaseFailure(Exception):
         self.detail = detail
 
 
+class _CancelledLeaseFailure(LeaseFailure):
+    """Internal signal that a lease was cancelled after room cleanup."""
+
+
 def _keys(issued: IssuedLease) -> dict[str, str]:
     base = hashlib.sha256(
         f"{issued.lease.lease_id}\n{issued.lease.nonce_hex}".encode()
@@ -99,11 +103,39 @@ class LeaseRunner:
         self._clock = clock
 
     async def run(self, issued: IssuedLease) -> None:
-        """Run one lease and resolve it at Platform. Never raises."""
+        """Run one lease and resolve it at Platform.
+
+        Never raises ordinary exceptions; on cancellation, completes room
+        cleanup and reports failure to Platform before re-raising.
+        """
         lease_id = issued.lease.lease_id
         code, detail = "", ""
         try:
             bundle = await self._attempt(issued)
+        except _CancelledLeaseFailure as cancelled:
+            logger.warning("cathedral lease %s cancelled: %s", lease_id, cancelled.code)
+            await self._resolve_uninterruptible(
+                partial(
+                    self._platform.report_failure,
+                    lease_id,
+                    cancelled.code,
+                    cancelled.detail,
+                ),
+                lease_id,
+            )
+            raise asyncio.CancelledError from None
+        except asyncio.CancelledError:
+            logger.warning("cathedral lease %s cancelled", lease_id)
+            await self._resolve_uninterruptible(
+                partial(
+                    self._platform.report_failure,
+                    lease_id,
+                    "cathedral_unavailable",
+                    "lease cancelled during shutdown",
+                ),
+                lease_id,
+            )
+            raise
         except LeaseFailure as failure:
             logger.warning("cathedral lease %s failed: %s", lease_id, failure.code)
             code, detail = failure.code, failure.detail
@@ -119,6 +151,17 @@ class LeaseRunner:
         await self._resolve(
             partial(self._platform.submit_result, lease_id, bundle), lease_id
         )
+
+    async def _resolve_uninterruptible(
+        self, call: Callable[[], Awaitable[None]], lease_id: str
+    ) -> None:
+        task = asyncio.create_task(self._resolve(call, lease_id))
+        while True:
+            try:
+                await asyncio.shield(task)
+                return
+            except asyncio.CancelledError:
+                continue
 
     async def _resolve(
         self, call: Callable[[], Awaitable[None]], lease_id: str
@@ -163,6 +206,8 @@ class LeaseRunner:
         sandbox_id: str | None = None
         outputs: tuple[bytes, bytes] | None = None
         failure: LeaseFailure | None = None
+        cancelled = False
+        deleted = True
         try:
             sandbox_id = await self._cathedral.create_room(
                 key=keys["create"],
@@ -202,18 +247,36 @@ class LeaseRunner:
             )
         except CathedralError as error:
             failure = LeaseFailure("cathedral_unavailable", str(error))
+        except asyncio.CancelledError:
+            cancelled = True
         finally:
-            deleted = True
             if sandbox_id is not None:
-                # Shielded: a cancelled worker must still stop paying for the room.
-                deleted = await asyncio.shield(
+                # Shielded and awaited to completion: a cancelled worker must
+                # still stop paying for the room and observe whether it deleted,
+                # without firing a duplicate delete if cancelled again.
+                delete_task = asyncio.create_task(
                     self._cathedral.delete_room(sandbox_id, key=keys["delete"])
                 )
+                while True:
+                    try:
+                        deleted = await asyncio.shield(delete_task)
+                        break
+                    except asyncio.CancelledError:
+                        cancelled = True
         if not deleted:
+            if cancelled:
+                raise _CancelledLeaseFailure(
+                    "cathedral_room_not_deleted",
+                    f"room {sandbox_id} was not confirmed deleted; cancelled",
+                )
             prior = f"; earlier: {failure.code}" if failure else ""
             raise LeaseFailure(
                 "cathedral_room_not_deleted",
                 f"room {sandbox_id} was not confirmed deleted{prior}",
+            )
+        if cancelled:
+            raise _CancelledLeaseFailure(
+                "cathedral_unavailable", "lease cancelled during shutdown"
             )
         if failure is not None:
             raise failure
