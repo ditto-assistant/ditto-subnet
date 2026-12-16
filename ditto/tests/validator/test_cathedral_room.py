@@ -18,18 +18,6 @@ from uuid import UUID
 import httpx
 import pytest
 import yaml
-from ditto_cathedral_attestation import (
-    ROOM_EGRESS_SCRIPT,
-    LeasePublic,
-    RunnerPolicy,
-    parse_statement,
-    per_case_lines,
-    sha256_hex,
-)
-from ditto_cathedral_attestation.canonical import canonical_json
-from ditto_cathedral_attestation.testing import FakeCathedral
-from ditto_cathedral_attestation.testing import test_lease as make_lease
-from ditto_cathedral_attestation.testing import test_policy as make_policy
 
 from ditto.validator import cathedral_room
 from ditto.validator.cathedral_room import (
@@ -44,6 +32,18 @@ from ditto.validator.cathedral_room import (
     run_room,
     to_micros,
 )
+from ditto_cathedral_attestation import (
+    ROOM_EGRESS_SCRIPT,
+    LeasePublic,
+    RunnerPolicy,
+    parse_statement,
+    per_case_lines,
+    sha256_hex,
+)
+from ditto_cathedral_attestation.canonical import canonical_json
+from ditto_cathedral_attestation.testing import FakeCathedral
+from ditto_cathedral_attestation.testing import test_lease as make_lease
+from ditto_cathedral_attestation.testing import test_policy as make_policy
 
 _REPO = Path(__file__).resolve().parents[3]
 AGENT_ID = UUID("550e8400-e29b-41d4-a716-446655440000")

@@ -54,16 +54,6 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
-from ditto_cathedral_attestation import (
-    LeasePublic,
-    RunnerPolicy,
-    VerificationError,
-    egress_policy_sha256,
-    encode_per_case,
-    encode_statement,
-    sha256_hex,
-)
-from ditto_cathedral_attestation.canonical import canonical_json, is_lower_hex
 from pydantic import ValidationError
 
 from ditto.api_models.inference import InferenceExchangeResponse
@@ -79,6 +69,16 @@ from ditto.validator.dittobench import (
 from ditto.validator.errors import DittobenchError, ValidatorInfrastructureError
 from ditto.validator.onchain_seed import seed_matches
 from ditto.validator.worker import _season_seed_matches
+from ditto_cathedral_attestation import (
+    LeasePublic,
+    RunnerPolicy,
+    VerificationError,
+    egress_policy_sha256,
+    encode_per_case,
+    encode_statement,
+    sha256_hex,
+)
+from ditto_cathedral_attestation.canonical import canonical_json, is_lower_hex
 
 ROOM_INPUT_SCHEMA: Final = "ditto.sn118.cathedral_room_input.v1"
 
