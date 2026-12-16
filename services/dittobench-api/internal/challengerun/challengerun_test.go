@@ -120,6 +120,54 @@ func TestExecuteFaultsFailedCasesAndAbortsOnSeedFailure(t *testing.T) {
 	}
 }
 
+func TestExecuteCallsOnCaseDonePerIncludedCase(t *testing.T) {
+	p := challenge.ReferencePack(4, testHotkey)
+	h := &fakeHarness{answer: answersByQuestion(p, gold)}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	var mu sync.Mutex
+	calls := 0
+	out, err := Execute(context.Background(), srv.URL, p, Options{
+		Concurrency: 4,
+		OnCaseDone: func() {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != len(out) || calls != len(p.Cases) {
+		t.Fatalf("OnCaseDone calls=%d want %d", calls, len(p.Cases))
+	}
+
+	// Filtered Include + partial Admit refusal must still report every included case.
+	calls = 0
+	admitted := 0
+	wantIDs := map[string]bool{p.Cases[0].ID: true, p.Cases[1].ID: true, p.Cases[2].ID: true}
+	out2, err := Execute(context.Background(), srv.URL, p, Options{
+		Concurrency: 2,
+		Include:     func(id string) bool { return wantIDs[id] },
+		Admit: func() bool {
+			admitted++
+			return admitted <= 2
+		},
+		OnCaseDone: func() {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out2) != len(wantIDs) || calls != len(wantIDs) {
+		t.Fatalf("filtered OnCaseDone calls=%d out=%d want %d", calls, len(out2), len(wantIDs))
+	}
+}
+
 func TestExecuteRejectsInvalidPack(t *testing.T) {
 	p := challenge.ReferencePack(4, testHotkey)
 	p.Contract = "nope"

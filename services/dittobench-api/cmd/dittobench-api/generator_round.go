@@ -9,6 +9,7 @@ import (
 	"log"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ditto-assistant/dittobench-api/internal/challengerun"
@@ -368,6 +369,15 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 	s.store.SetStage(runID, store.StatusRunning, 0, total)
 	started := time.Now()
 	perCase := make([]protocol.CaseScore, 0, total)
+	var progressMu sync.Mutex
+	completedCases := 0
+	reportCaseDone := func() {
+		progressMu.Lock()
+		completedCases++
+		done := completedCases
+		s.store.SetStage(runID, store.StatusRunning, done, total)
+		progressMu.Unlock()
+	}
 	// SN-508: panel runs on bench_version >= 18 get a 30m cumulative seeding
 	// cap across columns and wave-scoped seed inference; frontier oracle runs
 	// never receive the seed lane.
@@ -387,6 +397,7 @@ func (s *server) runGeneratorRoundJob(ctx context.Context, runID string, req sub
 			Tools:         tools,
 			ToolEndpoint:  prepareCase,
 			ObservedCalls: observedCalls,
+			OnCaseDone:    reportCaseDone,
 		}
 		var outcomes []challengerun.CaseOutcome
 		var execErr error
