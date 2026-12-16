@@ -523,9 +523,18 @@ class DockerScorerRuntime:
                 ],
             },
         }
-        response = await self._client.post(
-            "/containers/create", params={"name": _SCORER_CONTAINER}, json=body
-        )
+        try:
+            response = await self._client.post(
+                "/containers/create", params={"name": _SCORER_CONTAINER}, json=body
+            )
+        except httpx.HTTPError:
+            # The daemon may have created the container before the response was lost.
+            with contextlib.suppress(httpx.HTTPError):
+                await self._client.delete(
+                    f"/containers/{_SCORER_CONTAINER}",
+                    params={"force": "true", "v": "true"},
+                )
+            raise
         if response.status_code != 201:
             raise ValidatorInfrastructureError(
                 f"scorer container create answered HTTP {response.status_code}"

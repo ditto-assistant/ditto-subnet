@@ -544,3 +544,26 @@ async def test_docker_runtime_stop_still_deletes_when_stop_request_fails() -> No
     await rt.stop()
     assert ("POST", "/containers/cid-123/stop") in calls
     assert ("DELETE", "/containers/cid-123") in calls
+
+
+@pytest.mark.asyncio
+async def test_docker_runtime_create_timeout_cleans_up_by_name() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/containers/create":
+            raise httpx.ReadTimeout("create response lost")
+        return httpx.Response(204)
+
+    rt = cathedral_room.DockerScorerRuntime(
+        "scorer@sha256:" + "11" * 32, socket_path="/dev/null"
+    )
+    await rt._client.aclose()
+    rt._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://docker"
+    )
+    with pytest.raises(httpx.ReadTimeout):
+        await rt.start({"A": "1"})
+    await rt.stop()
+    assert ("DELETE", f"/containers/{cathedral_room._SCORER_CONTAINER}") in calls

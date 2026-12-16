@@ -265,7 +265,7 @@ async def test_happy_path_submits_a_bundle_that_verifies() -> None:
 
 
 async def test_shared_tenancy_when_no_hotel_is_configured() -> None:
-    world = World()
+    world = World(hotel=FakeCathedral(tenancy="shared"))
     await _run(world, hotel=None)
     assert "tenancy" not in world.create_body
     # The policy requires dedicated tenancy, so the self-check rejects it, but
