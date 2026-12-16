@@ -321,6 +321,7 @@ from ditto.api_server.koth import (
     koth_entries_from_ledger,
     ledger_row_dueling_fields,
     project_koth,
+    should_retain_incumbent_champion,
 )
 from ditto.api_server.ledger_pin import (
     classify_vector_against_pins,
@@ -484,6 +485,7 @@ from ditto.db.queries.score_ranking import (
     efficiency_tiebreak_composites,
     official_composites,
     resolve_ranking_scores,
+    retain_owner_member,
 )
 from ditto.db.queries.scores import (
     SCORING_QUORUM,
@@ -3042,58 +3044,23 @@ def _public_challenger(
     )
 
 
-def _public_koth_emissions(
-    rows: list[LedgerRow],
+def _build_public_fold_entries(
+    rows: Sequence[LedgerRow],
     *,
-    stderrs: dict[UUID, float | None],
-    quorum_by_agent: dict[UUID, list[float]] | None = None,
-    confirmation_by_seed: dict[UUID, dict[int, float]] | None = None,
-    confirmation_depth: dict[UUID, int] | None = None,
+    stderrs: Mapping[UUID, float | None],
+    quorum_by_agent: Mapping[UUID, Sequence[float]] | None = None,
+    confirmation_by_seed: Mapping[UUID, Mapping[int, float]] | None = None,
+    confirmation_depth: Mapping[UUID, int] | None = None,
     dueling_history: Mapping[UUID, Sequence[Any]] | None = None,
-    include_continual_scores: bool = True,
+    include_continual_scores: bool = False,
     wave_membership: WaveMembership = DEFAULT_WAVE_MEMBERSHIP,
     anchor_version: int | None = None,
-    efficiency_bonuses: dict[UUID, float] | None = None,
-    efficiency_factors: dict[UUID, float] | None = None,
-    efficiency_curve_versions: dict[UUID, int] | None = None,
-    tie_weighting_active: bool = False,
-    ceiling_band_clamp: bool = False,
-    statistical_band_cap: bool = False,
-    ledger_pin: PublicLedgerPin | None = None,
-    crown_incumbent_active: bool = False,
-    reward_eligibility: dict | None = None,
-    incumbent_agent_id: UUID | None = None,
+    efficiency_bonuses: Mapping[UUID, float] | None = None,
+    efficiency_factors: Mapping[UUID, float] | None = None,
+    efficiency_curve_versions: Mapping[UUID, int] | None = None,
     provisional_incumbent: LedgerRow | None = None,
-    rank_shares: Sequence[float] | None = None,
-    crown_gate: CrownGate | None = None,
-    crown_rules: CrownGate | None = None,
     duel_history: Mapping[UUID, Sequence[Any]] | None = None,
-    clean_board_fractions: Mapping[UUID, float] | None = None,
-    clean_board_attested: Collection[UUID] | None = None,
-    clean_board_mode: Literal["enforce", "shadow"] | None = None,
-) -> PublicKothEmissions | None:
-    """Project the caller's finalized, registration-eligible score pool.
-
-    With incumbency active the live fold opens from the current pin's champion,
-    exactly as the next pin will, so ``champion_agent_id`` is also the crown the
-    fleet will fold at the next boundary and ``next_pin_projection`` says
-    whether that moves the 65% slot.
-
-    ``incumbent_agent_id`` replaces the pin's champion when an enforcing
-    eligibility gate withholds it, resolved through its owner family exactly as
-    the next pin will. ``provisional_incumbent`` is that incumbent when only a
-    withheld generation is left (protocol 28): it folds like any row and every
-    slot it takes is published unpaid, as validators burn it.
-
-    ``dueling_history`` (bench v16+) is each agent's raw confirmation records
-    with their signed ``details.dueling``; the seeds this projection admits
-    pair-mask exactly as the pinned fold does.
-
-    ``clean_board_fractions`` are the #2911 unpaid fractions the policy computes
-    for this pool, and ``clean_board_mode`` says whether validators apply them.
-    Ranks and shares are untouched; only ``paid_fraction`` and the burned total
-    move, exactly as the protocol-36 fold reports them.
-    """
+) -> tuple[list[KothEntry], dict[UUID, dict[int, float]], dict[UUID, int]]:
     quorum_values = quorum_by_agent or {}
     bonus_values = efficiency_bonuses or {}
     factor_values = efficiency_factors or {}
@@ -3106,8 +3073,7 @@ def _public_koth_emissions(
         wave_membership=wave_membership,
         anchor_version=anchor_version,
     )
-
-    fold_entries = []
+    fold_entries: list[KothEntry] = []
     for raw_rank, row in enumerate(candidates, start=1):
         v9_confirmed = (
             supports_confirmation(row.bench_version) and row.v9_confirmation is not None
@@ -3186,6 +3152,77 @@ def _public_koth_emissions(
                 ),
             )
         )
+    return fold_entries, by_seed, depths
+
+
+def _public_koth_emissions(
+    rows: list[LedgerRow],
+    *,
+    stderrs: dict[UUID, float | None],
+    quorum_by_agent: dict[UUID, list[float]] | None = None,
+    confirmation_by_seed: dict[UUID, dict[int, float]] | None = None,
+    confirmation_depth: dict[UUID, int] | None = None,
+    dueling_history: Mapping[UUID, Sequence[Any]] | None = None,
+    include_continual_scores: bool = True,
+    wave_membership: WaveMembership = DEFAULT_WAVE_MEMBERSHIP,
+    anchor_version: int | None = None,
+    efficiency_bonuses: dict[UUID, float] | None = None,
+    efficiency_factors: dict[UUID, float] | None = None,
+    efficiency_curve_versions: dict[UUID, int] | None = None,
+    tie_weighting_active: bool = False,
+    ceiling_band_clamp: bool = False,
+    statistical_band_cap: bool = False,
+    ledger_pin: PublicLedgerPin | None = None,
+    crown_incumbent_active: bool = False,
+    reward_eligibility: dict | None = None,
+    incumbent_agent_id: UUID | None = None,
+    provisional_incumbent: LedgerRow | None = None,
+    rank_shares: Sequence[float] | None = None,
+    crown_gate: CrownGate | None = None,
+    crown_rules: CrownGate | None = None,
+    duel_history: Mapping[UUID, Sequence[Any]] | None = None,
+    clean_board_fractions: Mapping[UUID, float] | None = None,
+    clean_board_attested: Collection[UUID] | None = None,
+    clean_board_mode: Literal["enforce", "shadow"] | None = None,
+) -> PublicKothEmissions | None:
+    """Project the caller's finalized, registration-eligible score pool.
+
+    With incumbency active the live fold opens from the current pin's champion,
+    exactly as the next pin will, so ``champion_agent_id`` is also the crown the
+    fleet will fold at the next boundary and ``next_pin_projection`` says
+    whether that moves the 65% slot.
+
+    ``incumbent_agent_id`` replaces the pin's champion when an enforcing
+    eligibility gate withholds it, resolved through its owner family exactly as
+    the next pin will. ``provisional_incumbent`` is that incumbent when only a
+    withheld generation is left (protocol 28): it folds like any row and every
+    slot it takes is published unpaid, as validators burn it.
+
+    ``dueling_history`` (bench v16+) is each agent's raw confirmation records
+    with their signed ``details.dueling``; the seeds this projection admits
+    pair-mask exactly as the pinned fold does.
+
+    ``clean_board_fractions`` are the #2911 unpaid fractions the policy computes
+    for this pool, and ``clean_board_mode`` says whether validators apply them.
+    Ranks and shares are untouched; only ``paid_fraction`` and the burned total
+    move, exactly as the protocol-36 fold reports them.
+    """
+    fold_entries, by_seed, depths = _build_public_fold_entries(
+        rows,
+        stderrs=stderrs,
+        quorum_by_agent=quorum_by_agent,
+        confirmation_by_seed=confirmation_by_seed,
+        confirmation_depth=confirmation_depth,
+        dueling_history=dueling_history,
+        include_continual_scores=include_continual_scores,
+        wave_membership=wave_membership,
+        anchor_version=anchor_version,
+        efficiency_bonuses=efficiency_bonuses,
+        efficiency_factors=efficiency_factors,
+        efficiency_curve_versions=efficiency_curve_versions,
+        provisional_incumbent=provisional_incumbent,
+        duel_history=duel_history,
+    )
 
     incumbent_id = (
         (incumbent_agent_id or ledger_pin.champion_agent_id)
@@ -4787,6 +4824,127 @@ async def build_public_leaderboard(
                     if held_representatives:
                         heir = provisional_incumbent = held_representatives[0]
                 emission_incumbent_id = heir.agent_id if heir is not None else None
+    emission_duel_history: dict[UUID, list[Any]] = (
+        await duel_history_by_agent(
+            session,
+            agent_ids=[row.agent_id for row in finalized_generations],
+            bench_version=active_version,
+            seasons=CROWN_DUEL_SEASONS,
+        )
+        if crown_gate_active_rules is not None
+        and crown_gate_active_rules.duel_window is not None
+        and active_version is not None
+        else {}
+    )
+    if (
+        bench_version is None
+        and crown_incumbent_active
+        and crown_gate_active_rules is not None
+        and eligibility_pin is not None
+        and eligibility_pin.champion_agent_id is not None
+        and not any(
+            row.agent_id == eligibility_pin.champion_agent_id for row in emission_rows
+        )
+    ):
+        emission_pool = (
+            [
+                row
+                for row in finalized_generations
+                if not (
+                    (record := projected_reward_eligibility.get(row.agent_id))
+                    is not None
+                    and not record.posture_satisfied
+                )
+            ]
+            if enforcing_eligibility
+            else list(finalized_generations)
+        )
+        incumbent_row = next(
+            (
+                row
+                for row in emission_pool
+                if row.agent_id == eligibility_pin.champion_agent_id
+                and (registered_uids is None or row.miner_hotkey in registered_uids)
+            ),
+            None,
+        )
+        if incumbent_row is not None:
+            incumbent_owner = str(
+                getattr(incumbent_row, "emission_owner_root", None)
+                or f"agent:{incumbent_row.agent_id}"
+            )
+            candidate_row = next(
+                (
+                    row
+                    for row in emission_rows
+                    if str(
+                        getattr(row, "emission_owner_root", None)
+                        or f"agent:{row.agent_id}"
+                    )
+                    == incumbent_owner
+                ),
+                None,
+            )
+            if (
+                candidate_row is not None
+                and candidate_row.agent_id != incumbent_row.agent_id
+            ):
+                retained_rows = retain_owner_member(
+                    emission_rows,
+                    pool=emission_pool,
+                    retain_agent_id=incumbent_row.agent_id,
+                    scores=board_official_composites,
+                    secondary_scores=board_efficiency_tiebreaks,
+                )
+                retained_incumbent = next(
+                    row
+                    for row in retained_rows
+                    if row.agent_id == incumbent_row.agent_id
+                )
+                other_rows = [
+                    row
+                    for row in emission_rows
+                    if row.agent_id != candidate_row.agent_id
+                ]
+                check_entries, _, _ = _build_public_fold_entries(
+                    [retained_incumbent, candidate_row, *other_rows],
+                    stderrs=fold_stderrs,
+                    quorum_by_agent=quorum,
+                    confirmation_by_seed=(
+                        confirmation_by_seed if continual_mean_active else {}
+                    ),
+                    confirmation_depth=(
+                        confirmation_depth if continual_mean_active else {}
+                    ),
+                    dueling_history=dueling_history if continual_mean_active else {},
+                    include_continual_scores=continual_mean_active,
+                    wave_membership=continual_settings.wave_membership,
+                    anchor_version=active_version,
+                    efficiency_bonuses=efficiency_bonuses,
+                    efficiency_factors=efficiency_factors,
+                    efficiency_curve_versions=board_curve_versions,
+                    duel_history=emission_duel_history,
+                )
+                lifted = {entry.agent_id: entry for entry in check_entries}
+                incumbent_entry = lifted.get(retained_incumbent.agent_id)
+                candidate_entry = lifted.get(candidate_row.agent_id)
+                other_entries = [
+                    lifted[row.agent_id] for row in other_rows if row.agent_id in lifted
+                ]
+                if (
+                    incumbent_entry is not None
+                    and candidate_entry is not None
+                    and should_retain_incumbent_champion(
+                        incumbent=incumbent_entry,
+                        candidate=candidate_entry,
+                        candidate_first_seen=candidate_row.first_seen,
+                        other_entries=other_entries,
+                        crown_gate=crown_gate_active_rules,
+                        ceiling_band_clamp=ceiling_band_clamp_active,
+                        statistical_band_cap=statistical_band_cap_active,
+                    )
+                ):
+                    emission_rows = retained_rows
     if (
         crown_incumbent_active
         and emission_incumbent_id is None
@@ -5123,18 +5281,7 @@ async def build_public_leaderboard(
                     else None
                 ),
                 clean_board_mode=board_clean_board_mode,
-                duel_history=(
-                    await duel_history_by_agent(
-                        session,
-                        agent_ids=[row.agent_id for row in finalized_rows],
-                        bench_version=active_version,
-                        seasons=CROWN_DUEL_SEASONS,
-                    )
-                    if crown_gate_active_rules is not None
-                    and crown_gate_active_rules.duel_window is not None
-                    and active_version is not None
-                    else {}
-                ),
+                duel_history=emission_duel_history,
             )
         ),
         efficiency=_efficiency_status(efficiency_view),

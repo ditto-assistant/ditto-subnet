@@ -428,6 +428,7 @@ async def _project_board(
         diagnostic_read_only=True,
         diagnostic_scored_agent_ids=restored_agent_ids,
         diagnostic_excluded_agent_ids=excluded_agent_ids,
+        incumbent_champion_agent_id=anchor_agent_id,
     )
     owner_roots = snapshot.owner_roots or {}
     incumbent = None
