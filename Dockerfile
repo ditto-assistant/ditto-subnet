@@ -3,7 +3,7 @@ FROM python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e
 ARG DITTO_VERSION=0.0.0
 ARG DITTO_REVISION=local
 ARG VALIDATOR_COMPATIBILITY_EPOCH=2
-ARG VALIDATOR_HEARTBEAT_PROTOCOL=37
+ARG VALIDATOR_HEARTBEAT_PROTOCOL=38
 
 LABEL org.opencontainers.image.source="https://github.com/ditto-assistant/ditto-subnet" \
       org.opencontainers.image.version="$DITTO_VERSION" \
@@ -27,6 +27,7 @@ WORKDIR /app
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY ditto ./ditto
 COPY packages/ditto-screening-protocol ./packages/ditto-screening-protocol
+COPY packages/ditto-cathedral-attestation ./packages/ditto-cathedral-attestation
 RUN uv sync --frozen --no-dev --extra telemetry
 
 CMD ["uv", "run", "--no-sync", "python", "-m", "ditto.validator"]

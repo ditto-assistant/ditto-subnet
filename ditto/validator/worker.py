@@ -82,6 +82,10 @@ from ditto.api_models.validator_weights_fold import (
 )
 from ditto.chain import ChainError
 from ditto.validator.build_info import validator_build_info
+from ditto.validator.cathedral_verify import (
+    CathedralVerifier,
+    parse_cathedral_verify_mode,
+)
 from ditto.validator.config import TOP5_MAX_CONFIRMATION_SEEDS, lease_budget_seconds
 from ditto.validator.crn import (
     confirmation_seeds,
@@ -174,8 +178,11 @@ from ditto.validator.weights import (
     agents_needing_rescore,
     apply_miner_emission_cap,
     blend_track_weights,
+    cathedral_bundle_refs,
+    cathedral_fold_dropped,
     contested_confirmation_set,
     dueling_fold_dropped,
+    filter_cathedral_verified,
     filter_weight_confirmed,
     owner_burn_destination_required,
     reign_seed_planning,
@@ -1178,8 +1185,20 @@ class ValidatorWorker:
         generator_ledger_source: PlatformGeneratorLedgerSource | None = None,
         model_context_ledger_source: PlatformModelContextLedgerSource | None = None,
         model_training_ledger_source: PlatformModelTrainingLedgerSource | None = None,
+        cathedral_verifier: CathedralVerifier | None = None,
     ) -> None:
         self._config = config
+        # Protocol 38: the local Cathedral attestation verifier. ``off`` unless
+        # VALIDATOR_CATHEDRAL_VERIFY_MODE says otherwise; a test double config
+        # without the attribute gets ``off``.
+        configured_cathedral_mode = getattr(config, "cathedral_verify_mode", "off")
+        self._cathedral: CathedralVerifier = cathedral_verifier or CathedralVerifier(
+            parse_cathedral_verify_mode(
+                configured_cathedral_mode
+                if isinstance(configured_cathedral_mode, str)
+                else "off"
+            )
+        )
         self._platform = platform
         self._dittobench = dittobench
         self._chain = chain
@@ -2630,6 +2649,8 @@ class ValidatorWorker:
                 updater_status=updater_status,
                 weights_fold=self._last_weights_fold,
                 host_specs=host_specs,
+                # Protocol 38, outside the signed bytes like the leases ack.
+                cathedral_verifier=self._cathedral.status(),
                 timestamp=timestamp,
                 signature=signature,
             )
@@ -3261,6 +3282,11 @@ class ValidatorWorker:
                 len(dueling_dropped),
                 sorted(str(entry.agent_id) for entry in dueling_dropped),
             )
+        if self._cathedral.enforcing:
+            gated = await self._cathedral_fold_gate(weight_entries)
+            if gated is None:
+                return _WeightOutcome(leaderboard=leaderboard)
+            weight_entries = gated
         if isinstance(treasury_pin, EnforcingTreasuryPin):
             weight_entries = [
                 e
@@ -6444,6 +6470,10 @@ class ValidatorWorker:
             self._round_commitments.run_forever(stop, drain_requested=drain_requested),
             name="validator-round-commitments",
         )
+        cathedral_task = asyncio.create_task(
+            self._cathedral.run_forever(self._platform, stop),
+            name="validator-cathedral-verify",
+        )
         bootstrap_resume_pending = bootstrap_resume
         try:
             while not stop.is_set():
@@ -6496,6 +6526,7 @@ class ValidatorWorker:
             weight_task.cancel()
             longmem_task.cancel()
             commitment_task.cancel()
+            cathedral_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await weight_task
             with contextlib.suppress(asyncio.CancelledError):
@@ -6537,6 +6568,66 @@ class ValidatorWorker:
             await self._sleep_or_stop_or_drain(
                 stop, self._config.sweep_seconds, drain_requested
             )
+
+    async def _cathedral_fold_gate(
+        self, weight_entries: list[LedgerEntry]
+    ) -> list[LedgerEntry] | None:
+        """Enforce: fold a Cathedral-scored entry only on locally verified bundles.
+
+        Reads the attestation feed to its head first, so a bundle Platform
+        ingested before this ledger is judged rather than treated as missing.
+        Returns ``None`` (keep the last vector) only when the feed could not be
+        read and some referenced bundle has no local verdict: dropping it then
+        would make this validator's vector depend on its own network luck
+        instead of on the bundles.
+        """
+        referenced = [
+            sha
+            for entry in weight_entries
+            for sha in (cathedral_bundle_refs(entry) or ())
+        ]
+        if referenced:
+            at_head = await self._cathedral.refresh(self._platform)
+            unknown = sorted(
+                {sha for sha in referenced if self._cathedral.verdict_for(sha) is None}
+            )
+            if at_head and any(self._cathedral.was_evicted(sha) for sha in unknown):
+                # Our cache evicted a bundle the ledger still names; re-read
+                # rather than drop it, or this validator would fold differently
+                # from a freshly started one.
+                at_head = await self._cathedral.rescan(self._platform, needed=unknown)
+                unknown = [
+                    sha for sha in unknown if self._cathedral.verdict_for(sha) is None
+                ]
+            if unknown and not at_head:
+                logger.warning(
+                    "cathedral attestation feed unreadable and %d referenced "
+                    "bundle(s) have no local verdict; weights unchanged this epoch",
+                    len(unknown),
+                )
+                return None
+
+        def check(entry: LedgerEntry, sha: str) -> bool:
+            bench_version = getattr(entry, "bench_version", None)
+            return self._cathedral.bundle_supports(
+                sha,
+                agent_id=str(entry.agent_id),
+                miner_hotkey=entry.miner_hotkey,
+                bench_version=bench_version if isinstance(bench_version, int) else None,
+            )
+
+        dropped = cathedral_fold_dropped(weight_entries, check)
+        if dropped:
+            # Fail closed, the same way a v16 row without its season is
+            # dropped: every honest validator verifies the same bundles, so
+            # every one drops the same rows.
+            logger.warning(
+                "weight fold dropped %d Cathedral-scored ledger row(s) without "
+                "locally verified bundles: %s",
+                len(dropped),
+                sorted(str(entry.agent_id) for entry in dropped),
+            )
+        return filter_cathedral_verified(weight_entries, check)
 
     async def _run_weights_forever(
         self,

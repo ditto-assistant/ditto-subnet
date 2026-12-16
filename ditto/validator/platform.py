@@ -14,6 +14,7 @@ import hashlib
 import logging
 import math
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
@@ -21,6 +22,11 @@ from uuid import UUID, uuid4
 import httpx
 from pydantic import ValidationError
 
+from ditto.api_models.cathedral_eval import (
+    CATHEDRAL_ATTESTATIONS_MAX_PAGE,
+    CathedralAttestationPage,
+    CathedralVerdictReport,
+)
 from ditto.api_models.coding import (
     CodingAuthoringEvidence,
     CodingAuthoringLeaseRequest,
@@ -2527,6 +2533,78 @@ class PlatformClient:
             return RouterLedgerResponse.model_validate(resp.json())
         except (ValidationError, ValueError) as e:
             raise PlatformError("router ledger response was invalid") from e
+
+    def _ledger_proof_headers(self) -> dict[str, str]:
+        """Fresh hotkey proof-of-possession headers, as the ledger reads use."""
+        requested_at = datetime.now(UTC)
+        nonce = uuid4()
+        return {
+            **self._headers,
+            "X-Validator-Ledger-Nonce": str(nonce),
+            "X-Validator-Ledger-Requested-At": requested_at.isoformat(),
+            "X-Validator-Ledger-Signature": sign_ledger_request(
+                self._keypair,
+                validator_hotkey=self._config.validator_hotkey,
+                nonce=nonce,
+                requested_at=requested_at,
+            ),
+        }
+
+    async def get_cathedral_attestations(
+        self, *, after: str | None, limit: int
+    ) -> CathedralAttestationPage:
+        """Read one page of the Cathedral eval attestation feed.
+
+        ``GET /validator/cathedral-eval/attestations?after=&limit=`` with the
+        same hotkey proof as the scoring-ledger reads. Bundles are verified
+        locally (:mod:`ditto.validator.cathedral_verify`); Platform's own
+        verdict is never trusted.
+        """
+        params: dict[str, str | int] = {
+            "limit": max(1, min(limit, CATHEDRAL_ATTESTATIONS_MAX_PAGE))
+        }
+        if after is not None:
+            params["after"] = after
+        url = f"{self._base}{_PREFIX}/cathedral-eval/attestations"
+        try:
+            resp = await self._client.get(
+                url, params=params, headers=self._ledger_proof_headers()
+            )
+        except httpx.HTTPError as e:
+            raise PlatformError(f"cathedral attestation fetch failed: {e}") from e
+        if resp.status_code != 200:
+            raise PlatformError(
+                "cathedral attestations rejected "
+                f"({resp.status_code}): {resp.text[:200]}"
+            )
+        try:
+            return CathedralAttestationPage.model_validate(resp.json())
+        except (ValidationError, ValueError) as e:
+            raise PlatformError("cathedral attestation page was invalid") from e
+
+    async def post_cathedral_verdicts(
+        self, verdicts: Sequence[CathedralVerdictReport]
+    ) -> None:
+        """Report local verdicts (``POST /validator/cathedral-eval/verdicts``).
+
+        Advisory: Platform compares them with its ingest verdict and alerts on
+        disagreement. Folding never waits on this call.
+        """
+        if not verdicts:
+            return
+        url = f"{self._base}{_PREFIX}/cathedral-eval/verdicts"
+        try:
+            resp = await self._client.post(
+                url,
+                json=[v.model_dump(mode="json") for v in verdicts],
+                headers=self._ledger_proof_headers(),
+            )
+        except httpx.HTTPError as e:
+            raise PlatformError(f"cathedral verdict report failed: {e}") from e
+        if resp.status_code not in (200, 201, 202, 204):
+            raise PlatformError(
+                f"cathedral verdicts rejected ({resp.status_code}): {resp.text[:200]}"
+            )
 
     async def get_generator_ledger(self) -> GeneratorLedgerResponse:
         """Pull the shadow generator-competition ledger (best-effort).
