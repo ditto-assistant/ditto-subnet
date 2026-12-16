@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.547.0 (2026-12-16)
+
+### Features
+
+- **cathedral-eval**: Cathedral eval worker and in-room scoring driver
+  ([#3821](https://github.com/ditto-assistant/ditto-subnet/pull/3821),
+  [`3c853e2`](https://github.com/ditto-assistant/ditto-subnet/commit/3c853e206b00753f99259d5cfd5c8ee316a4ff5c))
+
+- **platform,backroom,dashboard**: Cathedral eval leases, attestation ingest, shadow diffs and
+  cutover knob ([#3826](https://github.com/ditto-assistant/ditto-subnet/pull/3826),
+  [`3fa72b7`](https://github.com/ditto-assistant/ditto-subnet/commit/3fa72b72b1d3bcccdf29f47e2cd4c127c4f77cab))
+
+
 ## v0.546.0 (2026-12-16)
 
 ### Features
