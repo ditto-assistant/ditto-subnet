@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.544.0 (2026-12-16)
+
+### Features
+
+- **dashboard**: Browse previous benchmark scores on the leaderboard
+  ([#3825](https://github.com/ditto-assistant/ditto-subnet/pull/3825),
+  [`b03388b`](https://github.com/ditto-assistant/ditto-subnet/commit/b03388b285d790823d2579f1e835dbec41428935))
+
+
 ## v0.543.1 (2026-12-16)
 
 ### Bug Fixes
