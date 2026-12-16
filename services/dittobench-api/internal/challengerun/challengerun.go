@@ -101,6 +101,11 @@ type Options struct {
 	// grader rejects as inconsistent assertions. Only ExecuteOracle admits this
 	// option; Execute refuses it so panel and scored runs never receive it.
 	OracleSingleDateDirective bool
+	// OnCaseDone, when set, is called after each included case completes (from
+	// worker goroutines, so callers must synchronize if needed). Generator-round
+	// and dueling-slice runners wire this to store progress so long columns do
+	// not trip the validator's unchanged-progress stall detector.
+	OnCaseDone func()
 }
 
 // oracleSingleDateDirectiveSuffix instructs a frontier oracle harness running
@@ -223,9 +228,15 @@ func execute(ctx context.Context, harnessURL string, p challenge.Pack, opts Opti
 						Notes:           []string{note},
 						BudgetExhausted: true,
 					}
+					if opts.OnCaseDone != nil {
+						opts.OnCaseDone()
+					}
 					return
 				}
 				outcomes[i] = runCase(ctx, harnessURL, p.Cases[i], p.GradingCase(i), proj, opts)
+				if opts.OnCaseDone != nil {
+					opts.OnCaseDone()
+				}
 			})
 			return ctx.Err()
 		},

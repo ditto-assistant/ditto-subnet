@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/ditto-assistant/dittobench-api/internal/challengerun"
 	"github.com/ditto-assistant/dittobench-api/internal/runner"
@@ -249,6 +250,17 @@ func executeDuelingSlice(ctx context.Context, slice *duelingSlice, env duelingSl
 		columns: make([]protocol.DuelingColumnDetails, 0, len(slice.columns)),
 		rows:    make([]protocol.CaseScore, 0, len(slice.cases)),
 	}
+	var progressMu sync.Mutex
+	completedCases := 0
+	var onCaseDone func()
+	if env.progress != nil {
+		onCaseDone = func() {
+			progressMu.Lock()
+			completedCases++
+			env.progress(completedCases)
+			progressMu.Unlock()
+		}
+	}
 	for _, col := range slice.columns {
 		id := col.Column.ColumnID
 		agg := protocol.DuelingColumnDetails{
@@ -275,7 +287,10 @@ func executeDuelingSlice(ctx context.Context, slice *duelingSlice, env duelingSl
 				result.rows = append(result.rows, budgetExhaustedCase(challenge.RoundCaseID(id, c.ID), challenge.SliceCaseCategory, protocol.KindMemory, note))
 			}
 			if env.progress != nil {
-				env.progress(len(result.rows))
+				progressMu.Lock()
+				completedCases = len(result.rows)
+				env.progress(completedCases)
+				progressMu.Unlock()
 			}
 		} else if len(wanted) > 0 {
 			outcomes, err := challengerun.Execute(ctx, env.harnessURL, col.Pack, challengerun.Options{
@@ -303,6 +318,7 @@ func executeDuelingSlice(ctx context.Context, slice *duelingSlice, env duelingSl
 				Exhausted:     env.budget.isExhausted,
 				SeedBudget:    env.seedBudget,
 				BeginSeedWave: env.beginSeedWave,
+				OnCaseDone:    onCaseDone,
 			})
 			if err != nil {
 				return duelingSliceResult{}, fmt.Errorf("column %s: %w", id, err)

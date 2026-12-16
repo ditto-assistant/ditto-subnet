@@ -1733,6 +1733,236 @@ class TestFaultOnlyRounds:
                 )
             ).all()
 
+    async def test_round_score_all_counted_insufficient_panel_voids(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Round 26282 regression: when 3/5 panel agents report so close_round
+        sends the round to scoring, but per-case faults/self-exclusion leave
+        every counted column with pack.status=insufficient_panel (even if an
+        uncounted challenger column scored), record_round_score must void the
+        round instead of writing 0.0 scores to the ledger."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+            counted_columns=1,
+            challenger_columns=1,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        _patch_lane(monkeypatch)
+        await _register_default(client)
+        counted_gen = await _seed_generator(
+            session_maker, hotkey="5GenCounted", owner="coldkey:cnt", salt="cnt"
+        )
+        await _qualify_all(session_maker)
+
+        # Round 1 scores counted_gen normally.
+        await _advance(session_maker, 3)
+        await _advance(session_maker, 4)
+        await _run_and_score_round(client)
+        before = (await client.get("/api/v1/generator/board")).json()["entries"]
+        assert [(e["miner_hotkey"], e["round_index"]) for e in before] == [
+            ("5GenCounted", 1)
+        ]
+        async with session_maker() as session:
+            sub = await session.get(GeneratorSubmission, counted_gen)
+            assert sub is not None
+            score_before = sub.round_score
+            assert score_before is not None and sub.round_scored_index == 1
+
+        # Add an uncounted challenger for round 2.
+        challenger_gen = await _seed_generator(
+            session_maker, hotkey="5GenChallenger", owner="coldkey:chg", salt="chg"
+        )
+        await _qualify_all(session_maker)
+
+        await _advance(session_maker, 8)
+        case_ids = await _generate_round(client)
+        while (job := await _lease_job(client)) is not None:
+            await _report(client, job, case_ids)
+        work = (
+            await client.get("/api/v1/generator-scorer/round-work", headers=_SCORER)
+        ).json()["work"]
+        assert work["kind"] == "score"
+        payload = _matrix_score(work)
+        # Mark every counted column insufficient_panel -> 0.0; keep the
+        # uncounted challenger column scored.
+        counted_ids = {
+            c["column_id"] for c in work["matrix"]["columns"] if c["counted"]
+        }
+        assert counted_ids
+        for col in payload["score"]["columns"]:
+            if col["column_id"] in counted_ids:
+                col["pack"]["status"] = "insufficient_panel"
+                col["pack"]["score"] = 0.0
+                col["pack"]["raw_credit"] = 0.0
+                col["pack"]["cases"][0]["status"] = "insufficient_panel"
+                col["pack"]["cases"][0]["panel_size"] = 2
+                col["pack"]["cases"][0]["credit"] = 0.0
+
+        resp = await client.post(
+            "/api/v1/generator-scorer/round-score",
+            headers=_SCORER,
+            json=payload,
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "void"
+
+        detail = (await client.get(f"{_ROUNDS_URL}/2", headers=_ADMIN)).json()
+        assert detail["summary"]["status"] == "void"
+        assert detail["summary"]["void_reason"].startswith(
+            "insufficient_panel: 0 of 1 counted column(s) reached min_panel"
+        )
+        assert detail["summary"]["scored_at"] is None
+        # Board and submissions remain untouched.
+        after = (await client.get("/api/v1/generator/board")).json()["entries"]
+        assert after == before
+        async with session_maker() as session:
+            sub_cnt = await session.get(GeneratorSubmission, counted_gen)
+            sub_chg = await session.get(GeneratorSubmission, challenger_gen)
+            assert sub_cnt is not None and sub_chg is not None
+            assert sub_cnt.round_score == score_before
+            assert sub_cnt.round_scored_index == 1
+            assert sub_chg.round_score is None
+            assert sub_chg.round_scored_index is None
+            assert not (
+                await session.scalars(
+                    select(GeneratorRoundCaseVerdict).where(
+                        GeneratorRoundCaseVerdict.round_index == 2
+                    )
+                )
+            ).all()
+
+    async def test_round_score_partial_insufficient_panel_excludes_unmeasured_column(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When some counted columns score cleanly but one column hits
+        insufficient_panel (e.g. a per-case fault or panel owner self-exclusion),
+        the round scores the measured columns and leaves the unmeasured column's
+        submission and ledger untouched (never recording 0.0)."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=True,
+            counted_columns=2,
+            challenger_columns=1,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        _patch_lane(monkeypatch)
+        await _register_default(client)
+        gen_a = await _seed_generator(
+            session_maker, hotkey="5GenPartA", owner="coldkey:pa", salt="pa"
+        )
+        gen_b = await _seed_generator(
+            session_maker, hotkey="5GenPartB", owner="coldkey:pb", salt="pb"
+        )
+        await _qualify_all(session_maker)
+
+        # Round 1 scores both gen_a and gen_b.
+        await _advance(session_maker, 3)
+        await _advance(session_maker, 4)
+        await _run_and_score_round(client)
+        async with session_maker() as session:
+            sub_b_before = await session.get(GeneratorSubmission, gen_b)
+            assert sub_b_before is not None
+            score_b_r1 = sub_b_before.round_score
+            assert score_b_r1 is not None and sub_b_before.round_scored_index == 1
+
+        # Add a fresh challenger gen_c for round 2.
+        gen_c = await _seed_generator(
+            session_maker, hotkey="5GenPartC", owner="coldkey:pc", salt="pc"
+        )
+        await _qualify_all(session_maker)
+
+        await _advance(session_maker, 8)
+        case_ids = await _generate_round(client)
+        while (job := await _lease_job(client)) is not None:
+            await _report(client, job, case_ids)
+        work = (
+            await client.get("/api/v1/generator-scorer/round-work", headers=_SCORER)
+        ).json()["work"]
+        assert work["kind"] == "score"
+        payload = _matrix_score(work)
+        async with session_maker() as session:
+            rnd2 = await get_round(session, 2)
+            assert rnd2 is not None
+            col_by_sub = {
+                UUID(c["submission_id"]): c["column_id"] for c in rnd2.columns or ()
+            }
+        # gen_a scores 0.5; gen_b and gen_c hit insufficient_panel -> 0.0.
+        for col in payload["score"]["columns"]:
+            if col["column_id"] == col_by_sub[gen_a]:
+                col["pack"]["score"] = 0.5
+            else:
+                col["pack"]["status"] = "insufficient_panel"
+                col["pack"]["score"] = 0.0
+                col["pack"]["raw_credit"] = 0.0
+                col["pack"]["cases"][0]["status"] = "insufficient_panel"
+                col["pack"]["cases"][0]["panel_size"] = 2
+                col["pack"]["cases"][0]["credit"] = 0.0
+
+        resp = await client.post(
+            "/api/v1/generator-scorer/round-score",
+            headers=_SCORER,
+            json=payload,
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "scored"
+
+        async with session_maker() as session:
+            sub_a = await session.get(GeneratorSubmission, gen_a)
+            sub_b = await session.get(GeneratorSubmission, gen_b)
+            sub_c = await session.get(GeneratorSubmission, gen_c)
+            assert sub_a is not None and sub_b is not None and sub_c is not None
+            assert sub_a.round_score == pytest.approx(0.5)
+            assert sub_a.round_scored_index == 2
+            # Unmeasured columns keep their prior state (gen_c stays fresh).
+            assert sub_b.round_score == pytest.approx(score_b_r1)
+            assert sub_b.round_scored_index == 1
+            assert sub_c.round_score is None
+            assert sub_c.round_scored_index is None
+            verdict_subs = set(
+                await session.scalars(
+                    select(GeneratorRoundCaseVerdict.submission_id).where(
+                        GeneratorRoundCaseVerdict.round_index == 2
+                    )
+                )
+            )
+            assert verdict_subs == {gen_a}
+
+        board = (await client.get("/api/v1/generator/board")).json()["entries"]
+        by_hotkey = {e["miner_hotkey"]: e for e in board}
+        assert set(by_hotkey) == {"5GenPartA", "5GenPartB"}
+        assert by_hotkey["5GenPartA"]["round_index"] == 2
+        assert by_hotkey["5GenPartA"]["score"] == pytest.approx(0.5)
+        assert by_hotkey["5GenPartB"]["round_index"] == 1
+        assert by_hotkey["5GenPartB"]["score"] == pytest.approx(score_b_r1)
+
+        pub_detail = (await client.get("/api/v1/generator/rounds/2")).json()
+        col_scores = {c["column_id"]: c["score"] for c in pub_detail["columns"]}
+        assert col_scores[col_by_sub[gen_a]] == pytest.approx(0.5)
+        assert col_scores[col_by_sub[gen_b]] is None
+        assert col_scores[col_by_sub[gen_c]] is None
+
+        # A round with insufficient_panel columns is incomplete and must not be
+        # skipped as unchanged when the next round opens.
+        await _advance(session_maker, 12)
+        async with session_maker() as session:
+            rnd3 = await get_round(session, 3)
+            assert rnd3 is not None and rnd3.status == "generating"
+
 
 async def _run_and_score_round(client: httpx.AsyncClient) -> None:
     """Generate the open round, run every panel agent, score the matrix."""

@@ -1208,3 +1208,88 @@ async def test_exploration_column_does_not_displace_counted_incumbent_upgrade(
     seated_ids = [UUID(c["submission_id"]) for c in selection.columns]
     assert len(seated_ids) == 8
     assert upgrade_id in seated_ids
+
+
+async def test_ledger_ignores_insufficient_panel_columns_and_preserves_incumbent_grace(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Round 26282 live-DB regression: an already-scored round whose columns
+    carry pack.status='insufficient_panel' (0.0) must never overwrite prior
+    scores or wipe out an incumbent upgrade's superseded grace on the ledger."""
+    incumbent_id = uuid4()
+    incumbent_sub = _Sub("inc-a", "coldkey:inc", "5IncA", submitted_hours_ago=72)
+    orchard_v2_id = uuid4()
+    orchard_v1_id = uuid4()
+    orchard_v1_sub = _Sub(
+        "orch-v1",
+        "coldkey:orch",
+        "5Orch",
+        status="superseded",
+        submitted_hours_ago=48,
+        status_reason=f"superseded by {orchard_v2_id}",
+    )
+    orchard_v2_sub = _Sub(
+        "orch-v2",
+        "coldkey:orch",
+        "5Orch",
+        status="active",
+        submitted_hours_ago=6,
+    )
+    other_id = uuid4()
+    other_sub = _Sub("other-c5", "coldkey:c5", "5OtherC5", submitted_hours_ago=48)
+
+    async with session_maker() as session, session.begin():
+        session.add_all(
+            [
+                _row(incumbent_sub, incumbent_id),
+                _row(orchard_v1_sub, orchard_v1_id),
+                _row(orchard_v2_sub, orchard_v2_id),
+                _row(other_sub, other_id),
+            ]
+        )
+        await session.flush()
+        # Round 26281: real scored round for incumbent and orchard v1.
+        r1, v1 = _round(
+            26281,
+            _NOW - timedelta(hours=8),
+            [
+                ("c0", incumbent_id, incumbent_sub, 0.25, True),
+                ("c1", orchard_v1_id, orchard_v1_sub, 0.1125, True),
+            ],
+        )
+        # Round 26282: persisted as 'scored' before the record_round_score fix,
+        # where incumbent + orchard v2 got insufficient_panel -> 0.0 and only
+        # uncounted challenger c5 got status='scored'.
+        r2, v2 = _round(
+            26282,
+            _NOW - timedelta(hours=1),
+            [
+                ("c0", incumbent_id, incumbent_sub, 0.0, True),
+                ("c5", other_id, other_sub, 0.1037, False),
+                ("c6", orchard_v2_id, orchard_v2_sub, 0.0, False),
+            ],
+        )
+        assert r2.score is not None
+        for col in r2.score["columns"]:
+            if col["column_id"] in {"c0", "c6"}:
+                col["pack"]["status"] = "insufficient_panel"
+            else:
+                col["pack"]["status"] = "scored"
+        session.add_all([r1, r2])
+        await session.flush()
+        session.add_all([*v1, *v2])
+
+    async with session_maker() as session:
+        ledger = await build_round_ledger(session, resolved=_RESOLVED, now=_NOW)
+    by_hotkey = {e.miner_hotkey: e for e in ledger.entries}
+    # Incumbent keeps its Round 26281 real score (not Round 26282's 0.0).
+    assert by_hotkey["5IncA"].round_index == 26281
+    assert by_hotkey["5IncA"].score == pytest.approx(0.25)
+    # Orchard v1 keeps its Round 26281 paid seat under 1-round superseded grace
+    # because orchard v2's insufficient_panel column in Round 26282 is ignored.
+    assert by_hotkey["5Orch"].submission_id == orchard_v1_id
+    assert by_hotkey["5Orch"].round_index == 26281
+    assert by_hotkey["5Orch"].score == pytest.approx(0.1125)
+    # The one column that actually scored in Round 26282 is still credited.
+    assert by_hotkey["5OtherC5"].round_index == 26282
+    assert by_hotkey["5OtherC5"].score == pytest.approx(0.1037)

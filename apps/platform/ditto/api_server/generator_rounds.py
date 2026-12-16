@@ -750,6 +750,16 @@ def _commit_row(
     )
 
 
+def _pack_scored(pack: Mapping[str, Any] | None) -> bool:
+    """Whether a column's ``PackScore`` reached ``min_panel`` on every case.
+
+    A column whose status is ``insufficient_panel`` (a panel/infra shortfall,
+    not a zero-credit pack) is unmeasured and must never be credited as a
+    ``0.0`` round or ledger score.
+    """
+    return isinstance(pack, Mapping) and pack.get("status", "scored") == "scored"
+
+
 def void_round(row: GeneratorRound, reason: str, *, now: datetime) -> None:
     row.status = "void"
     row.void_reason = reason[:1000]
@@ -922,6 +932,9 @@ async def unchanged_round_source(
     if len(seated) != len(source.panel or ()):
         return None
     if set(source.column_cases or {}) != {c["column_id"] for c in source.columns or ()}:
+        return None
+    score_columns = (source.score or {}).get("columns", ())
+    if not score_columns or not all(_pack_scored(c.get("pack")) for c in score_columns):
         return None
     tally = await panel_tally(session, source)
     if tally.reported < tally.seated:
@@ -2158,7 +2171,15 @@ async def record_round_fault(
 async def record_round_score(
     session: AsyncSession, payload: GeneratorRoundScoreResult, *, now: datetime
 ) -> GeneratorRound:
-    """Persist a scored matrix: verdicts, column scores, standings (caller commits)."""
+    """Persist a scored matrix: verdicts, column scores, standings (caller commits).
+
+    A column whose ``pack.status != "scored"`` (``insufficient_panel``) was not
+    measured against ``min_panel`` clean panel results: it is never persisted
+    as a ``0.0`` column score or verdict, and never updates
+    ``GeneratorSubmission.round_score`` / ``round_scored_index``. If no counted
+    column reached ``min_panel`` (a panel/fleet-level shortfall), the entire
+    round is voided instead of finalizing with fake ``0.0`` scores.
+    """
     row = _check_lease(
         await get_round(session, payload.round_index, for_update=True),
         payload.lease_id,
@@ -2168,7 +2189,26 @@ async def record_round_score(
     expected = set(row.column_cases or {})
     if {c.column_id for c in payload.score.columns} != expected:
         raise RoundResultRejected("score columns do not match the generated columns")
-    for column_score in payload.score.columns:
+    scored_columns = [c for c in payload.score.columns if c.pack.status == "scored"]
+    insufficient_columns = [
+        c for c in payload.score.columns if c.pack.status != "scored"
+    ]
+    counted_columns = [
+        c for c in payload.score.columns if frozen[c.column_id]["counted"]
+    ]
+    scored_counted = [c for c in scored_columns if frozen[c.column_id]["counted"]]
+    if not scored_counted:
+        row.scorer_version = payload.scorer_version
+        void_round(
+            row,
+            f"insufficient_panel: 0 of {len(counted_columns)} counted column(s) "
+            f"reached min_panel ({len(insufficient_columns)} of "
+            f"{len(payload.score.columns)} column(s) insufficient_panel)",
+            now=now,
+        )
+        await session.flush()
+        return row
+    for column_score in scored_columns:
         column = frozen[column_score.column_id]
         for position, verdict in enumerate(column_score.pack.cases):
             session.add(
@@ -2553,7 +2593,9 @@ def column_views(row: GeneratorRound) -> list[GeneratorRoundColumnView]:
                 counted=bool(column["counted"]),
                 public_default=bool(column["public_default"]),
                 generated=generated.get(column["column_id"]),
-                score=pack["score"] if pack else None,
+                score=pack["score"]
+                if pack is not None and _pack_scored(pack)
+                else None,
                 discriminating=pack["discriminating"] if pack else None,
                 trivial=pack["trivial"] if pack else None,
                 unsolved=pack["unsolved"] if pack else None,
@@ -2669,10 +2711,11 @@ async def list_rounds(
 
 
 def _column_ranks(row: Any) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
-    """A scored round's column packs by id and each column's rank (1 = best)."""
+    """Measured column packs of a scored round by id and each rank (1 = best)."""
     packs = {
         column["column_id"]: column["pack"]
         for column in (row.score or {}).get("columns", ())
+        if _pack_scored(column.get("pack"))
     }
     scores = [float(pack["score"]) for pack in packs.values()]
     ranks = {
@@ -2882,19 +2925,23 @@ async def build_round_ledger(
             )
         )
     }
-    # The latest *scored* round per generator: a void round never credits or
+    # The latest *scored* round per generator whose column actually reached
+    # min_panel: a void round or an insufficient_panel column never credits or
     # replaces a generator's column score, even if it holds verdicts.
-    latest = {
-        submission_id: int(round_index)
-        for submission_id, round_index in await session.execute(
-            select(
-                GeneratorRoundCaseVerdict.submission_id,
-                func.max(GeneratorRoundCaseVerdict.round_index),
-            )
-            .where(GeneratorRoundCaseVerdict.round_index.in_(list(rounds)))
-            .group_by(GeneratorRoundCaseVerdict.submission_id)
-        )
-    }
+    latest: dict[UUID, int] = {}
+    for r_idx, rnd in rounds.items():
+        scored_col_ids = {
+            c["column_id"]
+            for c in (rnd.score or {}).get("columns", ())
+            if _pack_scored(c.get("pack"))
+        }
+        for col in rnd.columns or ():
+            if col["column_id"] not in scored_col_ids:
+                continue
+            sid = UUID(col["submission_id"])
+            prior_idx = latest.get(sid)
+            if prior_idx is None or r_idx > prior_idx:
+                latest[sid] = r_idx
 
     def fresh_at(index: int) -> datetime | None:
         scored_at = rounds[index].scored_at
@@ -3118,11 +3165,15 @@ async def _direct_superseded_replacements(
 
 
 def _owner_latest_scored_rounds(scored_rounds: Iterable[Any]) -> dict[str, int]:
-    """Per owner, the highest scored round index with a scored miner column."""
+    """Per owner, the highest scored round index with a measured miner column."""
     latest_by_owner: dict[str, int] = {}
     for rnd in scored_rounds:
         r_idx = int(rnd.round_index)
-        scored_col_ids = {c["column_id"] for c in (rnd.score or {}).get("columns", ())}
+        scored_col_ids = {
+            c["column_id"]
+            for c in (rnd.score or {}).get("columns", ())
+            if _pack_scored(c.get("pack"))
+        }
         for col in rnd.columns or ():
             if col.get("public_default") or col["column_id"] not in scored_col_ids:
                 continue
@@ -3262,7 +3313,9 @@ async def _incumbent_upgrade_challengers(
     incumbent_best: dict[UUID, tuple[int, float]] = {}
     for r_idx, rnd in scored_rows.items():
         packs = {
-            c["column_id"]: c["pack"] for c in (rnd.score or {}).get("columns", ())
+            c["column_id"]: c["pack"]
+            for c in (rnd.score or {}).get("columns", ())
+            if _pack_scored(c.get("pack"))
         }
         ranked_cols: list[tuple[float, bool, str, UUID]] = []
         for col in rnd.columns or ():
