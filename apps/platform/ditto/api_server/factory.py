@@ -179,6 +179,7 @@ from ditto.api_server.endpoints import admin_edge_lane as admin_edge_lane_endpoi
 from ditto.api_server.endpoints import (
     admin_readmissions as admin_readmissions_endpoints,
 )
+from ditto.api_server.endpoints import cathedral_eval as cathedral_eval_endpoints
 from ditto.api_server.endpoints import edge as edge_endpoints
 from ditto.api_server.endpoints import readmission as readmission_endpoints
 from ditto.api_server.endpoints import screener as screener_endpoints
@@ -186,6 +187,9 @@ from ditto.api_server.endpoints import upload as upload_endpoints
 from ditto.api_server.endpoints import validator as validator_endpoints
 from ditto.api_server.endpoints.admin_benchmark_canary import (
     router as admin_benchmark_canary_router,
+)
+from ditto.api_server.endpoints.admin_cathedral_eval import (
+    router as admin_cathedral_eval_router,
 )
 from ditto.api_server.endpoints.admin_conversation import (
     router as admin_conversation_router,
@@ -363,6 +367,16 @@ def _request_body_route_limits() -> tuple[tuple[str, int], ...]:
             edge_endpoints.CONTROL_MAX_BYTES,
         ),
         (r"/api/v1/admin/edge/objects", admin_edge_lane_endpoints.INGEST_MAX_BYTES),
+        # Cathedral eval offload: one attested bundle (statement, per-case
+        # results and Cathedral evidence), and small signed verdict reports.
+        (
+            r"/api/v1/cathedral-eval/leases/[^/]+/result",
+            cathedral_eval_endpoints.RESULT_BODY_MAX_BYTES,
+        ),
+        (
+            r"/api/v1/validator/cathedral-eval/verdicts",
+            cathedral_eval_endpoints.VERDICTS_MAX_BYTES,
+        ),
     )
 
 
@@ -1072,6 +1086,12 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     app.include_router(admin_edge_lane_settings_router, prefix="/api/v1")
     app.include_router(admin_edge_lane_router, prefix="/api/v1")
     app.include_router(edge_router, prefix="/api/v1")
+    # Cathedral eval offload (docs/design/cathedral-eval-offload.md); off by
+    # default: the worker lease answers 204 until an operator sets a mode.
+    app.include_router(admin_cathedral_eval_router, prefix="/api/v1")
+    app.include_router(cathedral_eval_endpoints.worker_router, prefix="/api/v1")
+    app.include_router(cathedral_eval_endpoints.validator_router, prefix="/api/v1")
+    app.include_router(cathedral_eval_endpoints.public_router, prefix="/api/v1")
     app.include_router(admin_track_share_settings_router, prefix="/api/v1")
     app.include_router(admin_emission_allocation_router, prefix="/api/v1")
     app.include_router(admin_emission_eligibility_router, prefix="/api/v1")

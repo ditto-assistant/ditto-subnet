@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11, <3.14"
 resolution-markers = [
     "python_full_version >= '3.12'",
@@ -775,6 +775,24 @@ wheels = [
 ]
 
 [[package]]
+name = "ditto-cathedral-attestation"
+version = "0.1.0"
+source = { directory = "../../packages/ditto-cathedral-attestation" }
+dependencies = [
+    { name = "cryptography" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "cryptography", specifier = ">=46.0.0" }]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "mypy", specifier = ">=1.10" },
+    { name = "pytest", specifier = ">=8" },
+    { name = "ruff", specifier = ">=0.6" },
+]
+
+[[package]]
 name = "ditto-edge-protocol"
 version = "0.1.0"
 source = { directory = "../../packages/ditto-edge-protocol" }
@@ -810,6 +828,7 @@ dependencies = [
     { name = "bittensor" },
     { name = "bittensor-pylon-client" },
     { name = "cryptography" },
+    { name = "ditto-cathedral-attestation" },
     { name = "ditto-edge-protocol" },
     { name = "ditto-screening-protocol" },
     { name = "fastapi" },
@@ -855,6 +874,7 @@ requires-dist = [
     { name = "bittensor", specifier = ">=10.2.1" },
     { name = "bittensor-pylon-client", git = "https://github.com/bittensor-church/bittensor-pylon?subdirectory=pylon_client" },
     { name = "cryptography", specifier = ">=50.0.0" },
+    { name = "ditto-cathedral-attestation", directory = "../../packages/ditto-cathedral-attestation" },
     { name = "ditto-edge-protocol", directory = "../../packages/ditto-edge-protocol" },
     { name = "ditto-screening-protocol", directory = "../../packages/ditto-screening-protocol" },
     { name = "fastapi", specifier = ">=0.110" },

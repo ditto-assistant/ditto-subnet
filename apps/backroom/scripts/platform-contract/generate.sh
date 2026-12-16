@@ -19,7 +19,8 @@ mkdir -p src/generated .contract-sync
   # otherwise read as a clean additive change. Deployment already reinstalls for
   # this same reason (apps/platform/scripts/update.sh, workers/screener/scripts).
   uv sync --reinstall-package ditto-screening-protocol \
-    --reinstall-package ditto-edge-protocol >/dev/null
+    --reinstall-package ditto-edge-protocol \
+    --reinstall-package ditto-cathedral-attestation >/dev/null
   uv run python - <<'PY' > "${OLDPWD}/.contract-sync/platform-openapi.json"
 import json
 

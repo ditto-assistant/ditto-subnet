@@ -26,7 +26,11 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.ticket_status import (
+    DIAGNOSTIC_LEASE_PURPOSES,
+    TicketPurpose,
+    TicketStatus,
+)
 from ditto.db.models import InferenceGrant, ValidatorTicket
 from ditto.db.queries.inference import USAGE_ACCOUNTING_VERSION
 from ditto.db.queries.scores import SCORING_QUORUM, ranked_quorum_agent_ids
@@ -100,7 +104,7 @@ async def _measure(session: AsyncSession, *, bench_version: int) -> CostBasis:
                 InferenceGrant.bench_version == bench_version,
                 ValidatorTicket.status == TicketStatus.SCORED,
                 ValidatorTicket.purpose.not_in(
-                    (TicketPurpose.BENCHMARK_CANARY, TicketPurpose.GENERATOR_ROUND)
+                    (*DIAGNOSTIC_LEASE_PURPOSES, TicketPurpose.GENERATOR_ROUND)
                 ),
                 InferenceGrant.usage_accounting_version == USAGE_ACCOUNTING_VERSION,
                 or_(

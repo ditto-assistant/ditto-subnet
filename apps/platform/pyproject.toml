@@ -35,6 +35,9 @@ dependencies = [
     "ditto-screening-protocol==0.32.0",
     # Ditto Edge shadow lane contract (SN-481); an in-tree path dependency.
     "ditto-edge-protocol==0.1.0",
+    # Cathedral eval offload: the shared offline SEV-SNP + guest-receipt
+    # verifier Platform runs on ingest; an in-tree path dependency.
+    "ditto-cathedral-attestation==0.1.0",
     "zstandard>=0.23",
     # Structural anti-copy fingerprint (ditto/api_server/structural_fingerprint.py).
     # tree-sitter-rust stays pinned to the grammar the scorer's Go binding
@@ -60,6 +63,7 @@ constraint-dependencies = [
 bittensor-pylon-client = { git = "https://github.com/bittensor-church/bittensor-pylon", subdirectory = "pylon_client" }
 ditto-screening-protocol = { path = "../../packages/ditto-screening-protocol" }
 ditto-edge-protocol = { path = "../../packages/ditto-edge-protocol" }
+ditto-cathedral-attestation = { path = "../../packages/ditto-cathedral-attestation" }
 
 [dependency-groups]
 dev = [
@@ -95,7 +99,12 @@ extend-select = ["I"]
 quote-style = "double"
 
 [tool.ruff.lint.isort]
-known-first-party = ["ditto", "ditto_edge_protocol", "ditto_screening_protocol"]
+known-first-party = [
+    "ditto",
+    "ditto_cathedral_attestation",
+    "ditto_edge_protocol",
+    "ditto_screening_protocol",
+]
 
 # ─── Mypy ────────────────────────────────────────────────────────────────────
 

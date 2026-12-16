@@ -1,0 +1,903 @@
+"""Cathedral eval offload on Platform, end to end against real Postgres.
+
+Leases are issued through ``POST /api/v1/cathedral-eval/lease``; bundles are
+then built *from that lease* with the shared package's synthetic hotel
+(``ditto_cathedral_attestation.testing``), so the policy digest, nonce and
+lease fields are exactly what Platform recorded.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import secrets
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID, uuid4
+
+import bittensor
+import httpx
+import pytest
+from fastapi import FastAPI
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ditto.api_models.agent_status import AgentStatus
+from ditto.api_models.cathedral_eval import settings_confirmation
+from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_server import cathedral_eval as lane
+from ditto.api_server.dependencies import (
+    get_chain_client,
+    get_session,
+    get_storage_client,
+)
+from ditto.chain.models import NeuronInfo
+from ditto.db.models import (
+    Agent,
+    CathedralEvalAttestation,
+    CathedralEvalSettingsAudit,
+    InferenceGrant,
+    InferenceProviderRoute,
+    InferenceRoutingPolicy,
+    Score,
+    ValidatorHeartbeat,
+    ValidatorTicket,
+)
+from ditto_cathedral_attestation import (
+    LeasePublic,
+    RunnerPolicy,
+    bundle_sha256,
+    canonical_json,
+    encode_per_case,
+    encode_statement,
+)
+from ditto_cathedral_attestation import testing as fake
+from ditto_cathedral_attestation.statement import BUNDLE_SCHEMA
+
+_ADMIN_TOKEN = "test-admin-token-at-least-32-characters"
+_WORKER_TOKEN = "test-cathedral-worker-token-32-chars-x"
+_ADMIN = {"Authorization": f"Bearer {_ADMIN_TOKEN}"}
+_WORKER = {"Authorization": f"Bearer {_WORKER_TOKEN}"}
+_KEY = bittensor.Keypair.create_from_uri("//Alice")
+_VALIDATOR = {"X-Validator-Hotkey": _KEY.ss58_address}
+T0 = datetime.fromtimestamp(fake.T0, UTC)
+BENCH = 13  # below the dueling floor: no season needed
+_SLOTS = iter(range(10_000))
+
+
+class Clock:
+    def __init__(self, start: datetime) -> None:
+        self.now = start
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+class FakeStorage:
+    async def presigned_get_url(self, *, key: str, expires_in: int = 300) -> str:
+        return f"https://storage.test/{key}?ttl={expires_in}"
+
+
+@dataclass
+class Env:
+    app: FastAPI
+    client: httpx.AsyncClient
+    clock: Clock
+    maker: async_sessionmaker[AsyncSession]
+    hotel: fake.FakeCathedral
+    policy: RunnerPolicy
+
+    async def settings(self, **overrides: Any) -> httpx.Response:
+        current = (
+            await self.client.get(
+                "/api/v1/admin/cathedral-eval/settings", headers=_ADMIN
+            )
+        ).json()
+        mode = overrides.pop("mode", "shadow")
+        body = {
+            "expected_version": overrides.pop("expected_version", current["version"]),
+            "settings": {
+                "mode": mode,
+                "runner_policy": self.policy.to_json(),
+                "max_concurrent_rooms": 4,
+                "shadow_sample_per_hour": 10,
+                **overrides,
+            },
+            "reason": "Cathedral shadow end-to-end test",
+            "actor": "ops@test",
+            "confirmation": settings_confirmation(mode),
+        }
+        return await self.client.put(
+            "/api/v1/admin/cathedral-eval/settings", headers=_ADMIN, json=body
+        )
+
+    async def lease(self) -> httpx.Response:
+        return await self.client.post(
+            "/api/v1/cathedral-eval/lease", headers=_WORKER, json={"worker_id": "w1"}
+        )
+
+    async def submit(self, lease_id: str, bundle: dict[str, Any]) -> httpx.Response:
+        return await self.client.post(
+            f"/api/v1/cathedral-eval/leases/{lease_id}/result",
+            headers=_WORKER,
+            json={"bundle": bundle},
+        )
+
+    async def agent_with_ticket(
+        self, *, bench_version: int = BENCH, season_id: UUID | None = None
+    ) -> UUID:
+        async with self.maker() as session, session.begin():
+            agent = Agent(
+                agent_id=uuid4(),
+                miner_hotkey="5Fminer",
+                name=f"agent-{uuid4().hex[:6]}",
+                sha256="a" * 64,
+                status=AgentStatus.EVALUATING,
+                created_at=self.clock.now - timedelta(days=1),
+                screened_image_sha256="aa" * 32,
+                screened_image_size_bytes=1024,
+                screened_image_id="sha256:" + "aa" * 32,
+                screened_image_ref="registry.test/agent@sha256:" + "aa" * 32,
+                screened_image_upload_id=uuid4(),
+                screened_image_verified_at=self.clock.now - timedelta(days=1),
+            )
+            session.add(agent)
+            await session.flush()
+            session.add(
+                ValidatorTicket(
+                    agent_id=agent.agent_id,
+                    validator_hotkey=_KEY.ss58_address,
+                    slot_id=f"slot-{next(_SLOTS) % 8}",
+                    bench_version=bench_version,
+                    status=TicketStatus.ISSUED,
+                    purpose=TicketPurpose.CANONICAL_QUORUM,
+                    purpose_revision=1,
+                    issued_at=self.clock.now - timedelta(hours=1),
+                    deadline=self.clock.now + timedelta(hours=2),
+                    seed=42,
+                    dataset_sha256="bb" * 32,
+                    dueling_season_id=season_id,
+                    slice_sha256="cc" * 32 if season_id else None,
+                )
+            )
+            return agent.agent_id
+
+    async def scores(self, agent_id: UUID, composites: list[float]) -> None:
+        async with self.maker() as session, session.begin():
+            for idx, composite in enumerate(composites):
+                session.add(
+                    Score(
+                        agent_id=agent_id,
+                        bench_version=BENCH,
+                        validator_hotkey=f"5Fval{idx}",
+                        run_id=f"run-{idx}",
+                        signature=None,
+                        seed=idx,
+                        composite=composite,
+                        tool_mean=composite,
+                        memory_mean=0.0,
+                        median_ms=100,
+                        n=400,
+                        details={"composite_stderr": 0.01},
+                        generated_at=self.clock.now,
+                    )
+                )
+
+
+def ledger_headers() -> dict[str, str]:
+    """The scoring-ledger read proof (#3820 signs every Cathedral call with it)."""
+    nonce = uuid4()
+    requested_at = datetime.now(UTC)
+    stamp = requested_at.isoformat(timespec="microseconds")
+    message = f"validator-ledger:v1:{_KEY.ss58_address}:{nonce}:{stamp}".encode()
+    return {
+        "X-Validator-Hotkey": _KEY.ss58_address,
+        "X-Validator-Ledger-Nonce": str(nonce),
+        "X-Validator-Ledger-Requested-At": stamp,
+        "X-Validator-Ledger-Signature": _KEY.sign(message).hex(),
+    }
+
+
+def room_input(issued: dict[str, Any]) -> dict[str, Any]:
+    return json.loads(base64.b64decode(issued["room_input_b64"]))
+
+
+async def install_inference(
+    app: FastAPI, maker: async_sessionmaker[AsyncSession]
+) -> None:
+    """A mintable ticket-scoped grant for BENCH (policy + one eligible route)."""
+    from ditto.api_server.inference_routing import benchmark_model
+
+    now = datetime.now(UTC)
+    model = benchmark_model(BENCH)
+    async with maker() as session, session.begin():
+        session.add(
+            InferenceRoutingPolicy(
+                model=model,
+                enabled=True,
+                speed_weight=0.65,
+                cost_weight=0.25,
+                exploration_weight=0.10,
+                exploration_ticket_budget=3,
+                min_tool_accuracy=0.55,
+                min_composite=0.15,
+                min_calibration_samples=20,
+                max_error_rate=0.25,
+                max_timeout_rate=0.15,
+                cooldown_seconds=30,
+                ewma_alpha=0.20,
+                updated_at=now,
+            )
+        )
+        session.add(
+            InferenceProviderRoute(
+                model=model,
+                provider="Groq",
+                profile_revision="openrouter-route-test-v1",
+                status="healthy",
+                calibration_status="eligible",
+                calibration_tool_accuracy=0.65,
+                calibration_composite=0.20,
+                calibration_sample_count=60,
+                calibration_manifest_sha256="c" * 64,
+                ewma_error_rate=0,
+                ewma_timeout_rate=0,
+                sample_count=60,
+                selected_ticket_count=0,
+                exploration_ticket_count=0,
+                discovered_at=now,
+                last_observed_at=now,
+                updated_at=now,
+            )
+        )
+    app.state.config = replace(
+        app.state.config,
+        inference_proxy=replace(
+            app.state.config.inference_proxy,
+            enabled=True,
+            openrouter_api_key="test-only",
+            allowed_models=(model,),
+            routing_mode="adaptive",
+            public_base_url="https://platform.test",
+        ),
+    )
+
+
+def bundle_for(
+    env: Env,
+    lease_json: dict[str, Any],
+    *,
+    statement_edit: Callable[[dict[str, Any]], None] | None = None,
+    receipts_edit: Callable[[list[dict[str, Any]]], None] | None = None,
+    room_bytes: bytes | None = None,
+) -> dict[str, Any]:
+    """A signed synthetic bundle for exactly this Platform lease."""
+    lease = LeasePublic.from_json(lease_json)
+    lease_bundle = room_bytes or canonical_json(lease.to_json())
+    per_case = encode_per_case(fake.per_case_rows())
+    stmt = fake.statement_for(lease, env.policy, per_case, lease_bundle)
+    if statement_edit is not None:
+        statement_edit(stmt)
+    statement = encode_statement(stmt)
+    receipts = fake.receipt_statements(env.policy, lease_bundle, statement, per_case)
+    if receipts_edit is not None:
+        receipts_edit(receipts)
+    return {
+        "schema": BUNDLE_SCHEMA,
+        "statement_b64": base64.b64encode(statement).decode(),
+        "per_case_b64": base64.b64encode(per_case).decode(),
+        "evidence": env.hotel.evidence(receipts),
+    }
+
+
+@pytest.fixture
+async def env(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[Env]:
+    app.state.config = replace(
+        app.state.config,
+        admin_api_token=_ADMIN_TOKEN,
+        cathedral_eval_worker_token=_WORKER_TOKEN,
+    )
+    app.state.session_maker = session_maker
+
+    async def _session() -> AsyncIterator[AsyncSession]:
+        async with session_maker() as session:
+            yield session
+
+    async def _chain() -> Any:
+        chain = MagicMock()
+        chain.get_recent_neurons = AsyncMock(
+            return_value=[
+                NeuronInfo(
+                    hotkey=_KEY.ss58_address,
+                    coldkey="cold",
+                    uid=1,
+                    stake=1000.0,
+                    validator_permit=True,
+                )
+            ]
+        )
+        return chain
+
+    app.dependency_overrides[get_session] = _session
+    app.dependency_overrides[get_storage_client] = FakeStorage
+    app.dependency_overrides[get_chain_client] = _chain
+    await install_inference(app, session_maker)
+    clock = Clock(T0)
+    app.state.cathedral_clock = clock
+    hotel = fake.FakeCathedral()
+    yield Env(app, client, clock, session_maker, hotel, fake.test_policy(hotel))
+
+
+async def _issued(env: Env) -> dict[str, Any]:
+    response = await env.lease()
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+# ─── Worker auth and default-off ─────────────────────────────────────────────
+
+
+async def test_mode_off_answers_204(env: Env) -> None:
+    await env.agent_with_ticket()
+    response = await env.lease()
+    assert response.status_code == 204
+    view = (
+        await env.client.get("/api/v1/admin/cathedral-eval/settings", headers=_ADMIN)
+    ).json()
+    assert view["settings"]["mode"] == "off"
+    assert view["settings"]["score_diff_z"] == 1.64
+    assert view["version"] == 0
+
+
+async def test_worker_auth(env: Env) -> None:
+    bad = await env.client.post(
+        "/api/v1/cathedral-eval/lease",
+        headers={"Authorization": "Bearer nope"},
+        json={"worker_id": "w"},
+    )
+    assert bad.status_code == 401
+    env.app.state.config = replace(
+        env.app.state.config, cathedral_eval_worker_token=None
+    )
+    assert (await env.lease()).status_code == 503
+
+
+# ─── Settings and audit ──────────────────────────────────────────────────────
+
+
+async def test_settings_write_is_guarded_and_audited(env: Env) -> None:
+    no_policy = await env.settings(runner_policy=None)
+    assert no_policy.status_code == 422
+    current = (
+        await env.client.get("/api/v1/admin/cathedral-eval/settings", headers=_ADMIN)
+    ).json()
+    wrong = await env.client.put(
+        "/api/v1/admin/cathedral-eval/settings",
+        headers=_ADMIN,
+        json={
+            "expected_version": current["version"],
+            "settings": {"mode": "shadow", "runner_policy": env.policy.to_json()},
+            "reason": "wrong confirmation phrase",
+            "actor": "ops@test",
+            "confirmation": "yes",
+        },
+    )
+    assert wrong.status_code == 422
+    short = await env.client.put(
+        "/api/v1/admin/cathedral-eval/settings",
+        headers=_ADMIN,
+        json={
+            "expected_version": 0,
+            "settings": {"mode": "off"},
+            "reason": "short",
+            "actor": "ops@test",
+            "confirmation": settings_confirmation("off"),
+        },
+    )
+    assert short.status_code == 422
+    canary_without_agents = await env.settings(mode="canary")
+    assert canary_without_agents.status_code == 422
+
+    ok = await env.settings()
+    assert ok.status_code == 200, ok.text
+    body = ok.json()
+    assert body["version"] == 1
+    assert body["runner_policy_digest"] == env.policy.digest()
+    assert body["room_command_sha256"] == env.policy.room_command_sha256()
+
+    stale = await env.settings(expected_version=0)
+    assert stale.status_code == 409
+
+    audit = (
+        await env.client.get(
+            "/api/v1/admin/cathedral-eval/settings/audit", headers=_ADMIN
+        )
+    ).json()
+    assert audit["count"] == 1
+    row = audit["items"][0]
+    assert row["actor"] == "ops@test"
+    assert row["before"]["mode"] == "off"
+    assert row["after"]["mode"] == "shadow"
+    async with env.maker() as session:
+        assert (
+            len((await session.scalars(select(CathedralEvalSettingsAudit))).all()) == 1
+        )
+
+
+# ─── Shadow lease, ingest, feed, verdicts ────────────────────────────────────
+
+
+async def test_shadow_lease_ingest_and_validator_feed(env: Env) -> None:
+    agent_id = await env.agent_with_ticket()
+    assert (await env.settings()).status_code == 200
+    issued = await _issued(env)
+    lease = issued["lease"]
+    assert set(issued) == {"lease", "runner_policy", "room_input_b64"}
+    assert lease["agent_id"] == str(agent_id)
+    assert lease["seed"] == 42
+    assert lease["seed_scope"] == "agent"
+    assert lease["dataset_sha256"] == "bb" * 32
+    assert lease["weight_eligible"] is False
+    assert lease["runner_policy_digest"] == env.policy.digest()
+    assert len(lease["nonce_hex"]) == 64
+    assert issued["runner_policy"] == env.policy.to_json()
+
+    # The room input (#3821): the lease fields at the top level, the job a
+    # validator would lease, the artifact, and the lease-scoped exchange.
+    raw = base64.b64decode(issued["room_input_b64"])
+    room = json.loads(raw)
+    assert room["room_input_schema"] == "ditto.sn118.cathedral_room_input.v1"
+    assert LeasePublic.from_json(room) == LeasePublic.from_json(lease)
+    assert room["runner_policy"] == env.policy.to_json()
+    job = room["job"]
+    assert job["agent_id"] == str(agent_id)
+    assert job["seed"] == 42 and job["seed_scope"] == "agent"
+    assert job["requires_screened_image"] is True
+    assert job["inference"]["grant_id"]
+    assert room["artifact"]["screened_image_sha256"] == "aa" * 32
+    assert room["artifact"]["screened_image_url"].startswith("https://storage.test/")
+    exchange = room["inference_exchange"]
+    assert exchange["url"] == (
+        f"https://platform.test/api/v1/cathedral-eval/leases/{lease['lease_id']}"
+        "/inference/exchange"
+    )
+    assert len(exchange["token"]) >= 32
+    async with env.maker() as session:
+        ticket = await session.get(
+            ValidatorTicket,
+            (agent_id, BENCH, f"cathedral-runner:{lease['lease_id']}"),
+        )
+        assert ticket is not None
+        assert ticket.purpose == TicketPurpose.CATHEDRAL_EVAL
+        assert ticket.status == TicketStatus.ISSUED
+    # One shadow replicate per agent; the runner ticket is never a candidate.
+    assert (await env.lease()).status_code == 204
+
+    broker = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode()
+
+    async def _exchange(token: str, **overrides: Any) -> httpx.Response:
+        return await env.client.post(
+            exchange["url"].removeprefix("https://platform.test"),
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "lease_id": lease["lease_id"],
+                "grant_id": job["inference"]["grant_id"],
+                "broker_public_key": broker,
+                "nonce": str(uuid4()),
+                "requested_at": env.clock.now.isoformat(),
+                **overrides,
+            },
+        )
+
+    assert (await _exchange("x" * 43)).status_code == 401
+    exchanged = await _exchange(exchange["token"])
+    assert exchanged.status_code == 200, exchanged.text
+    body = exchanged.json()
+    assert body["grant_id"] == job["inference"]["grant_id"]
+    assert body["proxy_url"] == job["inference"]["proxy_url"]
+    assert body["bearer"]
+    nonce = str(uuid4())
+    assert (await _exchange(exchange["token"], nonce=nonce)).status_code == 200
+    assert (await _exchange(exchange["token"], nonce=nonce)).status_code == 409
+    wrong_grant = await _exchange(exchange["token"], grant_id=str(uuid4()))
+    assert wrong_grant.status_code == 409
+
+    env.clock.now = T0 + timedelta(hours=1)
+    bundle = bundle_for(env, lease, room_bytes=raw)
+    result = await env.submit(lease["lease_id"], bundle)
+    assert result.status_code == 200, result.text
+    body = result.json()
+    assert body["platform_verdict"] == "verified"
+    assert body["lease_status"] == "verified"
+    assert body["bundle_sha256"] == bundle_sha256(bundle)
+
+    # The result revoked the room's token, grant and ticket.
+    assert (await _exchange(exchange["token"])).status_code == 401
+    async with env.maker() as session:
+        ticket = await session.get(
+            ValidatorTicket,
+            (agent_id, BENCH, f"cathedral-runner:{lease['lease_id']}"),
+        )
+        assert ticket is not None and ticket.status == TicketStatus.EXPIRED
+        grant = await session.get(InferenceGrant, UUID(job["inference"]["grant_id"]))
+        assert grant is not None and grant.status == "revoked"
+
+    again = await env.submit(lease["lease_id"], bundle)
+    assert again.status_code == 409
+
+    feed = await env.client.get(
+        "/api/v1/validator/cathedral-eval/attestations?limit=10",
+        headers=ledger_headers(),
+    )
+    assert feed.status_code == 200, feed.text
+    items = feed.json()["items"]
+    assert len(items) == 1
+    assert items[0]["lease"] == lease
+    assert items[0]["bundle"] == bundle
+    assert items[0]["runner_policy"] == env.policy.to_json()
+    assert feed.json()["next_cursor"] is None
+    caught_up = await env.client.get(
+        "/api/v1/validator/cathedral-eval/attestations",
+        params={"after": items[0]["cursor"]},
+        headers=ledger_headers(),
+    )
+    assert caught_up.json()["items"] == []
+    unsigned = await env.client.get(
+        "/api/v1/validator/cathedral-eval/attestations", headers=_VALIDATOR
+    )
+    assert unsigned.status_code == 401
+
+    report = [
+        {"bundle_sha256": body["bundle_sha256"], "verdict": "verified", "code": None},
+        {"bundle_sha256": "ee" * 32, "verdict": "verified", "code": None},
+    ]
+    verdicts = await env.client.post(
+        "/api/v1/validator/cathedral-eval/verdicts",
+        headers=ledger_headers(),
+        json=report,
+    )
+    assert verdicts.status_code == 200, verdicts.text
+    assert verdicts.json() == {"accepted": 1, "unknown_bundles": ["ee" * 32]}
+    replayed_proof = ledger_headers()
+    first = await env.client.post(
+        "/api/v1/validator/cathedral-eval/verdicts",
+        headers=replayed_proof,
+        json=report[:1],
+    )
+    assert first.status_code == 200
+    second = await env.client.post(
+        "/api/v1/validator/cathedral-eval/verdicts",
+        headers=replayed_proof,
+        json=report[:1],
+    )
+    assert second.status_code == 409
+
+    detail = (
+        await env.client.get(
+            f"/api/v1/admin/cathedral-eval/attestations/{body['bundle_sha256']}",
+            headers=_ADMIN,
+        )
+    ).json()
+    assert detail["attestation"]["validator_verified"] == 1
+    assert detail["statement"]["lease_nonce_hex"] == lease["nonce_hex"]
+
+    listing = (
+        await env.client.get(
+            "/api/v1/admin/cathedral-eval/attestations?status=verified",
+            headers=_ADMIN,
+        )
+    ).json()
+    assert listing["count"] == 1
+    assert listing["items"][0]["composite"] == pytest.approx(0.500001)
+
+    leases = (
+        await env.client.get("/api/v1/admin/cathedral-eval/leases", headers=_ADMIN)
+    ).json()
+    assert leases["items"][0]["status"] == "verified"
+
+    fleet = (
+        await env.client.get(
+            "/api/v1/admin/cathedral-eval/verifier-fleet", headers=_ADMIN
+        )
+    ).json()
+    assert fleet["required_protocol"] == 38
+    assert fleet["rows"][0]["verified"] == 1
+    assert fleet["rows"][0]["disagreements"] == 0
+    assert fleet["fleet_ready"] is False
+
+    await env.scores(agent_id, [0.49, 0.50, 0.52])
+    diffs = (
+        await env.client.get(
+            "/api/v1/admin/cathedral-eval/shadow-diffs", headers=_ADMIN
+        )
+    ).json()
+    assert diffs["summary"]["n_agents"] == 1
+    assert diffs["summary"]["verifier_disagreements"] == 0
+    row = diffs["rows"][0]
+    assert row["validator_median_composite"] == pytest.approx(0.50)
+    assert row["within"] is True
+
+    status = (await env.client.get("/api/v1/public/cathedral-eval/status")).json()
+    assert status["mode"] == "shadow"
+    assert status["verified_count"] == 1
+    assert status["shadow_agreement_rate"] == 1.0
+    per_agent = (
+        await env.client.get(f"/api/v1/public/cathedral-eval/agents/{agent_id}")
+    ).json()
+    assert per_agent["verified"] == 1
+    assert per_agent["latest_verdict"] == "verified"
+
+
+async def _heartbeat(env: Env, *, protocol: int, mode: str | None) -> None:
+    now = datetime.now(UTC)
+    async with env.maker() as session, session.begin():
+        session.add(
+            ValidatorHeartbeat(
+                validator_hotkey=_KEY.ss58_address,
+                software_version="1.0.0",
+                protocol_version=protocol,
+                code_digest="ab" * 32,
+                state="idle",
+                first_seen_at=now,
+                cathedral_verifier=(
+                    {"mode": mode, "verified": 0} if mode is not None else None
+                ),
+                reported_at=now,
+                seen_at=now,
+                signature="00" * 64,
+            )
+        )
+
+
+async def test_cutover_needs_the_whole_fleet_enforcing(env: Env) -> None:
+    agent_id = await env.agent_with_ticket()
+    env.clock.now = datetime.now(UTC)
+    assert (await env.settings()).status_code == 200
+    await _heartbeat(env, protocol=38, mode="shadow")
+    blocked = await env.settings(mode="cutover", canary_agent_ids=[str(agent_id)])
+    assert blocked.status_code == 409
+    fleet = (
+        await env.client.get(
+            "/api/v1/admin/cathedral-eval/verifier-fleet", headers=_ADMIN
+        )
+    ).json()
+    assert fleet["live_validators"] == 1
+    assert fleet["live_supporting"] == 1
+    assert fleet["live_enforcing"] == 0
+    assert fleet["rows"][0]["verifier_mode"] == "shadow"
+    async with env.maker() as session, session.begin():
+        await session.execute(
+            text(
+                "UPDATE validator_heartbeats SET cathedral_verifier = "
+                '\'{"mode": "enforce"}\'::jsonb'
+            )
+        )
+    ok = await env.settings(mode="cutover", canary_agent_ids=[str(agent_id)])
+    assert ok.status_code == 200, ok.text
+    fleet = (
+        await env.client.get(
+            "/api/v1/admin/cathedral-eval/verifier-fleet", headers=_ADMIN
+        )
+    ).json()
+    assert fleet["fleet_ready"] is True
+    assert fleet["rows"][0]["cutover_ready"] is True
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("tampered", "output_hash_mismatch"),
+        ("wrong_nonce", "lease_mismatch"),
+        ("dataset", "dataset_hash_mismatch"),
+        ("stale", "stale_attestation"),
+    ],
+)
+async def test_rejected_bundles_are_stored_with_their_code(
+    env: Env, label: str, expected: str
+) -> None:
+    await env.agent_with_ticket()
+    assert (await env.settings()).status_code == 200
+    lease = (await _issued(env))["lease"]
+    env.clock.now = T0 + timedelta(hours=1)
+    if label == "tampered":
+        bundle = bundle_for(env, lease)
+        raw = bytearray(base64.b64decode(bundle["statement_b64"]))
+        raw[raw.index(b'"composite_micros":') + 19] = ord("9")
+        bundle["statement_b64"] = base64.b64encode(bytes(raw)).decode()
+    elif label == "wrong_nonce":
+        bundle = bundle_for(
+            env, lease, statement_edit=lambda s: s.update(lease_nonce_hex="ab" * 32)
+        )
+    elif label == "dataset":
+        bundle = bundle_for(
+            env, lease, statement_edit=lambda s: s.update(dataset_sha256="dd" * 32)
+        )
+    else:
+        # The room was deleted after the lease deadline (plus skew).
+        late = lease["deadline"] + 3600
+
+        def _late(receipts: list[dict[str, Any]]) -> None:
+            receipts[-1]["issued_at"] = late
+
+        bundle = bundle_for(env, lease, receipts_edit=_late)
+        env.clock.now = datetime.fromtimestamp(late + 60, UTC)
+    response = await env.submit(lease["lease_id"], bundle)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["platform_verdict"] == "rejected"
+    assert body["rejection_code"] == expected
+    assert body["lease_status"] == "rejected"
+    async with env.maker() as session:
+        row = await session.scalar(select(CathedralEvalAttestation))
+        assert row is not None
+        assert row.rejection_code == expected
+        assert row.bundle == bundle
+    rejected = (
+        await env.client.get(
+            f"/api/v1/admin/cathedral-eval/attestations?code={expected}",
+            headers=_ADMIN,
+        )
+    ).json()
+    assert rejected["count"] == 1
+
+
+async def test_replayed_bundle_and_nonce_are_refused(env: Env) -> None:
+    await env.agent_with_ticket()
+    await env.agent_with_ticket()
+    assert (await env.settings()).status_code == 200
+    first = (await _issued(env))["lease"]
+    second = (await _issued(env))["lease"]
+    assert first["nonce_hex"] != second["nonce_hex"]
+    env.clock.now = T0 + timedelta(hours=1)
+    bundle = bundle_for(env, first)
+    assert (await env.submit(first["lease_id"], bundle)).json()[
+        "platform_verdict"
+    ] == "verified"
+    # The same bytes for another lease: a replay, refused outright.
+    replay = await env.submit(second["lease_id"], bundle)
+    assert replay.status_code == 409
+    # A nonce is single-use at the database level too.
+    async with env.maker() as session:
+        with pytest.raises(Exception, match="cathedral_eval_leases_nonce_key"):
+            async with session.begin():
+                await session.execute(
+                    text(
+                        "UPDATE cathedral_eval_leases SET nonce_hex = :n "
+                        "WHERE lease_id = :l"
+                    ),
+                    {"n": first["nonce_hex"], "l": second["lease_id"]},
+                )
+
+
+async def test_infra_failure_parks_without_retry(env: Env) -> None:
+    await env.agent_with_ticket()
+    assert (await env.settings()).status_code == 200
+    lease = (await _issued(env))["lease"]
+    failed = await env.client.post(
+        f"/api/v1/cathedral-eval/leases/{lease['lease_id']}/failure",
+        headers=_WORKER,
+        json={"code": "cathedral_unavailable", "detail": "room create 503"},
+    )
+    assert failed.status_code == 200, failed.text
+    assert failed.json()["lease_status"] == "infra_failed"
+    again = await env.client.post(
+        f"/api/v1/cathedral-eval/leases/{lease['lease_id']}/failure",
+        headers=_WORKER,
+        json={"code": "cathedral_unavailable"},
+    )
+    assert again.status_code == 409
+    # No automatic retry: the agent's shadow replicate is spent.
+    assert (await env.lease()).status_code == 204
+    late = await env.submit(lease["lease_id"], bundle_for(env, lease))
+    assert late.status_code == 409
+
+
+async def test_room_cap_and_hourly_sample(env: Env) -> None:
+    for _ in range(3):
+        await env.agent_with_ticket()
+    assert (await env.settings(max_concurrent_rooms=1)).status_code == 200
+    assert (await env.lease()).status_code == 200
+    assert (await env.lease()).status_code == 204
+    assert (
+        await env.settings(max_concurrent_rooms=5, shadow_sample_per_hour=2)
+    ).status_code == 200
+    assert (await env.lease()).status_code == 200
+    assert (await env.lease()).status_code == 204
+
+
+async def test_dueling_version_needs_an_open_season(env: Env) -> None:
+    await env.agent_with_ticket(bench_version=18, season_id=uuid4())
+    assert (await env.settings()).status_code == 200
+    assert (await env.lease()).status_code == 204
+
+
+# ─── Canary: weight-eligible replicates and the ledger binding ───────────────
+
+
+async def test_canary_replicates_bind_the_ledger_entry(env: Env) -> None:
+    agent_id = await env.agent_with_ticket()
+    await env.scores(agent_id, [0.5])
+    assert (
+        await env.settings(mode="canary", canary_agent_ids=[str(agent_id)])
+    ).status_code == 200
+    refs_key = {agent_id: ("5Fminer", BENCH)}
+    leases = [(await _issued(env))["lease"] for _ in range(3)]
+    assert (await env.lease()).status_code == 204
+    assert [lease["replicate"] for lease in leases] == [0, 1, 2]
+    assert len({lease["seed"] for lease in leases}) == 3
+    assert all(lease["weight_eligible"] for lease in leases)
+    env.clock.now = T0 + timedelta(hours=1)
+    shas = []
+    for lease in leases[:2]:
+        body = (await env.submit(lease["lease_id"], bundle_for(env, lease))).json()
+        assert body["platform_verdict"] == "verified", body
+        shas.append(body["bundle_sha256"])
+    async with env.maker() as session:
+        # Two of three replicates: not yet bound.
+        assert await lane.ledger_bundle_refs(session, refs_key) == {}
+    body = (await env.submit(leases[2]["lease_id"], bundle_for(env, leases[2]))).json()
+    shas.append(body["bundle_sha256"])
+    async with env.maker() as session:
+        assert await lane.ledger_bundle_refs(session, refs_key) == {agent_id: shas}
+    assert (await env.settings(mode="shadow")).status_code == 200
+    async with env.maker() as session:
+        assert await lane.ledger_bundle_refs(session, refs_key) == {}
+
+
+# ─── Pure math ───────────────────────────────────────────────────────────────
+
+
+def test_shadow_diff_math() -> None:
+    pair = lane.ShadowPair(
+        agent_id=uuid4(),
+        bench_version=BENCH,
+        cathedral_composite=0.60,
+        cathedral_stderr=0.03,
+        validator_composites=(0.50, 0.55, 0.40),
+        validator_stderrs=(0.04, 0.04, 0.05),
+    )
+    row = lane.shadow_diff_row(pair, z_limit=1.64)
+    assert row.validator_median_composite == pytest.approx(0.50)
+    assert row.validator_stderr == pytest.approx(0.04)
+    assert row.diff == pytest.approx(0.10)
+    assert row.z == pytest.approx(0.10 / 0.05)
+    assert row.within is False
+    inside = lane.shadow_diff_row(replace(pair, cathedral_composite=0.55), z_limit=1.64)
+    assert inside.z == pytest.approx(1.0)
+    assert inside.within is True
+    exact = lane.shadow_diff_row(
+        replace(
+            pair,
+            cathedral_composite=0.5,
+            cathedral_stderr=0.0,
+            validator_stderrs=(),
+        ),
+        z_limit=1.64,
+    )
+    assert exact.z is None and exact.within is True
+
+    summary = lane.shadow_summary([row, inside], disagreements=2, z_limit=1.64)
+    assert summary.n_agents == 2
+    assert summary.pct_within == 0.5
+    assert summary.mean_diff == pytest.approx(0.075)
+    low, high = summary.mean_diff_ci95 or (0.0, 0.0)
+    assert low < 0.075 < high
+    assert summary.verifier_disagreements == 2
+    empty = lane.shadow_summary([], disagreements=0, z_limit=1.64)
+    assert empty.pct_within is None and empty.mean_diff_ci95 is None
+
+
+def test_replicate_seed_is_stable_and_distinct() -> None:
+    agent = uuid4()
+    seeds = {lane.replicate_seed(agent, BENCH, i) for i in range(3)}
+    assert len(seeds) == 3
+    assert lane.replicate_seed(agent, BENCH, 0) == lane.replicate_seed(agent, BENCH, 0)
+    assert all(0 <= seed < 2**62 for seed in seeds)
+    assert lane.replicate_median_micros([3, 1, 2]) == 2

@@ -18,7 +18,11 @@ from ditto.api_models.benchmark_contract import (
     benchmark_contract,
     latest_benchmark_contract,
 )
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.ticket_status import (
+    DIAGNOSTIC_LEASE_PURPOSES,
+    TicketPurpose,
+    TicketStatus,
+)
 from ditto.api_models.validator_capabilities import (
     ScorerBenchmarkCapability,
     ValidatorCapabilities,
@@ -1986,7 +1990,7 @@ def _rollout_member_candidates(
         select(func.count(ValidatorTicket.validator_hotkey))
         .where(
             ValidatorTicket.agent_id == BenchmarkRolloutMember.agent_id,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             ValidatorTicket.bench_version == rollout.desired_version,
             ValidatorTicket.status == TicketStatus.ISSUED,
             ValidatorTicket.deadline > now,
@@ -2446,7 +2450,7 @@ async def _issue_rollout_member_ticket(
             ticket.status != TicketStatus.EXPIRED
             or (retry_after is not None and retry_after > now)
             or (
-                ticket.purpose != TicketPurpose.BENCHMARK_CANARY
+                ticket.purpose not in DIAGNOSTIC_LEASE_PURPOSES
                 and ticket.provider_outage_epoch is None
                 and ticket.attempt_count >= ticket_attempt_cap(ticket)
             )

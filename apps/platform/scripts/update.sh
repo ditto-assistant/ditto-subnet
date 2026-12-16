@@ -203,6 +203,9 @@ on_deploy_exit() {
         if grep -q '^name = "ditto-edge-protocol"$' uv.lock 2>/dev/null; then
           edge_reinstall="--reinstall-package ditto-edge-protocol"
         fi
+        if grep -q '^name = "ditto-cathedral-attestation"$' uv.lock 2>/dev/null; then
+          edge_reinstall="$edge_reinstall --reinstall-package ditto-cathedral-attestation"
+        fi
         # shellcheck disable=SC2086
         uv sync --reinstall-package ditto-screening-protocol $edge_reinstall \
           >/dev/null 2>&1 || \
@@ -298,6 +301,10 @@ echo "==> syncing dependencies"
 edge_reinstall=""
 if grep -q '^name = "ditto-edge-protocol"$' uv.lock 2>/dev/null; then
   edge_reinstall="--reinstall-package ditto-edge-protocol"
+fi
+# A revision from before the Cathedral eval offload locks no verifier package.
+if grep -q '^name = "ditto-cathedral-attestation"$' uv.lock 2>/dev/null; then
+  edge_reinstall="$edge_reinstall --reinstall-package ditto-cathedral-attestation"
 fi
 # shellcheck disable=SC2086
 uv sync --reinstall-package ditto-screening-protocol $edge_reinstall

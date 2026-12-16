@@ -1262,6 +1262,132 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/cathedral-eval/attestations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Attestations */
+        get: operations["list_attestations_api_v1_admin_cathedral_eval_attestations_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cathedral-eval/attestations/{bundle_sha256}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Attestation */
+        get: operations["get_attestation_api_v1_admin_cathedral_eval_attestations__bundle_sha256__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cathedral-eval/leases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Leases */
+        get: operations["list_leases_api_v1_admin_cathedral_eval_leases_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cathedral-eval/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Settings */
+        get: operations["get_settings_api_v1_admin_cathedral_eval_settings_get"];
+        /** Put Settings */
+        put: operations["put_settings_api_v1_admin_cathedral_eval_settings_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cathedral-eval/settings/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Settings Audit */
+        get: operations["settings_audit_api_v1_admin_cathedral_eval_settings_audit_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cathedral-eval/shadow-diffs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shadow Diffs
+         * @description Per-agent Cathedral vs validator-median composites, and the summary.
+         */
+        get: operations["shadow_diffs_api_v1_admin_cathedral_eval_shadow_diffs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cathedral-eval/verifier-fleet": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Verifier Fleet
+         * @description Per-validator verdict counts, last report and protocol-38 adoption.
+         */
+        get: operations["verifier_fleet_api_v1_admin_cathedral_eval_verifier_fleet_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/cla/settings": {
         parameters: {
             query?: never;
@@ -7333,6 +7459,103 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cathedral-eval/lease": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lease
+         * @description Issue one Cathedral eval lease, or 204.
+         *
+         *     The lease is ``LeasePublic.to_json()`` with a fresh single-use nonce
+         *     (``secrets.token_bytes(32)``). Its inference capability is minted exactly
+         *     as a validator lease mints one, on a ``cathedral_eval`` ticket held by the
+         *     lease's Platform-owned runner identity; the room binds it to its own
+         *     broker key through ``.../inference/exchange`` with the lease-scoped token
+         *     in ``room_input_b64``. A lease the relay cannot serve is never issued.
+         */
+        post: operations["lease_api_v1_cathedral_eval_lease_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cathedral-eval/leases/{lease_id}/failure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Report Failure
+         * @description Record an infrastructure failure: never a miner fault, never retried.
+         */
+        post: operations["report_failure_api_v1_cathedral_eval_leases__lease_id__failure_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cathedral-eval/leases/{lease_id}/inference/exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Room Inference Exchange
+         * @description Bind the lease's ticket-scoped grant to the room's broker key.
+         *
+         *     Authenticated by the lease-scoped bearer Platform put in the room input:
+         *     valid for this one lease, until its deadline, and revoked when the lease
+         *     takes a result or a failure. The grant activation is the validator
+         *     exchange's own (``activate_inference_grant``) under the lease's runner
+         *     identity, so the answer and every later relay admission are unchanged.
+         */
+        post: operations["room_inference_exchange_api_v1_cathedral_eval_leases__lease_id__inference_exchange_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cathedral-eval/leases/{lease_id}/result": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Submit Result
+         * @description Verify the bundle on ingest and store it, verified or rejected.
+         *
+         *     A lease takes exactly one result: a second one is 409. A rejected bundle
+         *     is stored with its code (the quarantine audit) and the lease is
+         *     ``rejected``; nothing retries it.
+         */
+        post: operations["submit_result_api_v1_cathedral_eval_leases__lease_id__result_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/cla/sign": {
         parameters: {
             query?: never;
@@ -9396,6 +9619,49 @@ export interface paths {
         };
         /** Bounty Detail */
         get: operations["bounty_detail_api_v1_public_bounties__bounty_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/cathedral-eval/agents/{agent_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Public Agent Status
+         * @description One agent's Cathedral attestations: counts and the latest verdict.
+         */
+        get: operations["public_agent_status_api_v1_public_cathedral_eval_agents__agent_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/public/cathedral-eval/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Public Status
+         * @description Mode, verified count, last verified run and shadow agreement.
+         *
+         *     Bounded: three aggregate reads plus the shadow pairing, which reads only
+         *     verified shadow attestations' columns. Cached 30 s at the edge.
+         */
+        get: operations["public_status_api_v1_public_cathedral_eval_status_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -11701,6 +11967,53 @@ export interface paths {
          */
         put: operations["submit_transcript_api_v1_validator_agent__agent_id__transcript__run_id__put"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/validator/cathedral-eval/attestations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Attestation Feed
+         * @description Every stored bundle after ``after``, oldest first, with its lease.
+         *
+         *     Validators verify each bundle against ``lease`` and ``runner_policy`` as
+         *     Platform recorded them, never against the statement's own copy. The
+         *     cursor is opaque; paging ends on a short page or a null ``next_cursor``.
+         */
+        get: operations["attestation_feed_api_v1_validator_cathedral_eval_attestations_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/validator/cathedral-eval/verdicts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Report Verdicts
+         * @description Store a validator's offline verdicts (upsert per bundle and hotkey).
+         *
+         *     Advisory: Platform compares them with its ingest verdict. The reporting
+         *     validator's heartbeat protocol is recorded beside each verdict.
+         */
+        post: operations["report_verdicts_api_v1_validator_cathedral_eval_verdicts_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -24104,6 +24417,620 @@ export interface components {
              * @default 0
              */
             std_err: number;
+        };
+        /** CathedralAttestationDetail */
+        CathedralAttestationDetail: {
+            attestation: components["schemas"]["CathedralAttestationRow"];
+            /** Bundle Bytes */
+            bundle_bytes: number;
+            /** Lease */
+            lease: {
+                [key: string]: unknown;
+            };
+            /** Runner Policy */
+            runner_policy: {
+                [key: string]: unknown;
+            };
+            /**
+             * Statement
+             * @description Decoded statement.json, when it parses.
+             */
+            statement?: {
+                [key: string]: unknown;
+            } | null;
+            /** Validator Verdicts */
+            validator_verdicts: components["schemas"]["CathedralValidatorVerdictRow"][];
+        };
+        /** CathedralAttestationFeed */
+        CathedralAttestationFeed: {
+            /** Items */
+            items: components["schemas"]["CathedralAttestationFeedItem"][];
+            /**
+             * Next Cursor
+             * @description Opaque; pass as ``after``. Null (or a short page) ends paging.
+             */
+            next_cursor?: string | null;
+        };
+        /** CathedralAttestationFeedItem */
+        CathedralAttestationFeedItem: {
+            /** Bundle */
+            bundle: {
+                [key: string]: unknown;
+            };
+            /** Bundle Sha256 */
+            bundle_sha256: string;
+            /**
+             * Cursor
+             * @description Opaque; pass the page's next_cursor.
+             */
+            cursor: string;
+            /**
+             * Lease
+             * @description LeasePublic.to_json().
+             */
+            lease: {
+                [key: string]: unknown;
+            };
+            /**
+             * Platform Verdict
+             * @enum {string}
+             */
+            platform_verdict: "verified" | "rejected";
+            /** Runner Policy */
+            runner_policy: {
+                [key: string]: unknown;
+            };
+        };
+        /** CathedralAttestationPage */
+        CathedralAttestationPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["CathedralAttestationRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /** CathedralAttestationRow */
+        CathedralAttestationRow: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Bench Version */
+            bench_version: number;
+            /** Bundle Sha256 */
+            bundle_sha256: string;
+            /** Composite */
+            composite?: number | null;
+            /** Composite Stderr */
+            composite_stderr?: number | null;
+            /** Cost Usd */
+            cost_usd?: number | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Detail */
+            detail?: string | null;
+            /** Hotel */
+            hotel?: string | null;
+            /** Id */
+            id: number;
+            /** Lease Id */
+            lease_id: string;
+            /** Measurement */
+            measurement?: string | null;
+            /**
+             * Platform Verdict
+             * @enum {string}
+             */
+            platform_verdict: "verified" | "rejected";
+            /**
+             * Purpose
+             * @enum {string}
+             */
+            purpose: "shadow" | "canary" | "cutover";
+            /** Rejection Code */
+            rejection_code?: string | null;
+            /** Tenancy */
+            tenancy?: string | null;
+            /**
+             * Validator Rejected
+             * @default 0
+             */
+            validator_rejected: number;
+            /**
+             * Validator Verified
+             * @default 0
+             */
+            validator_verified: number;
+            /** Verifier Package Version */
+            verifier_package_version: string;
+            /** Wall Ms */
+            wall_ms?: number | null;
+        };
+        /** CathedralEvalSettingsAuditPage */
+        CathedralEvalSettingsAuditPage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["CathedralEvalSettingsAuditRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /** CathedralEvalSettingsAuditRow */
+        CathedralEvalSettingsAuditRow: {
+            /** Actor */
+            actor: string;
+            /** After */
+            after: {
+                [key: string]: unknown;
+            };
+            /** Before */
+            before: {
+                [key: string]: unknown;
+            };
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Id */
+            id: number;
+            /** Reason */
+            reason: string;
+            /** Version */
+            version: number;
+        };
+        /** CathedralEvalSettingsUpdate */
+        CathedralEvalSettingsUpdate: {
+            /** Actor */
+            actor: string;
+            /** Confirmation */
+            confirmation: string;
+            /** Expected Version */
+            expected_version: number;
+            /** Reason */
+            reason: string;
+            settings: components["schemas"]["CathedralEvalSettingsValues"];
+        };
+        /**
+         * CathedralEvalSettingsValues
+         * @description The operator knob. Every field has a default; the default is ``off``.
+         */
+        CathedralEvalSettingsValues: {
+            /** Canary Agent Ids */
+            canary_agent_ids?: string[];
+            /** Dedicated Hotel Id */
+            dedicated_hotel_id?: string | null;
+            /**
+             * Fallback After Minutes
+             * @default 60
+             */
+            fallback_after_minutes: number;
+            /**
+             * Max Concurrent Rooms
+             * @default 2
+             */
+            max_concurrent_rooms: number;
+            /**
+             * Mode
+             * @default off
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "canary" | "cutover";
+            /**
+             * Runner Policy
+             * @description RunnerPolicy JSON (ditto.sn118.cathedral_runner_policy.v1). Required for any mode other than off; Platform parses it with the shared verifier before saving.
+             */
+            runner_policy?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Score Diff Z
+             * @default 1.64
+             */
+            score_diff_z: number;
+            /**
+             * Shadow Sample Per Hour
+             * @default 4
+             */
+            shadow_sample_per_hour: number;
+            /**
+             * Validator Fallback
+             * @default true
+             */
+            validator_fallback: boolean;
+        };
+        /** CathedralEvalSettingsView */
+        CathedralEvalSettingsView: {
+            /** Confirmation Hint */
+            confirmation_hint: string;
+            defaults: components["schemas"]["CathedralEvalSettingsValues"];
+            /** Room Command Sha256 */
+            room_command_sha256?: string | null;
+            /** Runner Policy Digest */
+            runner_policy_digest?: string | null;
+            settings: components["schemas"]["CathedralEvalSettingsValues"];
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+            /** Version */
+            version: number;
+        };
+        /**
+         * CathedralExchangeRequest
+         * @description The room binds its lease's grant to its in-scorer broker key.
+         *
+         *     Authenticated by the lease-scoped bearer from ``room_input_b64``
+         *     (``inference_exchange.token``), not by a validator hotkey.
+         */
+        CathedralExchangeRequest: {
+            /** Broker Public Key */
+            broker_public_key: string;
+            /**
+             * Grant Id
+             * Format: uuid
+             */
+            grant_id: string;
+            /** Lease Id */
+            lease_id: string;
+            /**
+             * Nonce
+             * Format: uuid
+             */
+            nonce: string;
+            /**
+             * Requested At
+             * Format: date-time
+             */
+            requested_at: string;
+        };
+        /** CathedralFailureRequest */
+        CathedralFailureRequest: {
+            /** Code */
+            code: string;
+            /** Detail */
+            detail?: string | null;
+        };
+        /** CathedralFailureResponse */
+        CathedralFailureResponse: {
+            /** Lease Id */
+            lease_id: string;
+            /**
+             * Lease Status
+             * @enum {string}
+             */
+            lease_status: "issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired";
+        };
+        /** CathedralLeasePage */
+        CathedralLeasePage: {
+            /** Count */
+            count: number;
+            /** Items */
+            items: components["schemas"]["CathedralLeaseRow"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /** CathedralLeaseRequest */
+        CathedralLeaseRequest: {
+            /** Worker Id */
+            worker_id: string;
+        };
+        /**
+         * CathedralLeaseResponse
+         * @description One issued lease, in the shape the Cathedral eval worker (#3821) reads.
+         */
+        CathedralLeaseResponse: {
+            /**
+             * Lease
+             * @description LeasePublic.to_json().
+             */
+            lease: {
+                [key: string]: unknown;
+            };
+            /**
+             * Room Input B64
+             * @description Base64 of the exact lease.json bytes the room reads (ditto.sn118.cathedral_room_input.v1): the LeasePublic fields at the top level plus runner_policy, job (the JobResponse a validator would lease), artifact, inference_exchange {url, token} and optional scorer endpoints. Its SHA-256 is the statement's lease_bundle_sha256. Never served to validators.
+             */
+            room_input_b64: string;
+            /**
+             * Runner Policy
+             * @description RunnerPolicy.to_json().
+             */
+            runner_policy: {
+                [key: string]: unknown;
+            };
+        };
+        /** CathedralLeaseRow */
+        CathedralLeaseRow: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Bench Version */
+            bench_version: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Deadline */
+            deadline: number;
+            /** Dueling Season Id */
+            dueling_season_id?: string | null;
+            /** Failure Code */
+            failure_code?: string | null;
+            /** Failure Detail */
+            failure_detail?: string | null;
+            /** Finished At */
+            finished_at?: string | null;
+            /** Issued At */
+            issued_at: number;
+            /** Lease Id */
+            lease_id: string;
+            /** Miner Hotkey */
+            miner_hotkey: string;
+            /**
+             * Purpose
+             * @enum {string}
+             */
+            purpose: "shadow" | "canary" | "cutover";
+            /** Replicate */
+            replicate: number;
+            /** Seed */
+            seed: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired";
+            /** Weight Eligible */
+            weight_eligible: boolean;
+            /** Worker Id */
+            worker_id: string;
+        };
+        /** CathedralPublicAgentStatus */
+        CathedralPublicAgentStatus: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Latest At */
+            latest_at?: string | null;
+            /** Latest Bundle Sha256 */
+            latest_bundle_sha256?: string | null;
+            /** Latest Verdict */
+            latest_verdict?: ("verified" | "rejected") | null;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "canary" | "cutover";
+            /** Pending */
+            pending: number;
+            /** Rejected */
+            rejected: number;
+            /** Verified */
+            verified: number;
+        };
+        /** CathedralPublicStatus */
+        CathedralPublicStatus: {
+            /** Last Verified At */
+            last_verified_at?: string | null;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "shadow" | "canary" | "cutover";
+            /** Rejected Count */
+            rejected_count: number;
+            /** Shadow Agents Compared */
+            shadow_agents_compared: number;
+            /** Shadow Agreement Rate */
+            shadow_agreement_rate?: number | null;
+            /** Verified Count */
+            verified_count: number;
+        };
+        /** CathedralResultRequest */
+        CathedralResultRequest: {
+            /** Bundle */
+            bundle: {
+                [key: string]: unknown;
+            };
+        };
+        /** CathedralResultResponse */
+        CathedralResultResponse: {
+            /** Bundle Sha256 */
+            bundle_sha256: string;
+            /** Detail */
+            detail?: string | null;
+            /** Lease Id */
+            lease_id: string;
+            /**
+             * Lease Status
+             * @enum {string}
+             */
+            lease_status: "issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired";
+            /**
+             * Platform Verdict
+             * @enum {string}
+             */
+            platform_verdict: "verified" | "rejected";
+            /** Rejection Code */
+            rejection_code?: string | null;
+        };
+        /** CathedralShadowDiffRow */
+        CathedralShadowDiffRow: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Bench Version */
+            bench_version: number;
+            /** Cathedral Composite */
+            cathedral_composite: number;
+            /** Cathedral Stderr */
+            cathedral_stderr: number;
+            /** Diff */
+            diff: number;
+            /** Validator Median Composite */
+            validator_median_composite: number;
+            /** Validator Scores */
+            validator_scores: number;
+            /** Validator Stderr */
+            validator_stderr: number;
+            /** Within */
+            within: boolean;
+            /** Z */
+            z?: number | null;
+        };
+        /** CathedralShadowDiffs */
+        CathedralShadowDiffs: {
+            /** Count */
+            count: number;
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Rows */
+            rows: components["schemas"]["CathedralShadowDiffRow"][];
+            summary: components["schemas"]["CathedralShadowSummary"];
+        };
+        /** CathedralShadowSummary */
+        CathedralShadowSummary: {
+            /** Mean Diff */
+            mean_diff?: number | null;
+            /** Mean Diff Ci95 */
+            mean_diff_ci95?: [
+                number,
+                number
+            ] | null;
+            /** N Agents */
+            n_agents: number;
+            /** N Within */
+            n_within: number;
+            /** Pct Within */
+            pct_within?: number | null;
+            /** Score Diff Z */
+            score_diff_z: number;
+            /** Verifier Disagreements */
+            verifier_disagreements: number;
+        };
+        /** CathedralValidatorVerdictRow */
+        CathedralValidatorVerdictRow: {
+            /** Code */
+            code?: string | null;
+            /** Protocol */
+            protocol?: number | null;
+            /**
+             * Reported At
+             * Format: date-time
+             */
+            reported_at: string;
+            /** Validator Hotkey */
+            validator_hotkey: string;
+            /**
+             * Verdict
+             * @enum {string}
+             */
+            verdict: "verified" | "rejected";
+        };
+        /**
+         * CathedralVerdictReport
+         * @description One element of the bare JSON array ``POST .../verdicts`` takes.
+         */
+        CathedralVerdictReport: {
+            /** Bundle Sha256 */
+            bundle_sha256: string;
+            /** Code */
+            code?: string | null;
+            /**
+             * Verdict
+             * @enum {string}
+             */
+            verdict: "verified" | "rejected";
+        };
+        /** CathedralVerdictsResponse */
+        CathedralVerdictsResponse: {
+            /** Accepted */
+            accepted: number;
+            /** Unknown Bundles */
+            unknown_bundles: string[];
+        };
+        /** CathedralVerifierFleet */
+        CathedralVerifierFleet: {
+            /**
+             * Fleet Ready
+             * @description Every recently-live weight setter is at protocol >= 38 with its verifier in enforce: the cutover gate. No force.
+             */
+            fleet_ready: boolean;
+            /**
+             * Live Enforcing
+             * @description Live at protocol >= 38 in enforce.
+             */
+            live_enforcing: number;
+            /**
+             * Live Supporting
+             * @description Live at protocol >= 38.
+             */
+            live_supporting: number;
+            /** Live Validators */
+            live_validators: number;
+            /**
+             * Required Mode
+             * @default enforce
+             * @constant
+             */
+            required_mode: "enforce";
+            /** Required Protocol */
+            required_protocol: number;
+            /** Rows */
+            rows: components["schemas"]["CathedralVerifierFleetRow"][];
+        };
+        /** CathedralVerifierFleetRow */
+        CathedralVerifierFleetRow: {
+            /**
+             * Cutover Ready
+             * @description Protocol >= 38 and verifier mode enforce.
+             * @default false
+             */
+            cutover_ready: boolean;
+            /** Disagreements */
+            disagreements: number;
+            /** Heartbeat Protocol */
+            heartbeat_protocol?: number | null;
+            /** Heartbeat Seen At */
+            heartbeat_seen_at?: string | null;
+            /** Last Report Protocol */
+            last_report_protocol?: number | null;
+            /** Last Reported At */
+            last_reported_at?: string | null;
+            /** Rejected */
+            rejected: number;
+            /** Supports Verifier */
+            supports_verifier: boolean;
+            /** Validator Hotkey */
+            validator_hotkey: string;
+            /** Verified */
+            verified: number;
+            /**
+             * Verifier Mode
+             * @description Heartbeat cathedral_verifier.mode (off|shadow|enforce).
+             */
+            verifier_mode?: string | null;
         };
         /**
          * CathedralVerifierStatus
@@ -52500,7 +53427,7 @@ export interface components {
          * @description Authoritative reason the platform issued the current ticket lease.
          * @enum {string}
          */
-        TicketPurpose: "legacy_unclassified" | "canonical_quorum" | "continual_retest" | "benchmark_canary" | "generator_round";
+        TicketPurpose: "legacy_unclassified" | "canonical_quorum" | "continual_retest" | "benchmark_canary" | "generator_round" | "cathedral_eval";
         /**
          * ToolProvenanceEvidence
          * @description Per-case v10+ broker-to-endpoint tool provenance (``tool_provenance``).
@@ -60011,6 +60938,277 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BurnSettingsRevision"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_attestations_api_v1_admin_cathedral_eval_attestations_get: {
+        parameters: {
+            query?: {
+                status?: ("verified" | "rejected") | null;
+                code?: string | null;
+                agent_id?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralAttestationPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_attestation_api_v1_admin_cathedral_eval_attestations__bundle_sha256__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                bundle_sha256: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralAttestationDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_leases_api_v1_admin_cathedral_eval_leases_get: {
+        parameters: {
+            query?: {
+                status?: ("issued" | "running" | "submitted" | "verified" | "rejected" | "infra_failed" | "expired") | null;
+                agent_id?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralLeasePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_settings_api_v1_admin_cathedral_eval_settings_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralEvalSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_settings_api_v1_admin_cathedral_eval_settings_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CathedralEvalSettingsUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralEvalSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    settings_audit_api_v1_admin_cathedral_eval_settings_audit_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralEvalSettingsAuditPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shadow_diffs_api_v1_admin_cathedral_eval_shadow_diffs_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralShadowDiffs"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    verifier_fleet_api_v1_admin_cathedral_eval_verifier_fleet_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralVerifierFleet"];
                 };
             };
             /** @description Validation Error */
@@ -71840,6 +73038,159 @@ export interface operations {
             };
         };
     };
+    lease_api_v1_cathedral_eval_lease_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CathedralLeaseRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralLeaseResponse"];
+                };
+            };
+            /** @description Lane off, at capacity, or nothing eligible. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    report_failure_api_v1_cathedral_eval_leases__lease_id__failure_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                lease_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CathedralFailureRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralFailureResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    room_inference_exchange_api_v1_cathedral_eval_leases__lease_id__inference_exchange_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                lease_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CathedralExchangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceExchangeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    submit_result_api_v1_cathedral_eval_leases__lease_id__result_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                lease_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CathedralResultRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralResultResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     sign_cla_api_v1_cla_sign_post: {
         parameters: {
             query?: never;
@@ -75647,6 +76998,57 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_agent_status_api_v1_public_cathedral_eval_agents__agent_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralPublicAgentStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    public_status_api_v1_public_cathedral_eval_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralPublicStatus"];
                 };
             };
         };
@@ -79544,6 +80946,81 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SubmitTranscriptResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    attestation_feed_api_v1_validator_cathedral_eval_attestations_get: {
+        parameters: {
+            query?: {
+                after?: string | null;
+                limit?: number;
+            };
+            header?: {
+                "x-validator-hotkey"?: string | null;
+                "x-validator-ledger-nonce"?: string | null;
+                "x-validator-ledger-requested-at"?: string | null;
+                "x-validator-ledger-signature"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralAttestationFeed"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    report_verdicts_api_v1_validator_cathedral_eval_verdicts_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-validator-hotkey"?: string | null;
+                "x-validator-ledger-nonce"?: string | null;
+                "x-validator-ledger-requested-at"?: string | null;
+                "x-validator-ledger-signature"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CathedralVerdictReport"][];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CathedralVerdictsResponse"];
                 };
             };
             /** @description Validation Error */

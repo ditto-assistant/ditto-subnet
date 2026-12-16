@@ -107,7 +107,11 @@ from ditto.api_models.system_health import (
     host_specs_signing_token,
     system_metrics_signing_token,
 )
-from ditto.api_models.ticket_status import TicketPurpose, TicketStatus
+from ditto.api_models.ticket_status import (
+    DIAGNOSTIC_LEASE_PURPOSES,
+    TicketPurpose,
+    TicketStatus,
+)
 from ditto.api_models.upload import _SS58_PATTERN
 from ditto.api_models.validator import (
     HARNESS_OOM_FAILURE_DETAIL,
@@ -738,7 +742,7 @@ async def _fresh_submission_lane_due(
             ValidatorTicket.validator_hotkey == validator_hotkey,
             ValidatorTicket.bench_version == bench_version,
             ValidatorTicket.created_at >= rollout_started_at,
-            ValidatorTicket.purpose != TicketPurpose.BENCHMARK_CANARY,
+            ValidatorTicket.purpose.not_in(DIAGNOSTIC_LEASE_PURPOSES),
             or_(
                 ValidatorTicket.status == TicketStatus.SCORED,
                 (
@@ -3327,6 +3331,11 @@ async def heartbeat(
             host_specs=(
                 request_body.host_specs.model_dump(mode="json")
                 if request_body.host_specs is not None
+                else None
+            ),
+            cathedral_verifier=(
+                request_body.cathedral_verifier.model_dump(mode="json")
+                if request_body.cathedral_verifier is not None
                 else None
             ),
             benchmark_capacity=(
