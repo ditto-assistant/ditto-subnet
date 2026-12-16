@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.543.1 (2026-12-16)
+
+### Bug Fixes
+
+- **infra**: Refuse plain-HTTP requests to the fast executor files bucket
+  ([#3823](https://github.com/ditto-assistant/ditto-subnet/pull/3823),
+  [`68ea9f6`](https://github.com/ditto-assistant/ditto-subnet/commit/68ea9f66dd856bed5d6e9597e685a19d57b83f0b))
+
+### Continuous Integration
+
+- **release**: Push release commits with a dedicated App token [DITTO-1745]
+  ([#3822](https://github.com/ditto-assistant/ditto-subnet/pull/3822),
+  [`e27b816`](https://github.com/ditto-assistant/ditto-subnet/commit/e27b816aec61ceb8d9980b2014e67845d2d5150e))
+
+
 ## v0.543.0 (2026-12-15)
 
 ### Bug Fixes
