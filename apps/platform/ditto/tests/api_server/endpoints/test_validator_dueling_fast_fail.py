@@ -68,7 +68,8 @@ from ditto_screening_protocol.dueling import (
     DuelingReport,
 )
 
-pytestmark = pytest.mark.anyio
+# Use the same event loop as the asyncpg fixtures under pytest-asyncio auto.
+pytestmark = pytest.mark.asyncio
 
 _V16 = 16
 _BLOCK_HASH = "0x" + "ab" * 32

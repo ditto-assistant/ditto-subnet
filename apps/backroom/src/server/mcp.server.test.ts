@@ -430,7 +430,7 @@ describe('Backroom MCP tools', () => {
         const help = readJsonResult(await client.callTool({
           name: 'get_backroom_tool_help', arguments: { tool: 'execute_airdrop' },
         })) as { guidance: string }
-        for (const fragment of ['DESTRUCTIVE when dry_run=false', 'dry_run defaults to true', 'never resend', 'same key', 'SN-490']) {
+        for (const fragment of ['DESTRUCTIVE when dry_run=false', 'dry_run defaults to true', 'never resend', 'same key', 'SN-490', 'block:index', 'Never sign twice']) {
           expect(help.guidance).toContain(fragment)
         }
       } finally { await client.close(); await server.close() }

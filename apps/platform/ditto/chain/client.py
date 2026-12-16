@@ -2251,6 +2251,10 @@ class ChainClient:
             ChainConnectionError: When the substrate node is unreachable.
             ChainTimeoutError: When the query exceeds its timeout.
         """
+        return (await self.get_block_timestamp_ms(block_hash)) // 1000
+
+    async def get_block_timestamp_ms(self, block_hash: str) -> int:
+        """Keep native precision for comparing custody intent and execution."""
         from async_substrate_interface import AsyncSubstrateInterface
 
         try:
@@ -2274,9 +2278,7 @@ class ChainClient:
             raise ExtrinsicNotFoundError(
                 f"no Timestamp.Now entry at block {block_hash}"
             )
-        # Substrate ``pallet_timestamp`` stores milliseconds. Convert to
-        # seconds at the boundary so downstream code never sees ms.
-        return int(raw) // 1000
+        return int(raw)
 
     def _substrate_url(self) -> str:
         """Resolve substrate WebSocket URL for the configured network identifier."""

@@ -823,6 +823,22 @@ def create_api_server(config: ApiServerConfig | None = None) -> FastAPI:
     # Bounties default to rehearsal funding only (no funds move). Setting
     # DITTO_BOUNTY_LIVE_FUNDING_ENABLED=true wires the Finney chain fee verifier
     # and off-VM manual-reconciled transfer executor alongside rehearsal.
+    if config.alpha_airdrop_policy:
+        from ditto.api_server.airdrop import default_executors
+        from ditto.api_server.airdrop_live import CustodyPolicy, ManualAlpha
+
+        if config.chain.netuid != 118:
+            raise ValueError("manual alpha custody requires SN118")
+        custody = ManualAlpha(
+            CustodyPolicy.model_validate_json(config.alpha_airdrop_policy),
+            lambda: app.state.chain,
+        )
+        app.state.airdrop_executors = {
+            **default_executors(),
+            ("alpha", "live"): custody,
+        }
+        app.state.airdrop_funding = {"alpha": custody}
+
     if config.bounty_live_funding_enabled:
         from ditto.api_server.bounty_credits import (
             DittoCreditsBountyTransferExecutor,

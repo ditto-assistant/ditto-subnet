@@ -31,6 +31,7 @@ export const airdropPreviewInputSchema = z.object({
 }).strict()
 
 export const airdropExecuteInputSchema = airdropPreviewInputSchema.extend({
+  receipts: z.record(z.string(), z.string().regex(/^[1-9][0-9]{0,9}:(0|[1-9][0-9]{0,4})$/)).optional(),
   dry_run: z.boolean().default(true),
   confirmation_digest: digest.optional(),
   confirmation: z.string().max(200).optional(),
@@ -145,6 +146,7 @@ export const airdropRunListSchema = z.object({
       unit: z.string(),
       recipient_kind: recipientKindSchema,
       max_total_amount: integer,
+      live_max_total_amount: integer.nullable().optional(),
       rehearsal_executor: z.string().nullable(),
       live_executor: z.string().nullable(),
       funding_source: z.string().nullable(),
