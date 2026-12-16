@@ -76,6 +76,7 @@ __all__ = [
     "completed_wave_data",
     "continual_mean_is_active",
     "dedupe_owner_rows",
+    "retain_owner_member",
     "efficiency_tiebreak_composites",
     "official_composites",
     "owner_family_order_terms",
@@ -191,6 +192,55 @@ def dedupe_owner_rows(
             )
         )
     return rank_submissions(winners, scores=scores, secondary_scores=secondary)
+
+
+def retain_owner_member(
+    rows: Sequence[F],
+    *,
+    pool: Sequence[F],
+    retain_agent_id: UUID,
+    scores: Mapping[UUID, float],
+    secondary_scores: Mapping[UUID, float] | None = None,
+) -> list[F]:
+    """Replace an owner's representative in ``rows`` with ``retain_agent_id``.
+
+    Re-anchors ``crown_first_seen`` over the full owner family in ``pool`` and
+    returns ``rows`` in canonical ranking order. No-op when ``retain_agent_id``
+    is already in ``rows`` or absent from ``pool``.
+    """
+    if any(row.agent_id == retain_agent_id for row in rows):
+        return list(rows)
+    target = next((row for row in pool if row.agent_id == retain_agent_id), None)
+    if target is None:
+        return list(rows)
+    secondary = (
+        secondary_scores
+        if secondary_scores is not None
+        else getattr(scores, "secondary_scores", {})
+    )
+    owner_key = str(
+        getattr(target, "emission_owner_root", None) or f"agent:{target.agent_id}"
+    )
+    owner_group = [
+        row
+        for row in pool
+        if str(getattr(row, "emission_owner_root", None) or f"agent:{row.agent_id}")
+        == owner_key
+    ]
+    retained = _with_resolved_crown(
+        target,
+        group=owner_group,
+        scores=scores,
+        secondary_scores=secondary,
+    )
+    updated = [
+        retained
+        if str(getattr(row, "emission_owner_root", None) or f"agent:{row.agent_id}")
+        == owner_key
+        else row
+        for row in rows
+    ]
+    return rank_submissions(updated, scores=scores, secondary_scores=secondary)
 
 
 def _with_resolved_crown(

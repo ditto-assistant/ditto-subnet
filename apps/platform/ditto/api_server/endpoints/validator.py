@@ -289,6 +289,7 @@ from ditto.db.models import (
     ConfirmationBundleTicket,
     ConfirmationScore,
     InferenceGrant,
+    LedgerEpochSnapshot,
     PrivateBenchmarkDataset,
     Score,
     ScoreAuditEntry,
@@ -5248,18 +5249,49 @@ async def _current_retest_cohort(
     # confirmation-enriched owner-dedupe already dropped (aceron_v23 vs v20).
     wave_members = snapshot.raw_emission
     emission_members = emission_set(projection)
+    retained_incumbent: KothEntry | None = None
+    if (
+        settings.crown_incumbent_mode == "fleet_ready"
+        and settings.crown_gate_mode == "fleet_ready"
+    ):
+        pinned_champion_id = await session.scalar(
+            select(LedgerEpochSnapshot.champion_agent_id)
+            .where(LedgerEpochSnapshot.bench_version == canonical_version)
+            .order_by(LedgerEpochSnapshot.epoch_index.desc())
+            .limit(1)
+        )
+        if pinned_champion_id is not None:
+            retained_incumbent = next(
+                (
+                    entry
+                    for entry in snapshot.all_entries
+                    if entry.agent_id == pinned_champion_id
+                ),
+                None,
+            )
     if season_duel_seed_count(settings, bench_version=canonical_version) is not None:
         # Season duels retest the top five only: the folded emission set plus
         # the public-board five whose shared coverage gates the fold. No tie
         # band, no cohort extension, no owner successors (title-duels.md).
-        seen_duel = {member.agent_id for member in emission_members}
+        # Keep a pinned reigning champion in the duel cohort when a newer
+        # same-owner upload displaced it from the raw/folded top five so it
+        # still receives the season's shared seeds while held on the ledger.
+        duel_cohort = [
+            *emission_members,
+            *(
+                m
+                for m in wave_members
+                if m.agent_id not in {member.agent_id for member in emission_members}
+            ),
+        ]
+        if retained_incumbent is not None and all(
+            m.agent_id != retained_incumbent.agent_id for m in duel_cohort
+        ):
+            duel_cohort.append(retained_incumbent)
         return (
             emission_members,
             wave_members,
-            (
-                *emission_members,
-                *(m for m in wave_members if m.agent_id not in seen_duel),
-            ),
+            tuple(duel_cohort),
             frozenset(),
         )
     configured_cohort = _configured_retest_cohort(
@@ -5273,7 +5305,7 @@ async def _current_retest_cohort(
         for incumbent_id, challenger in snapshot.owner_challengers
         if incumbent_id in emission_ids
     )
-    combined_cohort = (
+    combined_list = [
         *configured_cohort,
         *(member for member in wave_members if member.agent_id not in seen),
         *(
@@ -5281,7 +5313,12 @@ async def _current_retest_cohort(
             for member in challengers
             if member.agent_id not in seen and member.agent_id not in wave_ids
         ),
-    )
+    ]
+    if retained_incumbent is not None and all(
+        member.agent_id != retained_incumbent.agent_id for member in combined_list
+    ):
+        combined_list.append(retained_incumbent)
+    combined_cohort = tuple(combined_list)
     return (
         emission_members,
         wave_members,

@@ -1015,6 +1015,75 @@ def project_koth(
     )
 
 
+def should_retain_incumbent_champion(
+    *,
+    incumbent: KothEntry,
+    candidate: KothEntry,
+    candidate_first_seen: datetime,
+    other_entries: Sequence[KothEntry],
+    crown_gate: CrownGate,
+    ceiling_band_clamp: bool = False,
+    statistical_band_cap: bool = False,
+) -> bool:
+    """Whether a reigning champion must remain on the ledger ahead of a newer
+    same-owner generation under ``crown_gate``.
+
+    Without this holdback, a reigning champion's owner family can bypass
+    ``crown_gate`` and front-run earlier-submitted challengers simply by
+    uploading a newer generation: owner deduplication would drop the incumbent
+    generation, and owner-family crown inheritance would hand the crown to the
+    new upload with zero confirmation evidence while resetting pending
+    challengers' shared-seed counts.
+
+    The incumbent generation is retained whenever either holds:
+
+    1. **Confirmation gate on self-upgrade.** ``candidate`` holds fewer than
+       ``crown_gate.min_shared_seeds`` shared confirmation evidence records
+       against ``incumbent``.
+    2. **Earlier standing challenger protection.** Some other-owner entry in the
+       top ``crown_gate.standing_rank`` (ranked with ``incumbent`` holding its
+       owner's slot) arrived strictly before ``candidate_first_seen`` and is
+       either already dethroning ``incumbent`` or ahead of ``incumbent`` in
+       score while still waiting for ``min_shared_seeds`` shared evidence.
+    """
+    if (
+        crown_evidence_count(candidate, incumbent, crown_gate)
+        < crown_gate.min_shared_seeds
+    ):
+        return True
+
+    pool = [incumbent, *other_entries]
+    ranked = _ranked_entries(pool)
+    standing = ranked[: max(1, crown_gate.standing_rank)]
+    quality_primary = _quality_primary_efficiency_active(pool)
+    incumbent_score = _dethrone_composite(incumbent, quality_primary=quality_primary)
+
+    for other in standing:
+        if other.agent_id == incumbent.agent_id:
+            continue
+        if other.first_seen >= candidate_first_seen:
+            continue
+        if _dueling_incomparable(other, incumbent):
+            continue
+        decision = _dethrone_decision(
+            other,
+            incumbent,
+            ceiling_band_clamp=ceiling_band_clamp,
+            statistical_band_cap=statistical_band_cap,
+            crown_gate=crown_gate,
+        )
+        if decision.dethrones:
+            return True
+        if (
+            crown_evidence_count(other, incumbent, crown_gate)
+            < crown_gate.min_shared_seeds
+            and _dethrone_composite(other, quality_primary=quality_primary)
+            > incumbent_score
+        ):
+            return True
+    return False
+
+
 def _confirmations(entry: KothEntry) -> tuple[float, ...] | None:
     values = entry.confirmation_composites
     if values is None or len(values) < 2:

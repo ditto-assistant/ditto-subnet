@@ -1002,6 +1002,9 @@ class LedgerPinMaterializer:
                 context=context,
                 now=now,
                 requesting_validator_hotkey=None,
+                incumbent_champion_agent_id=(
+                    previous_pin.champion_agent_id if previous_pin is not None else None
+                ),
             )
         self._stage("treasury_observation")
         treasury: TreasuryPin | None = await observe_shadow_treasury(
