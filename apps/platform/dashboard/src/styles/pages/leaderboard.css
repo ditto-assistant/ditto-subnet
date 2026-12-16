@@ -1355,14 +1355,8 @@ tbody tr.champion:focus-visible .miner-avatar {
 }
 /* The page's own title already says "Leaderboard"; the block heading is
    redundant here (it stays on the overview, where it is the board's only
-   label). The version switch is hidden too: entering this page force-
-   resets to the current rollout (see the router), so an archive can never
-   render here — archive browsing lives on the overview, with full run
-   detail per row via the modal. */
+   label). */
 .page[data-page="leaderboard"] .section-head {
-  display: none;
-}
-.page[data-page="leaderboard"] .leaderboard-version-switch {
   display: none;
 }
 /* The dedicated page keeps the compact metric set visible at every width;
