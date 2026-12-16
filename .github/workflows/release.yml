@@ -203,12 +203,25 @@ jobs:
       tag: ${{ steps.semantic-release.outputs.tag }}
       commit_sha: ${{ steps.semantic-release.outputs.commit_sha }}
     steps:
+      # main is protected by a ruleset with no admin bypass (SOC 2, DITTO-1745).
+      # The release commit is pushed by a dedicated GitHub App that is the only
+      # bypass actor. RELEASE_TOKEN remains a fallback until the App's variables
+      # are configured, and can be deleted once they are.
+      - name: Mint the release App token
+        id: release-app-token
+        if: vars.RELEASE_APP_ID != ''
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
       - name: Check out the merged commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           fetch-depth: 0
           ref: ${{ github.ref_name }}
-          token: ${{ secrets.RELEASE_TOKEN }}
+          token: ${{ steps.release-app-token.outputs.token || secrets.RELEASE_TOKEN }}
 
       - name: Pin the release branch to the tested merge
         run: git reset --hard "${{ github.sha }}"
@@ -271,7 +284,7 @@ jobs:
         id: semantic-release
         if: steps.release-head.outputs.current == 'true'
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GH_TOKEN: ${{ steps.release-app-token.outputs.token || secrets.RELEASE_TOKEN }}
           GIT_COMMIT_AUTHOR: github-actions <actions@users.noreply.github.com>
           PSR_DOCKER_GITHUB_ACTION: 'true'
         run: uv run --no-sync semantic-release -v version
