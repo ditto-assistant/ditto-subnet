@@ -29,9 +29,8 @@ dependencies = [
     "pydantic>=2.12",
     "psutil>=5.9",
     "ditto-screening-protocol==0.32.0",
-    # Offline SEV-SNP + guest-receipt verifier for Cathedral eval bundles
-    # (docs/design/cathedral-eval-offload.md); the validator folds only
-    # bundles it verified itself.
+    # Offline SEV-SNP + guest-receipt verifier and statement encoding for
+    # Cathedral eval bundles (docs/design/cathedral-eval-offload.md).
     "ditto-cathedral-attestation==0.1.0",
 ]
 
@@ -95,6 +94,7 @@ extend-exclude = [
     "packages/ditto-screening-protocol",
     "services/dittobench-api",
     "services/screener-orchestrator",
+    "workers/cathedral-eval",
     "workers/screener",
 ]
 

@@ -1,0 +1,132 @@
+---
+- name: Validate Cathedral eval worker configuration
+  ansible.builtin.assert:
+    that:
+      - cathedral_eval_platform_url is match('^https://[A-Za-z0-9.:-]+$')
+      - cathedral_eval_api_url is match('^https://[A-Za-z0-9.:-]+$')
+      - cathedral_eval_hotel_id == '' or cathedral_eval_hotel_id is match('^[a-z0-9][a-z0-9_-]{0,63}$')
+      - cathedral_eval_max_rooms | int >= 1
+      - cathedral_eval_max_rooms | int <= 16
+      - cathedral_eval_max_exec_seconds | int >= 60
+    quiet: true
+    fail_msg: Cathedral eval worker configuration is malformed.
+
+- name: Stop and disable the worker while it is not enabled
+  when: not (cathedral_eval_enabled | bool)
+  block:
+    - name: Check whether the worker unit is installed
+      ansible.builtin.stat:
+        path: "/etc/systemd/system/{{ cathedral_eval_unit }}.service"
+      register: cathedral_eval_unit_file
+
+    - name: Stop the Cathedral eval worker
+      ansible.builtin.systemd:
+        name: "{{ cathedral_eval_unit }}"
+        state: stopped
+        enabled: false
+      when: cathedral_eval_unit_file.stat.exists
+
+    - name: Remove the worker credentials
+      ansible.builtin.file:
+        path: "{{ cathedral_eval_config_dir }}/{{ item }}"
+        state: absent
+      loop:
+        - cathedral-api-key
+        - platform-token
+
+- name: Install and start the worker
+  when: cathedral_eval_enabled | bool
+  block:
+    - name: Ensure worker directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ cathedral_eval_owner }}"
+        group: "{{ cathedral_eval_group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ cathedral_eval_home }}", mode: "0755" }
+        - { path: "{{ cathedral_eval_config_dir }}", mode: "0700" }
+
+    - name: Require the Platform monorepo checkout
+      ansible.builtin.stat:
+        path: "{{ cathedral_eval_service_dir }}/uv.lock"
+      register: cathedral_eval_lock
+
+    - name: Refuse to install without the worker source
+      ansible.builtin.assert:
+        that: cathedral_eval_lock.stat.exists
+        quiet: true
+        fail_msg: "{{ cathedral_eval_service_dir }} is missing; deploy a Platform release that contains workers/cathedral-eval first."
+
+    - name: Install the worker environment from the locked checkout
+      ansible.builtin.command:
+        cmd: /usr/local/bin/uv sync --frozen --no-dev --no-editable
+        chdir: "{{ cathedral_eval_service_dir }}"
+      become_user: "{{ cathedral_eval_owner }}"
+      environment:
+        UV_PROJECT_ENVIRONMENT: "{{ cathedral_eval_venv }}"
+      register: cathedral_eval_uv_sync
+      changed_when: >-
+        'Installed ' in (cathedral_eval_uv_sync.stderr | default('')) or
+        'Uninstalled ' in (cathedral_eval_uv_sync.stderr | default('')) or
+        'Built ' in (cathedral_eval_uv_sync.stderr | default(''))
+      notify: restart cathedral eval worker
+
+    - name: Read worker credentials through the attached identity
+      ansible.builtin.command:
+        argv:
+          - gcloud
+          - secrets
+          - versions
+          - access
+          - latest
+          - "--secret={{ item.secret }}"
+          - "--project={{ cathedral_eval_secret_project }}"
+      loop:
+        - { name: cathedral-api-key, secret: "{{ cathedral_eval_api_key_secret }}" }
+        - { name: platform-token, secret: "{{ cathedral_eval_platform_token_secret }}" }
+      loop_control:
+        label: "{{ item.name }}"
+      register: cathedral_eval_secret_reads
+      changed_when: false
+      check_mode: false
+      no_log: true
+
+    - name: Write worker credentials as mode-0600 files
+      ansible.builtin.copy:
+        content: "{{ item.stdout }}\n"
+        dest: "{{ cathedral_eval_config_dir }}/{{ item.item.name }}"
+        owner: "{{ cathedral_eval_owner }}"
+        group: "{{ cathedral_eval_group }}"
+        mode: "0600"
+      loop: "{{ cathedral_eval_secret_reads.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      no_log: true
+      notify: restart cathedral eval worker
+
+    - name: Render the worker environment
+      ansible.builtin.template:
+        src: cathedral-eval.env.j2
+        dest: "{{ cathedral_eval_config_dir }}/worker.env"
+        owner: "{{ cathedral_eval_owner }}"
+        group: "{{ cathedral_eval_group }}"
+        mode: "0600"
+      notify: restart cathedral eval worker
+
+    - name: Install the worker systemd unit
+      ansible.builtin.template:
+        src: ditto-cathedral-eval.service.j2
+        dest: "/etc/systemd/system/{{ cathedral_eval_unit }}.service"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: restart cathedral eval worker
+
+    - name: Enable and start the worker
+      ansible.builtin.systemd:
+        name: "{{ cathedral_eval_unit }}"
+        enabled: true
+        state: started
+        daemon_reload: true
