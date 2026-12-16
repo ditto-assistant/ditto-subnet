@@ -230,6 +230,10 @@ secret_github_deploy_key: platform-github-deploy-key
 # Secret Manager; Terraform only grants this VM's runtime identity read access.
 secret_admin_api_token: ADMIN_API_PASSWORD
 secret_backroom_platform_operator_proof: ""
+# Optional bearer token shared with the Cathedral eval worker
+# (DITTO_CATHEDRAL_EVAL_WORKER_TOKEN, >= 32 chars). Empty leaves the worker
+# lease endpoints dark (503) until a secret version is installed and wired.
+secret_cathedral_eval_worker_token: ""
 # Manual bridge activation is separate from Gamma weights and recurring timers.
 platform_treasury_manual_enabled: false
 platform_treasury_manual_project: sn118-gamma-custody

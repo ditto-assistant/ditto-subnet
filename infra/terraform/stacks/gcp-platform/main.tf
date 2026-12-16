@@ -45,7 +45,9 @@ locals {
   platform_secret_ids = concat(
     [
       "ADMIN_API_PASSWORD",
+      "CATHEDRAL_API_KEY",
       google_secret_manager_secret.backroom_platform_operator_proof.secret_id,
+      google_secret_manager_secret.cathedral_eval_worker_token.secret_id,
       google_secret_manager_secret.db_password.secret_id,
       google_secret_manager_secret.hmac_secret.secret_id,
       google_secret_manager_secret.moderation_audit_signing_key.secret_id,
@@ -596,6 +598,21 @@ resource "google_secret_manager_secret" "backroom_platform_operator_proof" {
 resource "google_secret_manager_secret" "danilabs_trial_key" {
   project   = var.project
   secret_id = "platform-danilabs-trial-key"
+  replication {
+    auto {}
+  }
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+# Empty container: bearer token shared between the Cathedral eval worker and
+# Platform API (DITTO_CATHEDRAL_EVAL_WORKER_TOKEN, >= 32 chars). Populated out
+# of band after protected Terraform apply; Platform and the worker remain dark
+# until both the secret version and Ansible host vars are configured.
+resource "google_secret_manager_secret" "cathedral_eval_worker_token" {
+  project   = var.project
+  secret_id = "cathedral-eval-worker-token-prod"
   replication {
     auto {}
   }
