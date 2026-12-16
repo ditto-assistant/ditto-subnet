@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.545.0 (2026-12-16)
+
+### Features
+
+- **validator**: Verify Cathedral eval attestations and fold only verified results (protocol 38)
+  ([#3820](https://github.com/ditto-assistant/ditto-subnet/pull/3820),
+  [`f5c2877`](https://github.com/ditto-assistant/ditto-subnet/commit/f5c28779dc4f481eb86dbfbe3cd0caf7219b92a1))
+
+
 ## v0.544.0 (2026-12-16)
 
 ### Features
