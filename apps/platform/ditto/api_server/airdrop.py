@@ -667,7 +667,7 @@ async def execute(
     ):
         raise HTTPException(409, "receipts require an existing manual alpha run")
     run_id, resumed = await _insert_run(maker, preview, executor=executor, actor=actor)
-    for row in (() if payload.receipts else preview.recipients):
+    for row in () if payload.receipts else preview.recipients:
         claimed = await _claim(maker, run_id, row.position)
         if claimed is None:
             continue
