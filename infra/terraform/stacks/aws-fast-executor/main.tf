@@ -284,6 +284,39 @@ resource "aws_s3_bucket_public_access_block" "code" {
   restrict_public_buckets = true
 }
 
+# Refuse plain-HTTP requests (SOC 2; Vanta "S3 buckets allow only HTTPS
+# traffic"). The host and Terraform already use HTTPS, so this changes no
+# working path.
+data "aws_iam_policy_document" "code_https_only" {
+  count = local.executor_count
+
+  statement {
+    sid       = "DenyInsecureTransport"
+    effect    = "Deny"
+    actions   = ["s3:*"]
+    resources = [aws_s3_bucket.code[0].arn, "${aws_s3_bucket.code[0].arn}/*"]
+
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "code" {
+  count  = local.executor_count
+  bucket = aws_s3_bucket.code[0].id
+  policy = data.aws_iam_policy_document.code_https_only[0].json
+
+  depends_on = [aws_s3_bucket_public_access_block.code]
+}
+
 resource "aws_s3_bucket_server_side_encryption_configuration" "code" {
   count  = local.executor_count
   bucket = aws_s3_bucket.code[0].id
