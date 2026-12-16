@@ -2,6 +2,25 @@
 
 <!-- version list -->
 
+## v0.548.0 (2026-12-16)
+
+### Bug Fixes
+
+- **platform**: Gate same-owner champion self-upgrades under crown_gate
+  ([#3830](https://github.com/ditto-assistant/ditto-subnet/pull/3830),
+  [`e568055`](https://github.com/ditto-assistant/ditto-subnet/commit/e56805541c29673181b588cb3318596b7ee587e1))
+
+- **platform,dittobench**: Void insufficient_panel generator rounds and emit per-case round progress
+  ([#3829](https://github.com/ditto-assistant/ditto-subnet/pull/3829),
+  [`bbee4ac`](https://github.com/ditto-assistant/ditto-subnet/commit/bbee4acd1cf9e4fc7ca9a413d92d76aa6933ffbb))
+
+### Features
+
+- **infra**: Add Cathedral eval Secret Manager bindings and managed validator verifier mode
+  ([#3828](https://github.com/ditto-assistant/ditto-subnet/pull/3828),
+  [`8c48f6b`](https://github.com/ditto-assistant/ditto-subnet/commit/8c48f6ba97a04efd54ef4b63234f74b621bf0b20))
+
+
 ## v0.547.0 (2026-12-16)
 
 ### Features
