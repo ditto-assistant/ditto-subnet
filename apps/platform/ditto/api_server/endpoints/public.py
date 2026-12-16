@@ -4831,8 +4831,7 @@ async def build_public_leaderboard(
             bench_version=active_version,
             seasons=CROWN_DUEL_SEASONS,
         )
-        if bench_version is None
-        and crown_gate_active_rules is not None
+        if crown_gate_active_rules is not None
         and crown_gate_active_rules.duel_window is not None
         and active_version is not None
         else {}
@@ -4927,14 +4926,23 @@ async def build_public_leaderboard(
                     duel_history=emission_duel_history,
                 )
                 lifted = {entry.agent_id: entry for entry in check_entries}
-                if should_retain_incumbent_champion(
-                    incumbent=lifted[retained_incumbent.agent_id],
-                    candidate=lifted[candidate_row.agent_id],
-                    candidate_first_seen=candidate_row.first_seen,
-                    other_entries=[lifted[row.agent_id] for row in other_rows],
-                    crown_gate=crown_gate_active_rules,
-                    ceiling_band_clamp=ceiling_band_clamp_active,
-                    statistical_band_cap=statistical_band_cap_active,
+                incumbent_entry = lifted.get(retained_incumbent.agent_id)
+                candidate_entry = lifted.get(candidate_row.agent_id)
+                other_entries = [
+                    lifted[row.agent_id] for row in other_rows if row.agent_id in lifted
+                ]
+                if (
+                    incumbent_entry is not None
+                    and candidate_entry is not None
+                    and should_retain_incumbent_champion(
+                        incumbent=incumbent_entry,
+                        candidate=candidate_entry,
+                        candidate_first_seen=candidate_row.first_seen,
+                        other_entries=other_entries,
+                        crown_gate=crown_gate_active_rules,
+                        ceiling_band_clamp=ceiling_band_clamp_active,
+                        statistical_band_cap=statistical_band_cap_active,
+                    )
                 ):
                     emission_rows = retained_rows
     if (
