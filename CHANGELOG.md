@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.546.0 (2026-12-16)
+
+### Features
+
+- **platform**: Record approved SN118 alpha payouts and reconcile finalized receipts
+  ([#3827](https://github.com/ditto-assistant/ditto-subnet/pull/3827),
+  [`ff5044f`](https://github.com/ditto-assistant/ditto-subnet/commit/ff5044f827e1b7eaf38d1ed69a59923cfaf46efc))
+
+
 ## v0.545.0 (2026-12-16)
 
 ### Features
