@@ -9,7 +9,7 @@
 // rollout strip, standing notices. The overview mount hides the head, the
 // switch and the strips with page-scoped CSS; nothing here branches on the
 // mount beyond the router's enter-the-page reset.
-import { For, Show, createEffect, createMemo, onCleanup, onMount } from "solid-js";
+import { For, Show, createMemo, onCleanup, onMount } from "solid-js";
 import type { JSX } from "solid-js";
 
 import { rolloutStripState } from "../../lib/bench-state";
@@ -1271,18 +1271,9 @@ export function LeaderboardBlock(props: { mode: "overview" | "page" }): JSX.Elem
   const store = leaderboardStore();
 
   onMount(() => {
-    // Entering the dedicated page resets the view to the current rollout
-    // (route() 9793–9797): an archive can never render there — archive
-    // browsing lives on the overview.
-    if (props.mode === "page") setLeaderboardVersionView("current");
     // The pager is hash-owned state on both mounts.
     restoreBoardPage();
     store.ensureFresh();
-  });
-
-  createEffect(() => {
-    // A mode change without a remount (route flip) applies the same reset.
-    if (props.mode === "page") setLeaderboardVersionView("current");
   });
 
   const title = (): string => {
