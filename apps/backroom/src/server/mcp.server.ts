@@ -1204,7 +1204,7 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   record_treasury_funding_reconciliation: 'Record GM funding.',
   get_treasury_manual_transfers: 'Read manual custody readiness, requests and public receipts; no funds.',
   preview_airdrop: 'Dry-run an airdrop: totals, cap, balance, digest, phrase. No writes; see help.',
-  execute_airdrop: 'Run a previewed airdrop; dry_run defaults true. Key-idempotent; rehearsal-only. See help.',
+  execute_airdrop: 'Run a previewed airdrop; dry_run defaults true. Manual alpha requires approval. See help.',
   get_airdrop_run: 'One airdrop run and its recipient results.',
   list_airdrop_runs: 'Airdrop runs, caps and executors.',
   preview_treasury_manual_transfer: 'Preview one Gamma collector transfer: envelope, digest and the exact confirmation to echo. not_queued; nothing moves.',
@@ -4769,7 +4769,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     'preview_airdrop',
     {
       title: 'Preview an SN118 airdrop',
-      description: 'Dry run of an SN118 airdrop; writes nothing and moves nothing. asset alpha pays wallet recipients (SS58 coldkeys) in rao; ditto_credits pays account recipients (SN118 miner hotkeys with an active Sign in with Ditto link) in credits. Give an idempotency_key (8-128 of A-Z a-z 0-9 . _ : -; reuse it unchanged on execute and every retry), an audit reason and 1-1000 recipients {kind, address, amount}. Returns each row\'s payee, refusal and prior_amount (paid or in flight under other keys), totals, the per-run cap, the funding balance, blockers, confirmation_digest and the exact confirmation phrase. Only rehearsal executors exist (SN-490), so mode live is blocked. Requires backroom:write.',
+      description: 'Dry run of an SN118 airdrop; writes nothing and moves nothing. asset alpha pays wallet recipients (SS58 coldkeys) in rao; ditto_credits pays account recipients (SN118 miner hotkeys with an active Sign in with Ditto link) in credits. Give an idempotency_key (8-128 of A-Z a-z 0-9 . _ : -; reuse it unchanged on execute and every retry), an audit reason and 1-1000 recipients {kind, address, amount}. Returns each row\'s payee, refusal and prior_amount (paid or in flight under other keys), totals, the per-run cap, the funding balance, blockers, confirmation_digest and the exact confirmation phrase. Live alpha requires independent manifest approval and external custody. Requires backroom:write.',
       inputSchema: airdropInput,
       annotations: toolAnnotations('read'),
     },
@@ -4779,9 +4779,10 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     'execute_airdrop',
     {
       title: 'Execute an SN118 airdrop',
-      description: 'DESTRUCTIVE when dry_run=false. dry_run defaults to true and then returns only the preview. To run, resend the same inputs with dry_run=false, the preview\'s confirmation_digest and its exact confirmation phrase; Platform re-derives the preview and refuses any change. The idempotency_key names the run forever: the same key and inputs resume it and never resend a recipient that has started settling; the same key with other inputs is refused. After a timeout, retry with the same key, never a new one. Returns every recipient\'s status (settled, failed, uncertain, dispatching, pending) and receipt. Only rehearsal executors exist today, so nothing moves (SN-490). The signed-in operator is the audit actor. Requires backroom:write.',
+      description: 'DESTRUCTIVE when dry_run=false. dry_run defaults to true and then returns only the preview. To run, resend the same inputs with dry_run=false, the preview\'s confirmation_digest and its exact confirmation phrase; Platform re-derives the preview and refuses any change. The idempotency_key names the run forever: the same key and inputs resume it and never resend a recipient that has started settling; the same key with other inputs is refused. After a timeout, retry with the same key, never a new one. Returns every recipient\'s status (settled, failed, uncertain, dispatching, pending) and receipt. Live alpha records manual intents (SN-490). Sign outside Platform. Pass receipts mapping coldkeys to finalized block:index on a confirmed retry to reconcile. Never sign twice. The signed-in operator is the audit actor. Requires backroom:write.',
       inputSchema: {
         ...airdropInput,
+        receipts: z.record(z.string(), z.string()).optional(),
         dry_run: z.boolean().optional(),
         confirmation_digest: z.string().max(64).optional(),
         confirmation: z.string().max(200).optional(),

@@ -20881,6 +20881,10 @@ export interface components {
             mode: "rehearsal" | "live";
             /** Reason */
             reason: string;
+            /** Receipts */
+            receipts?: {
+                [key: string]: string;
+            };
             /** Recipients */
             recipients: components["schemas"]["AirdropRecipientInput"][];
         };

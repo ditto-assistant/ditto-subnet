@@ -6,10 +6,8 @@ server-side, must echo its digest and exact confirmation phrase, and is
 idempotent on ``idempotency_key``: a retry resumes the same run, and a
 recipient that has started settling is never sent again.
 
-Which asset an airdrop actually moves is still an open decision (SN-490).
-Each asset settles through an executor registered for ``(asset, mode)``.
-Only simulated rehearsal executors exist, so a ``live`` run is refused for
-every asset and no run can move funds or credits.
+Live alpha uses separately approved off-VM manual custody.
+No signing keys are loaded by Platform.
 """
 
 from __future__ import annotations
@@ -56,9 +54,11 @@ AIRDROP_MAX_TOTAL: dict[AirdropAsset, int] = {
 # Hard request bounds. They only keep one request small; the per-run cap above
 # is the policy limit, and the preview reports a list over it as a blocker.
 AIRDROP_REQUEST_MAX_RECIPIENTS = 1000
-# One row may not exceed the largest per-run cap, so every total, even a
-# refused over-cap one, stays far below 2**53 for Backroom's JS numbers.
-_MAX_AMOUNT = max(AIRDROP_MAX_TOTAL.values())
+# Preview large proposed amounts without granting spending authority.
+# Even refused batches must round-trip safely through Backroom.
+_MAX_AMOUNT = 8_000 * 10**9  # 1000 rows still fit Number.MAX_SAFE_INTEGER
+
+ReceiptRef = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,9}:(0|[1-9][0-9]{0,4})$")]
 
 IdempotencyKey = Annotated[
     str,
@@ -117,6 +117,10 @@ class AirdropExecuteRequest(AirdropPreviewRequest):
     the preview and writes nothing.
     """
 
+    receipts: Annotated[
+        dict[str, ReceiptRef],
+        Field(max_length=AIRDROP_MAX_RECIPIENTS),
+    ] = Field(default_factory=dict)
     dry_run: bool = True
     confirmation_digest: Annotated[str | None, Field(pattern=r"^[0-9a-f]{64}$")] = None
     confirmation: Annotated[str | None, Field(max_length=200)] = None

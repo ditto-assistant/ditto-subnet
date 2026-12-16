@@ -31,6 +31,7 @@ export const airdropPreviewInputSchema = z.object({
 }).strict()
 
 export const airdropExecuteInputSchema = airdropPreviewInputSchema.extend({
+  receipts: z.record(z.string(), z.string().regex(/^[1-9][0-9]{0,9}:(0|[1-9][0-9]{0,4})$/)).optional(),
   dry_run: z.boolean().default(true),
   confirmation_digest: digest.optional(),
   confirmation: z.string().max(200).optional(),

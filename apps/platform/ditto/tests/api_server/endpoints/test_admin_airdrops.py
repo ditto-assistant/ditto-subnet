@@ -549,7 +549,7 @@ async def test_malformed_requests_are_422(
                 {
                     "kind": "wallet",
                     "address": _ALICE,
-                    "amount": max(AIRDROP_MAX_TOTAL.values()) + 1,
+                    "amount": 8000 * _ALPHA + 1,
                 }
             ]
         ),
@@ -724,3 +724,125 @@ async def test_ditto_credit_airdrop_coldkey_fallback_and_coldkey_swap_fail_close
         "ditto-ck-bob",
         "ditto-ck-charlie-new",
     ]
+
+
+async def test_round_size_can_be_previewed_but_not_authorized_by_default(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    _install(app, session_maker)
+    body = _request(
+        mode="live",
+        recipients=[
+            {"kind": "wallet", "address": _ALICE, "amount": 5100 * _ALPHA},
+            {"kind": "wallet", "address": _BOB, "amount": 4900 * _ALPHA},
+        ],
+    )
+    preview = await _preview(client, body)
+    assert preview["total_amount"] == 10000 * _ALPHA
+    assert not preview["ready"]
+    assert (await _execute(client, body, preview)).status_code == 409
+
+
+async def test_manual_alpha_reconciles_only_exact_finalized_transfer(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from ditto.api_server.airdrop_live import FINNEY, CustodyPolicy, ManualAlpha
+    from ditto.chain import ExtrinsicInfo
+
+    chain = AsyncMock()
+    chain.get_finalized_block_hash.side_effect = lambda n: (
+        FINNEY if n == 0 else "0x" + "f" * 64
+    )
+    chain.get_block_timestamp.return_value = 1
+    chain.check_extrinsic_success.return_value = True
+    args = {
+        "destination_coldkey": _ALICE,
+        "origin_netuid": 118,
+        "destination_netuid": 118,
+        "alpha_amount": _ALPHA,
+    }
+    chain.get_extrinsic_at_block_hash.return_value = ExtrinsicInfo(
+        block_number=100,
+        extrinsic_index=1,
+        extrinsic_hash="0x" + "a" * 64,
+        signer_address=_CHARLIE,
+        call_module="SubtensorModule",
+        call_function="transfer_stake",
+        call_args=args,
+    )
+    policy = CustodyPolicy(source=_CHARLIE, reserve_rao=5, cap_rao=2 * _ALPHA)
+
+    def install(policy):
+        _install(
+            app,
+            session_maker,
+            executors={("alpha", "live"): ManualAlpha(policy, lambda: chain)},
+            funding={"alpha": _Funding(balance=3 * _ALPHA)},
+        )
+
+    install(policy)
+    body = _request(
+        mode="live",
+        recipients=[{"kind": "wallet", "address": _ALICE, "amount": _ALPHA}],
+    )
+    preview = await _preview(client, body)
+    assert not preview["ready"]
+    approved = policy.model_copy(
+        update={"approved_digest": preview["confirmation_digest"]}
+    )
+    install(approved)
+    preview = await _preview(client, body)
+    assert preview["ready"]
+    assert not (await _preview(client, dict(body, reason="different awards")))["ready"]
+    install(approved.model_copy(update={"source": _BOB}))
+    assert not (await _preview(client, body))["ready"]
+    install(approved)
+    proofs = dict(body, receipts={_ALICE: "100:1"})
+    assert (await _execute(client, proofs, preview)).status_code == 409
+    intent = await _execute(client, body, preview)
+    assert intent.json()["run"]["settled_amount"] == 0
+    assert (await _execute(client, proofs, preview)).status_code == 409
+    chain.get_block_timestamp.return_value = 4102444800
+    for key, value in [
+        ("destination_netuid", 119),
+        ("alpha_amount", 1),
+        ("destination_coldkey", _BOB),
+    ]:
+        old = args[key]
+        args[key] = value
+        assert (await _execute(client, proofs, preview)).status_code == 409
+        args[key] = old
+    chain.check_extrinsic_success.return_value = False
+    assert (await _execute(client, proofs, preview)).status_code == 409
+    chain.check_extrinsic_success.return_value = True
+    for _ in range(2):
+        result = await _execute(client, proofs, preview)
+        assert result.status_code == 200, result.text
+        assert result.json()["run"]["settled_amount"] == _ALPHA
+    assert await _count(session_maker, AirdropRun) == 1
+
+
+async def test_custody_reserve_and_wrong_network():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from ditto.api_server.airdrop_live import FINNEY, CustodyPolicy, ManualAlpha
+
+    chain = MagicMock()
+    reader = AsyncMock()
+    chain._treasury_reader.return_value.__aenter__.return_value = reader
+    reader.get_block_hash.return_value = FINNEY
+    reader.client.runtime_call.return_value = {
+        _CHARLIE: {118: {"total": 110, "available": 80, "locked": 30}}
+    }
+    policy = CustodyPolicy(source=_CHARLIE, reserve_rao=60, cap_rao=30)
+    live = ManualAlpha(policy, lambda: chain)
+    assert await live.available("alpha") == 20
+    assert await live.available("ditto_credits") is None
+    reader.get_block_hash.return_value = "wrong"
+    assert await live.available("alpha") is None

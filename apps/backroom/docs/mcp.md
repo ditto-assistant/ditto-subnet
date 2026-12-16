@@ -632,7 +632,7 @@ Three scopes, in ascending sensitivity:
 |---|---|
 | `backroom:read` | Every read. Required for any connection. |
 | `backroom:artifact:read` | Miner-submitted source and sensitive diagnostics: tarball URLs, whole-archive downloads (agent tarballs and generator source), file listings, source search, copy/lineage/baseline diffs, and sanitized private screening failure details. |
-| `backroom:write` | Mutations, including `set_emission_allocation` and `set_burn_settings`, which move TAO, `queue_treasury_manual_transfer`, which moves SN118 alpha, and `execute_airdrop`, which settles an airdrop run (rehearsal-only today). |
+| `backroom:write` | Mutations, including `set_emission_allocation` and `set_burn_settings`, which move TAO, `queue_treasury_manual_transfer`, which moves SN118 alpha, and `execute_airdrop`, which records a run or verifies external alpha receipts. |
 
 Two independent gates apply to every privileged call. The grant must carry the
 scope, **and** the operator's account must still resolve to `write` through
@@ -773,17 +773,39 @@ runs. The `idempotency_key` names the run forever:
   it `dispatching`, and an executor error leaves it `uncertain`; both wait for
   reconciliation. A row still `dispatching` after ten minutes is counted in
   `stale_dispatching` and puts the run in `needs_attention`. Reconciling a row
-  needs evidence from the asset's settlement system, so the reconcile tool
-  ships with the first live executor (SN-490).
+  needs evidence from the asset's settlement system, so manual alpha uses the confirmed retry below.
 - The same key with different inputs is refused.
 
 After a timeout, retry with the same key, never a new one.
 
-Only simulated rehearsal executors exist, so every run is a rehearsal and
-nothing moves. A `live` run is refused for every asset until SN-490 decides
-what an airdrop pays and a reviewed live executor and funding source are
-wired in. `list_airdrop_runs` reports the caps, executors and funding source
-in force.
+#### Manual alpha settlement
+
+Default deployments offer rehearsals only. Credits remain simulated. Live
+alpha never signs or broadcasts from Platform. Use dedicated approved custody
+and keep private keys outside the service. This feature cannot redirect the
+Gamma collector or grant a signer permission to spend.
+
+1. After funding approval, configure DITTO_ALPHA_AIRDROP_POLICY as a JSON
+   object with source (public Finney coldkey), reserve_rao and cap_rao.
+   The hard ceiling is 20,000 alpha per live batch and 8,000 per row.
+   The existing 10-alpha rehearsal limit stays in place.
+2. Preview in live mode. Independently review the source, reserve, recipients,
+   prior payments, amounts and digest. A separate deployment approver pins
+   approved_digest to this exact preview. Re-preview after the rollout.
+3. Confirm once. Inspect get_airdrop_run. An uncertain intent is unpaid
+   until proven. Never infer that a missing receipt means a transfer failed.
+   Before external signing, reconcile outstanding intents and check the
+   approved balance, reserve and signing policy again. Use a dedicated
+   source with no concurrent spending. Sign only once per recipient key.
+4. Retry the identical confirmed execute_airdrop request with receipts,
+   a map from recipient coldkey to a finalized "block:index" string.
+   Submit small subsets as transfers finalize. A proof must be a successful,
+   direct SN118 transfer_stake after the row was claimed. Proxy and batch
+   calls are unsupported. Retries with receipts only reconcile existing rows.
+   Resolve discrepancies against chain history before proceeding.
+5. Verify settled totals and individual receipts. Remove the policy after
+   reconciliation. Changing terms, prior amounts or the key requires a new
+   approval. Never rotate to another batch while payments remain unresolved.
 
 ### SN117 gamma route (EveryFrame video reserve)
 

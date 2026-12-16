@@ -16,11 +16,8 @@ An airdrop pays one asset to a list of recipients in one run:
   never sent again, and a crash mid-send leaves it ``dispatching`` for
   reconciliation. The same key with different content is refused.
 
-Which asset an airdrop really moves is SN-490's open decision. Settlement
-goes through an :class:`AirdropExecutor` registered per ``(asset, mode)``.
-Only :class:`SimulatedAirdropExecutor` exists, registered for ``rehearsal``,
-so a ``live`` run is refused for every asset until a reviewed live executor
-is wired in.
+Live alpha custody requires an independently approved manifest and off-VM
+signing. Rehearsal remains the default and cannot authorize transfers.
 """
 
 from __future__ import annotations
@@ -61,6 +58,7 @@ from ditto.api_models.airdrop import (
     AirdropRunStatus,
     AirdropRunSummary,
 )
+from ditto.api_server.airdrop_live import ManualAlpha
 from ditto.db.models import AirdropRecipient, AirdropRun
 from ditto.db.queries.miner_ditto_links import resolve_ditto_accounts_for_hotkeys
 
@@ -136,7 +134,7 @@ class AirdropFundingSource(Protocol):
 
 
 def default_executors() -> dict[tuple[str, str], AirdropExecutor]:
-    """Rehearsal for every asset. No live executor ships (SN-490)."""
+    """Rehearsal for every asset unless custody is separately configured."""
     simulated = SimulatedAirdropExecutor()
     return {(asset, "rehearsal"): simulated for asset in AIRDROP_ASSETS}
 
@@ -145,6 +143,12 @@ def default_executors() -> dict[tuple[str, str], AirdropExecutor]:
 class AirdropRuntime:
     executors: Mapping[tuple[str, str], AirdropExecutor]
     funding: Mapping[str, AirdropFundingSource]
+
+    def cap(self, asset: AirdropAsset, mode: str) -> int:
+        executor = self.executor(asset, mode)
+        if isinstance(executor, ManualAlpha):
+            return executor.policy.cap_rao
+        return AIRDROP_MAX_TOTAL[asset]
 
     def executor(self, asset: str, mode: str) -> AirdropExecutor | None:
         executor = self.executors.get((asset, mode))
@@ -178,7 +182,7 @@ def policy(runtime: AirdropRuntime) -> AirdropPolicy:
                 asset=asset,
                 unit=AIRDROP_UNIT[asset],
                 recipient_kind=AIRDROP_RECIPIENT_KIND[asset],
-                max_total_amount=AIRDROP_MAX_TOTAL[asset],
+                max_total_amount=runtime.cap(asset, "live"),
                 rehearsal_executor=executor_name(asset, "rehearsal"),
                 live_executor=executor_name(asset, "live"),
                 funding_source=(
@@ -388,20 +392,26 @@ async def build_preview(
         for row in rows
     ]
     total = sum(row.amount for row in payable)
+    limit = runtime.cap(asset, payload.mode)
     cap = AirdropCapCheck(
         max_recipients=AIRDROP_MAX_RECIPIENTS,
-        max_total_amount=AIRDROP_MAX_TOTAL[asset],
+        max_total_amount=limit,
         recipient_count=len(payable),
         total_amount=total,
         within_cap=(
-            len(payload.recipients) <= AIRDROP_MAX_RECIPIENTS
-            and total <= AIRDROP_MAX_TOTAL[asset]
+            len(payload.recipients) <= AIRDROP_MAX_RECIPIENTS and total <= limit
         ),
     )
     existing = await session.scalar(
         select(AirdropRun).where(AirdropRun.idempotency_key == payload.idempotency_key)
     )
     digest = _digest(payload, rows)
+    executor = runtime.executor(asset, payload.mode)
+    if isinstance(executor, ManualAlpha):
+        prior_digest = hashlib.sha256(
+            json.dumps([digest, [row.prior_amount for row in rows]]).encode()
+        ).hexdigest()
+        digest = executor.bind(prior_digest)
     matches = existing is not None and existing.digest == digest
     required = total
     if existing is not None and matches:
@@ -416,9 +426,12 @@ async def build_preview(
             or 0
         )
     balance = await _balance(runtime, asset, required)
-    executor = runtime.executor(asset, payload.mode)
-
     blockers: list[str] = []
+    if isinstance(executor, ManualAlpha):
+        if executor.policy.approved_digest != digest:
+            blockers.append("manifest requires independent custody approval")
+        if any(row.payee == executor.policy.source for row in rows):
+            blockers.append("source cannot be a recipient")
     refused_count = len(rows) - len(payable)
     if refused_count:
         blockers.append(f"{refused_count} recipient row(s) refused; fix the list")
@@ -427,15 +440,15 @@ async def build_preview(
             f"{len(payload.recipients)} recipients exceed the per-run cap of "
             f"{AIRDROP_MAX_RECIPIENTS}"
         )
-    if total > AIRDROP_MAX_TOTAL[asset]:
+    if total > limit:
         blockers.append(
             f"total {format_amount(asset, total)} exceeds the per-run cap of "
-            f"{format_amount(asset, AIRDROP_MAX_TOTAL[asset])}"
+            f"{format_amount(asset, limit)}"
         )
     if executor is None:
         blockers.append(
             f"no {payload.mode} executor is configured for {asset}; "
-            "only rehearsals can run until SN-490 is decided"
+            "check the active custody policy"
         )
     if payload.mode == "live" and balance.status != "sufficient":
         blockers.append(f"live funding balance is {balance.status}")
@@ -649,8 +662,12 @@ async def execute(
     if executor is None:  # also a preview blocker; kept explicit for the type
         raise HTTPException(409, f"no {preview.mode} executor for {preview.asset}")
 
+    if payload.receipts and (
+        not isinstance(executor, ManualAlpha) or not preview.existing_run_id
+    ):
+        raise HTTPException(409, "receipts require an existing manual alpha run")
     run_id, resumed = await _insert_run(maker, preview, executor=executor, actor=actor)
-    for row in preview.recipients:
+    for row in (() if payload.receipts else preview.recipients):
         claimed = await _claim(maker, run_id, row.position)
         if claimed is None:
             continue
@@ -668,6 +685,8 @@ async def execute(
                 "uncertain", error=f"{type(error).__name__}: {error}"
             )
         await _record(maker, run_id, row.position, outcome)
+    if isinstance(executor, ManualAlpha) and payload.receipts:
+        await executor.reconcile(maker, run_id, payload.receipts)
     await _complete_if_done(maker, run_id)
 
     async with maker() as session:

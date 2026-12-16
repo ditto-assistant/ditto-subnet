@@ -544,6 +544,7 @@ class ApiServerConfig:
     github_link: GithubLinkConfig = field(default_factory=GithubLinkConfig)
     """Server-side GitHub OAuth; disabled until an identity-only app is configured."""
 
+    alpha_airdrop_policy: str | None = None
     bounty_live_funding_enabled: bool = False
     """Allow publishing/claiming live-funded bounties with Finney chain fee
     verification and custody/manual-reconciled payouts
@@ -1104,6 +1105,7 @@ def parse_api_server_config_from_env(commit_hash: str) -> ApiServerConfig:
         model_training_credits=parse_model_training_credits_config_from_env(),
         ditto_link=parse_ditto_link_config_from_env(),
         github_link=parse_github_link_config_from_env(),
+        alpha_airdrop_policy=os.environ.get("DITTO_ALPHA_AIRDROP_POLICY"),
         bounty_live_funding_enabled=(
             os.environ.get("DITTO_BOUNTY_LIVE_FUNDING_ENABLED", "false").strip().lower()
             in _TRUTHY
