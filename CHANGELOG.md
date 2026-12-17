@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.548.1 (2026-12-17)
+
+### Bug Fixes
+
+- **platform**: Re-seat incumbent upgrades after voided or insufficient_panel rounds
+  ([#3831](https://github.com/ditto-assistant/ditto-subnet/pull/3831),
+  [`f5adeb5`](https://github.com/ditto-assistant/ditto-subnet/commit/f5adeb559ab597eb1ee7d03e4fa914a0e5c68c2b))
+
+
 ## v0.548.0 (2026-12-16)
 
 ### Bug Fixes
