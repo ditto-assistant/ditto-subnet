@@ -461,13 +461,19 @@ async def select_round_columns(
       bounded grace expires.
     * Remaining challenger columns go to qualified generators that have never
       been scored, in challenger queue order (:mod:`generator_challenger_queue`:
-      template families interleaved, the most novel probe cases first within a
-      family position, then the oldest qualification). While
+      template families interleaved with deterministic wait-time aging so
+      ``family_position >= 1`` builds cannot starve behind a continuous stream
+      of unmeasured families, the most novel probe cases first within an
+      effective position, then the oldest qualification). While
       ``challenger_columns`` is above zero, every template family with a
       generator waiting gets one challenger column (its first in queue order),
       past ``challenger_columns`` up to :data:`MAX_COLUMNS`, so a generator
       qualified before a round opens is measured in that round unless the
-      round's remaining slots are full.
+      round's remaining slots are full. When at least two challenger slots
+      remain, one slot is reserved for the top unmeasured
+      (``family_position == 0``) family so aged follow-up builds cannot crowd
+      out first-time families; when only one slot remains, the aged queue order
+      decides so neither class can starve.
     * Any spare challenger columns after waiting never-scored generators go to
       the remaining exploration pool (pending broken-oracle re-selections
       first, then stalest-owner-first order).
@@ -567,14 +573,26 @@ async def select_round_columns(
         take(incumbent_upgrades, MAX_COLUMNS, counted=False)
         # The next-round guarantee: every template family with a generator
         # waiting for its first measurement gets one challenger column, past
-        # challenger_columns if need be, up to MAX_COLUMNS. Spare challenger
-        # columns then go on down the queue (an owner still holds one column),
-        # so a family's second build is seated only when no family waits.
-        heads: dict[str, GeneratorSubmission] = {}
+        # challenger_columns if need be, up to MAX_COLUMNS. When at least two
+        # challenger slots remain, reserve one for the top unmeasured
+        # (family_position == 0) family so aged follow-up builds cannot crowd
+        # out first-time families; when only one slot remains, the aged queue
+        # order decides so neither class can starve. Spare challenger columns
+        # then go on down the queue (an owner still holds one column), so a
+        # family's second build is seated only when no family waits.
+        head_entries: dict[str, QueueEntry] = {}
         for entry in waiting:
             if entry.row.owner_key not in used_owners:
-                heads.setdefault(entry.family, entry.row)
-        take(list(heads.values()), MAX_COLUMNS, counted=False)
+                head_entries.setdefault(entry.family, entry)
+        ordered_heads = list(head_entries.values())
+        if MAX_COLUMNS - len(columns) >= 2:
+            unmeasured_head = next(
+                (entry.row for entry in ordered_heads if entry.family_position == 0),
+                None,
+            )
+            if unmeasured_head is not None:
+                take([unmeasured_head], 1, counted=False)
+        take([entry.row for entry in ordered_heads], MAX_COLUMNS, counted=False)
     take(
         [entry.row for entry in waiting],
         challengers - (len(columns) - before),

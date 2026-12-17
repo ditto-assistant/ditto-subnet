@@ -7,12 +7,20 @@ ahead of every generator that qualified after the batch's first build. On
 2026-11-11 one coldkey qualified ten kinbind/kinlist builds in three hours
 (SN-443, SN-474).
 
-The queue instead interleaves template families. A family's next unmeasured
-build competes with every other family's next build: its position is how
-many of its members are already measured (scored, or holding a column in a
-round still in flight) plus its members placed ahead of it in the queue.
+The queue instead interleaves template families with deterministic age-based
+promotion. A family's next unmeasured build competes with every other family's
+next build: its ``family_position`` is how many of its members are already
+measured (scored, or holding a column in a round still in flight) plus its
+members placed ahead of it in the queue. To prevent indefinite starvation of
+``family_position >= 1`` builds under a continuous stream of newly qualified
+``family_position == 0`` families, each waiting build earns one aging step per
+:data:`FAMILY_POSITION_AGING_INTERVAL` behind the newest waiting submission
+(``effective_position = family_position - age_steps``). Fresh multi-build
+batches still sort behind unmeasured families, while any waiting build
+strictly advances past newer arrivals once it has waited past its family
+position's aging offset.
 
-Within a position, a generator's pre-screen result comes first
+Within an effective position, a generator's pre-screen result comes first
 (:func:`prescreen_tier`: the best positive pre-screen scores, then the
 unscreened, then a zero), then the more novel generator, then the earlier
 qualification. That is how a pre-screen promotes the best mini-scorers into
@@ -41,7 +49,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -53,10 +61,21 @@ if TYPE_CHECKING:
 # differ in a seed, a salt or a constant differ by a few bytes.
 TEMPLATE_SIZE_TOLERANCE = 0.01
 
+# A waiting submission earns one family-position aging step for each full
+# interval it has waited behind the newest waiting submission. Under continuous
+# arrival of new family_position == 0 families, a family_position == k build
+# enters the same tier after k intervals and strictly outranks brand-new
+# arrivals after k + 1 intervals, bounding wait time without wall-clock jitter.
+FAMILY_POSITION_AGING_INTERVAL = timedelta(hours=12)
+
+
+def _qualified_at(row: GeneratorSubmission) -> datetime:
+    return row.qualified_at or row.submitted_at
+
 
 def _qualified_key(row: GeneratorSubmission) -> tuple[datetime, datetime, str]:
     return (
-        row.qualified_at or row.submitted_at,
+        _qualified_at(row),
         row.submitted_at,
         str(row.submission_id),
     )
@@ -149,6 +168,7 @@ def challenger_queue(
     probes: Mapping[UUID, Sequence[str]] | None = None,
     *,
     score_overrides: Mapping[UUID, float | None] | None = None,
+    aging_interval: timedelta = FAMILY_POSITION_AGING_INTERVAL,
 ) -> list[QueueEntry]:
     """Every never-scored generator in ``qualified``, in challenger pick order.
 
@@ -207,10 +227,19 @@ def challenger_queue(
         total = len(cases[submission_id])
         return unseen[submission_id] / total if total else 1.0
 
+    anchor = max((_qualified_at(row) for row in remaining), default=None)
+
+    def effective_position(row: GeneratorSubmission) -> int:
+        position = placed.get(families[row.submission_id], 0)
+        if anchor is None or aging_interval <= timedelta(0):
+            return position
+        age_steps = int((anchor - _qualified_at(row)) // aging_interval)
+        return position - max(0, age_steps)
+
     def rank(row: GeneratorSubmission) -> tuple[int, int, float, float, tuple]:
         score = row.prescreen_score
         return (
-            placed.get(families[row.submission_id], 0),
+            effective_position(row),
             prescreen_tier(score),
             -(score or 0.0),
             -novelty(row.submission_id),
