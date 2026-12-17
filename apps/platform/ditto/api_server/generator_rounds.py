@@ -799,8 +799,29 @@ async def _latest_measured_scores(
     *,
     exclude_round_index: int | None = None,
 ) -> dict[UUID, tuple[float, int]]:
-    """Latest genuinely measured ``(score, round_index)`` per submission."""
+    """Latest genuinely measured ``(score, round_index)`` per submission.
+
+    Uses the ``(submission_id, round_index)`` index on
+    :class:`GeneratorRoundCaseVerdict` to narrow candidate rounds before
+    reading ``columns`` / ``score`` JSON so never-measured submissions never
+    scan round history.
+    """
     if not submission_ids:
+        return {}
+    verdict_stmt = (
+        select(GeneratorRoundCaseVerdict.round_index)
+        .where(
+            GeneratorRoundCaseVerdict.submission_id.in_(submission_ids),
+            GeneratorRoundCaseVerdict.status != "insufficient_panel",
+        )
+        .distinct()
+    )
+    if exclude_round_index is not None:
+        verdict_stmt = verdict_stmt.where(
+            GeneratorRoundCaseVerdict.round_index != exclude_round_index
+        )
+    candidate_rounds = [int(r) for r in await session.scalars(verdict_stmt)]
+    if not candidate_rounds:
         return {}
     stmt = (
         select(
@@ -808,11 +829,12 @@ async def _latest_measured_scores(
             GeneratorRound.columns,
             GeneratorRound.score,
         )
-        .where(GeneratorRound.status == "scored")
+        .where(
+            GeneratorRound.status == "scored",
+            GeneratorRound.round_index.in_(candidate_rounds),
+        )
         .order_by(GeneratorRound.round_index.desc())
     )
-    if exclude_round_index is not None:
-        stmt = stmt.where(GeneratorRound.round_index != exclude_round_index)
     remaining = set(submission_ids)
     resolved: dict[UUID, tuple[float, int]] = {}
     for round_index, columns, score in await session.execute(stmt):
