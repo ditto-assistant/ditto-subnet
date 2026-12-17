@@ -1433,6 +1433,337 @@ class TestChallengerQueue:
         assert voided.status_code == 200, voided.text
         assert await challenger() == [str(first)]
 
+    async def test_aged_followup_seats_with_unmeasured_and_matches_preview(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Under default 5 counted + 1 challenger settings (leaving 2 challenger
+        slots after the exploration column), an aged family_position=1 build is
+        seated alongside the top unmeasured family_position=0 build, and
+        preview_generator_round matches the opened round 1:1."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            counted_columns=5,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        now = datetime.now(UTC)
+
+        # 5 counted scored incumbents + 1 exploration scored generator.
+        counted_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5Counted{i}",
+                owner=f"coldkey:counted-{i}",
+                salt=f"counted-{i}",
+            )
+            for i in range(5)
+        ]
+        exploration_id = await _seed_generator(
+            session_maker,
+            hotkey="5Exploration",
+            owner="coldkey:exploration",
+            salt="exploration",
+        )
+        # An already-measured family (not in counted top 5) with an aged
+        # family_position=1 follow-up waiting > 24h.
+        followup_prev = await _seed_generator(
+            session_maker,
+            hotkey="5FollowupPrev",
+            owner="coldkey:followup",
+            salt="followup-prev",
+        )
+        followup_new = await _seed_generator(
+            session_maker,
+            hotkey="5FollowupNew",
+            owner="coldkey:followup",
+            salt="followup-new",
+        )
+        # 3 fresh unmeasured family_position=0 submissions arriving now.
+        fresh_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5Fresh{i}",
+                owner=f"coldkey:fresh-{i}",
+                salt=f"fresh-{i}",
+            )
+            for i in range(3)
+        ]
+        async with session_maker() as session, session.begin():
+            for idx, sid in enumerate(counted_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/counted-{idx}"
+                row.qualified_at = now - timedelta(hours=72)
+                row.round_score = 0.9 - idx * 0.05
+                row.round_scored_index = 1
+            expl_row = await session.get(GeneratorSubmission, exploration_id)
+            assert expl_row is not None
+            expl_row.module = "example.com/exploration"
+            expl_row.qualified_at = now - timedelta(hours=72)
+            expl_row.round_score = 0.3
+            expl_row.round_scored_index = 0
+
+            prev_row = await session.get(GeneratorSubmission, followup_prev)
+            assert prev_row is not None
+            prev_row.module = "example.com/followup"
+            prev_row.qualified_at = now - timedelta(hours=72)
+            prev_row.round_score = 0.2
+            prev_row.round_scored_index = 1
+
+            new_row = await session.get(GeneratorSubmission, followup_new)
+            assert new_row is not None
+            new_row.module = "example.com/followup"
+            new_row.qualified_at = now - timedelta(hours=30)
+
+            for idx, sid in enumerate(fresh_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/fresh-{idx}"
+                row.qualified_at = now - timedelta(minutes=30 - idx * 5)
+
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        challenger_cols = [
+            c["submission_id"] for c in preview["columns"] if not c["counted"]
+        ]
+        assert len(preview["columns"]) == 8
+        assert str(exploration_id) in challenger_cols
+        assert str(fresh_ids[0]) in challenger_cols
+        assert str(followup_new) in challenger_cols
+
+        # Open a real round and verify 1:1 parity with preview_generator_round.
+        await _advance(session_maker, 9)  # commits round 3
+        await _advance(session_maker, 12)  # opens round 3
+        async with session_maker() as session:
+            opened = await get_round(session, 3)
+            assert opened is not None and opened.status == "generating"
+            assert [
+                (c["column_id"], c["submission_id"], c["counted"])
+                for c in opened.columns or []
+            ] == [
+                (c["column_id"], c["submission_id"], c["counted"])
+                for c in preview["columns"]
+            ]
+
+    async def test_spam_family_cannot_crowd_out_unmeasured_challenger_slot(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Even when a spamming template family has 5 aged builds across
+        distinct owners, it gets at most one challenger slot and cannot displace
+        the reserved unmeasured family_position=0 slot."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            counted_columns=5,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        now = datetime.now(UTC)
+
+        counted_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5SpamCnt{i}",
+                owner=f"coldkey:spam-cnt-{i}",
+                salt=f"spam-cnt-{i}",
+            )
+            for i in range(5)
+        ]
+        exploration_id = await _seed_generator(
+            session_maker,
+            hotkey="5SpamExpl",
+            owner="coldkey:spam-expl",
+            salt="spam-expl",
+        )
+        spam_measured = await _seed_generator(
+            session_maker,
+            hotkey="5SpamBase",
+            owner="coldkey:spam-owner-0",
+            salt="spam-base",
+        )
+        # 5 aged builds from distinct owners sharing the exact same template
+        # (same module, file_count, size_bytes) -> one template family.
+        spam_builds = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5SpamBuild{i}",
+                owner=f"coldkey:spam-owner-{i + 1}",
+                salt=f"spam-build-{i}",
+            )
+            for i in range(5)
+        ]
+        honest_unmeasured = await _seed_generator(
+            session_maker,
+            hotkey="5HonestNew",
+            owner="coldkey:honest-new",
+            salt="honest-new",
+        )
+        async with session_maker() as session, session.begin():
+            for idx, sid in enumerate(counted_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/cnt-{idx}"
+                row.qualified_at = now - timedelta(hours=96)
+                row.round_score = 0.9 - idx * 0.05
+                row.round_scored_index = 2
+            expl_row = await session.get(GeneratorSubmission, exploration_id)
+            assert expl_row is not None
+            expl_row.module = "example.com/expl"
+            expl_row.qualified_at = now - timedelta(hours=96)
+            expl_row.round_score = 0.25
+            expl_row.round_scored_index = 1
+
+            base_row = await session.get(GeneratorSubmission, spam_measured)
+            assert base_row is not None
+            base_row.module = "example.com/spam-template"
+            base_row.qualified_at = now - timedelta(hours=96)
+            base_row.round_score = 0.2
+            base_row.round_scored_index = 1
+
+            for sid in spam_builds:
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = "example.com/spam-template"
+                row.qualified_at = now - timedelta(hours=72)
+
+            honest_row = await session.get(GeneratorSubmission, honest_unmeasured)
+            assert honest_row is not None
+            honest_row.module = "example.com/honest-new"
+            honest_row.qualified_at = now - timedelta(minutes=5)
+
+        preview = (await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)).json()
+        challenger_cols = [
+            c["submission_id"] for c in preview["columns"] if not c["counted"]
+        ]
+        assert len(preview["columns"]) == 8
+        assert str(honest_unmeasured) in challenger_cols
+        assert sum(1 for sid in spam_builds if str(sid) in challenger_cols) == 1
+
+    async def test_single_remaining_challenger_slot_does_not_starve_either_class(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """With 6 counted columns + 1 exploration column (only 1 challenger slot
+        remaining under challenger_columns=1), a fresh family_position=0 goes
+        first while family_position=1 is young, and the aged family_position=1
+        takes the slot once it ages past the threshold."""
+        _install(app, session_maker)
+        await _apply_settings(
+            client,
+            counted_columns=6,
+            challenger_columns=1,
+            validator_rounds_enabled=True,
+            skip_unchanged_rounds=False,
+        )
+        agents = [await _seed_agent(session_maker, rank) for rank in range(3)]
+        _patch_panel(monkeypatch, agents)
+        now = datetime.now(UTC)
+
+        counted_ids = [
+            await _seed_generator(
+                session_maker,
+                hotkey=f"5SixCnt{i}",
+                owner=f"coldkey:six-cnt-{i}",
+                salt=f"six-cnt-{i}",
+            )
+            for i in range(6)
+        ]
+        exploration_id = await _seed_generator(
+            session_maker,
+            hotkey="5SixExpl",
+            owner="coldkey:six-expl",
+            salt="six-expl",
+        )
+        followup_prev = await _seed_generator(
+            session_maker,
+            hotkey="5SixPrev",
+            owner="coldkey:six-followup",
+            salt="six-prev",
+        )
+        followup_new = await _seed_generator(
+            session_maker,
+            hotkey="5SixNew",
+            owner="coldkey:six-followup",
+            salt="six-new",
+        )
+        unmeasured_id = await _seed_generator(
+            session_maker,
+            hotkey="5SixFresh",
+            owner="coldkey:six-fresh",
+            salt="six-fresh",
+        )
+        async with session_maker() as session, session.begin():
+            for idx, sid in enumerate(counted_ids):
+                row = await session.get(GeneratorSubmission, sid)
+                assert row is not None
+                row.module = f"example.com/six-cnt-{idx}"
+                row.qualified_at = now - timedelta(hours=96)
+                row.round_score = 0.9 - idx * 0.05
+                row.round_scored_index = 2
+            expl_row = await session.get(GeneratorSubmission, exploration_id)
+            assert expl_row is not None
+            expl_row.module = "example.com/six-expl"
+            expl_row.qualified_at = now - timedelta(hours=96)
+            expl_row.round_score = 0.25
+            expl_row.round_scored_index = 1
+
+            prev_row = await session.get(GeneratorSubmission, followup_prev)
+            assert prev_row is not None
+            prev_row.module = "example.com/six-followup"
+            prev_row.qualified_at = now - timedelta(hours=96)
+            prev_row.round_score = 0.2
+            prev_row.round_scored_index = 2
+
+            new_row = await session.get(GeneratorSubmission, followup_new)
+            assert new_row is not None
+            new_row.module = "example.com/six-followup"
+            new_row.qualified_at = now - timedelta(hours=2)
+
+            fresh_row = await session.get(GeneratorSubmission, unmeasured_id)
+            assert fresh_row is not None
+            fresh_row.module = "example.com/six-fresh"
+            fresh_row.qualified_at = now - timedelta(minutes=5)
+
+        # While followup_new is young (2h), the unmeasured family takes the slot.
+        preview_young = (
+            await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)
+        ).json()
+        young_challengers = [
+            c["submission_id"] for c in preview_young["columns"] if not c["counted"]
+        ]
+        assert young_challengers == [str(exploration_id), str(unmeasured_id)]
+
+        # Once followup_new has waited >= 24h behind unmeasured_id, it takes the slot.
+        async with session_maker() as session, session.begin():
+            new_row = await session.get(GeneratorSubmission, followup_new)
+            assert new_row is not None
+            new_row.qualified_at = now - timedelta(hours=30)
+
+        preview_aged = (
+            await client.get(f"{_ROUNDS_URL}/preview", headers=_ADMIN)
+        ).json()
+        aged_challengers = [
+            c["submission_id"] for c in preview_aged["columns"] if not c["counted"]
+        ]
+        assert aged_challengers == [str(exploration_id), str(followup_new)]
+
     async def test_unchanged_round_not_skipped_when_source_frontier_broken(
         self,
         app: FastAPI,
