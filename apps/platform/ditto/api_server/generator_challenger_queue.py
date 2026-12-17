@@ -147,6 +147,8 @@ def challenger_queue(
     qualified: Iterable[GeneratorSubmission],
     in_flight: Mapping[UUID, int],
     probes: Mapping[UUID, Sequence[str]] | None = None,
+    *,
+    score_overrides: Mapping[UUID, float | None] | None = None,
 ) -> list[QueueEntry]:
     """Every never-scored generator in ``qualified``, in challenger pick order.
 
@@ -156,7 +158,16 @@ def challenger_queue(
     unfinished round to that round. Those generators are already being
     measured: they come last, unpickable, and count as measured. ``probes``
     maps a generator to its current-epoch probe fingerprints.
+    ``score_overrides``, when given, supplies each submission's effective
+    round score (e.g. ``None`` when a cached score came from a voided or
+    ``insufficient_panel`` round).
     """
+
+    def _effective_score(row: GeneratorSubmission) -> float | None:
+        if score_overrides is not None and row.submission_id in score_overrides:
+            return score_overrides[row.submission_id]
+        return row.round_score
+
     rows = list(qualified)
     probes = probes or {}
     families = template_families(rows)
@@ -166,7 +177,7 @@ def challenger_queue(
     for row in rows:
         family = families[row.submission_id]
         size[family] = size.get(family, 0) + 1
-        if row.round_score is not None or row.submission_id in in_flight:
+        if _effective_score(row) is not None or row.submission_id in in_flight:
             measured[family] = measured.get(family, 0) + 1
             known.update(probes.get(row.submission_id) or ())
     placed = dict(measured)
@@ -174,7 +185,7 @@ def challenger_queue(
         (
             row
             for row in rows
-            if row.round_score is None and row.submission_id not in in_flight
+            if _effective_score(row) is None and row.submission_id not in in_flight
         ),
         key=_qualified_key,
     )
@@ -231,7 +242,7 @@ def challenger_queue(
                 unseen[holder] -= 1
     for row in sorted(rows, key=_qualified_key):
         held = in_flight.get(row.submission_id)
-        if row.round_score is None and held is not None:
+        if _effective_score(row) is None and held is not None:
             family = families[row.submission_id]
             entries.append(
                 QueueEntry(

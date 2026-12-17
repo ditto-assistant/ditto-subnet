@@ -36,7 +36,9 @@ from ditto.api_server.generator_competition import ResolvedSettings
 from ditto.api_server.generator_rounds import (
     SKIPPED_UNCHANGED,
     build_round_ledger,
+    reconcile_voided_round_scores,
     select_round_columns,
+    void_round,
 )
 from ditto.db.models import (
     GeneratorRound,
@@ -1293,3 +1295,513 @@ async def test_ledger_ignores_insufficient_panel_columns_and_preserves_incumbent
     # The one column that actually scored in Round 26282 is still credited.
     assert by_hotkey["5OtherC5"].round_index == 26282
     assert by_hotkey["5OtherC5"].score == pytest.approx(0.1037)
+
+
+async def test_reconcile_voided_round_scores_clears_or_restores_cached_scores(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Voiding a round clears cached round_score/round_scored_index on
+    submissions whose only measurement was in that round, and restores the
+    prior valid scored round on submissions that scored earlier."""
+    incumbent_id, fresh_id = uuid4(), uuid4()
+    incumbent_sub = _Sub("rec-inc", "coldkey:recinc", "5RecInc", submitted_hours_ago=72)
+    fresh_sub = _Sub(
+        "rec-fresh", "coldkey:recfresh", "5RecFresh", submitted_hours_ago=6
+    )
+
+    async with session_maker() as session, session.begin():
+        inc_row = _row(incumbent_sub, incumbent_id)
+        inc_row.round_score = 0.0
+        inc_row.round_scored_index = 801
+        fresh_row = _row(fresh_sub, fresh_id)
+        fresh_row.round_score = 0.0
+        fresh_row.round_scored_index = 801
+        session.add_all([inc_row, fresh_row])
+        await session.flush()
+
+        r800, v800 = _round(
+            800,
+            _NOW - timedelta(hours=6),
+            [("c0", incumbent_id, incumbent_sub, 0.77, True)],
+        )
+        r801, v801 = _round(
+            801,
+            _NOW - timedelta(hours=2),
+            [
+                ("c0", incumbent_id, incumbent_sub, 0.0, True),
+                ("c1", fresh_id, fresh_sub, 0.0, False),
+            ],
+        )
+        session.add_all([r800, r801])
+        await session.flush()
+        session.add_all([*v800, *v801])
+
+        void_round(r801, "insufficient_panel: operator retroactive void", now=_NOW)
+        updated = await reconcile_voided_round_scores(session, 801, now=_NOW)
+        assert updated == 2
+
+    async with session_maker() as session:
+        inc_after = await session.get(GeneratorSubmission, incumbent_id)
+        fresh_after = await session.get(GeneratorSubmission, fresh_id)
+        assert inc_after is not None and fresh_after is not None
+        assert inc_after.round_score == pytest.approx(0.77)
+        assert inc_after.round_scored_index == 800
+        assert fresh_after.round_score is None
+        assert fresh_after.round_scored_index is None
+
+
+async def test_incumbent_upgrade_reseated_after_inline_and_retroactive_void(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Incumbent S scored in R1 -> upgraded to A -> A seated in R2 -> R2 voided
+    (both inline and retroactively after R3/R4): A is recognized as unmeasured
+    and re-seated as an incumbent upgrade in the next round ahead of crowded
+    challengers."""
+    top_ids = [uuid4() for _ in range(5)]
+    top_subs = [
+        _Sub(f"vr-top-{i}", f"coldkey:vrtop{i}", f"5VrTop{i}", submitted_hours_ago=72)
+        for i in range(5)
+    ]
+    upgrade_id = uuid4()
+    top_subs[0].status = "superseded"
+    top_subs[0].status_reason = f"superseded by {upgrade_id}"
+    upgrade_sub = _Sub(
+        "vr-orchard-v2",
+        "coldkey:vrtop0",
+        "5VrTop0",
+        status="active",
+        submitted_hours_ago=8,
+    )
+    extra_ids = [uuid4() for _ in range(3)]
+    extra_subs = [
+        _Sub(f"vr-ext-{i}", f"coldkey:vrext{i}", f"5VrExt{i}", submitted_hours_ago=72)
+        for i in range(3)
+    ]
+    crowd_ids = [uuid4() for _ in range(4)]
+    crowd_subs = [
+        _Sub(f"vr-cr-{i}", f"coldkey:vrcr{i}", f"5VrCr{i}", submitted_hours_ago=12)
+        for i in range(4)
+    ]
+
+    async with session_maker() as session, session.begin():
+        rows: list[GeneratorSubmission] = []
+        for idx, (sid, sub) in enumerate(zip(top_ids, top_subs, strict=True)):
+            row = _row(sub, sid)
+            row.round_score = 0.90 - idx * 0.05
+            row.round_scored_index = 900
+            rows.append(row)
+        for idx, (sid, sub) in enumerate(zip(extra_ids, extra_subs, strict=True)):
+            row = _row(sub, sid)
+            row.round_score = 0.45 - idx * 0.05
+            row.round_scored_index = 900
+            rows.append(row)
+        up_row = _row(upgrade_sub, upgrade_id)
+        up_row.qualified_at = _NOW - timedelta(hours=7)
+        # Simulate poisoned cached score from pre-#3829 insufficient_panel R901.
+        up_row.round_score = 0.0
+        up_row.round_scored_index = 901
+        rows.append(up_row)
+        for idx, (sid, sub) in enumerate(zip(crowd_ids, crowd_subs, strict=True)):
+            row = _row(sub, sid)
+            row.qualified_at = _NOW - timedelta(hours=10 - idx)
+            rows.append(row)
+        session.add_all(rows)
+        await session.flush()
+
+        r900, v900 = _round(
+            900,
+            _NOW - timedelta(hours=9),
+            [
+                (f"c{i}", top_ids[i], top_subs[i], 0.90 - i * 0.05, True)
+                for i in range(5)
+            ]
+            + [
+                (f"c{5 + i}", extra_ids[i], extra_subs[i], 0.45 - i * 0.05, False)
+                for i in range(3)
+            ],
+        )
+        # R901 seated A in c6 and was voided inline (insufficient_panel).
+        r901 = _void_round(901, closed_at=_NOW - timedelta(hours=6))
+        r901.columns = [
+            {
+                "column_id": "c6",
+                "submission_id": str(upgrade_id),
+                "miner_hotkey": upgrade_sub.hotkey,
+                "owner_key": upgrade_sub.owner,
+                "source_sha256": "0" * 64,
+                "counted": False,
+                "public_default": False,
+            }
+        ]
+        session.add_all([r900, r901])
+        await session.flush()
+        session.add_all(v900)
+
+    # Even BEFORE reconcile_voided_round_scores clears the stale DB column,
+    # select_round_columns recognizes A as unmeasured and re-seats it ahead of
+    # the 4 earlier-qualified challengers.
+    async with session_maker() as session:
+        selection = await select_round_columns(session, _SETTINGS)
+    seated_ids = [UUID(c["submission_id"]) for c in selection.columns]
+    assert len(seated_ids) == 8
+    assert upgrade_id in seated_ids
+    # Ledger keeps S under grace (0 completed rounds after R900; R901 is void).
+    ledger_inline = await _ledger(session_maker)
+    assert any(e.submission_id == top_ids[0] for e in ledger_inline)
+
+    # Reconciling the voided round clears A's cached round_score / index in DB.
+    async with session_maker() as session, session.begin():
+        assert await reconcile_voided_round_scores(session, 901, now=_NOW) == 1
+        up_db = await session.get(GeneratorSubmission, upgrade_id)
+        assert up_db is not None
+        assert up_db.round_score is None
+        assert up_db.round_scored_index is None
+
+    # Retroactive void scenario: R902 and R903 complete as scored WITHOUT A
+    # (exact Nike R26282/26283/26284 failure mode).
+    async with session_maker() as session, session.begin():
+        for r_idx, hours_ago in ((902, 4), (903, 2)):
+            rnd, verdicts = _round(
+                r_idx,
+                _NOW - timedelta(hours=hours_ago),
+                [
+                    (f"c{i - 1}", top_ids[i], top_subs[i], 0.85 - i * 0.05, True)
+                    for i in range(1, 5)
+                ]
+                + [("c4", extra_ids[0], extra_subs[0], 0.45, True)],
+            )
+            session.add(rnd)
+            await session.flush()
+            session.add_all(verdicts)
+
+    # Strict #3747 ledger grace expires after 2 completed rounds (R902, R903),
+    # so S cannot freeze a crown indefinitely on the paid ledger...
+    ledger_after_two = await _ledger(session_maker)
+    assert all(e.submission_id != top_ids[0] for e in ledger_after_two)
+
+    # ...yet select_round_columns STILL re-seats A as an incumbent upgrade in
+    # R904 ahead of the 4 earlier-qualified challengers because A's first seated
+    # round (R901) was voided while S held grace and A has never been measured.
+    async with session_maker() as session:
+        selection_after = await select_round_columns(session, _SETTINGS)
+    seated_after = [UUID(c["submission_id"]) for c in selection_after.columns]
+    assert len(seated_after) == 8
+    assert upgrade_id in seated_after
+
+
+async def test_voided_round_does_not_bypass_superseded_crown_freeze_protections(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Negative anti-exploit test: voided rounds never let chained uploads,
+    rejected intermediates, unseated replacements, or already-scored upgrades
+    bypass #3747's superseded-crown freeze protections."""
+    # 1) Chained upload S1 -> M1 -> A1 where A1 was seated in a voided round.
+    s1_id, m1_id, a1_id = uuid4(), uuid4(), uuid4()
+    s1 = _Sub(
+        "ex-s1",
+        "coldkey:ex1",
+        "5Ex1",
+        status="superseded",
+        submitted_hours_ago=72,
+        status_reason=f"superseded by {m1_id}",
+    )
+    m1 = _Sub(
+        "ex-m1",
+        "coldkey:ex1",
+        "5Ex1",
+        status="superseded",
+        submitted_hours_ago=8,
+        status_reason=f"superseded by {a1_id}",
+    )
+    a1 = _Sub("ex-a1", "coldkey:ex1", "5Ex1", status="active", submitted_hours_ago=7)
+
+    # 2) Rejected intermediate S2 -> M2 (rejected) -> A2 with A2 in voided round.
+    s2_id, m2_id, a2_id = uuid4(), uuid4(), uuid4()
+    s2 = _Sub(
+        "ex-s2",
+        "coldkey:ex2",
+        "5Ex2",
+        status="superseded",
+        submitted_hours_ago=72,
+        status_reason=f"superseded by {m2_id}",
+    )
+    m2 = _Sub(
+        "ex-m2",
+        "coldkey:ex2",
+        "5Ex2",
+        status="rejected",
+        submitted_hours_ago=8,
+        status_reason="invalid",
+    )
+    a2 = _Sub("ex-a2", "coldkey:ex2", "5Ex2", status="active", submitted_hours_ago=7)
+
+    # 3) Direct upgrade S3 -> A3 where A3 was NEVER seated in the voided round
+    #    and 2 scored rounds (R952, R953) completed without A3.
+    s3_id, a3_id = uuid4(), uuid4()
+    s3 = _Sub(
+        "ex-s3",
+        "coldkey:ex3",
+        "5Ex3",
+        status="superseded",
+        submitted_hours_ago=72,
+        status_reason=f"superseded by {a3_id}",
+    )
+    a3 = _Sub("ex-a3", "coldkey:ex3", "5Ex3", status="active", submitted_hours_ago=7)
+
+    # 4) Direct upgrade S4 -> A4 where A4 WAS validly scored in R952 (0.02) and
+    #    then also seated in a later voided round R954: owner_latest_scored_round
+    #    advanced, so S4 has no grace and A4 is already measured.
+    s4_id, a4_id = uuid4(), uuid4()
+    s4 = _Sub(
+        "ex-s4",
+        "coldkey:ex4",
+        "5Ex4",
+        status="superseded",
+        submitted_hours_ago=72,
+        status_reason=f"superseded by {a4_id}",
+    )
+    a4 = _Sub("ex-a4", "coldkey:ex4", "5Ex4", status="active", submitted_hours_ago=7)
+
+    # Anchor scored peers + 4 earlier-qualified challengers filling slots.
+    peers = [
+        (
+            uuid4(),
+            _Sub(f"ex-p-{i}", f"coldkey:exp{i}", f"5ExP{i}", submitted_hours_ago=72),
+        )
+        for i in range(6)
+    ]
+    crowd = [
+        (
+            uuid4(),
+            _Sub(f"ex-c-{i}", f"coldkey:exc{i}", f"5ExC{i}", submitted_hours_ago=12),
+        )
+        for i in range(4)
+    ]
+
+    async with session_maker() as session, session.begin():
+        all_rows: list[GeneratorSubmission] = []
+        for idx, (sid, sub) in enumerate(
+            [(s1_id, s1), (s2_id, s2), (s3_id, s3), (s4_id, s4)]
+        ):
+            row = _row(sub, sid)
+            row.round_score = 0.95 - idx * 0.02
+            row.round_scored_index = 950
+            all_rows.append(row)
+        for sid, sub in [(m1_id, m1), (m2_id, m2)]:
+            all_rows.append(_row(sub, sid))
+        for idx, (sid, sub) in enumerate([(a1_id, a1), (a2_id, a2), (a3_id, a3)]):
+            row = _row(sub, sid)
+            row.qualified_at = _NOW - timedelta(minutes=10 - idx)
+            all_rows.append(row)
+        a4_row = _row(a4, a4_id)
+        a4_row.qualified_at = _NOW - timedelta(hours=6)
+        a4_row.round_score = 0.02
+        a4_row.round_scored_index = 952
+        all_rows.append(a4_row)
+        for idx, (sid, sub) in enumerate(peers):
+            row = _row(sub, sid)
+            row.round_score = 0.60 - idx * 0.05
+            row.round_scored_index = 953
+            all_rows.append(row)
+        for idx, (sid, sub) in enumerate(crowd):
+            row = _row(sub, sid)
+            row.qualified_at = _NOW - timedelta(hours=5 - idx)
+            all_rows.append(row)
+        session.add_all(all_rows)
+        await session.flush()
+
+        r950, v950 = _round(
+            950,
+            _NOW - timedelta(hours=9),
+            [
+                ("c0", s1_id, s1, 0.95, True),
+                ("c1", s2_id, s2, 0.93, True),
+                ("c2", s3_id, s3, 0.91, True),
+                ("c3", s4_id, s4, 0.89, True),
+                ("c4", peers[0][0], peers[0][1], 0.60, True),
+            ],
+        )
+        # Voided round R951 seated A1 (chained) and A2 (rejected intermediate),
+        # NOT A3 (unseated).
+        r951 = _void_round(951, closed_at=_NOW - timedelta(hours=6))
+        r951.columns = [
+            {
+                "column_id": "c5",
+                "submission_id": str(a1_id),
+                "miner_hotkey": a1.hotkey,
+                "owner_key": a1.owner,
+                "source_sha256": "0" * 64,
+                "counted": False,
+                "public_default": False,
+            },
+            {
+                "column_id": "c6",
+                "submission_id": str(a2_id),
+                "miner_hotkey": a2.hotkey,
+                "owner_key": a2.owner,
+                "source_sha256": "0" * 64,
+                "counted": False,
+                "public_default": False,
+            },
+        ]
+        # R952 scores peers and validly scores A4 at 0.02.
+        r952, v952 = _round(
+            952,
+            _NOW - timedelta(hours=4),
+            [
+                (f"c{i}", peers[i][0], peers[i][1], 0.60 - i * 0.05, True)
+                for i in range(5)
+            ]
+            + [("c5", a4_id, a4, 0.02, False)],
+        )
+        # R953 scores peers (2nd completed round after R950 without A3).
+        r953, v953 = _round(
+            953,
+            _NOW - timedelta(hours=2),
+            [
+                (f"c{i}", peers[i][0], peers[i][1], 0.60 - i * 0.05, True)
+                for i in range(5)
+            ],
+        )
+        # Later voided round R954 seated A4 (already validly scored in R952).
+        r954 = _void_round(954, closed_at=_NOW - timedelta(hours=1))
+        r954.columns = [
+            {
+                "column_id": "c5",
+                "submission_id": str(a4_id),
+                "miner_hotkey": a4.hotkey,
+                "owner_key": a4.owner,
+                "source_sha256": "0" * 64,
+                "counted": False,
+                "public_default": False,
+            }
+        ]
+        session.add_all([r950, r951, r952, r953, r954])
+        await session.flush()
+        session.add_all([*v950, *v952, *v953])
+
+    # Ledger: none of S1, S2, S3, S4 retain grace; A4 appears at its real 0.02.
+    entries = await _ledger(session_maker)
+    by_sub = {e.submission_id: e for e in entries}
+    assert s1_id not in by_sub
+    assert s2_id not in by_sub
+    assert s3_id not in by_sub
+    assert s4_id not in by_sub
+    assert a4_id in by_sub and by_sub[a4_id].score == pytest.approx(0.02)
+
+    # Column selection: none of A1, A2, A3 jump ahead of the earlier-qualified
+    # challengers.
+    async with session_maker() as session:
+        selection = await select_round_columns(session, _SETTINGS)
+    seated_ids = {UUID(c["submission_id"]) for c in selection.columns}
+    assert a1_id not in seated_ids
+    assert a2_id not in seated_ids
+    assert a3_id not in seated_ids
+
+
+async def test_incumbent_upgrade_reseated_after_partial_insufficient_panel_round(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """When R2 finishes as 'scored' (other columns reached min_panel) while
+    incumbent upgrade A's own column had pack.status='insufficient_panel', A
+    is still recognized as unmeasured even if a stale 0.0 round_score was
+    cached on A, and retains incumbent-upgrade seating priority."""
+    top_ids = [uuid4() for _ in range(5)]
+    top_subs = [
+        _Sub(f"ip-top-{i}", f"coldkey:iptop{i}", f"5IpTop{i}", submitted_hours_ago=72)
+        for i in range(5)
+    ]
+    upgrade_id = uuid4()
+    top_subs[0].status = "superseded"
+    top_subs[0].status_reason = f"superseded by {upgrade_id}"
+    upgrade_sub = _Sub(
+        "ip-orchard-v2",
+        "coldkey:iptop0",
+        "5IpTop0",
+        status="active",
+        submitted_hours_ago=8,
+    )
+    extra_ids = [uuid4() for _ in range(2)]
+    extra_subs = [
+        _Sub(f"ip-ext-{i}", f"coldkey:ipext{i}", f"5IpExt{i}", submitted_hours_ago=72)
+        for i in range(2)
+    ]
+    crowd_ids = [uuid4() for _ in range(4)]
+    crowd_subs = [
+        _Sub(f"ip-cr-{i}", f"coldkey:ipcr{i}", f"5IpCr{i}", submitted_hours_ago=12)
+        for i in range(4)
+    ]
+
+    async with session_maker() as session, session.begin():
+        rows: list[GeneratorSubmission] = []
+        for idx, (sid, sub) in enumerate(zip(top_ids, top_subs, strict=True)):
+            row = _row(sub, sid)
+            row.round_score = 0.88 - idx * 0.05
+            row.round_scored_index = 960
+            rows.append(row)
+        for idx, (sid, sub) in enumerate(zip(extra_ids, extra_subs, strict=True)):
+            row = _row(sub, sid)
+            row.round_score = 0.40 - idx * 0.05
+            row.round_scored_index = 960
+            rows.append(row)
+        up_row = _row(upgrade_sub, upgrade_id)
+        up_row.qualified_at = _NOW - timedelta(hours=7)
+        # Stale 0.0 cached from pre-#3829 partial insufficient_panel round R961.
+        up_row.round_score = 0.0
+        up_row.round_scored_index = 961
+        rows.append(up_row)
+        for idx, (sid, sub) in enumerate(zip(crowd_ids, crowd_subs, strict=True)):
+            row = _row(sub, sid)
+            row.qualified_at = _NOW - timedelta(hours=10 - idx)
+            rows.append(row)
+        session.add_all(rows)
+        await session.flush()
+
+        r960, v960 = _round(
+            960,
+            _NOW - timedelta(hours=9),
+            [
+                (f"c{i}", top_ids[i], top_subs[i], 0.88 - i * 0.05, True)
+                for i in range(5)
+            ]
+            + [
+                (f"c{5 + i}", extra_ids[i], extra_subs[i], 0.40 - i * 0.05, False)
+                for i in range(2)
+            ],
+        )
+        r961, v961 = _round(
+            961,
+            _NOW - timedelta(hours=6),
+            [
+                (f"c{i - 1}", top_ids[i], top_subs[i], 0.83 - i * 0.05, True)
+                for i in range(1, 5)
+            ]
+            + [
+                ("c4", extra_ids[0], extra_subs[0], 0.41, True),
+                ("c6", upgrade_id, upgrade_sub, 0.0, False),
+            ],
+        )
+        assert r961.score is not None
+        for col in r961.score["columns"]:
+            col["pack"]["status"] = (
+                "insufficient_panel" if col["column_id"] == "c6" else "scored"
+            )
+        # R962 also completes without A (2 completed rounds after R960).
+        r962, v962 = _round(
+            962,
+            _NOW - timedelta(hours=2),
+            [
+                (f"c{i - 1}", top_ids[i], top_subs[i], 0.84 - i * 0.05, True)
+                for i in range(1, 5)
+            ]
+            + [("c4", extra_ids[0], extra_subs[0], 0.42, True)],
+        )
+        session.add_all([r960, r961, r962])
+        await session.flush()
+        session.add_all([*v960, *v961, *v962])
+
+    async with session_maker() as session:
+        selection = await select_round_columns(session, _SETTINGS)
+    seated_ids = [UUID(c["submission_id"]) for c in selection.columns]
+    assert len(seated_ids) == 8
+    assert upgrade_id in seated_ids
