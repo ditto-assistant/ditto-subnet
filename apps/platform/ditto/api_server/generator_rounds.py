@@ -174,6 +174,10 @@ MAX_COLUMNS = 8
 # its last round score on the ledger while its hotkey's direct active
 # replacement awaits measurement.
 SUPERSEDED_GRACE_MAX_ROUNDS = 1
+# Bounded lookback (in recent scored/skipped/void rounds) when recovering
+# incumbent-upgrade seating priority for a direct replacement whose seated
+# round was voided or hit ``insufficient_panel``.
+FAILED_SEAT_LOOKBACK_ROUNDS = 32
 # A generation or scoring lease the scorer never answers is re-leased after
 # this long; a round whose generation keeps failing is voided.
 ROUND_LEASE_TTL = timedelta(minutes=30)
@@ -473,20 +477,28 @@ async def select_round_columns(
     One column per owner, so a miner with several hotkeys holds one column.
     """
     qualified = await _qualified_generators(session)
+    effective_scores = await _effective_submission_scores(session, qualified)
     in_flight = await _in_flight_submissions(session)
     queue = challenger_queue(
-        qualified, in_flight, await _probe_fingerprints(session, qualified)
+        qualified,
+        in_flight,
+        await _probe_fingerprints(session, qualified),
+        score_overrides={sid: score for sid, (score, _) in effective_scores.items()},
     )
     scored = sorted(
-        (row for row in qualified if row.round_score is not None),
+        (
+            row
+            for row in qualified
+            if effective_scores[row.submission_id][0] is not None
+        ),
         key=lambda row: (
-            -(row.round_score or 0.0),
-            -(row.round_scored_index or 0),
+            -(effective_scores[row.submission_id][0] or 0.0),
+            -(effective_scores[row.submission_id][1] or 0),
             row.qualified_at or row.submitted_at,
             str(row.submission_id),
         ),
     )
-    fresh = [row for row in qualified if row.round_score is None]
+    fresh = [row for row in qualified if effective_scores[row.submission_id][0] is None]
     used_owners: set[str] = set()
     used_ids: set[UUID] = set()
     columns: list[dict[str, Any]] = []
@@ -520,7 +532,7 @@ async def select_round_columns(
     # multiple hotkeys cannot jump the queue using an older hotkey.
     owner_last_round: dict[str, int] = {}
     for row in scored:
-        last = row.round_scored_index or 0
+        last = effective_scores[row.submission_id][1] or 0
         prior = owner_last_round.get(row.owner_key)
         if prior is None or last > prior:
             owner_last_round[row.owner_key] = last
@@ -537,7 +549,7 @@ async def select_round_columns(
             0 if row.submission_id in pending_reselect else 1,
             pending_reselect.get(row.submission_id, sentinel_time),
             owner_last_round[row.owner_key],
-            -(row.round_score or 0.0),
+            -(effective_scores[row.submission_id][0] or 0.0),
             row.qualified_at or row.submitted_at,
             str(row.submission_id),
         ),
@@ -758,6 +770,169 @@ def _pack_scored(pack: Mapping[str, Any] | None) -> bool:
     ``0.0`` round or ledger score.
     """
     return isinstance(pack, Mapping) and pack.get("status", "scored") == "scored"
+
+
+def _measured_column_scores(
+    columns: Sequence[Mapping[str, Any]] | None,
+    score: Mapping[str, Any] | None,
+) -> dict[UUID, float]:
+    """Each non-default submission's measured pack score in one round."""
+    packs = {
+        c["column_id"]: c["pack"]
+        for c in (score or {}).get("columns", ())
+        if _pack_scored(c.get("pack"))
+    }
+    out: dict[UUID, float] = {}
+    for col in columns or ():
+        if col.get("public_default"):
+            continue
+        pack = packs.get(col["column_id"])
+        if pack is None:
+            continue
+        out[UUID(col["submission_id"])] = float(pack["score"])
+    return out
+
+
+async def _latest_measured_scores(
+    session: AsyncSession,
+    submission_ids: set[UUID],
+    *,
+    exclude_round_index: int | None = None,
+) -> dict[UUID, tuple[float, int]]:
+    """Latest genuinely measured ``(score, round_index)`` per submission.
+
+    Uses the ``(submission_id, round_index)`` index on
+    :class:`GeneratorRoundCaseVerdict` to narrow candidate rounds before
+    reading ``columns`` / ``score`` JSON so never-measured submissions never
+    scan round history.
+    """
+    if not submission_ids:
+        return {}
+    verdict_stmt = (
+        select(GeneratorRoundCaseVerdict.round_index)
+        .where(
+            GeneratorRoundCaseVerdict.submission_id.in_(submission_ids),
+            GeneratorRoundCaseVerdict.status != "insufficient_panel",
+        )
+        .distinct()
+    )
+    if exclude_round_index is not None:
+        verdict_stmt = verdict_stmt.where(
+            GeneratorRoundCaseVerdict.round_index != exclude_round_index
+        )
+    candidate_rounds = [int(r) for r in await session.scalars(verdict_stmt)]
+    if not candidate_rounds:
+        return {}
+    stmt = (
+        select(
+            GeneratorRound.round_index,
+            GeneratorRound.columns,
+            GeneratorRound.score,
+        )
+        .where(
+            GeneratorRound.status == "scored",
+            GeneratorRound.round_index.in_(candidate_rounds),
+        )
+        .order_by(GeneratorRound.round_index.desc())
+    )
+    remaining = set(submission_ids)
+    resolved: dict[UUID, tuple[float, int]] = {}
+    for round_index, columns, score in await session.execute(stmt):
+        measured = _measured_column_scores(columns, score)
+        for sid in list(remaining):
+            if sid in measured:
+                resolved[sid] = (measured[sid], int(round_index))
+                remaining.remove(sid)
+        if not remaining:
+            break
+    return resolved
+
+
+async def _effective_submission_scores(
+    session: AsyncSession,
+    qualified: Sequence[GeneratorSubmission],
+) -> dict[UUID, tuple[float | None, int | None]]:
+    """Each submission's verified ``(round_score, round_scored_index)``.
+
+    Normally returns the cached columns on ``GeneratorSubmission``. When a
+    submission's ``round_scored_index`` points to a stored round that is no
+    longer ``scored`` (e.g. voided) or whose column pack did not reach
+    ``min_panel`` (``insufficient_panel``), falls back to the submission's
+    latest genuinely measured ``scored`` round — or ``(None, None)`` when it
+    has never been validly measured — so it is never stranded at a stale
+    ``0.0`` score.
+    """
+    effective: dict[UUID, tuple[float | None, int | None]] = {
+        row.submission_id: (row.round_score, row.round_scored_index)
+        for row in qualified
+    }
+    referenced_rounds = {
+        int(row.round_scored_index)
+        for row in qualified
+        if row.round_score is not None and row.round_scored_index is not None
+    }
+    if not referenced_rounds:
+        return effective
+    stored_rounds = {
+        int(rnd.round_index): rnd
+        for rnd in await session.execute(
+            select(
+                GeneratorRound.round_index,
+                GeneratorRound.status,
+                GeneratorRound.columns,
+                GeneratorRound.score,
+            ).where(GeneratorRound.round_index.in_(referenced_rounds))
+        )
+    }
+    stale_ids: set[UUID] = set()
+    for row in qualified:
+        if row.round_score is None or row.round_scored_index is None:
+            continue
+        rnd = stored_rounds.get(int(row.round_scored_index))
+        if rnd is None:
+            continue
+        if rnd.status != "scored" or row.submission_id not in _measured_column_scores(
+            rnd.columns, rnd.score
+        ):
+            stale_ids.add(row.submission_id)
+    if not stale_ids:
+        return effective
+    prior = await _latest_measured_scores(session, stale_ids)
+    for sid in stale_ids:
+        effective[sid] = prior.get(sid, (None, None))
+    return effective
+
+
+async def reconcile_voided_round_scores(
+    session: AsyncSession, round_index: int, *, now: datetime
+) -> int:
+    """Recalculate or clear ``round_score`` / ``round_scored_index`` on
+    submissions whose cached score came from a voided round."""
+    affected = list(
+        await session.scalars(
+            select(GeneratorSubmission)
+            .options(defer(GeneratorSubmission.source_bytes, raiseload=True))
+            .where(GeneratorSubmission.round_scored_index == round_index)
+            .with_for_update()
+        )
+    )
+    if not affected:
+        return 0
+    prior = await _latest_measured_scores(
+        session,
+        {sub.submission_id for sub in affected},
+        exclude_round_index=round_index,
+    )
+    for sub in affected:
+        fallback = prior.get(sub.submission_id)
+        if fallback is None:
+            sub.round_score = None
+            sub.round_scored_index = None
+        else:
+            sub.round_score, sub.round_scored_index = fallback
+        sub.updated_at = now
+    await session.flush()
+    return len(affected)
 
 
 def void_round(row: GeneratorRound, reason: str, *, now: datetime) -> None:
@@ -2206,6 +2381,7 @@ async def record_round_score(
             f"{len(payload.score.columns)} column(s) insufficient_panel)",
             now=now,
         )
+        await reconcile_voided_round_scores(session, row.round_index, now=now)
         await session.flush()
         return row
     for column_score in scored_columns:
@@ -3252,7 +3428,8 @@ async def _incumbent_upgrade_challengers(
     ]
     if not matching:
         return []
-    recent_completed = (
+    matching_ids = {row.submission_id for row, _ in matching}
+    recent_rounds = (
         await session.execute(
             select(
                 GeneratorRound.round_index,
@@ -3263,31 +3440,48 @@ async def _incumbent_upgrade_challengers(
                 GeneratorRound.generation,
                 GeneratorRound.closed_at,
             )
-            .where(GeneratorRound.status.in_(("scored", "skipped")))
+            .where(GeneratorRound.status.in_(("scored", "skipped", "void")))
             .order_by(GeneratorRound.round_index.desc())
-            .limit(SUPERSEDED_GRACE_MAX_ROUNDS + 2)
+            .limit(max(SUPERSEDED_GRACE_MAX_ROUNDS + 2, FAILED_SEAT_LOOKBACK_ROUNDS))
         )
     ).all()
-    if not recent_completed:
+    if not recent_rounds:
         return []
     completed_rounds: list[tuple[int, datetime | None]] = []
+    skipped_carries: list[tuple[int, int]] = []
     carried_round_index: dict[int, int] = {}
     scored_rows: dict[int, Any] = {}
     carry_sources: set[int] = set()
-    for round_row in recent_completed:
+    failed_seated_rounds: dict[UUID, list[int]] = {}
+    for round_row in recent_rounds:
         r_idx = int(round_row.round_index)
         if round_row.status == "scored":
             scored_rows[r_idx] = round_row
             completed_rounds.append((r_idx, round_row.scored_at))
-        else:
+            measured = _measured_column_scores(round_row.columns, round_row.score)
+            for col in round_row.columns or ():
+                if col.get("public_default"):
+                    continue
+                sid = UUID(col["submission_id"])
+                if sid in matching_ids and sid not in measured:
+                    failed_seated_rounds.setdefault(sid, []).append(r_idx)
+        elif round_row.status == "skipped":
             completed_rounds.append((r_idx, round_row.closed_at))
             src = skipped_round_source(round_row.generation)
             if src is not None:
+                skipped_carries.append((r_idx, src))
                 prior_carry = carried_round_index.get(src)
                 carried_round_index[src] = (
                     r_idx if prior_carry is None else max(prior_carry, r_idx)
                 )
                 carry_sources.add(src)
+        else:
+            for col in round_row.columns or ():
+                if col.get("public_default"):
+                    continue
+                sid = UUID(col["submission_id"])
+                if sid in matching_ids:
+                    failed_seated_rounds.setdefault(sid, []).append(r_idx)
     missing_sources = carry_sources - set(scored_rows)
     if missing_sources:
         for round_row in (
@@ -3343,7 +3537,7 @@ async def _incumbent_upgrade_challengers(
         if hit is None:
             continue
         r_idx, score = hit
-        if not _has_superseded_grace(
+        has_grace = _has_superseded_grace(
             submission_id=pair.superseded_id,
             miner_hotkey=sub.miner_hotkey,
             owner_key=sub.owner_key,
@@ -3352,8 +3546,42 @@ async def _incumbent_upgrade_challengers(
             completed_rounds=completed_rounds,
             carried_round_index=carried_round_index,
             owner_latest_scored_round=owner_latest_scored_round,
-        ):
-            continue
+        )
+        if not has_grace:
+            # Recovery path: if this direct replacement's first seated round
+            # after S was voided or hit insufficient_panel while S still held
+            # grace, keep incumbent-upgrade seating priority so it is re-seated
+            # and measured instead of starving behind the queue. Ledger grace
+            # itself remains strictly bounded by SUPERSEDED_GRACE_MAX_ROUNDS.
+            first_failed = min(
+                (
+                    f_idx
+                    for f_idx in failed_seated_rounds.get(sub.submission_id, ())
+                    if f_idx > r_idx
+                ),
+                default=None,
+            )
+            if first_failed is None:
+                continue
+            prior_completed = [
+                item for item in completed_rounds if item[0] < first_failed
+            ]
+            prior_carried: dict[int, int] = {}
+            for s_idx, src in skipped_carries:
+                if s_idx < first_failed:
+                    prev = prior_carried.get(src)
+                    prior_carried[src] = s_idx if prev is None else max(prev, s_idx)
+            if not _has_superseded_grace(
+                submission_id=pair.superseded_id,
+                miner_hotkey=sub.miner_hotkey,
+                owner_key=sub.owner_key,
+                scored_round_index=r_idx,
+                direct=direct,
+                completed_rounds=prior_completed,
+                carried_round_index=prior_carried,
+                owner_latest_scored_round=owner_latest_scored_round,
+            ):
+                continue
         upgraded.append((score, r_idx, sub))
     upgraded.sort(
         key=lambda item: (

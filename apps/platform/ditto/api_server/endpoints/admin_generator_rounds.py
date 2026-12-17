@@ -114,6 +114,7 @@ from ditto.api_server.generator_rounds import (
     list_rounds,
     pending_panel_agents,
     public_default_generator,
+    reconcile_voided_round_scores,
     result_views,
     round_contract_capacity,
     round_counts_by_status,
@@ -1040,6 +1041,7 @@ async def admin_void_round(
     now = datetime.now(UTC)
     await expire_round_tickets(session, row, now=now, detail=f"operator void: {reason}")
     void_round(row, f"operator ({actor}): {reason}", now=now)
+    await reconcile_voided_round_scores(session, row.round_index, now=now)
     record_operator_action(
         session,
         action="void",
