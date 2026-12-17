@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.548.2 (2026-12-17)
+
+### Bug Fixes
+
+- **platform**: Prevent challenger queue starvation for follow-up builds
+  ([#3833](https://github.com/ditto-assistant/ditto-subnet/pull/3833),
+  [`ab2af38`](https://github.com/ditto-assistant/ditto-subnet/commit/ab2af3800a503435c71f2006692aba28cc4becc8))
+
+### Chores
+
+- **deps**: Remediate Backroom vite and semver security alerts
+  ([#3832](https://github.com/ditto-assistant/ditto-subnet/pull/3832),
+  [`f7899d4`](https://github.com/ditto-assistant/ditto-subnet/commit/f7899d41b218c6391b37edcab8c46d007cd6350d))
+
+
 ## v0.548.1 (2026-12-17)
 
 ### Bug Fixes
