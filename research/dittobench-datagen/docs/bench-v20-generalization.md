@@ -628,35 +628,75 @@ Shadow ladder:
 - Whether to realize assistant responses (today only prompts and questions;
   responses rarely carry values).
 - Whether `RX_SOLVED_WEIGHT` should be 0 for generators (credit) and 0.25 for
-  agents (score), or one number.
-- Sakura v5 verification (section 10).
+  agents (score), or one number (v20 ships `0.25` as the shared default,
+  operator-tunable through Platform generator settings).
 
-## 10. Trigger case: sakura v5 (901e715d)
+## 10. Verified live audit: sakura v5/v9 and v19 Top-5 (2026-12-18)
 
-**Partially verified.** The brief asked for verification from source through
-the public SN118 Backroom MCP (`backroom.dittobench.ai/mcp`). That server was
-not connected in the session that wrote this doc (only the private product
-Backroom was), and the public artifact endpoint releases only the king's
-source (`GET /api/v1/public/agent/{id}/artifact` → 3002 "only the king's
-source is released"). What was verified, read-only:
+All eight audited submissions were inspected read-only through SN118 Backroom
+(`get_leaderboard`, `list_screening_source_files`, `read_screening_source_file`,
+`get_screening_artifact`) in an isolated scratch directory, without executing
+any untrusted code.
 
-| Fact | Value | Source |
-|---|---|---|
-| Agent | sakura v5, `901e715d-2bd7-49c2-83cb-2e095a68ee43`, status `scored`, 3 scores | public `/public/agent/{id}/summary` |
-| v19 composite | 0.698 (quorum 3); two more canonical-quorum runs in flight at 21:28 UTC | same |
-| Uploaded tarball | **7,364,645 bytes** compressed | production `agents.size_bytes` (gcloud read-only) |
-| Generators named in the report that are on the live board | `kinlist` v9, `lh2gen` v5 (both released, both used in this prototype) | public generator board + source releases |
+### 10.1 Trigger case: `sakura v5` and `sakura v9`
 
-A 7.4 MB tarball is consistent with ~18 MB of highly compressible Python
-string and regex tables plus 24 x 730 KB shards (the synthetic package above
-compresses 25 MB to 30 MB tar.gz only because its random tokens are
-incompressible; real regex tables of English template text compress 3-5x).
-**Not verified:** the file list (`kg/gen/*.py`, the named modules, the
-`place_country_*` shards) and their contents. To finish: Backroom
-`download_screening_artifact` (artifact scope, audited) into an empty
-directory, list files, never execute. The recommendation does not depend on
-it: section 3.2 shows the same technique built from public source scores
-1.000 on today's generators regardless of who ships it.
+| Agent | Archive (gz / uncompressed) | `kg/gen/*.py` (excl. `tables/`) | `place_country_*.py` shards | v19 standing (2026-12-18) |
+|---|---:|---:|---:|---|
+| `sakura v5` (`901e715d-2bd7-49c2-83cb-2e095a68ee43`, policy 14) | 7.36 MB / 20.70 MiB (129 files) | **82 files, 2.84 MiB** | 24 shards × 728–740 KB = **16.81 MiB** | 0.698 (prior #3) |
+| `sakura v9` (`052048d6-4337-404d-bd02-45872f5f5341`) | 7.67 MB / 25.48 MiB (238 files) | **183 files, 6.01 MiB** (+622 KB `__init__.py`) | 24 shards = **16.81 MiB** | **#1 raw (0.8202)** |
+
+Every reported module in `sakura v5` is verified present (`kg/gen/kinlist.py`
+170.5 KB, `bujhmml.py` 110.8 KB, `wrengen2_trap3_hide_decoy_v10.py` 38.2 KB,
+`e44bc500.py` 31.2 KB, `forgegen_loan_chain.py` 18.3 KB, `lh2gen.py` 9.9 KB,
+`gen118.py` 7.2 KB, `f_06de7b78.py` 3.6 KB), and `sakura v9` has already
+expanded to **183 compiled generator modules** (`a6_*`, `airsplice`,
+`column_*_registry`, `kg/crate_permits.py`, `kg/datescan.py`, `kg/casefold.py`)
+plus `kg/slip.py` (dictionary-backed non-word typo repair against the compiled
+question frame words so v19 typo noise still hits the regex frames). Each
+module is emitted by `tools/compile_family.py` as `ops.Frame(...)` regexes plus
+Python `ops` plans, and `kg/__init__.py` lists 44 `VALUE_FAMILIES` answered
+directly from compiled extractors.
+
+The 16.81 MiB `place_country_0..23.py` shards are tab-separated
+`place<TAB>iso_country` lookup data (`ops.Table`), not regexes. This confirms
+the Track B conclusion (section 4): a size or perf penalty would hit the
+16.8 MiB lookup table while sparing the compact compiled extractors.
+
+### 10.2 Full v19 Top-5 + peer audit
+
+Ranks 1–8 on live v19 (2026-12-18) all descend from the same Python harness
+family (`quartz-47` lineage: `answer.py`, `focus.py`, `lookup.py`, `program.py`,
+`seeding.py`, `store.py`, `text.py`), while #9 (`wren-mem v93`) is the Rust
+starter-kit lineage:
+
+| Agent (v19 rank, composite) | Size (gz / uncomp) | Brittle shortcuts & assumptions found | Legitimate general techniques to preserve | How v20 addresses it |
+|---|---:|---|---|---|
+| **`sakura v9`** (#1, `0.8202`) | 7.67 MB / 25.48 MiB | 183 compiled per-generator regex/plan modules (`kg/gen/*.py`, `ops.Frame`), `kg/slip.py` closed-frame typo repair, `kg/datescan.py`, `kg/casefold.py`, `skema_columns` | `place_country_*` gazetteer shards, base reader fallback | Seeded LLM realization + semantic decoys break `ops.Frame` regexes & entity-signature fallbacks; `rx_i` discounts any residual template case; gazetteer names preserved by allowlist |
+| **`quartz-47 v25`** (#2 / champ `ecc46e67`, `0.7470` / `0.7787`) | 82 KB / 262 KB | **68 compiled regexes in `answer.py` (`READING_GUIDES`, `NOTE_CLAUSES`)**: cue-word regex triggers (`TAKES_BACK`, `REPLACES`, `STANDS_IN`, `_RESOLVED_ALIAS`, `TIES_NAME`, `OUT_UNNAMED`, `NTH`/`RECURS`, `SETTING`, `INTERNALLY`) that inject benchmark-specific policy macros + `focus.py` `logged()` (`count(";") >= 3`) | BM25 + multi-hop retrieval, sandboxed Python calculator (`program.py`) | Realization paraphrases cue verbs (`REPLACES`, `TAKES_BACK`, `STANDS_IN`, `TIES_NAME`) into open-ended prose and drops fixed punctuation structure; v20 datagen breakers test implicit state transitions, non-quoted alias/cover prose, and post-means conditions without cue words |
+| **`kestrel v7`** (#3, `0.7612`) | 89 KB / 271 KB | Inherits `quartz-47 v12` `answer.py` cue-word `READING_GUIDES` + `NOTE_CLAUSES` | `gazetteer.py` (ISO 4217/3166/IATA), `numerals.py`, `links.py`, `tally.py` (reader-driven ordered-list calculator) | Preserves gazetteer/numeral/calculator utility while v20 realization + implicit transition breakers defeat the inherited cue-word regex macros |
+| **`RavenCapital v7`** (#4, `0.7551`) | 94 KB / 292 KB | Inherits `quartz-47 v13` cue-word triggers + hardcoded phonetic-alphabet / initialism / order-invariant `noun=number` indexing | Spoken-number/Roman normalization, session-window traversal | Preserves general number/session indexing; realization + decoys force semantic verification of linked notes rather than surface-pattern matching |
+| **`Snake v9`** (#5, `0.7401`) | 136 KB / 425 KB | Inherits `quartz-47 v12` cue-word triggers; `sweep.py` `absent_subject()` assumes capitalized multi-word names appear verbatim in notes | Whole-set entity timeline sweep (`sweep.py`) | Consistent entity renaming + gazetteer preservation keeps `sweep.py` working on real names while semantic decoys force reading every entity's notes instead of taking first/last occurrence |
+| **`marram v3`** (#8, `0.6803`) | 91 KB / 282 KB | Inherits `quartz-47 v16` cue-word triggers; `handles.py` extracts nicknames via 6 closed regex templates (`answers to`, `goes by`, `known as`, `aka`, `everyone calls`) | `forms.py` (numbers, initials, model-decoded codes) | Seeded realization + v20 implicit-alias prose breaks closed handle-regex extraction (`handles.py`) while keeping consistent handle spelling |
+| **`wren-mem v93`** (#9, `0.6612`) | 6.18 MB / 13.13 MiB | 53 specialized Rust `*link.rs`/`*look.rs` lane heuristics (`lhlink.rs` 4-word verbatim anchor run, `rxread.rs` range regex) + `route_clf.rs` 768-dim logistic classifier fitted offline on 300 v18 datagen seeds | Compact policy prompt, Rust BM25/embedder retrieval | Realization breaks verbatim 4-word anchor matching (`lhlink.rs`) and shifts request phrasing distribution beyond the v18-fitted `route_clf.rs` linear boundary |
+
+### 10.3 Concrete v20 implications from the Top-5 audit
+
+Two findings sharpen the v20 design beyond pure `sakura`-style regex tables:
+
+1. **Cue-word prompt-injection triggers (`quartz-47` lineage) are the second
+   dominant v19 exploit.** Even non-regex-table leaders hardcode 60+ regexes
+   keyed on generator-specific phrasing (`TAKES_BACK`, `REPLACES`, `STANDS_IN`,
+   `TIES_NAME`, `INTERNALLY`, `logged()` semicolon counts, `handles.py`
+   nickname verbs). Scorer-side realization + v20 datagen breakers targeting
+   **implicit/paraphrased state transitions, un-cued retractions, implicit
+   stand-in/cover handovers, and unquoted/indirect alias ties** neutralize
+   those triggers without hurting genuine reading.
+2. **Legitimate general tools must stay untouched.** Gazetteers (`place_country`,
+   ISO/IATA codes), numeral parsers, entity timeline sweeps, and reader-driven
+   calculators (`tally.py`, `program.py`) represent real memory-agent
+   engineering. v20's gazetteer-safe entity rename, edit-distance-preserving
+   near-twin rename, and case-level (never agent-size-level) `rx_i` discount
+   preserve all of them.
 
 ## Appendix: reproducing the prototype
 
