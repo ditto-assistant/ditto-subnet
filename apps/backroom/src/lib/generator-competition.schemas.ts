@@ -188,6 +188,15 @@ export const generatorCompetitionSettingsSchema = z.object({
   // Policy switch (SN-487 / SN-443): enforce at most one paid board entry /
   // column per operator or shared codebase. Ships off; no behavior change when off.
   one_paid_entry_per_operator: z.boolean().default(false),
+  // Bench v20 scorer-side seeded realization, semantic decoys, and red-team
+  // rx per-case discounting. Ships off; a Platform or revision that predates
+  // them reads the defaults.
+  realizer_posture: z.enum(GENERATOR_MODES).default('off'),
+  rx_solved_weight: z.number().min(0).max(1).default(0.25),
+  realizer_decoys_per_case: z.number().int().min(0).max(8).default(2),
+  realizer_equivalence_audit_rate: z.number().min(0).max(1).default(0.05),
+  realizer_max_disagreement: z.number().min(0).max(1).default(0.02),
+  realizer_model: z.string().nullable().default(null),
 })
 
 // The shortest safe dueling season in subnet epochs (dueling-bench.md

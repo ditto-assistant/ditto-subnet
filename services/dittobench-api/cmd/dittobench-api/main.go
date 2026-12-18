@@ -469,6 +469,7 @@ type capabilitiesResponse struct {
 	V17ScoredRuntimeEnv *scoredRuntimeEnvEvidence `json:"v17_scored_runtime_env,omitempty"`
 	V18ScoredRuntimeEnv *scoredRuntimeEnvEvidence `json:"v18_scored_runtime_env,omitempty"`
 	V19ScoredRuntimeEnv *scoredRuntimeEnvEvidence `json:"v19_scored_runtime_env,omitempty"`
+	V20ScoredRuntimeEnv *scoredRuntimeEnvEvidence `json:"v20_scored_runtime_env,omitempty"`
 }
 
 type scoredRuntimeEnvEvidence struct {
@@ -504,7 +505,7 @@ func (s *server) scoredRuntimeEnvEvidenceForVersion(version int) *scoredRuntimeE
 // Platform's reviewed rollout and exact scorer packet govern scheduling.
 const (
 	advertisedMinBenchVersion = protocol.BenchVersionV8
-	advertisedMaxBenchVersion = protocol.BenchVersionV19
+	advertisedMaxBenchVersion = protocol.BenchVersionV20
 )
 
 // supportedBenchVersions is the capability set this build can administer. It is
@@ -598,6 +599,7 @@ func (s *server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		V17ScoredRuntimeEnv:    s.scoredRuntimeEnvEvidenceForVersion(protocol.BenchVersionV17),
 		V18ScoredRuntimeEnv:    s.scoredRuntimeEnvEvidenceForVersion(protocol.BenchVersionV18),
 		V19ScoredRuntimeEnv:    s.scoredRuntimeEnvEvidenceForVersion(protocol.BenchVersionV19),
+		V20ScoredRuntimeEnv:    s.scoredRuntimeEnvEvidenceForVersion(protocol.BenchVersionV20),
 	})
 }
 

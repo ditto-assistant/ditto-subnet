@@ -171,20 +171,22 @@ class TestRoundBenchContract:
         session_maker: async_sessionmaker[AsyncSession],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A version with no pack grading policy (v20 today) keeps rounds on
+        """A version with no pack grading policy (v21 today) keeps rounds on
         the newest round contract below it, and the round says why."""
-        assert GENERATOR_ROUND_BENCH_VERSIONS == (13, 14, 15, 16, 17, 18, 19)
+        assert GENERATOR_ROUND_BENCH_VERSIONS == (13, 14, 15, 16, 17, 18, 19, 20)
         _install(app, session_maker)
         fleet = _Fleet(
-            monkeypatch, active=20, scorer_versions=(13, 14, 15, 16, 17, 18, 19)
+            monkeypatch,
+            active=21,
+            scorer_versions=(13, 14, 15, 16, 17, 18, 19, 20),
         )
-        fleet.capable = {13, 14, 15, 16, 17, 18, 19}
+        fleet.capable = {13, 14, 15, 16, 17, 18, 19, 20}
         await _open_round(client, session_maker, monkeypatch)
         row = await _round(session_maker)
-        assert row.status == "generating" and row.bench_version == 19
+        assert row.status == "generating" and row.bench_version == 20
         contract = (row.generation or {})["bench_contract"]
-        assert contract["active_version"] == 20 and contract["bench_version"] == 19
-        assert "v20 has no generator-round contract" in contract["reason"]
+        assert contract["active_version"] == 21 and contract["bench_version"] == 20
+        assert "v21 has no generator-round contract" in contract["reason"]
 
     async def test_a_round_is_void_when_no_validator_can_run_any_contract(
         self,

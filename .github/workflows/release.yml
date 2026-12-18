@@ -2302,10 +2302,10 @@ jobs:
               .source_revision == $sha and
               .software_version == $version and
               (.source_revision_mismatch | not) and
-              (.supported_bench_versions | sort == [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
+              (.supported_bench_versions | sort == [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
             ' >/dev/null
-          # 19 is the newest advertised contract (the accuracy contract).
-          for bench_version in 8 9 19; do
+          # 20 is the newest advertised contract (the anti-regex generalization contract).
+          for bench_version in 8 9 20; do
             headers_file="$(mktemp)"
             body_file="$(mktemp)"
             trap 'rm -f "$headers_file" "$body_file"' EXIT
