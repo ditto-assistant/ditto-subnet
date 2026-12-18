@@ -1834,6 +1834,16 @@
             "maxLength": 256,
             "type": "string"
           },
+          "rx_discounted": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_weight_sum": {
+            "default": 0.0,
+            "minimum": 0,
+            "type": "number"
+          },
           "submission_id": {
             "anyOf": [
               {
@@ -1864,6 +1874,50 @@
           "n",
           "sum",
           "sum_sq"
+        ],
+        "type": "object"
+      },
+      "DuelingRealizationDetails": {
+        "properties": {
+          "decoys_added": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dropped_cases": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fallback_rate": {
+            "default": 0.0,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "realized_columns": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version"
         ],
         "type": "object"
       },
@@ -1910,6 +1964,17 @@
           "owner_key": {
             "maxLength": 256,
             "type": "string"
+          },
+          "realization": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DuelingRealizationDetails"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "season_id": {
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
@@ -4268,6 +4333,16 @@
             "maxLength": 256,
             "type": "string"
           },
+          "rx_discounted": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_weight_sum": {
+            "default": 0.0,
+            "minimum": 0,
+            "type": "number"
+          },
           "submission_id": {
             "anyOf": [
               {
@@ -4298,6 +4373,50 @@
           "n",
           "sum",
           "sum_sq"
+        ],
+        "type": "object"
+      },
+      "DuelingRealizationDetails": {
+        "properties": {
+          "decoys_added": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dropped_cases": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fallback_rate": {
+            "default": 0.0,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "realized_columns": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version"
         ],
         "type": "object"
       },
@@ -4344,6 +4463,17 @@
           "owner_key": {
             "maxLength": 256,
             "type": "string"
+          },
+          "realization": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DuelingRealizationDetails"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "season_id": {
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",

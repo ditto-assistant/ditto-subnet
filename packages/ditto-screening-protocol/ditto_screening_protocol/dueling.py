@@ -62,6 +62,14 @@ DUELING_DATAGEN_QUALIFIER_FLOOR = 0.80
 """The datagen score from which the bench >= 19 qualifier is 1. Below it the
 whole composite scales by ``datagen_raw / floor``."""
 
+DUELING_REALIZED_MIN_BENCH_VERSION = 20
+"""First bench version whose slice columns support secret-seeded realization,
+semantic decoys, and red-team ``rx`` per-case discounting."""
+
+DUELING_RX_SOLVED_WEIGHT = 0.25
+"""Default per-case weight on a case solved by the public-source red team
+(``protocol.DuelingRxSolvedWeight``)."""
+
 DUELING_COLUMN_WEIGHTS = frozenset(
     {DUELING_COLUMN_WEIGHT, DUELING_HELD_OUT_COLUMN_WEIGHT}
 )
@@ -100,6 +108,12 @@ def is_held_out_bench_version(bench_version: int) -> bool:
     :data:`DUELING_HELD_OUT_COLUMN_WEIGHT` and applies the datagen qualifier
     (a floor)."""
     return bench_version >= DUELING_HELD_OUT_MIN_BENCH_VERSION
+
+
+def is_realized_bench_version(bench_version: int) -> bool:
+    """Whether ``bench_version`` supports scorer-side seeded realization,
+    semantic decoys, and ``rx`` per-case weights (a floor)."""
+    return bench_version >= DUELING_REALIZED_MIN_BENCH_VERSION
 
 
 def dueling_column_weight_for_version(bench_version: int) -> float:
@@ -207,6 +221,12 @@ class DuelingColumnAggregate(BaseModel):
     n: Annotated[int, Field(ge=0)]
     sum: float
     sum_sq: Annotated[float, Field(ge=0)]
+    rx_weight_sum: Annotated[float, Field(ge=0)] = Field(
+        default=0.0, exclude_if=lambda value: value == 0.0
+    )
+    rx_discounted: Annotated[int, Field(ge=0)] = Field(
+        default=0, exclude_if=lambda value: value == 0
+    )
     substituted: bool = False
 
     @model_validator(mode="after")
@@ -215,14 +235,24 @@ class DuelingColumnAggregate(BaseModel):
             raise ValueError(
                 "a substituted column carries the public default and has no owner"
             )
-        if self.n == 0 and (self.sum != 0 or self.sum_sq != 0):
+        if self.n == 0 and (
+            self.sum != 0 or self.sum_sq != 0 or self.rx_weight_sum != 0
+        ):
             raise ValueError("a column with no cases has zero sums")
+        if self.rx_weight_sum > float(self.n) + 1e-9:
+            raise ValueError("rx_weight_sum cannot exceed n")
         return self
 
     def mean(self) -> float:
-        """The column's mean case score; a column with no cases scores 0."""
+        """The column's mean case score; a column with no cases scores 0.
+
+        When ``rx_weight_sum`` is positive (bench >= 20 red-team weighting),
+        returns ``sum / rx_weight_sum``; otherwise ``sum / n``.
+        """
         if self.n <= 0:
             return 0.0
+        if self.rx_weight_sum > 0:
+            return self.sum / self.rx_weight_sum
         return self.sum / self.n
 
 
@@ -298,8 +328,13 @@ def dueling_composite_stderr(
         if c.n < 2:
             continue
         n = float(c.n)
-        ss = c.sum_sq - (c.sum * c.sum) / n
-        variance = ss / (n - 1)
+        if c.rx_weight_sum > 0:
+            w_denom = c.rx_weight_sum
+            ss = c.sum_sq - (c.sum * c.sum) / w_denom
+            variance = (ss / w_denom) * (n / (n - 1))
+        else:
+            ss = c.sum_sq - (c.sum * c.sum) / n
+            variance = ss / (n - 1)
         if variance < 0 or math.isnan(variance):
             variance = 0.0
         strata = strata + variance / n
@@ -307,6 +342,27 @@ def dueling_composite_stderr(
     datagen_var = (share * share) * (datagen_stderr * datagen_stderr)
     total = datagen_var + (w * w) * strata
     return (datagen_gate * weighting.qualifier) * math.sqrt(total)
+
+
+class DuelingRealizationDetails(BaseModel):
+    """Bench >= 20 seeded realization and semantic-decoy metadata on a slice."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True, allow_inf_nan=False)
+
+    version: Annotated[str, Field(pattern=_IDENT_PATTERN)]
+    model: str | None = Field(default=None, exclude_if=lambda value: not value)
+    realized_columns: Annotated[int, Field(ge=0)] = Field(
+        default=0, exclude_if=lambda value: value == 0
+    )
+    decoys_added: Annotated[int, Field(ge=0)] = Field(
+        default=0, exclude_if=lambda value: value == 0
+    )
+    dropped_cases: Annotated[int, Field(ge=0)] = Field(
+        default=0, exclude_if=lambda value: value == 0
+    )
+    fallback_rate: Annotated[float, Field(ge=0, le=1)] = Field(
+        default=0.0, exclude_if=lambda value: value == 0.0
+    )
 
 
 class DuelingReport(BaseModel):
@@ -338,6 +394,9 @@ class DuelingReport(BaseModel):
         Field(min_length=DUELING_SLICE_COLUMNS, max_length=DUELING_SLICE_COLUMNS),
     ]
     composite_stderr: Annotated[float, Field(ge=0)]
+    realization: DuelingRealizationDetails | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def _contract(self) -> Self:

@@ -174,6 +174,11 @@ func checkSliceColumn(benchVersion int, col SliceDatasetColumn, raw []byte) (Pac
 			}
 			seenDropped[id] = true
 		}
+		for _, c := range p.Cases {
+			if seenDropped[c.ID] {
+				return Pack{}, fmt.Errorf("dropped case id %q is still present in the pack", c.ID)
+			}
+		}
 	}
 	if len(col.CaseRxWeights) > 0 {
 		if !protocol.DuelingRealizedBenchVersion(benchVersion) {

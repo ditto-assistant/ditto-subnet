@@ -15,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/ditto-assistant/dittobench-datagen/grade"
 	"github.com/ditto-assistant/dittobench-datagen/protocol"
 )
 
@@ -154,7 +155,7 @@ var gazetteerAllowlist = map[string]bool{
 	"denmark": true, "egypt": true, "estonia": true, "ethiopia": true, "finland": true,
 	"france": true, "germany": true, "ghana": true, "greece": true, "hungary": true,
 	"iceland": true, "india": true, "indonesia": true, "ireland": true, "israel": true,
-	"italy": true, "japan": true, "jordan": true, "kenya": true, "korea": true,
+	"italy": true, "japan": true, "jordan": true, "kenya": true, "korea": true, "south": true, "north": true, "tanzania": true,
 	"latvia": true, "lithuania": true, "luxembourg": true, "malaysia": true,
 	"malta": true, "mexico": true, "morocco": true, "netherlands": true, "nigeria": true,
 	"norway": true, "pakistan": true, "peru": true, "philippines": true, "poland": true,
@@ -163,18 +164,18 @@ var gazetteerAllowlist = map[string]bool{
 	"switzerland": true, "taiwan": true, "thailand": true, "tunisia": true, "turkey": true,
 	"ukraine": true, "uruguay": true, "vietnam": true, "wales": true, "england": true,
 	// Major world cities & capitals
-	"amsterdam": true, "athens": true, "auckland": true, "bangkok": true, "barcelona": true,
+	"amsterdam": true, "athens": true, "auckland": true, "baltimore": true, "bangkok": true, "barcelona": true,
 	"beijing": true, "berlin": true, "bern": true, "bogota": true, "boston": true,
 	"brussels": true, "bucharest": true, "budapest": true, "cairo": true, "calgary": true,
 	"chicago": true, "copenhagen": true, "dallas": true, "delhi": true, "denver": true,
-	"dubai": true, "dublin": true, "edinburgh": true, "florence": true, "frankfurt": true,
+	"dubai": true, "dublin": true, "durham": true, "edinburgh": true, "florence": true, "frankfurt": true,
 	"geneva": true, "glasgow": true, "hamburg": true, "hanoi": true, "helsinki": true,
 	"houston": true, "istanbul": true, "jakarta": true, "kyoto": true, "lagos": true,
 	"lima": true, "lisbon": true, "london": true, "lyon": true, "madrid": true,
 	"manchester": true, "manila": true, "melbourne": true, "miami": true, "milan": true,
 	"montreal": true, "mumbai": true, "munich": true, "nairobi": true, "naples": true,
 	"osaka": true, "oslo": true, "ottawa": true, "paris": true, "perth": true,
-	"philadelphia": true, "phoenix": true, "porto": true, "prague": true, "reykjavik": true,
+	"philadelphia": true, "phoenix": true, "portland": true, "porto": true, "prague": true, "providence": true, "reykjavik": true,
 	"rome": true, "rotterdam": true, "santiago": true, "seattle": true, "seoul": true,
 	"seville": true, "shanghai": true, "sofia": true, "stockholm": true, "sydney": true,
 	"taipei": true, "tallinn": true, "tokyo": true, "toronto": true, "valencia": true,
@@ -1118,21 +1119,23 @@ func RealizePack(pack Pack, bank RealizationBank, opts RealizeOptions) (Pack, Re
 						}
 					}
 
-					// Replace the slot matching the case's gold value with a
-					// fresh decoy value registered in distractor_answers.
+					// Replace the slot matching the case's gold value (including
+					// equivalent money surface forms such as "$1,620.00" or
+					// "1,620" for minor-unit gold "162000") with a fresh decoy
+					// value registered in distractor_answers.
 					freshVal := freshDecoyValue(secret, opts.SliceSeed, c.ID, injected, c.ExpectedAnswer, forbiddenVals)
 					decoySlots := append([]string(nil), info.slots...)
 					replacedGold := false
-					origGold := strings.ToLower(strings.TrimSpace(pack.Cases[ci].ExpectedAnswer))
 					for si, sv := range decoySlots {
-						if strings.ToLower(strings.TrimSpace(sv)) == origGold ||
-							strings.ToLower(strings.TrimSpace(rename.Apply(sv))) == strings.ToLower(strings.TrimSpace(c.ExpectedAnswer)) {
-							decoySlots[si] = freshVal
+						if slotMatchesGold(sv, pack.Cases[ci], *c, rename) {
+							decoySlots[si] = formatDecoyForSlot(freshVal, sv, pack.Cases[ci])
 							replacedGold = true
 						}
 					}
-					if !replacedGold && len(decoySlots) > 0 {
-						decoySlots[len(decoySlots)-1] = freshVal
+					if !replacedGold {
+						// Do not corrupt an unrelated slot or leave the gold value
+						// intact in a decoy when no slot carries the gold value.
+						continue
 					}
 					decoyPrompt := FillSkeleton(tmpl, decoySlots, rename)
 					if utf8.RuneCountInString(decoyPrompt) > MaxPairTextRunes || strings.TrimSpace(decoyPrompt) == "" {
@@ -1248,6 +1251,50 @@ func decoyTimestamp(pairs []protocol.MemoryPair, insertAt int) string {
 		return ref
 	}
 	return t.Add(30 * time.Second).Format(time.RFC3339)
+}
+
+// slotMatchesGold reports whether slot value sv represents the case's gold
+// answer (raw, entity-renamed, or equivalent money surface form such as
+// "$1,620.00" or "1,620" for minor-unit gold "162000").
+func slotMatchesGold(sv string, origCase, renamedCase Case, rename EntityRenameMap) bool {
+	norm := func(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+	svNorm := norm(sv)
+	if svNorm == norm(origCase.ExpectedAnswer) ||
+		norm(rename.Apply(sv)) == norm(renamedCase.ExpectedAnswer) {
+		return true
+	}
+	if origCase.AnswerKind == protocol.AnswerMoney {
+		if major, ok := grade.MoneyMajorForm(origCase.ExpectedAnswer); ok {
+			stripMoney := func(s string) string {
+				s = strings.TrimSpace(s)
+				s = strings.TrimPrefix(s, "$")
+				s = strings.ReplaceAll(s, ",", "")
+				s = strings.TrimSuffix(s, ".00")
+				return strings.ToLower(strings.TrimSpace(s))
+			}
+			if stripMoney(sv) == stripMoney(major) || stripMoney(sv) == stripMoney(origCase.ExpectedAnswer) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// freshDecoyValueForMoney formats a fresh decoy value in the same surface style
+// as the replaced money slot so decoy records look natural and grade as
+// distractors.
+func formatDecoyForSlot(freshVal, replacedSlot string, origCase Case) string {
+	if origCase.AnswerKind != protocol.AnswerMoney {
+		return freshVal
+	}
+	major, ok := grade.MoneyMajorForm(freshVal)
+	if !ok {
+		return freshVal
+	}
+	if strings.HasPrefix(strings.TrimSpace(replacedSlot), "$") || strings.Contains(replacedSlot, ".") || strings.Contains(replacedSlot, ",") {
+		return major
+	}
+	return freshVal
 }
 
 // SeedSensitivityReport summarizes cross-seed template coverage across a

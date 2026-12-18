@@ -345,3 +345,111 @@ func TestValidateV20SeedSensitivity(t *testing.T) {
 		t.Fatalf("expected varied seeds to pass seed sensitivity, got rep=%+v issues=%+v", repPass, issuesPass)
 	}
 }
+
+func TestGazetteerPreservesSouthKoreaAndTanzania(t *testing.T) {
+	p := ReferencePack(3, testHotkey)
+	p.MemoryWaves[0].Pairs[0].Prompt = "Zelkov traveled between South Korea and Tanzania with Maren."
+	rename := BuildEntityRenameMap(p, []byte("secret-v20"), "slice-geo")
+	for _, keep := range []string{"South", "Korea", "Tanzania"} {
+		if got, renamed := rename.Forward[keep]; renamed {
+			t.Fatalf("gazetteer token %q was renamed to %q", keep, got)
+		}
+	}
+	if _, ok := rename.Forward["Zelkov"]; !ok {
+		t.Fatalf("invented proper name Zelkov should be renamed")
+	}
+}
+
+func TestCheckSliceColumnRejectsDroppedCaseStillInPack(t *testing.T) {
+	p := ReferencePack(2, testHotkey)
+	p.GradingBenchVersion = GradingBenchVersionV19
+	rawPack, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact, packSum, err := CompactPack(rawPack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retainedID := p.Cases[0].ID
+	col := SliceDatasetColumn{
+		ColumnID: "c0", SubmissionID: "sub-c0", OwnerKey: "coldkey:o0",
+		MinerHotkey: testHotkey, TreeSHA256: Digest([]byte("tree:c0")),
+		GradingBenchVersion: GradingBenchVersionV19, SliceSeed: p.Generator.Seed,
+		Pack: compact, PackSHA256: packSum,
+		Realization: &SliceColumnRealization{
+			SourcePackSHA256: packSum,
+			BankSHA256:       Digest([]byte("bank")),
+			RealizedSHA256:   packSum,
+			DroppedCaseIDs:   []string{retainedID},
+		},
+	}
+	if _, err := checkSliceColumn(protocol.BenchVersionV20, col, compact); err == nil {
+		t.Fatalf("expected error when dropped_case_ids contains retained case %q", retainedID)
+	}
+}
+
+func TestDecoyMatchesEquivalentMoneySurfaceForm(t *testing.T) {
+	secret := []byte("v20-money-decoy-secret-32-bytes!")
+	p := ReferencePack(MinCases, testHotkey)
+	p.GradingBenchVersion = GradingBenchVersionV19
+	// Replace case 0 and its evidence record with an AnswerMoney case whose
+	// evidence uses formatted major-unit dollars ("$1,620.00") while
+	// ExpectedAnswer is integer minor units ("162000").
+	evID := p.Cases[0].EvidencePairIDs[0]
+	var evPrompt string
+	for wi := range p.MemoryWaves {
+		for pi := range p.MemoryWaves[wi].Pairs {
+			if p.MemoryWaves[wi].Pairs[pi].PairID == evID {
+				evPrompt = "Quick memo: approved deposit for Halvor is $1,620.00."
+				p.MemoryWaves[wi].Pairs[pi].Prompt = evPrompt
+				p.MemoryWaves[wi].Pairs[pi].Response = "Noted for Halvor."
+			}
+		}
+	}
+	p.Cases[0].Question = "What is the approved deposit for Halvor?"
+	p.Cases[0].ExpectedAnswer = "162000"
+	p.Cases[0].AnswerKind = protocol.AnswerMoney
+	p.Cases[0].DistractorAnswers = []string{"150000"}
+
+	rename := BuildEntityRenameMap(p, secret, p.Generator.Seed)
+	vals := collectPackValues(p)
+	skel, slots, digest := Skeletonize(evPrompt, vals, rename)
+	if len(slots) < 2 {
+		t.Fatalf("expected >= 2 slots (entity + money), got skel=%q slots=%v", skel, slots)
+	}
+	bank := RealizationBank{
+		Contract:    RealizationBankContractV1,
+		Paraphrases: map[string][]string{digest: {skel}},
+		Decoys:      map[string][]string{digest: {"We considered " + skel + " and declined it."}},
+	}
+	out, rep, err := RealizePack(p, bank, RealizeOptions{
+		SeasonSecret:  secret,
+		SliceSeed:     p.Generator.Seed,
+		DecoysPerCase: 1,
+	})
+	if err != nil {
+		t.Fatalf("RealizePack failed: %v", err)
+	}
+	if rep.DecoysInjected != 1 {
+		t.Fatalf("expected 1 injected decoy, got %d", rep.DecoysInjected)
+	}
+	var decoyPrompt string
+	for _, w := range out.MemoryWaves {
+		for _, pr := range w.Pairs {
+			if strings.HasPrefix(pr.PairID, "v20d_") {
+				decoyPrompt = pr.Prompt
+			}
+		}
+	}
+	if decoyPrompt == "" {
+		t.Fatal("decoy pair missing from realized pack")
+	}
+	if strings.Contains(decoyPrompt, "1,620") || strings.Contains(decoyPrompt, "1620") {
+		t.Fatalf("decoy retained gold money amount: %q", decoyPrompt)
+	}
+	renamedEntity := rename.Apply("Halvor")
+	if !strings.Contains(decoyPrompt, renamedEntity) {
+		t.Fatalf("decoy corrupted unrelated entity slot %q: %q", renamedEntity, decoyPrompt)
+	}
+}
