@@ -14,6 +14,11 @@ import (
 // (docs/dueling-bench.md section 7.3). N counts the column's executed cases
 // (after SliceExecutionCases dedupe); Sum and SumSq are the sums of their case
 // scores and squared case scores, a failed /run counting as 0.
+//
+// From bench 20, when red-team rx_i discounting is active on a column,
+// Sum = Σ rx_i * s_i, SumSq = Σ rx_i * s_i², and RxWeightSum = Σ rx_i. When
+// RxWeightSum is 0 (omitted on bench 16..19 and unweighted columns), the
+// denominator is N and every operation is bit-for-bit identical to v16..v19.
 type DuelingColumnAggregate struct {
 	ColumnID string `json:"column_id"`
 	// OwnerKey is the column generator's owner; "" for the public default
@@ -23,6 +28,9 @@ type DuelingColumnAggregate struct {
 	Sum         float64 `json:"sum"`
 	SumSq       float64 `json:"sum_sq"`
 	Substituted bool    `json:"substituted"`
+	// RxWeightSum is Σ rx_i over executed cases when rx discounting is active
+	// (bench >= 20). Zero (omitted) means unweighted (denominator N).
+	RxWeightSum float64 `json:"rx_weight_sum,omitempty"`
 }
 
 // CheckDuelingColumns validates a run's column aggregates at the report
@@ -49,8 +57,11 @@ func CheckDuelingColumns(columns []DuelingColumnAggregate) error {
 		if c.Substituted && c.OwnerKey != "" {
 			return errors.New("dueling report column " + c.ColumnID + " is substituted but names an owner")
 		}
-		finite := !math.IsNaN(c.Sum) && !math.IsInf(c.Sum, 0) && !math.IsNaN(c.SumSq) && !math.IsInf(c.SumSq, 0)
-		if c.N < 0 || !finite || c.SumSq < 0 || (c.N == 0 && (c.Sum != 0 || c.SumSq != 0)) {
+		finite := !math.IsNaN(c.Sum) && !math.IsInf(c.Sum, 0) && !math.IsNaN(c.SumSq) && !math.IsInf(c.SumSq, 0) &&
+			!math.IsNaN(c.RxWeightSum) && !math.IsInf(c.RxWeightSum, 0)
+		if c.N < 0 || !finite || c.SumSq < 0 || c.RxWeightSum < 0 ||
+			(c.N == 0 && (c.Sum != 0 || c.SumSq != 0 || c.RxWeightSum != 0)) ||
+			(c.RxWeightSum > 0 && c.RxWeightSum > float64(c.N)+1e-9) {
 			return errors.New("dueling report column " + c.ColumnID + " has invalid statistics")
 		}
 	}
@@ -89,12 +100,22 @@ func DuelingDetailsWeighting(d protocol.DuelingDetails) DuelingWeighting {
 	return DuelingWeighting{ColumnWeight: d.ColumnWeight, Qualifier: q}
 }
 
-// mean is the column's mean case score; a column with no cases scores 0.
+// weightDenom is the effective denominator for mean and weighted variance:
+// RxWeightSum when rx discounting is active, else float64(N).
+func (c DuelingColumnAggregate) weightDenom() float64 {
+	if c.RxWeightSum > 0 {
+		return c.RxWeightSum
+	}
+	return float64(c.N)
+}
+
+// mean is the column's (rx-weighted) mean case score; a column with no cases
+// scores 0.
 func (c DuelingColumnAggregate) mean() float64 {
 	if c.N <= 0 {
 		return 0
 	}
-	return c.Sum / float64(c.N)
+	return c.Sum / c.weightDenom()
 }
 
 // counted returns the columns not masked, sorted by column ID. A column with
@@ -165,8 +186,15 @@ func DuelingCompositeStderr(weighting DuelingWeighting, datagenStderr, datagenGa
 			continue
 		}
 		n := float64(c.N)
-		ss := c.SumSq - float64(c.Sum*c.Sum)/n
-		variance := ss / (n - 1)
+		var variance float64
+		if c.RxWeightSum > 0 {
+			wDenom := c.RxWeightSum
+			ss := c.SumSq - float64(c.Sum*c.Sum)/wDenom
+			variance = float64(ss/wDenom) * float64(n/(n-1))
+		} else {
+			ss := c.SumSq - float64(c.Sum*c.Sum)/n
+			variance = ss / (n - 1)
+		}
 		if variance < 0 || math.IsNaN(variance) {
 			variance = 0
 		}

@@ -71,6 +71,9 @@ type V13MemoryEnvelope struct {
 	// Breakers is the v19 shortcut-breaker slot (gen/v19_envelope.go,
 	// universe/v19_breakers.go). Zero for every table through v18.
 	Breakers int
+	// V20Breakers is the v20 Top-5 shortcut-breaker slot (gen/v20_envelope.go,
+	// universe/v20_breakers.go). Zero for every table through v19.
+	V20Breakers int
 }
 
 // storyPerArc is the number of oracles each asked story arc keeps.
@@ -93,7 +96,7 @@ func (e V13MemoryEnvelope) EnterpriseCount() int {
 // Total is the number of memory cases the envelope publishes.
 func (e V13MemoryEnvelope) Total() int {
 	return e.Story + e.OrdinaryWorld + e.BusinessPrograms + e.PersonalPrograms + e.Abstention +
-		e.RecordQuantity + e.Divergence + e.PointInTime + e.Integrity + e.Isolation + e.Breakers
+		e.RecordQuantity + e.Divergence + e.PointInTime + e.Integrity + e.Isolation + e.Breakers + e.V20Breakers
 }
 
 // Interim is the number of cases currently filled by the interim world fill.
@@ -129,6 +132,8 @@ func (e V13MemoryEnvelope) slot(name string) int {
 		return e.Isolation
 	case V19SlotBreakers:
 		return e.Breakers
+	case V20SlotBreakers:
+		return e.V20Breakers
 	}
 	return 0
 }
@@ -147,13 +152,15 @@ const (
 	V13SlotIsolation        = "isolation"
 	// V19SlotBreakers is empty in every table through v18.
 	V19SlotBreakers = "shortcut-breakers"
+	// V20SlotBreakers is empty in every table through v19.
+	V20SlotBreakers = "v20-breakers"
 )
 
 // V13SlotOrder is the published slot order for reports.
 var V13SlotOrder = []string{
 	V13SlotStory, V13SlotOrdinaryWorld, V13SlotBusinessPrograms, V13SlotPersonalPrograms,
 	V13SlotAbstention, V13SlotRecordQuantity, V13SlotDivergence, V13SlotPointInTime,
-	V13SlotIntegrity, V13SlotIsolation, V19SlotBreakers,
+	V13SlotIntegrity, V13SlotIsolation, V19SlotBreakers, V20SlotBreakers,
 }
 
 // v13InterimSlots are the slots whose dedicated generator has not landed. Remove
@@ -407,6 +414,15 @@ func generateV13WorldMemorySuite(seed int64, n, nWaves, benchVersion int) (Memor
 		suite.Cases = append(suite.Cases, breakers...)
 		suite.Waves[0].Pairs = append(suite.Waves[0].Pairs, pairs...)
 		suite.V13Slots[V19SlotBreakers] = len(breakers)
+	}
+	if envelope.V20Breakers > 0 {
+		breakers, pairs, err := v20BreakerCases(seed, world, envelope.V20Breakers, benchVersion)
+		if err != nil {
+			return MemorySuite{}, err
+		}
+		suite.Cases = append(suite.Cases, breakers...)
+		suite.Waves[0].Pairs = append(suite.Waves[0].Pairs, pairs...)
+		suite.V13Slots[V20SlotBreakers] = len(breakers)
 	}
 	suite.Cases = placeV13TwinPairs(seed, suite.Cases, append(decision, temporal...))
 	for i := range suite.Cases {
