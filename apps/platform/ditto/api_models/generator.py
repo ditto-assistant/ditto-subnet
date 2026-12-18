@@ -515,6 +515,10 @@ class GeneratorCompetitionSettings(BaseModel):
             params["realizer_posture"] = self.realizer_posture
             params["rx_solved_weight"] = self.rx_solved_weight
             params["realizer_decoys_per_case"] = self.realizer_decoys_per_case
+            params["realizer_equivalence_audit_rate"] = (
+                self.realizer_equivalence_audit_rate
+            )
+            params["realizer_max_disagreement"] = self.realizer_max_disagreement
             if self.realizer_model is not None:
                 params["realizer_model"] = self.realizer_model
         return params

@@ -377,7 +377,11 @@ func batteryCandidate(ctx context.Context, cache *buildCache, w *duelingWork, wi
 		}
 		packs = append(packs, p)
 	}
-	if policy >= challenge.GradingBenchVersionV20 && len(packs) >= 2 {
+	if policy >= challenge.GradingBenchVersionV20 {
+		if len(packs) < 2 {
+			res.Error = boundError(fmt.Sprintf("v20_seed_sensitivity: policy %d needs at least 2 qualification seeds, battery has %d", policy, len(packs)))
+			return res, nil
+		}
 		if _, issues := challenge.ValidateV20SeedSensitivity(packs); len(issues) > 0 {
 			res.Error = boundError(fmt.Sprintf("%s: %s", issues[0].Rule, issues[0].Message))
 			return res, nil

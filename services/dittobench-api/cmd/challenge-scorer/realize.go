@@ -21,7 +21,7 @@ type duelingRealizationSpec struct {
 }
 
 func applySliceRealization(benchVersion int, spec *duelingRealizationSpec, col *challenge.SliceDatasetColumn) error {
-	if !protocol.DuelingRealizedBenchVersion(benchVersion) || spec == nil {
+	if !protocol.DuelingRealizedBenchVersion(benchVersion) || spec == nil || spec.Posture == "" || spec.Posture == "off" {
 		return nil
 	}
 	if weights := spec.CaseRxWeights[col.ColumnID]; len(weights) > 0 {
@@ -35,8 +35,8 @@ func applySliceRealization(benchVersion int, spec *duelingRealizationSpec, col *
 		return nil
 	}
 	secret, err := hex.DecodeString(spec.SeasonSecretHex)
-	if err != nil || len(secret) == 0 {
-		return fmt.Errorf("column %s: invalid realization season_secret_hex", col.ColumnID)
+	if err != nil || len(secret) != challenge.SeasonSecretBytes {
+		return fmt.Errorf("column %s: invalid realization season_secret_hex (must decode to %d bytes)", col.ColumnID, challenge.SeasonSecretBytes)
 	}
 	p, err := challenge.Decode(col.Pack)
 	if err != nil {
@@ -53,6 +53,14 @@ func applySliceRealization(benchVersion int, spec *duelingRealizationSpec, col *
 	})
 	if err != nil {
 		return fmt.Errorf("column %s: realize pack: %w", col.ColumnID, err)
+	}
+	if len(col.CaseRxWeights) > 0 && len(rep.DroppedCaseIDs) > 0 {
+		for _, droppedID := range rep.DroppedCaseIDs {
+			delete(col.CaseRxWeights, droppedID)
+		}
+		if len(col.CaseRxWeights) == 0 {
+			col.CaseRxWeights = nil
+		}
 	}
 	raw, err := json.Marshal(realized)
 	if err != nil {

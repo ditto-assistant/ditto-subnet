@@ -184,9 +184,16 @@ func checkSliceColumn(benchVersion int, col SliceDatasetColumn, raw []byte) (Pac
 		if !protocol.DuelingRealizedBenchVersion(benchVersion) {
 			return Pack{}, fmt.Errorf("case_rx_weights is not allowed below bench_version %d", protocol.DuelingRealizedMinBenchVersion)
 		}
+		packCaseIDs := make(map[string]bool, len(p.Cases))
+		for _, c := range p.Cases {
+			packCaseIDs[c.ID] = true
+		}
 		for cid, w := range col.CaseRxWeights {
 			if !idPattern.MatchString(cid) || !(w > 0 && w <= 1) {
 				return Pack{}, fmt.Errorf("case_rx_weights[%q] must be in (0, 1]", cid)
+			}
+			if !packCaseIDs[cid] {
+				return Pack{}, fmt.Errorf("case_rx_weights[%q] does not name a case in the pack", cid)
 			}
 		}
 	}

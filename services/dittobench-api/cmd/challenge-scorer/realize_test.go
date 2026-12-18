@@ -66,13 +66,28 @@ func TestApplySliceRealizationEnforceAndOff(t *testing.T) {
 		Pack:                compact,
 	}
 
-	// Posture "off" leaves pack untouched.
+	// Posture "off" leaves pack and rx weights untouched even if spec carries CaseRxWeights.
 	offCol := col
-	if err := applySliceRealization(protocol.BenchVersionV20, &duelingRealizationSpec{Posture: "off"}, &offCol); err != nil {
+	if err := applySliceRealization(protocol.BenchVersionV20, &duelingRealizationSpec{
+		Posture: "off",
+		CaseRxWeights: map[string]map[string]float64{
+			"c0": {p.Cases[0].ID: protocol.DuelingRxSolvedWeight},
+		},
+	}, &offCol); err != nil {
 		t.Fatalf("off posture failed: %v", err)
 	}
-	if offCol.Realization != nil || offCol.PackSHA256 != sum {
-		t.Fatalf("off posture mutated column: %+v", offCol.Realization)
+	if offCol.Realization != nil || offCol.PackSHA256 != sum || len(offCol.CaseRxWeights) != 0 {
+		t.Fatalf("off posture mutated column: realization=%+v rx=%+v", offCol.Realization, offCol.CaseRxWeights)
+	}
+
+	// Undersized season secret is refused in enforce posture.
+	shortCol := col
+	if err := applySliceRealization(protocol.BenchVersionV20, &duelingRealizationSpec{
+		Posture:         "enforce",
+		SeasonSecretHex: "deadbeef",
+		Bank:            bank,
+	}, &shortCol); err == nil {
+		t.Fatal("expected error for undersized season_secret_hex")
 	}
 
 	// Posture "enforce" realizes pack, injects decoys, and attaches rx weights.

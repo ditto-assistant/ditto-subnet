@@ -460,3 +460,36 @@ func TestDecoyMatchesEquivalentMoneySurfaceForm(t *testing.T) {
 		t.Fatal("slotMatchesGold should still match equivalent major-unit forms $1,620.00 and 1,620")
 	}
 }
+
+func TestCheckQuestionRecordLinkageRejectsDroppedQuestionStem(t *testing.T) {
+	rename := EntityRenameMap{}
+	origQ := "What venue did Halvor book for the workshop?"
+	origEv := []string{"Halvor booked the harbor venue for the workshop."}
+	// Realized question drops the shared stem "venue".
+	if CheckQuestionRecordLinkage(origQ, origEv, "Where did Halvor host the workshop?", origEv, rename) {
+		t.Fatal("expected CheckQuestionRecordLinkage to reject a realized question that dropped shared stem 'venue'")
+	}
+}
+
+func TestCheckSliceColumnRejectsUnknownOrDroppedCaseRxWeights(t *testing.T) {
+	p := ReferencePack(2, testHotkey)
+	p.GradingBenchVersion = GradingBenchVersionV20
+	rawPack, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact, packSum, err := CompactPack(rawPack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col := SliceDatasetColumn{
+		ColumnID: "c0", SubmissionID: "sub-c0", OwnerKey: "coldkey:o0",
+		MinerHotkey: testHotkey, TreeSHA256: Digest([]byte("tree:c0")),
+		GradingBenchVersion: GradingBenchVersionV20, SliceSeed: p.Generator.Seed,
+		Pack: compact, PackSHA256: packSum,
+		CaseRxWeights: map[string]float64{"nonexistent-case-99": 0.25},
+	}
+	if _, err := checkSliceColumn(protocol.BenchVersionV20, col, compact); err == nil {
+		t.Fatal("expected error when case_rx_weights names a case absent from the pack")
+	}
+}

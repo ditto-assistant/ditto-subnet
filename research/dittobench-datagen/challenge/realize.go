@@ -876,10 +876,9 @@ func CheckQuestionRecordLinkage(origQ string, origEv []string, realQ string, rea
 		if !evOrig[st] {
 			continue
 		}
-		// Every stem that linked question to evidence originally must still
-		// appear in the realized evidence whenever the realized question asks
-		// for it (and vice versa if the question kept the concept).
-		if qReal[st] && !evReal[st] {
+		// Every stem that linked question to evidence originally must remain
+		// present in both the realized question and realized evidence.
+		if !qReal[st] || !evReal[st] {
 			return false
 		}
 	}
