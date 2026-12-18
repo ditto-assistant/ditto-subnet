@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.548.3 (2026-12-18)
+
+### Bug Fixes
+
+- **platform**: Replay superseded generator pay with the #3747 grace
+  ([#3815](https://github.com/ditto-assistant/ditto-subnet/pull/3815),
+  [`cc1b24a`](https://github.com/ditto-assistant/ditto-subnet/commit/cc1b24a6eb7c4fc7d0aa6425f9a67a55d277570e))
+
+
 ## v0.548.2 (2026-12-17)
 
 ### Bug Fixes
