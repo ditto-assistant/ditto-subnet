@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.549.0 (2026-12-18)
+
+### Documentation
+
+- **datagen**: Verify sakura v5/v9 and live v19 top-5 audit in v20 design
+  ([#3859](https://github.com/ditto-assistant/ditto-subnet/pull/3859),
+  [`b165d54`](https://github.com/ditto-assistant/ditto-subnet/commit/b165d54550034960ff6cf5c4920928a443e1d410))
+
+### Features
+
+- **datagen**: Stage bench v20 realizer, semantic decoys, rx weights, and breakers
+  ([#3860](https://github.com/ditto-assistant/ditto-subnet/pull/3860),
+  [`a30c522`](https://github.com/ditto-assistant/ditto-subnet/commit/a30c52204c70ac048e381ea4339df9d30f33bd9e))
+
+
 ## v0.548.3 (2026-12-18)
 
 ### Bug Fixes
