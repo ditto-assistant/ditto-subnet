@@ -55,6 +55,7 @@ Also here: the reproduce pins a revealed slice needs (the
 from __future__ import annotations
 
 import bisect
+import functools
 import logging
 import time
 from dataclasses import dataclass
@@ -82,6 +83,8 @@ from ditto.db.queries.artifact_release_settings import artifact_release_policy
 from ditto_screening_protocol.dueling import DUELING_MIN_BENCH_VERSION, slice_seed
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.sql.elements import ColumnClause
 
@@ -278,11 +281,13 @@ _HISTORY_FINGERPRINT = text(
          FROM generator_competition_settings_revisions WHERE created_at <= :w),
       (SELECT count(*) || ':' || coalesce(md5(string_agg(
            submission_id::text || '|' || owner_key || '|' || public_default::text
-           || '|' || extract(epoch FROM qualified_at)::text || '|'
-           || coalesce(extract(epoch FROM
+           || '|' || coalesce(extract(epoch FROM
+                CASE WHEN qualified_at <= :w THEN qualified_at END)::text, '')
+           || '|' || coalesce(extract(epoch FROM
                 CASE WHEN copy_held_at <= :w THEN copy_held_at END)::text, ''),
            ',' ORDER BY submission_id)), '')
-         FROM generator_submissions WHERE qualified_at <= :w)
+         FROM generator_submissions
+         WHERE qualified_at <= :w OR copy_held_at <= :w)
     """
 )
 
@@ -292,10 +297,13 @@ async def _history_fingerprint(session: AsyncSession, through: datetime) -> str:
 
     Pins and settings revisions are appended at their own timestamps, so a
     count per kind notices a late or backdated one; rounds are digested with
-    their timestamps, so a round re-dated in place is noticed too. A submission can pay
-    at such a pin only if it qualified by then, and only its qualification and
-    any copy hold dated by then decide that, so a hold placed later does not
-    change this. One row of aggregates; nothing is detoasted.
+    their timestamps, so a round re-dated in place is noticed too. A
+    submission can pay at such a pin only if it qualified by then, and a
+    superseded one only while its replacement was not copy-held then, so only
+    qualifications and copy holds dated by then are digested: a hold placed
+    later changes nothing. A status change (a rejection, a restore, a newer
+    upload) only ever removes past payments, which the sync never un-records,
+    so it needs no replay. One row of aggregates; nothing is detoasted.
     """
     row = (await session.execute(_HISTORY_FINGERPRINT, {"w": through})).one()
     return "/".join(str(value) for value in row)
@@ -318,13 +326,11 @@ async def first_paid_generators(
     entry is when it was first paid.
 
     A generator rejected since is still found: it was paid then (the sync
-    keeps the payment but runs no paid clock for it). The live ledger's
-    superseded grace -- it stops paying a superseded generator once its direct
-    single-hop replacement resolves, is chained past one hop, or goes
-    unmeasured past one completed round -- leaves no timestamp, so a
-    superseded generator counts while it is its owner's latest scored column.
-    Payment needs a served share and an ``enforce`` policy, so eligibility in
-    ``shadow`` never counts.
+    keeps the payment but runs no paid clock for it). A generator is paid as
+    active until its hotkey's next upload supersedes it, and from then on only
+    under the live ledger's bounded single-hop upgrade grace
+    (:class:`_SupersededGrace`, #3747). Payment needs a served share and an
+    ``enforce`` policy, so eligibility in ``shadow`` never counts.
 
     The season tick does not call this: :func:`new_first_payments` replays
     only the pins it has not processed yet.
@@ -422,6 +428,208 @@ async def new_first_payments(
     return paid
 
 
+@dataclass(frozen=True)
+class _Upload:
+    submission_id: UUID
+    submitted_at: datetime
+    status: str
+    copy_held_at: datetime | None
+
+
+@dataclass
+class _SupersededGrace:
+    """The live ledger's superseded grace (#3747), evaluated as of one pin.
+
+    :func:`~ditto.api_server.generator_rounds.build_round_ledger` pays a
+    superseded generator ``S`` only through a direct single-hop upgrade: the
+    hotkey's newest upload ``A`` is its immediate successor, active and not
+    copy-held, ``S``'s ``status_reason`` names ``A``, the owner has no later
+    scored round, and at most one completed round has finished after ``S``'s
+    effective scored round and after ``A`` was uploaded
+    (:func:`~ditto.api_server.generator_rounds._has_superseded_grace`).
+
+    Platform keeps no status history, so the state at a pin is rebuilt from
+    upload order. ``S`` became superseded when the hotkey's next upload
+    arrived (:func:`~ditto.db.queries.generator.supersede_active`), so before
+    that upload it was paid as an active generator, and from then on only
+    under the grace. A replacement that is rejected now, or a superseded row
+    with no later upload, has no knowable timeline: it gets no grace, the
+    direction that never releases a source early. A row restored to active
+    (its replacement rejected) re-qualifies from scratch, which its
+    ``qualified_at`` already gates.
+    """
+
+    successor: dict[UUID, _Upload]
+    """Each upload's next upload on the same hotkey, in upload order."""
+    completed: list[tuple[int, datetime]]
+    """(round index, completed at) of every scored or skipped round."""
+    scored: list[tuple[int, datetime]]
+    skips: list[tuple[datetime, int, int]]
+    _first: dict[tuple[datetime, datetime], int | None]
+
+    @classmethod
+    async def load(
+        cls,
+        session: AsyncSession,
+        *,
+        subs: dict[UUID, Any],
+        rounds: list[tuple[int, datetime]],
+        skips: list[tuple[datetime, int, int]],
+        through: datetime,
+    ) -> _SupersededGrace:
+        hotkeys = {
+            sub.miner_hotkey
+            for sub in subs.values()
+            if sub.status in ("superseded", "rejected")
+        }
+        successor: dict[UUID, _Upload] = {}
+        if hotkeys:
+            by_hotkey: dict[str, list[_Upload]] = {}
+            for row in await session.execute(
+                select(
+                    GeneratorSubmission.miner_hotkey,
+                    GeneratorSubmission.submission_id,
+                    GeneratorSubmission.submitted_at,
+                    GeneratorSubmission.status,
+                    GeneratorSubmission.copy_held_at,
+                )
+                .where(
+                    GeneratorSubmission.miner_hotkey.in_(hotkeys),
+                    GeneratorSubmission.public_default.is_(False),
+                )
+                .order_by(
+                    GeneratorSubmission.submitted_at,
+                    GeneratorSubmission.submission_id,
+                )
+            ):
+                by_hotkey.setdefault(row.miner_hotkey, []).append(
+                    _Upload(
+                        submission_id=row.submission_id,
+                        submitted_at=row.submitted_at,
+                        status=row.status,
+                        copy_held_at=row.copy_held_at,
+                    )
+                )
+            for uploads in by_hotkey.values():
+                for prior, nxt in zip(uploads, uploads[1:], strict=False):
+                    successor[prior.submission_id] = nxt
+        completed: list[tuple[int, datetime]] = []
+        if hotkeys and rounds:
+            low = min(index for index, _ in rounds)
+            if skips:
+                low = min(low, min(source for _, _, source in skips))
+            completed_at = func.coalesce(
+                GeneratorRound.scored_at, GeneratorRound.closed_at
+            )
+            completed = [
+                (int(index), at)
+                for index, at in await session.execute(
+                    select(GeneratorRound.round_index, completed_at).where(
+                        GeneratorRound.status.in_(("scored", "skipped")),
+                        GeneratorRound.round_index >= low,
+                        completed_at.is_not(None),
+                        completed_at <= through,
+                    )
+                )
+            ]
+        return cls(
+            successor=successor,
+            completed=completed,
+            scored=rounds,
+            skips=skips,
+            _first={},
+        )
+
+    def _window_first(self, at: datetime, since: datetime) -> int | None:
+        """The ledger's ``first`` round at ``at``: the earliest scored round in
+        the window or the earliest source a skip in the window carried."""
+        key = (at, since)
+        if key not in self._first:
+            candidates = [
+                index for index, scored_at in self.scored if since <= scored_at <= at
+            ]
+            candidates += [
+                source
+                for closed_at, _, source in self.skips
+                if since <= closed_at <= at
+            ]
+            self._first[key] = min(candidates) if candidates else None
+        return self._first[key]
+
+    def paid_at(
+        self,
+        sub: Any,
+        *,
+        round_index: int,
+        owner_rounds: Callable[[], list[int]],
+        at: datetime,
+        since: datetime,
+    ) -> bool:
+        """Whether the ledger at ``at`` paid ``sub``'s column (scored in
+        ``round_index``), given only its superseded state then.
+        ``owner_rounds`` lists the rounds of every scored column of the owner
+        by ``at``, stale ones included: like the ledger, the owner's latest
+        round counts every scored round from the window's ``first`` on."""
+        from ditto.api_server.generator_rounds import (
+            _DirectReplacement,
+            _has_superseded_grace,
+        )
+
+        if sub.status == "active":
+            return True
+        replacement = self.successor.get(sub.submission_id)
+        if replacement is None:
+            # Rejected without a later upload was never superseded; a
+            # superseded row without one has no knowable supersede time.
+            return sub.status != "superseded"
+        if replacement.submitted_at > at:
+            return True  # Still the hotkey's newest upload at this pin.
+        trailing = self.successor.get(replacement.submission_id)
+        if (
+            replacement.submitted_at <= sub.submitted_at
+            or (trailing is not None and trailing.submitted_at <= at)
+            or replacement.status == "rejected"
+            or (replacement.copy_held_at is not None and replacement.copy_held_at <= at)
+            or (
+                sub.status_reason is not None
+                and sub.status_reason != f"superseded by {replacement.submission_id}"
+            )
+        ):
+            return False
+        first = self._window_first(at, since)
+        if first is None:
+            return False
+        carried: dict[int, int] = {}
+        for closed_at, skip_index, source in self.skips:
+            if closed_at <= at and skip_index >= first:
+                carried[source] = max(carried.get(source, skip_index), skip_index)
+        return _has_superseded_grace(
+            submission_id=sub.submission_id,
+            miner_hotkey=sub.miner_hotkey,
+            owner_key=sub.owner_key,
+            scored_round_index=round_index,
+            direct={
+                sub.miner_hotkey: _DirectReplacement(
+                    superseded_id=sub.submission_id,
+                    replacement_id=replacement.submission_id,
+                    replacement_submitted_at=replacement.submitted_at,
+                )
+            },
+            completed_rounds=[
+                (index, done)
+                for index, done in self.completed
+                if index >= first and done <= at
+            ],
+            carried_round_index=carried,
+            owner_latest_scored_round={
+                sub.owner_key: max(
+                    (index for index in owner_rounds() if index >= first),
+                    default=round_index,
+                )
+            },
+        )
+
+
 async def _replay_first_paid(
     session: AsyncSession, pins: list[datetime]
 ) -> dict[UUID, FirstPaid]:
@@ -437,8 +645,14 @@ async def _replay_first_paid(
     # A skip carries its source round's scores forward, so an older round a
     # recent skip refreshed is still payable: load those sources too.
     carries: dict[int, list[datetime]] = {}
-    for generation, closed_at in await session.execute(
-        select(GeneratorRound.generation, GeneratorRound.closed_at).where(
+    skips: list[tuple[datetime, int, int]] = []
+    """(closed_at, skip round index, carried source) of every carrying skip."""
+    for skip_index, generation, closed_at in await session.execute(
+        select(
+            GeneratorRound.round_index,
+            GeneratorRound.generation,
+            GeneratorRound.closed_at,
+        ).where(
             GeneratorRound.status == "skipped",
             GeneratorRound.closed_at.is_not(None),
             GeneratorRound.closed_at >= floor,
@@ -448,6 +662,7 @@ async def _replay_first_paid(
         source = skipped_round_source(generation)
         if source is not None:
             carries.setdefault(source, []).append(closed_at)
+            skips.append((closed_at, int(skip_index), source))
     for stamps in carries.values():
         stamps.sort()
     in_scope = GeneratorRound.scored_at >= floor
@@ -499,6 +714,10 @@ async def _replay_first_paid(
                     GeneratorSubmission.owner_key,
                     GeneratorSubmission.qualified_at,
                     GeneratorSubmission.copy_held_at,
+                    GeneratorSubmission.miner_hotkey,
+                    GeneratorSubmission.status,
+                    GeneratorSubmission.status_reason,
+                    GeneratorSubmission.submitted_at,
                 ).where(
                     GeneratorSubmission.submission_id.in_(list(columns)),
                     GeneratorSubmission.public_default.is_(False),
@@ -509,11 +728,26 @@ async def _replay_first_paid(
     by_owner: dict[str, list[UUID]] = {}
     for sid, sub in subs.items():
         by_owner.setdefault(sub.owner_key, []).append(sid)
+    grace = await _SupersededGrace.load(
+        session,
+        subs=subs,
+        rounds=[(int(r[0]), r[3]) for r in rounds],
+        skips=skips,
+        through=pins[-1],
+    )
 
     def fresh_at(column: _Column, at: datetime) -> datetime:
         stamps = carries.get(column.round_index, ())
         i = bisect.bisect_right(stamps, at)
         return max(column.scored_at, stamps[i - 1]) if i else column.scored_at
+
+    def owner_rounds(owner_ids: list[UUID], at: datetime) -> list[int]:
+        """Every round an owner had a scored column in by ``at``."""
+        return [
+            column.round_index
+            for sid in owner_ids
+            for column in columns[sid][: bisect.bisect_right(column_times[sid], at)]
+        ]
 
     paid: dict[UUID, FirstPaid] = {}
     for at in pins:
@@ -545,6 +779,14 @@ async def _replay_first_paid(
             if sub.qualified_at is None or sub.qualified_at > at:
                 continue
             if sub.copy_held_at is not None and sub.copy_held_at <= at:
+                continue
+            if not grace.paid_at(
+                sub,
+                round_index=column.round_index,
+                owner_rounds=functools.partial(owner_rounds, owner_ids, at),
+                at=at,
+                since=since,
+            ):
                 continue
             paid[sid] = FirstPaid(paid_at=at, round_index=column.round_index)
     return paid

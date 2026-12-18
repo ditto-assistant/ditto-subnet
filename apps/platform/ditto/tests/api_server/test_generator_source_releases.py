@@ -23,7 +23,8 @@ import ditto.api_server.generator_source_releases as releases_mod
 from ditto.api_models.generator import GeneratorCompetitionSettings
 from ditto.api_models.source_disclosure import SourceDisclosure
 from ditto.api_server.endpoints.admin_dueling import release_status
-from ditto.api_server.generator_rounds import SKIPPED_UNCHANGED
+from ditto.api_server.generator_competition import ResolvedSettings
+from ditto.api_server.generator_rounds import SKIPPED_UNCHANGED, build_round_ledger
 from ditto.api_server.generator_source_releases import (
     earliest_release,
     effective_release,
@@ -42,6 +43,7 @@ from ditto.db.models import (
     LedgerEpochSnapshot,
 )
 from ditto.db.queries.artifact_release_settings import ArtifactReleasePolicy
+from ditto.db.queries.generator import restore_superseded, supersede_active
 from ditto.tests.api_server.endpoints.test_generator_competition import (
     _ADMIN,
     _install,
@@ -54,6 +56,9 @@ from ditto.tests.api_server.test_dueling_seasons import (
     _generator,
     _open_season,
 )
+from ditto.tests.api_server.test_generator_owner_ledger import _round as _ledger_round
+from ditto.tests.api_server.test_generator_owner_ledger import _row as _ledger_row
+from ditto.tests.api_server.test_generator_owner_ledger import _Sub
 
 _NOW = datetime.now(UTC).replace(microsecond=0)
 _T0 = _NOW - timedelta(days=10)
@@ -551,9 +556,18 @@ class TestPaidOrPinnedRelease:
     async def test_superseded_but_paid_generator_releases(
         self, session_maker: async_sessionmaker[AsyncSession]
     ) -> None:
-        """The "rc9 v8" case: superseded, never pinned, still paid."""
+        """The "rc9 v8" case: superseded, never pinned, still paid -- while it
+        was active, before the newer upload superseded it."""
         await _paid_lane(session_maker)
-        gen = await _miner(session_maker, salt="superseded", status="superseded")
+        newer = await _miner(
+            session_maker, salt="superseding", submitted_at=_T0 + timedelta(hours=30)
+        )
+        gen = await _miner(
+            session_maker,
+            salt="superseded",
+            status="superseded",
+            status_reason=f"superseded by {newer.submission_id}",
+        )
         await _round(
             session_maker, index=500, scored_at=_T0 + timedelta(hours=2), subs=[gen]
         )
@@ -1226,3 +1240,201 @@ class TestIncrementalReplay:
         assert replay["last_full_replay_reason"] == "initial"
         assert replay["last_full_replay_pins"] == 36 == replay["paying_pins"]
         assert replay["processed_through"] is not None
+
+
+class TestSupersededGraceMatchesTheLedger:
+    """#3747: a superseded generator stays paid only through a direct
+    single-hop upgrade. The replay must agree with the real ledger."""
+
+    async def test_replay_matches_build_round_ledger_at_every_pin(
+        self, session_maker: async_sessionmaker[AsyncSession]
+    ) -> None:
+        """Uploads (which supersede), qualifications, rounds and a rejection
+        happen in time order; at every paying pin the real
+        ``build_round_ledger`` says who it paid. The incremental sync and the
+        full replay must record exactly those first payments; a from-scratch
+        replay may only miss one whose past state Platform cannot know (erin),
+        the direction that never releases early."""
+        await _paid_lane(session_maker)
+        settings = GeneratorCompetitionSettings.model_validate(
+            _settings(mode="enforce")
+        )
+        resolved = ResolvedSettings(
+            settings=settings, revision=1, checksum="x", valid=True
+        )
+        h = lambda hours: _T0 + timedelta(hours=hours)  # noqa: E731
+        subs: dict[str, tuple[_Sub, UUID]] = {}
+
+        async def upload(key: str, owner: str, hotkey: str, at: datetime) -> None:
+            sub = _Sub(key, f"coldkey:{owner}", hotkey, qualified=False)
+            sid = uuid4()
+            async with session_maker() as session, session.begin():
+                row = _ledger_row(sub, sid)
+                row.submitted_at = at
+                session.add(row)
+                await session.flush()
+                await supersede_active(session, miner_hotkey=hotkey, keep=sid, now=at)
+            subs[key] = (sub, sid)
+
+        async def qualify(key: str, at: datetime) -> None:
+            async with session_maker() as session, session.begin():
+                row = await session.get(GeneratorSubmission, subs[key][1])
+                assert row is not None
+                row.qualified_at = at
+
+        async def score(index: int, keys: list[str], at: datetime) -> None:
+            rnd, verdicts = _ledger_round(
+                index,
+                at,
+                [
+                    (f"c{i}", subs[k][1], subs[k][0], 0.8, True)
+                    for i, k in enumerate(keys)
+                ],
+            )
+            async with session_maker() as session, session.begin():
+                session.add(rnd)
+                await session.flush()
+                session.add_all(verdicts)
+
+        async def reject(key: str, at: datetime) -> None:
+            async with session_maker() as session, session.begin():
+                row = await session.get(GeneratorSubmission, subs[key][1])
+                assert row is not None
+                row.status = "rejected"
+                await restore_superseded(session, row, now=at)
+
+        events: list[tuple[datetime, Any]] = [
+            # alice: paid while active; superseded later.
+            (h(-24), lambda: upload("S1", "alice", "5Alice", h(-24))),
+            (h(0), lambda: qualify("S1", h(0))),
+            (h(2), lambda: score(500, ["S1"], h(2))),
+            (h(10), lambda: upload("A1", "alice", "5Alice", h(10))),
+            # bob: first paid under single-hop grace (A2 uploaded mid-round).
+            (h(-24), lambda: upload("S2", "bob", "5Bob", h(-24))),
+            (h(0), lambda: qualify("S2", h(0))),
+            (h(49), lambda: upload("A2", "bob", "5Bob", h(49))),
+            (h(50), lambda: score(501, ["S2"], h(50))),
+            # carol: two rounds finish after her upgrade before any pin: no grace.
+            (h(-24), lambda: upload("S3", "carol", "5Carol", h(-24))),
+            (h(0), lambda: qualify("S3", h(0))),
+            (h(-24), lambda: upload("F", "filler", "5Filler", h(-24))),
+            (h(0), lambda: qualify("F", h(0))),
+            (h(58), lambda: upload("A3", "carol", "5Carol", h(58))),
+            (h(60), lambda: score(502, ["S3"], h(60))),
+            (h(61), lambda: score(503, ["F"], h(61))),
+            (h(62), lambda: score(504, ["F"], h(62))),
+            # dave: chained S4 -> A4 -> N4 before the first pin: no grace.
+            (h(-24), lambda: upload("S4", "dave", "5Dave", h(-24))),
+            (h(0), lambda: qualify("S4", h(0))),
+            (h(68), lambda: upload("A4", "dave", "5Dave", h(68))),
+            (h(70), lambda: score(505, ["S4"], h(70))),
+            (h(71), lambda: upload("N4", "dave", "5Dave", h(71))),
+            # erin: paid under grace at 85h, then A5 is rejected and S5
+            # restored (re-qualifying from scratch): Platform keeps no status
+            # history, so the replay cannot see that grace.
+            (h(-24), lambda: upload("S5", "erin", "5Erin", h(-24))),
+            (h(0), lambda: qualify("S5", h(0))),
+            (h(78), lambda: upload("A5", "erin", "5Erin", h(78))),
+            (h(80), lambda: score(506, ["S5"], h(80))),
+            (h(88), lambda: reject("A5", h(88))),
+        ]
+        events.sort(key=lambda event: event[0])
+        truth: dict[UUID, datetime] = {}
+        pending = list(events)
+        synced_now = _T0
+        for i in range(36):
+            pin_at = h(1 + 6 * i)
+            while pending and pending[0][0] <= pin_at:
+                await pending.pop(0)[1]()
+            async with session_maker() as session:
+                ledger = await build_round_ledger(
+                    session, resolved=resolved, now=pin_at
+                )
+            for entry in ledger.entries:
+                if entry.weight_eligible:
+                    truth.setdefault(entry.submission_id, pin_at)
+            await _sync(session_maker, pin_at)
+            synced_now = pin_at
+        assert not pending
+        sid = {key: value[1] for key, value in subs.items()}
+        assert truth == {
+            sid["S1"]: h(7),
+            sid["S2"]: h(55),
+            sid["F"]: h(61),
+            sid["S5"]: h(85),
+        }
+        recorded = {k: v[0] for k, v in (await _recorded(session_maker)).items()}
+        full = {
+            k: v[0] for k, v in (await _full_replay(session_maker, synced_now)).items()
+        }
+        # The tick-by-tick sync records exactly what the ledger paid, at the
+        # same pins: each tick replays against the state as it stood then.
+        assert recorded == truth
+        # A from-scratch replay (the backfill, or after history changed) sees
+        # only today's statuses: it misses erin's grace, and nothing else. A
+        # recorded payment is never un-recorded, so a later full replay keeps
+        # erin's on record.
+        assert full == {k: v for k, v in truth.items() if k != sid["S5"]}
+
+    async def test_a_stale_newer_owner_round_still_ends_the_grace(
+        self, session_maker: async_sessionmaker[AsyncSession]
+    ) -> None:
+        """The ledger's owner-latest round counts every scored round from the
+        window's ``first`` on, stale columns included: an old carried source
+        pulls ``first`` back, so the owner's stale newer round ends a carried
+        superseded column's grace in both the ledger and the replay."""
+        await _settings_revision(
+            session_maker, mode="enforce", at=_T0 - timedelta(days=30)
+        )
+        settings = GeneratorCompetitionSettings.model_validate(
+            _settings(mode="enforce")
+        )
+        resolved = ResolvedSettings(
+            settings=settings, revision=1, checksum="x", valid=True
+        )
+        owner = "coldkey:zed"
+        old = _Sub("Z-old", owner, "5ZedOld", qualified=True)
+        s6 = _Sub("Z-s6", owner, "5Zed", qualified=True)
+        a6 = _Sub("Z-a6", owner, "5Zed", qualified=False)
+        ids = {sub.key: uuid4() for sub in (old, s6, a6)}
+        async with session_maker() as session, session.begin():
+            for sub, hours_ago in ((old, 24 * 25), (s6, 24 * 25)):
+                row = _ledger_row(sub, ids[sub.key])
+                row.submitted_at = _T0 - timedelta(hours=hours_ago)
+                row.qualified_at = _T0 - timedelta(days=24)
+                session.add(row)
+            replacement = _ledger_row(a6, ids["Z-a6"])
+            replacement.submitted_at = _T0 - timedelta(hours=2)
+            session.add(replacement)
+            await session.flush()
+            await supersede_active(
+                session, miner_hotkey="5Zed", keep=ids["Z-a6"], now=_T0
+            )
+        rounds = [
+            # s6's column, carried forward by a skip just before the pin.
+            _ledger_round(
+                300, _T0 - timedelta(days=20), [("c0", ids["Z-s6"], s6, 0.8, True)]
+            ),
+            # The owner's newer column on another hotkey: stale by the pin.
+            _ledger_round(
+                350, _T0 - timedelta(days=9), [("c0", ids["Z-old"], old, 0.8, True)]
+            ),
+        ]
+        async with session_maker() as session, session.begin():
+            for rnd, verdicts in rounds:
+                session.add(rnd)
+                await session.flush()
+                session.add_all(verdicts)
+        await _skip(
+            session_maker,
+            index=360,
+            carried_from=300,
+            closed_at=_T0 - timedelta(hours=1),
+        )
+        await _pin(session_maker, epoch=1, at=_T0)
+        async with session_maker() as session:
+            ledger = await build_round_ledger(session, resolved=resolved, now=_T0)
+        live = {e.submission_id for e in ledger.entries if e.weight_eligible}
+        replayed = set(await _full_replay(session_maker, _NOW))
+        assert ids["Z-s6"] not in live
+        assert replayed == live
