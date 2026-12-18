@@ -1272,7 +1272,7 @@ func slotMatchesGold(sv string, origCase, renamedCase Case, rename EntityRenameM
 				s = strings.TrimSuffix(s, ".00")
 				return strings.ToLower(strings.TrimSpace(s))
 			}
-			if stripMoney(sv) == stripMoney(major) || stripMoney(sv) == stripMoney(origCase.ExpectedAnswer) {
+			if stripMoney(sv) == stripMoney(major) {
 				return true
 			}
 		}

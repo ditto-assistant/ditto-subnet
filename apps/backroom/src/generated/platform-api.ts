@@ -28319,32 +28319,24 @@ export interface components {
         /**
          * DuelingRealizationDetails
          * @description Bench >= 20 seeded realization and semantic-decoy metadata on a slice.
+         *
+         *     Mirrors ``protocol.DuelingRealizationDetails`` in ``research/dittobench-datagen``.
          */
         DuelingRealizationDetails: {
-            /**
-             * Decoys Added
-             * @default 0
-             */
-            decoys_added: number;
-            /**
-             * Dropped Cases
-             * @default 0
-             */
+            /** Decoy Records */
+            decoy_records: number;
+            /** Dropped Cases */
             dropped_cases: number;
-            /**
-             * Fallback Rate
-             * @default 0
-             */
-            fallback_rate: number;
+            /** Fallback Records */
+            fallback_records: number;
             /** Model */
             model?: string | null;
-            /**
-             * Realized Columns
-             * @default 0
-             */
+            /** Posture */
+            posture: string;
+            /** Realized Columns */
             realized_columns: number;
-            /** Version */
-            version: string;
+            /** Rx Discounted */
+            rx_discounted: number;
         };
         /**
          * DuelingReport

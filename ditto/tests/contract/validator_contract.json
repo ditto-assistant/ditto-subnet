@@ -1879,21 +1879,17 @@
       },
       "DuelingRealizationDetails": {
         "properties": {
-          "decoys_added": {
-            "default": 0,
+          "decoy_records": {
             "minimum": 0,
             "type": "integer"
           },
           "dropped_cases": {
-            "default": 0,
             "minimum": 0,
             "type": "integer"
           },
-          "fallback_rate": {
-            "default": 0.0,
-            "maximum": 1,
+          "fallback_records": {
             "minimum": 0,
-            "type": "number"
+            "type": "integer"
           },
           "model": {
             "anyOf": [
@@ -1906,18 +1902,26 @@
             ],
             "default": null
           },
+          "posture": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+            "type": "string"
+          },
           "realized_columns": {
-            "default": 0,
             "minimum": 0,
             "type": "integer"
           },
-          "version": {
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
-            "type": "string"
+          "rx_discounted": {
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
-          "version"
+          "posture",
+          "realized_columns",
+          "fallback_records",
+          "decoy_records",
+          "dropped_cases",
+          "rx_discounted"
         ],
         "type": "object"
       },
@@ -4378,21 +4382,17 @@
       },
       "DuelingRealizationDetails": {
         "properties": {
-          "decoys_added": {
-            "default": 0,
+          "decoy_records": {
             "minimum": 0,
             "type": "integer"
           },
           "dropped_cases": {
-            "default": 0,
             "minimum": 0,
             "type": "integer"
           },
-          "fallback_rate": {
-            "default": 0.0,
-            "maximum": 1,
+          "fallback_records": {
             "minimum": 0,
-            "type": "number"
+            "type": "integer"
           },
           "model": {
             "anyOf": [
@@ -4405,18 +4405,26 @@
             ],
             "default": null
           },
+          "posture": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+            "type": "string"
+          },
           "realized_columns": {
-            "default": 0,
             "minimum": 0,
             "type": "integer"
           },
-          "version": {
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
-            "type": "string"
+          "rx_discounted": {
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
-          "version"
+          "posture",
+          "realized_columns",
+          "fallback_records",
+          "decoy_records",
+          "dropped_cases",
+          "rx_discounted"
         ],
         "type": "object"
       },

@@ -160,9 +160,12 @@ def test_v20_breakdown_recomputes_rx_weighted_column_means_exactly() -> None:
     raw["columns"][0]["rx_discounted"] = 7
     raw["columns"][0]["sum"] = 23.8  # mean = 23.8 / 29.75 = 0.8
     raw["realization"] = {
-        "version": "realizer-v20",
+        "posture": "enforce",
         "realized_columns": 5,
-        "decoys_added": 70,
+        "fallback_records": 2,
+        "decoy_records": 70,
+        "dropped_cases": 0,
+        "rx_discounted": 7,
     }
     breakdown = public_dueling_breakdown(
         bench_version=20, dueling=raw, gate_evidence=priced_gate_evidence()

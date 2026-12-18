@@ -345,24 +345,20 @@ def dueling_composite_stderr(
 
 
 class DuelingRealizationDetails(BaseModel):
-    """Bench >= 20 seeded realization and semantic-decoy metadata on a slice."""
+    """Bench >= 20 seeded realization and semantic-decoy metadata on a slice.
+
+    Mirrors ``protocol.DuelingRealizationDetails`` in ``research/dittobench-datagen``.
+    """
 
     model_config = ConfigDict(extra="ignore", frozen=True, allow_inf_nan=False)
 
-    version: Annotated[str, Field(pattern=_IDENT_PATTERN)]
+    posture: Annotated[str, Field(pattern=_IDENT_PATTERN)]
     model: str | None = Field(default=None, exclude_if=lambda value: not value)
-    realized_columns: Annotated[int, Field(ge=0)] = Field(
-        default=0, exclude_if=lambda value: value == 0
-    )
-    decoys_added: Annotated[int, Field(ge=0)] = Field(
-        default=0, exclude_if=lambda value: value == 0
-    )
-    dropped_cases: Annotated[int, Field(ge=0)] = Field(
-        default=0, exclude_if=lambda value: value == 0
-    )
-    fallback_rate: Annotated[float, Field(ge=0, le=1)] = Field(
-        default=0.0, exclude_if=lambda value: value == 0.0
-    )
+    realized_columns: Annotated[int, Field(ge=0)]
+    fallback_records: Annotated[int, Field(ge=0)]
+    decoy_records: Annotated[int, Field(ge=0)]
+    dropped_cases: Annotated[int, Field(ge=0)]
+    rx_discounted: Annotated[int, Field(ge=0)]
 
 
 class DuelingReport(BaseModel):

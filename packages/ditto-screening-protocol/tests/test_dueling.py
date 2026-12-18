@@ -295,9 +295,13 @@ def test_v20_realized_report_and_rx_bounds() -> None:
         )
     v20 = _v19_report(
         realization={
-            "version": "realizer-v20",
+            "posture": "enforce",
+            "model": "claude-haiku-4-5",
             "realized_columns": 5,
-            "decoys_added": 10,
+            "fallback_records": 3,
+            "decoy_records": 10,
+            "dropped_cases": 0,
+            "rx_discounted": 1,
         }
     )
     v20["columns"][1] = {
@@ -308,9 +312,10 @@ def test_v20_realized_report_and_rx_bounds() -> None:
     report = DuelingReport.model_validate(v20)
     report.check_bench_version(20)
     assert isinstance(report.realization, DuelingRealizationDetails)
-    assert report.realization.version == "realizer-v20"
+    assert report.realization.posture == "enforce"
+    assert report.realization.model == "claude-haiku-4-5"
     dumped = report.model_dump(mode="json")
-    assert dumped["realization"]["decoys_added"] == 10
+    assert dumped["realization"] == v20["realization"]
     assert dumped["columns"][1]["rx_weight_sum"] == 1.25
     assert "rx_weight_sum" not in dumped["columns"][0]
 

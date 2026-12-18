@@ -452,4 +452,11 @@ func TestDecoyMatchesEquivalentMoneySurfaceForm(t *testing.T) {
 	if !strings.Contains(decoyPrompt, renamedEntity) {
 		t.Fatalf("decoy corrupted unrelated entity slot %q: %q", renamedEntity, decoyPrompt)
 	}
+	// An unrelated grouped quantity ("162,000") must NOT match minor-unit gold "162000".
+	if slotMatchesGold("162,000", p.Cases[0], out.Cases[0], rename) {
+		t.Fatal("slotMatchesGold matched grouped unrelated quantity 162,000 against minor-unit gold 162000")
+	}
+	if !slotMatchesGold("$1,620.00", p.Cases[0], out.Cases[0], rename) || !slotMatchesGold("1,620", p.Cases[0], out.Cases[0], rename) {
+		t.Fatal("slotMatchesGold should still match equivalent major-unit forms $1,620.00 and 1,620")
+	}
 }
