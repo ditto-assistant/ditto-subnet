@@ -184,11 +184,13 @@ func ProfileForVersion(runSize string, benchVersion int) (Profile, bool) {
 		// v17 inherits v16's dataset profile unchanged; its own contract
 		// change is the priced-cost-v2 scoring curve in the scorer.
 		profiles = profilesV16
-	case protocol.BenchVersionV18, protocol.BenchVersionV19:
+	case protocol.BenchVersionV18, protocol.BenchVersionV19, protocol.BenchVersionV20:
 		// v18 keeps the dueling run size and moves memory slots between
 		// families (gen/v18_envelope.go); only the full isolation quota moves.
 		// v19 keeps v18's run size; its changes are in what the memory half
 		// asks and how it words it, not in scale.
+		// v20 keeps v19's run size while adding eight Top-5 breaker slots
+		// (gen/v20_envelope.go) and scorer-side slice realization + decoys.
 		profiles = profilesV18
 	default:
 		return Profile{}, false

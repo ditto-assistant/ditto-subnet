@@ -1425,6 +1425,120 @@
       "datagen_qualifier": 1,
       "composite": 1,
       "composite_stderr": 0
+    },
+    {
+      "name": "v20 rx-weighted unmasked",
+      "bench_version": 20,
+      "datagen_raw": 0.88,
+      "datagen_gate": 1,
+      "datagen_stderr": 0.024,
+      "columns": [
+        {
+          "column_id": "c3",
+          "owner_key": "coldkey:o3",
+          "n": 7,
+          "sum": 3.2750000000000004,
+          "sum_sq": 2.6149999999999998,
+          "substituted": false,
+          "rx_weight_sum": 5.5
+        },
+        {
+          "column_id": "c0",
+          "owner_key": "coldkey:o1",
+          "n": 8,
+          "sum": 5.55,
+          "sum_sq": 4.7725,
+          "substituted": false
+        },
+        {
+          "column_id": "c1",
+          "owner_key": "coldkey:o2",
+          "n": 6,
+          "sum": 2.1,
+          "sum_sq": 1.7800000000000002,
+          "substituted": false,
+          "rx_weight_sum": 3.75
+        },
+        {
+          "column_id": "c2",
+          "owner_key": "coldkey:o2",
+          "n": 3,
+          "sum": 2.55,
+          "sum_sq": 2.1875,
+          "substituted": false
+        },
+        {
+          "column_id": "c4",
+          "owner_key": "",
+          "n": 6,
+          "sum": 4.2,
+          "sum_sq": 3.025,
+          "substituted": false
+        }
+      ],
+      "mask": [],
+      "column_weight": 0.15,
+      "datagen_qualifier": 1,
+      "composite": 0.7298806818181818,
+      "composite_stderr": 0.041513893758151676
+    },
+    {
+      "name": "v20 rx-weighted self-mask",
+      "bench_version": 20,
+      "datagen_raw": 0.72,
+      "datagen_gate": 0.95,
+      "datagen_stderr": 0.028,
+      "columns": [
+        {
+          "column_id": "c3",
+          "owner_key": "coldkey:o3",
+          "n": 7,
+          "sum": 3.2750000000000004,
+          "sum_sq": 2.6149999999999998,
+          "substituted": false,
+          "rx_weight_sum": 5.5
+        },
+        {
+          "column_id": "c0",
+          "owner_key": "coldkey:o1",
+          "n": 8,
+          "sum": 5.55,
+          "sum_sq": 4.7725,
+          "substituted": false
+        },
+        {
+          "column_id": "c1",
+          "owner_key": "coldkey:o2",
+          "n": 6,
+          "sum": 2.1,
+          "sum_sq": 1.7800000000000002,
+          "substituted": false,
+          "rx_weight_sum": 3.75
+        },
+        {
+          "column_id": "c2",
+          "owner_key": "coldkey:o2",
+          "n": 3,
+          "sum": 2.55,
+          "sum_sq": 2.1875,
+          "substituted": false
+        },
+        {
+          "column_id": "c4",
+          "owner_key": "",
+          "n": 6,
+          "sum": 4.2,
+          "sum_sq": 3.025,
+          "substituted": false
+        }
+      ],
+      "mask": [
+        "coldkey:o1"
+      ],
+      "column_weight": 0.15,
+      "datagen_qualifier": 0.8999999999999999,
+      "composite": 0.5932145454545454,
+      "composite_stderr": 0.03247111264028599
     }
   ]
 }

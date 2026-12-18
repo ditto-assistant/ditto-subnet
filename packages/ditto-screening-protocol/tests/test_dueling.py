@@ -19,11 +19,17 @@ from pydantic import ValidationError
 from ditto_screening_protocol.dueling import (
     DUELING_HELD_OUT_MIN_BENCH_VERSION,
     DUELING_MIN_BENCH_VERSION,
+    DUELING_REALIZED_MIN_BENCH_VERSION,
     DuelingColumnAggregate,
     DuelingColumnPin,
+    DuelingRealizationDetails,
     DuelingReport,
+    DuelingWeighting,
+    dueling_composite,
+    dueling_composite_stderr,
     dueling_datagen_qualifier,
     is_dueling_bench_version,
+    is_realized_bench_version,
     season_commitment,
     season_seed,
     slice_seed,
@@ -257,6 +263,63 @@ _SCORER_TESTDATA = (
 )
 
 
+def test_dueling_composite_vectors() -> None:
+    vectors = _load("dueling_composite_vectors.json")["composites"]
+    assert vectors
+    assert any(v.get("bench_version") == 20 for v in vectors)
+    for v in vectors:
+        bench_version = v.get("bench_version") or DUELING_MIN_BENCH_VERSION
+        weighting = DuelingWeighting.for_version(bench_version, v["datagen_raw"])
+        cols = [DuelingColumnAggregate.model_validate(c) for c in (v["columns"] or ())]
+        mask = frozenset(v.get("mask") or ())
+        got_comp = dueling_composite(
+            weighting, v["datagen_raw"], v["datagen_gate"], cols, mask
+        )
+        got_se = dueling_composite_stderr(
+            weighting, v["datagen_stderr"], v["datagen_gate"], cols, mask
+        )
+        assert _bits(got_comp) == _bits(v["composite"]), v["name"]
+        assert _bits(got_se) == _bits(v["composite_stderr"]), v["name"]
+
+
+def test_v20_realized_report_and_rx_bounds() -> None:
+    assert not is_realized_bench_version(DUELING_REALIZED_MIN_BENCH_VERSION - 1)
+    assert is_realized_bench_version(DUELING_REALIZED_MIN_BENCH_VERSION)
+    with pytest.raises(ValidationError):
+        DuelingColumnAggregate(
+            column_id="c0", owner_key="", n=2, sum=1.0, sum_sq=1.0, rx_weight_sum=2.5
+        )
+    with pytest.raises(ValidationError):
+        DuelingColumnAggregate(
+            column_id="c0", owner_key="", n=0, sum=0.0, sum_sq=0.0, rx_weight_sum=0.25
+        )
+    v20 = _v19_report(
+        realization={
+            "posture": "enforce",
+            "model": "claude-haiku-4-5",
+            "realized_columns": 5,
+            "fallback_records": 3,
+            "decoy_records": 10,
+            "dropped_cases": 0,
+            "rx_discounted": 1,
+        }
+    )
+    v20["columns"][1] = {
+        **v20["columns"][1],
+        "rx_weight_sum": 1.25,
+        "rx_discounted": 1,
+    }
+    report = DuelingReport.model_validate(v20)
+    report.check_bench_version(20)
+    assert isinstance(report.realization, DuelingRealizationDetails)
+    assert report.realization.posture == "enforce"
+    assert report.realization.model == "claude-haiku-4-5"
+    dumped = report.model_dump(mode="json")
+    assert dumped["realization"] == v20["realization"]
+    assert dumped["columns"][1]["rx_weight_sum"] == 1.25
+    assert "rx_weight_sum" not in dumped["columns"][0]
+
+
 @pytest.mark.parametrize(
     ("golden_name", "bench_version"),
     [("dueling_report_golden.json", 16), ("dueling_report_golden_v19.json", 19)],
@@ -272,11 +335,16 @@ def test_scorer_report_golden_round_trips(golden_name: str, bench_version: int) 
     golden = json.loads((_SCORER_TESTDATA / golden_name).read_text())
     details = golden["details"]
     fields = set(DuelingReport.model_fields)
+    fields.discard("realization")
     if bench_version < DUELING_HELD_OUT_MIN_BENCH_VERSION:
         fields.discard("datagen_qualifier")
     assert set(details) == fields
+    col_fields = set(DuelingColumnAggregate.model_fields) - {
+        "rx_weight_sum",
+        "rx_discounted",
+    }
     for column in details["columns"]:
-        assert set(column) == set(DuelingColumnAggregate.model_fields)
+        assert set(column) == col_fields
     report = DuelingReport.model_validate(details)
     report.check_bench_version(bench_version)
     assert report.model_dump(mode="json") == details

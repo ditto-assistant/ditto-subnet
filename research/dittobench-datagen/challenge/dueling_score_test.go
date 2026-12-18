@@ -63,6 +63,32 @@ func agg(id, owner string, scores ...float64) DuelingColumnAggregate {
 	return a
 }
 
+func aggRx(id, owner string, rxWeights []float64, scores ...float64) DuelingColumnAggregate {
+	a := DuelingColumnAggregate{ColumnID: id, OwnerKey: owner, N: len(scores)}
+	for i, s := range scores {
+		w := 1.0
+		if i < len(rxWeights) {
+			w = rxWeights[i]
+		}
+		a.Sum += w * s
+		a.SumSq += w * float64(s*s)
+		a.RxWeightSum += w
+	}
+	return a
+}
+
+// duelingSliceV20Rx mirrors duelingSlice with two columns discounted by red-team
+// rx weights (0.25 on cases solved by the public-source red team).
+func duelingSliceV20Rx() []DuelingColumnAggregate {
+	return []DuelingColumnAggregate{
+		aggRx("c3", "coldkey:o3", []float64{0.25, 0.25, 1, 1, 1, 1, 1}, 0.3, 0.6, 0.9, 1, 0, 0.45, 0.7),
+		agg("c0", "coldkey:o1", 1, 0.5, 0.25, 1, 1, 0.8, 0.9, 0.1),
+		aggRx("c1", "coldkey:o2", []float64{0.25, 0.25, 0.25, 1, 1, 1}, 0.2, 0.4, 0.6, 0.8, 1, 0),
+		agg("c2", "coldkey:o2", 0.95, 0.85, 0.75),
+		agg("c4", "", 0.6, 0.7, 0.8, 0.9, 0.55, 0.65),
+	}
+}
+
 // duelingSlice is a slice of five columns: three miner owners (o1 holds two
 // columns only in the pair tests), and the public default on c4.
 func duelingSlice() []DuelingColumnAggregate {
@@ -129,6 +155,9 @@ func buildDuelingCompositeVectors() DuelingCompositeVectors {
 			agg("c0", "coldkey:o1", 1, 1), agg("c1", "coldkey:o2", 1, 1), agg("c2", "coldkey:o3", 1, 1),
 			agg("c3", "coldkey:o4", 1, 1), agg("c4", "", 1, 1),
 		}, []string{"coldkey:o4"}},
+		// Bench 20: keeps v19's composite weighting and adds per-case rx weights.
+		{"v20 rx-weighted unmasked", protocol.BenchVersionV20, 0.88, 1, 0.024, duelingSliceV20Rx(), nil},
+		{"v20 rx-weighted self-mask", protocol.BenchVersionV20, 0.72, 0.95, 0.028, duelingSliceV20Rx(), []string{"coldkey:o1"}},
 	}
 	var out DuelingCompositeVectors
 	for _, v := range inputs {
@@ -247,5 +276,20 @@ func TestCheckDuelingColumns(t *testing.T) {
 	neg[2].N = -1
 	if CheckDuelingColumns(neg) == nil {
 		t.Fatal("a negative count must be refused")
+	}
+	rxOver := duelingSlice()
+	rxOver[0].RxWeightSum = float64(rxOver[0].N) + 0.5
+	if CheckDuelingColumns(rxOver) == nil {
+		t.Fatal("rx_weight_sum exceeding n must be refused")
+	}
+	rxNeg := duelingSlice()
+	rxNeg[0].RxWeightSum = -0.25
+	if CheckDuelingColumns(rxNeg) == nil {
+		t.Fatal("negative rx_weight_sum must be refused")
+	}
+	rxEmpty := duelingSlice()
+	rxEmpty[0] = DuelingColumnAggregate{ColumnID: "c3", OwnerKey: "coldkey:o3", RxWeightSum: 0.25}
+	if CheckDuelingColumns(rxEmpty) == nil {
+		t.Fatal("nonzero rx_weight_sum on an empty column must be refused")
 	}
 }

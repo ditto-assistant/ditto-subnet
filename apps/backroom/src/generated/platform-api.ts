@@ -28273,6 +28273,16 @@ export interface components {
             n: number;
             /** Owner Key */
             owner_key: string;
+            /**
+             * Rx Discounted
+             * @default 0
+             */
+            rx_discounted: number;
+            /**
+             * Rx Weight Sum
+             * @default 0
+             */
+            rx_weight_sum: number;
             /** Submission Id */
             submission_id?: string | null;
             /**
@@ -28307,6 +28317,28 @@ export interface components {
             submission_id: string;
         };
         /**
+         * DuelingRealizationDetails
+         * @description Bench >= 20 seeded realization and semantic-decoy metadata on a slice.
+         *
+         *     Mirrors ``protocol.DuelingRealizationDetails`` in ``research/dittobench-datagen``.
+         */
+        DuelingRealizationDetails: {
+            /** Decoy Records */
+            decoy_records: number;
+            /** Dropped Cases */
+            dropped_cases: number;
+            /** Fallback Records */
+            fallback_records: number;
+            /** Model */
+            model?: string | null;
+            /** Posture */
+            posture: string;
+            /** Realized Columns */
+            realized_columns: number;
+            /** Rx Discounted */
+            rx_discounted: number;
+        };
+        /**
          * DuelingReport
          * @description The ``details.dueling`` block of a bench >= 16 score report.
          *
@@ -28333,6 +28365,7 @@ export interface components {
             datagen_raw: number;
             /** Owner Key */
             owner_key: string;
+            realization?: components["schemas"]["DuelingRealizationDetails"] | null;
             /** Season Id */
             season_id: string;
             /** Season Index */

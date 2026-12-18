@@ -151,6 +151,30 @@ def test_v19_breakdown_applies_the_datagen_qualifier() -> None:
     assert high.composite == pytest.approx(0.79832 * (0.4 * 0.9 + 0.345))
 
 
+def test_v20_breakdown_recomputes_rx_weighted_column_means_exactly() -> None:
+    raw = v19_dueling_report(datagen_raw=0.9)
+    raw["columns"] = [dict(c) for c in raw["columns"]]
+    # c0 has 7 discounted cases (weight 0.25) and 28 full cases
+    # -> rx_weight_sum = 29.75.
+    raw["columns"][0]["rx_weight_sum"] = 29.75
+    raw["columns"][0]["rx_discounted"] = 7
+    raw["columns"][0]["sum"] = 23.8  # mean = 23.8 / 29.75 = 0.8
+    raw["realization"] = {
+        "posture": "enforce",
+        "realized_columns": 5,
+        "fallback_records": 2,
+        "decoy_records": 70,
+        "dropped_cases": 0,
+        "rx_discounted": 7,
+    }
+    breakdown = public_dueling_breakdown(
+        bench_version=20, dueling=raw, gate_evidence=priced_gate_evidence()
+    )
+    assert breakdown is not None
+    assert breakdown.columns[0].mean == pytest.approx(0.8)
+    assert breakdown.composite == DuelingReport.model_validate(raw).self_composite()
+
+
 def _with_memory_factor(*, applied_bps: int | None) -> dict[str, Any]:
     evidence = priced_gate_evidence()
     evidence["memory_factor"] = {

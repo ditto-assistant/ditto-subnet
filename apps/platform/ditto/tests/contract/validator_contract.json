@@ -1834,6 +1834,16 @@
             "maxLength": 256,
             "type": "string"
           },
+          "rx_discounted": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_weight_sum": {
+            "default": 0.0,
+            "minimum": 0,
+            "type": "number"
+          },
           "submission_id": {
             "anyOf": [
               {
@@ -1864,6 +1874,54 @@
           "n",
           "sum",
           "sum_sq"
+        ],
+        "type": "object"
+      },
+      "DuelingRealizationDetails": {
+        "properties": {
+          "decoy_records": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dropped_cases": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fallback_records": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "posture": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+            "type": "string"
+          },
+          "realized_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_discounted": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "posture",
+          "realized_columns",
+          "fallback_records",
+          "decoy_records",
+          "dropped_cases",
+          "rx_discounted"
         ],
         "type": "object"
       },
@@ -1910,6 +1968,17 @@
           "owner_key": {
             "maxLength": 256,
             "type": "string"
+          },
+          "realization": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DuelingRealizationDetails"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "season_id": {
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
@@ -4268,6 +4337,16 @@
             "maxLength": 256,
             "type": "string"
           },
+          "rx_discounted": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_weight_sum": {
+            "default": 0.0,
+            "minimum": 0,
+            "type": "number"
+          },
           "submission_id": {
             "anyOf": [
               {
@@ -4298,6 +4377,54 @@
           "n",
           "sum",
           "sum_sq"
+        ],
+        "type": "object"
+      },
+      "DuelingRealizationDetails": {
+        "properties": {
+          "decoy_records": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dropped_cases": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fallback_records": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "posture": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+            "type": "string"
+          },
+          "realized_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_discounted": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "posture",
+          "realized_columns",
+          "fallback_records",
+          "decoy_records",
+          "dropped_cases",
+          "rx_discounted"
         ],
         "type": "object"
       },
@@ -4344,6 +4471,17 @@
           "owner_key": {
             "maxLength": 256,
             "type": "string"
+          },
+          "realization": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DuelingRealizationDetails"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "season_id": {
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",

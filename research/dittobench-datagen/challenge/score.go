@@ -53,6 +53,11 @@ type ScoreParams struct {
 	// attested case stays unsolved, so scores are byte-identical to the
 	// original contract. Platform serves its own operator default.
 	FrontierWeight float64 `json:"frontier_weight,omitempty"`
+	// RxSolvedWeight is the bench >= 20 generator credit multiplier for a case
+	// that the generator's automated red-team extractor still solved after
+	// realization (ScoreInput.RedTeamSolvedCases). Zero, the pre-v20 default,
+	// leaves credit untouched so v13..v19 scores are byte-identical.
+	RxSolvedWeight float64 `json:"rx_solved_weight,omitempty"`
 }
 
 // DefaultScoreParams are the shipped v1 values.
@@ -81,6 +86,8 @@ func (p ScoreParams) Validate() error {
 		return fmt.Errorf("target_cases must be in %d..%d", MinCases, MaxCases)
 	case !(p.FrontierWeight >= 0 && p.FrontierWeight <= 1):
 		return errors.New("frontier_weight must be in [0, 1]")
+	case !(p.RxSolvedWeight >= 0 && p.RxSolvedWeight <= 1):
+		return errors.New("rx_solved_weight must be in [0, 1]")
 	}
 	return nil
 }
@@ -124,6 +131,11 @@ type ScoreInput struct {
 	// only applies them, so scoring stays a pure function of (cases, panel,
 	// attestations, params).
 	FrontierCases []CaseRef `json:"frontier_cases,omitempty"`
+	// RedTeamSolvedCases are cases the automated red-team baseline solved on
+	// the realized pack (bench >= 20). When params.RxSolvedWeight > 0, each
+	// matching (case_id, fingerprint) has its generator credit multiplied by
+	// params.RxSolvedWeight.
+	RedTeamSolvedCases []CaseRef `json:"red_team_solved_cases,omitempty"`
 }
 
 // CaseVerdict is the judged outcome of one pack case.
@@ -136,6 +148,7 @@ type CaseVerdict struct {
 	SolverOwners   int     `json:"solver_owners"`
 	MeanScore      float64 `json:"mean_score"`
 	ChampionFailed bool    `json:"champion_failed"`
+	RxDiscounted   bool    `json:"rx_discounted,omitempty"`
 	Credit         float64 `json:"credit"`
 }
 
@@ -250,6 +263,10 @@ func ScoreCases(cases []CaseRef, in ScoreInput, params ScoreParams) (PackScore, 
 	for _, ref := range in.FrontierCases {
 		attested[ref] = true
 	}
+	redTeamSolved := map[CaseRef]bool{}
+	for _, ref := range in.RedTeamSolvedCases {
+		redTeamSolved[ref] = true
+	}
 
 	out := PackScore{Status: PackScored, Cases: make([]CaseVerdict, 0, len(cases))}
 	for _, c := range cases {
@@ -298,6 +315,10 @@ func ScoreCases(cases []CaseRef, in ScoreInput, params ScoreParams) (PackScore, 
 				cv.Credit *= 1 + params.ChampionBonus
 			}
 			cv.Credit *= params.FrontierWeight
+			if params.RxSolvedWeight > 0 && redTeamSolved[c] {
+				cv.RxDiscounted = true
+				cv.Credit *= params.RxSolvedWeight
+			}
 			out.RawCredit += cv.Credit
 		case cv.SolverOwners < params.MinSolverOwners:
 			cv.Status = CaseUnsolved
@@ -311,6 +332,10 @@ func ScoreCases(cases []CaseRef, in ScoreInput, params ScoreParams) (PackScore, 
 			cv.Credit = 1 - cv.MeanScore
 			if cv.ChampionFailed {
 				cv.Credit *= 1 + params.ChampionBonus
+			}
+			if params.RxSolvedWeight > 0 && redTeamSolved[c] {
+				cv.RxDiscounted = true
+				cv.Credit *= params.RxSolvedWeight
 			}
 			out.RawCredit += cv.Credit
 		}
