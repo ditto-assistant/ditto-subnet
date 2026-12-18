@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12, <3.14"
 resolution-markers = [
     "extra != 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu'",
@@ -23,7 +23,7 @@ dependencies = [
     { name = "psutil" },
     { name = "pyyaml" },
     { name = "safetensors" },
-    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
     { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/62/dd/14c28a3918ae4d3e40d87e2edcb8737731e52c57f28f0980bb780f50dad6/accelerate-1.16.0.tar.gz", hash = "sha256:43c446b9affb145220946a63fe32e14e968fcfca645d25b5f1f3fdbc375657ae", size = 424969, upload-time = "2026-11-16T21:00:38.494Z" }
@@ -85,7 +85,7 @@ name = "cuda-bindings"
 version = "13.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cuda-pathfinder", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "cuda-pathfinder", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b9/a6/13d14600381bdbfe55dfc35564e4bf4a208f169ee9f6cbeb356564268aff/cuda_bindings-13.5.0-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:40eadfad6ae1554f8c1aa456620a85a49a275fc902f2c6dd93ee8c488b2c5e9f", size = 7354398, upload-time = "2026-11-05T12:06:03.542Z" },
@@ -116,40 +116,40 @@ wheels = [
 
 [package.optional-dependencies]
 cublas = [
-    { name = "nvidia-cublas", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "nvidia-cuda-nvrtc", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cublas", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cuda-nvrtc", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
 ]
 cudart = [
-    { name = "nvidia-cuda-runtime", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cuda-runtime", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
 ]
 cufft = [
-    { name = "nvidia-cufft", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cufft", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
 ]
 cufile = [
-    { name = "nvidia-cufile", marker = "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'aarch64' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (platform_machine == 'x86_64' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform != 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cufile", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
 ]
 cupti = [
-    { name = "nvidia-cuda-cupti", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cuda-cupti", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
 ]
 cusolver = [
-    { name = "nvidia-cublas", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "nvidia-cusolver", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "nvidia-cusparse", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cublas", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cusolver", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cusparse", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
 ]
 cusparse = [
-    { name = "nvidia-cusparse", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cusparse", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
 ]
 nvjitlink = [
-    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
 ]
 nvrtc = [
-    { name = "nvidia-cuda-nvrtc", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-cuda-nvrtc", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
 ]
 nvtx = [
-    { name = "nvidia-nvtx", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu') or (sys_platform == 'win32' and extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "nvidia-nvtx", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
 ]
 
 [[package]]
@@ -180,20 +180,20 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "huggingface-hub", specifier = "==2.3.0" },
-    { name = "peft", specifier = "==0.21.2" },
+    { name = "huggingface-hub", specifier = "==2.7.0" },
+    { name = "peft", specifier = "==0.22.0" },
     { name = "safetensors", specifier = "==0.8.0" },
     { name = "torch", marker = "sys_platform == 'linux' and extra == 'cpu'", specifier = "==2.15.0", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "ditto-cpm-scorer", extra = "cpu" } },
     { name = "torch", marker = "sys_platform != 'linux' and extra == 'cpu'", specifier = "==2.15.0" },
     { name = "torch", marker = "extra == 'gpu'", specifier = "==2.15.0" },
-    { name = "transformers", specifier = "==5.22.2" },
+    { name = "transformers", specifier = "==5.27.0" },
 ]
 provides-extras = ["cpu", "gpu"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "pytest", specifier = "==9.0.3" },
-    { name = "ruff", specifier = "==0.15.13" },
+    { name = "pytest", specifier = "==9.2.0" },
+    { name = "ruff", specifier = "==0.17.7" },
 ]
 
 [[package]]
@@ -257,12 +257,12 @@ name = "httpx2"
 version = "2.16.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", marker = "sys_platform != 'emscripten' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "httpcore2", marker = "sys_platform != 'emscripten' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "httpx2-jsfetch", marker = "sys_platform == 'emscripten' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "anyio", marker = "sys_platform != 'emscripten'" },
+    { name = "httpcore2", marker = "sys_platform != 'emscripten'" },
+    { name = "httpx2-jsfetch", marker = "sys_platform == 'emscripten'" },
     { name = "idna" },
-    { name = "truststore", marker = "sys_platform != 'emscripten' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "truststore", marker = "sys_platform != 'emscripten'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/1c/77/6515121dc5ac3c743ad1bff5afe635bcd1a3f23cc40db3c5c89f7d02917d/httpx2-2.16.2.tar.gz", hash = "sha256:748b615678f07d8e3b183efe81ad13b655ca88bfc56ce4589219b2d442860574", size = 103370, upload-time = "2026-11-16T10:12:20.49Z" }
 wheels = [
@@ -280,22 +280,22 @@ wheels = [
 
 [[package]]
 name = "huggingface-hub"
-version = "2.3.0"
+version = "2.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
     { name = "filelock" },
     { name = "fsspec" },
-    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'ARM64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'ARM64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64'" },
     { name = "httpx2" },
     { name = "packaging" },
     { name = "pyyaml" },
     { name = "tqdm" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/46/dd/585639d95f6a987c0bdfb9045f050f4ad67240775644ba7a4fdc5aca3a3b/huggingface_hub-2.3.0.tar.gz", hash = "sha256:0b783b37f200f1d25bef2344a997c7d410f4437fbe9d8fd965f958e75cec7aef", size = 1063410, upload-time = "2026-10-23T08:52:06.594Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/fa/32/78e91fba3951e7676f285427272cd78b1e72efbd40796ee75e549c9a9568/huggingface_hub-2.7.0.tar.gz", hash = "sha256:b26eb4d291078cb7dfa29f7673e58c9656e2f6cdefb6af7ea409b2e372e52e4c", size = 1092951, upload-time = "2026-12-10T14:11:04.105Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c7/89/5f6ef1162d0323f167b6baab04d1b4bd6a946161a8af6d86f622d9d79aa1/huggingface_hub-2.3.0-py3-none-any.whl", hash = "sha256:5da369600233568a126eb5578754935b2add9446b42d9e2fc0927d56840ac1a5", size = 855161, upload-time = "2026-10-23T08:52:04.78Z" },
+    { url = "https://files.pythonhosted.org/packages/e7/1d/f38f1969e053cca5392d8dd6582f945df1d8a11ea32e9364a337c0c859aa/huggingface_hub-2.7.0-py3-none-any.whl", hash = "sha256:25ba03433b07d6283d9e2e44dec70dc81995018c2800d72653dcb2ec2a2f8ad6", size = 869962, upload-time = "2026-12-10T14:11:02.341Z" },
 ]
 
 [[package]]
@@ -326,6 +326,52 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/df/bf/f7da0350254c0ed7c72f3e33cef02e048281fec7ecec5f032d4aac52226b/jinja2-3.1.6.tar.gz", hash = "sha256:0137fb05990d35f1275a587e9aee6d56da821fc83491a0fb838183be43f66d6d", size = 245115, upload-time = "2025-03-05T20:05:02.478Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/62/a1/3d680cbfd5f4b8f15abc1d571870c5fc3e594bb582bc3b64ea099db13e56/jinja2-3.1.6-py3-none-any.whl", hash = "sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67", size = 134899, upload-time = "2025-03-05T20:05:00.369Z" },
+]
+
+[[package]]
+name = "kernels"
+version = "0.19.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "huggingface-hub" },
+    { name = "packaging" },
+    { name = "pyyaml" },
+    { name = "tomlkit" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/4c/c4/c9b67aa50f759ff892011f03b5fbf8f277b253fc206b79e212961783a57b/kernels-0.19.3.tar.gz", hash = "sha256:44afa1845a95e9ecd4d85dc755a8b22a5d50fe14f329467686e76d6f64a6c3b5", size = 469113, upload-time = "2026-12-16T09:28:42.672Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9a/8e/3eff589258fe9e7aace7c9ebde87b1de3c7760f78b83be87ef9ed7f9d7e9/kernels-0.19.3-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:043113ff6252835919539dcdcf4e95e9c7bf93af3ed4bf0f4c3ec926fa2262fc", size = 2503353, upload-time = "2026-12-16T09:27:18.825Z" },
+    { url = "https://files.pythonhosted.org/packages/28/7c/0dde179082c3e9ebb5b6fb12bdf2542686477859c0fb8614c40edbe97cd6/kernels-0.19.3-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:8f2bcbc0bae608f8b768fbccf95c5ecdb083c13fc5146a83d3df6f2a08048b38", size = 2283067, upload-time = "2026-12-16T09:27:20.583Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/b6/d57b766c0a5caf40ce3661c35e4f4723cb0a6cf32cae258d96bc36a73774/kernels-0.19.3-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:72a9a2356860d5b18aebbce2a883361b3298655451b628043dbc1206a4e0fc17", size = 2233083, upload-time = "2026-12-16T09:27:21.983Z" },
+    { url = "https://files.pythonhosted.org/packages/68/5c/920b8a93765801b4c3f64c44b52cac21f1a73eceb39179c8bb889f01d588/kernels-0.19.3-cp310-abi3-manylinux2014_armv7l.manylinux_2_17_armv7l.whl", hash = "sha256:4fbfdb9e5bcb63358e65175bfbbc61f667d2d1cca1da5cdaac55ea6bc3359539", size = 2191912, upload-time = "2026-12-16T09:27:23.298Z" },
+    { url = "https://files.pythonhosted.org/packages/80/e6/871656fb5d34a13cad8b09c2647e32006572132cf142138595180cd0b428/kernels-0.19.3-cp310-abi3-manylinux2014_ppc64le.manylinux_2_17_ppc64le.whl", hash = "sha256:8ef488318fbf91e77e48615327d079a7ee4f0be4575330fc1d001ea6df93339d", size = 9203671, upload-time = "2026-12-16T09:27:25.047Z" },
+    { url = "https://files.pythonhosted.org/packages/10/bd/843000c110550b461df3699af9e79bbfdabbe78a54ed220e02a67bb9743b/kernels-0.19.3-cp310-abi3-manylinux2014_s390x.manylinux_2_17_s390x.whl", hash = "sha256:0c84214a1f0fd9ba5cb270c3a8a0afb6f22cd67089d273459efeb6d7a38deeb9", size = 2375443, upload-time = "2026-12-16T09:27:28.01Z" },
+    { url = "https://files.pythonhosted.org/packages/4f/25/0e21b3a89b1e15ebd2e4fa8e12eeb5051ea1209aae54a6f98cf4532a185a/kernels-0.19.3-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:487f8cd383ad3f17a21cb3f30872f02d84a37a27fc8eef7cbfabe5cbca65f17a", size = 2409715, upload-time = "2026-12-16T09:27:29.368Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/17/07bd37498ff7d903dbf9a8c7655424deb3acb57e564fe4ca69c08a2e57c3/kernels-0.19.3-cp310-abi3-musllinux_1_2_armv7l.whl", hash = "sha256:7155e136029a8819263ad29d4cd28388cba77f20b6be85048c1a04effc557a32", size = 2464709, upload-time = "2026-12-16T09:27:30.733Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/2c/346a935746bfe07ff59e99711f6e20bf7d0df48309d8d39a41dbfda37c20/kernels-0.19.3-cp310-abi3-musllinux_1_2_i686.whl", hash = "sha256:148112c02914593c36a82287c4fe508b680dcae91f0c4c88915814018656386d", size = 2524861, upload-time = "2026-12-16T09:27:32.602Z" },
+    { url = "https://files.pythonhosted.org/packages/cc/5e/2f34bf9a38ab1e760cda9008540791408600839bf0c6fbad982e5dc1989c/kernels-0.19.3-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:b924c95d7b6b5ddabe20f59ecd3a9bd68fc736efdfe532d98a780bbed4e218a7", size = 2515502, upload-time = "2026-12-16T09:27:34.162Z" },
+    { url = "https://files.pythonhosted.org/packages/a4/4f/b6dd26c733f85f10cf4f02ac9cce020b2dfac5b7fc4b218d4a13fa2c0d52/kernels-0.19.3-cp310-abi3-win32.whl", hash = "sha256:6ca8947b8aca6fd2b4da0f30c618a5e141d46271ce69a4cfb6831be095c45472", size = 2170461, upload-time = "2026-12-16T09:27:35.625Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/0d/88af01c2aea70527e33cce1a24d19288eeae7f120a8f2b4afc4d1c4f03b4/kernels-0.19.3-cp310-abi3-win_amd64.whl", hash = "sha256:40d7cbfbd4f5a7de3c1f8dabcdabc78696cd5a11852ab8d71453a18524f41b2f", size = 2605523, upload-time = "2026-12-16T09:27:37.249Z" },
+    { url = "https://files.pythonhosted.org/packages/f2/bd/cb3a6e7dd53a3bfa6d3a100e15ff51439db45de0e33cb320d413753f88c8/kernels-0.19.3-cp310-abi3-win_arm64.whl", hash = "sha256:8c58d28eb66ae10a48e86e388199a87747ef3653d70c24c9d032f28bf796560b", size = 2553240, upload-time = "2026-12-16T09:27:38.766Z" },
+    { url = "https://files.pythonhosted.org/packages/3c/b4/ab417e2f50ca8fbf258058e011ff21e064ade52ce2292a7fde6847ca7546/kernels-0.19.3-cp312-cp312-manylinux1_i686.manylinux_2_5_i686.whl", hash = "sha256:f77a4ec1a4d7218492faeb9271e2be1c79c0e803cd8a1428cadfe1827e150b21", size = 2403618, upload-time = "2026-12-16T09:27:46.517Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/de/508de106e3c502b854a7150c1cbd4be201ee0f4fdf5a03cfa716256dd3a3/kernels-0.19.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:93e947f89d41afb366e51578def8bc992ee8acb053e47ca4dd7199656037b40e", size = 2672287, upload-time = "2026-12-16T09:27:48.01Z" },
+    { url = "https://files.pythonhosted.org/packages/dd/9f/fbd1276ac5afb74091d6458d318b414e7604f123520dc1fc4f8a307050c3/kernels-0.19.3-cp313-cp313-manylinux1_i686.manylinux_2_5_i686.whl", hash = "sha256:83915ae8927fa6025c0e01c7d043110da95ce48e30245dada0e2b4a04e7fae94", size = 2403619, upload-time = "2026-12-16T09:27:49.5Z" },
+    { url = "https://files.pythonhosted.org/packages/2e/1d/e8f7356d56e47bd9ed68392527ad3e48002b2fad808df4fd876b1c7f0f4b/kernels-0.19.3-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:032a4ccde094dc1e53d585ab8bc3eb28f26aab1e9f4c975451c1ce0d8a502d94", size = 2672287, upload-time = "2026-12-16T09:27:50.998Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/68/5f25544bf79ccf5a4a6522213704f3ba07e7cb643cd8244448f0aba307e2/kernels-0.19.3-cp315-abi3.abi3t-macosx_10_12_x86_64.whl", hash = "sha256:c7daefea704462c7632bdfb5d2134bcf5f161616b9ab610c5196ae5b5f7bc5a1", size = 2570219, upload-time = "2026-12-16T09:28:18.38Z" },
+    { url = "https://files.pythonhosted.org/packages/e4/6f/399420b49a922e31506289dfab12acc74d2054b031ed0356d6bee454b09c/kernels-0.19.3-cp315-abi3.abi3t-macosx_11_0_arm64.whl", hash = "sha256:18b605f15db19bc7611f5eee49717adcc6c1d7f409afcfbc67c28c600d09bbcf", size = 2338338, upload-time = "2026-12-16T09:28:19.98Z" },
+    { url = "https://files.pythonhosted.org/packages/81/18/81661c36b4dbabb2a1133d0c977850e7e3ab3a300e6dac0d00a0376fc85b/kernels-0.19.3-cp315-abi3.abi3t-manylinux1_i686.manylinux_2_5_i686.whl", hash = "sha256:fec821847b454272c5c6537e9788127fde402f8fb920c6470403d59b62019d9a", size = 2447969, upload-time = "2026-12-16T09:28:21.587Z" },
+    { url = "https://files.pythonhosted.org/packages/78/4e/5fd8757f97426cd7bec51714d6a92b1f7f8090600d3f3d1e2a8f4fff6ece/kernels-0.19.3-cp315-abi3.abi3t-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:5d445a456c4fd5805c71913ba067b06e10f2f720b9a89a6cb7c7a5dc3c139240", size = 2270835, upload-time = "2026-12-16T09:28:23.028Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/2e/c4d4f1faae6c30b47acb12ed5d289569473b43ad3d07ce2be26ff6aa72d7/kernels-0.19.3-cp315-abi3.abi3t-manylinux2014_armv7l.manylinux_2_17_armv7l.whl", hash = "sha256:a47049800d261b5cfefce88a3be2dee819ab378575a85b3bd680f1e92358cb6f", size = 2253351, upload-time = "2026-12-16T09:28:24.434Z" },
+    { url = "https://files.pythonhosted.org/packages/0f/e9/2dccdac1115eafed154eabea5bd3ad9663037b1b5a194599db73c69942cf/kernels-0.19.3-cp315-abi3.abi3t-manylinux2014_ppc64le.manylinux_2_17_ppc64le.whl", hash = "sha256:b35bf5f88f0c689a2eb842b3b5cab0c6b69823364b5448679faffc52728a2123", size = 9233121, upload-time = "2026-12-16T09:28:26.344Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/db/3d14af633729f2c835fe1ff74de05def5d02be214b2d2f95464b3e5e631b/kernels-0.19.3-cp315-abi3.abi3t-manylinux2014_s390x.manylinux_2_17_s390x.whl", hash = "sha256:72989ba37d59a9d5d38a977c361bffeaa59a5e63a230eac822a8bedd264ebe68", size = 2418204, upload-time = "2026-12-16T09:28:28.419Z" },
+    { url = "https://files.pythonhosted.org/packages/55/3a/6f13706ef55351f9052844f1543f578179b823634b163bd062217ecff26a/kernels-0.19.3-cp315-abi3.abi3t-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:8011e67b80f32adcf5ddcec7be2e95cbc27b86ba941def05ed88748961caa6ea", size = 2717357, upload-time = "2026-12-16T09:28:30.096Z" },
+    { url = "https://files.pythonhosted.org/packages/83/dc/0210665d1e7df0ee58f30b7dbc2352fd0e2228e69938c552bc4103198221/kernels-0.19.3-cp315-abi3.abi3t-musllinux_1_2_aarch64.whl", hash = "sha256:63c49aee95e399f0d2469323d1088bba49653a2e03314728436073d2cec57159", size = 2448434, upload-time = "2026-12-16T09:28:32.007Z" },
+    { url = "https://files.pythonhosted.org/packages/c4/0c/db65141811499b6624ac45eb91bebe51ef7348362750c2e64e162620f507/kernels-0.19.3-cp315-abi3.abi3t-musllinux_1_2_armv7l.whl", hash = "sha256:98b61914e7647ba04bfc122aacb0f863d25f0b3ae799b78940aa436c864d6e29", size = 2521381, upload-time = "2026-12-16T09:28:33.705Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/13/3b9f9528912986abecffbc317ebf55f0e803e0235b68874e5a1f77923a90/kernels-0.19.3-cp315-abi3.abi3t-musllinux_1_2_i686.whl", hash = "sha256:5e827e12f136cf2212bd7f48f642701668aea13e6120a49224e3b1b8577fc908", size = 2565965, upload-time = "2026-12-16T09:28:35.06Z" },
+    { url = "https://files.pythonhosted.org/packages/f4/18/7139851d9e9b7bb7d483c9e915a225355bc441186fd9622c3138658ded0c/kernels-0.19.3-cp315-abi3.abi3t-musllinux_1_2_x86_64.whl", hash = "sha256:5f6f8e8ad7e9a58ec4c0b226e531099e7115eab86f00dc0f0e448f47ccdef990", size = 2562756, upload-time = "2026-12-16T09:28:36.497Z" },
+    { url = "https://files.pythonhosted.org/packages/99/63/62db0d64fccbb703bd0e85bd8f3ec9ba0d9c587dfccced21ca56730f9e08/kernels-0.19.3-cp315-abi3.abi3t-win32.whl", hash = "sha256:3bbce174bc5995735bcba2bda42288c826909f7cfed49a1d583db70844b88b4d", size = 2229123, upload-time = "2026-12-16T09:28:38.097Z" },
+    { url = "https://files.pythonhosted.org/packages/87/b7/983d8b07ae778e6615d0699a0d7c641a1e95e714c16d1811cfd537e7bb17/kernels-0.19.3-cp315-abi3.abi3t-win_amd64.whl", hash = "sha256:b1e98475f207e24147840681d58efc5d619cb969d4679ee16384dbbde805648e", size = 2677772, upload-time = "2026-12-16T09:28:39.562Z" },
+    { url = "https://files.pythonhosted.org/packages/ec/06/58e934e727d28822cab4a9462a126f222d18c126332df45e6a2641da6152/kernels-0.19.3-cp315-abi3.abi3t-win_arm64.whl", hash = "sha256:ac6b3435e8cbc9299f479224ce03d98c216adc5ac90a6f454d26025fe82a991b", size = 2614495, upload-time = "2026-12-16T09:28:41.298Z" },
 ]
 
 [[package]]
@@ -445,7 +491,7 @@ name = "nvidia-cublas"
 version = "13.4.1.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cuda-nvrtc", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "nvidia-cuda-nvrtc", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d0/a0/5cd9d4b08a8320f7ca150ee0d66c97e98092922e338336cb4b62da7500c3/nvidia_cublas-13.4.1.3-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:4eb1472bf92b741e7cf24da7978dde251b58ddec2092d9f6a04f3623eb4e9a15", size = 513048232, upload-time = "2026-07-16T09:45:07.751Z" },
@@ -499,7 +545,7 @@ name = "nvidia-cudnn-cu13"
 version = "9.26.0.51"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cublas", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "nvidia-cublas", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c5/1c/01e1dd3dec6ffe0baaff7e722b8946d867353d05a01301f128f1730fde0b/nvidia_cudnn_cu13-9.26.0.51-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:8e5b4f5eccff721416f70ecf4353172fc4d5cdd8ca869fe6f983a4a5b0147b20", size = 595329497, upload-time = "2026-09-10T16:45:39.945Z" },
@@ -512,7 +558,7 @@ name = "nvidia-cufft"
 version = "12.2.0.57"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-nvjitlink", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "nvidia-nvjitlink", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/07/8d/f650e6d527f9d22b5ded906c000eaebb037721c06d4ecd906df62f300979/nvidia_cufft-12.2.0.57-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:1ed438568ae1088ba2c25789d10205d4104b8b140b7bd942e39a787947a0fb74", size = 218244742, upload-time = "2026-07-16T09:47:08.76Z" },
@@ -534,9 +580,9 @@ name = "nvidia-cusolver"
 version = "12.2.0.11"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cublas", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
-    { name = "nvidia-cusparse", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
-    { name = "nvidia-nvjitlink", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "nvidia-cublas", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "nvidia-cusparse", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "nvidia-nvjitlink", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/60/df/9e6b603f1d64040ce3e076e9bce1b78e2d588d0aabc9783f351cecd861ab/nvidia_cusolver-12.2.0.11-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:8be097fca28de6be0990ab216ee9b804dd51077e1d1d83acf6c9850650bdc64d", size = 250383075, upload-time = "2026-07-16T09:50:16.355Z" },
@@ -549,7 +595,7 @@ name = "nvidia-cusparse"
 version = "12.7.10.12"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-nvjitlink", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "nvidia-nvjitlink", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/60/35/abbd278fb6d039fcfb5175efa10a21007a11878bec59920d84854b47d766/nvidia_cusparse-12.7.10.12-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:597eff2cd83e3ab1d1e3a0dce9c9c879d77cf64ec2659bfdb5af6a5d02e7aaa9", size = 169043093, upload-time = "2026-07-16T09:51:37.058Z" },
@@ -592,7 +638,7 @@ name = "nvidia-nvshmem-cu13"
 version = "3.7.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cuda-cccl", marker = "extra == 'extra-16-ditto-cpm-scorer-gpu' or extra != 'extra-16-ditto-cpm-scorer-cpu'" },
+    { name = "nvidia-cuda-cccl", marker = "extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/81/11/1767ef120299972822a43aceffbc81ac813aad2089d817e36e4e12aa4c9c/nvidia_nvshmem_cu13-3.7.2-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:0e748308b9e0a8a8d81859353f3e6c98fbe85a85f652a915a2ba60149a0bd124", size = 135174619, upload-time = "2026-07-17T19:24:15.404Z" },
@@ -620,7 +666,7 @@ wheels = [
 
 [[package]]
 name = "peft"
-version = "0.21.2"
+version = "0.22.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "accelerate" },
@@ -630,14 +676,14 @@ dependencies = [
     { name = "psutil" },
     { name = "pyyaml" },
     { name = "safetensors" },
-    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
     { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(sys_platform == 'linux' and extra == 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
     { name = "tqdm" },
     { name = "transformers" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/80/af/2e08abf1cd3b8792a02f5116808f2398c2f77ecdff801ced2ce16007a6f9/peft-0.21.2.tar.gz", hash = "sha256:b803ccfb3f3f316004d850284306687833a2235ea278fb56abc856203456142e", size = 983614, upload-time = "2026-10-01T10:26:36.129Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/14/47/277ac750804eb771f8b7d3126870c01bb1270121b63e5b0a12e6e19b8fe4/peft-0.22.0.tar.gz", hash = "sha256:e7fca396b98e6c1b0b02538e45efd84875c4d0d074c29c837e372cd7c845647a", size = 1108661, upload-time = "2026-11-19T14:55:41.595Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/70/0b/59441cdbfdd342ed03c08af90a2fe16173f0cd48ab219f523b39ca059a79/peft-0.21.2-py3-none-any.whl", hash = "sha256:106ab6077ff72c54d21577f9af5970e34bac7582cb14209f7b2b511e322a4eae", size = 835427, upload-time = "2026-10-01T10:26:34.085Z" },
+    { url = "https://files.pythonhosted.org/packages/60/f2/107e752b64f5636ff92aed4010bad2448d9dd15d9fcf6c1c01b1075dfd76/peft-0.22.0-py3-none-any.whl", hash = "sha256:397f09710e3e1b6ad730211468839aa271732b51a50e99d4f44f2a6e8d9a9f0b", size = 886740, upload-time = "2026-11-19T14:55:39.08Z" },
 ]
 
 [[package]]
@@ -745,18 +791,18 @@ wheels = [
 
 [[package]]
 name = "pytest"
-version = "9.0.3"
+version = "9.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
     { name = "iniconfig" },
     { name = "packaging" },
     { name = "pluggy" },
     { name = "pygments" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7d/0d/549bd94f1a0a402dc8cf64563a117c0f3765662e2e668477624baeec44d5/pytest-9.0.3.tar.gz", hash = "sha256:b86ada508af81d19edeb213c681b1d48246c1a91d304c6c81a427674c17eb91c", size = 1572165, upload-time = "2026-04-07T17:16:18.027Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/79/42/bb4641652e58dedeac2ec51abc1f8cae4fee4ec63899a0999016229a0f2a/pytest-9.2.0.tar.gz", hash = "sha256:97c4f3b1f3c7414aa36465e09b8220f1d03627993bd51b1282e193753c80557b", size = 1797555, upload-time = "2026-10-27T21:30:20.728Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d4/24/a372aaf5c9b7208e7112038812994107bc65a84cd00e0354a88c2c77a617/pytest-9.0.3-py3-none-any.whl", hash = "sha256:2c5efc453d45394fdd706ade797c0a81091eccd1d6e4bccfcd476e2b8e0ab5d9", size = 375249, upload-time = "2026-04-07T17:16:16.13Z" },
+    { url = "https://files.pythonhosted.org/packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl", hash = "sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588", size = 411776, upload-time = "2026-10-27T21:30:19.131Z" },
 ]
 
 [[package]]
@@ -842,27 +888,27 @@ wheels = [
 
 [[package]]
 name = "ruff"
-version = "0.15.13"
+version = "0.17.7"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/24/21/a7d5c126d5b557715ef81098f3db2fe20f622a039ff2e626af28d674ab80/ruff-0.15.13.tar.gz", hash = "sha256:f9d89f17f7ba7fb2ed42921f0df75da797a9a5d71bc39049e2c687cf2baf44b7", size = 4678180, upload-time = "2026-05-14T13:44:37.869Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5d/6e/144432ea761177edcc09d4e31d9ef7492ef83ca0fdafe0be5869b32080f8/ruff-0.17.7.tar.gz", hash = "sha256:74362b58b8ddc34a6f7072b338e2d03022c4469debaad8a9b8079fe8ee73cc8c", size = 6142063, upload-time = "2026-12-10T16:23:56.579Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c6/61/11d458dc6ac22504fd8e237b29dfd40504c7fbbcc8930402cfe51a8e63ed/ruff-0.15.13-py3-none-linux_armv6l.whl", hash = "sha256:444b580fc72fd6887e650acd3e575e18cdc79dbcf42fb4030b491057921f61f8", size = 10738279, upload-time = "2026-05-14T13:44:18.7Z" },
-    { url = "https://files.pythonhosted.org/packages/86/ca/caa871ee7be718c45256fada4e16a218ee3e33f0c4a46b729a60a24912e6/ruff-0.15.13-py3-none-macosx_10_12_x86_64.whl", hash = "sha256:6590d009e7cb7ebf36f83dbdd44a3fa48a0994ff6f1cdc1b08006abe58f98dc7", size = 11124798, upload-time = "2026-05-14T13:44:06.427Z" },
-    { url = "https://files.pythonhosted.org/packages/d3/19/43f5f2e568dddde567fc41f8471f9432c09563e19d3e617a48cfa52f8f0a/ruff-0.15.13-py3-none-macosx_11_0_arm64.whl", hash = "sha256:1c26d2f66163deeb6e08d8b39fbbe983ce3c71cea06a6d7591cfd1421793c629", size = 10460761, upload-time = "2026-05-14T13:44:04.375Z" },
-    { url = "https://files.pythonhosted.org/packages/99/df/cf938cd6de3003178f03ad7c1ea2a6c099468c03a35037985070b37e76be/ruff-0.15.13-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:9dbd6f94b434f896308e4d57fb7bfde0d02b99f7a64b3bdab0fdfa6a864203a5", size = 10804451, upload-time = "2026-05-14T13:44:25.221Z" },
-    { url = "https://files.pythonhosted.org/packages/c7/7d/5d0973129b154ded2225729169d7068f26b467760b146493fde138415f23/ruff-0.15.13-py3-none-manylinux_2_17_armv7l.manylinux2014_armv7l.whl", hash = "sha256:bf3259f3be4d181bda591da5db2571aed6853c6a048157756448020bc6c5cd22", size = 10534285, upload-time = "2026-05-14T13:44:08.888Z" },
-    { url = "https://files.pythonhosted.org/packages/1f/e3/6b999bbc66cd51e5f073842bc2a3995e99c5e0e72e16b15e7261f7abf57a/ruff-0.15.13-py3-none-manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:ae9c17e5eb4430c154e76abc25d79a318190f5a997f38fb6b114416c5319ffc9", size = 11312063, upload-time = "2026-05-14T13:44:11.274Z" },
-    { url = "https://files.pythonhosted.org/packages/af/5a/642639e9f5db04f1e97fbd6e091c6fd20725bdf072fb114d00eefb9e6eb8/ruff-0.15.13-py3-none-manylinux_2_17_ppc64le.manylinux2014_ppc64le.whl", hash = "sha256:2e2e39bff6c341f4b577a21b801326fab0b11847f48fcaa83f00a113c9b3cb55", size = 12183079, upload-time = "2026-05-14T13:44:01.634Z" },
-    { url = "https://files.pythonhosted.org/packages/19/4c/7585735f6b53b0f12de13618b2f7d250a844f018822efc899df2e7b8295f/ruff-0.15.13-py3-none-manylinux_2_17_s390x.manylinux2014_s390x.whl", hash = "sha256:e8d9a8e08013542e94d3220bc5b62cc3e5ef87c5f74bff367d3fac14fab013e6", size = 11440833, upload-time = "2026-05-14T13:43:59.043Z" },
-    { url = "https://files.pythonhosted.org/packages/e8/31/bf1a0803d077e679cfeee5f2f67290a0fa79c7385b5d9a8c17b9db2c48f0/ruff-0.15.13-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:cc411dfebe5eebe55ce041c6ae080eb7668955e866daa2fbb16692a784f1c4ca", size = 11434486, upload-time = "2026-05-14T13:44:27.761Z" },
-    { url = "https://files.pythonhosted.org/packages/e1/4e/62c9b999875d4f14db80f277c030578f5e249c9852d65b7ac7ad0b43c041/ruff-0.15.13-py3-none-manylinux_2_31_riscv64.whl", hash = "sha256:768494eb08b9cee54e2fd27969966f74db5a57f6eaa7a90fcb3306af34dfc4bd", size = 11385189, upload-time = "2026-05-14T13:44:13.704Z" },
-    { url = "https://files.pythonhosted.org/packages/fc/89/7e959047a104df3eb12863447c110140191fc5b6c4f379ea2e803fcdb0e4/ruff-0.15.13-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:fb75f9a3a7e42ffe117d734494e6c5e5cb3565d66e12612cb63d0e572a41a5b6", size = 10781380, upload-time = "2026-05-14T13:43:56.734Z" },
-    { url = "https://files.pythonhosted.org/packages/ff/52/5fd18f3b88cab63e88aa11516b3b4e1e5f720e5c330f8dbe5c26210f41f8/ruff-0.15.13-py3-none-musllinux_1_2_armv7l.whl", hash = "sha256:8cb74dd33bb2f6613faf7fc03b660053b5ac4f80e706d5788c6335e2a8048d51", size = 10540605, upload-time = "2026-05-14T13:44:20.748Z" },
-    { url = "https://files.pythonhosted.org/packages/e8/e0/9e35f338990d3e41a82875ff7053ffe97541dae81c9d02143177f381d572/ruff-0.15.13-py3-none-musllinux_1_2_i686.whl", hash = "sha256:7ef823f817fcd191dc934e984be9cf4094f808effa16f2542ad8e821ba02bbf2", size = 11036554, upload-time = "2026-05-14T13:44:16.256Z" },
-    { url = "https://files.pythonhosted.org/packages/c2/13/070fb048c24080fba188f66371e2a92785be257ad02242066dc7255ac6e9/ruff-0.15.13-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:f345a13937bd7f09f6f5d19fa0721b0c103e00e7f62bc67089a8e5e037719e0b", size = 11528133, upload-time = "2026-05-14T13:44:22.808Z" },
-    { url = "https://files.pythonhosted.org/packages/6b/8c/b1e1666aef7fc6555094d73ae6cd981701781ae85b97ceefc0eebd0b4668/ruff-0.15.13-py3-none-win32.whl", hash = "sha256:4044f94208b3b05ba0fc4a4abd0558cf4d6459bd18325eead7fd8cc66f909b41", size = 10721455, upload-time = "2026-05-14T13:44:35.697Z" },
-    { url = "https://files.pythonhosted.org/packages/ab/a6/870a3e8a50590bb92be184ad928c2922f088b00d9dc5c5ec7b924ee08c22/ruff-0.15.13-py3-none-win_amd64.whl", hash = "sha256:7064884d442b7d477b4e7473d12da7f08851d2b1982763c5d3f388a19468a1a4", size = 11900409, upload-time = "2026-05-14T13:44:30.389Z" },
-    { url = "https://files.pythonhosted.org/packages/9b/36/9c015cd052fca743dae8cb2aeb16b551444787467db42ceab0fc968865af/ruff-0.15.13-py3-none-win_arm64.whl", hash = "sha256:2471da9bd1068c8c064b5fd9c0c4b6dddffd6369cb1cd68b29993b1709ff1b21", size = 11179336, upload-time = "2026-05-14T13:44:33.026Z" },
+    { url = "https://files.pythonhosted.org/packages/44/e7/b5691435fb8b2d3cd082374d981ba7638cc4affc25500756e4429f99566e/ruff-0.17.7-py3-none-linux_armv6l.whl", hash = "sha256:21434120bed4413219f624dc04125ba422a9fc9bf4cf1213531b97f1197a3d10", size = 10267328, upload-time = "2026-12-10T16:21:38.636Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/2c/50c97f17c6cfb1e372cfd34fdce6638348e95979f1b7f90a2df93c30c300/ruff-0.17.7-py3-none-macosx_10_12_x86_64.whl", hash = "sha256:e0c44e4a0c62d8e14a33bae9858f95877c84eacc88caee8bc9e03a1bec3eb238", size = 10320888, upload-time = "2026-12-10T16:21:40.816Z" },
+    { url = "https://files.pythonhosted.org/packages/95/ba/472b7559ae031eef324085e211213ebdefc908ee7ef59e3ce6dd203b9bd5/ruff-0.17.7-py3-none-macosx_11_0_arm64.whl", hash = "sha256:3a1bbc782cf763ebb988372c60d63ec789b57909acbe755e68d1c1a797f0c90e", size = 9605370, upload-time = "2026-12-10T16:21:43.033Z" },
+    { url = "https://files.pythonhosted.org/packages/57/59/82afc5da655834dded062744bdcdf41c7b3ddb36fcf8efdc29bff99a5d01/ruff-0.17.7-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:41cd3bef2a845d39dbda78bebee7e5b87d69a22e21a095575be53cd847f55317", size = 10269702, upload-time = "2026-12-10T16:21:45.102Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/21/82fd69125f008fc34814d8ef83a5147bf1240dd43e05ab0c7eeb8b091afd/ruff-0.17.7-py3-none-manylinux2014_armv7l.manylinux_2_17_armv7l.whl", hash = "sha256:ab4ec74f703b4f268742013c3ea0de5c532c1c234f43eebd8b03be6d6407db4c", size = 10073155, upload-time = "2026-12-10T16:21:47.229Z" },
+    { url = "https://files.pythonhosted.org/packages/62/da/fff9548f63c80ac7d67fb15bb7b221f97ec0c18db73c6bdc446acaa4df95/ruff-0.17.7-py3-none-manylinux2014_i686.manylinux_2_17_i686.whl", hash = "sha256:699e0f54294962ee15cdf3aff81cbdfb9f3beb7785b397d8a13b622b8b258251", size = 10783620, upload-time = "2026-12-10T16:21:49.172Z" },
+    { url = "https://files.pythonhosted.org/packages/92/6b/0e09fd4c40f904a7535feadc5e626656ed0027521e4d2ecdc593363ac175/ruff-0.17.7-py3-none-manylinux2014_ppc64le.manylinux_2_17_ppc64le.whl", hash = "sha256:07883a843afd3bc75e484363c0ea6d32e983cd87e40c58601f7792c064a9e12e", size = 11461254, upload-time = "2026-12-10T16:21:51.345Z" },
+    { url = "https://files.pythonhosted.org/packages/04/61/0b494e99e0e3d3dca13470e8e58e0b00a1fac4b84bb1ac6a6d6aca922122/ruff-0.17.7-py3-none-manylinux2014_s390x.manylinux_2_17_s390x.whl", hash = "sha256:b16bc3ef5265807c01f9121eb45f9a06deefe3ad5c459f933b3ce9055f6a9e59", size = 11009159, upload-time = "2026-12-10T16:21:53.105Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/91/9dba1e7cc912be9b9936688a48a49856bf3d5122a1f8120484c91eb8920a/ruff-0.17.7-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:2efb76d650e55ea77211887e8ebfad1ba419e289fe17ec2db543bdc07553489f", size = 10725178, upload-time = "2026-12-10T16:21:55.059Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/3b/7af9089da6a5a8c13e0525cfa6d9459faae4b8ff8a13d10a763a879b4c09/ruff-0.17.7-py3-none-manylinux_2_31_riscv64.whl", hash = "sha256:c8bfa02dcaadfe0d207470ee0ec72146e6c9d9c6344883c941681f48ffd72d73", size = 10596598, upload-time = "2026-12-10T16:21:56.863Z" },
+    { url = "https://files.pythonhosted.org/packages/c3/19/a2d8296cc45e6544333f93338daffc3dede0b9a1bebadeb1abddb7467dc7/ruff-0.17.7-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:9277cff36ca5b733e9a20d5ab6c72728477f11215d44c68fec033bd9bf42a4e4", size = 10184083, upload-time = "2026-12-10T16:23:38.947Z" },
+    { url = "https://files.pythonhosted.org/packages/aa/09/d1a460402ae7a943cd86459161134be55b33191f8da3232626634095be95/ruff-0.17.7-py3-none-musllinux_1_2_armv7l.whl", hash = "sha256:6fa5ef81d44ddfaa149ed7c837287537da050272b0127af0449e9c97b2e34d10", size = 10064124, upload-time = "2026-12-10T16:23:41.637Z" },
+    { url = "https://files.pythonhosted.org/packages/ae/7c/2d6af07734f89862932d60cd110dc241df88b935e459abfb494676d021e5/ruff-0.17.7-py3-none-musllinux_1_2_i686.whl", hash = "sha256:f7719af6a816271e40e3b1744952a2864df20104a172b0cebb711cf4ba1bbb82", size = 10502989, upload-time = "2026-12-10T16:23:44.703Z" },
+    { url = "https://files.pythonhosted.org/packages/a5/81/c26f110ed57b624e7f4037de497091a4e298166c4c545fd63665fd5f3a30/ruff-0.17.7-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:92210232f44599ec0eebe5ab3464064f73a4c0472ecc40b7e6d5c7cc2a7542fe", size = 10880462, upload-time = "2026-12-10T16:23:46.975Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/3c/dd60b73985aa3fbbb6f65f12eb733ed84b27107f8fd0a4af31e2e480084e/ruff-0.17.7-py3-none-win32.whl", hash = "sha256:d2527c1c60390bea5673730609244654bec120c9360071ea1b1669b95302f884", size = 10071245, upload-time = "2026-12-10T16:23:49.226Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/cf/b7bba7a55c40b09c01cff8fe0da5ba57a60b6033274f5c667ad29214d009/ruff-0.17.7-py3-none-win_amd64.whl", hash = "sha256:ce9915aa189ff1155a9c63b3fd65127735e7b1c7029cea164fed28e26088df3a", size = 10498656, upload-time = "2026-12-10T16:23:51.684Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/64/e14116aa82a3e2e5feb818f4f7d5cacc368b27b853726528218934ce5c51/ruff-0.17.7-py3-none-win_arm64.whl", hash = "sha256:cc801abca6532236c7786cb54197dad6b173157af6e4da5b48706e25e2693b9d", size = 9991573, upload-time = "2026-12-10T16:23:54.246Z" },
 ]
 
 [[package]]
@@ -947,6 +993,15 @@ wheels = [
 ]
 
 [[package]]
+name = "tomlkit"
+version = "0.15.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/c9/85/4a7c68111c057a6498f5bc721ef93b388b420bb31d7020759f18a5f0c2ec/tomlkit-0.15.3.tar.gz", hash = "sha256:b3c3020ec1a4bd469d12e31fb4da938e7f6ba758cdbec3fd9047db63120eaf81", size = 204435, upload-time = "2026-11-24T07:21:10.422Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c3/49/6b0a22e69c844c0b18cb66c206bdd791693d0cf845badc5f84e6448f2192/tomlkit-0.15.3-py3-none-any.whl", hash = "sha256:a83ce6de3b648e68dd9b50aabadad749ba823eb58b1d026f3c0a283c4767a9c1", size = 55467, upload-time = "2026-11-24T07:21:11.239Z" },
+]
+
+[[package]]
 name = "torch"
 version = "2.15.0"
 source = { registry = "https://pypi.org/simple" }
@@ -958,18 +1013,18 @@ resolution-markers = [
 dependencies = [
     { name = "cuda-bindings", marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
     { name = "cuda-toolkit", extra = ["cublas", "cudart", "cufft", "cufile", "cupti", "cusolver", "cusparse", "nvjitlink", "nvrtc", "nvtx"], marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "filelock", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "fsspec", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "jinja2", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "networkx", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "filelock", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "fsspec", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "jinja2", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "networkx", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
     { name = "nvidia-cudnn-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
     { name = "nvidia-cusparselt-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
     { name = "nvidia-nccl-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
     { name = "nvidia-nvshmem-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "setuptools", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "sympy", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "setuptools", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
+    { name = "sympy", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
     { name = "triton", marker = "(sys_platform == 'linux' and extra != 'extra-16-ditto-cpm-scorer-cpu') or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
-    { name = "typing-extensions", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "typing-extensions", marker = "sys_platform != 'linux' or extra != 'extra-16-ditto-cpm-scorer-cpu' or extra == 'extra-16-ditto-cpm-scorer-gpu'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/17/24/7b9b755e8c4dd2395c6a94bab6a4ed8aded1735ff2538bc63cbba8abeddd/torch-2.15.0-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:593e5fd0c204284890d1c3dff643be34e549e1d24523e13402510f960d4da438", size = 138558517, upload-time = "2026-10-28T15:16:35.918Z" },
@@ -1016,7 +1071,7 @@ name = "tqdm"
 version = "4.70.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/0d/ea/b2a5bd54b28a324dae8211928b2d730b6547500342c7e6c6dea08bd0a485/tqdm-4.70.1.tar.gz", hash = "sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4", size = 171846, upload-time = "2026-09-11T07:25:16.601Z" }
 wheels = [
@@ -1025,10 +1080,11 @@ wheels = [
 
 [[package]]
 name = "transformers"
-version = "5.22.2"
+version = "5.27.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "huggingface-hub" },
+    { name = "kernels" },
     { name = "numpy" },
     { name = "packaging" },
     { name = "pyyaml" },
@@ -1038,9 +1094,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/42/54/b040ac523bad74f303d032505e3464cf4794f9d51defc8981ec66001936e/transformers-5.22.2.tar.gz", hash = "sha256:55f57e5cbd7c0b500b7a706daa0ecd76567b56ca139e6e02ef0bba0437e3a763", size = 10383941, upload-time = "2026-11-06T15:42:57.587Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/38/72/8777364cce07ee8b3948302f06862a0540a5e95f4215c9528cc517d635ac/transformers-5.27.0.tar.gz", hash = "sha256:e01dad916e1ac27a24b7d2c3559baf41ed43bfa47541d414fb58fabbe14243dc", size = 11146340, upload-time = "2026-12-07T17:05:13.586Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ff/bb/cc0b27a3000ddcf4903d3a26983c8b4c9a36050bbaf05675f353e8bcb08c/transformers-5.22.2-py3-none-any.whl", hash = "sha256:829c2820aff91730b8ec45a4b8ff4be07f586a140b68a9073998b36fa35297dc", size = 13053178, upload-time = "2026-11-06T15:42:54.257Z" },
+    { url = "https://files.pythonhosted.org/packages/aa/4a/8685d77929f94747517cb0ecbb0262ebbe9e2888c5655353a97126dad7c3/transformers-5.27.0-py3-none-any.whl", hash = "sha256:ce1887eb0c67d2d2a9fb7638c3f979a4b0619845ac9343a88a0c3bf7068d3b84", size = 14023720, upload-time = "2026-12-07T17:05:09.518Z" },
 ]
 
 [[package]]
@@ -1067,7 +1123,7 @@ version = "0.29.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-16-ditto-cpm-scorer-cpu' and extra == 'extra-16-ditto-cpm-scorer-gpu')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
     { name = "pydantic" },
     { name = "rich" },
     { name = "shellingham" },
