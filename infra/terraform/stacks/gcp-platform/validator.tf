@@ -84,7 +84,7 @@ resource "google_service_account" "validator" {
 # --- The VM (private; label role=validator → Ansible group role_validator). ---
 module "validator_vm" {
   source   = "../../modules/compute/gcp"
-  count    = local.validator_count
+  count    = var.enable_validator && var.dev_vms_enabled ? 1 : 0
   project  = var.project
   name     = "ditto-validator-dev"
   size     = "validator"
@@ -259,11 +259,11 @@ resource "google_secret_manager_secret_iam_member" "platform_inference_access" {
 }
 
 output "validator_vm_name" {
-  description = "Name of the validator VM (empty when enable_validator = false)."
-  value       = var.enable_validator ? module.validator_vm[0].hostname : ""
+  description = "Name of the validator VM (empty when enable_validator = false or dev_vms_enabled = false)."
+  value       = var.enable_validator && var.dev_vms_enabled ? module.validator_vm[0].hostname : ""
 }
 
 output "validator_vm_internal_ip" {
   description = "Private IP of the validator VM (reachability is via IAP)."
-  value       = var.enable_validator ? module.validator_vm[0].internal_ip : ""
+  value       = var.enable_validator && var.dev_vms_enabled ? module.validator_vm[0].internal_ip : ""
 }

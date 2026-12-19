@@ -15,11 +15,13 @@ resource "google_project_service" "iap" {
 }
 
 locals {
-  ssh_vms = {
-    pg   = module.pg_vm.hostname
-    dev  = module.app["dev"].hostname
-    prod = module.app["prod"].hostname
-  }
+  ssh_vms = merge(
+    {
+      pg   = module.pg_vm.hostname
+      prod = module.app["prod"].hostname
+    },
+    var.dev_vms_enabled ? { dev = module.app["dev"].hostname } : {},
+  )
 
   # member × VM cartesian product, keyed uniquely.
   ssh_grants = {

@@ -104,11 +104,13 @@ resource "google_project_iam_member" "validator_prod_observability" {
 }
 
 module "validator_prod_vm" {
-  source   = "../../modules/compute/gcp"
-  count    = local.validator_prod_count
-  project  = var.project
-  name     = "ditto-validator-prod"
-  size     = "validator-prod"
+  source  = "../../modules/compute/gcp"
+  count   = local.validator_prod_count
+  project = var.project
+  name    = "ditto-validator-prod"
+  # Rightsized from validator-prod (e2-standard-8) to validator (e2-standard-4):
+  # 7d prod telemetry showed 7.4% avg / 20.7% max CPU and 17.6% max RAM (~5.6 GiB).
+  size     = "validator"
   image    = "debian-13"
   location = var.zone
 

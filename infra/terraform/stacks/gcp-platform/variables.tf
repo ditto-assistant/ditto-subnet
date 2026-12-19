@@ -179,6 +179,12 @@ variable "dev_environment_running" {
   default     = true
 }
 
+variable "dev_vms_enabled" {
+  description = "Create the permanent dev VMs (ditto-platform-dev and ditto-validator-dev). Set false to retire both VMs and their 180 GB of idle boot disks while preserving dev buckets, secrets, and the dev hotkey."
+  type        = bool
+  default     = true
+}
+
 variable "manage_dns" {
   description = "When true, create the Cloudflare A records pointing the platform hostnames at the app VM IPs. Set false to stand up the VMs first and point DNS later."
   type        = bool

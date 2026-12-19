@@ -8,9 +8,10 @@ enable_datapipeline   = true
 enable_embedder       = true
 enable_validator      = true
 enable_validator_prod = true
-# Permanent dev is stopped to save cost; per-PR previews (preview-stack.yml)
-# replace it. Flip to true to bring ditto-platform-dev/validator-dev back.
+# Permanent dev is retired to save idle VM + disk cost; per-PR previews
+# (preview-stack.yml) replace it. Dev buckets, secrets, and hotkey stay intact.
 dev_environment_running = false
+dev_vms_enabled         = false
 # Snapshot metadata only; encrypted-backup custody is in ditto-subnet.
 enable_platform_postgres_snapshot_reader = true
 # Treasury hosts remain physically absent until separately reviewed applies.
