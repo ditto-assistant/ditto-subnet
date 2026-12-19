@@ -264,6 +264,8 @@ class ScreenerConfig:
     cathedral_api_url: str = "https://api.polaris.computer"
     cathedral_api_key_file: str | None = None
     """Path to the Cathedral API key; read at use, never logged."""
+    cathedral_team_id: str | None = None
+    """Optional Cathedral team UUID sent via ``X-Cathedral-Team``."""
     cathedral_template: str = "sealed-4x8"
     cathedral_builder_image: str = "docker:27-dind"
     cathedral_builder_digest: str = (
@@ -371,6 +373,11 @@ def _validate_cathedral(config: ScreenerConfig) -> None:
         raise ScreenerConfigError(
             "SCREENER_CATHEDRAL_API_URL must be an http(s) origin without a path"
         )
+    if config.cathedral_team_id is not None and not re.fullmatch(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        config.cathedral_team_id,
+    ):
+        raise ScreenerConfigError("SCREENER_CATHEDRAL_TEAM_ID must be a UUID")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", config.cathedral_template):
         raise ScreenerConfigError("SCREENER_CATHEDRAL_TEMPLATE is malformed")
     image = config.cathedral_builder_image
@@ -629,6 +636,9 @@ def parse_screener_config_from_env() -> ScreenerConfig:
         .rstrip("/"),
         cathedral_api_key_file=os.environ.get("SCREENER_CATHEDRAL_API_KEY_FILE")
         or None,
+        cathedral_team_id=(
+            os.environ.get("SCREENER_CATHEDRAL_TEAM_ID", "").strip() or None
+        ),
         cathedral_template=os.environ.get("SCREENER_CATHEDRAL_TEMPLATE", "sealed-4x8"),
         cathedral_builder_image=os.environ.get(
             "SCREENER_CATHEDRAL_BUILDER_IMAGE", "docker:27-dind"

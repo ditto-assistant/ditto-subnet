@@ -181,6 +181,7 @@ class CathedralClient:
         read_key: Callable[[], str],
         client: httpx.AsyncClient,
         *,
+        team_id: str | None = None,
         retry_delay: float = 2.0,
         poll_interval: float = 3.0,
         delete_timeout: float = 180.0,
@@ -189,6 +190,7 @@ class CathedralClient:
         self._api_url = api_url.rstrip("/")
         self._read_key = read_key
         self._client = client
+        self._team_id = team_id.strip() if team_id and team_id.strip() else None
         self._retry_delay = retry_delay
         self._poll_interval = poll_interval
         self._delete_timeout = delete_timeout
@@ -210,6 +212,8 @@ class CathedralClient:
             "Authorization": f"Bearer {self._read_key()}",
             "User-Agent": _USER_AGENT,
         }
+        if self._team_id is not None:
+            headers["X-Cathedral-Team"] = self._team_id
         if idempotency is not None:
             headers["Idempotency-Key"] = idempotency
         if content is not None:

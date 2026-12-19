@@ -472,3 +472,57 @@ async def test_cancel_during_delete_waits_once_and_resolves_lease(
     assert delete_calls == 1
     assert world.results == []
     assert [f["code"] for f in world.failures] == [expected_code]
+
+
+async def test_cathedral_team_header_sent_when_configured_and_validated(
+    tmp_path: Path,
+) -> None:
+    team_id = "23e1cf5e-63c6-4963-9dda-c28c00c61fe6"
+    seen_headers: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers.get("X-Cathedral-Team"))
+        return httpx.Response(200, json={"id": "sbx-1", "state": "running"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client_with_team = CathedralClient(
+            "https://cathedral.test",
+            lambda: "secret",
+            http,
+            team_id=team_id,
+            retry_delay=0.0,
+            poll_interval=0.0,
+        )
+        await client_with_team._call("GET", "/v1/sandboxes/sbx-1")
+
+        client_without_team = CathedralClient(
+            "https://cathedral.test",
+            lambda: "secret",
+            http,
+            retry_delay=0.0,
+            poll_interval=0.0,
+        )
+        await client_without_team._call("GET", "/v1/sandboxes/sbx-1")
+
+    assert seen_headers == [team_id, None]
+
+    # Config accepts valid UUID and rejects slugs.
+    token = tmp_path / "token"
+    token.write_text("tok")
+    token.chmod(0o600)
+    key = tmp_path / "key"
+    key.write_text("key")
+    key.chmod(0o600)
+    base_env = {
+        "CATHEDRAL_EVAL_PLATFORM_URL": "https://platform.test",
+        "CATHEDRAL_EVAL_PLATFORM_TOKEN_FILE": str(token),
+        "CATHEDRAL_API_KEY_FILE": str(key),
+    }
+    assert load_config(base_env).cathedral_team_id is None
+    assert (
+        load_config({**base_env, "CATHEDRAL_TEAM_ID": team_id}).cathedral_team_id
+        == team_id
+    )
+    with pytest.raises(ConfigError, match="CATHEDRAL_TEAM_ID"):
+        load_config({**base_env, "CATHEDRAL_TEAM_ID": "omni-aura"})
+

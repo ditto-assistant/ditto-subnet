@@ -1220,3 +1220,52 @@ async def test_cleanup_is_shielded_from_task_cancellation(
     await client.aclose()
     assert fake.deleted is True
     assert builder._rooms == {}
+
+
+async def test_cathedral_builder_sends_team_header_when_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    team_id = "23e1cf5e-63c6-4963-9dda-c28c00c61fe6"
+    seen_headers: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers.get("X-Cathedral-Team"))
+        return httpx.Response(200, json={"id": "sbx-1", "state": "running"})
+
+    key = tmp_path / "key"
+    key.write_text("secret-key\n")
+    base_kwargs: dict[str, Any] = {
+        "api_url": "https://cathedral.test",
+        "api_key_file": str(key),
+        "template": "sealed-4x8",
+        "builder_image": "docker:27-dind",
+        "builder_digest": _BUILDER_DIGEST,
+        "memory": "7g",
+        "max_spend_usd": 0.5,
+        "receipt_dir": str(tmp_path / "receipts"),
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with_team = CathedralBuilder(
+            CathedralBuildSettings(**base_kwargs, team_id=team_id),
+            client=client,
+        )
+        await with_team._call(client, "secret-key", "GET", "/v1/sandboxes/sbx-1")
+
+        without_team = CathedralBuilder(
+            CathedralBuildSettings(**base_kwargs),
+            client=client,
+        )
+        await without_team._call(client, "secret-key", "GET", "/v1/sandboxes/sbx-1")
+
+    assert seen_headers == [team_id, None]
+
+    # Env validation accepts UUID and rejects slugs.
+    _base_env(monkeypatch)
+    monkeypatch.setenv("SCREENER_BUILD_BACKEND", "cathedral")
+    monkeypatch.setenv("SCREENER_CATHEDRAL_API_KEY_FILE", str(key))
+    monkeypatch.setenv("SCREENER_CATHEDRAL_TEAM_ID", team_id)
+    assert parse_screener_config_from_env().cathedral_team_id == team_id
+    monkeypatch.setenv("SCREENER_CATHEDRAL_TEAM_ID", "omni-aura")
+    with pytest.raises(ScreenerConfigError, match="SCREENER_CATHEDRAL_TEAM_ID"):
+        parse_screener_config_from_env()
+

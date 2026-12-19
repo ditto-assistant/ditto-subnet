@@ -21,6 +21,9 @@ class ConfigError(ValueError):
 _ORIGIN = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?")
 _TEMPLATE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _HOTEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_TEAM_ID = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 _DIND = re.compile(r"docker:[0-9][0-9.]*-dind")
 
 
@@ -31,6 +34,7 @@ class WorkerConfig:
     cathedral_api_url: str
     cathedral_api_key_file: str
     hotel_id: str | None
+    cathedral_team_id: str | None = None
     room_image: str = "docker:27-dind"
     max_rooms: int = 1
     max_spend_usd: float = 10.0
@@ -111,6 +115,9 @@ def load_config(env: Mapping[str, str] | None = None) -> WorkerConfig:
     hotel = env.get("CATHEDRAL_EVAL_HOTEL_ID", "").strip() or None
     if hotel is not None and not _HOTEL.fullmatch(hotel):
         raise ConfigError("CATHEDRAL_EVAL_HOTEL_ID is malformed")
+    team_id = env.get("CATHEDRAL_TEAM_ID", "").strip() or None
+    if team_id is not None and not _TEAM_ID.fullmatch(team_id):
+        raise ConfigError("CATHEDRAL_TEAM_ID must be a UUID")
     room_image = env.get("CATHEDRAL_EVAL_ROOM_IMAGE", "").strip() or "docker:27-dind"
     if not _DIND.fullmatch(room_image):
         raise ConfigError("CATHEDRAL_EVAL_ROOM_IMAGE must be a docker:*-dind image")
@@ -122,6 +129,7 @@ def load_config(env: Mapping[str, str] | None = None) -> WorkerConfig:
         ),
         cathedral_api_key_file=_file(env, "CATHEDRAL_API_KEY_FILE"),
         hotel_id=hotel,
+        cathedral_team_id=team_id,
         room_image=room_image,
         max_rooms=_int(env, "CATHEDRAL_EVAL_MAX_ROOMS", 1, 1, 16),
         max_spend_usd=_float(env, "CATHEDRAL_EVAL_MAX_SPEND_USD", 10.0, 0.0, 500.0),

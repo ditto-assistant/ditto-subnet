@@ -356,6 +356,7 @@ class CathedralBuildSettings:
     lifetime_seconds: int = 2700
     tenancy: str = "shared"
     dedicated_hotel: str | None = None
+    team_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -429,6 +430,8 @@ class CathedralBuilder:
             "Authorization": f"Bearer {key}",
             "User-Agent": _USER_AGENT,
         }
+        if self._settings.team_id:
+            headers["X-Cathedral-Team"] = self._settings.team_id
         if idempotency is not None:
             headers["Idempotency-Key"] = idempotency
         if content is not None:

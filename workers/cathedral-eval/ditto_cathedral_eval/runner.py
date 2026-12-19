@@ -395,6 +395,7 @@ async def amain() -> None:
                 config.cathedral_api_key_file, "CATHEDRAL_API_KEY"
             ),
             http,
+            team_id=config.cathedral_team_id,
         )
         platform = PlatformClient(
             config.platform_url,
