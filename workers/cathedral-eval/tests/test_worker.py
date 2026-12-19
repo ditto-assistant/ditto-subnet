@@ -525,4 +525,3 @@ async def test_cathedral_team_header_sent_when_configured_and_validated(
     )
     with pytest.raises(ConfigError, match="CATHEDRAL_TEAM_ID"):
         load_config({**base_env, "CATHEDRAL_TEAM_ID": "omni-aura"})
-

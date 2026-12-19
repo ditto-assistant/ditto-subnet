@@ -1268,4 +1268,3 @@ async def test_cathedral_builder_sends_team_header_when_configured(
     monkeypatch.setenv("SCREENER_CATHEDRAL_TEAM_ID", "omni-aura")
     with pytest.raises(ScreenerConfigError, match="SCREENER_CATHEDRAL_TEAM_ID"):
         parse_screener_config_from_env()
-
