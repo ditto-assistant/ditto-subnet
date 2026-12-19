@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.549.1 (2026-12-19)
+
+### Bug Fixes
+
+- **platform,pylon**: Support Subtensor spec_version 600 metadata and Proxy.proxy
+  ([#3862](https://github.com/ditto-assistant/ditto-subnet/pull/3862),
+  [`3d659bb`](https://github.com/ditto-assistant/ditto-subnet/commit/3d659bb912f6b46536a1aa6d33693258874b9e60))
+
+
 ## v0.549.0 (2026-12-18)
 
 ### Documentation
