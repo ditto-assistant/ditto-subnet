@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.550.0 (2026-12-19)
+
+### Features
+
+- **bench**: Support and advertise bench v20 across every layer
+  ([#3861](https://github.com/ditto-assistant/ditto-subnet/pull/3861),
+  [`846a06b`](https://github.com/ditto-assistant/ditto-subnet/commit/846a06b209be4060ed0df3815d98bde4841a3ae9))
+
+
 ## v0.549.1 (2026-12-19)
 
 ### Bug Fixes
