@@ -79,6 +79,47 @@
         env_render_guard_path: "{{ ditto_secrets | default('/opt/ditto/secrets') }}/ditto-pylon.env"
         env_render_guard_label: "ditto-pylon.env on {{ inventory_hostname }}"
 
+    - name: Ensure the Pylon image build directory exists
+      ansible.builtin.file:
+        path: "{{ validator_pylon_build_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the patched Pylon Dockerfile (digest-pinned 2.3.3 + 16 MiB ws frame limit)
+      ansible.builtin.copy:
+        src: Dockerfile
+        dest: "{{ validator_pylon_build_dir }}/Dockerfile"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Read the installed Pylon Dockerfile checksum
+      ansible.builtin.stat:
+        path: "{{ validator_pylon_build_dir }}/Dockerfile"
+        checksum_algorithm: sha256
+      register: validator_pylon_dockerfile_stat
+
+    - name: Check whether the patched Pylon image matches the installed Dockerfile
+      ansible.builtin.command:
+        cmd: "docker image inspect --format '{% raw %}{{ index .Config.Labels \"io.heyditto.dockerfile_sha256\" }}{% endraw %}' {{ validator_pylon_image }}"
+      register: validator_pylon_image_label
+      changed_when: false
+      failed_when: false
+
+    - name: Build the patched Pylon image from the digest-pinned base
+      ansible.builtin.command:
+        cmd: >-
+          docker build --platform linux/amd64
+          --label io.heyditto.dockerfile_sha256={{ validator_pylon_dockerfile_stat.stat.checksum }}
+          -t {{ validator_pylon_image }}
+          {{ validator_pylon_build_dir }}
+      when: >-
+        validator_pylon_image_label.rc != 0 or
+        (validator_pylon_image_label.stdout | trim) != validator_pylon_dockerfile_stat.stat.checksum
+      notify: restart ditto-pylon
+
     - name: Install the Pylon sidecar unit
       ansible.builtin.template:
         src: ditto-pylon.service.j2
