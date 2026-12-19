@@ -257,14 +257,20 @@ go run ./cmd/challenge rehearse -dir ../../miners/dittobench-generator-starter-k
 ```
 
 To migrate a fork, rebuild against the current `research/dittobench-datagen`
-(it knows `challenge.GradingBenchVersionV18` and `challenge.GradingBenchVersionV19`),
-add the target policy to the policies you pass to `req.NewestAccepted`, and
-rehearse at `-round-bench 19`:
+(it knows `challenge.GradingBenchVersionV18`, `challenge.GradingBenchVersionV19`,
+and `challenge.GradingBenchVersionV20`), add the target policy to the policies
+you pass to `req.NewestAccepted`, and rehearse at `-round-bench 20`:
 
 ```bash
 go run ./cmd/challenge rehearse -dir ../../miners/dittobench-generator-starter-kit \
-  -hotkey "$MY_HOTKEY" -seeds 3 -cases 35 -round-bench 19
+  -hotkey "$MY_HOTKEY" -seeds 3 -cases 35 -round-bench 20
 ```
+
+At policy 20, qualification also checks cross-seed surface sensitivity
+(`challenge.ValidateV20SeedSensitivity`: template-skeleton overlap across seeds
+must stay below 0.85), and dueling slices may apply scorer-side seeded
+realization, timeline-placed semantic decoys, and red-team `rx` case weights
+(`0.25` on cases solvable by a public-source extractor).
 
 ### How this kit improves
 

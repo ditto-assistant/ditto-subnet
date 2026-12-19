@@ -800,6 +800,7 @@ async def test_control_degrades_the_slow_section_instead_of_hanging(
         17,
         18,
         19,
+        20,
     ]
     # Fail closed on what could not be proven: no candidate is offered for
     # activation, and the omission is named rather than mistaken for "none".
@@ -864,12 +865,12 @@ async def test_start_requires_full_guard_payload_and_exact_confirmation(
     assert "START BENCHMARK V4" in wrong.json()["message"]
 
     unsupported = await client.post(
-        "/api/v1/admin/benchmark-rollout/20",
+        "/api/v1/admin/benchmark-rollout/21",
         headers=_HEADERS,
         json={
             "reason": "attempt an unshipped contract",
             "actor": "backroom:test",
-            "confirmation": "START BENCHMARK V20",
+            "confirmation": "START BENCHMARK V21",
             "expected_active_version": 2,
         },
     )

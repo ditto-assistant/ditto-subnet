@@ -66,6 +66,13 @@ type SliceDatasetColumn struct {
 	// PackSHA256 is the SHA-256 of the compact pack exactly as encoded.
 	PackSHA256 string          `json:"pack_sha256"`
 	Pack       json.RawMessage `json:"pack"`
+	// Realization records bench >= 20 scorer-side surface realization and
+	// semantic-decoy provenance for this column. Omitted below bench 20.
+	Realization *SliceColumnRealization `json:"realization,omitempty"`
+	// CaseRxWeights maps case_id -> rx_i weight in (0, 1] for cases in this
+	// column discounted by the automated red-team baseline (bench >= 20).
+	// Cases absent from the map carry weight 1.0. Omitted below bench 20.
+	CaseRxWeights map[string]float64 `json:"case_rx_weights,omitempty"`
 }
 
 // SliceColumnPack is a decoded, validated slice column.
@@ -145,7 +152,60 @@ func checkSliceColumn(benchVersion int, col SliceDatasetColumn, raw []byte) (Pac
 	case p.GradingBenchVersion != col.GradingBenchVersion:
 		return Pack{}, fmt.Errorf("pack declares grading_bench_version %d, the season pinned %d", p.GradingBenchVersion, col.GradingBenchVersion)
 	}
-	if r := ValidateGenerated(raw, SliceGenerateRequest(col)); !r.Valid {
+	if col.Realization != nil {
+		if !protocol.DuelingRealizedBenchVersion(benchVersion) {
+			return Pack{}, fmt.Errorf("realization metadata is not allowed below bench_version %d", protocol.DuelingRealizedMinBenchVersion)
+		}
+		if !shaPattern.MatchString(col.Realization.SourcePackSHA256) ||
+			!shaPattern.MatchString(col.Realization.BankSHA256) ||
+			!shaPattern.MatchString(col.Realization.RealizedSHA256) {
+			return Pack{}, errors.New("realization digests must be 64 lowercase hex characters")
+		}
+		if col.Realization.RealizedSHA256 != Digest(raw) {
+			return Pack{}, errors.New("realization realized_sha256 does not match compact pack digest")
+		}
+		if col.Realization.FallbackRecords < 0 || col.Realization.DecoysInjected < 0 {
+			return Pack{}, errors.New("realization counts must be non-negative")
+		}
+		seenDropped := map[string]bool{}
+		for _, id := range col.Realization.DroppedCaseIDs {
+			if !idPattern.MatchString(id) || seenDropped[id] {
+				return Pack{}, fmt.Errorf("invalid or duplicate dropped case id %q", id)
+			}
+			seenDropped[id] = true
+		}
+		for _, c := range p.Cases {
+			if seenDropped[c.ID] {
+				return Pack{}, fmt.Errorf("dropped case id %q is still present in the pack", c.ID)
+			}
+		}
+	}
+	if len(col.CaseRxWeights) > 0 {
+		if !protocol.DuelingRealizedBenchVersion(benchVersion) {
+			return Pack{}, fmt.Errorf("case_rx_weights is not allowed below bench_version %d", protocol.DuelingRealizedMinBenchVersion)
+		}
+		packCaseIDs := make(map[string]bool, len(p.Cases))
+		for _, c := range p.Cases {
+			packCaseIDs[c.ID] = true
+		}
+		for cid, w := range col.CaseRxWeights {
+			if !idPattern.MatchString(cid) || !(w > 0 && w <= 1) {
+				return Pack{}, fmt.Errorf("case_rx_weights[%q] must be in (0, 1]", cid)
+			}
+			if !packCaseIDs[cid] {
+				return Pack{}, fmt.Errorf("case_rx_weights[%q] does not name a case in the pack", cid)
+			}
+		}
+	}
+	req := SliceGenerateRequest(col)
+	if col.Realization != nil && len(col.Realization.DroppedCaseIDs) > 0 {
+		remaining := req.Cases - len(col.Realization.DroppedCaseIDs)
+		if remaining < MinCases {
+			return Pack{}, fmt.Errorf("realization dropped too many cases (%d left, need >= %d)", remaining, MinCases)
+		}
+		req.Cases = remaining
+	}
+	if r := ValidateGenerated(raw, req); !r.Valid {
 		return Pack{}, fmt.Errorf("pack is invalid (%d issues, first %s)", len(r.Issues), r.Issues[0].Rule)
 	}
 	return p, nil

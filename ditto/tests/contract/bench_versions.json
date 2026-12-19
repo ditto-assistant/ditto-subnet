@@ -10,9 +10,10 @@
     16,
     17,
     18,
-    19
+    19,
+    20
   ],
-  "max_supported_bench_version": 19,
+  "max_supported_bench_version": 20,
   "min_executable_bench_version": 8,
   "supported_bench_versions": [
     8,
@@ -26,6 +27,7 @@
     16,
     17,
     18,
-    19
+    19,
+    20
   ]
 }

@@ -323,6 +323,7 @@ func executeDuelingSlice(ctx context.Context, slice *duelingSlice, env duelingSl
 			if err != nil {
 				return duelingSliceResult{}, fmt.Errorf("column %s: %w", id, err)
 			}
+			hasRx := protocol.DuelingRealizedBenchVersion(env.benchVersion) && len(col.Column.CaseRxWeights) > 0
 			for _, o := range outcomes {
 				// A failed /run is a 0, exactly as a datagen case that never
 				// answered: the column mean must not reward silence.
@@ -337,8 +338,21 @@ func executeDuelingSlice(ctx context.Context, slice *duelingSlice, env duelingSl
 					agg.BudgetExhausted++
 				}
 				agg.N++
-				agg.Sum += score
-				agg.SumSq += score * score
+				if hasRx {
+					rx := 1.0
+					if w, ok := col.Column.CaseRxWeights[o.CaseID]; ok && w > 0 && w <= 1 {
+						rx = w
+						if rx < 1.0 {
+							agg.RxDiscounted++
+						}
+					}
+					agg.Sum += float64(rx * score)
+					agg.SumSq += float64(rx * float64(score*score))
+					agg.RxWeightSum += rx
+				} else {
+					agg.Sum += score
+					agg.SumSq += score * score
+				}
 				row := protocol.CaseScore{
 					CaseID:          challenge.RoundCaseID(id, o.CaseID),
 					Category:        challenge.SliceCaseCategory,
@@ -351,6 +365,9 @@ func executeDuelingSlice(ctx context.Context, slice *duelingSlice, env duelingSl
 					row.Notes = append([]string(nil), o.Notes...)
 				}
 				result.rows = append(result.rows, row)
+			}
+			if agg.RxDiscounted == 0 {
+				agg.RxWeightSum = 0
 			}
 			if env.progress != nil {
 				env.progress(len(result.rows))
@@ -367,6 +384,7 @@ func duelingAggregates(columns []protocol.DuelingColumnDetails) []challenge.Duel
 	for i, c := range columns {
 		out[i] = challenge.DuelingColumnAggregate{
 			ColumnID: c.ColumnID, OwnerKey: c.OwnerKey, N: c.N, Sum: c.Sum, SumSq: c.SumSq, Substituted: c.Substituted,
+			RxWeightSum: c.RxWeightSum,
 		}
 	}
 	return out
@@ -441,6 +459,39 @@ func duelingReportDetails(benchVersion int, slice *duelingSlice, half scorer.Dat
 	if protocol.DuelingHeldOutBenchVersion(benchVersion) {
 		q := weighting.Qualifier
 		details.DatagenQualifier = &q
+	}
+	if protocol.DuelingRealizedBenchVersion(benchVersion) {
+		var realCols, fallbacks, decoys, dropped, rxDisc int
+		var model string
+		for _, col := range slice.columns {
+			if r := col.Column.Realization; r != nil {
+				realCols++
+				fallbacks += r.FallbackRecords
+				decoys += r.DecoysInjected
+				dropped += len(r.DroppedCaseIDs)
+				if model == "" && r.Model != "" {
+					model = r.Model
+				}
+			}
+		}
+		for _, c := range columns {
+			rxDisc += c.RxDiscounted
+		}
+		if realCols > 0 || rxDisc > 0 {
+			posture := "enforce"
+			if realCols == 0 {
+				posture = "rx_only"
+			}
+			details.Realization = &protocol.DuelingRealizationDetails{
+				Posture:         posture,
+				Model:           model,
+				RealizedColumns: realCols,
+				FallbackRecords: fallbacks,
+				DecoyRecords:    decoys,
+				DroppedCases:    dropped,
+				RxDiscounted:    rxDisc,
+			}
+		}
 	}
 	return details
 }

@@ -111,7 +111,7 @@ moves again with every later v13 lever. For the public full-profile seed
 | 17 (active, datagen half) | `2027-09-01T00:00:00Z` | `68df415cf0b8b92525f1011b6c1a92bf9fc5d65bae96e76b3fcaa1787c166c48` |
 | 18 (active, datagen half) | `2027-10-01T00:00:00Z` | `85ffc23800d9b874a7f9af6b45dc0706cba800bac5746b7e2e504350b6b466fb` |
 | 19 (active, datagen half) | `2027-11-01T00:00:00Z` | `371a570ab815f738bbae89b17165fc543b9e0e67454deaf994b836fabb9a63fb` |
-| 20 (staged, datagen half) | `2027-12-01T00:00:00Z` | `bedd51e8cf0569e0919435edeea78b31c1787efcec48cfbeed8ea9fa6e39a142` |
+| 20 (pre-activation, datagen half) | `2027-12-01T00:00:00Z` | `bedd51e8cf0569e0919435edeea78b31c1787efcec48cfbeed8ea9fa6e39a142` |
 
 Each is regenerated and asserted by CI (`TestV2KnownVector` and friends), so a
 value here that disagrees with `cmd/generate` is a bug in this table, not in the

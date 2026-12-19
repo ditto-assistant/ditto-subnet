@@ -25,22 +25,13 @@ import (
 // RotateSeedForVersion and DatasetEpochForVersion already serve staged
 // versions with the same epoch and the same mixing function.
 
-// BenchVersionV20 is the staged un-regexable generalization contract:
-// scorer-side seeded LLM realization, semantic decoys, implicit-transition
-// datagen breakers, pack policy 20 seed-sensitivity gate, and rx-weighted
-// dueling composite. Staged here so the datagen and challenge primitives can
-// land and be vector-pinned before the cross-layer PR promotes it into
-// epoch.go's supportedBenchVersions.
-const BenchVersionV20 = 20
-
-var datasetEpochV20 = time.Date(2027, 12, 1, 0, 0, 0, 0, time.UTC)
-
 // stagedBenchVersions are the generatable-but-unsupported contracts, in order.
 // Each is exactly one past the previous entry (or past the supported ceiling).
-// v16 (the dueling contract), v18 (the accuracy contract), and v19 (the
-// generalization contract) were staged here and promoted into epoch.go by the
-// cross-layer PRs that raised the shared ceiling.
-var stagedBenchVersions = []int{BenchVersionV20}
+// v16 (the dueling contract), v18 (the accuracy contract), v19 (the
+// generalization contract), and v20 (the un-regexable generalization contract)
+// were staged here and promoted into epoch.go by the cross-layer PRs that
+// raised the shared ceiling.
+var stagedBenchVersions = []int{}
 
 // StagedBenchVersions returns a copy of the staged versions.
 func StagedBenchVersions() []int {
@@ -78,12 +69,7 @@ func NewestGeneratableBenchVersion() int {
 // stagedDatasetEpoch returns a staged contract's epoch. Add a case per staged
 // version; promotion moves the case into DatasetEpochForVersion.
 func stagedDatasetEpoch(version int) (time.Time, bool) {
-	switch version {
-	case BenchVersionV20:
-		return datasetEpochV20, true
-	default:
-		return time.Time{}, false
-	}
+	return time.Time{}, false
 }
 
 // versionListForErrors renders the supported list, plus the staged list when

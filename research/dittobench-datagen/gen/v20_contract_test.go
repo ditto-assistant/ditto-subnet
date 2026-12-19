@@ -14,12 +14,12 @@ import (
 // profile, public surface salt 0).
 const v20KnownVectorWant = "bedd51e8cf0569e0919435edeea78b31c1787efcec48cfbeed8ea9fa6e39a142"
 
-func TestV20StagedContractAndKnownVector(t *testing.T) {
-	if protocol.SupportedBenchVersion(protocol.BenchVersionV20) || !protocol.StagedBenchVersion(protocol.BenchVersionV20) {
-		t.Fatal("v20 must be staged and not yet supported in this PR")
+func TestV20KnownVector(t *testing.T) {
+	if !protocol.SupportedBenchVersion(protocol.BenchVersionV20) || protocol.StagedBenchVersion(protocol.BenchVersionV20) {
+		t.Fatal("v20 must be supported and no longer staged")
 	}
 	if protocol.CurrentBenchVersion != protocol.BenchVersionV8 {
-		t.Fatal("staging v20 must not move CurrentBenchVersion")
+		t.Fatal("supporting v20 must not move the preactivation default")
 	}
 	for _, runSize := range []string{"small", "medium", "full"} {
 		v19, ok19 := ProfileForVersion(runSize, protocol.BenchVersionV19)
@@ -45,6 +45,11 @@ func TestV20StagedContractAndKnownVector(t *testing.T) {
 	}
 	if digest != v20KnownVectorWant {
 		t.Fatalf("v20 known vector: got %s, want %s", digest, v20KnownVectorWant)
+	}
+	for _, doc := range []string{"../docs/bench-versions.md", "../README.md"} {
+		if !strings.Contains(readFile(t, doc), v20KnownVectorWant) {
+			t.Fatalf("%s does not publish the pinned v20 vector", doc)
+		}
 	}
 }
 

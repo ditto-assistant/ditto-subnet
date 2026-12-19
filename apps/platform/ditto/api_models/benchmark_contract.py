@@ -116,6 +116,14 @@ _CONTRACTS = {
     # floor, $0.10 full-credit threshold, $0.50 run-budget cap). Availability
     # is not activation.
     19: BenchmarkContract(19, 9, True, False),
+    # v20 is the anti-regex generalization contract: four Top-5 shortcut breaker
+    # families in the first-party datagen half (implicit retraction, implicit
+    # alias, implicit cover, semantic decoy chain), secret-seeded scorer-side
+    # realization with timeline-placed semantic decoys, red-team rx per-case
+    # discounting (0.25) on both agent columns and generator credit, and pack
+    # policy 20 seed-sensitivity floor. Keeps v19's 75/25 composite, 0.80
+    # datagen qualifier, and priced-cost-v3. Availability is not activation.
+    20: BenchmarkContract(20, 9, True, False),
 }
 
 

@@ -117,6 +117,12 @@ def _settings(**overrides: Any) -> dict[str, Any]:
         "unreleased_copy_mode": "off",
         "unreleased_copy_threshold": 40.0,
         "one_paid_entry_per_operator": False,
+        "realizer_posture": "off",
+        "rx_solved_weight": 0.25,
+        "realizer_decoys_per_case": 2,
+        "realizer_equivalence_audit_rate": 0.05,
+        "realizer_max_disagreement": 0.02,
+        "realizer_model": None,
     }
     base.update(overrides)
     return base

@@ -45,7 +45,13 @@ import (
 // and the seeded phrase grammar (v19_phrasing.go, v19_breaker_phrasing.go).
 // Every new value pool in universe/ has >= 24 items and is checked on the
 // universe/ pool ledger (universe/pool_cardinality_test.go).
-const poolLedgerAuditedThrough = protocol.BenchVersionV19
+// v20 audit: gen/ adds V20FullEnvelope (slot table, configuration) and
+// v20BreakerMix (mix-audit classification, exempt as internal); universe/ adds
+// the four Top-5 cue-word / implicit-transition / semantic-decoy breaker
+// families (v20_breakers.go), which draw exclusively from existing audited
+// humandata/publicdata and v19BreakerProjects/v19BreakerFillers/v19BreakerResponses
+// pools (>= 24 items each) with no new small closed pools.
+const poolLedgerAuditedThrough = protocol.BenchVersionV20
 
 // TestPoolCardinalityCanary is the generator's pool-cardinality canary (#492,
 // item 4). A closed pool small enough to copy into a dispatch table is a

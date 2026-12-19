@@ -380,6 +380,32 @@ class GeneratorCompetitionSettings(BaseModel):
     only until operator policy is finalized. A revision written before this
     field existed reads as off, with no behavior change while off."""
 
+    realizer_posture: Literal["off", "shadow", "enforce"] = "off"
+    """Bench v20 scorer-side seeded realization and semantic-decoy posture:
+    ``off`` skips realization (shipped default); ``shadow`` runs realization
+    for telemetry without replacing the scored slice; ``enforce`` scores on
+    realized cases with timeline-placed semantic decoys. A revision written
+    before this field existed reads as off."""
+    rx_solved_weight: Annotated[float, Field(ge=0.0, le=1.0)] = 0.25
+    """Per-case weight applied on bench v20+ to any case solved by the
+    public-source red-team baseline (default 0.25, matching
+    ``protocol.DuelingRxSolvedWeight``). A revision written before this field
+    existed reads as 0.25."""
+    realizer_decoys_per_case: Annotated[int, Field(ge=0, le=8)] = 2
+    """Semantic decoy records injected per case by the v20 realizer (default
+    2). A revision written before this field existed reads as 2."""
+    realizer_equivalence_audit_rate: Annotated[float, Field(ge=0.0, le=1.0)] = 0.05
+    """Fraction of realized (original, realized) pairs audited for semantic
+    equivalence (default 0.05). A revision written before this field existed
+    reads as 0.05."""
+    realizer_max_disagreement: Annotated[float, Field(ge=0.0, le=1.0)] = 0.02
+    """Maximum equivalence-audit disagreement rate before realization falls
+    back (default 0.02). A revision written before this field existed reads
+    as 0.02."""
+    realizer_model: str | None = None
+    """Optional pinned model identifier for the v20 scorer-side paraphrase
+    realizer. Unset uses the scorer's deterministic template/entity realizer."""
+
     @model_validator(mode="after")
     def _coherent(self) -> GeneratorCompetitionSettings:
         if self.min_solver_owners > self.min_panel:
@@ -483,6 +509,18 @@ class GeneratorCompetitionSettings(BaseModel):
             params["frontier_escalation_max_failed_fraction"] = (
                 self.frontier_escalation_max_failed_fraction
             )
+        if self.realizer_posture != "off" and (
+            bench_version is None or bench_version >= 20
+        ):
+            params["realizer_posture"] = self.realizer_posture
+            params["rx_solved_weight"] = self.rx_solved_weight
+            params["realizer_decoys_per_case"] = self.realizer_decoys_per_case
+            params["realizer_equivalence_audit_rate"] = (
+                self.realizer_equivalence_audit_rate
+            )
+            params["realizer_max_disagreement"] = self.realizer_max_disagreement
+            if self.realizer_model is not None:
+                params["realizer_model"] = self.realizer_model
         return params
 
 

@@ -992,3 +992,97 @@ func TestDuelingSessionTotalsNeverSeeSliceCompletions(t *testing.T) {
 		t.Fatalf("non-dueling totals = %+v", got.catalog)
 	}
 }
+
+func TestV20DuelingSliceAppliesRxWeightsAndReportsRealization(t *testing.T) {
+	runner.Configure(true)
+	t.Cleanup(func() { runner.Configure(false) })
+	const seed = 778
+	policy := challenge.GradingBenchVersionV20
+	ds := challenge.SliceDataset{
+		Contract: challenge.SliceContractV1, BenchVersion: protocol.BenchVersionV20,
+		SeasonID: sliceTestSeason, SeasonIndex: 26120, RunSeed: seed,
+	}
+	for i := 0; i < protocol.DuelingSliceColumns; i++ {
+		id := challenge.SliceColumnID(i)
+		colSeed, err := challenge.SliceSeed(sliceTestSeasonSeed, seed, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		col := challenge.SliceDatasetColumn{
+			ColumnID: id, SubmissionID: "sub-" + id, OwnerKey: "coldkey:owner-" + id,
+			MinerHotkey: sliceTestHotkey, TreeSHA256: challenge.Digest([]byte("tree:" + id)),
+			GradingBenchVersion: policy, SliceSeed: colSeed,
+			Pack: sliceTestPack(t, i, colSeed, policy),
+		}
+		if i == 0 {
+			col.CaseRxWeights = map[string]float64{
+				"code-update-0": protocol.DuelingRxSolvedWeight,
+				"code-update-1": protocol.DuelingRxSolvedWeight,
+			}
+		}
+		compact, packSum, err := challenge.CompactPack(col.Pack)
+		if err != nil {
+			t.Fatal(err)
+		}
+		col.Pack, col.PackSHA256 = compact, packSum
+		col.Realization = &challenge.SliceColumnRealization{
+			SourcePackSHA256: packSum,
+			BankSHA256:       challenge.Digest([]byte("bank")),
+			RealizedSHA256:   packSum,
+			Model:            "claude-haiku-4-5",
+			FallbackRecords:  1,
+			DecoysInjected:   2,
+		}
+		ds.Columns = append(ds.Columns, col)
+	}
+	raw, err := json.Marshal(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := submitRequest{
+		BenchVersion: protocol.BenchVersionV20, Seed: seed,
+		DuelingSliceMode: duelingSliceMode, DuelingSliceBytes: raw,
+		ExpectedSliceSHA256: challenge.Digest(raw), DuelingOwnerKey: ownerKey(sliceTestOwner),
+	}
+	slice, err := decodeDuelingSlice(req, seed)
+	if err != nil {
+		t.Fatalf("decode v20 slice: %v", err)
+	}
+	h := &sliceHarness{answer: sliceAnswers(t, slice, map[string]string{
+		"c0": "gold", "c1": "gold", "c2": "gold", "c3": "wrong", "c4": "gold",
+	})}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	res, err := executeDuelingSlice(context.Background(), slice, duelingSliceEnv{
+		harnessURL: srv.URL, benchVersion: protocol.BenchVersionV20, seed: seed,
+		toolSrv: toolexec.NewServer(), concurrency: 2,
+	})
+	if err != nil {
+		t.Fatalf("execute v20 slice: %v", err)
+	}
+	wantRxSum := float64(protocol.DuelingSliceCasesPerColumn-2) + 2*protocol.DuelingRxSolvedWeight
+	if math.Abs(res.columns[0].RxWeightSum-wantRxSum) > 1e-9 || res.columns[0].RxDiscounted != 2 {
+		t.Fatalf("c0 rx weights = %+v, want rx_weight_sum=%v rx_discounted=2", res.columns[0], wantRxSum)
+	}
+	if math.Abs(res.columns[0].Sum-wantRxSum) > 1e-9 {
+		t.Fatalf("c0 weighted sum = %v, want %v", res.columns[0].Sum, wantRxSum)
+	}
+	if res.columns[1].RxWeightSum != 0 || res.columns[1].RxDiscounted != 0 {
+		t.Fatalf("undiscounted column should omit rx fields: %+v", res.columns[1])
+	}
+	half := scorer.DatagenHalf{Raw: 0.85, Gate: 1.0, RawStderr: 0.02}
+	details := duelingReportDetails(protocol.BenchVersionV20, slice, half, nil, nil, res.columns)
+	if details.Realization == nil ||
+		details.Realization.Posture != "enforce" ||
+		details.Realization.Model != "claude-haiku-4-5" ||
+		details.Realization.RealizedColumns != protocol.DuelingSliceColumns ||
+		details.Realization.FallbackRecords != protocol.DuelingSliceColumns ||
+		details.Realization.DecoyRecords != 2*protocol.DuelingSliceColumns ||
+		details.Realization.RxDiscounted != 2 {
+		t.Fatalf("details.Realization = %+v", details.Realization)
+	}
+	if details.Columns[0].RxWeightSum != res.columns[0].RxWeightSum || details.Columns[0].RxDiscounted != 2 {
+		t.Fatalf("details.Columns[0] = %+v", details.Columns[0])
+	}
+}

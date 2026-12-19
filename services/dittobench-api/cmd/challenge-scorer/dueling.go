@@ -68,12 +68,13 @@ type duelingWork struct {
 	Candidates []duelingCandidate `json:"candidates,omitempty"`
 
 	// slice
-	PreparationID  string               `json:"preparation_id,omitempty"`
-	SeasonIndex    int64                `json:"season_index,omitempty"`
-	RunSeed        int64                `json:"run_seed,omitempty"`
-	CasesPerColumn int                  `json:"cases_per_column,omitempty"`
-	Columns        []duelingSliceColumn `json:"columns,omitempty"`
-	Fallback       *duelingSource       `json:"fallback,omitempty"`
+	PreparationID  string                  `json:"preparation_id,omitempty"`
+	SeasonIndex    int64                   `json:"season_index,omitempty"`
+	RunSeed        int64                   `json:"run_seed,omitempty"`
+	CasesPerColumn int                     `json:"cases_per_column,omitempty"`
+	Columns        []duelingSliceColumn    `json:"columns,omitempty"`
+	Fallback       *duelingSource          `json:"fallback,omitempty"`
+	Realization    *duelingRealizationSpec `json:"realization,omitempty"`
 }
 
 // duelingSource is one generator's exact source archive and identity.
@@ -349,6 +350,7 @@ func batteryCandidate(ctx context.Context, cache *buildCache, w *duelingWork, wi
 	}
 	policy := 0
 	var first []byte
+	var packs []challenge.Pack
 	for i, seed := range w.Seeds {
 		raw, failure, err := generateValidated(ctx, b.Prog, request(seed))
 		if err != nil {
@@ -373,6 +375,17 @@ func batteryCandidate(ctx context.Context, cache *buildCache, w *duelingWork, wi
 			res.Error = fmt.Sprintf("seed %d: pack declares grading_bench_version %d, seed 0 declared %d", i, p.GradingBenchVersion, policy)
 			return res, nil
 		}
+		packs = append(packs, p)
+	}
+	if policy >= challenge.GradingBenchVersionV20 {
+		if len(packs) < 2 {
+			res.Error = boundError(fmt.Sprintf("v20_seed_sensitivity: policy %d needs at least 2 qualification seeds, battery has %d", policy, len(packs)))
+			return res, nil
+		}
+		if _, issues := challenge.ValidateV20SeedSensitivity(packs); len(issues) > 0 {
+			res.Error = boundError(fmt.Sprintf("%s: %s", issues[0].Rule, issues[0].Message))
+			return res, nil
+		}
 	}
 	again, failure, err := generateValidated(ctx, b.Prog, request(w.Seeds[0]))
 	if err != nil {
@@ -393,9 +406,10 @@ func batteryCandidate(ctx context.Context, cache *buildCache, w *duelingWork, wi
 // sliceSpec is one slice to generate: its header and its columns' pins. The
 // serve path and reproduce-slice share it.
 type sliceSpec struct {
-	Header   challenge.SliceDataset // Columns unused
-	Columns  []duelingSliceColumn
-	Fallback *duelingSource
+	Header      challenge.SliceDataset // Columns unused
+	Columns     []duelingSliceColumn
+	Fallback    *duelingSource
+	Realization *duelingRealizationSpec
 }
 
 // checkSliceSpec refuses a slice this build cannot produce before anything is
@@ -532,6 +546,13 @@ func buildSlice(ctx context.Context, cache *buildCache, spec sliceSpec) ([]slice
 					}
 				}
 			}
+			if res.OK && spec.Realization != nil {
+				if err := applySliceRealization(spec.Header.BenchVersion, spec.Realization, &col); err != nil {
+					errs[idx] = err
+					cancel()
+					return
+				}
+			}
 			results[idx] = res
 			dsCols[idx] = col
 		}(i, pin)
@@ -574,8 +595,9 @@ func runSlice(ctx context.Context, cache *buildCache, w *duelingWork) (sliceResu
 		Header: challenge.SliceDataset{
 			BenchVersion: w.BenchVersion, SeasonID: w.SeasonID, SeasonIndex: w.SeasonIndex, RunSeed: w.RunSeed,
 		},
-		Columns:  append([]duelingSliceColumn(nil), w.Columns...),
-		Fallback: w.Fallback,
+		Columns:     append([]duelingSliceColumn(nil), w.Columns...),
+		Fallback:    w.Fallback,
+		Realization: w.Realization,
 	}
 	if err := checkSliceSpec(&spec, w.CasesPerColumn); err != nil {
 		return out, err

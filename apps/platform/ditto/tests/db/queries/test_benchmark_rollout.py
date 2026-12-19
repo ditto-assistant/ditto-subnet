@@ -185,6 +185,7 @@ async def test_admin_status_read_does_not_start_rollout(
             17,
             18,
             19,
+            20,
         ]
         contracts = control["contracts"]
         assert isinstance(contracts, list)
@@ -207,6 +208,7 @@ async def test_admin_status_read_does_not_start_rollout(
             17,
             18,
             19,
+            20,
         ]
         assert control["status"] == "inactive"
         count = await session.scalar(select(func.count(BenchmarkRollout.rollout_id)))
@@ -245,6 +247,7 @@ def _capabilities(now: datetime) -> tuple[dict, dict]:
                 17,
                 18,
                 19,
+                20,
             ],
             "deterministic_v13_datasets": True,
             "v14_scored_runtime_env": {
@@ -298,7 +301,7 @@ def _capabilities(now: datetime) -> tuple[dict, dict]:
             },
             # A v16+ (dueling) scorer forwards its slice versions; Platform
             # leases 16+ only to validators that list the version here.
-            "dueling_slice_bench_versions": [16, 17, 18, 19],
+            "dueling_slice_bench_versions": [16, 17, 18, 19, 20],
             "observed_at": int(now.timestamp()),
             "software_version": "1.3.0",
             "source_revision": revision,
@@ -2739,7 +2742,7 @@ async def test_admin_start_route_is_parameterised_by_version(
 
         # An unshipped version fails closed rather than opening a bad rollout.
         with pytest.raises(HTTPException) as exc_info:
-            await get_rollout(None, session, "20")
+            await get_rollout(None, session, "21")
         assert exc_info.value.status_code == 409
         with pytest.raises(HTTPException) as not_found:
             await get_rollout(None, session, "banana")
