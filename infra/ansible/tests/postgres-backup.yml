@@ -46,3 +46,8 @@
         that:
           - role_tasks[0].block[7]['ansible.builtin.systemd'].enabled is true
           - role_tasks[0].block[7]['ansible.builtin.systemd'].state == 'started'
+          - defaults.postgres_backup_mirror_enabled is false
+          - role_tasks[1].block[1].no_log is true
+          - role_tasks[1].block[1].delegate_to == 'localhost'
+          - role_tasks[1].block[2]['ansible.builtin.copy'].mode == '0600'
+          - role_tasks[1].block[2].no_log is true
