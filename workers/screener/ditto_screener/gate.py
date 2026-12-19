@@ -3641,6 +3641,7 @@ class BuildGate:
             CathedralBuildSettings(
                 api_url=config.cathedral_api_url,
                 api_key_file=config.cathedral_api_key_file,
+                team_id=config.cathedral_team_id,
                 template=config.cathedral_template,
                 builder_image=config.cathedral_builder_image,
                 builder_digest=config.cathedral_builder_digest,
