@@ -94,19 +94,30 @@
         owner: root
         group: root
         mode: "0644"
-      register: validator_pylon_dockerfile
 
-    - name: Check whether the patched Pylon image is already built
+    - name: Read the installed Pylon Dockerfile checksum
+      ansible.builtin.stat:
+        path: "{{ validator_pylon_build_dir }}/Dockerfile"
+        checksum_algorithm: sha256
+      register: validator_pylon_dockerfile_stat
+
+    - name: Check whether the patched Pylon image matches the installed Dockerfile
       ansible.builtin.command:
-        cmd: "docker image inspect {{ validator_pylon_image }}"
-      register: validator_pylon_image_inspect
+        cmd: "docker image inspect --format '{% raw %}{{ index .Config.Labels \"io.heyditto.dockerfile_sha256\" }}{% endraw %}' {{ validator_pylon_image }}"
+      register: validator_pylon_image_label
       changed_when: false
       failed_when: false
 
     - name: Build the patched Pylon image from the digest-pinned base
       ansible.builtin.command:
-        cmd: "docker build --platform linux/amd64 -t {{ validator_pylon_image }} {{ validator_pylon_build_dir }}"
-      when: validator_pylon_dockerfile.changed or validator_pylon_image_inspect.rc != 0
+        cmd: >-
+          docker build --platform linux/amd64
+          --label io.heyditto.dockerfile_sha256={{ validator_pylon_dockerfile_stat.stat.checksum }}
+          -t {{ validator_pylon_image }}
+          {{ validator_pylon_build_dir }}
+      when: >-
+        validator_pylon_image_label.rc != 0 or
+        (validator_pylon_image_label.stdout | trim) != validator_pylon_dockerfile_stat.stat.checksum
       notify: restart ditto-pylon
 
     - name: Install the Pylon sidecar unit
