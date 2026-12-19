@@ -6,7 +6,7 @@
 # and stalls Pylon's recent-neurons cache.
 FROM docker.io/backenddevelopersltd/bittensor-pylon:2.3.3@sha256:162a2c56b1183b1420d1c86dad135334380aeadb78e609ded4f52fd6d169efc5
 
-RUN /app/pylon_service/.venv/bin/python -c '
+RUN /app/pylon_service/.venv/bin/python - <<'PY'
 import hashlib, pathlib
 p = pathlib.Path("/app/pylon_service/.venv/lib/python3.13/site-packages/turbobt/substrate/transports/websocket.py")
 src = p.read_text()
@@ -34,4 +34,4 @@ assert src.count(old) == 1, "websocket.py anchor mismatch"
 patched = src.replace(old, new, 1)
 compile(patched, str(p), "exec")
 p.write_text(patched)
-'
+PY
