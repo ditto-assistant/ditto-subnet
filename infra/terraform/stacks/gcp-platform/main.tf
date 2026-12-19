@@ -147,7 +147,7 @@ resource "google_compute_resource_policy" "platform_postgres_daily" {
 # --- App VMs: one per deploy env (public IP for HTTP ingress + direct egress). ---
 module "app" {
   source   = "../../modules/compute/gcp"
-  for_each = local.app_envs
+  for_each = { for env, app in local.app_envs : env => app if env != "dev" || var.dev_vms_enabled }
 
   project               = var.project
   name                  = each.value.hostname
@@ -647,7 +647,7 @@ resource "google_secret_manager_secret_iam_member" "platform_api_access" {
 # deferred to apply.
 # A stopped VM releases its ephemeral IP, so a stopped env has no record.
 resource "cloudflare_record" "api" {
-  for_each = var.manage_dns ? { for env, app in local.app_envs : env => app if app.running } : {}
+  for_each = var.manage_dns ? { for env, app in local.app_envs : env => app if app.running && (env != "dev" || var.dev_vms_enabled) } : {}
 
   zone_id = var.cloudflare_zone_id
   name    = each.value.domain
