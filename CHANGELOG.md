@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.551.0 (2026-12-19)
+
+### Chores
+
+- **gcp-platform**: Rightsize ditto-validator-prod, retire stopped dev VMs, and prune public AR
+  repos ([#3863](https://github.com/ditto-assistant/ditto-subnet/pull/3863),
+  [`69c2e32`](https://github.com/ditto-assistant/ditto-subnet/commit/69c2e32c819db6f4b3486f7c41c90dd8d106030d))
+
+### Features
+
+- **cathedral**: Add optional X-Cathedral-Team header support to eval and screener clients
+  ([#3864](https://github.com/ditto-assistant/ditto-subnet/pull/3864),
+  [`7b9f19d`](https://github.com/ditto-assistant/ditto-subnet/commit/7b9f19df1332c5728294f8857d6deabe7225ccb1))
+
+
 ## v0.550.0 (2026-12-19)
 
 ### Features
