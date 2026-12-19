@@ -70,6 +70,10 @@ class ImageTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(
             "get_epoch_containing_block", inspect.getsource(services.WeightService)
         )
+        from turbobt.substrate.transports.websocket import WebSocketTransport
+
+        ws_source = inspect.getsource(WebSocketTransport.__init__)
+        self.assertIn('kwargs.setdefault("max_size", 16 * 1024 * 1024)', ws_source)
 
     def test_every_installed_drand_call_exists_in_v2(self):
         calls = set()

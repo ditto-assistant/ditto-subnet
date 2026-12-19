@@ -21,6 +21,7 @@ SOURCE_HASHES = {
     "contact": "aeb08229f3150ff52c453d7dba44ee8903019a5c60b78e23d0a4a68d2791552f",
     "router": "d106969ff2d44573231f3dbc9ce86951a10c240777e963ed03cfbbdb4e3174d1",
     "turbobt": "840418d3d294558943584a08b24be9b144916b6bcd24e4bc5ec6eba4cd70c6bd",
+    "websocket": "142598740ace831710fe18e3d50c82e7e38c6d5673dc47b3c127dccab03990ce",
 }
 DEPENDENCIES_HASH = "8078226057cc9523a5b07a3a14bdf320bef4cd5d16a4f7cd0f500ecea55560d9"
 
@@ -74,6 +75,28 @@ def patch(name: str, source: str) -> str:
             source,
             "            storage_index = _get_mechid_storage_index(self.subnet.netuid, mechanism_id)\n",
             "",
+        )
+    elif name == "websocket":
+        # Subtensor spec_version 600 metadata exceeds websockets' 1 MiB default
+        # frame limit (1,060,218 > 1,048,576 bytes). Raise the default ceiling
+        # to 16 MiB so state_getMetadata succeeds while keeping frames bounded.
+        source = replace_once(
+            source,
+            "        self.__connections = self._connections_generator(\n"
+            "            websockets.asyncio.client.connect(\n"
+            "                uri,\n"
+            "                open_timeout=timeout.connect,\n"
+            "                **kwargs,\n"
+            "            ),\n"
+            "        )\n",
+            '        kwargs.setdefault("max_size", 16 * 1024 * 1024)\n'
+            "        self.__connections = self._connections_generator(\n"
+            "            websockets.asyncio.client.connect(\n"
+            "                uri,\n"
+            "                open_timeout=timeout.connect,\n"
+            "                **kwargs,\n"
+            "            ),\n"
+            "        )\n",
         )
     elif name == "contact":
         source = replace_once(
@@ -203,6 +226,7 @@ def main() -> None:
         "contact": service / "bittensor/contact.py",
         "router": service / "bittensor/contact_router.py",
         "turbobt": site / "turbobt/subnet.py",
+        "websocket": site / "turbobt/substrate/transports/websocket.py",
     }
     # Validate every input before writing any adapted source.
     patched = {name: patch(name, path.read_text()) for name, path in paths.items()}
