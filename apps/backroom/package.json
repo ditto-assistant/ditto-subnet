@@ -16,7 +16,7 @@
     "deploy": "pnpm run build && wrangler deploy"
   },
   "dependencies": {
-    "@cloudflare/vite-plugin": "^1.26.0",
+    "@cloudflare/vite-plugin": "^2.0.3",
     "@cloudflare/workers-oauth-provider": "^0.8.3",
     "@modelcontextprotocol/sdk": "^1.32.0",
     "@tailwindcss/vite": "^4.1.18",
