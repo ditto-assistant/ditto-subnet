@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.555.0 (2026-12-20)
+
+### Features
+
+- **platform,backroom,validator**: Implement SN118 Proof of Product Improvement (PoPI) with Backroom
+  MCP migration ([#3872](https://github.com/ditto-assistant/ditto-subnet/pull/3872),
+  [`0162905`](https://github.com/ditto-assistant/ditto-subnet/commit/0162905980535af74eea8552860a3092c0367ca1))
+
+### Refactoring
+
+- **cli,platform**: Clean up miner CLI shared helpers, subparser flags, and queue edge cases
+  ([#3871](https://github.com/ditto-assistant/ditto-subnet/pull/3871),
+  [`6361258`](https://github.com/ditto-assistant/ditto-subnet/commit/63612589cb24967267775396b09308b71ed1a95b))
+
+
 ## v0.554.0 (2026-12-20)
 
 ### Features
