@@ -576,13 +576,14 @@ func buildSlice(ctx context.Context, cache *buildCache, spec sliceSpec) ([]slice
 				log.Printf("dueling slice %s shadow realization skeleton collection skipped: %v", spec.Header.SeasonID, err)
 			} else if len(missing) > 0 {
 				bank, err := spec.FillBank(ctx, missing)
+				if bank != nil {
+					spec.Realization.Bank = bank
+				}
 				if err != nil {
 					if spec.Realization.Posture == "enforce" {
 						return nil, nil, "", err
 					}
 					log.Printf("dueling slice %s shadow realization bank fill skipped: %v", spec.Header.SeasonID, err)
-				} else if bank != nil {
-					spec.Realization.Bank = bank
 				}
 			}
 		}
@@ -593,6 +594,11 @@ func buildSlice(ctx context.Context, cache *buildCache, spec sliceSpec) ([]slice
 					return nil, nil, "", err
 				}
 				log.Printf("dueling slice %s column %s shadow realization skipped: %v", spec.Header.SeasonID, dsCols[i].ColumnID, err)
+				results[i].Realization = &sliceColumnRealizationSummary{
+					Posture: spec.Realization.Posture,
+					Model:   spec.Realization.Model,
+					Error:   boundError(err.Error()),
+				}
 				continue
 			}
 			results[i].Realization = summary

@@ -98,9 +98,16 @@ type RealizeReport struct {
 	DecoysInjected    int      `json:"decoys_injected"`
 	RenamedEntities   int      `json:"renamed_entities"`
 	NearTwinsKept     int      `json:"near_twins_kept"`
-	DroppedCaseIDs    []string `json:"dropped_case_ids,omitempty"`
-	UnrealizedCaseIDs []string `json:"unrealized_case_ids,omitempty"`
+	DroppedCaseIDs    []string       `json:"dropped_case_ids,omitempty"`
+	DropReasons       map[string]int `json:"drop_reasons,omitempty"`
+	UnrealizedCaseIDs []string       `json:"unrealized_case_ids,omitempty"`
 }
+
+// MaxCollectPackFillerSkeletons caps how many repeated non-evidence filler
+// templates CollectPackSkeletons adds after all evidence and question
+// skeletons so template-based filler is realized without blowing the bank
+// budget on generators that emit thousands of unique one-off filler notes.
+const MaxCollectPackFillerSkeletons = 30
 
 // SkeletonEntry is one unique value-blind record or question skeleton extracted
 // from a pack for scorer-side realization bank construction.
@@ -110,8 +117,13 @@ type SkeletonEntry struct {
 	Skeleton string `json:"skeleton"`
 }
 
-// CollectPackSkeletons extracts the deduplicated, sorted value-blind record and
+// CollectPackSkeletons extracts the deduplicated value-blind record and
 // question skeletons that RealizePack will look up in a RealizationBank.
+// Evidence records (cited in at least one case's EvidencePairIDs) and case
+// questions are always collected first; repeated non-evidence filler templates
+// (appearing >= 2 times) are appended up to MaxCollectPackFillerSkeletons so
+// template generators get full-pack realization without paying to realize
+// thousands of unique one-off filler notes.
 func CollectPackSkeletons(pack Pack, opts RealizeOptions) ([]SkeletonEntry, error) {
 	if len(opts.SeasonSecret) == 0 {
 		return nil, errors.New("realize: season secret must be non-empty")
@@ -121,32 +133,80 @@ func CollectPackSkeletons(pack Pack, opts RealizeOptions) ([]SkeletonEntry, erro
 		rename = BuildEntityRenameMap(pack, opts.SeasonSecret, opts.SliceSeed)
 	}
 	packValues := collectPackValues(pack)
-	byDigest := map[string]SkeletonEntry{}
+	evidenceIDs := map[string]bool{}
+	for _, c := range pack.Cases {
+		for _, id := range c.EvidencePairIDs {
+			evidenceIDs[id] = true
+		}
+	}
+	primaryByDigest := map[string]SkeletonEntry{}
+	fillerByDigest := map[string]SkeletonEntry{}
+	fillerCounts := map[string]int{}
 	for _, w := range pack.MemoryWaves {
 		for _, pr := range w.Pairs {
 			skel, _, digest := Skeletonize(pr.Prompt, packValues, rename)
-			byDigest[digest] = SkeletonEntry{
-				Digest:   digest,
-				Kind:     "record",
-				Skeleton: skel,
+			if evidenceIDs[pr.PairID] {
+				primaryByDigest[digest] = SkeletonEntry{
+					Digest:   digest,
+					Kind:     "record",
+					Skeleton: skel,
+				}
+			} else {
+				fillerCounts[digest]++
+				if _, exists := fillerByDigest[digest]; !exists {
+					fillerByDigest[digest] = SkeletonEntry{
+						Digest:   digest,
+						Kind:     "record",
+						Skeleton: skel,
+					}
+				}
 			}
 		}
 	}
 	for _, c := range pack.Cases {
 		skel, _, digest := Skeletonize(c.Question, packValues, rename)
-		if _, exists := byDigest[digest]; !exists {
-			byDigest[digest] = SkeletonEntry{
+		if _, exists := primaryByDigest[digest]; !exists {
+			primaryByDigest[digest] = SkeletonEntry{
 				Digest:   digest,
 				Kind:     "question",
 				Skeleton: skel,
 			}
 		}
 	}
-	out := make([]SkeletonEntry, 0, len(byDigest))
-	for _, entry := range byDigest {
-		out = append(out, entry)
+	primary := make([]SkeletonEntry, 0, len(primaryByDigest))
+	for _, entry := range primaryByDigest {
+		primary = append(primary, entry)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Digest < out[j].Digest })
+	sort.Slice(primary, func(i, j int) bool { return primary[i].Digest < primary[j].Digest })
+
+	type rankedFiller struct {
+		entry SkeletonEntry
+		count int
+	}
+	var fillers []rankedFiller
+	for digest, entry := range fillerByDigest {
+		if _, alreadyPrimary := primaryByDigest[digest]; alreadyPrimary {
+			continue
+		}
+		if fillerCounts[digest] < 2 {
+			continue
+		}
+		fillers = append(fillers, rankedFiller{entry: entry, count: fillerCounts[digest]})
+	}
+	sort.Slice(fillers, func(i, j int) bool {
+		if fillers[i].count != fillers[j].count {
+			return fillers[i].count > fillers[j].count
+		}
+		return fillers[i].entry.Digest < fillers[j].entry.Digest
+	})
+	if len(fillers) > MaxCollectPackFillerSkeletons {
+		fillers = fillers[:MaxCollectPackFillerSkeletons]
+	}
+	out := make([]SkeletonEntry, 0, len(primary)+len(fillers))
+	out = append(out, primary...)
+	for _, f := range fillers {
+		out = append(out, f.entry)
+	}
 	return out, nil
 }
 
@@ -235,6 +295,14 @@ var gazetteerAllowlist = map[string]bool{
 	"dollar": true, "euro": true, "pound": true, "yen": true, "franc": true, "krone": true,
 	"monday's": true, "tuesday's": true, "wednesday's": true, "thursday's": true,
 	"friday's": true, "saturday's": true, "sunday's": true,
+	// Compass directions and short day/month abbreviations
+	"east": true, "west": true, "northeast": true, "northwest": true,
+	"southeast": true, "southwest": true,
+	"jan": true, "feb": true, "mar": true, "apr": true, "jun": true,
+	"jul": true, "aug": true, "sep": true, "sept": true, "oct": true,
+	"nov": true, "dec": true,
+	"mon": true, "tue": true, "tues": true, "wed": true, "thu": true,
+	"thur": true, "thurs": true, "fri": true, "sat": true, "sun": true,
 }
 
 var commonSentenceStarters = map[string]bool{
@@ -460,9 +528,18 @@ func BuildEntityRenameMap(p Pack, seasonSecret []byte, sliceSeed string) EntityR
 		corpus = append(corpus, c.Question, c.ExpectedAnswer)
 		corpus = append(corpus, c.AcceptAny...)
 		corpus = append(corpus, c.DistractorAnswers...)
+		corpus = append(corpus, c.DumpGuard...)
+		if c.ForbiddenAnswer != "" {
+			corpus = append(corpus, c.ForbiddenAnswer)
+		}
+		corpus = append(corpus, c.AnswerItems...)
+		for _, alts := range c.AnswerItemAcceptAny {
+			corpus = append(corpus, alts...)
+		}
 	}
 
 	lowerWords := map[string]bool{}
+	upperWords := map[string]bool{}
 	candidates := map[string]bool{}
 	quotedHandles := map[string]bool{}
 
@@ -470,6 +547,8 @@ func BuildEntityRenameMap(p Pack, seasonSecret []byte, sliceSeed string) EntityR
 		for _, w := range wordTokenRe.FindAllString(text, -1) {
 			if len(w) > 0 && unicode.IsLower(rune(w[0])) {
 				lowerWords[strings.ToLower(w)] = true
+			} else if len(w) >= 3 && w == strings.ToUpper(w) {
+				upperWords[strings.ToLower(w)] = true
 			}
 		}
 		for _, m := range quotedHandleRe.FindAllStringSubmatch(text, -1) {
@@ -482,11 +561,39 @@ func BuildEntityRenameMap(p Pack, seasonSecret []byte, sliceSeed string) EntityR
 		}
 	}
 
+	// Protect direction phrases (including every accepted synonym from
+	// grade.ClaimAlternatives / grade.DirectionPhrases), date/money/number
+	// tokens, and identifiers containing underscores/digits from entity
+	// renaming so typed graders never lose grounding.
+	protectedTokens := map[string]bool{}
+	gradingVersion := p.GradingBenchVersion
+	if !SupportsGradingBenchVersion(gradingVersion) {
+		gradingVersion = GradingBenchVersion
+	}
+	for _, c := range p.Cases {
+		if c.AnswerKind == protocol.AnswerDirection || c.AnswerKind == protocol.AnswerDate || c.AnswerKind == protocol.AnswerMoney || c.AnswerKind == protocol.AnswerNumber {
+			fields := append(append(append([]string{c.ExpectedAnswer, c.ForbiddenAnswer}, c.AcceptAny...), c.DistractorAnswers...), c.DumpGuard...)
+			for _, grp := range grade.ClaimAlternatives(c.GradingCaseAt(gradingVersion)) {
+				fields = append(fields, grp...)
+			}
+			if c.AnswerKind == protocol.AnswerDirection {
+				for _, f := range append([]string{c.ExpectedAnswer, c.ForbiddenAnswer}, c.DistractorAnswers...) {
+					fields = append(fields, grade.DirectionPhrases(f)...)
+				}
+			}
+			for _, field := range fields {
+				for _, w := range wordTokenRe.FindAllString(field, -1) {
+					protectedTokens[strings.ToLower(w)] = true
+				}
+			}
+		}
+	}
+
 	// Collect eligible proper-name tokens and quoted handles in sorted order.
 	eligibleSet := map[string]bool{}
 	for tok := range candidates {
 		low := strings.ToLower(tok)
-		if gazetteerAllowlist[low] || commonSentenceStarters[low] {
+		if gazetteerAllowlist[low] || commonSentenceStarters[low] || protectedTokens[low] || upperWords[low] {
 			continue
 		}
 		if isLowerOrPluralIn(tok, lowerWords) {
@@ -496,7 +603,10 @@ func BuildEntityRenameMap(p Pack, seasonSecret []byte, sliceSeed string) EntityR
 	}
 	for h := range quotedHandles {
 		low := strings.ToLower(h)
-		if gazetteerAllowlist[low] || commonSentenceStarters[low] {
+		if strings.ContainsAny(h, "_0123456789") {
+			continue
+		}
+		if gazetteerAllowlist[low] || commonSentenceStarters[low] || protectedTokens[low] || upperWords[low] {
 			continue
 		}
 		if isLowerOrPluralIn(h, lowerWords) {
@@ -513,6 +623,14 @@ func BuildEntityRenameMap(p Pack, seasonSecret []byte, sliceSeed string) EntityR
 
 	used := map[string]bool{}
 	for _, tok := range eligible {
+		used[strings.ToLower(tok)] = true
+	}
+	// Never emit a pseudo-name that collides with any existing word in the
+	// pack corpus (prevents accidental answer_leak or distractor collisions).
+	for w := range lowerWords {
+		used[w] = true
+	}
+	for tok := range candidates {
 		used[strings.ToLower(tok)] = true
 	}
 
@@ -592,68 +710,65 @@ func BuildEntityRenameMap(p Pack, seasonSecret []byte, sliceSeed string) EntityR
 	return res
 }
 
-// ApplyRename replaces every mapped entity token in text on word boundaries.
+// ApplyRename replaces every mapped entity token in text on word boundaries in
+// a single simultaneous pass so no replacement output can ever be rewritten by
+// another key.
 func (m EntityRenameMap) Apply(text string) string {
 	if len(m.Forward) == 0 || text == "" {
 		return text
 	}
-	keys := make([]string, 0, len(m.Forward))
-	for k := range m.Forward {
-		keys = append(keys, k)
-	}
-	// Longest-first avoids partial overlap on hyphenated names.
-	sort.Slice(keys, func(i, j int) bool {
-		if len(keys[i]) != len(keys[j]) {
-			return len(keys[i]) > len(keys[j])
+	var b strings.Builder
+	b.Grow(len(text))
+	i := 0
+	for i < len(text) {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if !isWordRune(r) {
+			b.WriteString(text[i : i+size])
+			i += size
+			continue
 		}
-		return keys[i] < keys[j]
-	})
-	out := text
-	for _, k := range keys {
-		out = replaceWordBoundary(out, k, m.Forward[k])
+		// Consume one word token (including hyphenated compounds like
+		// "North-Dock" when mapped as a whole key, otherwise falling back to
+		// individual word segments).
+		start := i
+		for i < len(text) {
+			r2, s2 := utf8.DecodeRuneInString(text[i:])
+			if !isWordRune(r2) {
+				break
+			}
+			i += s2
+		}
+		// Check for a hyphenated compound match starting at start (e.g.
+		// "North-Dock" where capTokenRe matched across '-').
+		if i < len(text) && text[i] == '-' {
+			j := i + 1
+			for j < len(text) {
+				r2, s2 := utf8.DecodeRuneInString(text[j:])
+				if !isWordRune(r2) {
+					break
+				}
+				j += s2
+			}
+			if j > i+1 {
+				if repl, ok := m.Forward[text[start:j]]; ok {
+					b.WriteString(repl)
+					i = j
+					continue
+				}
+			}
+		}
+		tok := text[start:i]
+		if repl, ok := m.Forward[tok]; ok {
+			b.WriteString(repl)
+		} else {
+			b.WriteString(tok)
+		}
 	}
-	return out
+	return b.String()
 }
 
 func isWordRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
-}
-
-func replaceWordBoundary(s, old, repl string) string {
-	if old == "" || old == repl || !strings.Contains(s, old) {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	i := 0
-	for i < len(s) {
-		idx := strings.Index(s[i:], old)
-		if idx < 0 {
-			b.WriteString(s[i:])
-			break
-		}
-		pos := i + idx
-		end := pos + len(old)
-		leftOK := true
-		if pos > 0 {
-			r, _ := utf8.DecodeLastRuneInString(s[:pos])
-			leftOK = !isWordRune(r)
-		}
-		rightOK := true
-		if end < len(s) {
-			r, _ := utf8.DecodeRuneInString(s[end:])
-			rightOK = !isWordRune(r)
-		}
-		if leftOK && rightOK {
-			b.WriteString(s[i:pos])
-			b.WriteString(repl)
-			i = end
-		} else {
-			b.WriteString(s[i : pos+1])
-			i = pos + 1
-		}
-	}
-	return b.String()
 }
 
 // Skeletonize masks graded values, numbers/dates, and mapped entities into
@@ -941,6 +1056,13 @@ func collectPackValues(p Pack) []string {
 		vals = append(vals, c.AcceptAny...)
 		vals = append(vals, c.DistractorAnswers...)
 		vals = append(vals, c.DumpGuard...)
+		if c.ForbiddenAnswer != "" {
+			vals = append(vals, c.ForbiddenAnswer)
+		}
+		vals = append(vals, c.AnswerItems...)
+		for _, alts := range c.AnswerItemAcceptAny {
+			vals = append(vals, alts...)
+		}
 	}
 	return vals
 }
@@ -1060,15 +1182,59 @@ func RealizePack(pack Pack, bank RealizationBank, opts RealizeOptions) (Pack, Re
 		return variants[h%uint64(len(variants))]
 	}
 
-	// 1. Realize all memory wave records.
+	// Track which records are cited as evidence by at least one case so we
+	// report evidence-record realization counts accurately and keep realization
+	// scoped to evidence records (background filler records still get
+	// entity-renamed in place without counting as unrealized fallbacks).
+	evidenceIDs := map[string]bool{}
+	for _, c := range out.Cases {
+		for _, id := range c.EvidencePairIDs {
+			evidenceIDs[id] = true
+		}
+	}
+
+	// 1. Realize evidence records (and entity-rename all memory wave records).
 	for wi := range out.MemoryWaves {
 		for pi := range out.MemoryWaves[wi].Pairs {
 			pr := &out.MemoryWaves[wi].Pairs[pi]
 			usedPairIDs[pr.PairID] = true
 			pairWaveByID[pr.PairID] = wi
 			origPromptByID[pr.PairID] = pr.Prompt
-			report.TotalRecords++
 
+			if !evidenceIDs[pr.PairID] {
+				// Realize filler record when its template skeleton is already
+				// in the bank (e.g. shared or repeated templates), otherwise
+				// entity-rename in place without counting as an unrealized
+				// evidence fallback. Keep prompt and response entity-consistent
+				// as an atomic pair: if renamed response exceeds the rune limit,
+				// fall back to a neutral acknowledgement ("Noted.") rather than
+				// leaving original entity text mixed with renamed text.
+				renamedResp := rename.Apply(pr.Response)
+				if utf8.RuneCountInString(renamedResp) > MaxPairTextRunes || strings.TrimSpace(renamedResp) == "" {
+					renamedResp = "Noted."
+				}
+				if len(bank.Paraphrases) > 0 {
+					skel, slots, digest := Skeletonize(pr.Prompt, packValues, rename)
+					if cand := pickVariant("ditto-v20-paraphrase", digest, bank.Paraphrases[digest]); cand != "" && CheckParaphrase(skel, cand).OK {
+						realizedPrompt := FillSkeleton(cand, slots, rename)
+						if utf8.RuneCountInString(realizedPrompt) <= MaxPairTextRunes && strings.TrimSpace(realizedPrompt) != "" {
+							pr.Prompt = realizedPrompt
+							pr.Response = renamedResp
+							realPromptByID[pr.PairID] = pr.Prompt
+							continue
+						}
+					}
+				}
+				renamedPrompt := rename.Apply(pr.Prompt)
+				if utf8.RuneCountInString(renamedPrompt) <= MaxPairTextRunes && strings.TrimSpace(renamedPrompt) != "" {
+					pr.Prompt = renamedPrompt
+					pr.Response = renamedResp
+				}
+				realPromptByID[pr.PairID] = pr.Prompt
+				continue
+			}
+
+			report.TotalRecords++
 			skel, slots, digest := Skeletonize(pr.Prompt, packValues, rename)
 			pairSkelByID[pr.PairID] = struct {
 				digest string
@@ -1076,32 +1242,59 @@ func RealizePack(pack Pack, bank RealizationBank, opts RealizeOptions) (Pack, Re
 			}{digest: digest, slots: slots}
 
 			cand := pickVariant("ditto-v20-paraphrase", digest, bank.Paraphrases[digest])
+			realizedThisPair := false
+			nextPrompt := ""
 			if cand != "" && CheckParaphrase(skel, cand).OK {
-				pr.Prompt = FillSkeleton(cand, slots, rename)
-				report.RealizedRecords++
-				pairRealizedByID[pr.PairID] = true
-			} else {
-				pr.Prompt = FillSkeleton(skel, slots, rename)
+				realizedPrompt := FillSkeleton(cand, slots, rename)
+				if utf8.RuneCountInString(realizedPrompt) <= MaxPairTextRunes && strings.TrimSpace(realizedPrompt) != "" {
+					nextPrompt = realizedPrompt
+					realizedThisPair = true
+				}
+			}
+			if !realizedThisPair {
+				nextPrompt = FillSkeleton(skel, slots, rename)
+			}
+			// Keep prompt and response entity-consistent as a unit. If either
+			// renamed field exceeds MaxPairTextRunes, retain both original
+			// fields and record the pair as a fallback.
+			renamedResp := rename.Apply(pr.Response)
+			if utf8.RuneCountInString(nextPrompt) > MaxPairTextRunes || strings.TrimSpace(nextPrompt) == "" ||
+				utf8.RuneCountInString(renamedResp) > MaxPairTextRunes || strings.TrimSpace(renamedResp) == "" {
+				pr.Prompt = origPromptByID[pr.PairID]
 				report.FallbackRecords++
 				pairRealizedByID[pr.PairID] = false
+			} else {
+				pr.Prompt = nextPrompt
+				pr.Response = renamedResp
+				if realizedThisPair {
+					report.RealizedRecords++
+					pairRealizedByID[pr.PairID] = true
+				} else {
+					report.FallbackRecords++
+					pairRealizedByID[pr.PairID] = false
+				}
 			}
-			// Keep assistant responses entity-consistent without altering
-			// structure.
-			pr.Response = rename.Apply(pr.Response)
 			realPromptByID[pr.PairID] = pr.Prompt
 		}
 	}
 
-	// 2. Realize questions and apply consistent rename to graded fields.
+	// 2. Realize questions and apply consistent rename to all graded fields.
 	for ci := range out.Cases {
 		c := &out.Cases[ci]
 		report.TotalQuestions++
 		skel, slots, digest := Skeletonize(c.Question, packValues, rename)
 		cand := pickVariant("ditto-v20-question", digest, bank.Paraphrases[digest])
 		if cand != "" && CheckParaphrase(skel, cand).OK {
-			c.Question = FillSkeleton(cand, slots, rename)
-			report.RealizedQuestions++
-			questionRealizedByID[c.ID] = true
+			realizedQ := FillSkeleton(cand, slots, rename)
+			if utf8.RuneCountInString(realizedQ) <= MaxQuestionRunes && strings.TrimSpace(realizedQ) != "" {
+				c.Question = realizedQ
+				report.RealizedQuestions++
+				questionRealizedByID[c.ID] = true
+			} else {
+				c.Question = FillSkeleton(skel, slots, rename)
+				report.FallbackQuestions++
+				questionRealizedByID[c.ID] = false
+			}
 		} else {
 			c.Question = FillSkeleton(skel, slots, rename)
 			report.FallbackQuestions++
@@ -1116,6 +1309,17 @@ func RealizePack(pack Pack, bank RealizationBank, opts RealizeOptions) (Pack, Re
 		}
 		for i := range c.DumpGuard {
 			c.DumpGuard[i] = rename.Apply(c.DumpGuard[i])
+		}
+		if c.ForbiddenAnswer != "" {
+			c.ForbiddenAnswer = rename.Apply(c.ForbiddenAnswer)
+		}
+		for i := range c.AnswerItems {
+			c.AnswerItems[i] = rename.Apply(c.AnswerItems[i])
+		}
+		for i := range c.AnswerItemAcceptAny {
+			for j := range c.AnswerItemAcceptAny[i] {
+				c.AnswerItemAcceptAny[i][j] = rename.Apply(c.AnswerItemAcceptAny[i][j])
+			}
 		}
 	}
 
@@ -1239,6 +1443,7 @@ func RealizePack(pack Pack, bank RealizationBank, opts RealizeOptions) (Pack, Re
 	// 4. Fail-closed per-case verification: question-record linkage +
 	// production pack validator. Any failing case is dropped, never repaired.
 	drop := map[string]bool{}
+	dropReasons := map[string]int{}
 	for ci, c := range out.Cases {
 		origEv := make([]string, 0, len(c.EvidencePairIDs))
 		realEv := make([]string, 0, len(c.EvidencePairIDs))
@@ -1248,13 +1453,18 @@ func RealizePack(pack Pack, bank RealizationBank, opts RealizeOptions) (Pack, Re
 		}
 		if !CheckQuestionRecordLinkage(pack.Cases[ci].Question, origEv, c.Question, realEv, rename) {
 			drop[c.ID] = true
+			dropReasons["linkage"]++
 		}
 	}
 	valReport := Validate(out)
 	for _, iss := range valReport.Issues {
 		if iss.CaseID != "" {
 			drop[iss.CaseID] = true
+			dropReasons[iss.Rule]++
 		}
+	}
+	if len(dropReasons) > 0 {
+		report.DropReasons = dropReasons
 	}
 	if len(drop) > 0 {
 		kept := make([]Case, 0, len(out.Cases))
