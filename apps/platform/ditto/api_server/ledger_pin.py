@@ -25,7 +25,7 @@ import hashlib
 import json
 import logging
 import math
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,6 +37,7 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from ditto.api_models import LedgerEntry, LedgerResponse
+from ditto.api_models.popi import PopiWeightEnvelope
 from ditto.api_models.treasury_readiness import (
     LedgerPinFailure,
     LedgerPinFailureKind,
@@ -373,6 +374,20 @@ def pin_provisional_incumbent(served: dict[str, Any]) -> LedgerEntry | None:
     return LedgerEntry.model_validate(item)
 
 
+def served_popi_weight_envelope(
+    served: Mapping[str, Any],
+) -> PopiWeightEnvelope | None:
+    """Restore the frozen PoPI weight envelope from pin context, if present."""
+    raw = served.get("popi_weight_envelope")
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        return PopiWeightEnvelope.model_validate(raw)
+    except ValidationError:
+        logger.warning("ignoring malformed popi_weight_envelope in ledger pin context")
+        return None
+
+
 def response_from_pin(pin: LedgerPin, *, stale: bool, now: datetime) -> LedgerResponse:
     """Replay a pin onto the validator wire exactly as it was frozen.
 
@@ -405,6 +420,7 @@ def response_from_pin(pin: LedgerPin, *, stale: bool, now: datetime) -> LedgerRe
         age_seconds=age,
         burn_share=float(served.get("burn_share", 0.0)),
         track_shares_bps=served_track_shares(served),
+        popi_weight_envelope=served_popi_weight_envelope(served),
         continual_retest_cohort_size=int(served.get("continual_retest_cohort_size", 5)),
         ledger_snapshot_id=pin.snapshot_id,
         epoch_index=pin.epoch_index,
@@ -1237,6 +1253,11 @@ def build_pin_draft(
         served["track_shares_bps"] = {
             str(track): int(bps) for track, bps in track_shares.items()
         }
+    # Keyed only when non-None so every pin taken while PoPI is off keeps its
+    # digest byte for byte.
+    popi_envelope = getattr(snapshot, "popi_weight_envelope", None)
+    if popi_envelope is not None:
+        served["popi_weight_envelope"] = popi_envelope.model_dump(mode="json")
     # Bench v13+: freeze the pinned confirmation seed anchors with the pin so a
     # validator re-deriving the champion-anchored family from a pin sees the
     # same binding a live read would have served. Keyed only when present, so

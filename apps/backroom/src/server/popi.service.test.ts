@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  mintPopiReceiptInputSchema,
+  setPopiSettingsInputSchema,
+} from '../lib/popi.schemas'
+import {
   fetchPopiStatus,
   listPopiCapabilities,
   listPopiReceipts,
@@ -171,11 +175,103 @@ describe('popi.service', () => {
         impact_tier: 'T2',
         blog_post_url: 'https://heyditto.ai/blog/graph-recall',
         private_merge_attestation_sha: '1'.repeat(64),
-        council_verdict: { consensus: 'unanimous_accept', votes: [] },
+        council_verdict: {
+          consensus: 'unanimous_accept',
+          votes: [
+            {
+              model_family: 'gemini',
+              model_id: 'gemini-pro',
+              verdict: 'accept',
+              novelty: 5,
+              generalizability: 4,
+              product_fit: 5,
+              impact_tier: 'T2',
+              rationale: 'Novel generalizable episodic recall.',
+            },
+          ],
+        },
         confirmation: 'MINT POPI RECEIPT graph-recall',
       },
       'peyton@heyditto.ai',
     )
     expect(rcpt.receipt_id).toBe('rcpt-1')
+  })
+
+  it('rejects partial/unknown tier_credits and invalid unanimous_accept verdicts', () => {
+    expect(
+      setPopiSettingsInputSchema.safeParse({
+        expectedVersion: 0,
+        settings: { tier_credits: { T1: 2 } },
+        reason: 'Partial tier map should fail',
+        confirmation: 'APPLY POPI OFF',
+      }).success,
+    ).toBe(false)
+
+    expect(
+      setPopiSettingsInputSchema.safeParse({
+        expectedVersion: 0,
+        settings: { tier_credits: { T1: 1, T2: 3, T3: 8, T4: 12 } },
+        reason: 'Unknown tier key should fail',
+        confirmation: 'APPLY POPI OFF',
+      }).success,
+    ).toBe(false)
+
+    expect(
+      setPopiSettingsInputSchema.safeParse({
+        expectedVersion: 0,
+        settings: { tier_credits: { T1: 1, T2: 4, T3: 10 } },
+        reason: 'Complete tier map should pass',
+        confirmation: 'APPLY POPI OFF',
+      }).success,
+    ).toBe(true)
+
+    const baseMint = {
+      track: 'agent' as const,
+      miner_coldkey: 'ck1',
+      miner_hotkey: 'hk1',
+      submission_id: 'sub-2',
+      source_sha256: 'b'.repeat(64),
+      feature_slug: 'graph-recall',
+      feature_title: 'Graph Recall',
+      feature_summary: 'Time-aware episodic recall.',
+      impact_tier: 'T2' as const,
+      blog_post_url: 'https://heyditto.ai/blog/graph-recall',
+      private_merge_attestation_sha: '1'.repeat(64),
+      confirmation: 'MINT POPI RECEIPT graph-recall',
+    }
+
+    expect(
+      mintPopiReceiptInputSchema.safeParse({
+        ...baseMint,
+        council_verdict: { consensus: 'unanimous_accept', votes: [] },
+      }).success,
+    ).toBe(false)
+
+    expect(
+      mintPopiReceiptInputSchema.safeParse({
+        ...baseMint,
+        council_verdict: {
+          consensus: 'unanimous_accept',
+          votes: [
+            {
+              model_family: 'openai',
+              model_id: 'gpt-5',
+              verdict: 'reject',
+              novelty: 2,
+              generalizability: 2,
+              product_fit: 2,
+              rationale: 'Not novel.',
+            },
+          ],
+        },
+      }).success,
+    ).toBe(false)
+
+    expect(
+      mintPopiReceiptInputSchema.safeParse({
+        ...baseMint,
+        council_verdict: { consensus: 'human_override', votes: [] },
+      }).success,
+    ).toBe(true)
   })
 })

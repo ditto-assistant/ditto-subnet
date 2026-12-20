@@ -494,3 +494,35 @@ async def test_popi_end_to_end_lifecycle(
         assert rev.status_code == 200
         assert rev.json()["current_taper"] == 0.0
         assert rev.json()["revoked_at"] is not None
+
+
+def test_ledger_pin_persists_and_replays_popi_weight_envelope() -> None:
+    from ditto.api_models.popi import PopiWeightEnvelope
+    from ditto.api_server.ledger_pin import LedgerPin, response_from_pin
+
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    envelope = PopiWeightEnvelope(
+        mode="hybrid",
+        hybrid_popi_share_bps=4000,
+        weights={"hk_winner": 1.0},
+        disable_continual_retests=True,
+        settings_version=3,
+        as_of=now,
+    )
+    pin = LedgerPin(
+        snapshot_id=uuid4(),
+        netuid=118,
+        epoch_index=42,
+        last_epoch_block=1000,
+        pinned_block=1005,
+        pinned_block_hash="0x" + "a" * 64,
+        pinned_at=now,
+        bench_version=16,
+        entries=(),
+        context={"served": {"popi_weight_envelope": envelope.model_dump(mode="json")}},
+        ledger_digest="b" * 64,
+    )
+    for stale in (False, True):
+        resp = response_from_pin(pin, stale=stale, now=now)
+        assert resp.popi_weight_envelope == envelope
+        assert resp.stale is stale

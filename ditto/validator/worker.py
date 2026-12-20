@@ -3515,8 +3515,8 @@ class ValidatorWorker:
                     popi_l1,
                     len(miner_weights),
                 )
-            if popi_mode == "enforce":
-                paid_fraction = 1.0
+            # Keep paid_fraction from split_unpaid_share: PoPI enforcement
+            # replaces the weight vector, not the unpaid-incumbent burn policy.
         if paid_fraction < 1.0:
             # The map names every unattested ledger entry past grace, paid or
             # not; only those among the fold's recipients burn anything.
