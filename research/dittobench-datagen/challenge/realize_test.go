@@ -562,7 +562,7 @@ func TestRealizationBankDigestCrossLanguageParity(t *testing.T) {
 	full := RealizationBank{
 		Contract: RealizationBankContractV1,
 		Model:    "google/gemini-2.5-flash",
-		StyleKey: "0123456789abcdef",
+		StyleKey: "season-style-1",
 		Paraphrases: map[string][]string{
 			"b": {"{S0} < {S1} & {S2} > ok\u2028line\u2029end"},
 			"a": {"plain {S0}"},
@@ -575,7 +575,7 @@ func TestRealizationBankDigestCrossLanguageParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("full.Digest(): %v", err)
 	}
-	const wantFull = "e6adc68061385512246c905e0409a7ee7953f7b1a0dd3d3871f655fb9bec741a"
+	const wantFull = "fcb39a930af469501c8afb34843b98d201ede240f0b696aaa4db4b724d0b1c61"
 	if gotFull != wantFull {
 		t.Fatalf("full.Digest() = %s, want %s", gotFull, wantFull)
 	}

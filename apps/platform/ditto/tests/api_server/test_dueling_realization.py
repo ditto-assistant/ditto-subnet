@@ -173,7 +173,7 @@ def test_bank_digest_matches_go_digest() -> None:
     full_bank = {
         "contract": REALIZATION_BANK_CONTRACT,
         "model": "google/gemini-2.5-flash",
-        "style_key": "0123456789abcdef",
+        "style_key": "season-style-1",
         "paraphrases": {
             "b": ["{S0} < {S1} & {S2} > ok\u2028line\u2029end"],
             "a": ["plain {S0}"],
@@ -182,7 +182,7 @@ def test_bank_digest_matches_go_digest() -> None:
     }
     assert (
         bank_digest(full_bank)
-        == "e6adc68061385512246c905e0409a7ee7953f7b1a0dd3d3871f655fb9bec741a"
+        == "fcb39a930af469501c8afb34843b98d201ede240f0b696aaa4db4b724d0b1c61"
     )
 
     minimal_bank = {
