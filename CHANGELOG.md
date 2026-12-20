@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.557.0 (2026-12-20)
+
+### Features
+
+- **platform,docs**: Add PoPI multi-model council evaluator and migration runbook
+  ([#3878](https://github.com/ditto-assistant/ditto-subnet/pull/3878),
+  [`1798abd`](https://github.com/ditto-assistant/ditto-subnet/commit/1798abd69b802022520d694333b4a15400067b87))
+
+### Refactoring
+
+- **backroom**: Retire 31 more obsolete screening, v13-cohort, and legacy MCP tools
+  ([#3877](https://github.com/ditto-assistant/ditto-subnet/pull/3877),
+  [`66345e6`](https://github.com/ditto-assistant/ditto-subnet/commit/66345e6ede7962809bc5c27de9a60b8129aa3585))
+
+
 ## v0.556.0 (2026-12-20)
 
 ### Features
