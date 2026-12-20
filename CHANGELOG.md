@@ -2,6 +2,25 @@
 
 <!-- version list -->
 
+## v0.555.1 (2026-12-20)
+
+### Bug Fixes
+
+- **datagen,scorer,platform**: Harden bench v20 realization entity rename, evidence scoping, and
+  glm-5.3-flash batching ([#3873](https://github.com/ditto-assistant/ditto-subnet/pull/3873),
+  [`60fb119`](https://github.com/ditto-assistant/ditto-subnet/commit/60fb11955a5e17d90ce6fd2ef9bb1f9a35912fe2))
+
+- **platform,backroom,validator**: Address PoPI review polish findings from #3872
+  ([#3874](https://github.com/ditto-assistant/ditto-subnet/pull/3874),
+  [`166b263`](https://github.com/ditto-assistant/ditto-subnet/commit/166b2634adf259af40c408ac9367e85f7010bbc0))
+
+### Refactoring
+
+- **backroom**: Retire 16 obsolete MCP tools and cut description tokens by 42.5%
+  ([#3875](https://github.com/ditto-assistant/ditto-subnet/pull/3875),
+  [`6543f8a`](https://github.com/ditto-assistant/ditto-subnet/commit/6543f8a222131c16f872ac1607635292fd1f3675))
+
+
 ## v0.555.0 (2026-12-20)
 
 ### Features
