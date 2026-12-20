@@ -29,14 +29,14 @@ describe('MCP scope challenges', () => {
     expect(await callsWriteTool(request)).toBe(false)
   })
 
-  it('keeps the text-free L4 cohort on ordinary read scope', async () => {
+  it('keeps ordinary screening reads on plain read scope', async () => {
     const request = new Request('https://backroom.dittobench.ai/mcp', {
       method: 'POST',
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 1,
         method: 'tools/call',
-        params: { name: 'list_screening_adjudication_attempts', arguments: {} },
+        params: { name: 'list_screening_quarantines', arguments: {} },
       }),
     })
     expect(await callsWriteTool(request)).toBe(false)

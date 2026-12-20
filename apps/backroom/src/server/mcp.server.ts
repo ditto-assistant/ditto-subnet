@@ -238,7 +238,6 @@ import {
   rotateModelTrainingSeasonInputSchema,
   setModelTrainingSettingsInputSchema,
 } from '../lib/model-training.schemas'
-import { fetchV13ScorerCohort, fetchV13ScorerCohortPreflight, fetchV13ScorerCohortHistory, fetchV13ReportOnlyCurrentPacket, activateV13ScorerCohort, rotateV13ScorerCohort } from './admin.service'
 import '@tanstack/react-start/server-only'
 import { observerGrant } from './treasury-observer-access.server'
 import { createTreasuryObserverServer } from './treasury-observer-mcp.server'
@@ -302,9 +301,6 @@ import {
   screeningDisputeResolutionSchema,
   screeningArtifactInputSchema,
   screeningFailureDiagnosticInputSchema,
-  adjudicationAttemptsInputSchema,
-  screeningReviewCostInputSchema,
-  screeningReviewBudgetInputSchema,
   screeningSubmissionLookupInputSchema,
   sourceSearchInputSchema,
   ownerAttestationLookupInputSchema,
@@ -314,8 +310,6 @@ import {
   reinstateValidationInputSchema,
   validatorScoreReplacementLookupInputSchema,
   replaceValidatorScoreInputSchema,
-  queueValidatorScoreRetestsInputSchema,
-  v9ContractRetestFiltersSchema,
   refreshBenchmarkContractInputSchema,
   screenedImageRebuildLookupInputSchema,
   rebuildScreenedImageInputSchema,
@@ -337,7 +331,6 @@ import {
   setBurnSettingsInputSchema,
   setGammaRouteSettingsInputSchema,
   setCleanBoardSettingsInputSchema,
-  setTrackShareSettingsInputSchema,
   setEmissionAllocationInputSchema,
   setEfficiencyBonusSettingsInputSchema,
   setContinualRetestSettingsInputSchema,
@@ -348,21 +341,12 @@ import {
   listInferenceTracesInputSchema,
   traceDownloadUrlInputSchema,
   peekInferenceTraceInputSchema,
-  applyScreenerReviewSettingsInputSchema,
-  screenerFanoutShadowInputSchema,
-  l2ReportCanaryLookupInputSchema,
-  l2ReportCanaryPreflightInputSchema,
-  scheduleL2ReportCanaryInputSchema,
-  registerCanonicalStarterInputSchema,
-  reviewCanonicalStarterInputSchema,
-  scheduleCanonicalStarterInputSchema,
   applyCopyCourtSettingsInputSchema,
   copyCourtRecommendationsInputSchema,
   applyUnreleasedCopySettingsInputSchema,
   unreleasedCopySignalsInputSchema,
   confirmationSeedAnchorsInputSchema,
   outlierEscalationDryRunInputSchema,
-  rotateScreenerPolicyManifestInputSchema,
   setQueuePolicySettingsInputSchema,
   setValidatorSlotSettingsInputSchema,
   setValidatorIssuancePauseInputSchema,
@@ -373,16 +357,12 @@ import {
   expireRunningScreeningInputSchema,
   rejectScreeningSubmissionInputSchema,
   amendQuarantineRejectReasonInputSchema,
-  releaseVerifiedV13CourtClearInputSchema,
   summarizeScreeningFailuresInputSchema,
   confirmationBundleStateSchema,
   confirmationBundleDetailInputSchema,
   createScreenerBootstrapGrantInputSchema,
   setScreenerProviderSettingsInputSchema,
   setScreenerNodeChannelSettingsInputSchema,
-  setScreenerNodeReplayCapacityInputSchema,
-  registerReplayProcessKeyInputSchema,
-  revokeReplayProcessKeyInputSchema,
   setConfirmationBundleSettingsInputSchema,
   authorizeConfirmationBundleRetestInputSchema,
   retryTrustedImageBuildInputSchema,
@@ -406,7 +386,6 @@ import {
   fetchCopyReviewSourceDiff,
   fetchCopyReviewSourceDiffFile,
   fetchLineageSourceDiff,
-  fetchScreeningReviewLineage,
   fetchLineageSourceDiffFile,
   fetchAthReview,
   fetchAthPrecedents,
@@ -424,10 +403,6 @@ import {
   fetchScreeningReviewEvents,
   fetchScreeningDisputes,
   fetchScreeningFailureDiagnostic,
-  fetchAdjudicationAttempts,
-  fetchScreeningReviewCost,
-  fetchScreeningReviewBudget,
-  fetchScreeningVerificationReadiness,
   fetchScreeningSubmission,
   fetchScreeningSubmissions,
   fetchScreeningFailureSummary,
@@ -440,7 +415,6 @@ import {
   previewAthRulingsBatch,
   executeAthRulingsBatch,
   resolveScreeningQuarantine,
-  releaseVerifiedV13CourtClear,
   resolveScreeningDispute,
   rescreenRejectedSubmission,
   retryFailedScreeningNow,
@@ -474,8 +448,6 @@ import {
   reinstateValidation,
   fetchValidatorScoreReplacement,
   replaceValidatorScore,
-  fetchV9ContractRetests,
-  queueValidatorScoreRetests,
   fetchAgentScores,
   fetchContinualRetestDiagnostic,
   fetchAgentScoreHistory,
@@ -510,19 +482,6 @@ import {
   fetchScreeningInfraRetries,
   updateScreenerProviderSettings,
   updateScreenerNodeChannelSettings,
-  updateScreenerNodeReplayCapacity,
-  fetchReplayProcessReadiness,
-  registerReplayProcessKey,
-  revokeReplayProcessKey,
-  fetchScreenerReviewControl,
-  fetchScreenerFanoutShadow,
-  fetchL2ReportCanary,
-  fetchL2ReportCanaryPreflight,
-  scheduleL2ReportCanary,
-  fetchCanonicalStarterPreflight,
-  registerCanonicalStarter,
-  reviewCanonicalStarter,
-  scheduleCanonicalStarter,
   fetchCopyCourtControl,
   fetchCopyCourtRecommendations,
   fetchCopyCourtTriagePreview,
@@ -533,9 +492,6 @@ import {
   fetchCompetitionImprovementMetrics,
   fetchConfirmationSeedAnchors,
   applyCopyCourtSettings,
-  applyScreenerReviewSettings,
-  fetchScreenerPolicyManifestControl,
-  rotateScreenerPolicyManifest,
   setInferenceConcurrencySettings,
   setScoringLeaseSettings,
   setQueuePolicySettings,
@@ -560,7 +516,6 @@ import {
   setBurnSettings,
   setCleanBoardSettings,
   fetchTrackShareSettings,
-  setTrackShareSettings,
   fetchEmissionAllocation,
   setEmissionAllocation,
   fetchSubmissionSettingsControl,
@@ -809,7 +764,6 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_copy_review_source_diff: 'Per-file held/reference diff manifest; bodies via file reader. Artifact.',
   read_copy_review_source_diff_file: 'Bounded unified diff (reference->candidate) for one file. Artifact.',
   get_lineage_source_diff: 'Two-agent diff (reference->agent). Artifact.',
-  get_screening_review_lineage: 'Attempt lineage packet: parent, rulings, prior findings, diff. Artifact.',
   apply_copy_court_settings: 'Set copy-court posture with CAS + confirmation. Write.',
   expand_benchmark_rollout_cohort: 'Append next ranked suffix to open rollout with ledger guards. Write.',
   get_ath_review: 'One ATH hold, rationale and review context; not a policy verdict.',
@@ -830,25 +784,10 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_screening_infra_retries: 'Infra retry policy, parked agents, counts, breakers. Derived at read time.',
   set_screener_provider_settings: 'Set screener routing and GCE overflow with CAS. Write.',
   set_screener_node_channel_settings: 'Set node limits and report-only L2 canary cap with CAS. Write.',
-  set_screener_node_replay_capacity: 'Set node-2 replay cap 0|1 with guards/confirmation. Write.',
-  get_screener_replay_process_readiness: 'Node-2 key, signed heartbeat, release gate, missing checks.',
-  register_screener_replay_process_key: 'Pin node-2 worker pubkey while replay cap=0; confirmation. Write.',
-  revoke_screener_replay_process_key: 'Revoke exact node-2 process key; fingerprint + confirmation. Write.',
   create_screener_bootstrap_grant: 'Mint single-use node enrollment grant (only token copy). Write.',
-  get_screener_review_settings: 'L1/L2/L3 review settings and worker adoption.',
-  get_screener_policy_manifest: 'Screener policy manifest identity and adoption.',
-  rotate_screener_policy_manifest: 'Rotate policy profile/ID; confirm ROTATE SCREENER POLICY {scope} {rotationId}. Write.',
   get_conversation_assessments: 'Conversation evidence and spend.',
   set_conversation_settings: 'Set conversation shadow mode by revision. Write.',
   authorize_conversation_retry: 'Authorize one audited conversation retry. Write.',
-  get_screener_fanout_shadow: 'Baseline/fan-out shadow coverage, disagreements, latency, spend.',
-  get_l2_report_canary: 'Exact-attempt non-authoritative L2 canary report and lease.',
-  get_l2_report_canary_preflight: 'Evaluate exact-source L2 canary guards.',
-  schedule_l2_report_canary: 'Queue isolated L2 canary; reviewSettingsRevision pins canary scopes only. Write.',
-  get_canonical_starter_fixture_preflight: 'Starter fixture source, review, integrity, schedule readiness.',
-  register_canonical_starter_fixture: 'Stage released starter fixture (no miner submission). Write.',
-  review_canonical_starter_fixture: 'Record independent starter fixture review + digests. Write.',
-  schedule_canonical_starter_fixture: 'Queue source-only starter report after review. Write.',
   get_copy_court_settings: 'Copy-court posture, history, last tick.',
   preview_copy_court_triage: 'Dry-run copy-hold family triage; records nothing. Artifact.',
   get_confirmation_seed_anchors: 'V13+ pinned/waiting confirmation anchors and floors.',
@@ -858,7 +797,6 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_competition_improvement_metrics: 'Frontier, new-high drivers, release forks, embargo, noise floor.',
   get_unreleased_copy_settings: 'Unreleased-copy mode, threshold, history, last tick.',
   apply_unreleased_copy_settings: 'Set unreleased-copy mode/threshold; confirm APPLY UNRELEASED COPY {MODE}. Write.',
-  apply_screener_review_settings: 'Set L1/L2/L3 review revision; confirm APPLY SCREENER REVIEW {scope} {MODE}. Write.',
   set_queue_policy_settings:
     'CAS/"APPLY QUEUE POLICY SETTINGS". NEVER resizes an in-flight rollout; locked fields REFUSED while a benchmark rollout is open. similarity_budget: queue-fairness and capacity rail; prev_gen_carryover ships DISABLED. The whole nested block is required. Ditto app flags not served by this server.',
   set_continual_retest_settings:
@@ -994,20 +932,16 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   search_submissions: 'Find submissions by name, hotkey, coldkey, SHA, status, reason, window.',
   summarize_screening_failures: 'Group screening failures (current bench default; generation=all).',
   get_screening_failure_diagnostic: 'Verified exact-attempt diagnostics. Artifact.',
-  get_screening_verification_readiness: 'V13 receipt + retained source-review finding; no CLEAR. Artifact.',
   resolve_screening_quarantine: 'Release, rescreen, or reject one quarantined submission. Write.',
   rescreen_rejected_submission: 'Return terminally rejected submission to screening with guards. Write.',
   expire_running_screening: 'Expire/park stuck screening attempt with guards (no auto-retry). Write.',
   reject_screening_submission: 'Reject screening row; confirm REJECT SCREENING SUBMISSION. Write.',
   amend_screening_reject_reason: 'Amend public reject reason; confirm AMEND PUBLIC REJECT REASON. Write.',
-  release_verified_v13_court_clear: 'Release verified V13 court clear; RELEASE VERIFIED V13 COURT CLEAR. Write.',
   get_queue_policy_settings: 'Queue policy, rollout locks, defaults, optional history.',
   get_continual_retest_settings: 'Retest policy, fleet support, optional history.',
   get_agent_scores: 'Accepted scores/seeds/aggregates (current bench default).',
   get_validator_score_replacement: 'Inspect accepted validator score + snapshot before replacement.',
   replace_validator_score: 'Request same-validator re-test for infra failure using snapshot + runId. Write.',
-  list_v9_contract_retests: 'List accepted v9 contract mismatches, runs, snapshots, blockers.',
-  queue_validator_score_retests: 'Queue guarded same-validator v9 score re-tests. Write.',
   void_infra_scores: 'Void outage-contaminated retest/canonical scores (dryRun default). Write.',
   list_infra_voids: 'List infra voids with evidence and re-run result.',
   get_provider_outages: 'Provider-outage circuits and post-outage sweep runs.',
@@ -1074,7 +1008,6 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   record_popi_evaluation: 'Record Stage-1 gate, council votes, or rejection. Write.',
   mint_popi_receipt: 'Mint signed PoPI/PoBI receipt + update catalog. Write.',
   get_track_share_settings: 'Per-track emission split, fleet fold, v33 gate, generator mode.',
-  set_track_share_settings: 'Legacy track split (refused if allocation exists). MOVES TAO. Write.',
   get_emission_allocation: 'Burn/track/Gamma split (% of emission): live, pinned, history.',
   set_emission_allocation: 'Set burn/tracks/Gamma in bps (sum 10000). MOVES TAO. Write.',
   get_emission_eligibility_policy: 'Emission gates, fleet fold, windows, withheld count.',
@@ -1135,26 +1068,11 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_screening_review_queue: 'Unresolved ATH holds (public-release forks first, then oldest). Not quarantines.',
   list_screening_quarantines: 'Page pre-score quarantines (active|resolved|all); ATH holds: get_screening_review_queue.',
   list_screening_review_events: 'Append-only source-review decisions, receipts, transitions.',
-  get_screening_review_cost: 'Review tokens/cost per attempt by lineage scope and status.',
-  get_screening_review_budget: 'One attempt review spend, budgets, tripped limit, diff size.',
-  list_screening_adjudication_attempts: 'Recent L4 adjudication outcomes, SHA, manifest, settings.',
   get_screening_quarantine_context: 'Pre-decision context: findings, evidence, attempts, history, advisory shadow_review.',
   get_screening_quarantine_contexts: 'Batch review context for <=50 quarantines (metadata only).',
   search_screening_source: 'Search submission source (regex/literal/glob). Artifact.',
   read_screening_source_file: 'Read submission source range (<=400 lines). Artifact.',
-  get_v13_scorer_cohort: 'Immutable 3-16 validator V13 scorer pin + signed packet.',
-  get_v13_scorer_cohort_preflight: 'Signed V13 fleet, membership, packet, admission, drain.',
-  get_v13_scorer_cohort_history: 'Immutable V13 cohort and packet rotations.',
-  get_v13_report_only_current_packet: 'Live-majority V13 packet and routable members.',
-  activate_v13_scorer_cohort: 'One-way pin of 3-16 V13 validators after drain. Write.',
-  rotate_v13_scorer_cohort: 'Append V13 cohort/packet rotation (3-16 members). Write.',
 }
-
-// Three to sixteen scorer hotkeys as a plain bounded array. The per-agent
-// quorum stays three. z.tuple serializes to draft-07 array-form `items`, which
-// some MCP clients (Codex) cannot import, so they silently drop the whole tool
-// from a refreshed catalog (#2490, #2559).
-const v13ScorerCohortHotkeysSchema = z.array(z.string()).min(3).max(16)
 
 export function createBackroomMcpServer(props: McpGrantProps) {
   if (observerGrant(props.scopes)) return createTreasuryObserverServer(props)
@@ -1568,23 +1486,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
 
   registerTool(
-    'get_screening_review_lineage',
-    {
-      title: 'Get screening review lineage',
-      description:
-        "Return the exact lineage packet one screening attempt was reviewed with. A same-hotkey resubmission is reviewed against its prior version: the attempt (see lineage_parent_agent_id / lineage_scope / lineage_packet_sha256 on get_screening_submission attempts) binds one packet carrying the parent and earlier versions, every operator ruling on them (quarantine resolutions, ATH actions with evidence references, resolved disputes), the parent's automated findings and notes, and the bounded source diff from the parent. scope=diff means the review focused on the changed files and open history leads; scope=full names why the prior review could not carry (full_review_reasons: build-surface-changed, diff-too-large, too-many-files-changed, opaque-file-changed, source-not-compared, parent-policy-differs, no-review-history; also persisted on the attempt as lineage_full_review_reasons). reference_kind is absent for the same hotkey's prior version, same_owner for an earlier same-coldkey upload, released_base for a declared public base whose exact SHA was handed off before the upload and that passed screening under the attempt policy (queue policy lineage_reference_mode decides which are allowed). The model review always runs; history is never a verdict. Platform answers 409 when the attempt has no parent or when the history has moved since the packet was bound. Platform audits the source read of both agents. Requires the dedicated backroom:artifact:read scope because the diff is miner source.",
-      inputSchema: { attemptId: sourceAgentId() },
-      annotations: toolAnnotations('read'),
-    },
-    async (input) =>
-      artifact(async () =>
-        compacted(await fetchScreeningReviewLineage(input, props.session.email), {
-          changes: { pin: ['path'] },
-        }),
-      ),
-  )
-
-  registerTool(
     'get_screening_baseline_diff',
     {
       title: 'Get starter-kit baseline diff',
@@ -1668,62 +1569,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     async (input) =>
       artifact(() =>
         fetchScreeningFailureDiagnostic(input, props.session.email),
-      ),
-  )
-
-  registerTool(
-    'get_screening_review_cost',
-    {
-      title: 'Get screening review cost',
-      description:
-        'Aggregate screening review spend over the last lookbackDays (default 7, max 30) per (lineage_scope, terminal status). lineage_scope is the bound lineage packet scope: diff (review focused on the delta from a reviewed parent), full (a lineage packet whose prior review could not carry), or none (no lineage packet; an ordinary full review). attempts counts every non-build-only attempt started in the window; mean/p50/p90 input tokens, mean output tokens and mean/total cost cover only attempts_with_telemetry, the attempts whose screener posted per-attempt review usage (L1 source review plus L2 analyst/critic, L3 adjudicator and tiebreak turns; gateway-reported cost when every request in a stage reported one, otherwise the worker estimate). Attempts before the telemetry shipped have none, so a null cost is unavailable, not zero. budget_exhausted and budget_reasons count reason codes containing "budget" (for example l3-adjudicator-model-total-budget, source-review-lease-budget-exhausted), which exist with or without telemetry. mean_wall_minutes is started-to-finished time. Telemetry never changed an outcome. Requires backroom:read.',
-      inputSchema: screeningReviewCostInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) => result(await fetchScreeningReviewCost(input)),
-  )
-
-  registerTool(
-    'get_screening_review_budget',
-    {
-      title: 'Get screening review budget',
-      description:
-        'One screening attempt\'s review model spend and the budget that bounded it. stages: one row per (stage, model) the screener reported (l1 source review; l2_analyst, l2_critic, l3_adjudicator, l2_tiebreak), with requests, input/cached/output/reasoning tokens, estimated_cost_usd (worker price table) and reported_cost_usd (gateway, only when every request reported one; a reported 0.0 is what the gateway said, not proof of no spend), wall_ms (first request to last response in that stage, tool time included; null from older workers) and tripped (limits this stage tripped). l2_aggregate sums every non-L1 stage the way the worker\'s aggregate L2/L3 budget does: effective_input_tokens counts cached input at 10%, billable_cost_usd is the reported cost when complete, else the estimate. limits come from the review settings revision pinned on the attempt (null when unpinned or its checksum no longer matches). exceeded_limits is re-derived here from l2_aggregate and limits (raw_input, input, output, cost); budget_stop is what the worker reported at the stop (stage, code, tripped, limits and aggregate usage), null when no budget stopped the review or the worker predates it. lineage: parent agent/name/version, scope (diff | full), full_review_reasons (e.g. diff-too-large), reference_kind, packet digest, and changed_file_count/changed_line_count (null before this was recorded; get_screening_review_lineage rebuilds the full packet). telemetry_recorded false means no usage was posted (older worker, build-only, no model spend, or a failed post): null, not zero. Read-only telemetry; it never changed an outcome. Requires backroom:read.',
-      inputSchema: screeningReviewBudgetInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) => result(await fetchScreeningReviewBudget(input)),
-  )
-
-  registerTool(
-    'list_screening_adjudication_attempts',
-    {
-      title: 'List screening adjudication attempts',
-      description:
-        'Read a bounded recent cohort of persisted L4 clear, reject, and escalation outcomes. Each row binds attempt UUID, pinned artifact SHA when available, policy version, manifest digest, and pinned review settings. Configured model, timeout, and completion ceiling are distinct from observed model/provider/upstream. New successful L4 runs may include a text-free completion receipt: run elapsed time, first substantive tool-call signal in the final request, and final-request byte/event counts. Historical successes remain null. Failed runs expose only sanitized trace aggregates when recorded. No source, prompts, tool arguments, or raw responses. Read-only; requires backroom:read.',
-      inputSchema: adjudicationAttemptsInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) =>
-      result(
-        compacted(await fetchAdjudicationAttempts(input), {
-          items: { pin: ['agent_id', 'attempt_id'] },
-        }),
-      ),
-  )
-
-  registerTool(
-    'get_screening_verification_readiness',
-    {
-      title: 'Get screening verification readiness',
-      description:
-        'Read exact V13 receipts, retained source-review finding/digest and historical private metadata. Private-audit activation is retired. Source observation binding checks and a stored clearance_certified assertion are not accepted source admission or health proof. Missing records do not prove review never ran. A private challenge is not universally required for source admission. mechanically_verified covers only archive/image identity. Never authorizes CLEAR. Artifact scope.',
-      inputSchema: screeningFailureDiagnosticInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) =>
-      artifact(() =>
-        fetchScreeningVerificationReadiness(input, props.session.email),
       ),
   )
 
@@ -2683,23 +2528,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
 
   registerTool(
-    'list_v9_contract_retests',
-    {
-      title: 'List accepted v9 scores needing contract re-tests',
-      description:
-        'List exact v9 contract mismatches, accepted runs, snapshots, ticket states, and queue blockers. Read-only.',
-      inputSchema: v9ContractRetestFiltersSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) =>
-      result(
-        compacted(await fetchV9ContractRetests(input), {
-          items: { pin: ['agent_id', 'validator_hotkey', 'run_id'] },
-        }),
-      ),
-  )
-
-  registerTool(
     'agent_scoring_readiness',
     {
       title: 'Inspect agent scoring readiness',
@@ -3122,67 +2950,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
 
   registerTool(
-    'set_screener_node_replay_capacity',
-    {
-      title: 'Set independent screener replay capacity',
-      description:
-        'Enable at most one report-only V13 verification replay on enrolled subnet-screener-2, or disable it with capacity zero. Read get_screener_capacity first and supply the exact node hotkey, status, current replay capacity, audit reason, and confirmation "SET SCREENER NODE subnet-screener-2 HOTKEY=<hotkey> REPLAY_CAPACITY=<0|1>". This cannot clear a hold or authorize emissions. Requires backroom:write.',
-      inputSchema: setScreenerNodeReplayCapacityInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) =>
-      write(() => updateScreenerNodeReplayCapacity(props.session.email, input)),
-  )
-
-  registerTool(
-    'get_screener_replay_process_readiness',
-    {
-      title: 'Get independent replay process readiness',
-      description:
-        'Read node-2 key fingerprint, signed worker heartbeat, release gate and readiness. No physical attestation or replay activation. Requires backroom:read.',
-      annotations: toolAnnotations('read'),
-    },
-    async () => result(await fetchReplayProcessReadiness()),
-  )
-
-  registerTool(
-    'register_screener_replay_process_key',
-    {
-      title: 'Register independent replay process key',
-      description:
-        'Register one host-generated Ed25519 public key for subnet-screener-2-worker-1 while replay capacity is zero. Supply exact hotkey and confirmation "REGISTER V13 REPLAY PROCESS subnet-screener-2/subnet-screener-2-worker-1/<sha256-of-32-byte-public-key>". Never send a private key. Requires backroom:write.',
-      inputSchema: registerReplayProcessKeyInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) =>
-      write(() => registerReplayProcessKey(props.session.email, input)),
-  )
-
-  registerTool(
-    'revoke_screener_replay_process_key',
-    {
-      title: 'Revoke independent replay process key',
-      description:
-        'Revoke the exact active key fingerprint for subnet-screener-2, even during a live canary. Supply current hotkey and confirmation "REVOKE V13 REPLAY PROCESS subnet-screener-2/<key_sha256>". This stops lease API access; it does not change replay capacity. Requires backroom:write.',
-      inputSchema: revokeReplayProcessKeyInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) =>
-      write(() => revokeReplayProcessKey(props.session.email, input)),
-  )
-
-  registerTool(
-    'get_screener_review_settings',
-    {
-      title: 'Get screener review settings',
-      description:
-        'Read L1/L2/L3 source-review settings, last-applied worker instances, and recent shadow observations. L1 model and timeout live on this contract (default openai/gpt-5.6-luna). Requires backroom:read.',
-      annotations: toolAnnotations('read'),
-    },
-    async () => result(await fetchScreenerReviewControl()),
-  )
-
-  registerTool(
     'get_conversation_assessments',
     {
       title: 'Get conversational continuity assessments',
@@ -3191,96 +2958,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('read'),
     },
     async (input) => result(await fetchConversationAssessments(input)),
-  )
-
-  registerTool(
-    'get_screener_fanout_shadow',
-    {
-      title: 'Get screener fan-out shadow comparisons',
-      description:
-        'Page the non-authoritative two-stage fan-out shadow lane. Each item binds one baseline attempt to the same artifact digest, policy manifest, and settings revision, then reports specialist findings, source-grounded critic results, disagreements, coverage, latency, and actual usage when supplied. queued, incomplete, and skipped rows are coverage outcomes. Reserved cost is the conservative admission charge against the rolling 24-hour cap; reported cost is separate, and unmetered=true means cost was omitted. These records never change screening or queue state. Requires backroom:read.',
-      inputSchema: screenerFanoutShadowInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) => result(await fetchScreenerFanoutShadow(input)),
-  )
-
-  registerTool(
-    'get_l2_report_canary',
-    {
-      title: 'Get report-only L2 canary',
-      description: 'Read the exact source identity, lease outcome, and persisted L2 audit. A report does not certify CLEAR or change miner state. Requires backroom:read.',
-      inputSchema: l2ReportCanaryLookupInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) => result(await fetchL2ReportCanary(input)),
-  )
-
-  registerTool(
-    'get_l2_report_canary_preflight',
-    {
-      title: 'Get L2 canary preflight',
-      description: 'Read-only scheduler guard check; no authority. Planned SHA/status/score count/ruling yield per-guard results and 409 detail (omitted: null). Includes legacy SHA, active canary and packet state. Requires backroom:read.',
-      inputSchema: l2ReportCanaryPreflightInputSchema,
-      annotations: toolAnnotations('read'),
-    },
-    async (input) => result(await fetchL2ReportCanaryPreflight(input)),
-  )
-
-  registerTool(
-    'schedule_l2_report_canary',
-    {
-      title: 'Schedule report-only L2 canary',
-      description: 'Queue one isolated exact-artifact report on an enrolled primary (Hetzner or AWS) node. source_only is the default; full_runtime additionally runs private challenges in a separate Docker namespace. Neither mode changes screening, scoring, or quarantine. Older null-SHA attempts require historicalRulingKind and historicalRulingId; the ruling SHA and current object are verified, not the old execution. Status and score count must still match. requestId is the idempotency key; terminal replays are append-only. candidate_clear is not certified benign. Without reviewSettingsRevision the claiming node posture applies. For experiments, apply_screener_review_settings to l2-report-canary or l2-report-canary-<name>, then pass that revision. Platform refuses *, bootstrap, node, worker and inherit pins. Never write a node or worker scope for an experiment because production resolves it. The view reports the pin and claim-bound settings_revision. Requires backroom:write and confirmation "QUEUE REPORT ONLY L2 CANARY".',
-      inputSchema: scheduleL2ReportCanaryInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) =>
-      write(() => scheduleL2ReportCanary(input, props.session.email)),
-  )
-
-  registerTool(
-    'get_canonical_starter_fixture_preflight',
-    {
-      title: 'Get canonical starter fixture preflight',
-      description: 'Read exact public release and archive identity, current object integrity, reviewer provenance and readiness. Includes operator-proof configuration presence in Platform and Backroom; an older Platform reports unknown. When both are configured, a separate authenticated read-only probe verifies the binding. Rejected, unavailable or unverified proof cannot report scheduling readiness. No fixture mutation or write authority. Requires backroom:read.',
-      inputSchema: z.object({}),
-      annotations: toolAnnotations('read'),
-    },
-    async () => result(await fetchCanonicalStarterPreflight(props.session.email)),
-  )
-
-  registerTool(
-    'register_canonical_starter_fixture',
-    {
-      title: 'Register canonical starter source fixture',
-      description: 'Stage only the packaged v0.330.5 public source bytes. No miner row, score or admission change. Requires backroom:write and confirmation.',
-      inputSchema: registerCanonicalStarterInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) => write(() => registerCanonicalStarter(input, props.session.email)),
-  )
-
-  registerTool(
-    'review_canonical_starter_fixture',
-    {
-      title: 'Attest canonical starter served path',
-      description: 'The authenticated operator binds public exact-source and served-path review evidence plus built image digest. The registrar may record independent agent review evidence using the same account. Candidate only; no clear authority. Requires backroom:write and confirmation.',
-      inputSchema: reviewCanonicalStarterInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) => write(() => reviewCanonicalStarter(input, props.session.email)),
-  )
-
-  registerTool(
-    'schedule_canonical_starter_fixture',
-    {
-      title: 'Schedule canonical starter source report',
-      description: 'Queue one report-only source_only L1/L2 run after independent review and adopted worker preflight. No verdict or submission mutation. Requires backroom:write and confirmation.',
-      inputSchema: scheduleCanonicalStarterInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) => write(() => scheduleCanonicalStarter(input, props.session.email)),
   )
 
   registerTool(
@@ -3445,41 +3122,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     },
     async (input) =>
       write(() => retryTrustedImageBuild(input, props.session.email)),
-  )
-
-  registerTool(
-    'apply_screener_review_settings',
-    {
-      title: 'Apply screener review settings',
-      description:
-        'Write one L1/L2/L3 source-review revision. Confirmation is APPLY SCREENER REVIEW {scope} {MODE}. Scope integrity-double-check is historical: it held the top-five integrity double-check posture, and source review, the queue-policy switch that opened double-check holds and the platform deep pass that pinned the posture were all retired on 2026-11-07, so nothing consumes a revision written there. l2_always_escalate sends every L1 result through L2/L3 and can only add escalation to a worker, never remove its env default. Scopes l2-report-canary and l2-report-canary-<name> hold report-only L2 canary postures: no worker runs them, and schedule_l2_report_canary binds one to a canary through reviewSettingsRevision. Write canary experiments only there; a node or worker scope is that node\'s production posture. Requires backroom:write.',
-      inputSchema: applyScreenerReviewSettingsInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) =>
-      write(() => applyScreenerReviewSettings(props.session.email, input)),
-  )
-
-  registerTool(
-    'get_screener_policy_manifest',
-    {
-      title: 'Get screener policy manifest',
-      description: 'Read manifest identity and adoption. Requires backroom:read.',
-      annotations: toolAnnotations('read'),
-    },
-    async () => result(await fetchScreenerPolicyManifestControl()),
-  )
-
-  registerTool(
-    'rotate_screener_policy_manifest',
-    {
-      title: 'Rotate screener policy manifest',
-      description:
-        'Rotate profile and ID. Confirmation: ROTATE SCREENER POLICY {scope} {rotationId}. Requires backroom:write.',
-      inputSchema: rotateScreenerPolicyManifestInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) => write(() => rotateScreenerPolicyManifest(props.session.email, input)),
   )
 
   registerTool(
@@ -3763,107 +3405,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
         ),
       )
     },
-  )
-
-  registerTool(
-    'get_v13_scorer_cohort',
-    {
-      title: 'Get V13 scorer cohort pin',
-      description: 'Read the exact immutable scorer pin (3-16 validators; each agent is still scored by three distinct members) and its last operator-approved signed runtime packet. Null means no pin and no signed L2 lease. Requires backroom:read.',
-      inputSchema: z.object({}),
-      annotations: toolAnnotations('read'),
-    },
-    async () => result(await fetchV13ScorerCohort()),
-  )
-
-  registerTool(
-    'get_v13_scorer_cohort_preflight',
-    {
-      title: 'Get V13 scorer cohort preflight',
-      description: 'Read current signed packets, accepting capacity, issuance pauses, live V13 ticket counts and pin membership per validator, plus the pinned hotkeys and the authority packet (signed by a strict majority, and at least three, of the live members) with its signers. Only signers of the authority packet are issued V13 work. Requires backroom:read.',
-      inputSchema: z.object({}),
-      annotations: toolAnnotations('read'),
-    },
-    async () => result(await fetchV13ScorerCohortPreflight()),
-  )
-
-  registerTool(
-    'get_v13_scorer_cohort_history',
-    {
-      title: 'Get V13 scorer cohort history',
-      description: 'Read the original immutable pin and all append-only packet and membership rotations. Requires backroom:read.',
-      inputSchema: z.object({}),
-      annotations: toolAnnotations('read'),
-    },
-    async () => result(await fetchV13ScorerCohortHistory()),
-  )
-
-  registerTool(
-    'get_v13_report_only_current_packet',
-    {
-      title: 'Get V13 report-only current packet',
-      description: 'Read the current authority packet of the pinned members (signed by a live majority of at least three) while at least three of its signers are routable, the routable hotkeys, and whether it matches the effective primary pin. Never changes authority. Requires backroom:read.',
-      inputSchema: z.object({}),
-      annotations: toolAnnotations('read'),
-    },
-    async () => result(await fetchV13ReportOnlyCurrentPacket()),
-  )
-
-  registerTool(
-    'activate_v13_scorer_cohort',
-    {
-      title: 'Activate V13 scorer cohort pin',
-      description: 'One-way pin of 3-16 sorted, distinct, exact managed validator hotkeys and their signed scorer packet; every member must sign it. The Platform refuses unless all other fresh V13 validators are issuance-paused and all nonmember V13 tickets have drained. Requires current validator slot settings revision/checksum and confirmation PIN V13 SCORER COHORT. Requires backroom:write.',
-      inputSchema: z.object({
-        hotkeys: v13ScorerCohortHotkeysSchema,
-        packet: z.object({
-          source_revision: z.string().regex(/^[0-9a-f]{40}$/),
-          release_descriptor_digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-          scorer_image_digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-          scorer_env_sha256: z.string().regex(/^[0-9a-f]{64}$/),
-          injected_keys: z.array(z.string()).min(1),
-        }),
-        expectedSlotSettingsRevision: z.number().int().min(1),
-        expectedSlotSettingsChecksum: z.string().regex(/^[0-9a-f]{64}$/),
-        reason: z.string().min(8),
-        confirmation: z.literal('PIN V13 SCORER COHORT'),
-      }),
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) => write(() => activateV13ScorerCohort(input, props.session.email)),
-  )
-
-  registerTool(
-    'rotate_v13_scorer_cohort',
-    {
-      title: 'Rotate V13 scorer cohort packet or membership',
-      description: 'Append one guarded rotation that changes the scorer packet, the 3-16 sorted member hotkeys, or both. Requires the exact current packet, rotation ID and (to change membership) expectedCurrentHotkeys; every new member signing the target packet, unpaused and accepting; the target signed by a live majority of at least three proposed members, three of them routable; current slot settings; paused nonmembers; and confirmation ROTATE V13 SCORER PACKET. A packet change needs zero live V13 tickets; a membership-only change needs only removed members drained. Requires backroom:write.',
-      inputSchema: z.object({
-        hotkeys: v13ScorerCohortHotkeysSchema,
-        packet: z.object({
-          source_revision: z.string().regex(/^[0-9a-f]{40}$/),
-          release_descriptor_digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-          scorer_image_digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-          scorer_env_sha256: z.string().regex(/^[0-9a-f]{64}$/),
-          injected_keys: z.array(z.string()).min(1),
-        }),
-        expectedCurrentPacket: z.object({
-          source_revision: z.string().regex(/^[0-9a-f]{40}$/),
-          release_descriptor_digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-          scorer_image_digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-          scorer_env_sha256: z.string().regex(/^[0-9a-f]{64}$/),
-          injected_keys: z.array(z.string()).min(1),
-        }),
-        expectedCurrentRotationId: z.number().int().min(1).optional(),
-        expectedCurrentHotkeys: v13ScorerCohortHotkeysSchema.optional(),
-        expectedSlotSettingsRevision: z.number().int().min(1),
-        expectedSlotSettingsChecksum: z.string().regex(/^[0-9a-f]{64}$/),
-        reason: z.string().min(8),
-        confirmation: z.literal('ROTATE V13 SCORER PACKET'),
-      }),
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) => write(() => rotateV13ScorerCohort(input, props.session.email)),
   )
 
   registerTool(
@@ -4902,18 +4443,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
   )
 
   registerTool(
-    'set_track_share_settings',
-    {
-      title: 'Set track share settings',
-      description:
-        'Legacy writer, refused once an emission allocation revision exists: set the split with set_emission_allocation instead. Apply one append-only revision of the per-track emission split validators fold, with no validator release. settings.track_shares_bps is a map of basis points, e.g. {memory: 9000, generator: 1000}, or null to clear it (validators return to their compiled memory-only split). Platform refuses unknown track ids, a map without memory (validators would read a missing memory share as the full pool), a nonzero share for coding or router (no shipped validator pays them), and a sum above 10000 (anything short of 10000 burns). Supply expectedRevision exactly as get_track_share_settings reports it, a reason, and the confirmation that spells out every nonzero share in track order: "APPLY TRACK SHARES memory=9000 generator=1000", or "CLEAR TRACK SHARES" for null. Platform serves the map only once every recently-live weight setter reports protocol 33; check effective.served. A generator share pays only ledger entries the generator competition marks weight_eligible (set_generator_competition_settings mode=enforce); until then validators hand it back to memory. Takes effect at the next ledger read or epoch pin, so budget roughly an epoch subnet-wide. Requires backroom:write.',
-      inputSchema: setTrackShareSettingsInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) => write(() => setTrackShareSettings(input, props.session.email)),
-  )
-
-  registerTool(
     'set_submission_cooldown',
     {
       title: 'Set miner submission settings',
@@ -4995,19 +4524,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
       annotations: toolAnnotations('read'),
     },
     async (input) => result(await fetchProviderOutages(input)),
-  )
-
-  registerTool(
-    'queue_validator_score_retests',
-    {
-      title: 'Queue same-validator score re-tests',
-      description:
-        'Queue guarded same-validator v9 repairs without displacing live work or changing accepted scores.',
-      inputSchema: queueValidatorScoreRetestsInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) =>
-      write(() => queueValidatorScoreRetests(input, props.session.email)),
   )
 
   registerTool(
@@ -5231,19 +4747,6 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     },
     async (input) =>
       write(() => resolveScreeningQuarantine(input, props.session.email)),
-  )
-
-  registerTool(
-    'release_verified_v13_court_clear',
-    {
-      title: 'Release verified V13 court clear',
-      description:
-        'Release one quarantine held with source-review-awaiting-v13-verification (screening_reason_code adjudicated-source-review-clear) to evaluating. Platform first re-verifies the retained court evidence: policy v13, the exact attempt and artifact SHA-256, an enforced adjudicator posture on the claim, a clear adjudication matching its signed digest, and the screener completion-receipt signature. Any gap answers 409 with the precise reason and the hold stays for resolve_screening_quarantine. Supply the current artifact SHA-256, an audit reason, and confirmation "RELEASE VERIFIED V13 COURT CLEAR". Replaying the same actor and reason is idempotent. A missing screened image is rebuilt by a build-only screening claim before validators score. Requires backroom:write.',
-      inputSchema: releaseVerifiedV13CourtClearInputSchema,
-      annotations: toolAnnotations('write', true),
-    },
-    async (input) =>
-      write(() => releaseVerifiedV13CourtClear(input, props.session.email)),
   )
 
   registerTool(
