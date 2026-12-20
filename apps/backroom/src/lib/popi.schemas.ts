@@ -32,6 +32,10 @@ export const popiSettingsValuesSchema = z.object({
   agent_popi_share_bps: z.number().int().min(0).max(10000),
   generator_pobi_share_bps: z.number().int().min(0).max(10000),
   gate_slice_share_bps: z.number().int().min(0).max(10000),
+  agent_target_active_credits: z.number().gt(0).max(100000),
+  generator_target_active_credits: z.number().gt(0).max(100000),
+  gate_target_active_submissions: z.number().int().min(1).max(10000),
+  min_burn_bps: z.number().int().min(0).max(10000),
   taper_curve: popiTaperCurve,
   taper_tau_days: z.number().gt(0).max(3650),
   taper_power_p: z.number().gt(0).max(10),
@@ -60,6 +64,14 @@ export const popiSettingsViewSchema = z.object({
   confirmation_hint: z.string(),
 })
 
+export const popiBucketUtilizationSchema = z.object({
+  active_load: z.number().min(0),
+  target: z.number().gt(0),
+  utilization: z.number().min(0).max(1),
+  paid_bps: z.number().int().min(0).max(10000),
+  burned_bps: z.number().int().min(0).max(10000),
+})
+
 export const popiStatusResponseSchema = z.object({
   settings_view: popiSettingsViewSchema,
   as_of: z.string(),
@@ -72,6 +84,9 @@ export const popiStatusResponseSchema = z.object({
   pending_human_review_count: z.number().int(),
   accepted_unminted_count: z.number().int(),
   effective_bucket_shares: z.record(z.string(), z.number()),
+  burn_fraction: z.number().min(0).max(1).default(0),
+  effective_burn_bps: z.number().int().min(0).max(10000).default(0),
+  bucket_utilization: z.record(z.string(), popiBucketUtilizationSchema).default({}),
   top_miners: z.array(z.record(z.string(), z.unknown())),
   shadow_vs_live_diff: z.array(z.record(z.string(), z.unknown())),
   shadow_l1_distance: z.number(),

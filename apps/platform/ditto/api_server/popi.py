@@ -27,7 +27,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ditto.api_models.popi import (
+    BASIS_POINT_SCALE,
     DEFAULT_TIER_CREDITS,
+    PopiBucketUtilization,
     PopiCapabilityRow,
     PopiCapabilityUpsertRequest,
     PopiCouncilStatus,
@@ -146,6 +148,31 @@ class PopiWeightComputation:
     weights: dict[str, float]
     rows: list[PopiMinerWeightRow]
     effective_bucket_shares: dict[str, float]
+    burn_fraction: float
+    effective_burn_bps: int
+    bucket_utilization: dict[str, PopiBucketUtilization]
+
+
+def _bucket_utilization(
+    *,
+    bucket_bps: int,
+    active_load: float,
+    target: float,
+    min_burn_scale: float,
+) -> tuple[float, PopiBucketUtilization]:
+    """Compute one bucket's paid emission share and utilization telemetry."""
+    bucket_share = bucket_bps / BASIS_POINT_SCALE
+    utilization = 0.0 if active_load <= 0.0 else min(1.0, active_load / target)
+    paid_share = bucket_share * utilization * min_burn_scale
+    paid_bps = min(bucket_bps, max(0, round(paid_share * BASIS_POINT_SCALE)))
+    burned_bps = bucket_bps - paid_bps
+    return paid_share, PopiBucketUtilization(
+        active_load=active_load,
+        target=target,
+        utilization=utilization,
+        paid_bps=paid_bps,
+        burned_bps=burned_bps,
+    )
 
 
 def compute_popi_weights(
@@ -162,9 +189,11 @@ def compute_popi_weights(
     Gate-slice-eligible evaluations inside the rolling ``gate_window_days`` window
     split the gate engagement bucket equally per qualifying submission.
 
-    Non-empty buckets are renormalized proportionally to their configured bps so
-    the resulting miner weight vector sums to ``1.0`` (or ``{}`` if all three
-    buckets are empty).
+    Dynamic innovation-scaled emission burn: each bucket unlocks
+    ``utilization_b = min(1.0, active_load_b / target_b)`` of its configured
+    bps share (further scaled by ``(10000 - min_burn_bps) / 10000``). Any
+    unutilized capacity accrues to ``burn_fraction`` (routed to the burn UID)
+    instead of overpaying capital.
     """
     now_utc = as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)
     window_start = now_utc - timedelta(days=settings.gate_window_days)
@@ -230,12 +259,38 @@ def compute_popi_weights(
     gen_total = sum(gen_raw.values())
     gate_total = sum(gate_raw.values())
 
-    active_bps = (
-        (settings.agent_popi_share_bps if agent_total > 0.0 else 0)
-        + (settings.generator_pobi_share_bps if gen_total > 0.0 else 0)
-        + (settings.gate_slice_share_bps if gate_total > 0.0 else 0)
+    min_burn_scale = (BASIS_POINT_SCALE - settings.min_burn_bps) / BASIS_POINT_SCALE
+    agent_share, agent_util = _bucket_utilization(
+        bucket_bps=settings.agent_popi_share_bps,
+        active_load=agent_total,
+        target=float(settings.agent_target_active_credits),
+        min_burn_scale=min_burn_scale,
     )
-    if active_bps <= 0:
+    gen_share, gen_util = _bucket_utilization(
+        bucket_bps=settings.generator_pobi_share_bps,
+        active_load=gen_total,
+        target=float(settings.generator_target_active_credits),
+        min_burn_scale=min_burn_scale,
+    )
+    gate_share, gate_util = _bucket_utilization(
+        bucket_bps=settings.gate_slice_share_bps,
+        active_load=gate_total,
+        target=float(settings.gate_target_active_submissions),
+        min_burn_scale=min_burn_scale,
+    )
+
+    total_paid_share = agent_share + gen_share + gate_share
+    burn_fraction = min(1.0, max(0.0, 1.0 - total_paid_share))
+    effective_burn_bps = min(
+        BASIS_POINT_SCALE, max(0, round(burn_fraction * BASIS_POINT_SCALE))
+    )
+    bucket_utilization = {
+        "agent_popi": agent_util,
+        "generator_pobi": gen_util,
+        "gate_slice": gate_util,
+    }
+
+    if total_paid_share <= 0.0:
         return PopiWeightComputation(
             weights={},
             rows=[],
@@ -244,15 +299,10 @@ def compute_popi_weights(
                 "generator_pobi": 0.0,
                 "gate_slice": 0.0,
             },
+            burn_fraction=1.0,
+            effective_burn_bps=BASIS_POINT_SCALE,
+            bucket_utilization=bucket_utilization,
         )
-
-    agent_share = (
-        settings.agent_popi_share_bps / active_bps if agent_total > 0.0 else 0.0
-    )
-    gen_share = (
-        settings.generator_pobi_share_bps / active_bps if gen_total > 0.0 else 0.0
-    )
-    gate_share = settings.gate_slice_share_bps / active_bps if gate_total > 0.0 else 0.0
 
     all_hotkeys = sorted(set(agent_raw) | set(gen_raw) | set(gate_raw))
     weights: dict[str, float] = {}
@@ -297,6 +347,9 @@ def compute_popi_weights(
             "generator_pobi": gen_share,
             "gate_slice": gate_share,
         },
+        burn_fraction=burn_fraction,
+        effective_burn_bps=effective_burn_bps,
+        bucket_utilization=bucket_utilization,
     )
 
 
@@ -336,6 +389,10 @@ def _row_to_settings_values(row: PopiSettings | None) -> PopiSettingsValues:
         agent_popi_share_bps=row.agent_popi_share_bps,
         generator_pobi_share_bps=row.generator_pobi_share_bps,
         gate_slice_share_bps=row.gate_slice_share_bps,
+        agent_target_active_credits=row.agent_target_active_credits,
+        generator_target_active_credits=row.generator_target_active_credits,
+        gate_target_active_submissions=row.gate_target_active_submissions,
+        min_burn_bps=row.min_burn_bps,
         taper_curve=row.taper_curve,  # type: ignore[arg-type]
         taper_tau_days=row.taper_tau_days,
         taper_power_p=row.taper_power_p,
@@ -406,6 +463,10 @@ async def apply_settings(
     row.agent_popi_share_bps = s.agent_popi_share_bps
     row.generator_pobi_share_bps = s.generator_pobi_share_bps
     row.gate_slice_share_bps = s.gate_slice_share_bps
+    row.agent_target_active_credits = s.agent_target_active_credits
+    row.generator_target_active_credits = s.generator_target_active_credits
+    row.gate_target_active_submissions = s.gate_target_active_submissions
+    row.min_burn_bps = s.min_burn_bps
     row.taper_curve = s.taper_curve
     row.taper_tau_days = s.taper_tau_days
     row.taper_power_p = s.taper_power_p
@@ -711,6 +772,9 @@ async def build_weight_envelope(
 
     ts = as_of or datetime.now(UTC)
     weights: dict[str, float] = {}
+    burn_fraction = 0.0
+    effective_burn_bps = 0
+    bucket_utilization: dict[str, PopiBucketUtilization] = {}
     if values.mode != "off":
         receipts = (
             await session.scalars(
@@ -733,11 +797,17 @@ async def build_weight_envelope(
             as_of=ts,
         )
         weights = computed.weights
+        burn_fraction = computed.burn_fraction
+        effective_burn_bps = computed.effective_burn_bps
+        bucket_utilization = computed.bucket_utilization
 
     return PopiWeightEnvelope(
         mode=values.mode,
         hybrid_popi_share_bps=values.hybrid_popi_share_bps,
         weights=weights,
+        burn_fraction=burn_fraction,
+        effective_burn_bps=effective_burn_bps,
+        bucket_utilization=bucket_utilization,
         disable_continual_retests=values.disable_continual_retests,
         disable_dueling_seasons=values.disable_dueling_seasons,
         disable_top5_confirmations=values.disable_top5_confirmations,
@@ -831,6 +901,9 @@ async def build_status(
         pending_human_review_count=pending_human,
         accepted_unminted_count=accepted_unminted,
         effective_bucket_shares=computed.effective_bucket_shares,
+        burn_fraction=computed.burn_fraction,
+        effective_burn_bps=computed.effective_burn_bps,
+        bucket_utilization=computed.bucket_utilization,
         top_miners=computed.rows[:25],
         shadow_vs_live_diff=diff_entries,
         shadow_l1_distance=l1,

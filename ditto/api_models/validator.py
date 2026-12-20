@@ -2237,6 +2237,18 @@ class CrownGateMarker(BaseModel):
 _UUID_KEY: TypeAdapter[UUID] = TypeAdapter(UUID)
 
 
+class PopiBucketUtilization(BaseModel):
+    """Per-bucket active innovation load, target capacity, and burn breakdown."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    active_load: Annotated[float, Field(ge=0.0)] = 0.0
+    target: Annotated[float, Field(gt=0.0)] = 1.0
+    utilization: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    paid_bps: Annotated[int, Field(ge=0, le=10_000)] = 0
+    burned_bps: Annotated[int, Field(ge=0, le=10_000)] = 0
+
+
 class PopiWeightEnvelope(BaseModel):
     """SN118 Proof of Product Improvement (PoPI / PoBI) weight envelope."""
 
@@ -2245,6 +2257,9 @@ class PopiWeightEnvelope(BaseModel):
     mode: Literal["off", "shadow", "hybrid", "enforce"] = "off"
     hybrid_popi_share_bps: Annotated[int, Field(ge=0, le=10_000)] = 5000
     weights: dict[str, float] = Field(default_factory=dict)
+    burn_fraction: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    effective_burn_bps: Annotated[int, Field(ge=0, le=10_000)] = 0
+    bucket_utilization: dict[str, PopiBucketUtilization] = Field(default_factory=dict)
     disable_continual_retests: bool = False
     disable_dueling_seasons: bool = False
     disable_top5_confirmations: bool = False

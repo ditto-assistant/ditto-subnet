@@ -40874,6 +40874,37 @@ export interface components {
             /** Window Index */
             window_index: number;
         };
+        /**
+         * PopiBucketUtilization
+         * @description Per-bucket active innovation load, target capacity, and burn breakdown.
+         */
+        PopiBucketUtilization: {
+            /**
+             * Active Load
+             * @default 0
+             */
+            active_load: number;
+            /**
+             * Burned Bps
+             * @default 0
+             */
+            burned_bps: number;
+            /**
+             * Paid Bps
+             * @default 0
+             */
+            paid_bps: number;
+            /**
+             * Target
+             * @default 1
+             */
+            target: number;
+            /**
+             * Utilization
+             * @default 0
+             */
+            utilization: number;
+        };
         /** PopiCapabilityPage */
         PopiCapabilityPage: {
             /** Count */
@@ -41123,6 +41154,20 @@ export interface components {
             bucket_shares_bps: {
                 [key: string]: number;
             };
+            /** Bucket Utilization */
+            bucket_utilization?: {
+                [key: string]: components["schemas"]["PopiBucketUtilization"];
+            };
+            /**
+             * Burn Fraction
+             * @default 0
+             */
+            burn_fraction: number;
+            /**
+             * Effective Burn Bps
+             * @default 0
+             */
+            effective_burn_bps: number;
             /** Entries */
             entries: components["schemas"]["PopiMinerWeightRow"][];
             /**
@@ -41340,6 +41385,11 @@ export interface components {
              */
             agent_popi_share_bps: number;
             /**
+             * Agent Target Active Credits
+             * @default 10
+             */
+            agent_target_active_credits: number;
+            /**
              * Disable Continual Retests
              * @default false
              */
@@ -41360,6 +41410,11 @@ export interface components {
              */
             gate_slice_share_bps: number;
             /**
+             * Gate Target Active Submissions
+             * @default 5
+             */
+            gate_target_active_submissions: number;
+            /**
              * Gate Window Days
              * @default 14
              */
@@ -41375,10 +41430,20 @@ export interface components {
              */
             generator_pobi_share_bps: number;
             /**
+             * Generator Target Active Credits
+             * @default 4
+             */
+            generator_target_active_credits: number;
+            /**
              * Hybrid Popi Share Bps
              * @default 5000
              */
             hybrid_popi_share_bps: number;
+            /**
+             * Min Burn Bps
+             * @default 0
+             */
+            min_burn_bps: number;
             /**
              * Mode
              * @default off
@@ -41447,12 +41512,26 @@ export interface components {
              * Format: date-time
              */
             as_of: string;
+            /** Bucket Utilization */
+            bucket_utilization?: {
+                [key: string]: components["schemas"]["PopiBucketUtilization"];
+            };
+            /**
+             * Burn Fraction
+             * @default 0
+             */
+            burn_fraction: number;
             /** Capabilities Count */
             capabilities_count: number;
             /** Effective Bucket Shares */
             effective_bucket_shares: {
                 [key: string]: number;
             };
+            /**
+             * Effective Burn Bps
+             * @default 0
+             */
+            effective_burn_bps: number;
             /** Gate Slice Active Submissions */
             gate_slice_active_submissions: number;
             /** Pending Human Review Count */
@@ -41495,6 +41574,15 @@ export interface components {
         PopiWeightEnvelope: {
             /** As Of */
             as_of?: string | null;
+            /** Bucket Utilization */
+            bucket_utilization?: {
+                [key: string]: components["schemas"]["PopiBucketUtilization"];
+            };
+            /**
+             * Burn Fraction
+             * @default 0
+             */
+            burn_fraction: number;
             /**
              * Disable Continual Retests
              * @default false
@@ -41510,6 +41598,11 @@ export interface components {
              * @default false
              */
             disable_top5_confirmations: boolean;
+            /**
+             * Effective Burn Bps
+             * @default 0
+             */
+            effective_burn_bps: number;
             /**
              * Hybrid Popi Share Bps
              * @default 5000

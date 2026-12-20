@@ -1067,10 +1067,10 @@ const MCP_CATALOG_DESCRIPTIONS: Record<string, string> = {
   get_cathedral_shadow_diffs: 'Cathedral vs validator-median composites + z-bands.',
   get_cathedral_verifier_fleet: 'Validator Cathedral verdicts, disagreements, protocol-38.',
   list_cathedral_eval_leases: 'Cathedral eval leases: status, purpose, failure code.',
-  get_popi_status: 'PoPI status, cost-cut toggles, shadow diff, queue.',
+  get_popi_status: 'PoPI status, burn/utilization, toggles, shadow diff.',
   list_popi_receipts: 'PoPI/PoBI receipts with live tapered credits.',
   list_popi_capabilities: 'Public Shipped-Capabilities Catalog (agent/generator).',
-  set_popi_settings: 'Set PoPI mode, taper, split, cost-cut toggles (CAS). Write.',
+  set_popi_settings: 'Set PoPI mode, burn targets, taper, toggles (CAS). Write.',
   record_popi_evaluation: 'Record Stage-1 gate, council votes, or rejection. Write.',
   mint_popi_receipt: 'Mint signed PoPI/PoBI receipt + update catalog. Write.',
   get_track_share_settings: 'Per-track emission split, fleet fold, v33 gate, generator mode.',
@@ -4481,7 +4481,7 @@ export function createBackroomMcpServer(props: McpGrantProps) {
     {
       title: 'Set PoPI policy settings',
       description:
-        'Mutate SN118 PoPI policy with CAS (expectedVersion from get_popi_status), partial settings patch (mode off|shadow|hybrid|enforce, taper curve/tau/p/half_life, 3-bucket bps summing to 10000, Phase-1 cost-cut toggles), reason (>=8 chars), and exact confirmation "APPLY POPI <MODE>". Audited under signed-in operator actor. Requires backroom:write.',
+        'Mutate SN118 PoPI policy with CAS (expectedVersion from get_popi_status), partial settings patch (mode off|shadow|hybrid|enforce, taper curve/tau/p/half_life, 3-bucket bps summing to 10000, per-bucket capacity targets agent_target_active_credits/generator_target_active_credits/gate_target_active_submissions, min_burn_bps, Phase-1 cost-cut toggles), reason (>=8 chars), and exact confirmation "APPLY POPI <MODE>". Audited under signed-in operator actor. Requires backroom:write.',
       inputSchema: setPopiSettingsInputSchema,
       annotations: toolAnnotations('write', true),
     },

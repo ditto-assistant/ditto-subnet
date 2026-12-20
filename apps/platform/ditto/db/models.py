@@ -18293,6 +18293,16 @@ class PopiSettings(Base):
     gate_slice_share_bps: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1200
     )
+    agent_target_active_credits: Mapped[float] = mapped_column(
+        Float, nullable=False, default=10.0
+    )
+    generator_target_active_credits: Mapped[float] = mapped_column(
+        Float, nullable=False, default=4.0
+    )
+    gate_target_active_submissions: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5
+    )
+    min_burn_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     taper_curve: Mapped[str] = mapped_column(Text, nullable=False, default="power_law")
     taper_tau_days: Mapped[float] = mapped_column(Float, nullable=False, default=30.0)
     taper_power_p: Mapped[float] = mapped_column(Float, nullable=False, default=1.5)

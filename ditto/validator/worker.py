@@ -3501,22 +3501,29 @@ class ValidatorWorker:
         miner_weights, paid_fraction = split_unpaid_share(
             blend_track_weights(eligible_vectors, paying_shares_bps)
         )
+        popi_mode = "off"
+        popi_burn_fraction = 0.0
         popi_envelope = getattr(ledger, "popi_weight_envelope", None)
         if popi_envelope is not None:
-            miner_weights, popi_mode, popi_l1 = apply_popi_weight_envelope(
-                miner_weights,
-                popi_envelope,
-                registered_hotkeys=registered_hotkeys,
+            miner_weights, popi_mode, popi_l1, popi_burn_fraction = (
+                apply_popi_weight_envelope(
+                    miner_weights,
+                    popi_envelope,
+                    registered_hotkeys=registered_hotkeys,
+                )
             )
             if popi_mode in ("shadow", "hybrid", "enforce"):
                 logger.info(
-                    "PoPI weight envelope active (mode=%s l1_vs_legacy=%.4f miners=%d)",
+                    "PoPI weight envelope active (mode=%s l1_vs_legacy=%.4f "
+                    "burn=%.4f miners=%d)",
                     popi_mode,
                     popi_l1,
+                    popi_burn_fraction,
                     len(miner_weights),
                 )
             # Keep paid_fraction from split_unpaid_share: PoPI enforcement
-            # replaces the weight vector, not the unpaid-incumbent burn policy.
+            # composes dynamic innovation-scaled burn with the existing
+            # unpaid-incumbent burn policy.
         if paid_fraction < 1.0:
             # The map names every unattested ledger entry past grace, paid or
             # not; only those among the fold's recipients burn anything.
@@ -3569,10 +3576,13 @@ class ValidatorWorker:
             service_bps = treasury_pin.service_bps
         else:
             service_bps = 0
+        effective_paid_miner_fraction = allocated * paid_fraction
+        if popi_mode in ("hybrid", "enforce"):
+            effective_paid_miner_fraction *= max(0.0, 1.0 - popi_burn_fraction)
         if self._config.burn_hotkey is not None or owner_burn_destination_required(
             miner_weights,
             miner_share=miner_share,
-            paid_miner_fraction=allocated * paid_fraction,
+            paid_miner_fraction=effective_paid_miner_fraction,
             service_bps=service_bps,
         ):
             burn_hotkey = await self._resolve_burn_hotkey()
@@ -3588,7 +3598,7 @@ class ValidatorWorker:
                     miner_weights,
                     **treasury_authority,
                     burn_share=1 - miner_share,
-                    paid_miner_fraction=allocated * paid_fraction,
+                    paid_miner_fraction=effective_paid_miner_fraction,
                     burn_hotkey=burn_hotkey,
                 )
             except ValueError as error:
@@ -3597,7 +3607,7 @@ class ValidatorWorker:
         else:
             weights = apply_miner_emission_cap(
                 miner_weights,
-                miner_share=miner_share * allocated * paid_fraction,
+                miner_share=miner_share * effective_paid_miner_fraction,
                 burn_hotkey=burn_hotkey,
             )
         champion = select_champion(
