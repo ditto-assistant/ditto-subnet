@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.552.0 (2026-12-20)
+
+### Documentation
+
+- **starter-kit**: Point the live bench and rehearsal fallback at v20
+  ([#3865](https://github.com/ditto-assistant/ditto-subnet/pull/3865),
+  [`b5ff58e`](https://github.com/ditto-assistant/ditto-subnet/commit/b5ff58ebe10f7d8da4fb395eccc53bbfb51dcd2d))
+
+### Features
+
+- **platform,scorer**: Wire bench v20 realization bank, semantic decoys, and rx fallback weighting
+  ([#3866](https://github.com/ditto-assistant/ditto-subnet/pull/3866),
+  [`53165be`](https://github.com/ditto-assistant/ditto-subnet/commit/53165be786db4a74a2b6b4f5cf2b302b0b21e242))
+
+
 ## v0.551.0 (2026-12-19)
 
 ### Chores
